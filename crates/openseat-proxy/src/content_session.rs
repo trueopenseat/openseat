@@ -63,7 +63,7 @@ pub fn is_reserved(path: &str) -> bool {
     let plain = path
         .strip_prefix(RESERVED_PREFIX)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-    plain || first_segment_decoded(path).is_some_and(|first| first == &RESERVED_PREFIX[1..])
+    plain || first_segment_decoded(path).is_some_and(|first| first == RESERVED_PREFIX[1..])
 }
 
 /// The first segment of `path`, with its escapes decoded and cut at a
