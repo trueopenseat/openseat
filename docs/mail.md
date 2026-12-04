@@ -146,7 +146,8 @@ be tried again writes its retry in that update instead, so a Hub that
 stops at any moment leaves either the retry or the mail. A space has at
 most 500 rows waiting: the end of a run whose rows would go beyond that
 writes none, and `mail.rate_limited` says so, once per space and hour,
-with `outbox_full`. Those rows count as dropped. A task of the Hub
+with `outbox_full`. Those rows count as dropped. The row of the owner's
+failure mail is outside this limit and is always written. A task of the Hub
 sends the outbox's mail and works out who each entry names when it sends,
 not when the run ended. A person removed from the space in between gets
 nothing.
@@ -181,11 +182,10 @@ silence it. It is bounded on its own: at most 12 per space and clock hour.
 Beyond that they are dropped, with `mail.rate_limited`: the owner has
 heard of twelve failures that hour already.
 
-Nor is it dropped for the Hub's limit, which one busy space could
-otherwise use up for every other: when the Hub's hour is full, it waits
-for the next hour. That wait is not a failed try, and the mail is still
-given up 24 hours after its run ended. It counts against the Hub's hour
-when it is sent.
+Nor does the Hub's limit apply to it, which one busy space could
+otherwise use up for every other: it is sent when the Hub's hour is full,
+and does not count against that hour. The Hub therefore sends at most
+`mail_per_hour` mails an hour and 12 more for each space whose runs fail.
 
 ## Sending
 

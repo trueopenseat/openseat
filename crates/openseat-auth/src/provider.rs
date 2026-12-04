@@ -442,8 +442,11 @@ impl External {
             username: text(&config.username_claim),
             email: text(&config.email_claim),
             // Some providers send it as text.
-            email_verified: matches!(claims.get("email_verified"), Some(Value::Bool(true)))
-                || matches!(claims.get("email_verified"), Some(Value::String(t)) if t == "true"),
+            // The claim speaks of the claim `email` only: an address taken
+            // from another claim is not verified by it.
+            email_verified: config.email_claim == "email"
+                && (matches!(claims.get("email_verified"), Some(Value::Bool(true)))
+                    || matches!(claims.get("email_verified"), Some(Value::String(t)) if t == "true")),
             groups,
             auth_time,
         })

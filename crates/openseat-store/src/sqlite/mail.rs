@@ -68,8 +68,9 @@ fn list_text(list: &[String]) -> String {
 
 /// Writes one outbox row per entry of the space's list for `kind`, due at
 /// `now`, in the caller's transaction, unless the space would then have
-/// more than [`OUTBOX_PER_SPACE`] rows waiting. Returns how many rows were
-/// not written for that.
+/// more than [`OUTBOX_PER_SPACE`] rows waiting; the `owner` entry of a failure
+/// is written all the same. Returns how many rows were not written for
+/// that.
 async fn enqueue(
     tx: &mut sqlx::SqliteConnection,
     run: &Run,
@@ -94,10 +95,16 @@ async fn enqueue(
         .fetch_one(&mut *tx)
         .await
         .map_err(map_error)?;
-    if waiting + i64::try_from(entries.len()).unwrap_or(i64::MAX) > OUTBOX_PER_SPACE {
-        return Ok(entries.len());
-    }
+    // The owner's failure mail is outside the cap: rows that others'
+    // lists pile up while no mail goes out must not silence it. It is one
+    // row per failed run, and bounded per hour when it is sent.
+    let outside = |entry: &String| matches!(kind, MailKind::Failure) && entry == "owner";
+    let capped = entries.iter().filter(|e| !outside(e)).count();
+    let over = waiting + i64::try_from(capped).unwrap_or(i64::MAX) > OUTBOX_PER_SPACE;
     for entry in entries {
+        if over && !outside(entry) {
+            continue;
+        }
         execute(
             sqlx::query(
                 "INSERT INTO mail_outbox (id, created_at, space_id, run_id, deployment_id, entry,
@@ -121,7 +128,7 @@ async fn enqueue(
         )
         .await?;
     }
-    Ok(0)
+    Ok(if over { capped } else { 0 })
 }
 
 impl MailRepo for SqliteStore {

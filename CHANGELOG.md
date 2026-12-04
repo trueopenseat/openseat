@@ -1122,9 +1122,12 @@ Departures from the specification:
   they fail as with a server that cannot be reached and are given up
   after 24 hours with `mail.send_failed`. Without `email.host` no row is
   written.
-- The Hub's limit no longer drops the owner's failure mail: it waits for
-  the next hour, without counting as a failed try, and is still given up
-  after 24 hours. These mails are bounded on their own instead: at most
+- The Hub's limit no longer applies to the owner's failure mail, and the
+  mail does not count against it: spaces that fail often cannot use the
+  Hub's hour up, or hold this mail back, for the others. The outbox's cap
+  per space does not apply to it either. An address counts as verified
+  only when it comes from the claim `email`. These mails are bounded on
+  their own instead: at most
   12 per space and hour (`mail_counts.exempt`), the rest dropped with
   `mail.rate_limited`.
 - The addresses already mailed for a run are written after each mail, on
