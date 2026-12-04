@@ -5,13 +5,14 @@
 
 const { chromium } = require('playwright');
 
-// Starts Chromium. `hosts` are names to resolve to 127.0.0.1. No name of
+// Starts Chromium. `hosts` are names to resolve to 127.0.0.1, and
+// `extraArgs` more switches for Chromium. No name of
 // the test resolves; all of them are this machine. A proxy named by the
 // environment must not be asked for them: Chromium sends WebSockets to
 // such a proxy even when it is told to use none, so the variables are
 // kept from it as well.
-async function launch(hosts, out) {
-  const args = ['--no-proxy-server'];
+async function launch(hosts, out, extraArgs = []) {
+  const args = ['--no-proxy-server', ...extraArgs];
   if (hosts.length > 0) {
     args.push(`--host-resolver-rules=${hosts.map((h) => `MAP ${h} 127.0.0.1`).join(', ')}`);
   }
@@ -28,11 +29,11 @@ async function launch(hosts, out) {
 
 // Runs `body(browser, out, step)` and prints `out`. On a failure it adds
 // the error and where each page was.
-function run(hosts, body) {
+function run(hosts, body, extraArgs = []) {
   const out = { steps: [], console_errors: [] };
   const step = (name) => out.steps.push(name);
   (async () => {
-    const browser = await launch(hosts, out);
+    const browser = await launch(hosts, out, extraArgs);
     try {
       out.browser = browser.version();
       await body(browser, out, step);

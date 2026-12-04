@@ -202,6 +202,31 @@ sign-in through a provider, with the reason) and the event
 `sign_in.provider_refused`. Compare `client_id` and the secret in
 `client_secret_file` with the provider's registration of the Hub.
 
+For a SAML provider, the provider is out of use when (`openseat-hub check`
+prints which, after `NOT USED (auth.provider_misconfigured)`):
+
+*   its `idp_metadata_file` is missing, larger than 1 MiB, a symbolic
+    link, or it or its directory can be changed by another user than root
+    or the Hub's;
+*   the file is not SAML metadata, or describes more or fewer than one
+    identity provider (one `IDPSSODescriptor`), has no signing
+    certificate, no single sign-on address with the HTTP-Redirect binding,
+    or an RSA key shorter than 2048 bits;
+*   its `validUntil` has passed. This is checked at start and again at
+    every sign-in, so a running Hub stops using the provider at that time.
+    Fetch the provider's current metadata and restart;
+*   it names another entity id than the one recorded for this `id` at the
+    first sign-in. Restore the file, or give the new provider a new `id`.
+    With Keycloak, start Keycloak with a fixed `--hostname`: its entity id
+    is made from it.
+
+A SAML provider on a Hub that is not served over HTTPS is a configuration
+error: the Hub does not start. Set `tls_cert`, or put a proxy that ends
+TLS in front and remove `allow_insecure_cookies`. The note "its metadata
+asks for signed requests, which the Hub does not send" is no error: turn
+off the requirement for signed requests in the provider's settings of the
+Hub (with Keycloak, "Client signature required" on the client's Keys tab).
+
 ### `auth.provider_error`
 
 HTTP 400. Fault: caller.
@@ -213,6 +238,10 @@ issuer, audience, expiry or `nonce`). Start again from the Hub's sign-in
 page. If it happens every time, the operator reads the Hub's log: each
 refused sign-in through a provider is a line there that names the check
 that failed. The event `sign_in.provider_refused` holds the same reason.
+
+For a SAML provider the page says only that the sign-in was not accepted;
+see [Sign-in through a SAML provider](#sign-in-through-a-saml-provider)
+for the reasons.
 
 ### `auth.account_mismatch`
 
@@ -267,6 +296,58 @@ browser.
 
 `auth.busy` (503) means another sign-in of the same name, or four from
 the same address, are being checked. Try again in a few seconds.
+
+### Sign-in through a SAML provider
+
+A refused response gives one page, `400` `auth.provider_error`, whatever
+the reason. The reason is in the Hub's log, as a line "a SAML response
+was refused" with `provider`, `client` and `reason`; in the event
+`sign_in.provider_refused` (detail `reason`); and in the metric
+`openseat.saml.refusals`. The response and its attribute values are never
+logged. Find the line by the request id the page shows.
+
+| Reason | What it means | What to do |
+| --- | --- | --- |
+| `relay_state` | The post's `RelayState` is not a key of the Hub's. | The post did not answer a sign-in the Hub started. A sign-in started at the provider (a tile in its portal) is not supported: start from the Hub's sign-in page. |
+| `no_request` | No sign-in of this provider waits under that key: it is older than ten minutes, finished, of another provider, or was ended after three refused responses. | Start again. A response posted a second time also ends here. |
+| `cookie` | The browser did not send the cookie `__Host-openseat_saml_<key>` of that sign-in, or sent another value. | The sign-in was started in another browser or profile; or the browser dropped the `SameSite=None` cookie on the provider's post: the Hub must be reached over HTTPS at exactly `hub_host`. Chromium sends it; other browsers were not tried. |
+| `too_large` | The response is larger than 256 KiB (`413`). | Send fewer attributes or groups. |
+| `not_base64` | The posted `SAMLResponse` is not base64. | The provider posted something else; check its binding is HTTP-POST. |
+| `malformed` | Not well-formed XML, a document type declaration, too deep, or not UTF-8. | Report it, with the provider's name and version. |
+| `structure` | Outside the SAML schema, not exactly one assertion, an encrypted assertion, or no authentication statement. | Turn assertion encryption off; include the authentication statement (Keycloak: "Include AuthnStatement"). |
+| `signature` | Not signed, or the signature does not verify with a certificate of the metadata, or is in a form that is not allowed. | The provider's key changed: put its current metadata in the file and restart. Or the provider signs neither the assertion nor the response: turn on signing of the assertion. Or the response was changed on its way. |
+| `algorithm` | SHA-1 or another algorithm that is not allowed. | Choose RSA-SHA256 (or stronger) or ECDSA-SHA256 at the provider. |
+| `issuer` | The assertion's issuer is not the entity id of the metadata. | The metadata is of another realm or tenant, or the provider's address changed. |
+| `destination` | The response's `Destination` or the recipient is not the Hub's assertion consumer address. | Register `https://<hub_host>/auth/saml/<id>/acs` at the provider exactly: scheme, host and port. |
+| `in_response_to` | The response does not answer this sign-in's request. | Start again. It is also the answer to an old response posted into a new sign-in. |
+| `audience` | The audience does not name the Hub's entity id. | Register the Hub's entity id `https://<hub_host>/auth/saml/<id>/metadata` at the provider exactly. |
+| `time` | Not yet valid, or expired, beyond the 60 seconds allowed between the clocks. | Keep both clocks right (NTP). |
+| `confirmation` | No bearer subject confirmation. | The provider sent holder-of-key; configure bearer. |
+| `status` | The provider says the sign-in failed: cancelled, the person not allowed to use the application, or the name id format not available. | The provider's own log says why. |
+| `name_id_format` | `subject = "name_id"`, and the name id is not persistent. | Set the persistent name id format at the provider, or name an attribute in `subject`. |
+| `one_time_use` | The assertion has the `OneTimeUse` condition. | Turn it off at the provider; the Hub uses each assertion once anyway. |
+| `subject` | The subject is missing, has more than one value, or is longer than 255 bytes. | Fix the provider's mapping of the subject attribute. |
+| `username` | The user-name attribute has more than one value or is too long. | Map a single value. |
+| `groups` | More than 1,000 groups, or a group name longer than 256 bytes. | Send fewer groups: filter them at the provider. |
+| `session_ended` | The assertion's `SessionNotOnOrAfter` has passed. | Check the clocks and the provider's session lifetime. |
+| `not_fresh` | A recent sign-in was asked for (`ForceAuthn`) and the provider's `AuthnInstant` is older than five minutes. | The provider ignored `ForceAuthn`, or the clocks differ. Such a provider cannot grant the `admin` scope; use `openseat admin tokens create`. |
+| `replayed` | The assertion was used before. | Start again. |
+| `tracker` | The stored request of the sign-in cannot be read. | Start again; if it repeats, report it. |
+| `library_panic` | The SAML library failed on this response. Logged as an error. | Report it with the request id. |
+| `internal`, `other` | Any other refusal. | Report it with the request id and the line of the log. |
+
+A post to the assertion consumer address can also end with other codes:
+`auth.throttled` (`429`) after 120 refused posts in a minute from one
+address that did not carry their sign-in's cookie; `auth.provider_unavailable`
+(`503`, `Retry-After: 5`) when eight responses are being checked and the
+post waited two seconds; `auth.forbidden` when the sign-in was for an
+action that needs a recent one and the provider did not ask for the
+password again; `auth.no_account`, `auth.username_taken` and
+`auth.account_disabled` as for any provider. The event then carries the
+code as its reason.
+
+"Sign in with ..." gives `auth.provider_misconfigured` (`503`): see
+[`auth.provider_misconfigured`](#authprovider_misconfigured).
 
 ## Requests
 

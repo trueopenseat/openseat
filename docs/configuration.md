@@ -391,8 +391,51 @@ and these keys of its own; the keys of `oidc` and `oauth2` are refused.
 | `email_attribute`, `display_name_attribute`, `groups_attribute` | text | none | Attribute names. |
 | `trust_email` | boolean | `false` | Whether the e-mail attribute counts as verified, so that the Hub sends mail to it. |
 
-The Hub must be served over HTTPS. Register it at the provider with the
-metadata it serves at `https://<hub_host>/auth/saml/<id>/metadata`.
+The Hub must be served over HTTPS (`tls_cert`, or a proxy that ends TLS
+with `allow_insecure_cookies = false`); otherwise the configuration is
+refused. Register the Hub at the provider with the metadata it serves at
+`https://<hub_host>/auth/saml/<id>/metadata`, which is also its entity id;
+the assertion consumer address is `https://<hub_host>/auth/saml/<id>/acs`.
+Both change with `hub_host`. `openseat-hub check` prints them.
+
+```toml
+[[auth.providers]]
+id = "corp"
+name = "Corporate sign-in"
+type = "saml"
+idp_metadata_file = "/etc/openseat/saml/corp-idp.xml"
+subject = "http://schemas.microsoft.com/identity/claims/objectidentifier"
+username_attribute = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name"
+email_attribute = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress"
+groups_attribute = "http://schemas.microsoft.com/ws/2008/06/identity/claims/groups"
+trust_email = true
+create_accounts = "always"
+
+[auth.providers.group_map]
+"4f1c0000-0000-0000-0000-000000000001" = "analysts"
+```
+
+*   **The metadata file** must describe exactly one identity provider,
+    with a signing certificate and a single sign-on address with the
+    HTTP-Redirect binding. It is read at start: a change takes effect at
+    the next restart. A `validUntil` that has passed puts the provider
+    out of use, also while the Hub runs.
+*   **`subject`** must never change and never pass to another person.
+    `check` warns when it names an attribute whose name ends in
+    `emailaddress`, `email`, `mail`, `name`, `upn`, `givenname`, `surname`
+    or `displayname`, or is `uid`. Attribute names are compared exactly,
+    as the provider sends them (`Name`, not `FriendlyName`).
+*   **Attributes** are read only from the signed assertion. The subject and
+    the user name must have one value; of the e-mail and display name,
+    a value is taken only when there is exactly one. Every value of the
+    groups attribute counts, also when the provider sends one attribute per
+    group. More than 1,000 groups is a refusal.
+*   **The provider's entity id** is recorded at the first sign-in, as the
+    issuer of an OIDC provider is. Another one under the same `id` puts
+    the provider out of use.
+
+Set-up guides for Keycloak, and notes for Entra ID and Okta, are in
+[sign-in.md](./sign-in.md#saml).
 
 #### A provider of type `pam`
 
