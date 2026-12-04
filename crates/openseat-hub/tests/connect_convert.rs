@@ -358,6 +358,9 @@ fn a_python_connect_bundle_is_resolved_by_uv_from_the_package_index() {
     assert!(pylock.contains("sha256"), "{pylock}");
     assert!(log.contains("  fastapi "), "{log}");
     assert!(log.contains("  uvicorn "), "{log}");
+    // uv writes the lockfile to its output file only.
+    assert!(!log.contains("lock-version"), "{log}");
+    assert!(log.contains("package versions chosen today"), "{log}");
     // Past the plan, which needs uvicorn in the lockfile, and on to a
     // running application.
     assert!(

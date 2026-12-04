@@ -213,6 +213,12 @@ async fn a_resolution_writes_the_lockfile_into_the_converted_bundle_and_the_log(
         "{lines}"
     );
     assert!(lines.contains("  idna 3.10"), "{lines}");
+    assert!(
+        lines.contains("1 package versions chosen today for Python"),
+        "{lines}"
+    );
+    // The lockfile is in the bundle, not in the log.
+    assert!(!lines.contains("lock-version"), "{lines}");
     nothing_left(hub, &ended);
 }
 

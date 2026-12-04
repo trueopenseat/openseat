@@ -122,7 +122,9 @@ pub fn steps(inputs: &BuildInputs<'_>) -> Vec<BuildStep> {
 /// `pylock.toml`, for the interpreter's version. A package that has only
 /// a source archive is built to read its metadata, in the same sandbox,
 /// with the same limits and network, as the build that installs it later
-/// would. The helper holds the same command for its resolution unit.
+/// would. `--quiet`: the lockfile goes to `out` only, not also into the
+/// log; uv's errors are still written. The helper holds the same command
+/// for its resolution unit.
 pub fn resolve_steps(
     uv: &std::path::Path,
     interpreter: &std::path::Path,
@@ -140,6 +142,7 @@ pub fn resolve_steps(
         "--python-version",
         python_version,
         "--no-header",
+        "--quiet",
         "-o",
         &out.to_string_lossy(),
     ];
