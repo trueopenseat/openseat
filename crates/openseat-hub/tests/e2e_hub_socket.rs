@@ -47,6 +47,16 @@ fn on_socket(socket: &Path, method: &str, path: &str, body: &[u8]) -> (u16, serd
     (status, serde_json::from_str(body).unwrap_or_default())
 }
 
+/// The pause inside a loop that polls a Hub socket: well under the
+/// socket's 10 requests a second.
+const POLL_PAUSE: Duration = Duration::from_millis(300);
+
+/// Waits until a Hub socket's allowance (a burst of 20, refilled at 10 a
+/// second) is whole again, before exact statuses that follow polling.
+fn allowance_refilled() {
+    std::thread::sleep(Duration::from_millis(2_500));
+}
+
 fn token_body(identity: Option<&str>) -> Vec<u8> {
     match identity {
         Some(identity) => serde_json::json!({ "identity": identity })
@@ -745,6 +755,9 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
     let (status, body) = w
         .hub
         .wait_for("the access to lapse", Duration::from_secs(10), || {
+            // Slower than the socket's allowance refills, whatever the
+            // runner's speed, so that the polling cannot empty it.
+            std::thread::sleep(POLL_PAUSE);
             let answer = on_socket(
                 &socket,
                 "POST",
@@ -785,6 +798,9 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
     let (status, body) = w
         .hub
         .wait_for("the account to be off", Duration::from_secs(10), || {
+            // Slower than the socket's allowance refills, whatever the
+            // runner's speed, so that the polling cannot empty it.
+            std::thread::sleep(POLL_PAUSE);
             let answer = on_socket(
                 &socket,
                 "POST",
@@ -797,6 +813,9 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
         (status, body["code"].as_str()),
         (403, Some("integration.identity_invalid"))
     );
+    // The exact answers below must not meet an allowance emptied by the
+    // polling above.
+    allowance_refilled();
     // Detached; then the integration is removed.
     w.cli(
         "alice",
