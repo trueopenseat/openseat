@@ -1059,7 +1059,9 @@ of `hub.toml` or the file that is wrong and says what to change. Run
 
 This is about `network = "allow"` on the `systemd` backend. Each such
 instance has a unit of its own for its network, `openseat-n-i-<instance>.service`, which runs `pasta`.
-`journalctl -u 'openseat-n-i-*'` shows why one did not start. `pasta`
+`journalctl -u 'openseat-n-i-*'` shows why one did not start; the helper
+quotes what `pasta` said in its own error. Where that is `Permission
+denied`, see the next entry. `pasta`
 needs a default IPv4 route on the host and `/dev/net/tun`. An instance
 resolves names through `169.254.1.1`, which `pasta` forwards to the first
 `nameserver` of the host's `/etc/resolv.conf`; if the host itself cannot
@@ -1068,6 +1070,62 @@ host's own addresses or link-local addresses, over IPv4 or IPv6; that is
 intended. An instance has IPv6 only where the host has a default IPv6
 route. If `pasta` ends, systemd stops the instance, and the Hub starts
 a new one.
+
+### pasta cannot open the network namespace
+
+Seen on Ubuntu 26.04 (one host). `openseat-hub check` reports many attempts
+not attempted, and the probe units with a network say:
+
+```
+not attempted: the network namespace of `openseat-p-<run>-first.service` could not be made: its unit `openseat-n-p-<run>-first.service` ended with status 1. pasta said: "Couldn't open network namespace /run/openseat-netns/p-<run>-first: Permission denied". AppArmor is enabled on this host and refuses pasta the namespace ...
+```
+
+The helper's log (`journalctl -u openseat-helper`) has the same text. An
+instance with `network = "allow"` does not start, or stops at once with
+its network unit. The kernel log shows the refusal:
+
+```bash
+sudo journalctl -k -g 'apparmor=.DENIED.'
+```
+
+```
+apparmor="DENIED" operation="open" class="file" profile="pasta" name="/run/openseat-netns/p-..." comm="pasta.avx2" requested_mask="r"
+```
+
+The `passt` of Ubuntu 26.04 confines `/usr/bin/pasta` by a profile of its
+own, `/etc/apparmor.d/usr.bin.pasta`, which does not allow the directory
+`/run/openseat-netns`. The package of the Hub installs a profile for
+`pasta` of its own, `/etc/apparmor.d/openseat-pasta`, and the network
+units ask systemd to run `pasta` under it. The message says which applies:
+
+*   **The profile is not loaded** (the installation ran where AppArmor
+    was off, or `apparmor_parser` failed). Load it, then check again:
+
+    ```bash
+    sudo apparmor_parser -r /etc/apparmor.d/openseat-pasta
+    ```
+
+    ```bash
+    sudo -u openseat openseat-hub check
+    ```
+
+*   **The profile is missing** (a package from before it was added).
+    Install the current package, or add the line
+    `/run/openseat-netns/{,*} r,` inside the profile `pasta` of
+    `/etc/apparmor.d/usr.bin.pasta` and load that file with
+    `sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta`. That edit
+    changes a configuration file of `passt`, and an update of `passt` may
+    ask about it.
+*   **The profile is loaded and `pasta` is still refused.** It allows
+    namespaces under `/run/openseat*-netns/` only; a helper started with
+    another `--run-dir` binds them elsewhere.
+
+On Ubuntu 26.04 the line added by hand to `usr.bin.pasta` was tried and
+made every attempt of `check` refused. The package's own profile has not
+been tried on any host with AppArmor yet.
+
+Where `pasta` fails for another reason, the message quotes what `pasta`
+said instead; see the entry above.
 
 ### The client cannot reach the server
 

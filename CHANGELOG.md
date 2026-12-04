@@ -941,6 +941,40 @@ the events and every answer the tests recorded).
   before any release: a development database already at version 8 does
   not match it and must be made again.
 
+### Found on a first installation on Ubuntu 26.04
+
+- On one Ubuntu 26.04 host (kernel 7.0, systemd 259, Python 3.14 only)
+  the package built on Ubuntu 24.04 was installed with `apt-get`. The
+  `pasta` profile of AppArmor that Ubuntu 26.04's `passt` ships refused
+  `pasta` the namespaces under `/run/openseat-netns`, so every network
+  unit failed and `check` reported 27 attempts not attempted, saying only
+  that the probe unit ended or ran out of time. With the line
+  `/run/openseat-netns/{,*} r,` added to that profile by hand, `check`
+  reported all six protections present, and FastAPI, a Python script job
+  and Shiny for Python (its WebSocket through Caddy) were deployed and
+  worked (`docs/platforms.md`).
+- The package ships an AppArmor profile for `pasta` of its own,
+  `/etc/apparmor.d/openseat-pasta` (a configuration file), loads it at
+  installation where AppArmor is enabled and unloads it on removal; the
+  network units ask systemd to run `pasta` under it (`AppArmorProfile=`,
+  ignored where AppArmor or the profile is absent). No file of `passt` is
+  changed. Not yet run on any host with AppArmor.
+- A network namespace that cannot be made is named. When a network unit
+  fails at its start, or after it started and took its probe unit with it,
+  the probe's checks and the helper's log say that the network namespace
+  of that unit could not be made, quote what `pasta` wrote to the journal
+  (read with `journalctl`) and, where AppArmor is enabled and `pasta` was
+  refused, name the fix: load the package's profile, or the line to add.
+  An instance whose network unit fails at its start gets the same reason.
+- Probe attempts not made for the same reason are named together where
+  a protection is judged, and `check` gives the reason once and "the same
+  reason as above" for the others.
+- `docs/install.md` describes the Ubuntu 26.04 installation and the
+  reverse proxy that was run there: Caddy in front of `127.0.0.1:8080`,
+  with on-demand certificates limited by an `ask` endpoint to single-label
+  names under the content domain. `docs/troubleshooting.md` has an entry
+  for `pasta` refused its namespace.
+
 ### Not in this state
 
 - Anything after the third milestone of stage 2b: schedules.

@@ -74,6 +74,15 @@ start and in `admin status`. Where all six hold, it says no such thing.
     made-up ones with a private directory of another user, a socket and
     links), touches nothing a link points to, and `prerm upgrade` clears
     nothing.
+*   **The package's AppArmor profile for `pasta`**
+    (`openseat-pasta.apparmor`). On one Ubuntu 26.04 host the package as
+    it was before (built on Ubuntu 24.04) was installed with `apt-get`:
+    `pasta` was refused its namespaces by the `pasta` profile of Ubuntu
+    26.04's `passt`, and with one line added to that profile by hand
+    `check` reported all six protections present, and FastAPI, a Python
+    script job and Shiny for Python ran (`docs/platforms.md`). The
+    package's own profile, which replaces that edit, has not been run
+    there or anywhere: this build machine has no AppArmor.
 *   Hosts with AppArmor profiles for instances. (Ubuntu 24.04 ships a
     profile for `passt` but none that applies to `/usr/bin/pasta`. The
     CI host job confirms it: AppArmor is enforcing there with the `passt`
@@ -210,8 +219,8 @@ Checked on the files here without starting anything:
 | `systemd-analyze verify` on the three unit files | No complaint except that the two binaries are not installed. (Run before `/run/userdb`, `/run/openseat-netns` and the loopback rule were added to the helper's unit.) |
 | `systemd-sysusers --dry-run openseat.sysusers` | Would create user and group `openseat`. |
 | `systemd-tmpfiles --create --root=<scratch>` on `openseat.tmpfiles` | The file parsed, before the `/run/userdb`, `/run/openseat/b` and `/run/openseat-netns` lines were added. |
-| `sh -n` on `deb/postinst` and `deb/prerm` | Both parse. |
-| `tests/packaging.rs` of the helper crate | The files agree with the code: socket path, users, modes, the writable paths of the helper, the dependencies on `libnss-systemd` and `passt`. |
+| `sh -n` on `deb/postinst`, `deb/prerm` and `deb/postrm` | They parse (`postrm` and the AppArmor lines of `postinst` checked on 2026-12-04). |
+| `tests/packaging.rs` of the helper crate | The files agree with the code: socket path, users, modes, the writable paths of the helper, the dependencies on `libnss-systemd` and `passt`, and the AppArmor profile the network units ask for and its installation. |
 
 ## What the helper needs from the host
 
@@ -266,8 +275,9 @@ Checked on the files here without starting anything:
 | `openseat-helper.service` | `/usr/lib/systemd/system/` | Root; no network but TCP on the loopback address, for the probe. The binary is `/usr/lib/openseat/openseat-helper` and must stay under `/usr`: it is also the first program of every instance unit and of every probe unit, and the relay of every build unit. May write the data directory, `/run/openseat`, `/run/userdb` and `/run/openseat-netns`. |
 | `openseat.sysusers` | `/usr/lib/sysusers.d/openseat.conf` | The user `openseat`. |
 | `openseat.tmpfiles` | `/usr/lib/tmpfiles.d/openseat.conf` | Directories and modes of stage 1, section 1, and `/run/openseat-helper` (`root:openseat`, 0750), `/run/userdb`, `/run/openseat/b`, `/run/openseat-netns`, and `/etc/openseat/content-types` (`root:root`, 0755) for the operator's content types. |
+| `openseat-pasta.apparmor` | `/etc/apparmor.d/openseat-pasta` | The AppArmor profile `openseat-pasta`, which the network units ask systemd to run `pasta` under (`AppArmorProfile=`, ignored where AppArmor or the profile is absent): the rules of the `pasta` profile of Ubuntu 26.04's `passt` and read access to `/run/openseat*-netns/`. A configuration file of the package (`deb/conffiles`). Not yet parsed or loaded on any host with AppArmor. |
 | `hub.toml.example` | `/usr/share/openseat/` | Copied to `/etc/openseat/hub.toml` (`root:openseat`, 0640) at first installation. Not under `/usr/share/doc`, which an installation may leave out (container images do). |
-| `deb/control`, `deb/postinst`, `deb/prerm`, `deb/postrm` | package metadata | `postinst` enables both units and starts the socket, not the Hub. `prerm` stops the Hub, the helper and every unit they started. `postrm` reloads systemd. Data, keys, configuration and the user are kept, on purge too. |
+| `deb/control`, `deb/conffiles`, `deb/postinst`, `deb/prerm`, `deb/postrm` | package metadata | `postinst` loads the AppArmor profile where AppArmor is enabled, enables both units and starts the socket, not the Hub. `prerm` stops the Hub, the helper and every unit they started. `postrm` unloads the profile on removal and reloads systemd. Data, keys, configuration and the user are kept, on purge too. |
 
 `hub.toml.example` is a copy. The source of truth is
 `crates/openseat-types/hub.example.toml`, which that crate's tests parse. A

@@ -396,6 +396,11 @@ Use `apt-get`, not `dpkg -i`: the package depends on `passt` and
     `pasta` process connects to the outside (about 28 MiB of memory for
     each such instance). The host needs a default IPv4 route. Where it
     also has a default IPv6 route, instances have IPv6 too.
+*   Where AppArmor is enabled, the package loads its own profile for
+    `pasta`, `/etc/apparmor.d/openseat-pasta`, which the network units
+    ask for. The `passt` of Ubuntu 26.04 confines `pasta` by a profile
+    that refuses it the namespaces of the Hub; see
+    [Ubuntu 26.04](#ubuntu-2604).
 
 The package installs `openseat-hub` and the client `openseat` in
 `/usr/bin`, the helper and a pinned uv in `/usr/lib/openseat`, and three
@@ -408,6 +413,7 @@ units. It creates the system user `openseat` and these paths:
 | `/var/lib/openseat/` and its directories | `openseat`; 0700 |
 | `/run/openseat/` | `openseat`; 0711 |
 | `/run/openseat-helper/` | `root:openseat`; 0750. Holds the helper's socket, `openseat`; 0600. |
+| `/etc/apparmor.d/openseat-pasta` | `root`; 0644. The AppArmor profile of `pasta` in the network units; a configuration file of the package, loaded at installation where AppArmor is enabled. |
 
 It enables `openseat-helper.socket` and `openseat-hub.service` and starts
 the socket. It does not start the Hub: the configuration comes first.
@@ -462,6 +468,61 @@ sudo systemctl edit openseat-helper.service
 [Service]
 Environment=SSL_CERT_FILE=/etc/ssl/site-ca.crt UV_SYSTEM_CERTS=true
 ```
+
+### A reverse proxy in front: Caddy
+
+This was run on one host (Ubuntu 26.04, below), and is not part of
+`tests/e2e/install.sh`. Caddy ends TLS for the Hub's host and for every
+space, and gets each certificate when a name is first asked for
+("on-demand"). The `ask` endpoint limits that to single-label names under
+the content domain, so that nobody can make Caddy ask for a certificate of
+any name pointed at the host.
+
+In `/etc/openseat/hub.toml`, without `tls_cert` and `tls_key`:
+
+```toml
+[server]
+hub_host = "hub.example.com"
+listen = "127.0.0.1:8080"
+trusted_proxies = ["127.0.0.1"]
+
+[content]
+mode = "subdomain"
+domain = "apps.example.com"
+```
+
+`/etc/caddy/Caddyfile`:
+
+```
+{
+	on_demand_tls {
+		ask http://127.0.0.1:9123/ask
+	}
+}
+http://127.0.0.1:9123 {
+	bind 127.0.0.1
+	@app `{query.domain}.matches("^[a-z0-9-]+[.]apps[.]example[.]com$")`
+	respond @app 200
+	respond 403
+}
+hub.example.com {
+	reverse_proxy 127.0.0.1:8080
+}
+https:// {
+	tls {
+		on_demand
+	}
+	reverse_proxy 127.0.0.1:8080
+}
+```
+
+The DNS needs a record for `hub.example.com` and a wildcard record for
+`*.apps.example.com`, both to the host. `check` warns that
+`apps.example.com` is a sibling of the Hub's host (a space could set
+cookies the browser also sends to the Hub); a registered domain of its
+own for the content avoids that, with the pattern in the Caddyfile changed
+to match. Through this proxy a Shiny for Python application's WebSocket
+worked.
 
 ### 3. Check the host
 
@@ -607,6 +668,61 @@ was made `root:root`, so the Hub could not reach the helper; removing the
 package left the network units of instances (`pasta`) and the accounts of
 unit users behind; and a database created by `init-admin` from a shell was
 readable by others inside the Hub's private directory.
+
+### Ubuntu 26.04
+
+The package was installed once on Ubuntu 26.04 LTS (x86_64, kernel 7.0,
+systemd 259, Python 3.14 only), on a normally booted virtual private
+server, with `apt-get` as above. The package was the one built on Ubuntu
+24.04, before the AppArmor profile below was added. What was needed:
+
+*   **AppArmor let `pasta` open the namespaces.** Ubuntu 26.04's `passt`
+    ships `/etc/apparmor.d/usr.bin.pasta`, a profile for `pasta` that does
+    not allow `/run/openseat-netns`. The first `check` reported 13
+    attempts refused and 27 not attempted: every network unit
+    `openseat-n-p-*.service` failed with `pasta: Couldn't open network
+    namespace /run/openseat-netns/p-...: Permission denied`, and the
+    kernel log had `apparmor="DENIED" operation="open" profile="pasta"`
+    for the namespace and for the directory. Adding the line
+    `/run/openseat-netns/{,*} r,` inside that profile and loading it with
+    `apparmor_parser -r /etc/apparmor.d/usr.bin.pasta` made `check` report
+    40 attempts, 40 refused, all six protections present, and
+    `result: ready`.
+*   The host's Python 3.14, its only Python, in `[[interpreters.python]]`.
+*   Caddy in front, as in
+    [A reverse proxy in front: Caddy](#a-reverse-proxy-in-front-caddy).
+
+Then a FastAPI application, a Python script job and a Shiny for Python
+application (its WebSocket through Caddy) were deployed and worked.
+
+The package now does the first step without changing the file of
+`passt`: it installs its own profile, `/etc/apparmor.d/openseat-pasta`
+(the rules of `pasta`'s profile and the namespace directory), loads it,
+and the network units run `pasta` under it. **This was not tried on
+Ubuntu 26.04 or on any host with AppArmor**; only the edit by hand above
+was. Where `pasta` is still refused, `check` says that the network
+namespace could not be made, quotes `pasta`'s line and names the fix; see
+[troubleshooting.md](./troubleshooting.md#pasta-cannot-open-the-network-namespace).
+To try the new package on such a host:
+
+```bash
+sudo apt-get install -y ./openseat-hub_0.1.0_amd64.deb
+```
+
+```bash
+sudo aa-status | grep openseat-pasta
+```
+
+```bash
+sudo -u openseat openseat-hub check
+```
+
+Where the line `/run/openseat-netns/{,*} r,` had been added to
+`/etc/apparmor.d/usr.bin.pasta` by hand, take it out again (and load that
+file with `apparmor_parser -r`) to see the package's profile do the work.
+
+Not run there: R content, Quarto, a check of IPv6, a 24-hour run, and the
+host tests. See [platforms.md](./platforms.md#ubuntu-2604).
 
 ### Building the release artefacts
 

@@ -16,6 +16,7 @@ an older one.
 | Ubuntu 24.04, aarch64, systemd 255 | Normally booted, hosted CI runner (`platforms.yml`) | The host tests with the Python types, resource limits | Passes. No R (no pre-built R packages for aarch64); no package installed. |
 | Debian 13 userland, x86_64, systemd 257 | Privileged container on another distribution's kernel; systemd booted in private namespaces | The host tests with the Python types | See below. |
 | Rocky Linux 9 userland (for RHEL 9), x86_64, systemd 252 | The same | The same | See below. |
+| Ubuntu 26.04 LTS, x86_64, kernel 7.0, systemd 259 | Normally booted virtual private server, one host; the package built on Ubuntu 24.04 installed with apt | `openseat-hub check`; FastAPI, a Python script job and Shiny for Python deployed behind Caddy | Ready after one line was added by hand to the AppArmor profile of `pasta`. See below. |
 
 The host tests are the four programs of `scripts/host-tests.sh`: the
 helper against a real systemd (10 tests), the conformance suite of the
@@ -72,6 +73,43 @@ What they do not show:
 *   systemd booted in private namespaces is not a normally booted system:
     no login sessions, no udev, and only the services the tests start.
 
+### Ubuntu 26.04
+
+One host, once: a normally booted virtual private server with Ubuntu 26.04
+LTS, x86_64, kernel 7.0, systemd 259 and Python 3.14 as its only Python.
+The package was `openseat-hub_0.1.0_amd64.deb` built on Ubuntu 24.04, from
+before the AppArmor profile of the package (below), installed with
+`apt-get`.
+
+*   The first `openseat-hub check` reported 13 attempts refused and 27 not
+    attempted. Every probe unit with a network ended because its network
+    unit `openseat-n-p-*.service` failed: `pasta: Couldn't open network
+    namespace /run/openseat-netns/p-...: Permission denied`, with
+    `apparmor="DENIED" operation="open" class="file" profile="pasta"
+    ... comm="pasta.avx2" requested_mask="r"` in the kernel log, for the
+    namespace and then for the directory `/run/openseat-netns/`. The
+    check said only "the probe unit ended, or ran out of time, before it
+    made this attempt", 27 times.
+*   Ubuntu 26.04's `passt` ships `/etc/apparmor.d/usr.bin.pasta`
+    (`profile pasta /usr/bin/pasta{,.avx2} flags=(attach_disconnected)`,
+    `abi <abi/4.0>`, `include <abstractions/pasta>`, `/tmp/** rw`, `owner
+    @{HOME}/** w`), with no `include if exists <local/usr.bin.pasta>`, so
+    there is no local file to add a rule to. Ubuntu 24.04's `passt` has a
+    profile for `passt` only.
+*   With the line `/run/openseat-netns/{,*} r,` added inside that profile
+    and the profile loaded again (`apparmor_parser -r
+    /etc/apparmor.d/usr.bin.pasta`), `check` reported 40 attempts, 40
+    refused, all six protections present, and `result: ready`.
+*   Then a FastAPI application, a Python script job and a Shiny for Python
+    application were deployed and worked, behind Caddy with on-demand
+    certificates; the Shiny application's WebSocket went through Caddy.
+    The configuration is in
+    [install.md](./install.md#a-reverse-proxy-in-front-caddy).
+
+Not run there: R content, Quarto, a check of what instances reach over
+IPv6, a 24-hour run, the host tests, `tests/e2e/install.sh`, and the
+package as it is now, with its own AppArmor profile (see below).
+
 ## Differences found, and what the helper does
 
 *   **systemd 252 and 253 do not know `MemoryPressureWatch`**, and systemd
@@ -112,6 +150,21 @@ What they do not show:
     and the file of the `rockylinux:9` image lists it. The
     helper now warns at its start when the file does not list it, instead
     of leaving it to the first unit to fail with status 217.
+*   **Ubuntu 26.04 confines `pasta` by AppArmor**, and its profile does
+    not allow the namespaces of the Hub (above). The package now ships a
+    profile of its own, `/etc/apparmor.d/openseat-pasta`: the rules of
+    that profile and the line `/run/openseat*-netns/{,*} r,`. The
+    post-installation script loads it where AppArmor is enabled, and the
+    network units ask systemd to run `pasta` under it
+    (`AppArmorProfile=`, with systemd going on without it where AppArmor or
+    the profile is absent). No configuration file of `passt` is changed.
+    This was not run on any host with AppArmor, Ubuntu 26.04 included:
+    only the line added by hand to Ubuntu's profile was. Whatever the
+    cause, a network unit that fails is now named: `check` and the
+    helper's log say that the network namespace of the probe unit could
+    not be made, quote what `pasta` wrote to the journal, and, where
+    AppArmor is enabled and `pasta` was refused, name the fix
+    ([troubleshooting.md](./troubleshooting.md#pasta-cannot-open-the-network-namespace)).
 *   **Nothing else differed** in what was run: the options of `pasta`
     (`--config-net`, `--netns`, `--runas`, `-t`/`-u`/`-T`/`-U
     none`, `--no-map-gw`, `--dns-forward`, `--quiet`), `unshare
@@ -120,5 +173,7 @@ What they do not show:
 ## Not run anywhere
 
 Other distributions and other versions of these; systemd older than 252
-(refused) and newer than 257; RHEL 9 itself and its other rebuilds; SELinux
-in enforcing mode; hosts with AppArmor profiles for instances; cgroup v1.
+(refused); systemd newer than 257 except 259 on the one Ubuntu 26.04 host;
+RHEL 9 itself and its other rebuilds; SELinux in enforcing mode; hosts
+with AppArmor profiles for instances; the package's AppArmor profile for
+`pasta`; cgroup v1.
