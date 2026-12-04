@@ -34,7 +34,7 @@ use openseat_store::model::{Group, Millis, ServerRole, User};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::meta::Addressing;
-use openseat_types::api::tokens::{Needed, TokenScope};
+use openseat_types::api::tokens::{Needed, TokenForm, TokenScope, is_connect_token_shape};
 use openseat_types::config::LocalSignIn;
 use openseat_types::event::{Event, EventSink};
 use openseat_types::id::{SessionId, SpaceName, TokenId};
@@ -139,6 +139,12 @@ pub struct AuthConfig {
     pub session_max: Duration,
     /// The sign-in providers, in the order of the configuration.
     pub providers: Vec<ProviderSetup>,
+    /// `auth.token_max_lifetime`: the longest a token created from now on
+    /// may live, of either form.
+    pub token_max_lifetime: Duration,
+    /// `extensions.connect.enabled`: whether tokens of Posit Connect's
+    /// form may be created and used (on the extension's routes only).
+    pub connect_tokens: bool,
 }
 
 /// The most passwords hashed at once, however many processors there are.
@@ -168,6 +174,8 @@ impl AuthConfig {
             local: LocalSignIn::All,
             session_max: Duration::from_secs(7 * 24 * 60 * 60),
             providers: Vec::new(),
+            token_max_lifetime: Duration::from_secs(365 * 24 * 60 * 60),
+            connect_tokens: false,
         }
     }
 }
@@ -190,6 +198,11 @@ pub struct Principal {
     /// For an interactive token, issued by `openseat login`: when its
     /// person signed in. `None` for any other credential.
     pub signed_in_at: Option<Millis>,
+    /// For a sign-in session: when its person signed in (C30). `None` for
+    /// a token, and for a session made before stage 3b. Only the account
+    /// page's form for Connect-form tokens reads it, through
+    /// [`Principal::require_recent_session_sign_in`].
+    pub session_signed_in_at: Option<Millis>,
     /// The address the request came from, for the event log.
     pub source_addr: Option<IpAddr>,
 }
@@ -223,6 +236,27 @@ impl Principal {
                  `openseat login` and try again."
             ),
         ))
+    }
+
+    /// Refuses, with `auth.recent_signin_required`, unless the credential
+    /// is a sign-in session whose person signed in within the last 15
+    /// minutes (C30). Only the account page's form that creates a token of
+    /// Posit Connect's form calls it; every other check of a recent sign-in
+    /// is [`Principal::require_recent_sign_in`], which refuses sessions.
+    pub fn require_recent_session_sign_in(&self, now: Millis) -> Result<()> {
+        let recent = self.session.is_some()
+            && self
+                .session_signed_in_at
+                .is_some_and(|at| at <= now + MINUTE && now - at <= RECENT_SIGN_IN);
+        if recent {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorCode::AuthRecentSigninRequired,
+                "This needs a sign-in within the last 15 minutes. Sign in again, then create the \
+                 token.",
+            ))
+        }
     }
 
     /// The user as the access rules see it.
@@ -407,6 +441,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             session: Some(session.id),
             token: None,
             signed_in_at: None,
+            session_signed_in_at: session.signed_in_at,
             source_addr,
         })
     }
@@ -414,12 +449,55 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// The principal of a token from the `Authorization` header. Fails with
     /// `auth.invalid_credentials`, `auth.token_expired`, or
     /// `storage.database_unavailable` when the token cannot be vouched for.
+    ///
+    /// Only a token of the `hub` form is looked up. A value of the shape of
+    /// Posit Connect's tokens is refused without a look-up: such a token
+    /// works only on the routes of the Connect extension (§7).
     pub async fn authenticate_bearer(
         &self,
         value: &str,
         source_addr: Option<IpAddr>,
     ) -> Result<Principal> {
-        match self.inner.cache.token_lookup(value).await {
+        if is_connect_token_shape(value) {
+            return Err(connect_token_elsewhere());
+        }
+        self.principal_of(
+            self.inner.cache.token_lookup(value).await,
+            source_addr,
+        )
+    }
+
+    /// The principal of a token presented to the Connect extension, in
+    /// `Authorization: Key`, or carried by one of its requests inside the
+    /// Hub. `via_extension` is true only for a request that bears the
+    /// extension's in-process mark: only then is a value of Connect's form
+    /// looked up, and only while the extension is enabled. A `hub` token is
+    /// accepted too, since `rsconnect` and `rsconnect-python` take any key.
+    pub async fn authenticate_key(
+        &self,
+        value: &str,
+        via_extension: bool,
+        source_addr: Option<IpAddr>,
+    ) -> Result<Principal> {
+        if !is_connect_token_shape(value) {
+            return self.authenticate_bearer(value, source_addr).await;
+        }
+        if !via_extension {
+            return Err(connect_token_elsewhere());
+        }
+        let found = if self.inner.config.connect_tokens {
+            self.inner
+                .cache
+                .token_lookup_of(value, TokenForm::Connect)
+                .await
+        } else {
+            TokenLookup::Unknown
+        };
+        self.principal_of(found, source_addr)
+    }
+
+    fn principal_of(&self, found: TokenLookup, source_addr: Option<IpAddr>) -> Result<Principal> {
+        match found {
             TokenLookup::Found(found) => Ok(Principal {
                 role: found.user.role,
                 user: found.user,
@@ -432,6 +510,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     .interactive
                     .then_some(found.token.signed_in_at)
                     .flatten(),
+                session_signed_in_at: None,
                 source_addr,
             }),
             TokenLookup::Unknown => Err(Error::new(
@@ -447,6 +526,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 "The database is unavailable, so the token cannot be checked. Try again shortly.",
             )),
         }
+    }
+
+    /// `auth.token_max_lifetime` in milliseconds.
+    pub(crate) fn max_token_life(&self) -> Millis {
+        i64::try_from(self.inner.config.token_max_lifetime.as_millis()).unwrap_or(Millis::MAX)
     }
 
     /// Removes what has expired: sessions, content sessions, codes, tokens
@@ -488,6 +572,17 @@ impl<S: Store + Clone + 'static> Auth<S> {
     pub(crate) fn event_by(&self, kind: &str, actor: &Principal) -> Event {
         Event::new(kind, self.now()).actor(actor.user.id, actor.source_addr)
     }
+}
+
+/// The refusal of a value of Posit Connect's form where it is not taken.
+/// The value is not looked up, so the answer says nothing about whether it
+/// exists.
+pub(crate) fn connect_token_elsewhere() -> Error {
+    Error::new(
+        ErrorCode::AuthInvalidCredentials,
+        "This token is for Posit Connect's clients and works only with them. Sign in with \
+         `openseat login` for the Hub's own CLI and API.",
+    )
 }
 
 /// A storage failure as the API reports it.

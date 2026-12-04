@@ -17,7 +17,7 @@ use openseat_store::model::{
 use openseat_store::repo::{Store, StoreResult};
 use openseat_types::Result;
 use openseat_types::api::auth::TOKEN_PREFIX;
-use openseat_types::api::tokens::{Needed, TokenScope};
+use openseat_types::api::tokens::{Needed, TokenForm, TokenScope, is_connect_token_shape};
 use openseat_types::id::{ContentSessionId, SessionId, SpaceId, TokenId, UserId};
 use openseat_types::ports::{
     AccessDecider, AccessDecision, AuthCode, ContentSessionGrant, ContentSessionStart,
@@ -473,10 +473,21 @@ impl<D: AccessSource> AccessCache<D> {
         ))
     }
 
-    /// The token with this value, its scopes and its account. Records the
-    /// use, at most once a minute.
+    /// The `hub` token with this value, its scopes and its account. Records
+    /// the use, at most once a minute.
     pub async fn token_lookup(&self, value: &str) -> TokenLookup {
-        if !value.starts_with(TOKEN_PREFIX) || value.len() > 128 {
+        self.token_lookup_of(value, TokenForm::Hub).await
+    }
+
+    /// The token of `form` with this value. A value that does not have the
+    /// shape of `form` is not looked up, and a stored token of another form
+    /// is not found: each form is good only where it is taken.
+    pub async fn token_lookup_of(&self, value: &str, form: TokenForm) -> TokenLookup {
+        let shaped = match form {
+            TokenForm::Hub => value.starts_with(TOKEN_PREFIX) && value.len() <= 128,
+            TokenForm::Connect => is_connect_token_shape(value),
+        };
+        if !shaped {
             return TokenLookup::Unknown;
         }
         let hash = openseat_secrets::token_hash(value);
@@ -486,6 +497,9 @@ impl<D: AccessSource> AccessCache<D> {
             Lookup::Missing => return TokenLookup::Unknown,
             Lookup::Unavailable(_) => return TokenLookup::Unavailable,
         };
+        if entry.token.form != form {
+            return TokenLookup::Unknown;
+        }
         self.remember_token(entry.token.id, &hash);
         let now = self.clock.now();
         if entry.token.expires_at <= now {

@@ -275,6 +275,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             value_hash: openseat_secrets::token_hash(&value),
             expires_at: session_expiry(now, now, self.session_max()),
             last_seen_at: now,
+            // Every session is made by a sign-in, just now.
+            signed_in_at: Some(now),
         };
         self.inner
             .store

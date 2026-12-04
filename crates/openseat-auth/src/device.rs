@@ -627,7 +627,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if scopes.is_empty() {
             return Ok(Err(DevicePollError::AccessDenied));
         }
-        let expires_at = now + DEFAULT_TOKEN_LIFE;
+        let expires_at = now + DEFAULT_TOKEN_LIFE.min(self.max_token_life());
         // The person approved the code in a browser, signed in: the token
         // is interactive, and the approval, not this poll, is its sign-in.
         // A code approved before the column existed gives a token that is

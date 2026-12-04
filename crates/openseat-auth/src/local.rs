@@ -346,6 +346,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             label: "password change".to_owned(),
             interactive: false,
             signed_in_at: None,
+            form: openseat_types::api::tokens::TokenForm::Hub,
         };
         store.insert_token(&token).await.map_err(db)?;
         Ok(value)

@@ -2395,6 +2395,7 @@ async fn a_token_of_an_account_that_must_change_its_password_is_refused_and_dies
         label: "stale".to_owned(),
         interactive: false,
         signed_in_at: None,
+        form: openseat_types::api::tokens::TokenForm::Hub,
     };
     hub.store.insert_token(&stale).await.unwrap();
     let err = hub
@@ -3617,4 +3618,378 @@ async fn in_host_mode_a_custom_domain_gets_its_code_in_a_redirect_and_a_session_
             .await,
         AccessDecision::Deny
     );
+}
+
+// ------------------------------------------- tokens of Connect's form ----
+
+/// A configuration with the Connect extension on.
+fn with_connect() -> crate::AuthConfig {
+    let mut config = config();
+    config.connect_tokens = true;
+    config
+}
+
+/// The principal of a token from `openseat login`, just signed in.
+async fn logged_in(hub: &Hub, name: &str) -> crate::Principal {
+    let request = TokenRequest {
+        username: name.to_owned(),
+        password: PASSWORD.to_owned(),
+        label: "laptop".to_owned(),
+        admin: false,
+    };
+    let token = hub
+        .auth
+        .exchange_password(&request, addr(A))
+        .await
+        .unwrap()
+        .token;
+    hub.auth.authenticate_bearer(&token, None).await.unwrap()
+}
+
+fn connect_new(scopes: Vec<TokenScope>, expires_at: Option<i64>) -> NewToken {
+    NewToken {
+        label: "rstudio".into(),
+        scopes,
+        expires_at,
+        user: None,
+    }
+}
+
+fn recent(p: &crate::Principal, now: i64) -> openseat_types::Result<()> {
+    p.require_recent_sign_in(now)
+}
+
+#[tokio::test]
+async fn a_connect_token_is_made_by_a_recent_sign_in_with_the_form_s_scopes() {
+    use openseat_types::api::tokens::{TokenForm, is_connect_token_shape};
+    let hub = hub_with(with_connect()).await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let fresh = logged_in(&hub, "alice").await;
+
+    let issued = hub
+        .auth
+        .create_connect_token(&fresh, connect_new(vec![], None), recent)
+        .await
+        .unwrap();
+    assert!(is_connect_token_shape(&issued.value), "{}", issued.value);
+    assert_eq!(issued.token.form, TokenForm::Connect);
+    assert_eq!(issued.scopes, [TokenScope::DEPLOY]);
+    assert_eq!(issued.token.expires_at, hub.now() + 90 * DAY);
+    assert_eq!(issued.token.user_id, alice.id);
+    // Only the hash is stored, and the event names the form, not the value.
+    let stored = hub.store.token(issued.token.id).await.unwrap().unwrap();
+    assert_eq!(stored.hash, openseat_secrets::token_hash(&issued.value));
+    assert_eq!(hub.events.details("token.created").last().unwrap()["form"], "connect");
+    assert!(!hub.events.text().contains(&issued.value));
+
+    // With a space: `read` and `deploy:<space>`, stored so.
+    let space: openseat_types::id::SpaceName = "sales".parse().unwrap();
+    let limited = vec![
+        TokenScope::Deploy {
+            space: Some(space.clone()),
+        },
+        TokenScope::Read,
+    ];
+    let issued = hub
+        .auth
+        .create_connect_token(&fresh, connect_new(limited, None), recent)
+        .await
+        .unwrap();
+    assert_eq!(
+        hub.store.token(issued.token.id).await.unwrap().unwrap().scopes,
+        ["read", "deploy:sales"]
+    );
+
+    // Refused shapes of scope: 400.
+    for scopes in [
+        vec![TokenScope::Deploy { space: Some(space) }],
+        vec![TokenScope::Read],
+        vec![TokenScope::RUN],
+        vec![TokenScope::DEPLOY, TokenScope::Admin],
+        vec![TokenScope::DEPLOY, TokenScope::Read],
+    ] {
+        let err = hub
+            .auth
+            .create_connect_token(&fresh, connect_new(scopes.clone(), None), recent)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RequestInvalid, "{scopes:?}");
+    }
+    // Beyond the maximum: 400. At it: created.
+    let err = hub
+        .auth
+        .create_connect_token(&fresh, connect_new(vec![], Some(hub.now() + 366 * DAY)), recent)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RequestInvalid);
+    assert!(err.message.contains("token_max_lifetime"), "{}", err.message);
+    hub.auth
+        .create_connect_token(&fresh, connect_new(vec![], Some(hub.now() + 365 * DAY)), recent)
+        .await
+        .unwrap();
+
+    // A sign-in more than 15 minutes old: 403.
+    hub.clock.advance(16 * MINUTE);
+    let err = hub
+        .auth
+        .create_connect_token(&fresh, connect_new(vec![], None), recent)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
+    // A token made with `tokens create` never counts.
+    let made = hub
+        .auth
+        .create_token(
+            &logged_in(&hub, "alice").await,
+            NewToken {
+                label: "ci".into(),
+                scopes: vec![TokenScope::DEPLOY],
+                expires_at: None,
+                user: None,
+            },
+        )
+        .await
+        .unwrap();
+    let made = hub.auth.authenticate_bearer(&made.value, None).await.unwrap();
+    let err = hub
+        .auth
+        .create_connect_token(&made, connect_new(vec![], None), recent)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
+}
+
+#[tokio::test]
+async fn without_the_extension_no_connect_token_is_made_or_taken() {
+    let on = hub_with(with_connect()).await;
+    on.user("alice", ServerRole::Publisher).await;
+    let fresh = logged_in(&on, "alice").await;
+    let issued = on
+        .auth
+        .create_connect_token(&fresh, connect_new(vec![], None), recent)
+        .await
+        .unwrap();
+
+    let off = hub().await;
+    off.user("alice", ServerRole::Publisher).await;
+    let fresh = logged_in(&off, "alice").await;
+    let err = off
+        .auth
+        .create_connect_token(&fresh, connect_new(vec![], None), recent)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ConnectDisabled);
+    // A stored Connect token of a Hub whose extension was switched off is
+    // not looked up.
+    let mut stored = on.store.token(issued.token.id).await.unwrap().unwrap();
+    stored.user_id = fresh.user.id;
+    off.store.insert_token(&stored).await.unwrap();
+    let err = off
+        .auth
+        .authenticate_key(&issued.value, true, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthInvalidCredentials);
+}
+
+#[tokio::test]
+async fn a_connect_token_works_only_where_the_extension_takes_it() {
+    let hub = hub_with(with_connect()).await;
+    hub.user("alice", ServerRole::Publisher).await;
+    let fresh = logged_in(&hub, "alice").await;
+    let issued = hub
+        .auth
+        .create_connect_token(&fresh, connect_new(vec![], None), recent)
+        .await
+        .unwrap();
+    let before = hub.store.token(issued.token.id).await.unwrap().unwrap();
+
+    // Not as a bearer token of the API, nor at a space, nor unmarked.
+    let err = hub
+        .auth
+        .authenticate_bearer(&issued.value, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthInvalidCredentials);
+    assert!(err.message.contains("Posit Connect"), "{}", err.message);
+    assert!(
+        hub.auth
+            .decider()
+            .token(&TokenValue::new(&issued.value))
+            .await
+            .is_none()
+    );
+    let err = hub
+        .auth
+        .authenticate_key(&issued.value, false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthInvalidCredentials);
+    // None of these looked it up: its last use is unchanged.
+    let after = hub.store.token(issued.token.id).await.unwrap().unwrap();
+    assert_eq!(after.last_used_at, before.last_used_at);
+
+    // Marked by the extension it works, with its scopes.
+    let p = hub
+        .auth
+        .authenticate_key(&issued.value, true, Some(addr(B)))
+        .await
+        .unwrap();
+    assert_eq!(p.token, Some(issued.token.id));
+    assert_eq!(p.source_addr, Some(addr(B)));
+    assert!(p.allows(Needed::Read, None));
+    assert!(!p.allows(Needed::Run, None));
+    // A Hub token is taken by the extension too.
+    let hub_token = hub
+        .auth
+        .create_token(
+            &fresh,
+            NewToken {
+                label: "ci".into(),
+                scopes: vec![TokenScope::Read],
+                expires_at: None,
+                user: None,
+            },
+        )
+        .await
+        .unwrap();
+    hub.auth
+        .authenticate_key(&hub_token.value, false, None)
+        .await
+        .unwrap();
+    // A wrong value of the right shape, and one of no shape, are refused alike.
+    for wrong in ["A".repeat(32), "ost_nothing".to_owned(), String::new()] {
+        let err = hub
+            .auth
+            .authenticate_key(&wrong, true, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::AuthInvalidCredentials);
+    }
+    // A Hub token's hash presented as the other form is not found: the
+    // form is checked against the stored one.
+    let cache = hub.auth.cache();
+    assert_eq!(
+        cache
+            .token_lookup_of(&issued.value, openseat_types::api::tokens::TokenForm::Hub)
+            .await,
+        TokenLookup::Unknown
+    );
+
+    // Revoked, it stops working at once on this node.
+    hub.auth.revoke_token(&fresh, issued.token.id).await.unwrap();
+    assert_eq!(
+        hub.events.details("token.revoked").last().unwrap()["form"],
+        "connect"
+    );
+    let err = hub
+        .auth
+        .authenticate_key(&issued.value, true, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthInvalidCredentials);
+}
+
+#[tokio::test]
+async fn no_new_token_outlives_the_maximum() {
+    let mut config = with_connect();
+    config.token_max_lifetime = Duration::from_secs(7 * 24 * 3600);
+    let hub = hub_with(config).await;
+    hub.user("alice", ServerRole::Publisher).await;
+    let fresh = logged_in(&hub, "alice").await;
+    // `openseat login` gives 30 days, cut to the maximum.
+    let login = hub.store.token(fresh.token.unwrap()).await.unwrap().unwrap();
+    assert_eq!(login.expires_at - login.created_at, 7 * DAY);
+    let new = |expires_at| NewToken {
+        label: "ci".into(),
+        scopes: vec![TokenScope::Read],
+        expires_at,
+        user: None,
+    };
+    let err = hub
+        .auth
+        .create_token(&fresh, new(Some(hub.now() + 8 * DAY)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RequestInvalid);
+    // Without an expiry, the default of 30 days is cut to the maximum.
+    let issued = hub.auth.create_token(&fresh, new(None)).await.unwrap();
+    assert_eq!(issued.token.expires_at, hub.now() + 7 * DAY);
+    // So is the Connect form's default of 90 days.
+    let issued = hub
+        .auth
+        .create_connect_token(&fresh, connect_new(vec![], None), recent)
+        .await
+        .unwrap();
+    assert_eq!(issued.token.expires_at, hub.now() + 7 * DAY);
+}
+
+#[tokio::test]
+async fn a_session_knows_when_its_person_signed_in() {
+    let hub = hub_with(with_connect()).await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let signed_in = hub.sign_in("alice").await;
+    assert_eq!(signed_in.session.signed_in_at, Some(hub.now()));
+    let p = hub
+        .auth
+        .authenticate_session(&signed_in.value, None)
+        .await
+        .unwrap();
+    assert_eq!(p.session_signed_in_at, Some(hub.now()));
+    p.require_recent_session_sign_in(hub.now()).unwrap();
+    // The API's check still refuses every session (B14).
+    let err = p.require_recent_sign_in(hub.now()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
+
+    // Ten minutes on, and after a renewal, it is still the first sign-in.
+    hub.clock.advance(10 * MINUTE);
+    let p = hub
+        .auth
+        .authenticate_session(&signed_in.value, None)
+        .await
+        .unwrap();
+    p.require_recent_session_sign_in(hub.now()).unwrap();
+    let session = hub.store.session(signed_in.session.id).await.unwrap().unwrap();
+    assert!(session.last_seen_at > session.created_at, "renewed");
+    assert_eq!(session.signed_in_at, Some(session.created_at));
+    let token = hub
+        .auth
+        .create_connect_token(&p, connect_new(vec![], None), |p, now| {
+            p.require_recent_session_sign_in(now)
+        })
+        .await
+        .unwrap();
+    assert_eq!(token.token.user_id, alice.id);
+
+    // Twenty minutes after the sign-in: refused.
+    hub.clock.advance(10 * MINUTE);
+    let p = hub
+        .auth
+        .authenticate_session(&signed_in.value, None)
+        .await
+        .unwrap();
+    let err = p.require_recent_session_sign_in(hub.now()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
+
+    // A session from before the upgrade has no sign-in time: refused.
+    let mut old = hub.store.session(signed_in.session.id).await.unwrap().unwrap();
+    old.id = openseat_types::id::SessionId::new();
+    old.value_hash = openseat_secrets::token_hash(&"o".repeat(43));
+    old.signed_in_at = None;
+    old.last_seen_at = hub.now();
+    hub.store.insert_session(&old).await.unwrap();
+    let p = hub
+        .auth
+        .authenticate_session(&"o".repeat(43), None)
+        .await
+        .unwrap();
+    assert_eq!(p.session_signed_in_at, None);
+    let err = p.require_recent_session_sign_in(hub.now()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
+    // A token is never a session, however recent its sign-in.
+    let fresh = logged_in(&hub, "alice").await;
+    let err = fresh
+        .require_recent_session_sign_in(hub.now())
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
 }

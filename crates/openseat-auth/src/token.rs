@@ -2,12 +2,12 @@
 //! that `openseat login` uses. Look-up by value is in [`crate::cache`].
 
 use crate::local::is_change_token;
-use crate::{Auth, DAY, Principal, db, random_value};
+use crate::{Auth, DAY, Principal, db, internal, random_value};
 use openseat_store::model::{Millis, ServerRole, Token, User};
 use openseat_store::repo::Store;
 use openseat_types::api::Timestamp;
 use openseat_types::api::auth::{TOKEN_PREFIX, TokenRequest, TokenResponse};
-use openseat_types::api::tokens::{Needed, TokenScope};
+use openseat_types::api::tokens::{Needed, TokenForm, TokenScope};
 use openseat_types::event::Event;
 use openseat_types::id::{TokenId, UserId};
 use openseat_types::{Error, ErrorCode, Result};
@@ -15,6 +15,8 @@ use std::net::IpAddr;
 
 /// How long a token lives when no expiry is given, and a CLI token always.
 pub const DEFAULT_TOKEN_LIFE: Millis = 30 * DAY;
+/// How long a token of Posit Connect's form lives when no expiry is given.
+pub const DEFAULT_CONNECT_TOKEN_LIFE: Millis = 90 * DAY;
 pub(crate) const MAX_LABEL_BYTES: usize = 200;
 /// The most characters of a label that the requester of a sign-in gives.
 pub(crate) const MAX_GIVEN_LABEL_CHARS: usize = MAX_LABEL_BYTES / 4;
@@ -116,7 +118,12 @@ pub(crate) fn token_detail(token: &Token, owner: &str) -> serde_json::Value {
         "label": token.label,
         "user": owner,
         "scopes": token.scopes,
+        "form": token.form.as_str(),
     })
+}
+
+fn invalid(message: &str) -> Error {
+    Error::new(ErrorCode::RequestInvalid, message)
 }
 
 impl<S: Store + Clone + 'static> Auth<S> {
@@ -128,8 +135,28 @@ impl<S: Store + Clone + 'static> Auth<S> {
         expires_at: Millis,
         signed_in_at: Option<Millis>,
     ) -> Result<IssuedToken> {
+        self.insert_token_of(TokenForm::Hub, user, label, scopes, expires_at, signed_in_at)
+            .await
+    }
+
+    /// Stores a new token of `form`. The expiry is never later than
+    /// `auth.token_max_lifetime` from now; a caller that let the person
+    /// choose it has refused a later one already.
+    pub(crate) async fn insert_token_of(
+        &self,
+        form: TokenForm,
+        user: &User,
+        label: &str,
+        scopes: Vec<TokenScope>,
+        expires_at: Millis,
+        signed_in_at: Option<Millis>,
+    ) -> Result<IssuedToken> {
         let now = self.now();
-        let value = format!("{TOKEN_PREFIX}{}", random_value()?);
+        let expires_at = expires_at.min(now.saturating_add(self.max_token_life()));
+        let value = match form {
+            TokenForm::Hub => format!("{TOKEN_PREFIX}{}", random_value()?),
+            TokenForm::Connect => openseat_secrets::random_connect_token().map_err(internal)?,
+        };
         let token = Token {
             id: TokenId::new(),
             created_at: now,
@@ -143,6 +170,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             label: label.to_owned(),
             interactive: signed_in_at.is_some(),
             signed_in_at,
+            form,
         };
         self.inner.store.insert_token(&token).await.map_err(db)?;
         // An interactive token comes from a sign-in in person.
@@ -178,13 +206,12 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 "Give the token at least one scope: `read`, `deploy`, `deploy:<space>`, `run`, `run:<space>` or `admin`.",
             ));
         }
-        let expires_at = new.expires_at.unwrap_or(now + DEFAULT_TOKEN_LIFE);
-        if expires_at <= now {
-            return Err(Error::new(
-                ErrorCode::RequestInvalid,
-                "The expiry is in the past. Give a time in the future.",
-            ));
-        }
+        // A default beyond `auth.token_max_lifetime` is cut to it; a time
+        // the person gave is refused.
+        let expires_at = new
+            .expires_at
+            .unwrap_or(now + DEFAULT_TOKEN_LIFE.min(self.max_token_life()));
+        self.check_expiry(expires_at)?;
         let owner = match new.user {
             Some(other) if other != actor.user.id => {
                 if !is_admin(actor) {
@@ -231,6 +258,105 @@ impl<S: Store + Clone + 'static> Auth<S> {
         self.record(
             self.event_by("token.created", actor)
                 .detail(token_detail(&issued.token, &owner.name)),
+        );
+        Ok(issued)
+    }
+
+    /// Refuses an expiry in the past or beyond `auth.token_max_lifetime`.
+    fn check_expiry(&self, expires_at: Millis) -> Result<()> {
+        let now = self.now();
+        if expires_at <= now {
+            return Err(invalid(
+                "The expiry is in the past. Give a time in the future.",
+            ));
+        }
+        let max = self.max_token_life();
+        if expires_at - now > max {
+            return Err(invalid(&format!(
+                "The expiry is too far ahead: this Hub's tokens live at most {} days \
+                 (`auth.token_max_lifetime`). Give an earlier one.",
+                max / DAY
+            )));
+        }
+        Ok(())
+    }
+
+    /// Creates a token of Posit Connect's form for the actor (§7). Its
+    /// scopes are `deploy` (also when none are given), or `read` and
+    /// `deploy:<space>` together; never `run` or `admin`. It may be created
+    /// only while the extension is on, only for oneself, and only by a
+    /// person who signed in within 15 minutes: `caller_signed_in` is the
+    /// check of the caller (a token from `openseat login`, or the account
+    /// page's session), run here after the cheaper refusals.
+    pub async fn create_connect_token(
+        &self,
+        actor: &Principal,
+        new: NewToken,
+        recent_sign_in: impl FnOnce(&Principal, Millis) -> Result<()>,
+    ) -> Result<IssuedToken> {
+        let now = self.now();
+        if !self.inner.config.connect_tokens {
+            return Err(Error::new(
+                ErrorCode::ConnectDisabled,
+                "This Hub does not take Posit Connect's clients, so it makes no tokens for them. \
+                 The operator can switch the extension on with `[extensions.connect] enabled = \
+                 true`.",
+            ));
+        }
+        let label = new.label.trim();
+        if label.is_empty() || label.len() > MAX_LABEL_BYTES || label.chars().any(is_invisible) {
+            return Err(invalid(
+                "Give the token a label of 1 to 200 characters that says what it is for.",
+            ));
+        }
+        if new.user.is_some_and(|other| other != actor.user.id) {
+            return Err(invalid(
+                "A token for Posit Connect's clients is made only by its own user, signed in.",
+            ));
+        }
+        let mut scopes = new.scopes;
+        scopes.sort();
+        scopes.dedup();
+        if scopes.is_empty() {
+            scopes = vec![TokenScope::DEPLOY];
+        }
+        let shape_ok = match scopes.as_slice() {
+            [TokenScope::Deploy { space: None }] => true,
+            [TokenScope::Read, TokenScope::Deploy { space: Some(_) }] => true,
+            _ => false,
+        };
+        if !shape_ok {
+            return Err(invalid(
+                "A token for Posit Connect's clients has the scope `deploy`, or `read` and \
+                 `deploy:<space>` together. It never has `run` or `admin`, and `deploy:<space>` \
+                 needs `read` beside it, for registering and looking content up.",
+            ));
+        }
+        let expires_at = new
+            .expires_at
+            .unwrap_or(now + DEFAULT_CONNECT_TOKEN_LIFE.min(self.max_token_life()));
+        self.check_expiry(expires_at)?;
+        recent_sign_in(actor, now)?;
+        for scope in &scopes {
+            let (needed, space) = match scope {
+                TokenScope::Read => (Needed::Read, None),
+                TokenScope::Deploy { space } => (Needed::Deploy, space.as_ref()),
+                TokenScope::Run { space } => (Needed::Run, space.as_ref()),
+                TokenScope::Admin => (Needed::Admin, None),
+            };
+            if !actor.allows(needed, space) {
+                return Err(forbidden(&format!(
+                    "The token you are using lacks the scope `{scope}`, so it cannot create a \
+                     token that has it."
+                )));
+            }
+        }
+        let issued = self
+            .insert_token_of(TokenForm::Connect, &actor.user, label, scopes, expires_at, None)
+            .await?;
+        self.record(
+            self.event_by("token.created", actor)
+                .detail(token_detail(&issued.token, &actor.user.name)),
         );
         Ok(issued)
     }
@@ -297,7 +423,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
         let label = clean_label(&request.label, "openseat login");
         let now = self.now();
-        let expires_at = now + DEFAULT_TOKEN_LIFE;
+        let expires_at = now + DEFAULT_TOKEN_LIFE.min(self.max_token_life());
         // The person typed their password just now: the token is
         // interactive, and this is its sign-in.
         let issued = self

@@ -208,6 +208,7 @@ async fn expired_rows_old_events_and_old_logs_are_removed() {
                 value_hash: hash.into(),
                 expires_at,
                 last_seen_at: now - DAY,
+                signed_in_at: Some(now - DAY),
             })
             .await
             .unwrap();
