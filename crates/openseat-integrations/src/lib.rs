@@ -19,6 +19,7 @@ use openseat_store::repo::IntegrationRepo;
 use openseat_types::api::integrations::{ConnectionState, IntegrationKind, Sensitive, Template};
 use openseat_types::event::{Event, EventSink};
 use openseat_types::id::{ConnectionId, IntegrationId, UserId};
+use openseat_types::ports::PollError;
 use openseat_types::{Error, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1043,6 +1044,56 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         repository: &str,
         git_ref: &str,
     ) -> Result<String> {
+        self.resolve_ref(integration, access, repository, git_ref)
+            .await
+            .map_err(|e| match e {
+                ResolveError::Limited { status: 403, .. } => Error::new(
+                    ErrorCode::SourceNotFound,
+                    format!("the connected account may not read `{repository}`"),
+                ),
+                ResolveError::Limited { status, .. } => Error::new(
+                    ErrorCode::SourceUnavailable,
+                    format!("{} answered {status}", integration.display_name),
+                ),
+                ResolveError::Other(e) => e,
+            })
+    }
+
+    /// Where a followed ref points, for polling (stage 3a). As
+    /// [`Integrations::resolve`], but an answer `403` or `429` is a
+    /// refusal to wait for, as long as its `Retry-After` header says.
+    pub async fn head(
+        &self,
+        integration: &Integration,
+        access: &Sensitive,
+        repository: &str,
+        git_ref: &str,
+    ) -> std::result::Result<String, PollError> {
+        self.resolve_ref(integration, access, repository, git_ref)
+            .await
+            .map_err(|e| match e {
+                ResolveError::Limited {
+                    status,
+                    retry_after,
+                } => PollError::Refused {
+                    wait_ms: retry_after
+                        .map(|s| i64::try_from(s.saturating_mul(1000)).unwrap_or(i64::MAX)),
+                    message: format!("{} answered {status}", integration.display_name),
+                },
+                ResolveError::Other(e) if e.code == ErrorCode::SourceNotFound => {
+                    PollError::NotFound(e.message)
+                }
+                ResolveError::Other(e) => PollError::Unreachable(e.message),
+            })
+    }
+
+    async fn resolve_ref(
+        &self,
+        integration: &Integration,
+        access: &Sensitive,
+        repository: &str,
+        git_ref: &str,
+    ) -> std::result::Result<String, ResolveError> {
         let service = self.service(integration)?;
         let get = |url: reqwest::Url| {
             let request = self
@@ -1061,37 +1112,37 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
                 ),
             ),
         };
-        let answer_problem = |status: u16| -> Option<Error> {
-            match status {
+        let answer_problem = |answer: &http::Answer| -> Option<ResolveError> {
+            match answer.status {
                 200..=299 | 404 => None,
-                401 => Some(Error::new(
+                401 => Some(ResolveError::Other(Error::new(
                     ErrorCode::SourceConnectionMissing,
                     format!(
                         "{} refused the connection's token; connect again on the account page",
                         integration.display_name
                     ),
-                )),
-                403 => Some(Error::new(
-                    ErrorCode::SourceNotFound,
-                    format!("the connected account may not read `{repository}`"),
-                )),
-                other => Some(Error::new(
+                ))),
+                status @ (403 | 429) => Some(ResolveError::Limited {
+                    status,
+                    retry_after: retry_after(&answer.headers),
+                }),
+                other => Some(ResolveError::Other(Error::new(
                     ErrorCode::SourceUnavailable,
                     format!("{} answered {other}", integration.display_name),
-                )),
+                ))),
             }
         };
         let branch = get(service.branch_url(repository, git_ref))
             .await
             .map_err(unavailable)?;
-        if let Some(e) = answer_problem(branch.status) {
+        if let Some(e) = answer_problem(&branch) {
             return Err(e);
         }
         let (answer, tag) = if branch.status == 404 {
             let tag = get(service.tag_url(repository, git_ref))
                 .await
                 .map_err(unavailable)?;
-            if let Some(e) = answer_problem(tag.status) {
+            if let Some(e) = answer_problem(&tag) {
                 return Err(e);
             }
             (tag, true)
@@ -1104,7 +1155,8 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
                 format!(
                     "`{repository}` has no branch or tag `{git_ref}`, or the connected account cannot see the repository"
                 ),
-            ));
+            )
+            .into());
         }
         let malformed = || {
             Error::new(
@@ -1126,12 +1178,12 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
                 while tag && kind.as_deref() == Some("tag") && hops < 4 {
                     let object = sha.clone().ok_or_else(malformed)?;
                     if !is_commit_id(&object) {
-                        return Err(malformed());
+                        return Err(malformed().into());
                     }
                     let a = get(service.tag_object_url(repository, &object))
                         .await
                         .map_err(unavailable)?;
-                    if let Some(e) = answer_problem(a.status) {
+                    if let Some(e) = answer_problem(&a) {
                         return Err(e);
                     }
                     let json = a.json();
@@ -1140,7 +1192,7 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
                     hops += 1;
                 }
                 if kind.as_deref() != Some("commit") {
-                    return Err(malformed());
+                    return Err(malformed().into());
                 }
                 sha
             }
@@ -1163,6 +1215,30 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
         let commit = self
             .resolve(integration, access, repository, git_ref)
             .await?;
+        self.fetch_commit(integration, access, repository, &commit, path, work)
+            .await
+    }
+
+    /// Downloads the archive of `commit`, a commit id the Hub resolved
+    /// earlier, into `work`, and makes from it a bundle archive of `path`.
+    /// Following fetches the commit it polled this way, so that what it
+    /// deploys is the commit it recorded.
+    pub async fn fetch_commit(
+        &self,
+        integration: &Integration,
+        access: &Sensitive,
+        repository: &str,
+        commit: &str,
+        path: &str,
+        work: &WorkDir,
+    ) -> Result<Fetched> {
+        if !is_commit_id(commit) {
+            return Err(Error::new(
+                ErrorCode::SourceUnavailable,
+                "the commit to fetch is not a commit id",
+            ));
+        }
+        let commit = commit.to_ascii_lowercase();
         let service = self.service(integration)?;
         let limit = self.settings.source_download;
         let downloaded = work.path().join("download.tar.gz");
@@ -1329,6 +1405,37 @@ fn token_error(service: &str, e: TokenError) -> Error {
 }
 
 /// A full commit id: 40 or 64 hexadecimal digits.
+/// Why a ref was not resolved: a refusal to wait for, or any other error.
+enum ResolveError {
+    Limited {
+        status: u16,
+        retry_after: Option<u64>,
+    },
+    Other(Error),
+}
+
+impl From<Error> for ResolveError {
+    fn from(e: Error) -> Self {
+        ResolveError::Other(e)
+    }
+}
+
+/// The longest wait a `Retry-After` header is taken for: a day. A service
+/// cannot stop the polling of a connection for longer.
+pub const MAX_RETRY_AFTER_SECS: u64 = 24 * 60 * 60;
+
+/// The seconds a `Retry-After` header asks for, if it gives a number of
+/// seconds; at most [`MAX_RETRY_AFTER_SECS`]. A date, or anything else, is
+/// taken as no header.
+pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let text = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let text = text.trim();
+    if text.is_empty() || text.len() > 12 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(text.parse::<u64>().ok()?.min(MAX_RETRY_AFTER_SECS))
+}
+
 pub fn is_commit_id(text: &str) -> bool {
     (text.len() == 40 || text.len() == 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -1336,6 +1443,26 @@ pub fn is_commit_id(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_is_a_number_of_seconds_and_at_most_a_day() {
+        let with = |value: &str| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(
+                reqwest::header::RETRY_AFTER,
+                reqwest::header::HeaderValue::from_str(value).unwrap(),
+            );
+            retry_after(&headers)
+        };
+        assert_eq!(retry_after(&reqwest::header::HeaderMap::new()), None);
+        assert_eq!(with("600"), Some(600));
+        assert_eq!(with(" 0 "), Some(0));
+        assert_eq!(with("999999999"), Some(MAX_RETRY_AFTER_SECS));
+        assert_eq!(with("99999999999999999999"), None);
+        for odd in ["-5", "1.5", "Wed, 21 Oct 2015 07:28:00 GMT", ""] {
+            assert_eq!(with(odd), None, "{odd:?}");
+        }
+    }
 
     #[test]
     fn a_work_directory_goes_with_its_last_holder_and_leftovers_are_swept() {
