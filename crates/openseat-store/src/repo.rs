@@ -106,6 +106,11 @@ pub trait UserRepo: Send + Sync {
     fn user_number(&self, id: UserId) -> impl Future<Output = StoreResult<Option<i64>>> + Send;
     /// All accounts, ordered by name.
     fn list_users(&self) -> impl Future<Output = StoreResult<Vec<User>>> + Send;
+    /// All accounts, ordered by name, each with its number, read in one
+    /// query.
+    fn list_users_numbered(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<(User, Option<i64>)>>> + Send;
     /// Stores `user` if its `revision` is the stored one. Returns the row as
     /// stored, with the next revision.
     fn update_user(&self, user: &User) -> impl Future<Output = StoreResult<User>> + Send;
@@ -300,6 +305,10 @@ pub trait TokenRepo: Send + Sync {
     /// many.
     fn delete_tokens_of_user(&self, user: UserId) -> impl Future<Output = StoreResult<u64>> + Send;
     /// Deletes tokens that expired at or before `now`. Returns how many.
+    /// Whether `hash` is the hash of a token of Posit Connect's form that
+    /// is stored, in any state, or was: revoked, purged after its expiry,
+    /// or deleted with its user.
+    fn connect_key_known(&self, hash: &str) -> impl Future<Output = StoreResult<bool>> + Send;
     fn delete_expired_tokens(&self, now: Millis) -> impl Future<Output = StoreResult<u64>> + Send;
 
     fn login_attempt(

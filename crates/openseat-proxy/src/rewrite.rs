@@ -30,6 +30,10 @@ pub const USER: HeaderName = HeaderName::from_static("x-openseat-user");
 pub const GROUPS: HeaderName = HeaderName::from_static("x-openseat-groups");
 pub const IDENTITY: HeaderName = HeaderName::from_static("x-openseat-identity");
 pub const REQUEST_ID: HeaderName = HeaderName::from_static("x-openseat-request-id");
+/// The header in which a caller may send its Hub token to a space instead
+/// of `Authorization`, so that `Authorization` stays the application's. It
+/// is read by the proxy and never passed on (it begins with `x-openseat-`).
+pub const ALT_AUTH: HeaderName = HeaderName::from_static("x-openseat-auth");
 pub const FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 pub const FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 pub const FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
@@ -106,25 +110,93 @@ pub fn strip_hub_cookies<'a>(values: impl Iterator<Item = &'a [u8]>) -> Option<V
     (!kept.is_empty()).then_some(kept)
 }
 
-/// Whether an `Authorization` value holds, or looks like, a Hub token:
-/// a credential that begins with `ost_` or `osc_` under any scheme or none
-/// (C31), or a `Key` credential of the shape of a token of Posit Connect's
-/// form, 32 letters and digits (§6). The credential is the value after the
-/// scheme, or the whole value when there is no scheme. A value that is not
-/// text is not the Hub's: the Hub never issues one.
+/// The pieces of an `Authorization` value: split on ASCII whitespace and
+/// commas, so that neither a tab after the scheme nor a list of
+/// credentials hides one. A value that is not text has none: the Hub never
+/// issues one.
+fn pieces(value: &[u8]) -> impl Iterator<Item = &str> {
+    std::str::from_utf8(value)
+        .unwrap_or("")
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|piece| !piece.is_empty())
+}
+
+/// Whether an `Authorization` value holds a Hub credential: a piece that
+/// begins with `ost_` or `osc_`, under any scheme or none (C31).
+pub fn has_hub_credential(value: &[u8]) -> bool {
+    pieces(value)
+        .any(|piece| piece.starts_with(TOKEN_PREFIX) || piece.starts_with(CHANGE_TOKEN_PREFIX))
+}
+
+/// The pieces of an `Authorization` value that have the shape of a token of
+/// Posit Connect's form, 32 letters and digits (§6).
+pub fn connect_shaped(value: &[u8]) -> impl Iterator<Item = &str> {
+    pieces(value).filter(|piece| is_connect_token_shape(piece))
+}
+
+/// Whether an `Authorization` value holds, or looks like, a Hub token: a
+/// Hub credential, or a piece of the shape of a Connect key, under any
+/// scheme or none. A 32-letter-and-digit credential of the application's
+/// own under `Basic` or `Bearer` is therefore removed too; a Connect key
+/// reaching application code would be worse. A space can say otherwise
+/// with `X-OpenSeat-Auth` or `[session] pass_authorization`.
 fn is_hub_token(value: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(value) else {
-        return false;
+    has_hub_credential(value) || connect_shaped(value).next().is_some()
+}
+
+/// What `X-OpenSeat-Auth` holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AltAuth<'a> {
+    /// No such header.
+    Absent,
+    /// More than one, or a value that is neither `Bearer <token>` nor a
+    /// bare token.
+    Malformed,
+    /// The token: `Bearer <token>` or the bare value.
+    Token(&'a str),
+}
+
+/// Reads `X-OpenSeat-Auth`, whose name is compared without case.
+pub fn alt_auth(headers: &HeaderMap) -> AltAuth<'_> {
+    let mut values = headers.get_all(ALT_AUTH).iter();
+    let Some(value) = values.next() else {
+        return AltAuth::Absent;
+    };
+    if values.next().is_some() {
+        return AltAuth::Malformed;
+    }
+    let Ok(text) = value.to_str() else {
+        return AltAuth::Malformed;
     };
     let text = text.trim();
-    let (scheme, credential) = match text.split_once(' ') {
-        Some((scheme, rest)) => (Some(scheme), rest.trim()),
-        None => (None, text),
+    let token = match text.split_once(|c: char| c.is_ascii_whitespace()) {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bearer") => rest.trim(),
+        Some(_) => return AltAuth::Malformed,
+        None => text,
     };
-    credential.starts_with(TOKEN_PREFIX)
-        || credential.starts_with(CHANGE_TOKEN_PREFIX)
-        || scheme.is_some_and(|s| s.eq_ignore_ascii_case("key"))
-            && is_connect_token_shape(credential)
+    if token.is_empty()
+        || token.eq_ignore_ascii_case("bearer")
+        || token.contains(|c: char| c.is_ascii_whitespace())
+    {
+        return AltAuth::Malformed;
+    }
+    AltAuth::Token(token)
+}
+
+/// Which `Authorization` headers reach the application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorizationRule {
+    /// All of them are removed when any holds a Hub credential or a piece
+    /// of a Connect key's shape (C31, §6).
+    Hub,
+    /// The caller said `Authorization` is the application's, with a valid
+    /// `X-OpenSeat-Auth`, or the space passes it (`pass_authorization`)
+    /// and no piece is a Connect key the Hub knows: all of them are removed
+    /// only when any holds a Hub credential.
+    Application,
+    /// All of them are removed: under `pass_authorization`, one holds a
+    /// Connect key the Hub knows, or that could not be known.
+    Remove,
 }
 
 /// The token of an `Authorization: Bearer` value.
@@ -224,6 +296,8 @@ pub struct Outgoing<'a> {
     pub websocket: bool,
     /// Seconds since the Unix epoch, for the identity token.
     pub now_s: u64,
+    /// Which `Authorization` headers are passed on.
+    pub authorization: AuthorizationRule,
 }
 
 /// Turns the headers a client sent into the headers an instance receives.
@@ -248,12 +322,14 @@ pub fn request_headers(headers: &mut HeaderMap, out: &Outgoing<'_>) {
     }
 
     // Neither does a Hub token. Any other `Authorization` is the
-    // application's own business.
-    if headers
-        .get_all(AUTHORIZATION)
-        .iter()
-        .any(|value| is_hub_token(value.as_bytes()))
-    {
+    // application's own business. `X-OpenSeat-Auth` went with the
+    // `x-openseat-` headers above.
+    let hub_owned = |value: &HeaderValue| match out.authorization {
+        AuthorizationRule::Hub => is_hub_token(value.as_bytes()),
+        AuthorizationRule::Application => has_hub_credential(value.as_bytes()),
+        AuthorizationRule::Remove => true,
+    };
+    if headers.get_all(AUTHORIZATION).iter().any(hub_owned) {
         headers.remove(AUTHORIZATION);
     }
 

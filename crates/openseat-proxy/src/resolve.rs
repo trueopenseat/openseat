@@ -43,6 +43,10 @@ pub struct SpaceRoute {
     /// Further origins the space accepts state-changing requests and
     /// WebSocket upgrades from, such as `https://tools.example.com`.
     pub allowed_origins: Vec<String>,
+    /// `[session] pass_authorization`: a client's `Authorization` reaches
+    /// the application unless it holds a Hub credential or a Connect key
+    /// the Hub knows.
+    pub pass_authorization: bool,
 }
 
 /// The answer of [`SpaceResolver::resolve`].

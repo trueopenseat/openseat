@@ -95,6 +95,7 @@ where
     concurrency::one_device_code_decided_and_polled_by_many(&open().await).await;
     concurrency::device_codes_started_at_one_moment_stay_within_the_limit(&open().await).await;
     concurrency::version_numbers_are_distinct_and_consecutive(&open().await).await;
+    concurrency::users_created_at_once_get_distinct_numbers(&open().await).await;
     concurrency::no_failed_sign_in_is_lost(&open().await).await;
     concurrency::attempts_at_one_moment_pass_only_while_free(&open().await).await;
     concurrency::every_secret_change_raises_the_revision(&open().await).await;

@@ -478,6 +478,14 @@ The extension acts only through the Hub's own API, with the caller's
 token, and only on a fixed list of its routes. `openseat-hub check`
 prints whether it is on.
 
+Whatever this setting, the proxy removes from a request to a space every
+`Authorization` header that holds, or looks like, a token of the Hub or a
+token for Connect's clients. A space whose application uses
+`Authorization` itself has two ways out, which need no setting here: its
+callers send their Hub token in `X-OpenSeat-Auth`, or the space sets
+`[session] pass_authorization` in its project file
+([content-types.md](./content-types.md#calling-a-space-with-a-token)).
+
 ## `[telemetry]`
 
 | Key | Type | Default | Meaning |

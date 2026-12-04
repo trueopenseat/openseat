@@ -1251,6 +1251,39 @@ async fn an_expired_token_is_refused_as_expired() {
 }
 
 #[tokio::test]
+async fn an_expiry_just_beyond_the_maximum_is_clamped_and_one_further_is_refused() {
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let alice = hub.principal(&alice).await;
+    let new = |expires_at| NewToken {
+        label: "ci".into(),
+        scopes: vec![TokenScope::Read],
+        expires_at: Some(expires_at),
+        user: None,
+    };
+    // `auth.token_max_lifetime` is a year by default. A client whose clock
+    // runs a few minutes ahead asks for a little more.
+    let max = hub.now() + 365 * DAY;
+    for asked in [max, max + 1, max + crate::token::EXPIRY_SLACK] {
+        let issued = hub.auth.create_token(&alice, new(asked)).await.unwrap();
+        assert_eq!(issued.token.expires_at, max, "{asked}");
+    }
+    let err = hub
+        .auth
+        .create_token(&alice, new(max + crate::token::EXPIRY_SLACK + 1))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RequestInvalid);
+    // An earlier expiry is kept as it was asked.
+    let issued = hub
+        .auth
+        .create_token(&alice, new(hub.now() + 10 * DAY))
+        .await
+        .unwrap();
+    assert_eq!(issued.token.expires_at, hub.now() + 10 * DAY);
+}
+
+#[tokio::test]
 async fn a_token_cannot_grant_what_it_or_its_user_lacks() {
     let hub = hub().await;
     let root = hub.user("root", ServerRole::Admin).await;
@@ -4032,4 +4065,31 @@ async fn a_session_knows_when_its_person_signed_in() {
     let fresh = logged_in(&hub, "alice").await;
     let err = fresh.require_recent_session_sign_in(hub.now()).unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
+}
+
+#[tokio::test]
+async fn a_connect_key_is_known_while_stored_and_after_it_is_revoked() {
+    let hub = hub_with(with_connect()).await;
+    hub.user("alice", ServerRole::Publisher).await;
+    let fresh = logged_in(&hub, "alice").await;
+    let issued = hub
+        .auth
+        .create_connect_token(&fresh, connect_new(vec![], None), recent)
+        .await
+        .unwrap();
+    let decider = hub.auth.decider();
+    assert_eq!(decider.connect_key_known(&issued.value).await, Some(true));
+    // Of the shape, but never issued; and not of the shape at all.
+    assert_eq!(
+        decider
+            .connect_key_known("aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09")
+            .await,
+        Some(false)
+    );
+    assert_eq!(decider.connect_key_known("ost_abc").await, Some(false));
+    hub.auth
+        .revoke_token(&fresh, issued.token.id)
+        .await
+        .unwrap();
+    assert_eq!(decider.connect_key_known(&issued.value).await, Some(true));
 }

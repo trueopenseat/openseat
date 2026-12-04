@@ -30,10 +30,20 @@ pub fn role_in(role: ServerRole) -> StoredRole {
 
 /// A user as the API shows it. The password hash never leaves the store.
 pub async fn user_out(app: &App, user: model::User, otp: Option<String>) -> ApiResult<User> {
+    let number = app.store.user_number(user.id).await?;
+    numbered_user_out(app, user, number, otp).await
+}
+
+/// A user as the API shows it, with the number already read.
+async fn numbered_user_out(
+    app: &App,
+    user: model::User,
+    number: Option<i64>,
+    otp: Option<String>,
+) -> ApiResult<User> {
     let groups = app.store.list_groups_of_user(user.id).await?;
     let mut groups: Vec<String> = groups.into_iter().map(|g| g.name).collect();
     groups.sort();
-    let number = app.store.user_number(user.id).await?;
     Ok(User {
         id: user.id,
         number,
@@ -69,25 +79,25 @@ pub async fn list(
     Query(query): Query<UserListQuery>,
 ) -> ApiResult<Response> {
     caller.require_admin()?;
-    let mut users = app.store.list_users().await?;
+    let mut users = app.store.list_users_numbered().await?;
     if let Some(q) = query.q.as_deref().map(str::to_lowercase) {
-        users.retain(|u| {
+        users.retain(|(u, _)| {
             u.name.to_lowercase().contains(&q)
                 || u.email
                     .as_deref()
                     .is_some_and(|e| e.to_lowercase().contains(&q))
         });
     }
-    users.sort_by(|a, b| a.name.cmp(&b.name));
+    users.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
     let page = page(
         users,
-        |u| u.name.clone(),
+        |(u, _)| u.name.clone(),
         query.after.as_deref(),
         query.limit,
     )?;
     let mut items = Vec::with_capacity(page.items.len());
-    for user in page.items {
-        items.push(user_out(&app, user, None).await?);
+    for (user, number) in page.items {
+        items.push(numbered_user_out(&app, user, number, None).await?);
     }
     Ok(ok(&openseat_types::api::Page {
         items,

@@ -340,6 +340,16 @@ pub trait AccessDecider: Send + Sync {
     /// on such an answer.
     fn user_may_open<'a>(&'a self, user: UserId, space_id: SpaceId)
     -> PortFuture<'a, Option<bool>>;
+
+    /// Whether `value`, of the shape of a token of Posit Connect's form, is
+    /// such a token the Hub issued: stored in any state, or revoked,
+    /// expired or deleted with its user. `None` when that cannot be known
+    /// at the moment. Asked only for a space that passes `Authorization`
+    /// to its application. Without an answer of its own, nothing is known.
+    fn connect_key_known<'a>(&'a self, value: &'a str) -> PortFuture<'a, Option<bool>> {
+        let _ = value;
+        Box::pin(async { None })
+    }
 }
 
 /// A space's current output, as the proxy needs it.

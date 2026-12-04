@@ -668,6 +668,38 @@ fn a_key_for_one_space_acts_on_that_space_only() {
     assert_eq!(as_key.status, 200, "{}", as_key.text());
 }
 
+/// A key that is none gets `401` also where the answer is known without
+/// asking the Hub, and a variable without a `value` is refused.
+#[test]
+fn a_key_that_is_none_is_refused_before_any_shortcut() {
+    let w = World::start();
+    let none = "A".repeat(32);
+    for path in [
+        "/__api__/v1/content?name=%01",
+        "/__api__/applications?filter=name:%01",
+    ] {
+        let reply = w.connect("GET", path, &none, "");
+        assert_eq!(reply.status, 401, "{path}: {}", reply.text());
+    }
+    let key = w.key(&w.pat, None);
+    for path in [
+        "/__api__/v1/content?name=%01",
+        "/__api__/applications?filter=name:%01",
+    ] {
+        let reply = w.connect("GET", path, &key, "");
+        assert_eq!(reply.status, 200, "{path}: {}", reply.text());
+    }
+    let item = w.create(&key, r#"{"name": "no-value"}"#);
+    let guid = item["guid"].as_str().unwrap();
+    let reply = w.connect(
+        "PATCH",
+        &format!("/__api__/v1/content/{guid}/environment"),
+        &key,
+        r#"[{"name": "X"}]"#,
+    );
+    assert_eq!(reply.status, 400, "{}", reply.text());
+}
+
 #[test]
 fn variables_become_secrets_and_their_values_never_come_back() {
     let w = World::start();

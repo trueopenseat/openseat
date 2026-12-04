@@ -2176,3 +2176,57 @@ fn each_action_of_b14_refuses_a_sign_in_older_than_15_minutes() {
     let listed = world.api("GET", "/api/v1/spaces/b14/integrations", Some(&old), None);
     assert_eq!(listed.json()[0]["as"], "viewer", "{}", listed.text());
 }
+
+#[test]
+fn a_connect_token_from_the_account_page_needs_a_new_provider_sign_in() {
+    let world = World::start_with("", |issuer, secret| {
+        format!(
+            "{}[extensions.connect]\nenabled = true\n",
+            oidc_provider("corp", issuer, secret)
+        )
+    });
+    world.idp.person(ada());
+    let mut browser = world.browser();
+    // Signed in 16 minutes ago, by the Hub's clock.
+    world.clock.0.fetch_add(-16 * 60_000, Ordering::Relaxed);
+    assert_eq!(browser.sign_in("corp", "sub-ada").status, 303);
+    world.clock.0.fetch_add(16 * 60_000, Ordering::Relaxed);
+
+    let sign_in_again = |browser: &mut Browser| -> String {
+        let reply = browser.get("/auth/account/connect-tokens/new");
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        let text = reply.text();
+        assert!(text.contains("Sign in again at your provider"), "{text}");
+        assert!(browser.jar.has("openseat_flow"));
+        let (_, rest) = text.split_once("<a class=\"choice\" href=\"").unwrap();
+        rest.split_once('"').unwrap().0.replace("&amp;", "&")
+    };
+
+    // The provider is asked to sign the person in again; an answer that
+    // shows an old sign-in makes no session.
+    let address = sign_in_again(&mut browser);
+    world.idp.signed_in_seconds_ago(Some(600));
+    let callback = browser.at_provider(&address, "sub-ada");
+    assert_eq!(world.idp.asked("prompt").as_deref(), Some("login"));
+    assert_eq!(world.idp.asked("max_age").as_deref(), Some("0"));
+    refused(&browser.get(&callback), 403, "auth.forbidden");
+
+    // A sign-in made just now leads back to the form.
+    world.idp.signed_in_seconds_ago(None);
+    let address = sign_in_again(&mut browser);
+    let callback = browser.at_provider(&address, "sub-ada");
+    let reply = browser.get(&callback);
+    assert_eq!(reply.status, 303, "{}", reply.text());
+    assert_eq!(
+        reply.header("location"),
+        Some("/auth/account/connect-tokens/new")
+    );
+    let form = browser.get("/auth/account/connect-tokens/new");
+    assert_eq!(form.status, 200, "{}", form.text());
+    assert!(form.text().contains("name=\"expires\""), "{}", form.text());
+
+    // An ordinary sign-in at the provider does not ask it to sign in again.
+    let mut other = world.browser();
+    assert_eq!(other.sign_in("corp", "sub-ada").status, 303);
+    assert_eq!(world.idp.asked("prompt"), None);
+}

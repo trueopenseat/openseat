@@ -99,6 +99,16 @@ impl UserRepo for SqliteStore {
             .collect()
     }
 
+    async fn list_users_numbered(&self) -> StoreResult<Vec<(User, Option<i64>)>> {
+        sqlx::query("SELECT * FROM users ORDER BY name")
+            .fetch_all(&self.readers)
+            .await
+            .map_err(map_error)?
+            .iter()
+            .map(|row| Ok((user_from(row)?, get(row, "number")?)))
+            .collect()
+    }
+
     async fn update_user(&self, user: &User) -> StoreResult<User> {
         let done = sqlx::query(
             "UPDATE users SET updated_at = ?, revision = revision + 1, name = ?, email = ?,
@@ -614,6 +624,17 @@ impl TokenRepo for SqliteStore {
             &self.writer,
         )
         .await
+    }
+
+    async fn connect_key_known(&self, hash: &str) -> StoreResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM tokens WHERE hash = ?1 AND form = 'connect')
+                 OR EXISTS (SELECT 1 FROM retired_connect_keys WHERE hash = ?1)",
+        )
+        .bind(hash)
+        .fetch_one(&self.readers)
+        .await
+        .map_err(map_error)
     }
 
     async fn delete_expired_tokens(&self, now: Millis) -> StoreResult<u64> {

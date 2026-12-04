@@ -46,6 +46,11 @@ pub(crate) struct Flow {
     pub expires_at: Millis,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reauth: Option<Reauthentication>,
+    /// A sign-in again for an action that needs a recent one: the provider
+    /// was asked with `prompt=login` and `max_age=0`, and its answer must
+    /// show a sign-in made just now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh: bool,
 }
 
 impl Flow {
@@ -69,6 +74,7 @@ impl Flow {
             return_to: return_to.to_owned(),
             expires_at: now + FLOW_LIFE,
             reauth,
+            fresh: false,
         })
     }
 
