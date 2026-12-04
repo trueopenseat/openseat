@@ -185,7 +185,8 @@ heard of twelve failures that hour already.
 Nor does the Hub's limit apply to it, which one busy space could
 otherwise use up for every other: it is sent when the Hub's hour is full,
 and does not count against that hour. The Hub therefore sends at most
-`mail_per_hour` mails an hour and 12 more for each space whose runs fail.
+`mail_per_hour` mails an hour and 12 more for each space whose runs fail
+(24 with the mail below).
 
 The mail to a source owner about a commit that following gave up on is
 treated the same way, with a bound of its own: neither the space's limit

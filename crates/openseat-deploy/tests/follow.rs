@@ -726,18 +726,23 @@ async fn a_slow_fetch_holds_back_no_other_space() {
     f.git
         .point_at(COMMIT_A, Commit::Fails(ErrorCode::SourceUnavailable));
     f.hub.clock.advance(INTERVAL);
-    // The look ends while the fetches wait: every ref is asked for, and
-    // as many fetches start as the Hub allows at once.
+    // The look ends while the fetches wait: as many fetches start as the
+    // Hub allows at once, and the space left out is not even asked for.
+    let asked = f.git.heads_asked();
     let report = f.hub.deployer.tick_follow().await.unwrap();
-    assert_eq!(report.polled, spaces.len());
+    assert_eq!(report.polled, MAX_FETCHES);
     assert_eq!(report.fetching, MAX_FETCHES);
-    assert_eq!(f.git.fetched().len(), MAX_FETCHES);
-    // The space left out is asked again at the next look, not an interval
-    // later; the others are not asked while their fetch is under way.
+    f.hub
+        .until("the fetches to start", || async {
+            f.git.fetched().len() == MAX_FETCHES
+        })
+        .await;
+    // It waits for the next look with room, not an interval; while there
+    // is none, no look asks the Git service about it.
     let again = f.hub.deployer.tick_follow().await.unwrap();
-    assert_eq!(again.polled, 1);
+    assert_eq!(again.polled, 0);
     assert_eq!(again.fetching, 0);
-    assert_eq!(f.git.heads_asked(), spaces.len() + 1);
+    assert_eq!(f.git.heads_asked(), asked + MAX_FETCHES);
 
     f.git.hold_fetches(false);
     let done = f.hub.deployer.follow_work_done().await;

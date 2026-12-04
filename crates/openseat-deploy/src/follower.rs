@@ -260,8 +260,7 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// Waits until no fetch of a followed commit is under way, and
-    /// returns what the fetches did since this was last asked. For tests,
-    /// and for a Hub that stops.
+    /// returns what the fetches did since this was last asked. For tests.
     pub async fn follow_work_done(&self) -> FollowReport {
         let mut working = self.inner.follow_working.subscribe();
         let _ = working.wait_for(|n| *n == 0).await;
@@ -277,9 +276,19 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<()> {
         let store = &self.inner.store;
         let space = source.space_id;
-        if locked(&self.inner.follow_state).working.contains(&space)
-            || self.deployment_in_progress(space).await?
         {
+            let mut state = locked(&self.inner.follow_state);
+            if state.working.contains(&space) {
+                return Ok(());
+            }
+            if state.working.len() >= MAX_FETCHES {
+                // No room for a fetch: the Git service is not asked
+                // either, and the space waits for the next look.
+                state.slots.insert(space, slot_before);
+                return Ok(());
+            }
+        }
+        if self.deployment_in_progress(space).await? {
             return Ok(());
         }
         let wanted = followed(&source);
