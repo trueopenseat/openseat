@@ -1,19 +1,26 @@
 //! Parameters of a job (stage 3d): the declarations a version stores, the
-//! defaults each run gets as the plan states, and the declarations a
-//! foreign bundle carries over from the active version.
+//! defaults each run gets as the plan states, the declarations a foreign
+//! bundle carries over from the active version, and the values given for
+//! one run, with the owner's token they withhold (C27).
 
 mod common;
 
 use common::*;
+use openseat_deploy::RunRequest;
 use openseat_deploy::deployment::DeployFrom;
 use openseat_exec::fake::RunBehaviour;
-use openseat_store::model::{DeploymentState, Space, Version};
-use openseat_store::repo::{DeploymentRepo, SpaceRepo};
+use openseat_store::model::{
+    Attachment, DeploymentState, Integration, ServerRole, Space, User, Version,
+};
+use openseat_store::repo::{DeploymentRepo, IntegrationRepo, RunRepo, SpaceRepo, UserRepo};
 use openseat_types::api::Phase;
+use openseat_types::api::hub_socket::AttachedAs;
+use openseat_types::api::integrations::{IntegrationKind, Template};
 use openseat_types::api::runs::RunState;
+use openseat_types::api::runs::RunTrigger;
 use openseat_types::error::ErrorCode;
 use openseat_types::foreign::{Conversion, ForeignConverter, Lock, ReadFile, Refusal};
-use openseat_types::id::VersionId;
+use openseat_types::id::{IntegrationId, RunId, UserId, VersionId};
 use openseat_types::params::ParamDecls;
 use openseat_types::ports::FileEntry;
 use std::collections::BTreeMap;
@@ -335,4 +342,480 @@ async fn a_foreign_bundle_of_a_type_without_parameters_fails_until_the_cli_clear
         hub.deployer.deployment_error(&ended)
     );
     assert!(hub.active_version(space.id).await.params.is_empty());
+}
+
+// ------------------------------------------------- values for one run
+
+/// [`PARAMS`] and a string without choices.
+fn with_note() -> String {
+    format!("{PARAMS}\n[params.note]\ntype = \"string\"\ndefault = \"none\"\n")
+}
+
+async fn named_user(hub: &Hub, name: &str) -> UserId {
+    let now = hub.now();
+    let user = User {
+        id: UserId::new(),
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        name: name.into(),
+        email: None,
+        role: ServerRole::Publisher,
+        password_hash: Some("x".into()),
+        must_change_password: false,
+        otp_expires_at: None,
+        disabled: false,
+        mail_off: false,
+        email_verified: true,
+    };
+    hub.store.insert_user(&user).await.unwrap();
+    user.id
+}
+
+fn values(json: serde_json::Value) -> RunRequest {
+    RunRequest {
+        params: json.as_object().unwrap().clone(),
+    }
+}
+
+async fn script_with_params(hub: &Hub, more: &str) -> Space {
+    let space = job_space(hub, "nightly", "script-bash").await;
+    let project = job_project(
+        "nightly",
+        "script-bash",
+        &format!("{}\n{more}", with_note()),
+    );
+    hub.deploy(
+        space.id,
+        &[("openseat.toml", &project), ("main.sh", "echo hello\n")],
+    )
+    .await;
+    space
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_gets_the_values_given_and_the_defaults_of_the_rest() {
+    let hub = Hub::new().await;
+    let space = script_with_params(&hub, "").await;
+    let given = values(serde_json::json!({
+        "day": "2026-12-24",
+        "year": "2030",
+        "draft": true,
+        "note": "$(touch x)",
+    }));
+    let run = hub
+        .deployer
+        .request_run_with(space.id, Some(hub.user), &given, RunTrigger::Api)
+        .await
+        .unwrap();
+    assert!(run.params_given);
+    assert_eq!(
+        serde_json::Value::Object(run.params.clone().unwrap()),
+        serde_json::json!({
+            "region": "north", "year": 2030, "rate": 2.0, "draft": true,
+            "day": "2026-12-24", "note": "$(touch x)",
+        })
+    );
+    assert_eq!(hub.store.run(run.id).await.unwrap().unwrap(), run);
+    assert_eq!(ended_run(&hub, run.id).await, RunState::Succeeded);
+    let spec = hub.fake.run_specs().pop().unwrap();
+    assert_eq!(spec.env["OPENSEAT_PARAM_day"], "2026-12-24");
+    assert_eq!(spec.env["OPENSEAT_PARAM_year"], "2030");
+    assert_eq!(spec.env["OPENSEAT_PARAM_draft"], "true");
+    assert_eq!(spec.env["OPENSEAT_PARAM_note"], "$(touch x)");
+    assert_eq!(spec.env["OPENSEAT_PARAM_region"], "north");
+    assert_eq!(spec.env["OPENSEAT_PARAM_rate"], "2");
+    assert_eq!(spec.env["OPENSEAT_VARIANT"], "");
+    assert_eq!(spec.command, ["/bin/bash", "./main.sh"]);
+    // The owner's own values: the run keeps its state.
+    assert!(spec.state.is_some());
+
+    // The event names what was given, never a value.
+    let queued = hub.events.last("run.queued").unwrap();
+    let mut names: Vec<_> = queued.detail["params"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["day", "draft", "note", "year"]);
+    let events = serde_json::to_string(&hub.events.all()).unwrap();
+    for value in ["2026-12-24", "2030", "touch"] {
+        assert!(!events.contains(value), "{value} in {events}");
+    }
+
+    // A run without values records the defaults and is not marked.
+    let plain = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    assert!(!plain.params_given);
+    assert_eq!(plain.params.as_ref().unwrap()["year"], 2026);
+    assert!(
+        hub.events
+            .last("run.queued")
+            .unwrap()
+            .detail
+            .get("params")
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn values_that_do_not_fit_are_refused_and_never_repeated() {
+    let hub = Hub::new().await;
+    let space = script_with_params(&hub, "").await;
+    let long = "v".repeat(1025);
+    let cases = [
+        serde_json::json!({ "hidden_name": "x" }),
+        serde_json::json!({ "year": "abc-hidden" }),
+        serde_json::json!({ "region": "west-hidden" }),
+        serde_json::json!({ "note": long }),
+        serde_json::json!({ "note": "line\nhidden" }),
+        serde_json::json!({ "day": "2026-02-30" }),
+        serde_json::json!({ "year": 3000000000_i64 }),
+        serde_json::json!({ "rate": "NaN" }),
+    ];
+    for case in cases {
+        let error = hub
+            .deployer
+            .request_run_with(
+                space.id,
+                Some(hub.user),
+                &values(case.clone()),
+                RunTrigger::Api,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ParamsInvalid, "{case}");
+        for (_, value) in case.as_object().unwrap() {
+            let text = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            if text != "x" {
+                assert!(!error.message.contains(&text), "{}", error.message);
+            }
+        }
+        assert!(!error.message.contains("hidden-") && !error.message.contains("hidden\n"));
+    }
+    assert!(
+        hub.store
+            .list_runs(space.id, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A space that declares no parameters.
+    let plain = job_space(&hub, "plain", "script-bash").await;
+    let project = job_project("plain", "script-bash", "");
+    hub.deploy(
+        plain.id,
+        &[("openseat.toml", &project), ("main.sh", "echo hello\n")],
+    )
+    .await;
+    let error = hub
+        .deployer
+        .request_run_with(
+            plain.id,
+            Some(hub.user),
+            &values(serde_json::json!({ "day": "2026-11-28" })),
+            RunTrigger::Api,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ParamsInvalid);
+    // Empty values are no values.
+    let run = hub
+        .deployer
+        .request_run_with(
+            plain.id,
+            Some(hub.user),
+            &values(serde_json::json!({})),
+            RunTrigger::Api,
+        )
+        .await
+        .unwrap();
+    assert!(!run.params_given);
+    assert_eq!(run.params, None);
+
+    // A document takes other values through a variant.
+    let report = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", PARAMS);
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("report.html", "<p>one</p>")]));
+    hub.deploy(
+        report.id,
+        &[("openseat.toml", &project), ("report.qmd", "# One\n")],
+    )
+    .await;
+    let error = hub
+        .deployer
+        .request_run_with(
+            report.id,
+            Some(hub.user),
+            &values(serde_json::json!({ "region": "south" })),
+            RunTrigger::Api,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ParamsUseVariant);
+    assert_eq!(error.code.http_status(), Some(409));
+}
+
+async fn attach_as_owner(hub: &Hub, space: &Space) {
+    let now = hub.now();
+    let integration = Integration {
+        id: IntegrationId::new(),
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        name: "gh".into(),
+        display_name: "GitHub".into(),
+        template: Template::Github,
+        kind: IntegrationKind::User,
+        base_url: None,
+        endpoints: None,
+        client_id: "client".into(),
+        client_secret_key_id: "1".into(),
+        client_secret_ciphertext: vec![1, 2, 3],
+        scopes: vec!["repo".into()],
+    };
+    hub.store.insert_integration(&integration).await.unwrap();
+    hub.store
+        .put_attachment(&Attachment {
+            space_id: space.id,
+            integration_id: integration.id,
+            attached_as: AttachedAs::Owner,
+            attached_by: space.owner_id,
+            attached_at: now,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_an_owners_integration_only_the_owner_gives_values() {
+    let hub = Hub::new().await;
+    let space = script_with_params(&hub, "").await;
+    attach_as_owner(&hub, &space).await;
+    let bob = named_user(&hub, "bob").await;
+    let given = values(serde_json::json!({ "year": 2031 }));
+    let error = hub
+        .deployer
+        .request_run_with(space.id, Some(bob), &given, RunTrigger::Api)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ParamsOwnerOnly);
+    assert_eq!(error.code.http_status(), Some(403));
+    assert!(!error.message.contains("2031"));
+    // Without values the collaborator may still start a run.
+    let plain = hub.deployer.request_run(space.id, Some(bob)).await.unwrap();
+    assert_eq!(ended_run(&hub, plain.id).await, RunState::Succeeded);
+    let owners = hub
+        .deployer
+        .request_run_with(space.id, Some(hub.user), &given, RunTrigger::Api)
+        .await
+        .unwrap();
+    assert!(owners.params_given);
+    assert_eq!(ended_run(&hub, owners.id).await, RunState::Succeeded);
+    assert!(hub.fake.run_specs().pop().unwrap().state.is_some());
+}
+
+/// The spec the fake backend was asked to start for `run`.
+fn spec_of(hub: &Hub, run: RunId) -> openseat_types::spec::RunSpec {
+    hub.fake
+        .run_specs()
+        .into_iter()
+        .find(|s| s.env.get("OPENSEAT_RUN").map(String::as_str) == Some(&run.to_string()))
+        .unwrap_or_else(|| panic!("run {run} was not started"))
+}
+
+/// C27: values given by a collaborator, queued before any integration was
+/// attached, withhold the owner's token from the run and from its retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_collaborators_values_withhold_the_owners_token_and_so_do_their_retries() {
+    let hub = Hub::new().await;
+    let space = script_with_params(&hub, "[job]\nretries = 1\n").await;
+    let bob = named_user(&hub, "bob").await;
+    let given = values(serde_json::json!({ "note": "target-of-bob" }));
+    hub.fake.set_run_behaviour(RunBehaviour::fails(3));
+    let first = hub
+        .deployer
+        .request_run_with(space.id, Some(bob), &given, RunTrigger::Api)
+        .await
+        .unwrap();
+    assert!(first.params_given);
+    // The owner attaches an integration meanwhile: the request was not
+    // refused, the start withholds.
+    attach_as_owner(&hub, &space).await;
+    assert_eq!(ended_run(&hub, first.id).await, RunState::Failed);
+    let spec = spec_of(&hub, first.id);
+    assert_eq!(spec.state, None);
+    assert_eq!(spec.env["OPENSEAT_PARAM_note"], "target-of-bob");
+
+    // The retry is a copy: values, version, requester and the mark.
+    let runs = hub.store.list_runs(space.id, None, 10).await.unwrap();
+    let retry = runs
+        .iter()
+        .find(|r| r.retry_of == Some(first.id))
+        .expect("a retry")
+        .clone();
+    assert_eq!(retry.trigger, RunTrigger::Retry);
+    assert_eq!(retry.params, first.params);
+    assert_eq!(retry.version_id, first.version_id);
+    assert_eq!(retry.requested_by, Some(bob));
+    assert!(retry.params_given);
+    hub.clock.advance(Duration::from_secs(31));
+    assert_eq!(ended_run(&hub, retry.id).await, RunState::Failed);
+    let spec = spec_of(&hub, retry.id);
+    assert_eq!(spec.state, None);
+    assert_eq!(spec.env["OPENSEAT_PARAM_note"], "target-of-bob");
+
+    // A collaborator's run without values, and the owner's with values,
+    // keep their state.
+    hub.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    let plain = hub.deployer.request_run(space.id, Some(bob)).await.unwrap();
+    assert_eq!(ended_run(&hub, plain.id).await, RunState::Succeeded);
+    assert!(spec_of(&hub, plain.id).state.is_some());
+    let owners = hub
+        .deployer
+        .request_run_with(space.id, Some(hub.user), &given, RunTrigger::Api)
+        .await
+        .unwrap();
+    assert_eq!(ended_run(&hub, owners.id).await, RunState::Succeeded);
+    assert!(spec_of(&hub, owners.id).state.is_some());
+}
+
+/// Converts an archive to a `quarto` bundle of its other files.
+struct ToQuarto;
+
+impl ForeignConverter for ToQuarto {
+    fn format(&self) -> &str {
+        "quarto-test"
+    }
+
+    fn describe(&self, files: &[FileEntry], _read: ReadFile<'_>) -> Result<Conversion, Refusal> {
+        Ok(Conversion {
+            content_type: "quarto".into(),
+            type_settings: BTreeMap::new(),
+            interpreter: None,
+            add_files: Vec::new(),
+            keep_files: files
+                .iter()
+                .map(|f| f.path.clone())
+                .filter(|p| p != "manifest.json")
+                .collect(),
+            lock: Lock::None,
+            notes: Vec::new(),
+        })
+    }
+}
+
+/// A foreign bundle of a type that takes parameters keeps every refusal of
+/// its own: only the refusal that a type takes none gets the cure of a
+/// deployment without `[params]`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_bundles_other_refusals_of_parameters_pass_unchanged() {
+    let hub = Hub::new().await;
+    hub.deployer.add_converter(Arc::new(ToQuarto));
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", PARAMS);
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("report.html", "<p>one</p>")]));
+    hub.deploy(
+        space.id,
+        &[("openseat.toml", &project), ("report.qmd", "# One\n")],
+    )
+    .await;
+    assert_eq!(hub.active_version(space.id).await.params.len(), 5);
+    let files = [
+        ("manifest.json", "{\"version\": 1}"),
+        ("report.qmd", "# Two\n"),
+        ("_freeze/report/execute-results/html.json", "{}"),
+    ];
+    let held = hub
+        .deployer
+        .hold_archive(space.id, "quarto-test", &archive(&files), hub.user)
+        .await
+        .unwrap();
+    let begun = hub
+        .deployer
+        .create_deployment_of(
+            space.id,
+            DeployFrom::Foreign(held.id),
+            hub.user,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let ended = hub.finish(begun.id).await;
+    let error = hub
+        .assert_failed(&ended, ErrorCode::ParamsInvalid, Phase::Plan)
+        .await;
+    assert!(error.message.contains("_freeze"), "{}", error.message);
+    assert!(
+        !error.message.contains("without `[params]`"),
+        "{}",
+        error.message
+    );
+}
+
+/// A directory named as the file of values, even an empty one, is refused
+/// at planning: the type sees files only, and the file could not be
+/// written into the run's copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_directory_named_as_the_file_of_values_is_refused_at_planning() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    let hub = Hub::new().await;
+    let space = job_space(&hub, "report", "quarto").await;
+    let project = job_project("report", "quarto", PARAMS);
+    let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    for (path, text) in [
+        ("openseat.toml", project.as_str()),
+        ("report.qmd", "# One\n"),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(text.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, path, text.as_bytes())
+            .unwrap();
+    }
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Directory);
+    header.set_size(0);
+    header.set_mode(0o755);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, ".openseat-params.json/", std::io::empty())
+        .unwrap();
+    let bytes = builder.into_inner().unwrap().finish().unwrap();
+    let bundle = hub
+        .deployer
+        .bundles()
+        .store_archive(space.id, &bytes, hub.now())
+        .await
+        .unwrap()
+        .bundle
+        .id;
+    let begun = hub
+        .deployer
+        .create_deployment(space.id, bundle, hub.user, false)
+        .await
+        .unwrap();
+    let ended = hub.finish(begun.id).await;
+    let error = hub
+        .assert_failed(&ended, ErrorCode::ParamsInvalid, Phase::Plan)
+        .await;
+    assert!(
+        error.message.contains(".openseat-params.json"),
+        "{}",
+        error.message
+    );
 }

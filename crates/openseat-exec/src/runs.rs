@@ -68,11 +68,17 @@ fn write_params(work: &Path, values: &str) -> io::Result<()> {
     use rustix::fs::{Mode, OFlags};
     use std::io::Write;
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rustix::fs::open(
-        work.join(openseat_types::params::FILE_NAME),
-        flags,
-        Mode::from_raw_mode(0o600),
-    )?;
+    let name = openseat_types::params::FILE_NAME;
+    let fd = rustix::fs::open(work.join(name), flags, Mode::from_raw_mode(0o600)).map_err(|e| {
+        if e == rustix::io::Errno::EXIST {
+            io::Error::other(format!(
+                "the bundle has an entry `{name}` at its top, where the Hub writes the values \
+                 of the parameters; rename or remove it and deploy again"
+            ))
+        } else {
+            io::Error::from(e)
+        }
+    })?;
     let mut file = std::fs::File::from(fd);
     file.write_all(values.as_bytes())?;
     file.sync_all()
@@ -440,6 +446,26 @@ mod tests {
             std::fs::write(&record, &says_nothing).unwrap();
             assert_eq!(started_instance(&layout, run), None, "{says_nothing:?}");
         }
+    }
+
+    #[test]
+    fn a_directory_in_the_way_of_the_values_is_named_and_not_entered() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(work.join(openseat_types::params::FILE_NAME)).unwrap();
+        let error = write_params(&work, "{}").unwrap_err().to_string();
+        assert!(
+            error.contains("rename or remove it") && error.contains(".openseat-params.json"),
+            "{error}"
+        );
+        // A fresh copy takes the file.
+        let fresh = dir.path().join("fresh");
+        std::fs::create_dir_all(&fresh).unwrap();
+        write_params(&fresh, "{}\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(fresh.join(openseat_types::params::FILE_NAME)).unwrap(),
+            "{}\n"
+        );
     }
 
     /// A tree outside the one that is removed: a read-only directory

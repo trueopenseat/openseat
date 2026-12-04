@@ -182,6 +182,8 @@ codes! {
     ConnectDisabled => "connect.disabled", Some(409), Operator;
     // Stage 3d, parameters of a job.
     ParamsInvalid => "params.invalid", Some(400), Caller;
+    ParamsOwnerOnly => "params.owner_only", Some(403), Caller;
+    ParamsUseVariant => "params.use_variant", Some(409), Caller;
     // Stage 3c, host accounts.
     AuthAccountMismatch => "auth.account_mismatch", Some(403), Operator;
 }
@@ -266,7 +268,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 112);
+        assert_eq!(seen.len(), 114);
     }
 
     #[test]

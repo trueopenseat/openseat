@@ -7,3 +7,4 @@ for name in region year rate draft day; do
   variable="OPENSEAT_PARAM_$name"
   echo "param $name=${!variable-unset} (string)"
 done
+echo "variant=[${OPENSEAT_VARIANT-unset}]"

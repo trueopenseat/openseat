@@ -1,8 +1,10 @@
-//! Parameters for real (stage 3d, G-1 at deployment): the fixtures of the
+//! Parameters for real (stage 3d, G-1 and G-3): the fixtures of the
 //! repository's `tests/fixtures` deployed with one parameter of each type,
 //! with the `openseat-hub` binary, the `process` backend and the CLI. Each
-//! run gets the defaults of `[params]`; each page and script prints every
-//! value with its type.
+//! run gets the defaults of `[params]`, or the values given for it; each
+//! page and script prints every value with its type. A run with values
+//! given by a collaborator never gets the owner's token (C27), against the
+//! stand-ins of `common/standin.rs`.
 //!
 //! The tests need the tools `e2e_jobs.rs` needs, found the same way:
 //!
@@ -17,11 +19,16 @@
 //!     network that reaches the package index.
 
 mod common;
+#[path = "common/standin.rs"]
+mod standin;
+#[path = "common/world.rs"]
+mod world;
 
 use common::{ADMIN_PASSWORD, Hub, Ran, hub_binary};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 const QUARTO_VARIABLE: &str = "OPENSEAT_TEST_QUARTO";
 const PANDOC_VARIABLE: &str = "OPENSEAT_TEST_PANDOC";
@@ -389,4 +396,370 @@ fn a_quarto_document_with_python_is_rendered_with_the_defaults() {
     let text = text.replace("draft=False (bool)", "draft=false (bool)");
     assert_defaults(&text, ["str", "int", "float", "bool", "str"]);
     rendered_once(&hub, space);
+}
+
+// ------------------------------------------------- values for one run
+
+#[test]
+fn a_script_run_gets_the_values_given_and_the_defaults_of_the_rest() {
+    let hub = started(Hub::new());
+    let space = "script-params";
+    let dir = project(&hub, "script-params", space, "script-bash");
+    deploy(&hub, &dir);
+    let ran = admin(
+        &hub,
+        Some(&dir),
+        &[
+            "run",
+            "--param",
+            "day=2026-12-24",
+            "--param",
+            "year=2030",
+            "--follow",
+        ],
+    )
+    .ok();
+    for line in [
+        "param region=south (string)",
+        "param year=2030 (string)",
+        "param rate=2.5 (string)",
+        "param draft=false (string)",
+        "param day=2026-12-24 (string)",
+        "variant=[]",
+    ] {
+        assert!(ran.stdout.contains(line), "no `{line}` in:\n{}", ran.all());
+    }
+
+    // The run's record holds the complete values.
+    let token = hub.token("admin");
+    let runs: Value = hub
+        .api(
+            "GET",
+            &format!("/api/v1/spaces/{space}/runs"),
+            Some(&token),
+            None,
+        )
+        .json();
+    assert_eq!(
+        runs["items"][0]["params"],
+        serde_json::json!({
+            "region": "south", "year": 2030, "rate": 2.5, "draft": false,
+            "day": "2026-12-24",
+        })
+    );
+
+    // The declarations, through the CLI and the API.
+    let listed = admin(&hub, Some(&dir), &["params"]).ok();
+    let region = listed
+        .stdout
+        .lines()
+        .find(|l| l.starts_with("region"))
+        .unwrap_or_else(|| panic!("{}", listed.all()));
+    assert!(
+        region.contains("string") && region.contains("south") && region.contains("north, south"),
+        "{region}"
+    );
+    let reply = hub.api(
+        "GET",
+        &format!("/api/v1/spaces/{space}/params"),
+        Some(&token),
+        None,
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let declared: Value = reply.json();
+    assert_eq!(
+        declared["region"],
+        serde_json::json!({ "type": "string", "default": "south", "choices": ["north", "south"] })
+    );
+    assert_eq!(declared["day"]["default"], "2026-11-28");
+    assert_eq!(declared.as_object().unwrap().len(), 5);
+
+    // Refusals name the parameter, never the value.
+    for (body, code) in [
+        (r#"{"params":{"nope":"1"}}"#, "params.invalid"),
+        (r#"{"params":{"year":"abc-hidden"}}"#, "params.invalid"),
+        (r#"{"params":{"region":"west-hidden"}}"#, "params.invalid"),
+        (r#"{"params":{"day":"line\nhidden"}}"#, "params.invalid"),
+        (r#"{"params":"all-hidden"}"#, "request.invalid"),
+    ] {
+        let reply = hub.api(
+            "POST",
+            &format!("/api/v1/spaces/{space}/runs"),
+            Some(&token),
+            Some(body),
+        );
+        assert_eq!(reply.status, 400, "{body}: {}", reply.text());
+        let answer: Value = reply.json();
+        assert_eq!(answer["code"], code, "{body}");
+        assert!(!reply.text().contains("hidden"), "{}", reply.text());
+    }
+    // Nor do the space's events hold a value.
+    let events = admin(&hub, None, &["events", "--space", space, "--json"]).ok();
+    assert!(events.stdout.contains("run.queued"), "{}", events.all());
+    assert!(!events.all().contains("2026-12-24"), "{}", events.all());
+}
+
+/// Values that would be code, an option or a path somewhere arrive as
+/// exactly these strings, and nothing evaluates them. No process of the
+/// run, nor any above it, has a value in its command line.
+#[test]
+fn hostile_values_arrive_as_text_and_never_in_a_command_line() {
+    let hub = started(Hub::new());
+    let space = "hostile-params";
+    let dir = hub.dir.path().join("projects").join(space);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("main.sh"),
+        r#"#!/bin/bash
+set -u
+for n in 0 1 2 3 4 5 6 7 8 9; do
+  v="OPENSEAT_PARAM_h$n"
+  printf 'value h%s=[%s]\n' "$n" "${!v}"
+done
+# The command lines of this process and of every process above it.
+seen=""
+pid=$$
+while [ "$pid" -gt 1 ] && [ -r "/proc/$pid/cmdline" ]; do
+  seen="$seen $(tr '\0' ' ' < "/proc/$pid/cmdline")"
+  pid=$(sed 's/.*) //' "/proc/$pid/stat" | cut -d' ' -f2)
+done
+case "$seen" in
+  *hostile-marker*) echo "CMDLINE has a value" ;;
+  *) echo "CMDLINE clean" ;;
+esac
+"#,
+    )
+    .unwrap();
+    let ran = admin(&hub, Some(&dir), &["init"]).ok();
+    let mut text = std::fs::read_to_string(dir.join("openseat.toml"))
+        .unwrap_or_else(|_| panic!("{}", ran.all()));
+    for n in 0..10 {
+        text.push_str(&format!(
+            "\n[params.h{n}]\ntype = \"string\"\ndefault = \"none\"\n"
+        ));
+    }
+    std::fs::write(dir.join("openseat.toml"), text).unwrap();
+    deploy(&hub, &dir);
+    let marker = hub.dir.path().join("hostile-marker");
+    let marker = marker.to_str().unwrap();
+    let values = [
+        format!("\"; touch {marker}; \""),
+        "--output-dir=/etc".to_owned(),
+        "../../secret".to_owned(),
+        "---".to_owned(),
+        "!!python/object:os.system".to_owned(),
+        format!("!expr file.create(\"{marker}\")"),
+        format!("`r file.create(\"{marker}\")`"),
+        "'''".to_owned(),
+        format!("$(touch {marker})"),
+        "{a: b}".to_owned(),
+    ];
+    let mut args = vec!["run".to_owned()];
+    for (n, value) in values.iter().enumerate() {
+        args.push("--param".to_owned());
+        args.push(format!("h{n}={value}"));
+    }
+    args.push("--follow".to_owned());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let ran = admin(&hub, Some(&dir), &args).ok();
+    for (n, value) in values.iter().enumerate() {
+        let line = format!("value h{n}=[{value}]");
+        assert!(
+            ran.stdout.lines().any(|l| l == line),
+            "no `{line}` in:\n{}",
+            ran.all()
+        );
+    }
+    assert!(ran.stdout.contains("CMDLINE clean"), "{}", ran.all());
+    assert!(!Path::new(marker).exists(), "a value was evaluated");
+}
+
+/// The script of the G-3 test: it waits for a file `go` in the space's
+/// data directory, then asks for the owner's token, and fails when its
+/// `target` is `fail`.
+const GATED_PY: &str = r#"import http.client, json, os, socket, sys, time
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path, timeout=30):
+        super().__init__("hub", timeout=timeout)
+        self.unix_path = path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self.unix_path)
+        self.sock = sock
+
+
+data = os.environ["OPENSEAT_DATA_DIR"]
+target = os.environ.get("OPENSEAT_PARAM_target", "unset")
+print("WAITING", data, flush=True)
+for _ in range(1500):
+    if os.path.exists(os.path.join(data, "go")):
+        break
+    time.sleep(0.2)
+connection = UnixHTTPConnection(os.environ["OPENSEAT_HUB_SOCKET"])
+connection.request("POST", "/v1/integrations/gh/token", body=b"{}",
+                   headers={"Content-Type": "application/json"})
+answer = connection.getresponse()
+body = json.loads(answer.read() or b"null")
+if answer.status == 200:
+    print("OWNER-TOKEN ok", body["account"], flush=True)
+else:
+    print("OWNER-TOKEN refused", answer.status, body["code"], flush=True)
+sys.exit(3 if target == "fail" else 0)
+"#;
+
+/// G-3, C27: a collaborator queues a run with values on a space with no
+/// integration; the owner then attaches one as `owner`, which approves
+/// the space's state. The run's request for the owner's token is refused,
+/// and so is its retry's. The owner's own run with values gets the token.
+///
+/// Needs uv, Python at `/usr/local/bin/python3` and a network that reaches
+/// the package index, as `e2e_hub_socket.rs`.
+#[test]
+fn a_run_with_a_collaborators_values_never_gets_the_owners_token() {
+    use world::*;
+    let w = start("");
+    create_integrations(&w);
+    let space = "gated";
+    let dir = common::project(&w.hub, "hub-socket-job", space);
+    std::fs::write(dir.join("main.py"), GATED_PY).unwrap();
+    w.hub.cli("alice", Some(&dir), &["init"], None).ok();
+    let file = dir.join("openseat.toml");
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    text.push_str(
+        "\n[job]\nretries = 1\n\n[params.target]\ntype = \"string\"\ndefault = \"none\"\n",
+    );
+    std::fs::write(&file, text).unwrap();
+    let deployed = w.hub.cli("alice", Some(&dir), &["deploy"], None);
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
+    w.cli(
+        "alice",
+        &[
+            "access",
+            "grant",
+            "--user",
+            "bob",
+            "--role",
+            "collaborator",
+            "--space",
+            space,
+        ],
+        None,
+    )
+    .ok();
+
+    // Bob's run with values, while no integration is attached.
+    let bob = w.hub.token("bob");
+    let started = w.api(
+        "POST",
+        "/api/v1/spaces/gated/runs",
+        &bob,
+        Some(r#"{"params":{"target":"fail"}}"#),
+    );
+    assert_eq!(started.status, 202, "{}", started.text());
+    let first = started.json()["id"].as_str().unwrap().to_owned();
+    assert_eq!(started.json()["params"]["target"], "fail");
+    let log_of = |id: &str| {
+        w.api("GET", &format!("/api/v1/runs/{id}/log"), &bob, None)
+            .text()
+    };
+    let data = w
+        .hub
+        .wait_for("the run to wait", Duration::from_secs(120), || {
+            log_of(&first).lines().find_map(|l| {
+                l.split("WAITING ").nth(1).map(|rest| {
+                    let end = rest.find(['"', '\\']).unwrap_or(rest.len());
+                    PathBuf::from(&rest[..end])
+                })
+            })
+        });
+
+    // The owner connects, and attaches as `owner`, which approves the
+    // space's state.
+    let mut alice_hub = w.hub.browser_sign_in("alice", ALICE_PASSWORD);
+    w.si.with(|s| {
+        s.account = standin::Account {
+            id: "1001".into(),
+            name: "octo-alice".into(),
+        };
+        s.granted = Some("repo read:user".into());
+    });
+    let confirm = w.connect(&mut alice_hub, "gh");
+    assert_eq!(confirm.status, 200, "{}", confirm.text());
+    let done = w.page("POST", "/auth/integrations/gh/confirm", &alice_hub, None);
+    assert_eq!(done.status, 303, "{}", done.text());
+    w.cli(
+        "alice",
+        &[
+            "integrations",
+            "attach",
+            space,
+            "gh",
+            "--as",
+            "owner",
+            "--yes",
+        ],
+        None,
+    )
+    .ok();
+    let alice = w.hub.token("alice");
+    let shown = w.api("GET", "/api/v1/spaces/gated", &alice, None).json();
+    assert_eq!(shown["owner_approval"]["approved"], true, "{shown}");
+
+    // From now on, values from bob are refused at once.
+    let refused = w.api(
+        "POST",
+        "/api/v1/spaces/gated/runs",
+        &bob,
+        Some(r#"{"params":{"target":"other"}}"#),
+    );
+    assert_eq!(refused.status, 403, "{}", refused.text());
+    assert_eq!(code(&refused), "params.owner_only");
+
+    // The queued run asks, and is refused; so is its retry.
+    std::fs::write(data.join("go"), "").unwrap();
+    let needed = "OWNER-TOKEN refused 409 integration.owner_approval_needed";
+    let wait_end = |id: &str| -> Value {
+        w.hub
+            .wait_for("the run to end", Duration::from_secs(180), || {
+                let run = w
+                    .api("GET", &format!("/api/v1/runs/{id}"), &bob, None)
+                    .json();
+                (run["state"] == "failed" || run["state"] == "succeeded").then_some(run)
+            })
+    };
+    let ended = wait_end(&first);
+    assert_eq!(ended["state"], "failed", "{ended}");
+    assert!(log_of(&first).contains(needed), "{}", log_of(&first));
+    let retry = w.hub.wait_for("the retry", Duration::from_secs(60), || {
+        let runs = w.api("GET", "/api/v1/spaces/gated/runs", &bob, None).json();
+        runs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["retry_of"] == first.as_str())
+            .cloned()
+    });
+    assert_eq!(retry["params"]["target"], "fail");
+    assert_eq!(retry["version"], ended["version"]);
+    assert_eq!(retry["requested_by"], "bob");
+    let retry = retry["id"].as_str().unwrap().to_owned();
+    let ended = wait_end(&retry);
+    assert_eq!(ended["state"], "failed", "{ended}");
+    assert!(log_of(&retry).contains(needed), "{}", log_of(&retry));
+
+    // The owner's run with values gets the token.
+    let ran = w.cli(
+        "alice",
+        &["run", space, "--param", "target=ok", "--follow"],
+        None,
+    );
+    assert!(
+        ran.stdout.contains("OWNER-TOKEN ok octo-alice"),
+        "{}",
+        ran.all()
+    );
 }

@@ -187,8 +187,8 @@ async fn every_route_of_the_api_is_mounted() {
     // of addresses, the two of operator content types, and the eleven of
     // integrations and sources, the five of schedules, the four of
     // mail, and the three of stage 3b: the secrets batch, foreign bundles
-    // and interpreters.
-    assert_eq!(ROUTES.len(), 83);
+    // and interpreters, and the parameters of stage 3d.
+    assert_eq!(ROUTES.len(), 84);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];

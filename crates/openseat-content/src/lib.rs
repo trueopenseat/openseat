@@ -52,7 +52,7 @@ pub use operator::{
 pub use outside::{Outside, OutsideAnswer, OutsideCall, OutsideWork, answer as answer_outside};
 pub use registry::{
     BuiltinOptions, DefinitionSource, Detection, FAIL_CODES, Match, Origin, Platform, Registry,
-    Skipped, SpaceInfo, TypeInfo,
+    Skipped, SpaceInfo, TypeInfo, is_takes_no_params,
 };
 
 /// The language of the environment a launch script is written into.

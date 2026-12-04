@@ -23,10 +23,12 @@ use openseat_store::model::{
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::LogStream;
+use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::spaces::SpaceState;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{DeploymentId, InstanceId, OutputId, RunId, SpaceId, UserId};
+use openseat_types::params::ParamValues;
 use openseat_types::plan::JobPlan;
 use openseat_types::settings::{
     Concurrency, EffectiveSettings, SettingsFor, SpaceSettings, resolve_for,
@@ -250,6 +252,24 @@ fn not_a_job(space: &Space) -> Error {
     )
 }
 
+/// Values of parameters by name, as a request gives them.
+pub type Values = serde_json::Map<String, serde_json::Value>;
+
+/// What a request for a run gives beside the space (stage 3d).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunRequest {
+    /// Values for some of the space's parameters. Empty: the defaults.
+    pub params: Values,
+}
+
+/// The object of a run's complete values.
+fn object(json: serde_json::Value) -> Values {
+    match json {
+        serde_json::Value::Object(map) => map,
+        _ => Values::new(),
+    }
+}
+
 fn no_run(id: RunId) -> Error {
     Error::new(
         ErrorCode::RequestNotFound,
@@ -387,6 +407,10 @@ impl<S: Store + 'static> Deployer<S> {
             time_limit: None,
             node_id: self.inner.config.node_id.clone(),
             scheduled_for: None,
+            // The defaults; a request that gives values replaces them.
+            params: (!version.params.is_empty())
+                .then(|| object(version.params.defaults().to_json_value())),
+            params_given: false,
         }
     }
 
@@ -410,7 +434,25 @@ impl<S: Store + 'static> Deployer<S> {
         user: Option<UserId>,
         trigger: RunTrigger,
     ) -> Result<Run> {
-        self.enqueue_run(space_id, user, trigger, None)
+        self.request_run_with(space_id, user, &RunRequest::default(), trigger)
+            .await
+    }
+
+    /// As [`Self::request_run_by`], with what the request gives (stage 3d).
+    ///
+    /// Errors beside those of [`Self::request_run`]: `params.use_variant`
+    /// for values on a type whose runs publish output; `params.owner_only`
+    /// for values from anyone but the owner on a space with an integration
+    /// attached as `owner` (C10); `params.invalid` for values the active
+    /// version does not admit. No message repeats a value.
+    pub async fn request_run_with(
+        &self,
+        space_id: SpaceId,
+        user: Option<UserId>,
+        request: &RunRequest,
+        trigger: RunTrigger,
+    ) -> Result<Run> {
+        self.enqueue_run_with(space_id, user, trigger, None, &request.params)
             .await?
             .ok_or_else(|| internal("a requested run was not stored"))
     }
@@ -429,6 +471,19 @@ impl<S: Store + 'static> Deployer<S> {
         user: Option<UserId>,
         trigger: RunTrigger,
         firing: Option<&Firing>,
+    ) -> Result<Option<Run>> {
+        self.enqueue_run_with(space_id, user, trigger, firing, &Values::new())
+            .await
+    }
+
+    /// As [`Self::enqueue_run`], with the values a request gave.
+    async fn enqueue_run_with(
+        &self,
+        space_id: SpaceId,
+        user: Option<UserId>,
+        trigger: RunTrigger,
+        firing: Option<&Firing>,
+        given: &Values,
     ) -> Result<Option<Run>> {
         let inner = &self.inner;
         let space = self.space(space_id).await?;
@@ -454,6 +509,7 @@ impl<S: Store + 'static> Deployer<S> {
             .cloned()
             .ok_or_else(|| not_a_job(&space))?;
         let settings = self.job_settings(&space, &version, &job)?;
+        let values = self.values_of(&space, &version, &job, user, given).await?;
 
         let admitted = inner.jobs.admit.lock().await;
         let unfinished: Vec<Run> = inner
@@ -494,6 +550,10 @@ impl<S: Store + 'static> Deployer<S> {
         }
         let mut run = self.new_run(&space, &version, trigger, user);
         run.scheduled_for = firing.map(|f| f.at);
+        if !given.is_empty() {
+            run.params = Some(object(values.to_json_value()));
+            run.params_given = true;
+        }
         match firing {
             None => inner.store.insert_run(&run).await?,
             Some(firing) => {
@@ -516,9 +576,69 @@ impl<S: Store + 'static> Deployer<S> {
         if let Some(firing) = firing {
             detail["scheduled_for"] = json!(firing.at);
         }
+        if !given.is_empty() {
+            // The names given, never the values (C16).
+            detail["params"] = json!(given.keys().collect::<Vec<_>>());
+        }
         self.event("run.queued", space_id, user, None, detail);
         inner.jobs.wake.notify_one();
         Ok(Some(run))
+    }
+
+    /// The complete values of a requested run: the given ones checked
+    /// against the version's declarations, the rest at their defaults.
+    async fn values_of(
+        &self,
+        space: &Space,
+        version: &Version,
+        job: &JobPlan,
+        user: Option<UserId>,
+        given: &Values,
+    ) -> Result<ParamValues> {
+        if given.is_empty() {
+            return Ok(version.params.defaults());
+        }
+        if job.outputs.is_some() {
+            return Err(Error::new(
+                ErrorCode::ParamsUseVariant,
+                format!(
+                    "space `{}` is a document: its runs publish its output, so a run takes \
+                     no values of its own; declare a variant for other values",
+                    space.name
+                ),
+            ));
+        }
+        if version.params.is_empty() {
+            return Err(Error::new(
+                ErrorCode::ParamsInvalid,
+                format!(
+                    "space `{}` declares no parameters; declare them in `[params]` of its \
+                     project file",
+                    space.name
+                ),
+            ));
+        }
+        // On a space whose runs may act with the owner's account, only the
+        // owner chooses values (C10).
+        if user != Some(space.owner_id)
+            && self
+                .inner
+                .store
+                .attachments(space.id)
+                .await?
+                .iter()
+                .any(|a| a.attached_as == AttachedAs::Owner)
+        {
+            return Err(Error::new(
+                ErrorCode::ParamsOwnerOnly,
+                format!(
+                    "space `{}` has an integration attached as `owner`: only its owner gives \
+                     values for a run",
+                    space.name
+                ),
+            ));
+        }
+        version.params.complete(given)
     }
 
     pub async fn run(&self, id: RunId) -> Result<Run> {
@@ -1402,6 +1522,12 @@ impl<S: Store + 'static> Deployer<S> {
         // between, the run holds newer ones than this names, and the state
         // named here can then never be approved again while the run lasts.
         let state = crate::approval::unit_digest(&context.space, context.version.id);
+        // The values stored with the run, checked again against the
+        // version; a run stored without any takes the defaults.
+        let params = match &run.params {
+            Some(stored) => context.version.params.complete(stored)?,
+            None => context.version.params.defaults(),
+        };
         let secrets = self.open_secrets(context.space.id).await?;
         let address = self.primary_address(&context.space).await?;
         let mut spec = run_spec(
@@ -1426,14 +1552,18 @@ impl<S: Store + 'static> Deployer<S> {
                     .clone()
                     .map(std::path::PathBuf::from),
                 secrets,
-                // Each run has the defaults; values given with a run come
-                // with 3d.1-B.
-                params: context.version.params.defaults(),
+                params,
             },
             &inner.config,
             &inner.layout,
         )?;
-        spec.state = Some(state);
+        // A run with values given by anyone but the space's current owner
+        // gets no state, so no unit of the space is given the owner's token
+        // while it runs (C27). The approved state covers the version, the
+        // settings and the secrets, never a run's values, and an
+        // integration may have been attached after the run was asked for.
+        let marked = run.params_given && run.requested_by != Some(context.space.owner_id);
+        spec.state = (!marked).then_some(state);
         if let Some(id) = context.version.environment_id {
             let _ = inner.store.touch_environment(id, self.now()).await;
         }
@@ -1697,7 +1827,9 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// The run that tries `last` again: 30 seconds after its end, then
-    /// twice as long each time.
+    /// twice as long each time. It is a copy of `last`: its version, its
+    /// requester, its values and whether they were given, so a run whose
+    /// values withheld the owner's token withholds it again (C27).
     fn retry_of(&self, last: &Run) -> Run {
         let doublings = u32::try_from(last.attempt - 1).unwrap_or(0).min(20);
         let wait = self

@@ -244,6 +244,29 @@ pub const FAIL_CODES: &[ErrorCode] = &[
     ErrorCode::ParamsInvalid,
 ];
 
+/// The detail that marks the refusal of a type that takes no parameters,
+/// beside every other `params.invalid`.
+pub const TAKES_NO_PARAMS: &str = "takes_no_params";
+
+/// The refusal of a type that takes no parameters while some are
+/// declared, marked so that a caller can tell it from other refusals with
+/// the same code.
+fn takes_no_params(message: String) -> Error {
+    Error::new(ErrorCode::ParamsInvalid, message)
+        .with_detail(serde_json::json!({ "rule": TAKES_NO_PARAMS }))
+}
+
+/// Whether `error` is the refusal of a type that takes no parameters.
+pub fn is_takes_no_params(error: &Error) -> bool {
+    error.code == ErrorCode::ParamsInvalid
+        && error
+            .detail
+            .as_ref()
+            .and_then(|d| d.get("rule"))
+            .and_then(|r| r.as_str())
+            == Some(TAKES_NO_PARAMS)
+}
+
 /// Refuses a plan that does not fit the declared parameters: a type that
 /// takes none while the project file declares some, and a plan that names
 /// `{params}` while there is nothing to write.
@@ -253,21 +276,18 @@ fn params_fit(subject: &str, plan: &VersionPlan, space: &SpaceInfo) -> Result<()
             if space.params.is_empty() {
                 return Ok(());
             }
-            return Err(Error::new(
-                ErrorCode::ParamsInvalid,
-                "`[params]` is for jobs; a service takes no parameters. Remove the table",
+            return Err(takes_no_params(
+                "`[params]` is for jobs; a service takes no parameters. Remove the table"
+                    .to_owned(),
             ));
         }
         VersionPlan::Job(job) => job.params,
     };
     if delivery.is_none() && !space.params.is_empty() {
-        return Err(Error::new(
-            ErrorCode::ParamsInvalid,
-            format!(
-                "{subject} takes no parameters, and the project file declares some. Remove \
-                 `[params]`, or deploy with a type that takes them"
-            ),
-        ));
+        return Err(takes_no_params(format!(
+            "{subject} takes no parameters, and the project file declares some. Remove \
+             `[params]`, or deploy with a type that takes them"
+        )));
     }
     if let VersionPlan::Job(job) = plan
         && space.params.is_empty()

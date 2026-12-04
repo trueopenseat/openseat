@@ -60,12 +60,36 @@ const R_RESERVED: &[&str] = &[
     "NA_complex_",
 ];
 
+/// Words that R's YAML reader turns into a boolean, in any letter case. A
+/// name that is one would not reach a document as itself.
+const YAML_BOOLEANS: &[&str] = &["n", "y", "yes", "no", "on", "off", "true", "false"];
+
+/// The longest part of a name a message repeats, in characters.
+const MAX_SHOWN_NAME: usize = 64;
+
+/// A name as a message shows it: at most [`MAX_SHOWN_NAME`] characters,
+/// escaped, so that a name sent by anyone cannot make a message long or
+/// carry a control character.
+pub fn shown_name(name: &str) -> String {
+    let mut shown: String = name
+        .chars()
+        .take(MAX_SHOWN_NAME)
+        .collect::<String>()
+        .escape_default()
+        .to_string();
+    if name.chars().count() > MAX_SHOWN_NAME {
+        shown.push_str("...");
+    }
+    shown
+}
+
 fn invalid(message: String) -> Error {
     Error::new(ErrorCode::ParamsInvalid, message)
 }
 
 /// The name of a parameter: a letter, then letters, digits and `_`; at
-/// most 40 characters; not a keyword of Python or a reserved word of R.
+/// most 40 characters; not a keyword of Python or a reserved word of R,
+/// nor a word that R's YAML reader takes for a boolean.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ParamName(String);
 
@@ -88,12 +112,18 @@ impl ParamName {
         if R_RESERVED.contains(&name) {
             return Some("is a reserved word of R, which a parameter name must not be");
         }
+        if YAML_BOOLEANS.iter().any(|w| w.eq_ignore_ascii_case(name)) {
+            return Some(
+                "is a word that R's YAML reader turns into true or false, so a document \
+                 would not get it as a name; choose another",
+            );
+        }
         None
     }
 
     pub fn parse(name: &str) -> Result<ParamName> {
         match Self::refused(name) {
-            Some(why) => Err(invalid(format!("`{}` {why}", name.escape_default()))),
+            Some(why) => Err(invalid(format!("`{}` {why}", shown_name(name)))),
             None => Ok(ParamName(name.to_owned())),
         }
     }
@@ -115,10 +145,12 @@ impl Serialize for ParamName {
     }
 }
 
+/// Reads a stored name as it is. The rules of a name are checked where a
+/// name comes in, by [`ParamName::parse`] and [`ParamDecls::check`]; a
+/// rule added later must not make a stored version unreadable.
 impl<'de> Deserialize<'de> for ParamName {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        ParamName::parse(&text).map_err(|e| serde::de::Error::custom(e.message))
+        String::deserialize(deserializer).map(ParamName)
     }
 }
 
@@ -217,6 +249,25 @@ impl ParamType {
         Ok(value)
     }
 
+    /// The value of this type that a stored JSON value holds, by its
+    /// structure only: the limits of a value are checked where it comes
+    /// in, so that a limit added later leaves stored values readable.
+    fn value_stored(self, json: &Json) -> std::result::Result<ParamValue, String> {
+        let wrong = || format!("must be {}", self.described());
+        Ok(match (self, json) {
+            (ParamType::String, Json::String(s)) => ParamValue::String(s.clone()),
+            (ParamType::Integer, Json::Number(n)) => {
+                ParamValue::Integer(n.as_i64().ok_or_else(wrong)?)
+            }
+            (ParamType::Number, Json::Number(n)) => {
+                ParamValue::Number(n.as_f64().ok_or_else(wrong)?)
+            }
+            (ParamType::Boolean, Json::Bool(b)) => ParamValue::Boolean(*b),
+            (ParamType::Date, Json::String(s)) => ParamValue::Date(s.clone()),
+            _ => return Err(wrong()),
+        })
+    }
+
     /// The value of this type that a TOML value of the project file holds.
     /// A date may be a TOML string or a TOML local date; a number may be
     /// written as a TOML integer.
@@ -275,7 +326,8 @@ fn is_date(text: &str) -> bool {
         && b.iter()
             .enumerate()
             .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit());
-    formed && text.parse::<jiff::civil::Date>().is_ok()
+    // Years 0001 to 9999: R and Python know no year 0.
+    formed && &text[..4] != "0000" && text.parse::<jiff::civil::Date>().is_ok()
 }
 
 impl ParamValue {
@@ -395,12 +447,14 @@ impl Serialize for ParamDecl {
     }
 }
 
+/// Reads a stored declaration by its structure only; see
+/// [`ParamType::value_stored`].
 impl<'de> Deserialize<'de> for ParamDecl {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let form = DeclForm::deserialize(deserializer)?;
         let typed = |json: &Json| {
             form.kind
-                .value_of(json, false)
+                .value_stored(json)
                 .map_err(serde::de::Error::custom)
         };
         Ok(ParamDecl {
@@ -464,7 +518,7 @@ impl ParamDecls {
     pub fn from_table(table: &BTreeMap<String, ParamEntry>) -> Result<ParamDecls> {
         let mut decls = BTreeMap::new();
         for (name, entry) in table {
-            let at = format!("`[params.{}]`", name.escape_default());
+            let at = format!("`[params.{}]`", shown_name(name));
             let name = ParamName::parse(name)
                 .map_err(|e| invalid(format!("{at}: the name {}", strip_quoted(&e.message))))?;
             let Some(kind) = entry.kind.as_deref() else {
@@ -592,7 +646,7 @@ impl ParamDecls {
             let Some((known, decl)) = self.0.get_key_value(&ParamName(name.clone())) else {
                 return Err(invalid(format!(
                     "`{}` is not a parameter of the space",
-                    name.escape_default()
+                    shown_name(name)
                 )));
             };
             let value = decl
@@ -736,17 +790,21 @@ default = false
         let back: ParamDecls = serde_json::from_value(stored).unwrap();
         assert_eq!(back, d);
         assert_eq!(serde_json::to_string(&ParamDecls::default()).unwrap(), "{}");
-        // A stored declaration of the wrong type is not read.
+        // A stored declaration of the wrong structure is not read.
         assert!(
             serde_json::from_value::<ParamDecls>(json!({"a": {"type": "integer", "default": "x"}}))
                 .is_err()
         );
-        assert!(
-            serde_json::from_value::<ParamDecls>(
-                json!({"class": {"type": "string", "default": "x"}})
-            )
-            .is_err()
-        );
+        // One that a rule of today refuses is read as it was stored: the
+        // rules are for what comes in.
+        let old: ParamDecls = serde_json::from_value(json!({
+            "class": {"type": "string", "default": "x"},
+            "yes": {"type": "date", "default": "0000-01-01"},
+            "n": {"type": "string", "default": "line\nbreak"},
+        }))
+        .unwrap();
+        assert_eq!(old.len(), 3);
+        assert!(old.check().is_err());
     }
 
     #[test]
@@ -819,9 +877,16 @@ default = false
         assert!(refused(&named("TRUE")).contains("R"));
         refused(&named(&"a".repeat(41)));
         decls(&named(&"a".repeat(40))).unwrap();
-        // Compared exactly: `true`, `Class` and `na` are names.
-        for good in ["true", "Class", "na", "n", "yes", "a_1"] {
+        // Compared exactly: `Class` and `na` are names.
+        for good in ["Class", "na", "nope", "yesterday", "a_1"] {
             decls(&named(good)).unwrap();
+        }
+        // What R's YAML reader takes for a boolean, in any case.
+        for bad in [
+            "n", "N", "y", "Y", "yes", "Yes", "no", "NO", "on", "On", "off", "OFF", "true",
+            "false", "tRuE",
+        ] {
+            assert!(refused(&named(bad)).contains("YAML"), "{bad}");
         }
         let twice = format!("{}{}", named("Region"), named("region"));
         assert!(refused(&twice).contains("case"));
@@ -868,6 +933,7 @@ default = false
             (json!({"share": "inf"}), "inf"),
             (json!({"day": "2026-13-01"}), "2026-13-01"),
             (json!({"draft": "yes"}), "yes"),
+            (json!({"day": "0000-12-31"}), "0000-12-31"),
         ] {
             let e = d.complete(&given(bad.clone())).unwrap_err();
             assert_eq!(e.code, ErrorCode::ParamsInvalid, "{bad}");
@@ -875,6 +941,38 @@ default = false
                 assert!(!e.message.contains(secret), "{}", e.message);
             }
         }
+    }
+
+    #[test]
+    fn dates_are_of_the_years_1_to_9999() {
+        for good in ["0001-01-01", "9999-12-31", "2024-02-29"] {
+            assert!(is_date(good), "{good}");
+        }
+        for bad in [
+            "0000-01-01",
+            "0000-12-31",
+            "10000-01-01",
+            "2026-02-30",
+            "2026-1-01",
+        ] {
+            assert!(!is_date(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_long_unknown_name_is_repeated_short_and_escaped() {
+        let d = decls(EXAMPLE).unwrap();
+        let long = format!("{}\u{1b}[2J", "a".repeat(5000));
+        let mut given = serde_json::Map::new();
+        given.insert(long, json!(1));
+        let e = d.complete(&given).unwrap_err();
+        assert!(e.message.len() < 200, "{}", e.message);
+        assert!(e.message.contains("..."), "{}", e.message);
+        assert!(!e.message.contains('\u{1b}'));
+        let mut given = serde_json::Map::new();
+        given.insert("bad\u{1b}name".to_owned(), json!(1));
+        let e = d.complete(&given).unwrap_err();
+        assert!(e.message.contains("bad\\u{1b}name"), "{}", e.message);
     }
 
     #[test]

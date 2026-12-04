@@ -1426,6 +1426,58 @@ Departures from the design, where it was silent or simpler was safer:
   `crates/openseat-hub/tests/e2e_pam.rs` against the real program, the
   sixth program of `scripts/host-tests.sh`.
 
+### Stage 3d, milestone 1: parameters of a job
+
+- A project file declares parameters in `[params]`: a name, a type
+  (`string`, `integer`, `number`, `boolean` or `date`), a default and, for
+  strings and integers, `choices`. At most 32. The declarations are
+  checked in the plan phase (`params.invalid`) and stored with the
+  version. A space without `[params]` has the plan, and the spec hash, it
+  had before.
+- Every run gets every parameter, given or from its default. The script
+  types get `OPENSEAT_PARAM_<name>` variables; `quarto` and `rmarkdown`
+  get a JSON file, `.openseat-params.json`, at the top of the run's copy
+  of the bundle. No value is ever on a command line. `quarto` with Python
+  needs `papermill`; a bundle with Quarto's `_freeze/` or a cache is
+  refused with parameters declared. Every run of a job gets
+  `OPENSEAT_VARIANT`, empty until variants exist.
+- A foreign bundle keeps the declarations of the active version.
+- Values for one run of a script: `openseat run <space> --param
+  name=value`, or `{"params": {...}}` in `POST /spaces/{name}/runs`. They
+  are checked against the active version's declarations
+  (`400 params.invalid`, naming the parameter, never the value). A
+  document takes none (`409 params.use_variant`). On a space with an
+  integration attached as `owner`, only the owner gives values
+  (`403 params.owner_only`).
+- A run's complete values are stored with it and shown with it (`params`
+  in a run, `openseat runs show`); the event `run.queued` names the
+  parameters given, never their values. A retry keeps the values, the
+  version and the requester.
+- A run with values given by anyone but the space's current owner gets no
+  state, so while it runs no unit of the space is given the owner's
+  token (`integration.owner_approval_needed`), even if the integration
+  was attached after the run was asked for; its retries too.
+- `GET /spaces/{name}/params` and `openseat params <space>` show the
+  declarations.
+- Migration 0015 (named 14 in the design; stage 3c took 14):
+  `versions.params`, `runs.params` and `runs.params_given`.
+- A parameter may not be named `n`, `y`, `yes`, `no`, `on`, `off`,
+  `true` or `false`, in any case, which R's YAML reader turns into
+  booleans. A date is of a year from 0001 to 9999. A directory named
+  `.openseat-params.json` at the top of a bundle fails the plan phase.
+  Stored declarations are read by their structure only, so a rule added
+  later leaves old versions readable.
+- The Hub refuses to start on a database that has a migration but lacks
+  one numbered below it (made by a development build), and names the
+  missing number.
+- Tests: `crates/openseat-types/src/params.rs`,
+  `crates/openseat-content/tests/params.rs`,
+  `crates/openseat-deploy/tests/params.rs` (values, refusals, the owner's
+  token withheld from a collaborator's run and its retry),
+  `crates/openseat-hub/tests/e2e_params.rs` (the fixtures with their
+  defaults, a script run with values, hostile values, no value in a
+  command line, and the owner's token against the stand-ins).
+
 ### Stage 3c, piece 3c.2-A: `openseat-pam`, the host-account check
 
 - `openseat-pam`, a new root program, not yet used by the Hub: started by

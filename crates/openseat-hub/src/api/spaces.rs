@@ -373,6 +373,21 @@ pub async fn get(
     Ok(ok(&space_out(&app, granted.space, caller.user_id()).await?))
 }
 
+/// `GET /spaces/{name}/params`: the declarations of the active version.
+/// Values given with runs are not here; they are shown with each run.
+pub async fn params(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+) -> ApiResult<Response> {
+    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let declared = match granted.space.active_version_id {
+        Some(id) => app.store.version(id).await?.map(|v| v.params),
+        None => None,
+    };
+    Ok(ok(&declared.unwrap_or_default()))
+}
+
 pub async fn update(
     State(app): State<Arc<App>>,
     caller: Caller,

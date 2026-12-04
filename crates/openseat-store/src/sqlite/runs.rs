@@ -42,7 +42,20 @@ pub(super) fn run_from(row: &SqliteRow) -> StoreResult<Run> {
         time_limit: get(row, "time_limit")?,
         node_id: get(row, "node_id")?,
         scheduled_for: get(row, "scheduled_for")?,
+        params: values(row)?,
+        params_given: get(row, "params_given")?,
     })
+}
+
+/// Reads `runs.params`. A row that does not hold an object is corrupt; the
+/// message does not repeat what it holds, which may be a value.
+fn values(row: &SqliteRow) -> StoreResult<Option<serde_json::Map<String, serde_json::Value>>> {
+    let text: Option<String> = get(row, "params")?;
+    match text.map(|t| serde_json::from_str::<serde_json::Value>(&t)) {
+        None => Ok(None),
+        Some(Ok(serde_json::Value::Object(map))) => Ok(Some(map)),
+        Some(_) => Err(corrupt("params", "(not an object of values)")),
+    }
 }
 
 fn output_from(row: &SqliteRow) -> StoreResult<Output> {
@@ -67,8 +80,8 @@ pub(super) fn insert_query(run: &Run) -> super::Query<'static> {
         "INSERT INTO runs (id, created_at, updated_at, revision, space_id, version_id,
             version_number, trigger, retry_of, attempt, requested_by, state, not_before,
             exit_code, reason, message, started_at, finished_at, instance_id, time_limit,
-            node_id, scheduled_for)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            node_id, scheduled_for, params, params_given)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(run.id.to_string())
@@ -93,6 +106,12 @@ pub(super) fn insert_query(run: &Run) -> super::Query<'static> {
     .bind(run.time_limit)
     .bind(run.node_id.clone())
     .bind(run.scheduled_for)
+    .bind(
+        run.params
+            .as_ref()
+            .map(|values| serde_json::to_string(values).expect("values serialise to JSON")),
+    )
+    .bind(run.params_given)
 }
 
 /// The compare-and-set write of a run: its revision and its state.

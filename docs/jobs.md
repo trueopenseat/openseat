@@ -149,6 +149,8 @@ A run has the sandbox of an instance, with these differences:
 *   A document type gets an output directory, named by
     `OPENSEAT_OUTPUT_DIR`.
 *   `OPENSEAT_RUN` holds the run's id. `OPENSEAT_INSTANCE` is not set.
+*   `OPENSEAT_VARIANT` holds the name of the variant the run renders. It
+    is empty for every run until variants exist.
 *   `network` of `[resources]` applies as for instances. Quarto with
     Python chunks also gets a loopback interface of its own, which Jupyter
     needs.
@@ -161,7 +163,8 @@ run runs.
 
 A job declares parameters in `[params]` of its project file; see
 [project-file.md](./project-file.md#params). Each run gets the default
-values. No value is ever in a run's command line.
+values, or the values given for it (below). No value is ever in a run's
+command line.
 
 | Type | How a run gets the values |
 | --- | --- |
@@ -193,6 +196,54 @@ it keeps the declarations of the space's active version. If its type takes
 no parameters and the active version declares some, every such publish
 fails with `params.invalid`. A deployment with the CLI whose project file
 has no `[params]` clears the declarations; the publish then succeeds.
+
+#### Values for one run
+
+A script's run can be given values:
+
+```bash
+openseat run nightly-load --param day=2026-11-28 --follow
+```
+
+or with the API, `POST /api/v1/spaces/{name}/runs` with the body
+`{"params": {"day": "2026-11-28"}}`. A value is of its parameter's JSON
+type, or text in the type's form (`"7"` for an integer, `"true"` for a
+boolean); the CLI sends text. Parameters left out take their defaults.
+`openseat params <space>` lists the declarations.
+
+*   It needs what starting a run needs: the `collaborator` role and a
+    token with the `run` scope. A request from the space itself on its
+    Hub socket takes no values.
+*   A value that does not fit its declaration, an unknown name, or values
+    for a space that declares no parameters is refused with
+    `params.invalid`. The message names the parameter, never the value.
+*   A document's runs publish its output, so a document takes no values
+    for one run: `params.use_variant`.
+*   On a space with an integration attached as `owner`, only the owner
+    gives values: anyone else is refused with `params.owner_only`.
+*   The complete values, given and defaulted, are stored with the run and
+    shown with it (`openseat runs show`, `GET /runs/{id}`) to the space's
+    collaborators. Events, the Hub's log, mail and addresses carry the
+    names of given parameters, never their values. Values are not
+    secret: never pass a secret as a value.
+*   A retry of a run uses the same values, the same version and the same
+    requester.
+
+**The owner's token.** A run with values given by anyone other than the
+space's current owner never gets the owner's token. While it runs, every
+request of the space for the owner's token is refused with
+`integration.owner_approval_needed`, even if the integration was
+attached and approved after the run was asked for, and the same holds
+for its retries. The owner's approval covers the version, the settings
+and the secrets, never a run's values. A run that took only its defaults
+is not affected.
+
+**What the document or script does with a value is its own.** A string
+value printed by a page reaches the page as it is: Quarto and R Markdown
+do not escape it, and HTML in it becomes part of the page. A collaborator
+can already deploy any page, so this gives nobody a new right, but a
+document that shows values should escape them. Through Quarto a `number`
+whose value is whole, such as `2.0`, may arrive as an integer.
 
 ### The settings: `[job]`
 

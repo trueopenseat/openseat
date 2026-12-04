@@ -49,6 +49,8 @@ pub(crate) fn run(of: &Version, by: &User) -> Run {
         time_limit: None,
         node_id: "node-1".to_owned(),
         scheduled_for: None,
+        params: None,
+        params_given: false,
     }
 }
 
@@ -226,6 +228,28 @@ pub async fn runs<S: Store>(store: &S) {
         .unwrap();
     assert_eq!(store.run(first.id).await.unwrap(), None);
     assert_eq!(store.run(retry.id).await.unwrap(), None);
+}
+
+/// The values of a run (stage 3d), and whether they were given, are kept
+/// as they were stored; an update of the run leaves them.
+pub async fn a_runs_values_are_kept<S: Store>(store: &S) {
+    let w = world(store).await;
+    let mut valued = run(&w.one, &w.ada);
+    valued.params = serde_json::json!({ "region": "north", "year": 2026, "rate": 2.0 })
+        .as_object()
+        .cloned();
+    valued.params_given = true;
+    store.insert_run(&valued).await.unwrap();
+    assert_eq!(store.run(valued.id).await.unwrap(), Some(valued.clone()));
+    let mut cancelled = valued.clone();
+    cancelled.state = RunState::Cancelled;
+    cancelled.finished_at = Some(T0 + 2);
+    let cancelled = store
+        .update_run(&cancelled, RunState::Queued)
+        .await
+        .unwrap();
+    assert_eq!(cancelled.params, valued.params);
+    assert!(cancelled.params_given);
 }
 
 pub async fn outputs_and_the_pointer<S: Store>(store: &S) {

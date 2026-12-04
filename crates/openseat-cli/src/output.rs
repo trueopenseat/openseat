@@ -134,6 +134,12 @@ pub fn suggestion(code: ErrorCode) -> Option<&'static str> {
             "Write less output, or ask the operator to raise `limits.output_size` or `limits.output_files`."
         }
         ErrorCode::RunLost => "Start the run again with `openseat run`.",
+        ErrorCode::ParamsOwnerOnly => {
+            "Start the run without `--param`, or ask the space's owner to start it."
+        }
+        ErrorCode::ParamsUseVariant => {
+            "A document takes other values through a variant in its project file."
+        }
         _ => return None,
     })
 }

@@ -468,6 +468,9 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
     provided.insert("OPENSEAT_BASE_PATH".into(), address.base_path);
     provided.insert("OPENSEAT_DATA_DIR".into(), data);
     provided.insert("OPENSEAT_RUN".into(), inputs.run_id.to_string());
+    // The variant the run renders; empty for the default rendering, which
+    // is every run until variants exist (C25).
+    provided.insert("OPENSEAT_VARIANT".into(), String::new());
     if let Some(output) = &output_path {
         provided.insert("OPENSEAT_OUTPUT_DIR".into(), text(output));
     }

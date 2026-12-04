@@ -215,12 +215,15 @@ default = 2026-11-28
 | Key | Meaning |
 | --- | --- |
 | `type` | Required. `string`, `integer` (from -2147483647 to 2147483647), `number` (finite), `boolean` or `date`. |
-| `default` | Required. Of the declared type. A `date` is a TOML local date or a string `YYYY-MM-DD`. A `number` may be written as a TOML integer. |
+| `default` | Required. Of the declared type. A `date` is a TOML local date or a string `YYYY-MM-DD`, of a year from 0001 to 9999. A `number` may be written as a TOML integer. |
 | `choices` | Optional, for `string` and `integer` only: the only values allowed, from 1 to 100, with no value twice. The default must be one of them. |
 
 *   A name is a letter, then letters, digits and `_`, at most 40
     characters. It is not a keyword of Python or a reserved word of R.
-    Two names must differ in more than letter case.
+    Nor is it `n`, `y`, `yes`, `no`, `on`, `off`, `true` or `false`, in
+    any letter case: R's YAML reader turns these into booleans, so a
+    document would not get the name. Two names must differ in more than
+    letter case.
 *   At most 32 parameters. A string is at most 1024 bytes and holds no
     control character.
 *   Every run gets the defaults. How the values reach it depends on the

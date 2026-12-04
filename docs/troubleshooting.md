@@ -1314,6 +1314,29 @@ its active version, and a publish of a type that takes none fails with
 this code each time. A deployment with the Hub's CLI whose project file
 has no `[params]` clears the declarations.
 
+As the answer to a request for a run (`openseat run --param`), a value
+breaks its parameter's rule: an unknown name, a value of the wrong type
+or outside `choices`, a string longer than 1024 bytes or with a control
+character, or values for a space that declares no parameters. See
+`openseat params <space>` for the declarations.
+
+### `params.owner_only`
+
+HTTP 403. Fault: caller.
+
+A run with values was asked for on a space with an integration attached
+as `owner`. Only the space's owner gives values there, because the run
+acts with the owner's account. Start the run without `--param`, or ask
+the owner to start it.
+
+### `params.use_variant`
+
+HTTP 409. Fault: caller.
+
+Values were given for a run of a document. A document's runs publish its
+output, which has one set of values; values for one run are for scripts
+only. A document is rendered with other values by declaring a variant.
+
 ## Problems without a code
 
 ### The CLI says the Hub does not know Git sources
