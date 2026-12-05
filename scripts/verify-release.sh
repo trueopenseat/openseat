@@ -18,11 +18,18 @@
 #      beside it says the same.
 #   4. In the package, the shim (/usr/lib/openseat/shim) is static: an ELF
 #      file with no program interpreter. On a machine of the package's
-#      architecture, `shim selftest` runs. Beside it, the system-call
-#      filter (/usr/lib/openseat/seccomp.json) is root's, mode 0644, and
-#      has the SHA-256 pinned below (SECCOMP_SHA256): the filter that
-#      scripts/seccomp.sh makes from its pinned source. This needs
-#      dpkg-deb and od; where dpkg-deb is missing it is said and skipped.
+#      architecture, `shim selftest` runs. This needs dpkg-deb and od.
+#   5. In the package, the system-call filter
+#      (/usr/lib/openseat/seccomp.json) is root's, mode 0644, and has the
+#      SHA-256 pinned below (SECCOMP_SHA256): the filter that
+#      scripts/seccomp.sh makes from its pinned source. With jq, also
+#      what it means (SECCOMP_MEANING): it refuses what it does not
+#      allow, it names x86_64 and aarch64 alone, and no rule lets a user
+#      namespace be made. This needs dpkg-deb.
+#   Where dpkg-deb or jq is missing, the check that needs it is said and
+#   skipped. The pin proves that the packaged filter is the file of the
+#   tree this script comes from; that this file is what seccomp.sh makes
+#   from the pinned source, CI shows (seccomp.sh --check), not this script.
 # A file that SHA256SUMS lists and that is not there is named and skipped;
 # at least one must be there. A file SHA256SUMS does not list is not
 # checked and is not named.
@@ -51,7 +58,7 @@ while [ $# -gt 0 ]; do
         shift
         ;;
     -h | --help)
-        sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     -*) die "unknown option '$1'; see --help" ;;
@@ -120,17 +127,37 @@ check_shim() {
         ;;
     *) echo "$package: the shim is static; it was not run (the package is for $arch)" ;;
     esac
-    check_seccomp "$package"
 }
 
-# check_seccomp PACKAGE: the filter of the `podman` kind is in the package,
-# root's, mode 0644, and is a filter.
 # The SHA-256 of packaging/seccomp.json, written by scripts/seccomp.sh and
 # checked by its --check in CI.
 SECCOMP_SHA256="41219dc03a6451c2cfc1d2820e574bd57f00f9151495ae694bc6cdc81f9b7df9"
+# What the filter must mean, for jq -e (C101). scripts/seccomp.sh --check
+# reads it from here. Anything not allowed fails; the architectures are
+# x86_64 and aarch64 alone; unshare fails with EPERM and clone3 with
+# ENOSYS, and no rule allows either; the one rule that names clone allows
+# it only with CLONE_NEWUSER (0x10000000) clear in its flags.
+SECCOMP_MEANING='
+.defaultAction == "SCMP_ACT_ERRNO"
+and ([.archMap[].architecture] | sort) == ["SCMP_ARCH_AARCH64", "SCMP_ARCH_X86_64"]
+and ([.syscalls[] | select(.names | index("unshare"))]
+  == [{"names": ["unshare"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1}])
+and ([.syscalls[] | select(.names | index("clone3"))]
+  == [{"names": ["clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": 38}])
+and ([.syscalls[] | select(.names | index("clone"))]
+  == [{"names": ["clone"], "action": "SCMP_ACT_ALLOW",
+       "args": [{"index": 0, "value": 268435456, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ"}]}])
+'
 
+# check_seccomp PACKAGE: the filter of the `podman` kind is in the package,
+# root's, mode 0644, the pinned file, and means what it must.
 check_seccomp() {
     local package=$1 line
+    if ! command -v dpkg-deb >/dev/null; then
+        echo "$package: the system-call filter is not checked: dpkg-deb is not on this machine"
+        return
+    fi
+    mkdir -p "$scratch/deb"
     line=$(dpkg-deb -c "$package" </dev/null | awk '$NF == "./usr/lib/openseat/seccomp.json" { print $1, $2 }')
     [ -n "$line" ] || die "$package has no /usr/lib/openseat/seccomp.json"
     [ "$line" = "-rw-r--r-- root/root" ] ||
@@ -141,7 +168,13 @@ check_seccomp() {
     sha=$(sha256sum "$scratch/deb/usr/lib/openseat/seccomp.json" | cut -d' ' -f1)
     [ "$sha" = "$SECCOMP_SHA256" ] ||
         die "/usr/lib/openseat/seccomp.json in $package has the SHA-256 $sha, not $SECCOMP_SHA256: it is not the filter scripts/seccomp.sh makes"
-    echo "$package: the system-call filter is root's, mode 0644, and the one scripts/seccomp.sh makes"
+    if command -v jq >/dev/null; then
+        jq -e "$SECCOMP_MEANING" "$scratch/deb/usr/lib/openseat/seccomp.json" >/dev/null ||
+            die "/usr/lib/openseat/seccomp.json in $package does not refuse user namespaces as it must (SECCOMP_MEANING)"
+        echo "$package: the system-call filter is root's, mode 0644, the one scripts/seccomp.sh makes, and refuses user namespaces"
+    else
+        echo "$package: the system-call filter is root's, mode 0644, and the one scripts/seccomp.sh makes; what it means is not checked: jq is not on this machine"
+    fi
 }
 
 fingerprint=
@@ -180,7 +213,7 @@ while read -r sum name; do
         [ "$beside" = "$sum" ] || die "$name.sha256 does not say what the signed SHA256SUMS says; it was changed"
     fi
     echo "$name: signed by the key, checksum as listed"
-    case "$name" in *.deb) check_shim "$name" ;; esac
+    case "$name" in *.deb) check_shim "$name"; check_seccomp "$name" ;; esac
     checked=$((checked + 1))
 done <SHA256SUMS
 [ "$checked" -gt 0 ] || die "none of the files SHA256SUMS lists is in $dir"
