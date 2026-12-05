@@ -2592,7 +2592,14 @@ unprivileged user (C64).
   `/run/openseat-pam` (the lock files of `openseat-pam` and the sockets
   with them; anything else is left and named), on remove and on purge.
   The `package` job checks that they are gone after each purge, and no
-  longer removes them itself or hides a failed purge.
+  longer removes them itself or hides a failed purge. When the package
+  is replaced by a version without `openseat-pam` (the way back to the
+  package of stage 1), its `postrm upgrade` stops `openseat-pam.socket`
+  and removes `/run/openseat-pam`, which that version would never
+  remove. Stage 1's own postrm leaves `/run/openseat-helper`, which a
+  released package cannot change: after the way back from stage 1 the
+  job removes that one directory by hand, only if empty, and lists both
+  directories before and after each purge.
 - Root-only checks that the unprivileged Hub tests skipped silently:
   the refusal of a client secret of another user, and of IdP metadata in
   a directory of another user, are shown unprivileged by giving the
