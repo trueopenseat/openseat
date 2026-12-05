@@ -519,7 +519,9 @@ must be built again in its place, but instances or runs on this node still
 use it. Such an environment's record was changed while the Hub ran: a Hub
 that starts does not start spaces whose environment was built for another
 platform. The message names the spaces. Restart the Hub, or cancel their
-runs under way (`openseat runs cancel`), then deploy again.
+runs under way (`openseat runs cancel`), then deploy again. It is checked
+again right before the build: an instance that a request starts meanwhile
+waits for the build, and has the deployment refused the same way.
 
 ## The plan phase
 
