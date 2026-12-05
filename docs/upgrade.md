@@ -232,8 +232,12 @@ What happens, and what the test checks:
     provider's answer) and `saml_assertions` (the ids of the answers
     already used, so none is used twice), and `sessions.not_after`, the
     end a provider set for a session. The column is empty for every
-    session of before, so those sessions end as they did. Nothing else
-    changes until a `[[auth.providers]]` entry has `kind = "saml"`. The
+    session of before, so those sessions end as they did. It also adds
+    two columns to `device_codes`, `fresh` and `signed_in_at`: whether
+    a request of `openseat login` asked for a recent sign-in, and the
+    sign-in time its approval proved. A request that waited through
+    the upgrade asked for none and has none. Nothing else
+    changes until a `[[auth.providers]]` entry has `type = "saml"`. The
     store's tests apply it to a database of stage 3b
     (`a_database_of_stage_3b_keeps_its_sessions_through_the_fourteenth_migration`).
     The way back is the backup taken before the upgrade: a Hub of an
