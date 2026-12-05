@@ -33,7 +33,7 @@ pub use crate::{Limits, Refusal, Summary};
 
 use crate::names;
 use crate::walk::{self, Kind};
-use rustix::fs::{AtFlags, FileType, Gid, Mode, OFlags, Timespec, Timestamps, Uid};
+use rustix::fs::{FileType, Gid, Mode, OFlags, Timespec, Timestamps, Uid};
 use rustix::io::Errno;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -302,8 +302,19 @@ struct Open {
     mode: Option<u32>,
 }
 
-fn close(open: Open, refuse: impl Fn(String) -> Refusal) -> Result<(), Refusal> {
+/// Leaves a directory: one this unpacking made gets its owner and its
+/// mode only now, so that its new owner cannot write into it while the
+/// archive does.
+fn close(
+    open: Open,
+    owner: Option<(Uid, Gid)>,
+    refuse: impl Fn(String) -> Refusal,
+) -> Result<(), Refusal> {
     if let Some(mode) = open.mode {
+        if let Some((uid, gid)) = owner {
+            rustix::fs::fchown(&open.fd, Some(uid), Some(gid))
+                .map_err(|e| refuse(format!("cannot be given its owner: {e}")))?;
+        }
         rustix::fs::fchmod(&open.fd, Mode::from_bits_truncate(mode))
             .map_err(|e| refuse(format!("cannot be given its mode: {e}")))?;
     }
@@ -319,9 +330,9 @@ pub fn unpack(
     unpack_as(input, into, limits, None)
 }
 
-/// Unpacks the archive into the directory `into`; with `owner`, every
-/// entry made is given to that user and group (links themselves, what
-/// they point to not looked at).
+/// Unpacks the archive into the directory `into`, which must be empty;
+/// with `owner`, every entry made is given to that user and group (links
+/// themselves, what they point to not looked at).
 pub fn unpack_as(
     input: &mut impl Read,
     into: BorrowedFd<'_>,
@@ -331,6 +342,23 @@ pub fn unpack_as(
     let mut summary = Summary::default();
     let mut stack: Vec<Open> = Vec::new();
     let owner = owner.map(|(u, g)| (Uid::from_raw(u), Gid::from_raw(g)));
+    // Into an empty directory only: every directory an entry lies in is
+    // then one the archive made.
+    match walk::is_empty(into) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(Refusal::new(
+                "",
+                "the directory to unpack into is not empty",
+            ));
+        }
+        Err(e) => {
+            return Err(Refusal::new(
+                "",
+                format!("the directory to unpack into cannot be read: {e}"),
+            ));
+        }
+    }
     loop {
         let Some(block) = read_block(input)? else {
             return Err(Refusal::new("", "the archive ends before its end marker"));
@@ -418,7 +446,7 @@ pub fn unpack_as(
         while stack.len() > common {
             if let Some(open) = stack.pop() {
                 let name = names::show(&open.name);
-                close(open, |why| Refusal::new(name.clone(), why))?;
+                close(open, owner, |why| Refusal::new(name.clone(), why))?;
             }
         }
         for part in dirs.iter().skip(common) {
@@ -455,10 +483,6 @@ pub fn unpack_as(
                     .map_err(|_| {
                         refuse("was swapped for something else while it was made".to_owned())
                     })?;
-                if let Some((uid, gid)) = owner {
-                    rustix::fs::fchown(&fd, Some(uid), Some(gid))
-                        .map_err(|e| refuse(format!("cannot be given its owner: {e}")))?;
-                }
                 stack.push(Open {
                     name: last.to_vec(),
                     fd,
@@ -477,14 +501,7 @@ pub fn unpack_as(
                 }
                 rustix::fs::symlinkat(h.link.as_slice(), parent, *last).map_err(made)?;
                 if let Some((uid, gid)) = owner {
-                    rustix::fs::chownat(
-                        parent,
-                        *last,
-                        Some(uid),
-                        Some(gid),
-                        AtFlags::SYMLINK_NOFOLLOW,
-                    )
-                    .map_err(|e| refuse(format!("cannot be given its owner: {e}")))?;
+                    walk::chown_link_at(parent, last, None, uid, gid).map_err(refuse)?;
                 }
                 summary.links += 1;
             }
@@ -542,7 +559,7 @@ pub fn unpack_as(
     }
     while let Some(open) = stack.pop() {
         let name = names::show(&open.name);
-        close(open, |why| Refusal::new(name.clone(), why))?;
+        close(open, owner, |why| Refusal::new(name.clone(), why))?;
     }
     Ok(summary)
 }

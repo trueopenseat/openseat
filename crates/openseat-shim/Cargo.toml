@@ -22,10 +22,12 @@ name = "shim"
 path = "src/main.rs"
 
 [dependencies]
-rustix.workspace = true
+# `rand`: the exit record's temporary name is random (getrandom).
+rustix = { workspace = true, features = ["rand"] }
 # Signals blocked, waited for and passed on, `waitid`, and `close` of
 # inherited descriptors by number: safe functions here, `unsafe` in rustix.
-nix = { workspace = true, features = ["signal"] }
+# `signal` brings `process` with it; both are named.
+nix = { workspace = true, features = ["signal", "process"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -43,8 +43,9 @@
 //! command that cannot be run ends the shim with 127 (not found) or 126.
 //!
 use crate::signals::{self, Group};
+use crate::sweep;
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus};
-use openseat_shim::exit::ExitRecord;
+use openseat_shim::exit::{ExitRecord, Failure};
 use openseat_shim::{envfile, relay};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
@@ -240,54 +241,11 @@ pub fn oom_kills() -> Option<u64> {
         .and_then(|n| n.trim().parse().ok())
 }
 
-/// Every process of this pid namespace but this one, from `/proc`.
-fn others() -> Vec<Pid> {
-    let me = rustix::process::getpid();
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    dir.filter_map(Result::ok)
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
-        .filter_map(Pid::from_raw)
-        .filter(|pid| *pid != me)
-        .collect()
-}
-
-/// Reaps every child that has ended, without waiting. Returns whether
-/// any child is left.
-fn reap_ended() -> bool {
-    loop {
-        match rustix::process::wait(WaitOptions::NOHANG) {
-            Ok(Some(_)) => {}
-            Ok(None) => return true,
-            Err(Errno::INTR) => {}
-            Err(_) => return false,
-        }
-    }
-}
-
-/// Ends what is left of the workload once its first process has been
-/// reaped (its group was killed before): as the first process of a
-/// container every other process; reaps them all.
-fn end_the_rest(init: bool) {
-    for _ in 0..500 {
-        if init {
-            for pid in others() {
-                let _ = rustix::process::kill_process(pid, Signal::KILL);
-            }
-        }
-        if !reap_ended() && (!init || others().is_empty()) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 /// Reaps every child until the workload's first process has ended, and
 /// returns how it ended. When it has ended, and before it is reaped (its
 /// id, and so its group's, is not given to another process while it is a
-/// zombie), no signal is passed on any more and the rest of its group is
-/// killed.
+/// zombie), no signal is passed on any more and every other process the
+/// shim can reach is killed (`sweep`).
 fn wait_for(leader: Pid, group: &Group) -> Option<rustix::process::WaitStatus> {
     let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT;
     loop {
@@ -309,6 +267,7 @@ fn wait_for(leader: Pid, group: &Group) -> Option<rustix::process::WaitStatus> {
         if pid == leader {
             group.clear();
             let _ = rustix::process::kill_process_group(leader, Signal::KILL);
+            sweep::signal_all(nix::sys::signal::Signal::SIGKILL);
         }
         match rustix::process::waitpid(Some(pid), WaitOptions::empty()) {
             Ok(Some((_, status))) if pid == leader => return Some(status),
@@ -343,19 +302,13 @@ pub fn relay(args: &[OsString]) -> u8 {
 }
 
 /// The steps before the command starts. On failure the message, already
-/// said, and the status to end with.
-fn prepare(options: &Options, say: &mut Say) -> Result<(File, Vec<(OsString, OsString)>), u8> {
-    let log = match open_log(&options.log) {
-        Ok(log) => log,
-        Err(why) => {
-            say.line(&why);
-            return Err(126);
-        }
-    };
-    say.log = log.try_clone().ok();
-    let mut vars = Vec::new();
-    if let Some(env) = &options.env {
-        let read = split(env)
+/// said, and what failed. The environment file is read and removed
+/// first, so that it is gone on every path out of the mode, the log
+/// file's failure too.
+fn prepare(options: &Options, say: &mut Say) -> Result<(File, Vec<(OsString, OsString)>), Failure> {
+    let vars = match &options.env {
+        None => Ok(Vec::new()),
+        Some(env) => split(env)
             .ok_or_else(|| "the environment file's path has no name".to_owned())
             .and_then(|(dir, name)| {
                 let dir =
@@ -364,16 +317,23 @@ fn prepare(options: &Options, say: &mut Say) -> Result<(File, Vec<(OsString, OsS
                     .to_str()
                     .ok_or("the environment file's name is not text")?;
                 envfile::read_and_remove(dir.as_fd(), name).map_err(|e| e.to_string())
-            });
-        match read {
-            Ok(read) => vars = read,
-            Err(why) => {
-                say.line(&format!("the environment file cannot be used: {why}"));
-                return Err(126);
-            }
+            }),
+    };
+    let log = match open_log(&options.log) {
+        Ok(log) => log,
+        Err(why) => {
+            say.line(&why);
+            return Err(Failure::Log);
+        }
+    };
+    say.log = log.try_clone().ok();
+    match vars {
+        Ok(vars) => Ok((log, vars)),
+        Err(why) => {
+            say.line(&format!("the environment file cannot be used: {why}"));
+            Err(Failure::Env)
         }
     }
-    Ok((log, vars))
 }
 
 fn write_record(options: &Options, record: &ExitRecord, say: &mut Say) {
@@ -392,26 +352,35 @@ fn write_record(options: &Options, record: &ExitRecord, say: &mut Say) {
     }
 }
 
+/// Ends the mode before the command ran: the record says what failed.
+fn failed(options: &Options, say: &mut Say, failure: Failure, status: u8) -> u8 {
+    let record = ExitRecord {
+        status: Some(i32::from(status)),
+        failed: Some(failure),
+        ..ExitRecord::default()
+    };
+    write_record(options, &record, say);
+    status
+}
+
 /// Runs the workload as given and returns the status to end with.
 pub fn run(options: &Options) -> u8 {
     let mut say = Say { log: None };
-    let init = rustix::process::getpid().as_raw_nonzero().get() == 1;
-    if !init {
-        // Orphans of the workload become this process's children, so
-        // that it reaps them as the first process of a container would.
-        let _ = rustix::process::set_child_subreaper(Some(rustix::process::getpid()));
-    }
+    let init = sweep::is_init();
+    // Orphans of the workload become this process's children, so that it
+    // reaps them as the first process of a container would.
+    sweep::become_reaper();
     let oom_before = oom_kills();
     let (log, vars) = match prepare(options, &mut say) {
         Ok(prepared) => prepared,
-        Err(status) => return status,
+        Err(failure) => return failed(options, &mut say, failure, 126),
     };
     rustix::process::umask(Mode::from_bits_truncate(WORKLOAD_MASK));
     if let Some((socket, port)) = &options.relay
         && let Err(e) = relay::listen(*port, socket.clone())
     {
         say.line(&format!("the relay cannot listen on 127.0.0.1:{port}: {e}"));
-        return 126;
+        return failed(options, &mut say, Failure::Relay, 126);
     }
     let Some((program, rest)) = options.command.split_first() else {
         return 2;
@@ -427,7 +396,7 @@ pub fn run(options: &Options) -> u8 {
     command.envs(vars);
     let (Ok(out), Ok(err)) = (log.try_clone(), log.try_clone()) else {
         say.line("cannot give the log file to the command");
-        return 126;
+        return failed(options, &mut say, Failure::Start, 126);
     };
     command
         .stdin(Stdio::null())
@@ -439,22 +408,13 @@ pub fn run(options: &Options) -> u8 {
         Ok(child) => child,
         Err(e) => {
             say.line(&format!("cannot run `{}`: {e}", program.to_string_lossy()));
-            let status = if e.kind() == std::io::ErrorKind::NotFound {
-                127
-            } else {
-                126
-            };
-            let record = ExitRecord {
-                status: Some(status),
-                ..ExitRecord::default()
-            };
-            write_record(options, &record, &mut say);
-            return u8::try_from(status).unwrap_or(126);
+            return failed(options, &mut say, Failure::Start, 126);
         }
     };
     let Some(leader) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
         say.line("the command has no process id");
-        return 126;
+        sweep::end_all();
+        return failed(options, &mut say, Failure::Start, 126);
     };
     let group = Arc::new(Group::default());
     group.set(leader.as_raw_nonzero().get());
@@ -462,7 +422,7 @@ pub fn run(options: &Options) -> u8 {
     // passed on now.
     if signals::pass_on(Arc::clone(&group)).is_err() {
         say.line("cannot pass signals on: the command is ended");
-        group.send(nix::sys::signal::Signal::SIGKILL);
+        sweep::signal_all(nix::sys::signal::Signal::SIGKILL);
     }
     let deadline_hit = Arc::new(AtomicBool::new(false));
     if let Some(deadline) = options.deadline {
@@ -473,17 +433,24 @@ pub fn run(options: &Options) -> u8 {
             .spawn(move || {
                 std::thread::sleep(deadline);
                 hit.store(true, Ordering::SeqCst);
+                // Every process the shim can reach, not only the group:
+                // the workload may have made groups and sessions of its
+                // own, and its first process may have left its group.
                 to.send(nix::sys::signal::Signal::SIGTERM);
+                sweep::signal_all(nix::sys::signal::Signal::SIGTERM);
                 std::thread::sleep(GRACE);
                 to.send(nix::sys::signal::Signal::SIGKILL);
+                sweep::signal_all(nix::sys::signal::Signal::SIGKILL);
             });
         if started.is_err() {
             say.line("cannot keep the deadline: the command is ended");
-            group.send(nix::sys::signal::Signal::SIGKILL);
+            sweep::signal_all(nix::sys::signal::Signal::SIGKILL);
         }
     }
     let ended = wait_for(leader, &group);
-    end_the_rest(init);
+    // Nothing of the workload is left before the record is written: as
+    // the first process, no other process of the namespace.
+    sweep::end_all();
     let oom_after = oom_kills();
     let mut record = ExitRecord {
         deadline: deadline_hit.load(Ordering::SeqCst),
@@ -510,6 +477,9 @@ pub fn run(options: &Options) -> u8 {
     };
     if record.deadline {
         say.line("the command was ended at its deadline");
+    }
+    if !init && !sweep::descendants().is_empty() {
+        say.line("a process of the command could not be ended");
     }
     write_record(options, &record, &mut say);
     status

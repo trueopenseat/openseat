@@ -12,10 +12,16 @@
 //!
 //! Each `--version` runs in a process group of its own, and the signals
 //! the shim passes on (`signals`) go to that group while it runs. One that
-//! comes between two of them is dropped.
+//! comes between two of them is dropped. The 10 s are a limit for the
+//! program's end and its output together: a program that has not ended,
+//! or whose output is still held open (by a process it left behind, in
+//! any group or session), when they are over is reported as not answering
+//! (`"ran":false`). Whatever it started is ended after each program
+//! (`sweep`).
 
 use crate::json;
 use crate::signals::{self, Group};
+use crate::sweep;
 use nix::sys::signal::Signal;
 use rustix::process::{WaitId, WaitIdOptions};
 use std::ffi::OsString;
@@ -127,62 +133,104 @@ fn version(path: &OsString) -> String {
             );
         }
     };
-    // Read both, each on its own thread, so that neither pipe fills.
-    let take = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::Builder::new().spawn(move || {
+    // Read both, each on its own thread, so that neither pipe fills. What
+    // they read comes back through a channel, so that waiting for it is
+    // bounded by the same limit as waiting for the program.
+    let (sent, received) = std::sync::mpsc::channel::<(usize, Vec<u8>)>();
+    let take = |n: usize, pipe: Option<Box<dyn Read + Send>>| {
+        let sent = sent.clone();
+        let _ = std::thread::Builder::new().spawn(move || {
             let mut out = Vec::new();
             if let Some(pipe) = pipe {
                 let _ = pipe.take(VERSION_BYTES).read_to_end(&mut out);
             }
-            out
-        })
+            let _ = sent.send((n, out));
+        });
     };
-    let out = take(
+    take(
+        0,
         child
             .stdout
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
     );
-    let err = take(
+    take(
+        1,
         child
             .stderr
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
     );
+    drop(sent);
     let group = group();
     if let Ok(pid) = i32::try_from(child.id()) {
         group.set(pid);
     }
-    let started = Instant::now();
-    // The group is cleared before its first process is reaped, so that a
-    // signal never reaches a group id given to another process.
-    let status = loop {
-        if has_ended(child.id()) {
+    // One limit for everything: the program's end and the end of its
+    // output, which a process it left behind may hold open.
+    let limit = Instant::now() + VERSION_TIME;
+    let mut status = None;
+    let mut read: [Option<Vec<u8>>; 2] = [None, None];
+    let answered = loop {
+        if status.is_none() && has_ended(child.id()) {
+            // Cleared before the first process is reaped, so that a
+            // signal never reaches a group id given to another process.
             group.clear();
-            break child.wait().ok();
+            status = child.wait().ok();
         }
-        if started.elapsed() >= VERSION_TIME {
-            group.send(Signal::SIGKILL);
-            group.clear();
-            let _ = child.wait();
-            break None;
+        let done = read.iter().all(Option::is_some);
+        if status.is_some() && done {
+            break true;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let now = Instant::now();
+        if now >= limit {
+            break false;
+        }
+        let wait = (limit - now).min(Duration::from_millis(20));
+        if let Ok((n, out)) = received.recv_timeout(wait)
+            && let Some(slot) = read.get_mut(n)
+        {
+            *slot = Some(out);
+        }
     };
-    let text = |handle: std::io::Result<std::thread::JoinHandle<Vec<u8>>>| {
-        handle.ok().and_then(|h| h.join().ok()).unwrap_or_default()
-    };
-    let mut printed = text(out);
-    printed.extend(text(err));
+    // Everything the program started ends here, answered or not: as the
+    // first process of a pid namespace every other process of it, else
+    // every descendant (`sweep`).
+    group.send(Signal::SIGKILL);
+    group.clear();
+    sweep::end_all();
+    if !answered {
+        let _ = child.wait();
+        // The pipes are closed now that their writers are gone; what was
+        // read so far is kept.
+        let until = Instant::now() + Duration::from_secs(1);
+        while read.iter().any(Option::is_none) {
+            let now = Instant::now();
+            if now >= until {
+                break;
+            }
+            match received.recv_timeout(until - now) {
+                Ok((n, out)) => {
+                    if let Some(slot) = read.get_mut(n) {
+                        *slot = Some(out);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    let [out, err] = read;
+    let mut printed = out.unwrap_or_default();
+    printed.extend(err.unwrap_or_default());
     printed.truncate(usize::try_from(VERSION_BYTES).unwrap_or(4096));
     let printed = json::string(String::from_utf8_lossy(&printed).trim());
-    match status {
-        Some(status) => format!(
+    match (answered, status) {
+        (true, Some(status)) => format!(
             "{{\"path\":{shown},\"ran\":true,\"status\":{},\"output\":{printed}}}",
             status.code().map_or("null".to_owned(), |c| c.to_string())
         ),
-        None => format!(
-            "{{\"path\":{shown},\"ran\":false,\"error\":\"took longer than 10 s\",\"output\":{printed}}}"
+        _ => format!(
+            "{{\"path\":{shown},\"ran\":false,\"error\":\"did not answer within 10 s\",\"output\":{printed}}}"
         ),
     }
 }
@@ -210,6 +258,9 @@ pub fn run(args: &[OsString]) -> u8 {
         };
         list.push(path.clone());
     }
+    // What a `--version` leaves behind becomes this process's child, so
+    // that it can be ended (`sweep`).
+    sweep::become_reaper();
     let release: Vec<String> = os_release()
         .iter()
         .map(|(k, v)| format!("{}:{}", json::string(k), json::string(v)))

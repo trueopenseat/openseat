@@ -854,3 +854,147 @@ fn a_tree_is_made_read_only_and_the_callers() {
     assert!(walk::is_empty(scene.tree_fd().as_fd()).unwrap());
     scene.untouched();
 }
+
+// ------------------------------------------------- after the review
+
+/// A POSIX ACL in the kernel's form: version 2, then (tag, permissions,
+/// id) for the owner, `extra` as a named user with rwx, the group, the
+/// mask and others.
+fn acl(extra: u32) -> Vec<u8> {
+    let mut out = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (0x01u16, 7u16, u32::MAX),
+        (0x02, 7, extra),
+        (0x04, 5, u32::MAX),
+        (0x10, 7, u32::MAX),
+        (0x20, 5, u32::MAX),
+    ] {
+        out.extend(tag.to_le_bytes());
+        out.extend(perm.to_le_bytes());
+        out.extend(id.to_le_bytes());
+    }
+    out
+}
+
+fn set_attribute(path: &Path, name: &str, value: &[u8]) -> rustix::io::Result<()> {
+    rustix::fs::lsetxattr(path, name, value, rustix::fs::XattrFlags::empty())
+}
+
+fn has_attribute(path: &Path, name: &str) -> bool {
+    let mut buf = [0u8; 256];
+    rustix::fs::lgetxattr(path, name, &mut buf[..]).is_ok()
+}
+
+#[test]
+fn a_finished_or_given_tree_loses_its_acls_and_a_user_attribute_is_refused() {
+    let scene = Scene::new();
+    std::fs::create_dir(scene.tree.join("lib")).unwrap();
+    std::fs::write(scene.tree.join("lib/f"), b"x").unwrap();
+    let file = scene.tree.join("lib/f");
+    let dir = scene.tree.join("lib");
+    match set_attribute(&file, "system.posix_acl_access", &acl(4242)) {
+        Err(rustix::io::Errno::OPNOTSUPP) => {
+            eprintln!("SKIPPED (no POSIX ACLs on this file system): the ACL part");
+        }
+        Err(e) => panic!("cannot set an ACL: {e}"),
+        Ok(()) => {
+            set_attribute(&dir, "system.posix_acl_default", &acl(4242)).unwrap();
+            assert!(has_attribute(&file, "system.posix_acl_access"));
+            walk::make_read_only(scene.tree_fd().as_fd()).unwrap();
+            assert!(!has_attribute(&file, "system.posix_acl_access"));
+            assert!(!has_attribute(&dir, "system.posix_acl_default"));
+            for p in ["", "lib"] {
+                std::fs::set_permissions(scene.tree.join(p), PermissionsExt::from_mode(0o755))
+                    .unwrap();
+            }
+            std::fs::set_permissions(&file, PermissionsExt::from_mode(0o644)).unwrap();
+            set_attribute(&file, "system.posix_acl_access", &acl(4242)).unwrap();
+            let me = rustix::process::geteuid().as_raw();
+            let group = rustix::process::getegid().as_raw();
+            walk::give_to(scene.tree_fd().as_fd(), me, group).unwrap();
+            assert!(!has_attribute(&file, "system.posix_acl_access"));
+        }
+    }
+    match set_attribute(&file, "user.planted", b"x") {
+        Err(rustix::io::Errno::OPNOTSUPP) => {
+            eprintln!("SKIPPED (no user attributes on this file system): the attribute part");
+        }
+        Err(e) => panic!("cannot set an attribute: {e}"),
+        Ok(()) => {
+            let refused = walk::make_read_only(scene.tree_fd().as_fd()).unwrap_err();
+            assert!(
+                refused.to_string().contains("`lib/f`")
+                    && refused.to_string().contains("user.planted"),
+                "{refused}"
+            );
+            let me = rustix::process::geteuid().as_raw();
+            let group = rustix::process::getegid().as_raw();
+            let refused = walk::give_to(scene.tree_fd().as_fd(), me, group).unwrap_err();
+            assert!(refused.to_string().contains("user.planted"), "{refused}");
+        }
+    }
+    scene.untouched();
+}
+
+/// A bind mount made for a test, undone when dropped.
+struct Mounted(PathBuf);
+
+impl Mounted {
+    fn bind(from: &Path, to: &Path) -> Mounted {
+        let status = std::process::Command::new("mount")
+            .arg("--bind")
+            .args([from, to])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mount --bind {from:?} {to:?}");
+        Mounted(to.to_path_buf())
+    }
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("umount")
+            .arg("-l")
+            .arg(&self.0)
+            .status();
+    }
+}
+
+#[test]
+fn mount_points_are_refused_by_check_and_by_remove() {
+    if skip_unless_root("mounting onto names of a tree") {
+        return;
+    }
+    let scene = Scene::new();
+    // A file of another place bound onto a file of the tree.
+    std::fs::write(scene.tree.join("f"), b"x").unwrap();
+    let file_mount = Mounted::bind(&scene.outside.join("canary"), &scene.tree.join("f"));
+    let refusal = scene.check().unwrap_err();
+    assert_eq!(refusal.entry, "f", "{refusal}");
+    assert!(refusal.reason.contains("mount point"), "{refusal}");
+    drop(file_mount);
+    // A directory of another place bound onto a directory: removing the
+    // tree, or that directory itself, empties nothing there.
+    std::fs::create_dir(scene.tree.join("d")).unwrap();
+    let dir_mount = Mounted::bind(&scene.outside.join("dir"), &scene.tree.join("d"));
+    let tree = scene.tree_fd();
+    let refused = walk::remove(tree.as_fd(), OsStr::new("d")).unwrap_err();
+    assert!(refused.to_string().contains("mount point"), "{refused}");
+    let root = scene.open(&scene.root);
+    assert!(walk::remove(root.as_fd(), OsStr::new("tree")).is_err());
+    assert!(scene.outside.join("dir/x").exists());
+    drop(dir_mount);
+    scene.untouched();
+}
+
+#[test]
+fn an_archive_is_unpacked_only_into_an_empty_directory() {
+    let scene = Scene::new();
+    let into = scene.root.join("into");
+    std::fs::create_dir_all(into.join("d")).unwrap();
+    let bytes = archive_of(&[(b"d/x", b'0', 0o644, b"x", b"")]);
+    let refusal = scene.unpack(&bytes, LIMITS).unwrap_err();
+    assert!(refusal.reason.contains("is not empty"), "{refusal}");
+    assert!(!into.join("d/x").exists());
+    scene.untouched();
+}

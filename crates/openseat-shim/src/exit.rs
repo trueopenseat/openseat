@@ -9,6 +9,8 @@
 //! signal=15         the signal that ended it, when one did
 //! oom_kills=1       kills for memory in the container's cgroup while it ran
 //! deadline=true     whether the shim ended it at its deadline
+//! failed=env        what failed before the command started: `log`, `env`,
+//!                   `relay` or `start`; only then
 //! ```
 //!
 //! The workload runs as the same id as the shim and can write in the same
@@ -17,9 +19,12 @@
 //! rest from here only as claims (C94). The shim makes the record hard to
 //! get wrong all the same: it writes it only after the workload and every
 //! other process of the container has ended and been reaped, into a new
-//! file of its own (`O_CREAT | O_EXCL | O_NOFOLLOW`), which it then renames
-//! over the record's name: a link or file the content left at that name is
-//! replaced, never followed or appended to. [`read_claims`] reads without
+//! file of its own (`O_CREAT | O_EXCL | O_NOFOLLOW`) whose name has 128
+//! random bits from the kernel, so that content cannot take it in advance,
+//! and then renames it over the record's name: a link or file the content
+//! left at that name is replaced, never followed or appended to. Where the
+//! shim is not the first process of a pid namespace, a process of the
+//! workload that it could not end may still change the record afterwards. [`read_claims`] reads without
 //! following a link or blocking, and only a regular file of the expected
 //! owner.
 
@@ -39,6 +44,39 @@ pub struct ExitRecord {
     pub signal: Option<i32>,
     pub oom_kills: u64,
     pub deadline: bool,
+    /// What failed before the command started, if anything did.
+    pub failed: Option<Failure>,
+}
+
+/// What failed before the command started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The log file could not be opened.
+    Log,
+    /// The environment file could not be read and removed.
+    Env,
+    /// The relay could not listen.
+    Relay,
+    /// The command could not be started.
+    Start,
+}
+
+impl Failure {
+    /// The word in the record.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Failure::Log => "log",
+            Failure::Env => "env",
+            Failure::Relay => "relay",
+            Failure::Start => "start",
+        }
+    }
+
+    fn parse(word: &str) -> Option<Failure> {
+        [Failure::Log, Failure::Env, Failure::Relay, Failure::Start]
+            .into_iter()
+            .find(|f| f.as_str() == word)
+    }
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -68,6 +106,9 @@ impl ExitRecord {
         }
         out.push_str(&format!("oom_kills={}\n", self.oom_kills));
         out.push_str(&format!("deadline={}\n", self.deadline));
+        if let Some(failed) = self.failed {
+            out.push_str(&format!("failed={}\n", failed.as_str()));
+        }
         out
     }
 
@@ -90,6 +131,7 @@ impl ExitRecord {
                 "signal" => record.signal = Some(value.parse().map_err(|_| bad())?),
                 "oom_kills" => record.oom_kills = value.parse().map_err(|_| bad())?,
                 "deadline" => record.deadline = value.parse().map_err(|_| bad())?,
+                "failed" => record.failed = Some(Failure::parse(value).ok_or_else(bad)?),
                 _ => return Err(invalid("the exit record has a key it may not have")),
             }
             seen.push(key);
@@ -97,8 +139,10 @@ impl ExitRecord {
         Ok(record)
     }
 
-    /// Writes the record as `name` in `dir`: into a new file, then renamed
-    /// over `name`, so that whatever was at that name is replaced and not
+    /// Writes the record as `name` in `dir`: into a new file with a random
+    /// name (`.<name>.<32 hex digits>`; a name that is taken is replaced
+    /// by another random one, as often as needed), then renamed over
+    /// `name`, so that whatever was at that name is replaced and not
     /// followed. A directory at that name is removed first. The file is
     /// mode 0640, so that the Hub's entry on the directory (C91) reaches
     /// it.
@@ -106,22 +150,14 @@ impl ExitRecord {
         single(name)?;
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let pid = rustix::process::getpid().as_raw_nonzero();
-        let mut made = None;
-        for n in 0..64 {
-            let fresh = format!(".{name}.{pid}.{n}");
+        let (fresh, fd) = loop {
+            let fresh = format!(".{name}.{}", random_hex()?);
             match rustix::fs::openat(dir, fresh.as_str(), flags, Mode::from_bits_truncate(0o600)) {
-                Ok(fd) => {
-                    made = Some((fresh, fd));
-                    break;
-                }
-                // Something of that name is there already: the next one.
+                Ok(fd) => break (fresh, fd),
+                // Taken: content cannot guess the next one.
                 Err(Errno::EXIST) => {}
                 Err(e) => return Err(e.into()),
             }
-        }
-        let Some((fresh, fd)) = made else {
-            return Err(io::Error::other("no fresh name for the exit record"));
         };
         let written = (|| {
             rustix::fs::fchmod(&fd, Mode::from_bits_truncate(0o640))?;
@@ -141,6 +177,21 @@ impl ExitRecord {
         }
         written
     }
+}
+
+/// 128 random bits from the kernel, as hexadecimal digits.
+fn random_hex() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        let rest = bytes.get_mut(filled..).unwrap_or(&mut []);
+        match rustix::rand::getrandom(rest, rustix::rand::GetRandomFlags::empty()) {
+            Ok(n) => filled += n,
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Reads the record `name` in `dir` as the Hub does (C94): opened with
@@ -198,12 +249,19 @@ mod tests {
                 signal: None,
                 oom_kills: 2,
                 deadline: false,
+                failed: None,
             },
             ExitRecord {
                 status: None,
                 signal: Some(15),
                 oom_kills: 0,
                 deadline: true,
+                failed: None,
+            },
+            ExitRecord {
+                status: Some(126),
+                failed: Some(Failure::Env),
+                ..ExitRecord::default()
             },
         ] {
             assert_eq!(
@@ -223,6 +281,7 @@ mod tests {
             b"deadline=yes\n",
             b"oom_kills=-1\n",
             b"no equals\n",
+            b"failed=other\n",
             b"\xff=1\n",
         ] {
             assert!(ExitRecord::parse(bad).is_err(), "{bad:?}");

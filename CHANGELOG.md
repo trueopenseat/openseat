@@ -3286,3 +3286,63 @@ This replaces the "Not done" item of the section above: both are done.
   `OPENSEAT_TEST_SHIM` runs these tests against another build of the
   shim, such as the static one.
 - The static shim grew by about 32 KB (4 %) on both architectures.
+
+### Stage 4, piece 4.3-B: changed after its review
+
+The security review of the shim found two high, three medium and several
+low findings. All are fixed; `docs/platforms.md` ("The shim") says what
+holds where.
+
+- A command that left its process group escaped the deadline (high). At
+  the deadline, and when the command's first process ends, the shim now
+  ends every process it can reach: as pid 1 every other process of the
+  container (`kill(-1)`), reaped until none is left; anywhere else the
+  group, its first process and every descendant found in `/proc`, as the
+  reaper of its descendants. Signals passed on as pid 1 reach every
+  process too. New module `src/sweep.rs`.
+- The command could trace the shim and read its memory (high). The shim
+  makes itself not dumpable in `exec`, `relay`, `selftest` and `probe`
+  before any child exists.
+- The command could forge the exit record (medium). The record is
+  written after the sweep, to a new file with a random name from the
+  kernel (`O_CREAT | O_EXCL | O_NOFOLLOW`; a taken name is replaced by
+  another random one), then renamed over `exit`. Not as pid 1, a process
+  that escaped can still overwrite it afterwards (documented).
+- `selftest` could wait without end for a program's leftovers (medium).
+  Its 10 s limit is absolute; at the limit everything the program started
+  is killed and the result is `"ran":false,"error":"did not answer within
+  10 s"`.
+- `probe write` could be answered by the image (medium). It now makes its
+  own file with a random name (`O_CREAT | O_EXCL | O_NOFOLLOW`) in the
+  directory and removes it: `probe write <dir>...`. Every failure gives
+  `errno` and `errno_name`; `open` gives `kind`; `ids` gives `dir_errno`.
+- Low findings: links are given to their owner through a descriptor on
+  the link; the environment file is removed on every path; an early
+  failure writes a record with `status=126` and `failed=log|env|relay|start`;
+  `check` and `remove` refuse mount points (also bind mounts on the same
+  file system); `unpack` refuses a directory that is not empty; finished
+  and given trees lose their ACLs, and a `user.` or `trusted.` extended
+  attribute is refused; without `/proc`, descriptors are closed up to the
+  hard limit; the rule for the shim's `nix` names `process`, which
+  `signal` brought in anyway. An OOM kill of the shim leaves no record
+  (documented: "lost" under C97).
+- Changed test: the maintenance test in `tests/exec.rs` unpacked a second
+  time into the same directory; that is now refused ("is not empty"), and
+  the test expects the refusal. The probe test uses `write` on a
+  directory.
+- New tests, each the attack of the review:
+  `a_command_that_leaves_its_group_is_still_ended_at_the_deadline`,
+  `a_process_that_left_the_group_is_ended_when_the_command_ends`,
+  `the_command_cannot_trace_the_shim_or_read_its_memory`,
+  `a_record_the_command_forged_is_replaced`,
+  `selftest_does_not_wait_past_its_limit_for_what_a_program_left_behind`,
+  `probe_write_says_what_the_kernel_answered` in `tests/exec.rs` (the
+  first, third, fourth and fifth also as pid 1 of a new pid namespace, as
+  root; with `OPENSEAT_TEST_AS_ROOT` set they fail rather than skip
+  where that cannot be made);
+  `a_finished_or_given_tree_loses_its_acls_and_a_user_attribute_is_refused`,
+  `mount_points_are_refused_by_check_and_by_remove` and
+  `an_archive_is_unpacked_only_into_an_empty_directory` in
+  `tests/hostile.rs`.
+- The static shim is now 867,528 bytes (x86_64) and 871,728 (aarch64),
+  about 8 % more than before.
