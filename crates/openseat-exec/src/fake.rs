@@ -241,6 +241,10 @@ struct Inner {
     queued_runs: VecDeque<RunBehaviour>,
     runs: BTreeMap<RunId, FakeRun>,
     removed_runs: Vec<RunId>,
+    /// `Environments::heal` with its key, and `heal_all` as `None`, in
+    /// order, interleaved with the removals of environments as
+    /// `Some("removed <key>")`.
+    healed: Vec<Option<String>>,
     failing_removals: u32,
     /// Runs whose removal fails every time.
     stuck_removals: std::collections::HashSet<RunId>,
@@ -342,6 +346,7 @@ impl FakeBackend {
                 queued_runs: VecDeque::new(),
                 runs: BTreeMap::new(),
                 removed_runs: Vec::new(),
+                healed: Vec::new(),
                 failing_removals: 0,
                 stuck_removals: std::collections::HashSet::new(),
                 stuck_stops: std::collections::HashSet::new(),
@@ -847,6 +852,13 @@ impl FakeBackend {
     /// The runs that were removed, in order.
     pub fn removed_runs(&self) -> Vec<RunId> {
         self.lock().removed_runs.clone()
+    }
+
+    /// What was put right of cut-off builds, in order: `Some(key)` for
+    /// `Environments::heal`, `None` for `heal_all`, and
+    /// `Some("removed <key>")` for each removal of an environment.
+    pub fn healed(&self) -> Vec<Option<String>> {
+        self.lock().healed.clone()
     }
 }
 
@@ -1422,9 +1434,12 @@ impl Environments for FakeBackend {
     }
 
     fn remove(&self, key: &str) -> Result<()> {
-        self.lock().calls.push(Call::RemoveEnvironment {
+        let mut inner = self.lock();
+        inner.calls.push(Call::RemoveEnvironment {
             key: key.to_owned(),
         });
+        inner.healed.push(Some(format!("removed {key}")));
+        drop(inner);
         match self.environments() {
             Some(environments) => environments.remove(key),
             None => Ok(()),
@@ -1450,6 +1465,28 @@ impl Environments for FakeBackend {
             match environments {
                 Some(environments) => environments.discard_resolution(id).await,
                 None => Ok(()),
+            }
+        })
+    }
+
+    fn heal(&self, key: &str) -> BoxFuture<'_, Result<()>> {
+        self.lock().healed.push(Some(key.to_owned()));
+        let (environments, key) = (self.environments(), key.to_owned());
+        Box::pin(async move {
+            match environments {
+                Some(environments) => environments.heal(&key).await,
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
+        self.lock().healed.push(None);
+        let environments = self.environments();
+        Box::pin(async move {
+            match environments {
+                Some(environments) => environments.heal_all().await,
+                None => Vec::new(),
             }
         })
     }

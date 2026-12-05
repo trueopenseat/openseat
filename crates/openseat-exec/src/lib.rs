@@ -38,9 +38,9 @@ pub mod set;
 pub mod systemd;
 
 pub use backend::{
-    Backend, BoxFuture, Capabilities, Capacity, Check, DynBackend, EnvKind, EnvironmentRef,
-    EnvironmentSpec, Environments, Established, ExitReason, FileWork, HubSocketPlace, InstanceRef,
-    Interpreter, ListedInstance, ListenMode, Location, LogSink, Output, ProbeResult, Protection,
-    ProtectionReport, ReplaceCheck, RunRef, Status, Storage,
+    Backend, BoxFuture, Capabilities, Capacity, Check, DynBackend, EnvKind, EnvironmentHold,
+    EnvironmentRef, EnvironmentSpec, Environments, Established, ExitReason, FileWork,
+    HubSocketPlace, InstanceRef, Interpreter, ListedInstance, ListenMode, Location, LogSink,
+    Output, ProbeResult, Protection, ProtectionReport, ReplaceCheck, RunRef, Status, Storage,
 };
 pub use logs::{LogLine, LogStream};

@@ -937,6 +937,18 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+impl ProcessBackend {
+    /// [`crate::env::EnvBuilder::heal`] with this kind's runner.
+    pub async fn heal_environment(&self, key: &str) -> Result<()> {
+        self.builder.heal(key, &LocalRunner).await
+    }
+
+    /// [`crate::env::EnvBuilder::heal_all`] with this kind's runner.
+    pub async fn heal_environments(&self) -> Vec<(String, openseat_types::error::Error)> {
+        self.builder.heal_all(&LocalRunner).await
+    }
+}
+
 crate::backend::environments_of_backend!(ProcessBackend);
 
 #[cfg(test)]

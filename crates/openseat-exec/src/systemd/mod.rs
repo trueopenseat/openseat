@@ -1189,6 +1189,26 @@ fn explain_lost_build(err: HelperError) -> Error {
     )
 }
 
+impl SystemdBackend {
+    fn build_runner(&self) -> HelperRunner {
+        HelperRunner {
+            client: Arc::clone(&self.client),
+            layout: self.layout.clone(),
+        }
+    }
+
+    /// [`crate::env::EnvBuilder::heal`] with the helper's runner: what a
+    /// build unit left is removed by the helper.
+    pub async fn heal_environment(&self, key: &str) -> Result<()> {
+        self.builder.heal(key, &self.build_runner()).await
+    }
+
+    /// [`crate::env::EnvBuilder::heal_all`] with the helper's runner.
+    pub async fn heal_environments(&self) -> Vec<(String, openseat_types::error::Error)> {
+        self.builder.heal_all(&self.build_runner()).await
+    }
+}
+
 crate::backend::environments_of_backend!(SystemdBackend);
 
 #[cfg(test)]

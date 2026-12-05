@@ -850,23 +850,79 @@ impl EnvBuilder {
     }
 
     /// Removes an environment, finished or not. Succeeds when there is none.
+    /// What a build cut off left that is still the build's own is not
+    /// removed this way: [`EnvBuilder::heal`] first. The environment at the
+    /// key's place goes first, the earlier one set aside after it, and the
+    /// note last, so that a removal that stops half-way never brings an
+    /// earlier environment back.
     pub fn remove(&self, key: &str) -> Result<()> {
         if !is_key(key) {
             return Err(invalid_key(key));
         }
         let env_dir = self.layout.environment(key);
-        remove_tree(&replaced_path(&env_dir, key))
-            .and_then(|()| hub_remove(&env_dir))
+        hub_remove(&env_dir)
+            .and_then(|()| remove_tree(&replaced_path(&env_dir, key)))
             .and_then(|()| remove_note(&building_path(&env_dir, key)))
             .map_err(|e| io_error("cannot remove the environment", &e))
+    }
+
+    /// Puts right, under the key's lock, what a build of `key` that was
+    /// cut off left ([`heal_at`]): the runner discards what is still the
+    /// build's, by the id the key's note names. Nothing to do when no
+    /// build was cut off.
+    pub async fn heal(&self, key: &str, runner: &impl BuildRunner) -> Result<()> {
+        if !is_key(key) {
+            return Err(invalid_key(key));
+        }
+        let key_lock = {
+            let mut building = self.building.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(building.entry(key.to_owned()).or_default())
+        };
+        let _held = key_lock.lock().await;
+        let env_dir = self.layout.environment(key);
+        heal_at(key, &env_dir, &replaced_path(&env_dir, key), |build| {
+            runner.discard(key, build)
+        })
+        .await
+    }
+
+    /// [`EnvBuilder::heal`] for every key that has a note of a build or an
+    /// earlier environment set aside: at the Hub's start, for keys that
+    /// may never be deployed again. Returns the keys it could not put
+    /// right, each with its error.
+    pub async fn heal_all(&self, runner: &impl BuildRunner) -> Vec<(String, Error)> {
+        let envs = self.layout.data_dir().join("envs");
+        let mut keys = std::collections::BTreeSet::new();
+        if let Ok(entries) = std::fs::read_dir(&envs) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let key = name
+                    .strip_prefix(".building-")
+                    .or_else(|| name.strip_prefix(".replaced-"));
+                if let Some(key) = key.filter(|key| is_key(key)) {
+                    keys.insert(key.to_owned());
+                }
+            }
+        }
+        let mut failed = Vec::new();
+        for key in keys {
+            if let Err(e) = self.heal(&key, runner).await {
+                failed.push((key, e));
+            }
+        }
+        failed
     }
 
     /// Builds the environment, or returns the finished one with this key.
     /// A finished one whose record names another platform than this
     /// host's is not used: it is built again in its place, which is what
     /// a rebuild after an upgrade is for. Under the key's lock, right
-    /// before, `spec.before_replacing` checks that nothing uses it; the
-    /// caller keeps anything from starting on it until the call ends.
+    /// before, `spec.before_replacing` checks that nothing uses it; without
+    /// that check the call is refused and nothing is moved. The hold the
+    /// check carries, which keeps starts from the environment waiting, is
+    /// taken over and let go only once the new environment is finished or
+    /// the earlier one is back, also when a task does that after a cancel.
     ///
     /// An environment holds its own path, so it cannot be built elsewhere
     /// and moved. The earlier one is moved aside, beside it, while the new
@@ -922,11 +978,22 @@ impl EnvBuilder {
         // A finished environment for another platform: moved aside until
         // the new one is finished, once the caller has checked again,
         // under the key's lock, that nothing uses it.
+        // Without a check, it is not moved: nothing would keep starts
+        // from it, or see what uses it.
         let in_place = self.record(&spec.key).is_some();
+        let mut hold = None;
         if in_place {
-            if let Some(check) = &spec.before_replacing {
-                check.run().await?;
-            }
+            let Some(check) = &spec.before_replacing else {
+                return Err(Error::new(
+                    ErrorCode::DeployInterrupted,
+                    "an environment built for another platform is built again in its place \
+                     only after a check of what uses it, and none was given",
+                ));
+            };
+            check.run().await?;
+            // Starts stay held until the earlier environment is back or
+            // the new one is finished.
+            hold = check.take_hold();
             std::fs::rename(&env_dir, &aside)
                 .map_err(|e| io_error("cannot move the earlier environment aside", &e))?;
         }
@@ -937,8 +1004,10 @@ impl EnvBuilder {
             key: spec.key.clone(),
             env_dir: env_dir.clone(),
             aside: aside.clone(),
+            build: spec.build_id,
             discard: Some(runner.discard(&spec.key, spec.build_id)),
             lock: Arc::clone(&key_lock),
+            hold,
             done: false,
         };
         write_note(&note, spec.build_id)
@@ -1794,21 +1863,40 @@ async fn heal_at(
 /// what it left is put right ([`heal_at`]): at once after a failure, and
 /// from a task of its own, under the key's lock, after a cancel. With no
 /// runtime left to run that task, the next call for the key does it.
+///
+/// It acts only for its own build: once the key's note names another
+/// build, which can be a newer one cut off in turn, it leaves the key to
+/// that build's clean-up and does nothing. The hold of a build in place
+/// goes with it, so that nothing starts from the key before the earlier
+/// environment is back.
 struct CutOff {
     key: String,
     env_dir: PathBuf,
     aside: PathBuf,
+    build: BuildId,
     /// The runner's discard of this build: it stops the build first.
     discard: Option<BoxFuture<'static, Result<()>>>,
     lock: Arc<tokio::sync::Mutex<()>>,
+    /// The hold of a build in place, let go after the heal.
+    hold: Option<crate::backend::EnvironmentHold>,
     /// Nothing is left to put right from the drop.
     done: bool,
 }
 
 impl CutOff {
+    /// Whether what lies at the key's place is still this build's to put
+    /// right: the note names it. Without a note, no newer build is there
+    /// either, as a build writes its note before it writes anything else.
+    fn own(&self) -> bool {
+        read_note(&building_path(&self.env_dir, &self.key)).is_none_or(|named| named == self.build)
+    }
+
     /// Called under the key's lock.
     async fn heal_now(&mut self) -> Result<()> {
         let discard = self.discard.take();
+        if !self.own() {
+            return Ok(());
+        }
         heal_at(&self.key, &self.env_dir, &self.aside, |_| {
             discard.unwrap_or_else(|| Box::pin(async { Ok(()) }))
         })
@@ -1834,6 +1922,9 @@ impl Drop for CutOff {
             && let std::task::Poll::Ready(result) = discard.as_mut().poll(&mut waker)
         {
             self.discard = None;
+            if !self.own() {
+                return;
+            }
             let mut heal =
                 std::pin::pin!(heal_at(
                     &self.key,
@@ -1849,8 +1940,10 @@ impl Drop for CutOff {
             key: std::mem::take(&mut self.key),
             env_dir: std::mem::take(&mut self.env_dir),
             aside: std::mem::take(&mut self.aside),
+            build: self.build,
             discard: self.discard.take(),
             lock: Arc::clone(&self.lock),
+            hold: self.hold.take(),
             done: true,
         };
         runtime.spawn(async move {
@@ -1910,6 +2003,7 @@ pub(crate) fn remove_tree(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::ReplaceCheck;
 
     fn platform() -> Platform {
         Platform {
@@ -2757,7 +2851,11 @@ mod tests {
         layout: Layout,
         ends: Ends,
         plants: bool,
+        /// Each discard as it is done.
         discarded: Arc<Mutex<Vec<(String, BuildId)>>>,
+        /// The discard of this build waits for the gate, as the helper's
+        /// does: the clean-up of a cancel then runs from a task.
+        waits: Option<(BuildId, Arc<tokio::sync::Notify>)>,
     }
 
     impl BuildRunner for Unit {
@@ -2795,9 +2893,19 @@ mod tests {
         }
 
         fn discard(&self, key: &str, build: BuildId) -> BoxFuture<'static, Result<()>> {
-            self.discarded.lock().unwrap().push((key.to_owned(), build));
             let env = self.layout.environment(key);
+            let (discarded, key) = (Arc::clone(&self.discarded), key.to_owned());
+            let gate = self
+                .waits
+                .as_ref()
+                .filter(|(id, _)| *id == build)
+                .map(|(_, gate)| Arc::clone(gate));
             Box::pin(async move {
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
+                discarded.lock().unwrap().push((key, build));
+                // The helper removes by key whatever a build left there.
                 remove_tree(&env).unwrap();
                 Ok(())
             })
@@ -2833,8 +2941,263 @@ mod tests {
         EnvironmentSpec {
             lockfile,
             build_id: BuildId::new(),
+            before_replacing: Some(ReplaceCheck::new(|| Box::pin(async { Ok(()) }))),
             ..shared_spec(SpaceId::new())
         }
+    }
+
+    /// Waits up to two seconds for `done`.
+    async fn until(done: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A build in place is moved aside only after its check, under the
+    /// key's lock: a check that fails, or none at all, leaves the earlier
+    /// environment where it was, and nothing is built.
+    #[tokio::test]
+    async fn a_build_in_place_moves_nothing_without_a_check_that_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let builder =
+            EnvBuilder::with_platform(layout.clone(), BuildSettings::default(), platform());
+        let key = "c".repeat(64);
+        let env = built_for_another_platform(&layout, &key);
+        let discarded = Arc::new(Mutex::new(Vec::new()));
+        let unit = Unit {
+            layout: layout.clone(),
+            ends: Ends::Finished,
+            plants: false,
+            discarded: Arc::clone(&discarded),
+            waits: None,
+        };
+        let untouched = |builder: &EnvBuilder| {
+            assert_eq!(builder.platform_changed(&key), Some(true));
+            assert!(builder.record(&key).is_some(), "still at its place");
+            assert!(!replaced_path(&env, &key).exists());
+            assert!(!building_path(&env, &key).exists());
+            assert_eq!(builder.builds_run(), 0);
+        };
+
+        let checked = Arc::new(AtomicU64::new(0));
+        let mut spec = in_place_spec(dir.path());
+        spec.key = key.clone();
+        let count = Arc::clone(&checked);
+        spec.before_replacing = Some(ReplaceCheck::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async {
+                Err(Error::new(
+                    ErrorCode::DeployCancelled,
+                    "still in use by a sharer",
+                ))
+            })
+        }));
+        let refused = builder
+            .prepare(spec, LogSink::discard(), &unit)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::DeployCancelled);
+        assert_eq!(checked.load(Ordering::Relaxed), 1);
+        untouched(&builder);
+
+        let mut spec = in_place_spec(dir.path());
+        spec.key = key.clone();
+        spec.before_replacing = None;
+        let refused = builder
+            .prepare(spec, LogSink::discard(), &unit)
+            .await
+            .unwrap_err();
+        assert!(refused.message.contains("none was given"), "{refused}");
+        untouched(&builder);
+    }
+
+    /// A cancelled build in place whose discard has to wait, as under
+    /// `systemd`, is put right from a task: the starts stay held until the
+    /// earlier environment is back, not only until the cancel.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_hold_of_a_cancelled_build_in_place_lasts_until_the_earlier_one_is_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let builder =
+            EnvBuilder::with_platform(layout.clone(), BuildSettings::default(), platform());
+        let key = "d".repeat(64);
+        let env = built_for_another_platform(&layout, &key);
+        let aside = replaced_path(&env, &key);
+        let starts = Arc::new(tokio::sync::RwLock::new(()));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let discarded = Arc::new(Mutex::new(Vec::new()));
+
+        let mut spec = in_place_spec(dir.path());
+        spec.key = key.clone();
+        let build = spec.build_id;
+        spec.before_replacing = spec.before_replacing.map(|check| {
+            check.holding(crate::backend::EnvironmentHold::new(
+                Arc::clone(&starts).try_write_owned().unwrap(),
+            ))
+        });
+        let unit = Unit {
+            layout: layout.clone(),
+            ends: Ends::Never,
+            plants: true,
+            discarded: Arc::clone(&discarded),
+            waits: Some((build, Arc::clone(&gate))),
+        };
+        let cut = tokio::time::timeout(
+            Duration::from_millis(200),
+            builder.prepare(spec, LogSink::discard(), &unit),
+        )
+        .await;
+        assert!(cut.is_err(), "the build was still running");
+
+        // The discard waits: the earlier environment is not back yet, and
+        // nothing may start.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(aside.exists());
+        assert!(starts.try_read().is_err(), "starts are still held");
+
+        gate.notify_one();
+        until(|| !aside.exists() && starts.try_read().is_ok()).await;
+        assert_eq!(*discarded.lock().unwrap(), vec![(key.clone(), build)]);
+        assert_eq!(builder.platform_changed(&key), Some(true));
+        assert_eq!(
+            std::fs::read_to_string(env.join("lib/earlier")).unwrap(),
+            "earlier"
+        );
+        assert!(!building_path(&env, &key).exists());
+        assert!(starts.try_read().is_ok(), "the hold went with the heal");
+    }
+
+    /// What a build in place left when the Hub stopped, under a key that
+    /// is not built again: the removal alone cannot take a tree that is
+    /// still the build's, and loses nothing when it fails; at start the
+    /// runner discards it by the note's id and the earlier environment is
+    /// back, after which the key can be removed.
+    #[tokio::test]
+    async fn what_a_stop_left_under_a_key_not_built_again_is_put_right_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let builder =
+            EnvBuilder::with_platform(layout.clone(), BuildSettings::default(), platform());
+        let discarded = Arc::new(Mutex::new(Vec::new()));
+        let unit = Unit {
+            layout: layout.clone(),
+            ends: Ends::Finished,
+            plants: false,
+            discarded: Arc::clone(&discarded),
+            waits: None,
+        };
+        let stopped = |key: &str| {
+            let env = built_for_another_platform(&layout, key);
+            let crashed = BuildId::new();
+            std::fs::rename(&env, replaced_path(&env, key)).unwrap();
+            write_note(&building_path(&env, key), crashed).unwrap();
+            std::fs::create_dir_all(&env).unwrap();
+            std::fs::write(env.join("owned-by-the-build"), "").unwrap();
+            (env, crashed)
+        };
+        let (first, second) = ("f".repeat(64), "9".repeat(64));
+        let (env, crashed) = stopped(&first);
+        let (other_env, other_crashed) = stopped(&second);
+
+        assert!(
+            builder.remove(&first).is_err(),
+            "a tree only the build's runner can remove"
+        );
+        assert!(
+            replaced_path(&env, &first).exists(),
+            "the earlier one is kept"
+        );
+
+        assert!(builder.heal_all(&unit).await.is_empty());
+        for (key, env, crashed) in [
+            (&first, &env, crashed),
+            (&second, &other_env, other_crashed),
+        ] {
+            assert!(discarded.lock().unwrap().contains(&(key.clone(), crashed)));
+            assert_eq!(builder.platform_changed(key), Some(true));
+            assert!(!replaced_path(env, key).exists());
+            assert!(!building_path(env, key).exists());
+        }
+        builder.remove(&first).unwrap();
+        assert!(!env.exists());
+        assert_eq!(builder.platform_changed(&first), None);
+    }
+
+    /// Two cancelled builds in place of one key, whose clean-ups queue
+    /// behind each other with the older one last: it leaves the newer
+    /// build's tree to that build's own clean-up, which discards it by
+    /// its own id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_late_clean_up_of_an_older_build_leaves_a_newer_one_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let builder = Arc::new(EnvBuilder::with_platform(
+            layout.clone(),
+            BuildSettings::default(),
+            platform(),
+        ));
+        let key = "e".repeat(64);
+        let env = built_for_another_platform(&layout, &key);
+        let aside = replaced_path(&env, &key);
+        let note = building_path(&env, &key);
+        let discarded = Arc::new(Mutex::new(Vec::new()));
+        let start = |gate: &Arc<tokio::sync::Notify>| {
+            let mut spec = in_place_spec(dir.path());
+            spec.key = key.clone();
+            let build = spec.build_id;
+            let unit = Unit {
+                layout: layout.clone(),
+                ends: Ends::Never,
+                plants: true,
+                discarded: Arc::clone(&discarded),
+                waits: Some((build, Arc::clone(gate))),
+            };
+            let builder = Arc::clone(&builder);
+            let task = tokio::spawn(async move {
+                let _ = builder.prepare(spec, LogSink::discard(), &unit).await;
+            });
+            (build, task)
+        };
+        let (first_gate, second_gate) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+
+        let (first, first_task) = start(&first_gate);
+        until(|| read_note(&note) == Some(first)).await;
+        assert_eq!(read_note(&note), Some(first));
+        // The second waits for the key's lock before the first is
+        // cancelled, so it goes before the first one's clean-up.
+        let (second, second_task) = start(&second_gate);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        first_task.abort();
+        // The second puts right what the first left, by the note, and
+        // builds in turn; then it is cancelled too.
+        until(|| read_note(&note) == Some(second)).await;
+        assert_eq!(read_note(&note), Some(second));
+        assert_eq!(*discarded.lock().unwrap(), vec![(key.clone(), first)]);
+        second_task.abort();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // The first one's clean-up runs first, then the second one's.
+        first_gate.notify_one();
+        second_gate.notify_one();
+        until(|| !aside.exists() && !note.exists()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            *discarded.lock().unwrap(),
+            vec![(key.clone(), first), (key.clone(), second)],
+            "each build is discarded once, by its own id"
+        );
+        assert_eq!(builder.platform_changed(&key), Some(true));
+        assert_eq!(
+            std::fs::read_to_string(env.join("lib/earlier")).unwrap(),
+            "earlier"
+        );
     }
 
     /// A build in place whose tree only its runner can remove, as under
@@ -2857,6 +3220,7 @@ mod tests {
             ends,
             plants: true,
             discarded: Arc::clone(&discarded),
+            waits: None,
         };
         let earlier_is_back = |builder: &EnvBuilder| {
             assert_eq!(builder.platform_changed(&key), Some(true));

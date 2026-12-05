@@ -304,6 +304,16 @@ impl Environments for Scripted {
         let envs = self.envs();
         Box::pin(async move { Environments::discard_resolution(&*envs, id).await })
     }
+    fn heal(&self, key: &str) -> openseat_exec::backend::BoxFuture<'_, Result<()>> {
+        let (envs, key) = (self.envs(), key.to_owned());
+        Box::pin(async move { Environments::heal(&*envs, &key).await })
+    }
+    fn heal_all(
+        &self,
+    ) -> openseat_exec::backend::BoxFuture<'_, Vec<(String, openseat_types::error::Error)>> {
+        let envs = self.envs();
+        Box::pin(async move { Environments::heal_all(&*envs).await })
+    }
 }
 
 /// The name of the one backend of these tests.
