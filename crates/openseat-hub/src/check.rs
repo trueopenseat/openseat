@@ -539,12 +539,18 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
         let _ = writeln!(out, "  PROBLEM: {problem}");
     }
     // What `startup::build` refuses, said here, so that `check` and a
-    // start agree.
-    if let Err(problem) =
-        startup::refuse_testing_backend(config, startup::hub_uid(), startup::present)
-    {
+    // start agree. The user ids and capabilities judged are those of the
+    // process that runs `check`, so the line says whose they are.
+    let privileges = startup::privileges();
+    let uid = privileges.as_ref().map(|p| p.uids[1]).ok();
+    if let Err(problem) = startup::refuse_testing_backend(config, privileges, startup::present) {
         problems += 1;
-        let _ = writeln!(out, "  PROBLEM: the Hub refuses to start: {problem}");
+        let _ = writeln!(
+            out,
+            "  PROBLEM: a Hub started by the user running `check` ({}) refuses to start: \
+             {problem} Run `check` as the user the Hub runs as.",
+            uid.map_or_else(|| "user id unknown".to_owned(), |u| format!("user id {u}"))
+        );
     }
 
     let _ = writeln!(out, "listener:");

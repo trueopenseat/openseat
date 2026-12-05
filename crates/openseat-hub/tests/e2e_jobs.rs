@@ -33,7 +33,7 @@ mod common;
 
 use common::{ADMIN_PASSWORD, Hub, Ran, cli_command, hub_binary};
 use serde_json::Value;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -1474,6 +1474,17 @@ fn hostile_output_is_refused_and_nothing_outside_the_tree_changes() {
     let outside_before = std::fs::metadata(&outside).unwrap();
     let passwd_before = std::fs::read("/etc/passwd").unwrap();
     let passwd_meta = std::fs::metadata("/etc/passwd").unwrap();
+    // A file the test's own user, and so a Hub of that user, may write,
+    // outside the Hub's data: /etc/passwd shows nothing when the Hub runs
+    // unprivileged, since it could not write there anyway.
+    let writable_dir = tempfile::Builder::new()
+        .prefix("osw")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let writable = writable_dir.path().join("writable.txt");
+    std::fs::write(&writable, "the test's own file\n").unwrap();
+    std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let writable_before = std::fs::metadata(&writable).unwrap();
 
     let space = "hostile";
     let dir = hostile_space(&hub, space);
@@ -1483,8 +1494,10 @@ fn hostile_output_is_refused_and_nothing_outside_the_tree_changes() {
         .to_owned();
     let victim_path = victim_file.display().to_string();
     let outside_path = outside.display().to_string();
+    let writable_path = writable.display().to_string();
     for (what, more) in [
         ("link", vec![]),
+        ("link", vec![("HOSTILE_TARGET", writable_path.as_str())]),
         (
             "link-to-space",
             vec![("HOSTILE_TARGET", victim_path.as_str())],
@@ -1526,6 +1539,14 @@ fn hostile_output_is_refused_and_nothing_outside_the_tree_changes() {
     let passwd_after = std::fs::metadata("/etc/passwd").unwrap();
     assert_eq!(passwd_after.mode(), passwd_meta.mode());
     assert_eq!(passwd_after.uid(), passwd_meta.uid());
+    assert_eq!(std::fs::read(&writable).unwrap(), b"the test's own file\n");
+    let writable_after = std::fs::metadata(&writable).unwrap();
+    assert_eq!(writable_after.mode(), writable_before.mode());
+    assert_eq!(writable_after.nlink(), 1);
+    assert_eq!(
+        writable_after.modified().unwrap(),
+        writable_before.modified().unwrap()
+    );
     assert_eq!(std::fs::read(&victim_file).unwrap(), victim_before);
     assert!(page(&hub, victim).contains("OPENSEAT_FIXTURE quarto-markdown"));
     assert_eq!(std::fs::read(&outside).unwrap(), b"outside the tree\n");
