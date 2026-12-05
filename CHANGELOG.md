@@ -5876,7 +5876,7 @@ Builds in place, as decision C129 (1) to (5) says.
   takes the lock.
 - A note of a build that is not understood has its own code,
   `restore.build_note_unknown` (the operator's fault), not
-  `instance.lost` (C129(3)). There are now 138 error codes. The key is
+  `instance.lost` (C129(3)). There are now 139 error codes. The key is
   held and named in `admin status` until an operator clears it;
   [troubleshooting.md](docs/troubleshooting.md#restorebuild_note_unknown)
   says what to remove on each kind. The clean-up goes on with the other
