@@ -18,7 +18,7 @@ case "${HOSTILE:-link}" in
     # A second name for a file outside the output.
     ln "${HOSTILE_TARGET:?a file to link to}" "$out/outside" ;;
   many)
-    for n in $(seq 1 200); do echo "$n" > "$out/file-$n.txt"; done ;;
+    for n in $(seq 1 "${HOSTILE_FILES:-200}"); do echo "$n" > "$out/file-$n.txt"; done ;;
   large)
     head -c "${HOSTILE_BYTES:-3000000}" /dev/zero > "$out/large.bin" ;;
 esac

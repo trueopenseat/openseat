@@ -1545,25 +1545,61 @@ fn hostile_output_is_refused_and_nothing_outside_the_tree_changes() {
     }
 }
 
+/// `limits.output_size` and `limits.output_files` of the test of output
+/// limits on `process`. `scripts/host-tests.sh` writes the same into the
+/// helper's configuration, which is what checks an output on `systemd`.
+const OUTPUT_SIZE: u64 = 16 << 20;
+const OUTPUT_FILES: u32 = 500;
+/// The largest limits that test plants an output beyond.
+const PLANTABLE_SIZE: u64 = 256 << 20;
+const PLANTABLE_FILES: u32 = 5000;
+
+/// The output limits a run of the test's Hub is checked against: on
+/// `systemd` the helper checks an output against its own configuration,
+/// which a test cannot change, so these are the helper's.
+fn output_limits() -> (u64, u32) {
+    if common::test_backend() != common::TestBackend::Systemd {
+        return (OUTPUT_SIZE, OUTPUT_FILES);
+    }
+    let limits = common::host_config().limits;
+    let (size, files) = (limits.output_size.as_bytes(), limits.output_files);
+    assert!(
+        size <= PLANTABLE_SIZE && files <= PLANTABLE_FILES,
+        "the helper's configuration has `limits.output_size` = {} and `limits.output_files` = \
+         {files}, too large to plant an output beyond them; `scripts/host-tests.sh` writes \
+         {} and {OUTPUT_FILES}",
+        limits.output_size,
+        openseat_types::units::ByteSize::from_bytes(OUTPUT_SIZE),
+    );
+    (size, files)
+}
+
 #[test]
 fn output_beyond_the_size_or_the_file_limit_is_refused() {
     let Some(quarto) = quarto_or_skip("the test of output limits") else {
         return;
     };
+    // The Hub's configuration says the limits the helper has, as on an
+    // installation, where the two read one file.
+    let (size, files) = output_limits();
     let hub = hub_with_quarto(
         &quarto,
-        "\n[limits]\noutput_size = \"8MiB\"\noutput_files = 150\n",
+        &format!("\n[limits]\noutput_size = \"{size}B\"\noutput_files = {files}\n"),
     );
     let space = "too-much-output";
     let dir = hostile_space(&hub, space);
 
-    let large = plant(&hub, &dir, space, "large", &[("HOSTILE_BYTES", "12000000")]);
+    let bytes = (size + (4 << 20)).to_string();
+    let large = plant(&hub, &dir, space, "large", &[("HOSTILE_BYTES", &bytes)]);
     assert_eq!(large["reason"], "run.output_too_large", "{large}");
     assert!(
-        large["message"].as_str().is_some_and(|m| m.contains("8")),
+        large["message"]
+            .as_str()
+            .is_some_and(|m| m.contains(&size.to_string())),
         "the message names the limit: {large}"
     );
-    let many = plant(&hub, &dir, space, "many", &[]);
+    let count = (files + 50).to_string();
+    let many = plant(&hub, &dir, space, "many", &[("HOSTILE_FILES", &count)]);
     assert_eq!(many["reason"], "run.output_too_large", "{many}");
 
     assert_eq!(outputs(&hub, space).len(), 1);

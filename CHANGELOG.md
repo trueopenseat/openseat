@@ -2295,6 +2295,18 @@ their harness, scripts and CI only; the Hub is unchanged.
 - The configuration of a Hub on the helper, `host_config` and
   `missing_controllers` moved from `e2e_systemd.rs` to `tests/common`.
 - `docs/platforms.md` says what the neutral suite is and where it runs.
+- Fixed: on the `systemd` backend a Quarto document with Python chunks
+  in a space with `network = "allow"`, the default, failed to render:
+  "Kernel died before replying to kernel_info", after "Address family
+  not supported by protocol". The run's unit allowed no netlink sockets,
+  with which Jupyter and ZeroMQ list the interfaces before they bind to
+  the loopback address; only `network = "deny"` had them. A run that asks
+  for a loopback interface now has netlink with either setting. Found by
+  the neutral suite's first run on a host.
+- The test of output limits in `e2e_jobs` plants an output beyond the
+  limits that check it: on `systemd` the helper's, which
+  `scripts/host-tests.sh` now writes (`output_size = "16MiB"`,
+  `output_files = 500`), and the same numbers on `process`.
 
 ### Stage 4, piece 4.2-B
 
