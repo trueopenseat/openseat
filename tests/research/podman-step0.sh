@@ -316,17 +316,31 @@ limits_round() {
   else
     res "L1[$label]" PASS "memory: allocation beyond 64 MiB killed; run exit $rc; $oom; $(out | grep -iv '^survived' | head -3 | tr '\n' ' ')"
   fi
-  # Counted with built-ins only: under a full limit nothing can be forked.
-  show pm run --rm --network=none --pids-limit=32 "$ALPINE_TAG" sh -c 'cat /sys/fs/cgroup/pids.max; i=0; while [ $i -lt 100 ]; do sleep 20 & i=$((i+1)); done 2>/dev/null; n=0; for p in /proc/[0-9]*; do n=$((n+1)); done; echo procs=$n; echo pids.current=$(cat /sys/fs/cgroup/pids.current); kill $(jobs -p) 2>/dev/null; true'
-  local procs
-  procs=$(out | sed -n 's/^procs=//p')
-  if [ -n "$procs" ] && [ "$procs" -le 33 ]; then
-    res "L2[$label]" PASS "pids: 100 forks under a limit of 32 left $procs processes; $(out | head -1)"
-    show pm run --rm --network=none --pids-limit=64 "$ALPINE_TAG" sh -c 'f() { f | f & }; f; sleep 5; n=0; for p in /proc/[0-9]*; do n=$((n+1)); done; echo procs=$n; echo pids.current=$(cat /sys/fs/cgroup/pids.current)'
-    res "L3[$label]" INFO "fork bomb under pids 64: $(out | grep procs= | tail -1); exit $?"
+  # The shell in the container dies when a fork is refused, so the count is
+  # read on the host from the container's cgroup.
+  pm rm -f s0l2 >/dev/null 2>&1
+  pm run -d --name s0l2 --network=none --pids-limit=32 "$ALPINE_TAG" sleep 300 >/dev/null 2>&1
+  local cg
+  cg=/sys/fs/cgroup$(pm inspect -f '{{.State.CgroupPath}}' s0l2 2>/dev/null)
+  show pm exec s0l2 sh -c 'i=0; while [ $i -lt 100 ]; do sleep 120 & i=$((i+1)); done; echo started-all'
+  local procs events
+  procs=$(cat "$cg/pids.current" 2>/dev/null); events=$(cat "$cg/pids.events" 2>/dev/null | tr '\n' ' ')
+  if [ -n "$procs" ] && [ "$procs" -le 32 ] && ! out | grep -q started-all; then
+    res "L2[$label]" PASS "pids: 100 forks under a limit of 32: pids.current=$procs, pids.events: $events; exec exit/out: $(out | tail -2 | tr '\n' ' ')"
   else
-    res "L2[$label]" FAIL "pids: 100 forks under a limit of 32 left ${procs:-?} processes; $(out | head -2 | tr '\n' ' '); fork bomb not attempted"
+    res "L2[$label]" FAIL "pids: 100 forks under a limit of 32: pids.current=${procs:-?} (cgroup ${cg##*/}), pids.events: $events; $(out | tail -2 | tr '\n' ' ')"
   fi
+  pm rm -f -t 0 s0l2 >/dev/null 2>&1
+  pm run -d --name s0l3 --network=none --pids-limit=64 "$ALPINE_TAG" sleep 300 >/dev/null 2>&1
+  cg=/sys/fs/cgroup$(pm inspect -f '{{.State.CgroupPath}}' s0l3 2>/dev/null)
+  asrt timeout 10 podman exec s0l3 sh -c 'f() { f | f & }; f' >/dev/null 2>&1
+  sleep 2
+  local hostok=no
+  asrt true && hostok=yes
+  res "L3[$label]" INFO "fork bomb under pids 64: pids.current=$(cat "$cg/pids.current" 2>/dev/null) pids.events: $(cat "$cg/pids.events" 2>/dev/null | tr '\n' ' '); the runtime user can still start a process: $hostok"
+  local t0=$(date +%s%N)
+  pm rm -f -t 0 s0l3 >/dev/null 2>&1
+  res "L3b[$label]" INFO "removing the fork-bombed container took $(( ($(date +%s%N)-t0)/1000000 )) ms; left: $(pm ps -a --filter name=s0l3 -q | wc -l)"
   show pm run --rm --network=none --cpus=0.5 "$ALPINE_TAG" sh -c 'cat /sys/fs/cgroup/cpu.max; a=$(sed -n "s/usage_usec //p" /sys/fs/cgroup/cpu.stat); timeout 4 sh -c "while :; do :; done"; b=$(sed -n "s/usage_usec //p" /sys/fs/cgroup/cpu.stat); echo used_usec=$((b-a))'
   local used
   used=$(out | sed -n 's/^used_usec=//p')
