@@ -1,0 +1,19 @@
+{
+  "source": "documentation",
+  "note": "Written from the documentation, not recorded.",
+  "call": "tag",
+  "args": {
+    "image": "e3cc35665ff89db570c6c2a9bf58c672cf016faf77aead5acdbd0e07d23a6b93",
+    "repo": "localhost/openseat/keep",
+    "tag": "e3cc35665ff89db570c6c2a9bf58c672cf016faf77aead5acdbd0e07d23a6b93"
+  },
+  "request": {
+    "method": "POST",
+    "target": "/v4.0.0/libpod/images/e3cc35665ff89db570c6c2a9bf58c672cf016faf77aead5acdbd0e07d23a6b93/tag?repo=localhost%2Fopenseat%2Fkeep&tag=e3cc35665ff89db570c6c2a9bf58c672cf016faf77aead5acdbd0e07d23a6b93",
+    "body": null
+  },
+  "response": {
+    "status": 201,
+    "headers": {}
+  }
+}

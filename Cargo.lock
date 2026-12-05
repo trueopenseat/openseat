@@ -2730,6 +2730,9 @@ dependencies = [
 name = "openseat-exec"
 version = "0.1.0"
 dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "openseat-types",
  "rustix",
  "serde",

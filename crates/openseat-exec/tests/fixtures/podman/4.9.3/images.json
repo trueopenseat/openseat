@@ -1,0 +1,42 @@
+{
+  "source": "documentation",
+  "note": "Written from the documentation, not recorded.",
+  "call": "images",
+  "args": {},
+  "request": {
+    "method": "GET",
+    "target": "/v4.0.0/libpod/images/json",
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": [
+      {
+        "Id": "e3cc35665ff89db570c6c2a9bf58c672cf016faf77aead5acdbd0e07d23a6b93",
+        "ParentId": "",
+        "RepoTags": [
+          "docker.io/library/alpine:3.20"
+        ],
+        "RepoDigests": [
+          "docker.io/library/alpine@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        ],
+        "Created": 1736337650,
+        "Size": 8090000,
+        "SharedSize": 0,
+        "VirtualSize": 8090000,
+        "Labels": null,
+        "Containers": 0,
+        "Names": [
+          "docker.io/library/alpine:3.20"
+        ],
+        "Digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "History": [
+          "docker.io/library/alpine:3.20"
+        ]
+      }
+    ]
+  }
+}

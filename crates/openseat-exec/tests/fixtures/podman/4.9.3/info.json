@@ -1,0 +1,183 @@
+{
+  "source": "documentation",
+  "note": "Written from the documentation, not recorded. Field names from podman-info(1) and libpod's swagger; values from Step 0 (U2, A10, versions) where it showed them.",
+  "call": "info",
+  "args": {},
+  "request": {
+    "method": "GET",
+    "target": "/v4.0.0/libpod/info",
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "host": {
+        "arch": "amd64",
+        "buildahVersion": "1.33.7",
+        "cgroupManager": "systemd",
+        "cgroupVersion": "v2",
+        "cgroupControllers": [
+          "cpu",
+          "memory",
+          "pids"
+        ],
+        "conmon": {
+          "package": "conmon_2.1.10+ds1-1build2_amd64",
+          "path": "/usr/bin/conmon",
+          "version": "conmon version 2.1.10, commit: unknown"
+        },
+        "cpus": 4,
+        "cpuUtilization": {
+          "userPercent": 1.5,
+          "systemPercent": 0.8,
+          "idlePercent": 97.7
+        },
+        "databaseBackend": "sqlite",
+        "distribution": {
+          "distribution": "ubuntu",
+          "codename": "noble",
+          "version": "24.04"
+        },
+        "eventLogger": "journald",
+        "freeLocks": 2048,
+        "hostname": "recorded-runner",
+        "idMappings": {
+          "gidmap": [
+            {
+              "container_id": 0,
+              "host_id": 997,
+              "size": 1
+            },
+            {
+              "container_id": 1,
+              "host_id": 1000000,
+              "size": 65536
+            }
+          ],
+          "uidmap": [
+            {
+              "container_id": 0,
+              "host_id": 997,
+              "size": 1
+            },
+            {
+              "container_id": 1,
+              "host_id": 1000000,
+              "size": 65536
+            }
+          ]
+        },
+        "kernel": "6.8.0-1017-azure",
+        "logDriver": "journald",
+        "memFree": 13000000000,
+        "memTotal": 16000000000,
+        "networkBackend": "netavark",
+        "networkBackendInfo": {
+          "backend": "netavark",
+          "version": "netavark 1.4.0",
+          "package": "netavark_1.4.0-4_amd64",
+          "path": "/usr/lib/podman/netavark",
+          "dns": {
+            "version": "aardvark-dns 1.4.0",
+            "package": "aardvark-dns_1.4.0-5_amd64",
+            "path": "/usr/lib/podman/aardvark-dns"
+          }
+        },
+        "ociRuntime": {
+          "name": "crun",
+          "package": "crun_1.14.1-1_amd64",
+          "path": "/usr/bin/crun",
+          "version": "crun version 1.14.1\ncommit: de537a7965bfbe9992e2cfae0baeb56a08128171\nrundir: /run/user/997/crun\nspec: 1.0.0\n+SYSTEMD +SELINUX +APPARMOR +CAP +SECCOMP +EBPF +WASM:wasmedge +YAJL"
+        },
+        "os": "linux",
+        "pasta": {
+          "executable": "/usr/bin/pasta",
+          "package": "passt_0.0~git20240220.1e6f92b-1_amd64",
+          "version": "pasta unknown version"
+        },
+        "remoteSocket": {
+          "exists": true,
+          "path": "/run/openseat-podman/podman.sock"
+        },
+        "security": {
+          "apparmorEnabled": false,
+          "capabilities": "CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_FOWNER,CAP_FSETID,CAP_KILL,CAP_NET_BIND_SERVICE,CAP_SETFCAP,CAP_SETGID,CAP_SETPCAP,CAP_SETUID,CAP_SYS_CHROOT",
+          "rootless": true,
+          "seccompEnabled": true,
+          "seccompProfilePath": "/usr/share/containers/seccomp.json",
+          "selinuxEnabled": false
+        },
+        "serviceIsRemote": true,
+        "slirp4netns": {
+          "executable": "/usr/bin/slirp4netns",
+          "package": "slirp4netns_1.2.1-1build2_amd64",
+          "version": "slirp4netns version 1.2.1"
+        },
+        "swapFree": 4000000000,
+        "swapTotal": 4000000000,
+        "uptime": "0h 5m 0.00s",
+        "variant": ""
+      },
+      "plugins": {
+        "volume": [
+          "local"
+        ],
+        "network": [
+          "bridge",
+          "macvlan",
+          "ipvlan"
+        ],
+        "log": [
+          "k8s-file",
+          "none",
+          "passthrough",
+          "journald"
+        ],
+        "authorization": null
+      },
+      "registries": {},
+      "store": {
+        "configFile": "/var/lib/openseat-runtime/.config/containers/storage.conf",
+        "containerStore": {
+          "number": 0,
+          "paused": 0,
+          "running": 0,
+          "stopped": 0
+        },
+        "graphDriverName": "overlay",
+        "graphOptions": {},
+        "graphRoot": "/var/lib/openseat-runtime/.local/share/containers/storage",
+        "graphRootAllocated": 100000000000,
+        "graphRootUsed": 50000000000,
+        "graphStatus": {
+          "Backing Filesystem": "extfs",
+          "Native Overlay Diff": "true",
+          "Supports d_type": "true",
+          "Supports shifting": "false",
+          "Supports volatile": "true",
+          "Using metacopy": "false"
+        },
+        "imageCopyTmpDir": "/var/tmp",
+        "imageStore": {
+          "number": 1
+        },
+        "runRoot": "/run/user/997/containers",
+        "transientStore": false,
+        "volumePath": "/var/lib/openseat-runtime/.local/share/containers/storage/volumes"
+      },
+      "version": {
+        "APIVersion": "4.9.3",
+        "Version": "4.9.3",
+        "GoVersion": "go1.22.2",
+        "GitCommit": "",
+        "BuiltTime": "Thu Jan  1 00:00:00 1970",
+        "Built": 0,
+        "OsArch": "linux/amd64",
+        "Os": "linux"
+      }
+    }
+  }
+}

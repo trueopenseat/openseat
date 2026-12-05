@@ -1,0 +1,25 @@
+{
+  "source": "documentation",
+  "note": "Written from the documentation, not recorded. Body `OK` and `Libpod-API-Version: 4.9.3` were seen by Step 0 (A8); the other headers are from the documentation.",
+  "call": "ping",
+  "args": {},
+  "request": {
+    "method": "GET",
+    "target": "/v4.0.0/libpod/_ping",
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Api-Version": "1.41",
+      "Buildkit-Version": "",
+      "Cache-Control": "no-cache",
+      "Content-Type": "text/plain; charset=utf-8",
+      "Docker-Experimental": "true",
+      "Libpod-Api-Version": "4.9.3",
+      "Libpod-Buildah-Version": "1.33.7",
+      "Pragma": "no-cache"
+    },
+    "text": "OK"
+  }
+}

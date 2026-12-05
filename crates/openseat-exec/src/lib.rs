@@ -15,6 +15,8 @@
 //! * [`runs`]: what the backends share for runs of jobs.
 //! * [`connect`]: the one way every kind connects to an instance's socket,
 //!   without following a link (C74).
+//! * [`podman`]: the client of the container runtime's API and the body
+//!   that makes a container (C72, C93), used by no kind yet.
 //! * [`conformance`]: the tests every backend must pass.
 
 pub mod backend;
@@ -27,6 +29,7 @@ pub mod fake;
 pub mod hub_dir;
 pub mod kinds;
 pub mod logs;
+pub mod podman;
 pub mod probe;
 mod proc;
 pub mod process;

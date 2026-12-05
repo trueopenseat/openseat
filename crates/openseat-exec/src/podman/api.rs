@@ -1,0 +1,1081 @@
+//! The client of the container runtime's API (C72): libpod's HTTP API,
+//! under the fixed prefix [`PREFIX`], over the runtime's Unix socket.
+//!
+//! *   Fifteen calls, listed in [`CALLS`], and no other: no pull, build,
+//!     exec, attach, logs, archive, volume, network, secret or system
+//!     call. Every request's path is made from its entry of `CALLS`; each
+//!     argument that goes into a path is percent-encoded as one segment,
+//!     so no argument can reach another path.
+//! *   HTTP/1.1 over a fresh connection per call, from the [`Connector`].
+//!     The real connector, [`socket_connector`], opens the socket without
+//!     following a link and checks its owner and its listener
+//!     ([`crate::connect`], C74).
+//! *   Every call has a time limit: `api_timeout`, the create call
+//!     [`CREATE_TIMEOUT`], a stop its grace plus `api_timeout`, a wait
+//!     the limit its caller gives. The limit covers connecting, sending
+//!     and reading the whole answer.
+//! *   An answer's body is read up to [`MAX_BODY`] and no further: a longer
+//!     one is refused, and so is one that says it is longer.
+//! *   Each call accepts the statuses libpod 4.9 documents for it. A
+//!     documented refusal is [`ApiError::Status`] with libpod's message;
+//!     any other status is [`ApiError::Decode`]. An answer that is not
+//!     what libpod sends (not JSON, cut short, a wrong type where the Hub
+//!     relies on the value) is [`ApiError::Decode`], never a panic.
+//! *   Every error names the call. None holds a whole answer: at most a
+//!     cut, escaped part of libpod's own message, and nothing the Hub
+//!     sent.
+//!
+//! The answers are parsed leniently where the runtime may add fields, and
+//! strictly where the Hub's safety depends on a value: ids must be ids, and
+//! what liveness and the runtime's checks read is optional rather than
+//! given a default, so that a missing value is never taken for a safe one.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+pub use hyper::Method;
+use hyper::Request;
+use hyper::body::Bytes;
+use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderMap};
+use hyper_util::rt::TokioIo;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
+use tokio::net::UnixStream;
+
+use crate::backend::BoxFuture;
+use crate::connect::Owner;
+use crate::podman::spec::{self, ContainerPlan};
+
+/// The prefix of every path: libpod's API as of 4.0.0, which 4.9 serves.
+pub const PREFIX: &str = "/v4.0.0/libpod";
+
+/// The largest answer read. A longer one is refused without being read.
+pub const MAX_BODY: usize = 4 << 20;
+
+/// The time limit of the create call.
+pub const CREATE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Makes one connection to the runtime's socket.
+pub type Connector = Arc<dyn Fn() -> BoxFuture<'static, io::Result<UnixStream>> + Send + Sync>;
+
+/// The connector of the runtime's socket `name` in `dir`: opened without
+/// following a link, a socket owned by `owner` and listened on by it
+/// ([`crate::connect::connect`], C74).
+pub fn socket_connector(dir: PathBuf, name: String, owner: Owner) -> Connector {
+    Arc::new(move || {
+        let (dir, name) = (dir.clone(), name.clone());
+        Box::pin(async move { crate::connect::connect(&dir, &name, owner).await })
+    })
+}
+
+/// Every path the client knows, with its method, in the order of
+/// [`Call::ALL`]. `{…}` is one path segment given by the caller.
+pub const CALLS: [(Method, &str); 15] = [
+    (Method::GET, "/_ping"),
+    (Method::GET, "/info"),
+    (Method::GET, "/version"),
+    (Method::GET, "/images/{name}/json"),
+    (Method::GET, "/images/json"),
+    (Method::POST, "/images/{id}/tag"),
+    (Method::POST, "/images/{id}/untag"),
+    (Method::POST, "/containers/create"),
+    (Method::POST, "/containers/{id}/start"),
+    (Method::POST, "/containers/{id}/stop"),
+    (Method::POST, "/containers/{id}/kill"),
+    (Method::POST, "/containers/{id}/wait"),
+    (Method::GET, "/containers/{id}/json"),
+    (Method::GET, "/containers/json"),
+    (Method::DELETE, "/containers/{id}"),
+];
+
+/// One of the fifteen calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Call {
+    Ping,
+    Info,
+    Version,
+    ImageInspect,
+    Images,
+    Tag,
+    Untag,
+    Create,
+    Start,
+    Stop,
+    Kill,
+    Wait,
+    Inspect,
+    List,
+    Delete,
+}
+
+impl Call {
+    /// Every call, in the order of [`CALLS`].
+    pub const ALL: [Call; 15] = [
+        Call::Ping,
+        Call::Info,
+        Call::Version,
+        Call::ImageInspect,
+        Call::Images,
+        Call::Tag,
+        Call::Untag,
+        Call::Create,
+        Call::Start,
+        Call::Stop,
+        Call::Kill,
+        Call::Wait,
+        Call::Inspect,
+        Call::List,
+        Call::Delete,
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The call's method.
+    pub fn method(self) -> Method {
+        CALLS[self.index()].0.clone()
+    }
+
+    /// The call's path under [`PREFIX`], with its `{…}` segments.
+    pub fn path(self) -> &'static str {
+        CALLS[self.index()].1
+    }
+
+    /// The statuses that are success, as libpod 4.9 documents them. `304`
+    /// is a start of a running container or a stop of a stopped one.
+    pub fn success(self) -> &'static [u16] {
+        match self {
+            Call::Ping | Call::Info | Call::Version | Call::Images => &[200],
+            Call::ImageInspect | Call::Inspect | Call::List | Call::Wait => &[200],
+            Call::Tag | Call::Untag | Call::Create => &[201],
+            Call::Start | Call::Stop => &[204, 304],
+            Call::Kill => &[204],
+            // 4.x answers 200 with a report per container; 204 earlier.
+            Call::Delete => &[200, 204],
+        }
+    }
+
+    /// The refusals libpod 4.9 documents for the call: [`ApiError::Status`].
+    pub fn refusals(self) -> &'static [u16] {
+        match self {
+            Call::Ping | Call::Info | Call::Version | Call::Images => &[500],
+            Call::ImageInspect | Call::Inspect => &[404, 500],
+            Call::List => &[400, 500],
+            Call::Wait => &[400, 404, 500],
+            Call::Tag | Call::Untag | Call::Create | Call::Delete => &[400, 404, 409, 500],
+            Call::Start | Call::Stop => &[404, 500],
+            Call::Kill => &[404, 409, 500],
+        }
+    }
+}
+
+impl fmt::Display for Call {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "`{} {}`", self.method(), self.path())
+    }
+}
+
+/// What a call failed with. Every message names the call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApiError {
+    /// The socket could not be connected to, or the connection failed
+    /// before an answer came.
+    Unavailable(String),
+    /// The runtime refused with a status libpod documents for the call;
+    /// `message` names the call and holds libpod's message, cut.
+    Status { code: u16, message: String },
+    /// The answer is not what libpod sends: an undocumented status, not
+    /// JSON, cut short, too long, or a value of the wrong kind.
+    Decode(String),
+    /// No whole answer within the call's time limit.
+    Timeout { call: Call, after: Duration },
+    /// The client refused to send the call: an argument it cannot place,
+    /// or a container plan that is refused ([`spec::check`]).
+    Argument(String),
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ApiError::Unavailable(text) | ApiError::Decode(text) | ApiError::Argument(text) => {
+                f.write_str(text)
+            }
+            ApiError::Status { code, message } => write!(f, "{message} (status {code})"),
+            ApiError::Timeout { call, after } => write!(
+                f,
+                "{call}: the container runtime gave no answer within {} ms",
+                after.as_millis()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+/// The longest part of libpod's message kept in an error.
+const MAX_MESSAGE: usize = 300;
+
+/// Cuts and escapes a text for a message.
+fn cut(text: &str, max: usize) -> String {
+    let mut out: String = text.chars().take(max).collect::<String>();
+    if out.len() < text.len() {
+        out.push_str("...");
+    }
+    out.escape_debug().to_string()
+}
+
+/// libpod's message from an error answer, if it has one.
+fn libpod_message(body: &[u8]) -> String {
+    #[derive(Deserialize)]
+    struct Answer {
+        message: Option<String>,
+        cause: Option<String>,
+    }
+    match serde_json::from_slice::<Answer>(body) {
+        Ok(Answer {
+            message: Some(m), ..
+        }) if !m.is_empty() => cut(&m, MAX_MESSAGE),
+        Ok(Answer { cause: Some(c), .. }) if !c.is_empty() => cut(&c, MAX_MESSAGE),
+        _ => "no message".into(),
+    }
+}
+
+/// Percent-encodes everything but the unreserved characters, so that the
+/// value is one path segment or one query value whatever it holds.
+fn encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The longest argument placed in a path or a query.
+const MAX_ARGUMENT: usize = 1024;
+
+fn check_argument(call: Call, what: &str, value: &str) -> Result<(), ApiError> {
+    let bad = if value.is_empty() {
+        Some("is empty")
+    } else if value == "." || value == ".." {
+        Some("is `.` or `..`")
+    } else if value.len() > MAX_ARGUMENT {
+        Some("is too long")
+    } else if value.chars().any(char::is_control) {
+        Some("holds a control character")
+    } else {
+        None
+    };
+    match bad {
+        Some(why) => Err(ApiError::Argument(format!(
+            "{call}: the {what} `{}` {why}; nothing was sent",
+            cut(value, 80)
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The request target of `call`: the prefix, its path with each `{…}`
+/// replaced by one encoded segment, and the query.
+fn target(call: Call, segments: &[&str], query: &[(&str, &str)]) -> Result<String, ApiError> {
+    let mut out = String::from(PREFIX);
+    let mut rest = call.path();
+    let mut given = segments.iter();
+    while let Some(open) = rest.find('{') {
+        let close = rest[open..]
+            .find('}')
+            .map(|c| open + c)
+            .unwrap_or(rest.len());
+        let what = &rest[open + 1..close];
+        let Some(value) = given.next() else {
+            return Err(ApiError::Argument(format!("{call}: the {what} is missing")));
+        };
+        check_argument(call, what, value)?;
+        out.push_str(&rest[..open]);
+        out.push_str(&encode(value));
+        rest = &rest[(close + 1).min(rest.len())..];
+    }
+    out.push_str(rest);
+    if given.next().is_some() {
+        return Err(ApiError::Argument(format!("{call}: too many arguments")));
+    }
+    for (i, (key, value)) in query.iter().enumerate() {
+        check_argument(call, key, value)?;
+        out.push(if i == 0 { '?' } else { '&' });
+        out.push_str(key);
+        out.push('=');
+        out.push_str(&encode(value));
+    }
+    Ok(out)
+}
+
+/// Aborts the connection's task when the call ends, however it ends.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// An answer: its status, headers and whole body.
+struct Answer {
+    status: u16,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+/// The client. Cheap to clone; holds no connection between calls.
+#[derive(Clone)]
+pub struct Client {
+    connect: Connector,
+    timeout: Duration,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Client {
+    /// A client that connects with `connect` for every call, and gives
+    /// each call `timeout` (`api_timeout`) unless its own limit differs.
+    pub fn new(connect: Connector, timeout: Duration) -> Client {
+        Client { connect, timeout }
+    }
+
+    /// The time limit of `call`, but `stop` (its grace plus this) and
+    /// `wait` (its caller's).
+    pub fn time_limit(&self, call: Call) -> Duration {
+        match call {
+            Call::Create => CREATE_TIMEOUT,
+            _ => self.timeout,
+        }
+    }
+
+    async fn exchange(
+        &self,
+        call: Call,
+        target: String,
+        body: Option<Vec<u8>>,
+        limit: Duration,
+    ) -> Result<Answer, ApiError> {
+        match tokio::time::timeout(limit, self.exchange_unlimited(call, target, body)).await {
+            Ok(answer) => answer,
+            Err(_) => Err(ApiError::Timeout { call, after: limit }),
+        }
+    }
+
+    async fn exchange_unlimited(
+        &self,
+        call: Call,
+        target: String,
+        body: Option<Vec<u8>>,
+    ) -> Result<Answer, ApiError> {
+        let unavailable = |what: &str, e: &dyn fmt::Display| {
+            ApiError::Unavailable(format!("{call}: {what}: {e}"))
+        };
+        let stream = (self.connect)()
+            .await
+            .map_err(|e| unavailable("cannot connect to the container runtime's socket", &e))?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| unavailable("the connection failed", &e))?;
+        let _driver = AbortOnDrop(tokio::spawn(async move {
+            let _ = connection.await;
+        }));
+        let mut request = Request::builder()
+            .method(call.method())
+            .uri(&target)
+            .header(HOST, "d");
+        if body.is_some() {
+            request = request.header(CONTENT_TYPE, "application/json");
+        }
+        let request = request
+            .body(Full::new(Bytes::from(body.unwrap_or_default())))
+            .map_err(|e| ApiError::Argument(format!("{call}: the request cannot be made: {e}")))?;
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|e| unavailable("no answer", &e))?;
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let too_long = || {
+            ApiError::Decode(format!(
+                "{call}: the answer is longer than {} MiB and was not read",
+                MAX_BODY >> 20
+            ))
+        };
+        if let Some(length) = headers.get(CONTENT_LENGTH) {
+            match length.to_str().ok().and_then(|l| l.parse::<u64>().ok()) {
+                Some(length) if length > MAX_BODY as u64 => return Err(too_long()),
+                Some(_) => {}
+                None => {
+                    return Err(ApiError::Decode(format!(
+                        "{call}: the answer's length is not a number"
+                    )));
+                }
+            }
+        }
+        let body = Limited::new(response.into_body(), MAX_BODY)
+            .collect()
+            .await
+            .map_err(|e| {
+                if e.downcast_ref::<LengthLimitError>().is_some() {
+                    too_long()
+                } else {
+                    ApiError::Decode(format!("{call}: the answer was cut short or malformed"))
+                }
+            })?
+            .to_bytes();
+        Ok(Answer {
+            status,
+            headers,
+            body,
+        })
+    }
+
+    /// Sends `call` and accepts only its success statuses.
+    async fn send(
+        &self,
+        call: Call,
+        target: String,
+        body: Option<Vec<u8>>,
+        limit: Duration,
+        refused: impl FnOnce(u16, String) -> String,
+    ) -> Result<Answer, ApiError> {
+        let answer = self.exchange(call, target, body, limit).await?;
+        if call.success().contains(&answer.status) {
+            Ok(answer)
+        } else if call.refusals().contains(&answer.status) {
+            let message = libpod_message(&answer.body);
+            Err(ApiError::Status {
+                code: answer.status,
+                message: refused(answer.status, message),
+            })
+        } else {
+            Err(ApiError::Decode(format!(
+                "{call}: the runtime answered with status {}, which libpod does not give for \
+                 this call",
+                answer.status
+            )))
+        }
+    }
+
+    /// `send` with the plain message of a refusal.
+    async fn plain(
+        &self,
+        call: Call,
+        target: String,
+        body: Option<Vec<u8>>,
+        limit: Duration,
+    ) -> Result<Answer, ApiError> {
+        self.send(call, target, body, limit, |_, message| {
+            format!("{call}: the container runtime refused: {message}")
+        })
+        .await
+    }
+
+    /// `GET /_ping`: the answer `OK` and libpod's API version.
+    pub async fn ping(&self) -> Result<Ping, ApiError> {
+        let call = Call::Ping;
+        let answer = self
+            .plain(call, target(call, &[], &[])?, None, self.time_limit(call))
+            .await?;
+        if answer.body.trim_ascii() != b"OK" {
+            return Err(ApiError::Decode(format!("{call}: the answer is not `OK`")));
+        }
+        let header = |name: &str| {
+            answer
+                .headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        Ok(Ping {
+            libpod_api_version: header("Libpod-API-Version"),
+            api_version: header("API-Version"),
+        })
+    }
+
+    /// `GET /info`.
+    pub async fn info(&self) -> Result<Info, ApiError> {
+        let call = Call::Info;
+        let answer = self
+            .plain(call, target(call, &[], &[])?, None, self.time_limit(call))
+            .await?;
+        decode(call, &answer.body)
+    }
+
+    /// `GET /version`.
+    pub async fn version(&self) -> Result<Version, ApiError> {
+        let call = Call::Version;
+        let answer = self
+            .plain(call, target(call, &[], &[])?, None, self.time_limit(call))
+            .await?;
+        decode(call, &answer.body)
+    }
+
+    /// `GET /images/{name}/json`: an image by reference or id. Its `Id`
+    /// must be an image id.
+    pub async fn image_inspect(&self, name: &str) -> Result<ImageInspect, ApiError> {
+        let call = Call::ImageInspect;
+        let answer = self
+            .send(
+                call,
+                target(call, &[name], &[])?,
+                None,
+                self.time_limit(call),
+                |status, message| match status {
+                    404 => format!(
+                        "{call}: the image `{}` is not in the container runtime's storage: \
+                         {message}",
+                        cut(name, 200)
+                    ),
+                    _ => format!("{call}: the container runtime refused: {message}"),
+                },
+            )
+            .await?;
+        let mut image: ImageInspect = decode(call, &answer.body)?;
+        image.id = image_id(call, &image.id)?;
+        Ok(image)
+    }
+
+    /// `GET /images/json`: every image. Each `Id` must be an image id.
+    pub async fn images(&self) -> Result<Vec<ImageSummary>, ApiError> {
+        let call = Call::Images;
+        let answer = self
+            .plain(call, target(call, &[], &[])?, None, self.time_limit(call))
+            .await?;
+        let mut images: Nullable<Vec<ImageSummary>> = decode(call, &answer.body)?;
+        for image in &mut images.0 {
+            image.id = image_id(call, &image.id)?;
+        }
+        Ok(images.0)
+    }
+
+    /// `POST /images/{id}/tag?repo=&tag=`.
+    pub async fn tag(&self, image: &str, repo: &str, tag: &str) -> Result<(), ApiError> {
+        let call = Call::Tag;
+        let target = target(call, &[image], &[("repo", repo), ("tag", tag)])?;
+        self.plain(call, target, None, self.time_limit(call))
+            .await?;
+        Ok(())
+    }
+
+    /// `POST /images/{id}/untag?repo=&tag=`.
+    pub async fn untag(&self, image: &str, repo: &str, tag: &str) -> Result<(), ApiError> {
+        let call = Call::Untag;
+        let target = target(call, &[image], &[("repo", repo), ("tag", tag)])?;
+        self.plain(call, target, None, self.time_limit(call))
+            .await?;
+        Ok(())
+    }
+
+    /// `POST /containers/create` with the body of `plan`
+    /// ([`spec::create_body`]): the only body the client sends. A refusal
+    /// names the image.
+    pub async fn create(&self, plan: &ContainerPlan) -> Result<Created, ApiError> {
+        let call = Call::Create;
+        let body = spec::create_body(plan)
+            .map_err(|e| ApiError::Argument(format!("{call}: {e}; nothing was sent")))?;
+        let bytes = serde_json::to_vec(&body)
+            .map_err(|e| ApiError::Argument(format!("{call}: the body cannot be written: {e}")))?;
+        let image = plan.image_id.as_str();
+        let answer = self
+            .send(
+                call,
+                target(call, &[], &[])?,
+                Some(bytes),
+                self.time_limit(call),
+                |status, message| match status {
+                    404 => format!(
+                        "{call}: the image `{image}` is not in the container runtime's storage: \
+                         {message}"
+                    ),
+                    _ => format!(
+                        "{call}: the container runtime refused a container of the image \
+                         `{image}`: {message}"
+                    ),
+                },
+            )
+            .await?;
+        let mut created: Created = decode(call, &answer.body)?;
+        created.id = container_id(call, &created.id)?;
+        Ok(created)
+    }
+
+    /// `POST /containers/{id}/start`. Already running is success.
+    pub async fn start(&self, id: &str) -> Result<(), ApiError> {
+        let call = Call::Start;
+        self.plain(call, target(call, &[id], &[])?, None, self.time_limit(call))
+            .await?;
+        Ok(())
+    }
+
+    /// `POST /containers/{id}/stop?timeout=N`: signal 15, then a kill
+    /// after `grace` (whole seconds, rounded up). Its limit is the grace
+    /// plus `api_timeout`. Already stopped is success.
+    pub async fn stop(&self, id: &str, grace: Duration) -> Result<(), ApiError> {
+        let call = Call::Stop;
+        let seconds = grace.as_secs() + u64::from(grace.subsec_nanos() > 0);
+        let seconds_text = seconds.to_string();
+        let target = target(call, &[id], &[("timeout", &seconds_text)])?;
+        let limit = Duration::from_secs(seconds).saturating_add(self.timeout);
+        self.plain(call, target, None, limit).await?;
+        Ok(())
+    }
+
+    /// `POST /containers/{id}/kill?signal=S`, `signal` 1 to 64.
+    pub async fn kill(&self, id: &str, signal: i32) -> Result<(), ApiError> {
+        let call = Call::Kill;
+        if !(1..=64).contains(&signal) {
+            return Err(ApiError::Argument(format!(
+                "{call}: {signal} is not a signal; nothing was sent"
+            )));
+        }
+        let signal = signal.to_string();
+        let target = target(call, &[id], &[("signal", &signal)])?;
+        self.plain(call, target, None, self.time_limit(call))
+            .await?;
+        Ok(())
+    }
+
+    /// `POST /containers/{id}/wait?condition=exited`: the exit code, for
+    /// maintenance and probe containers, within `limit`.
+    pub async fn wait(&self, id: &str, limit: Duration) -> Result<i32, ApiError> {
+        let call = Call::Wait;
+        let target = target(call, &[id], &[("condition", "exited")])?;
+        let answer = self.plain(call, target, None, limit).await?;
+        // libpod writes the code as text; a JSON number reads the same.
+        std::str::from_utf8(&answer.body)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+            .ok_or_else(|| ApiError::Decode(format!("{call}: the answer is not an exit code")))
+    }
+
+    /// `GET /containers/{id}/json`.
+    pub async fn inspect(&self, id: &str) -> Result<ContainerInspect, ApiError> {
+        let call = Call::Inspect;
+        let answer = self
+            .plain(call, target(call, &[id], &[])?, None, self.time_limit(call))
+            .await?;
+        let mut container: ContainerInspect = decode(call, &answer.body)?;
+        container.id = container_id(call, &container.id)?;
+        Ok(container)
+    }
+
+    /// `GET /containers/json?all=true&filters={"label":["<key>=<value>"]}`:
+    /// every container with the label, running or not.
+    pub async fn list(&self, key: &str, value: &str) -> Result<Vec<ContainerSummary>, ApiError> {
+        let call = Call::List;
+        check_argument(call, "label", key)?;
+        if key.contains('=') {
+            return Err(ApiError::Argument(format!(
+                "{call}: the label `{}` holds `=`; nothing was sent",
+                cut(key, 80)
+            )));
+        }
+        let filters = serde_json::json!({ "label": [format!("{key}={value}")] }).to_string();
+        let target = target(call, &[], &[("all", "true"), ("filters", &filters)])?;
+        let answer = self
+            .plain(call, target, None, self.time_limit(call))
+            .await?;
+        let mut containers: Nullable<Vec<ContainerSummary>> = decode(call, &answer.body)?;
+        for container in &mut containers.0 {
+            container.id = container_id(call, &container.id)?;
+        }
+        Ok(containers.0)
+    }
+
+    /// `DELETE /containers/{id}?force=true`. A report that names an error
+    /// is a refusal.
+    pub async fn delete(&self, id: &str) -> Result<(), ApiError> {
+        let call = Call::Delete;
+        let target = target(call, &[id], &[("force", "true")])?;
+        let answer = self
+            .plain(call, target, None, self.time_limit(call))
+            .await?;
+        if answer.status == 200 && !answer.body.trim_ascii().is_empty() {
+            #[derive(Deserialize)]
+            struct Report {
+                #[serde(rename = "Err", default)]
+                err: Option<serde_json::Value>,
+            }
+            let reports: Nullable<Vec<Report>> = decode(call, &answer.body)?;
+            let failed = reports.0.iter().any(|r| match &r.err {
+                None | Some(serde_json::Value::Null) => false,
+                Some(serde_json::Value::String(s)) => !s.is_empty(),
+                Some(serde_json::Value::Object(o)) => !o.is_empty(),
+                Some(_) => true,
+            });
+            if failed {
+                return Err(ApiError::Status {
+                    code: answer.status,
+                    message: format!(
+                        "{call}: the container runtime reports that the container was not removed"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reads JSON; the error says where, never what.
+fn decode<T: DeserializeOwned>(call: Call, body: &[u8]) -> Result<T, ApiError> {
+    serde_json::from_slice(body).map_err(|e| {
+        let what = match e.classify() {
+            serde_json::error::Category::Io => "cannot be read",
+            serde_json::error::Category::Syntax => "is not JSON",
+            serde_json::error::Category::Data => "has a value of the wrong kind",
+            serde_json::error::Category::Eof => "is cut short",
+        };
+        ApiError::Decode(format!(
+            "{call}: the answer {what} (line {}, column {}); it is not what libpod 4.9 sends",
+            e.line(),
+            e.column()
+        ))
+    })
+}
+
+/// An id as libpod gives it, with or without `sha256:`; 64 lowercase
+/// hexadecimal digits.
+fn hex_id(call: Call, what: &str, id: &str) -> Result<String, ApiError> {
+    let bare = id.strip_prefix("sha256:").unwrap_or(id);
+    if spec::is_image_id(bare) {
+        Ok(bare.to_owned())
+    } else {
+        Err(ApiError::Decode(format!(
+            "{call}: the answer's {what} `{}` is not an id",
+            cut(id, 80)
+        )))
+    }
+}
+
+fn image_id(call: Call, id: &str) -> Result<String, ApiError> {
+    hex_id(call, "image id", id)
+}
+
+fn container_id(call: Call, id: &str) -> Result<String, ApiError> {
+    hex_id(call, "container id", id)
+}
+
+/// Reads `null` as the default: libpod writes empty lists and maps so.
+fn nullable<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// A whole answer that may be `null`.
+#[derive(Default)]
+struct Nullable<T>(T);
+
+impl<'de, T: Deserialize<'de> + Default> Deserialize<'de> for Nullable<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        nullable(d).map(Nullable)
+    }
+}
+
+/// The answer to `_ping`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ping {
+    /// The header `Libpod-API-Version` (C71, A8).
+    pub libpod_api_version: Option<String>,
+    /// The header `API-Version`, the Docker-compatible API's.
+    pub api_version: Option<String>,
+}
+
+/// The parts of `info` that C71 reads (podman-info(1)).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Info {
+    #[serde(default)]
+    pub host: InfoHost,
+    #[serde(default)]
+    pub version: InfoVersion,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InfoHost {
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub cgroup_manager: String,
+    #[serde(default)]
+    pub cgroup_version: String,
+    #[serde(default, deserialize_with = "nullable")]
+    pub cgroup_controllers: Vec<String>,
+    #[serde(default)]
+    pub id_mappings: IdMappings,
+    #[serde(default)]
+    pub oci_runtime: OciRuntime,
+    #[serde(default)]
+    pub security: Security,
+    #[serde(default)]
+    pub kernel: String,
+    #[serde(default)]
+    pub network_backend: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct IdMappings {
+    #[serde(default, deserialize_with = "nullable")]
+    pub uidmap: Vec<IdMap>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub gidmap: Vec<IdMap>,
+}
+
+/// One line of an id mapping. Every part is required: a mapping is what
+/// `distinct_identity` rests on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct IdMap {
+    pub container_id: u32,
+    pub host_id: u32,
+    pub size: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct OciRuntime {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub version: String,
+}
+
+/// What a missing value would make look safe is optional: `None` is for
+/// the kind to refuse.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Security {
+    #[serde(default)]
+    pub rootless: Option<bool>,
+    #[serde(default)]
+    pub selinux_enabled: Option<bool>,
+    #[serde(default)]
+    pub seccomp_enabled: Option<bool>,
+    #[serde(default)]
+    pub apparmor_enabled: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct InfoVersion {
+    #[serde(rename = "APIVersion", default)]
+    pub api_version: String,
+    #[serde(rename = "Version", default)]
+    pub version: String,
+}
+
+/// The answer to `version`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Version {
+    #[serde(rename = "Version", default)]
+    pub version: String,
+    #[serde(rename = "ApiVersion", default)]
+    pub api_version: String,
+    #[serde(rename = "MinAPIVersion", default)]
+    pub min_api_version: String,
+    #[serde(rename = "Os", default)]
+    pub os: String,
+    #[serde(rename = "Arch", default)]
+    pub arch: String,
+    #[serde(rename = "KernelVersion", default)]
+    pub kernel_version: String,
+    #[serde(rename = "Components", default, deserialize_with = "nullable")]
+    pub components: Vec<Component>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Component {
+    #[serde(rename = "Name", default)]
+    pub name: String,
+    #[serde(rename = "Version", default)]
+    pub version: String,
+}
+
+/// The answer to image inspect. `id` is checked to be an image id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ImageInspect {
+    #[serde(rename = "Id")]
+    pub id: String,
+    #[serde(rename = "Digest", default)]
+    pub digest: String,
+    #[serde(rename = "RepoTags", default, deserialize_with = "nullable")]
+    pub repo_tags: Vec<String>,
+    #[serde(rename = "RepoDigests", default, deserialize_with = "nullable")]
+    pub repo_digests: Vec<String>,
+    #[serde(rename = "Architecture", default)]
+    pub architecture: String,
+    #[serde(rename = "Os", default)]
+    pub os: String,
+    #[serde(rename = "Config", default, deserialize_with = "nullable")]
+    pub config: ImageConfig,
+    #[serde(rename = "Labels", default, deserialize_with = "nullable")]
+    pub labels: BTreeMap<String, String>,
+}
+
+/// The image's configuration: what C93 keeps of it (`PATH` and `LANG` of
+/// `Env`) and what it checks (`Labels`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ImageConfig {
+    #[serde(rename = "Env", default, deserialize_with = "nullable")]
+    pub env: Vec<String>,
+    #[serde(rename = "Labels", default, deserialize_with = "nullable")]
+    pub labels: BTreeMap<String, String>,
+}
+
+/// One image of the list. `id` is checked to be an image id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ImageSummary {
+    #[serde(rename = "Id")]
+    pub id: String,
+    #[serde(rename = "RepoTags", default, deserialize_with = "nullable")]
+    pub repo_tags: Vec<String>,
+    #[serde(rename = "Names", default, deserialize_with = "nullable")]
+    pub names: Vec<String>,
+    #[serde(rename = "Digest", default)]
+    pub digest: String,
+    #[serde(rename = "Labels", default, deserialize_with = "nullable")]
+    pub labels: BTreeMap<String, String>,
+}
+
+/// The answer to create. `id` is checked to be a container id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Created {
+    #[serde(rename = "Id")]
+    pub id: String,
+    #[serde(rename = "Warnings", default, deserialize_with = "nullable")]
+    pub warnings: Vec<String>,
+}
+
+/// The answer to container inspect: what status, the exit and liveness
+/// (C79, C97) read. `id` is checked to be a container id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ContainerInspect {
+    #[serde(rename = "Id")]
+    pub id: String,
+    #[serde(rename = "Name", default)]
+    pub name: String,
+    #[serde(rename = "Image", default)]
+    pub image: String,
+    #[serde(rename = "State", default)]
+    pub state: ContainerState,
+    #[serde(rename = "Config", default)]
+    pub config: ContainerConfig,
+}
+
+/// A container's state. Nothing here has a default value: a missing one is
+/// `None`, which is never evidence of anything (C97).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ContainerState {
+    #[serde(rename = "Status", default)]
+    pub status: Option<String>,
+    #[serde(rename = "Running", default)]
+    pub running: Option<bool>,
+    #[serde(rename = "OOMKilled", default)]
+    pub oom_killed: Option<bool>,
+    #[serde(rename = "Pid", default)]
+    pub pid: Option<i64>,
+    #[serde(rename = "ConmonPid", default)]
+    pub conmon_pid: Option<i64>,
+    #[serde(rename = "ExitCode", default)]
+    pub exit_code: Option<i32>,
+    #[serde(rename = "StartedAt", default)]
+    pub started_at: Option<String>,
+    #[serde(rename = "FinishedAt", default)]
+    pub finished_at: Option<String>,
+    #[serde(rename = "CgroupPath", default)]
+    pub cgroup_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ContainerConfig {
+    #[serde(rename = "Labels", default, deserialize_with = "nullable")]
+    pub labels: BTreeMap<String, String>,
+    #[serde(rename = "User", default)]
+    pub user: String,
+}
+
+/// One container of the list. `id` is checked to be a container id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ContainerSummary {
+    #[serde(rename = "Id")]
+    pub id: String,
+    #[serde(rename = "Names", default, deserialize_with = "nullable")]
+    pub names: Vec<String>,
+    #[serde(rename = "Image", default)]
+    pub image: String,
+    #[serde(rename = "ImageID", default)]
+    pub image_id: String,
+    #[serde(rename = "Labels", default, deserialize_with = "nullable")]
+    pub labels: BTreeMap<String, String>,
+    #[serde(rename = "State", default)]
+    pub state: Option<String>,
+    #[serde(rename = "Exited", default)]
+    pub exited: Option<bool>,
+    #[serde(rename = "ExitCode", default)]
+    pub exit_code: Option<i32>,
+    #[serde(rename = "Pid", default)]
+    pub pid: Option<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calls_and_their_variants_agree() {
+        assert_eq!(Call::ALL.len(), CALLS.len());
+        for (i, call) in Call::ALL.iter().enumerate() {
+            assert_eq!(call.index(), i);
+            assert!(!call.success().is_empty());
+            for code in call.success() {
+                assert!(!call.refusals().contains(code), "{call} {code}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_argument_is_one_segment() {
+        let t = target(Call::Inspect, &["a/../../system/prune"], &[]).unwrap();
+        assert_eq!(
+            t,
+            "/v4.0.0/libpod/containers/a%2F..%2F..%2Fsystem%2Fprune/json"
+        );
+        let t = target(
+            Call::Tag,
+            &["x"],
+            &[("repo", "localhost/openseat/keep"), ("tag", "a&b=c#d?e")],
+        )
+        .unwrap();
+        assert_eq!(
+            t,
+            "/v4.0.0/libpod/images/x/tag?repo=localhost%2Fopenseat%2Fkeep&tag=a%26b%3Dc%23d%3Fe"
+        );
+        for bad in ["", ".", "..", "a\nb", "a\0b"] {
+            assert!(matches!(
+                target(Call::Start, &[bad], &[]),
+                Err(ApiError::Argument(_))
+            ));
+        }
+        assert!(target(Call::Start, &[], &[]).is_err());
+        assert!(target(Call::Ping, &["x"], &[]).is_err());
+    }
+}
