@@ -3213,26 +3213,31 @@ Connecting to an instance without following links (C74).
   value. See `docs/configuration.md` and the new `docs/postgres.md`.
 - This release reads and checks the table, but cannot use PostgreSQL yet:
   with `kind = "postgres"` every command that opens the database
-  (`serve`, `check`, `init-admin`, `backup`, `rotate-keys`) makes its
-  checks and then refuses to start with `storage.database_unsupported`. It
-  never uses SQLite in its place. A later piece (5.1-C2) lets the Hub run
+  (`serve`, `check`, `init-admin`, `backup`, `rotate-keys`,
+  `backend open`, `backend assign`) makes its checks and then refuses to
+  start with `storage.database_unsupported`. It never uses SQLite in its
+  place. `check` stops there and reports nothing else. A later piece (5.1-C2) lets the Hub run
   on PostgreSQL.
 - Those checks: no `PG*` variable of the thirteen the PostgreSQL client
   reads is set, named and never shown with its value
   (`openseat_hub::environment`); the password file and the client key
   belong to the Hub's user or root and nobody else may read or write them
-  (a symbolic link is followed and the file it names checked); the
-  password loses one trailing `\n` or `\r\n` and nothing else. A Hub on
+  (a symbolic link is followed and the file it names checked; a named
+  pipe or anything else that is not a regular file is refused before it
+  is opened, so the start never waits on it); the password loses one trailing `\n` or `\r\n` and nothing else. A Hub on
   SQLite ignores `PG*` variables. Both files are listed by
   `credential_files`, which the refusals of the testing backend count.
 - Text that PostgreSQL would refuse is now refused where it comes in, on
   both databases (C39), with `request.invalid` (`400`), or with the sign-in
   refusal of the provider: U+0000 in any JSON body of the API and of the
   Connect layer, and in the project file; U+0000 in a local sign-in name,
-  which then fails as a wrong name; U+0000 in the values of an OpenID
-  Connect or OAuth provider's claims, and a user name or group over 1024
-  bytes there; a SAML assertion id over 1024 bytes; a secret name over
-  1024 bytes. The other names that land in an indexed column were already
+  which then fails as a wrong name; U+0000 in the subject or the email
+  address an OpenID Connect, OAuth or SAML provider sends; a SAML
+  assertion id over 1024 bytes; a secret name over 1024 bytes. A
+  provider's groups and user name are not refused, whatever their length:
+  a group is only compared with `group_map`, so a long one matches
+  nothing and the others are still mapped, and the user name becomes an
+  account name of at most 64 characters, as before. The other names that land in an indexed column were already
   limited to far less. What a database already holds is read and served
   as before. A secret name with U+0000 in the address of the request is
   now `request.invalid`, no longer `settings.invalid`.
