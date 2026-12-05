@@ -7,6 +7,10 @@
 //!
 //! Needs uv on the `PATH`, Python at `/usr/local/bin/python3`, and a
 //! network that reaches `pypi.org` and `files.pythonhosted.org`.
+//!
+//! Part of the neutral suite: with `OPENSEAT_TEST_BACKEND=systemd` it runs
+//! on the systemd backend (`scripts/host-tests.sh neutral`), and the parts
+//! that name the `process` backend say that they are skipped.
 
 mod common;
 #[path = "common/standin.rs"]
@@ -543,115 +547,124 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
     assert!(foreign.header("location").is_none());
 
     // --- identity tokens ---
-    let socket_token = |identity: Option<&str>| {
-        on_socket(
+    // The test itself speaks on the space's socket below. A socket
+    // answers the space's user only, and only the `process` backend runs
+    // content as the test's own user.
+    let direct = !common::mechanism_only("the test speaks on a Hub socket as the space's user");
+    let (bob_space, identity) = if direct {
+        let socket_token = |identity: Option<&str>| {
+            on_socket(
+                &socket,
+                "POST",
+                "/v1/integrations/gh/token",
+                &token_body(identity),
+            )
+        };
+        expect(&w, &socket_token(Some(&identity)), 200, None);
+        // Every identity token that gives nothing has the same answer (§5).
+        let invalid = serde_json::json!({
+            "code": "integration.identity_invalid",
+            "message": body_message_of_invalid(&w, &socket),
+        });
+        let same_as_invalid = |answer: (u16, serde_json::Value)| {
+            expect(&w, &answer, 403, Some("integration.identity_invalid"));
+            assert_eq!(
+                answer.1["message"],
+                invalid["message"],
+                "{}\nHub log:\n{}",
+                answer.1,
+                w.hub.log()
+            );
+        };
+        for bad in [
+            None,
+            Some(format!("{identity}x")),
+            Some(format!("x{identity}")),
+        ] {
+            same_as_invalid(socket_token(bad.as_deref()));
+        }
+        // One issued for another space.
+        let (_, bob_other) = w.hub.open_space("other-space", "/", &bob_hub);
+        let elsewhere = fixture(&w, "other-space", &bob_other, "/")["identity"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        same_as_invalid(socket_token(Some(&elsewhere)));
+        // One whose content session was ended: setting the space's access
+        // ends its content sessions.
+        w.hub
+            .cli(
+                "alice",
+                None,
+                &["access", "visibility", "private", "--space", "viewer-token"],
+                None,
+            )
+            .ok();
+        same_as_invalid(socket_token(Some(&identity)));
+        let (_, bob_space) = w.hub.open_space("viewer-token", "/", &bob_hub);
+        let identity = fixture(&w, "viewer-token", &bob_space, "/")["identity"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let socket_token = |identity: Option<&str>| {
+            on_socket(
+                &socket,
+                "POST",
+                "/v1/integrations/gh/token",
+                &token_body(identity),
+            )
+        };
+        expect(&w, &socket_token(Some(&identity)), 200, None);
+        // The fixture without an identity token.
+        let answer = fixture(&w, "viewer-token", &bob_space, "/token/gh?identity=0");
+        assert_eq!(code_of(&answer), "integration.identity_invalid");
+
+        // --- not attached; forged requests; limits ---
+        let answer = on_socket(
+            &socket,
+            "POST",
+            "/v1/integrations/o2/token",
+            &token_body(Some(&identity)),
+        );
+        expect(&w, &answer, 403, Some("integration.not_attached"));
+        let answer = on_socket(&socket, "POST", "/v1/integrations/nosuch/token", b"{}");
+        expect(&w, &answer, 403, None);
+        let answer = on_socket(
             &socket,
             "POST",
             "/v1/integrations/gh/token",
-            &token_body(identity),
-        )
-    };
-    expect(&w, &socket_token(Some(&identity)), 200, None);
-    // Every identity token that gives nothing has the same answer (§5).
-    let invalid = serde_json::json!({
-        "code": "integration.identity_invalid",
-        "message": body_message_of_invalid(&w, &socket),
-    });
-    let same_as_invalid = |answer: (u16, serde_json::Value)| {
-        expect(&w, &answer, 403, Some("integration.identity_invalid"));
-        assert_eq!(
-            answer.1["message"],
-            invalid["message"],
-            "{}\nHub log:\n{}",
-            answer.1,
+            b"{\"identity\":1}",
+        );
+        expect(&w, &answer, 400, Some("request.invalid"));
+        let answer = on_socket(
+            &socket,
+            "POST",
+            "/v1/integrations/gh/token",
+            format!(r#"{{"identity":"{identity}","return":"//evil.example"}}"#).as_bytes(),
+        );
+        expect(&w, &answer, 400, Some("request.invalid"));
+        let big = vec![b' '; 17 * 1024];
+        let answer = on_socket(&socket, "POST", "/v1/integrations/gh/token", &big);
+        expect(&w, &answer, 413, Some("request.too_large"));
+        std::thread::sleep(Duration::from_secs(3));
+        let statuses: Vec<u16> = (0..40)
+            .map(|_| on_socket_at_once(&socket, "GET", "/v1/space", b"").0)
+            .collect();
+        assert!(
+            statuses.contains(&429),
+            "{statuses:?}\nHub log:\n{}",
             w.hub.log()
         );
+        assert!(
+            statuses.iter().take(15).all(|s| *s == 403),
+            "{statuses:?}\nHub log:\n{}",
+            w.hub.log()
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        (bob_space, identity)
+    } else {
+        (bob_space, identity)
     };
-    for bad in [
-        None,
-        Some(format!("{identity}x")),
-        Some(format!("x{identity}")),
-    ] {
-        same_as_invalid(socket_token(bad.as_deref()));
-    }
-    // One issued for another space.
-    let (_, bob_other) = w.hub.open_space("other-space", "/", &bob_hub);
-    let elsewhere = fixture(&w, "other-space", &bob_other, "/")["identity"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    same_as_invalid(socket_token(Some(&elsewhere)));
-    // One whose content session was ended: setting the space's access
-    // ends its content sessions.
-    w.hub
-        .cli(
-            "alice",
-            None,
-            &["access", "visibility", "private", "--space", "viewer-token"],
-            None,
-        )
-        .ok();
-    same_as_invalid(socket_token(Some(&identity)));
-    let (_, bob_space) = w.hub.open_space("viewer-token", "/", &bob_hub);
-    let identity = fixture(&w, "viewer-token", &bob_space, "/")["identity"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let socket_token = |identity: Option<&str>| {
-        on_socket(
-            &socket,
-            "POST",
-            "/v1/integrations/gh/token",
-            &token_body(identity),
-        )
-    };
-    expect(&w, &socket_token(Some(&identity)), 200, None);
-    // The fixture without an identity token.
-    let answer = fixture(&w, "viewer-token", &bob_space, "/token/gh?identity=0");
-    assert_eq!(code_of(&answer), "integration.identity_invalid");
-
-    // --- not attached; forged requests; limits ---
-    let answer = on_socket(
-        &socket,
-        "POST",
-        "/v1/integrations/o2/token",
-        &token_body(Some(&identity)),
-    );
-    expect(&w, &answer, 403, Some("integration.not_attached"));
-    let answer = on_socket(&socket, "POST", "/v1/integrations/nosuch/token", b"{}");
-    expect(&w, &answer, 403, None);
-    let answer = on_socket(
-        &socket,
-        "POST",
-        "/v1/integrations/gh/token",
-        b"{\"identity\":1}",
-    );
-    expect(&w, &answer, 400, Some("request.invalid"));
-    let answer = on_socket(
-        &socket,
-        "POST",
-        "/v1/integrations/gh/token",
-        format!(r#"{{"identity":"{identity}","return":"//evil.example"}}"#).as_bytes(),
-    );
-    expect(&w, &answer, 400, Some("request.invalid"));
-    let big = vec![b' '; 17 * 1024];
-    let answer = on_socket(&socket, "POST", "/v1/integrations/gh/token", &big);
-    expect(&w, &answer, 413, Some("request.too_large"));
-    std::thread::sleep(Duration::from_secs(3));
-    let statuses: Vec<u16> = (0..40)
-        .map(|_| on_socket_at_once(&socket, "GET", "/v1/space", b"").0)
-        .collect();
-    assert!(
-        statuses.contains(&429),
-        "{statuses:?}\nHub log:\n{}",
-        w.hub.log()
-    );
-    assert!(
-        statuses.iter().take(15).all(|s| *s == 403),
-        "{statuses:?}\nHub log:\n{}",
-        w.hub.log()
-    );
-    std::thread::sleep(Duration::from_secs(3));
 
     // --- a restart of the Hub: the same socket answers again ---
     w.hub.stop();
@@ -755,113 +768,115 @@ fn g4_g5_a_viewers_token_and_when_it_stops() {
     assert_eq!(code_of(&ask()), "integration.reconnect_needed");
     w.si.with(|s| s.granted = Some("repo gist".into()));
     agree_again(&w, &mut bob_hub);
-    // Bob loses his access to the space; then his account is disabled.
-    w.hub
-        .cli(
-            "alice",
+    if direct {
+        // Bob loses his access to the space; then his account is disabled.
+        w.hub
+            .cli(
+                "alice",
+                None,
+                &[
+                    "access",
+                    "revoke",
+                    "--user",
+                    "bob",
+                    "--space",
+                    "viewer-token",
+                ],
+                None,
+            )
+            .ok();
+        // The proxy refuses Bob now; his identity token is refused on the
+        // socket within the cache's time.
+        let answer = w
+            .hub
+            .wait_for("the access to lapse", Duration::from_secs(10), || {
+                let answer = on_socket(
+                    &socket,
+                    "POST",
+                    "/v1/integrations/gh/token",
+                    &token_body(Some(&identity)),
+                );
+                (answer.0 != 200).then_some(answer)
+            });
+        expect(&w, &answer, 403, Some("integration.identity_invalid"));
+        // The same answer as for a token that is not genuine (§5).
+        assert_eq!(
+            answer.1["message"].as_str(),
+            Some(body_message_of_invalid(&w, &socket).as_str())
+        );
+        grant_viewer(&w, "alice", "viewer-token", "bob");
+        let (_, bob_space) = w.hub.open_space("viewer-token", "/", &bob_hub);
+        let identity = fixture(&w, "viewer-token", &bob_space, "/")["identity"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let answer = on_socket(
+            &socket,
+            "POST",
+            "/v1/integrations/gh/token",
+            &token_body(Some(&identity)),
+        );
+        expect(&w, &answer, 200, None);
+        // Disabling the account also ends its sessions and content sessions.
+        w.cli(
+            "admin",
+            &["admin", "users", "update", "bob", "--disable"],
             None,
+        )
+        .ok();
+        let answer = w
+            .hub
+            .wait_for("the account to be off", Duration::from_secs(10), || {
+                let answer = on_socket(
+                    &socket,
+                    "POST",
+                    "/v1/integrations/gh/token",
+                    &token_body(Some(&identity)),
+                );
+                (answer.0 != 200).then_some(answer)
+            });
+        expect(&w, &answer, 403, Some("integration.identity_invalid"));
+        // Detached; then the integration is removed.
+        w.cli(
+            "alice",
+            &["integrations", "detach", "viewer-token", "gh"],
+            None,
+        )
+        .ok();
+        let answer = on_socket(
+            &socket,
+            "POST",
+            "/v1/integrations/gh/token",
+            &token_body(Some(&identity)),
+        );
+        expect(&w, &answer, 403, Some("integration.not_attached"));
+        w.cli(
+            "alice",
             &[
-                "access",
-                "revoke",
-                "--user",
-                "bob",
-                "--space",
+                "integrations",
+                "attach",
                 "viewer-token",
+                "gh",
+                "--as",
+                "viewer",
             ],
             None,
         )
         .ok();
-    // The proxy refuses Bob now; his identity token is refused on the
-    // socket within the cache's time.
-    let answer = w
-        .hub
-        .wait_for("the access to lapse", Duration::from_secs(10), || {
-            let answer = on_socket(
-                &socket,
-                "POST",
-                "/v1/integrations/gh/token",
-                &token_body(Some(&identity)),
-            );
-            (answer.0 != 200).then_some(answer)
-        });
-    expect(&w, &answer, 403, Some("integration.identity_invalid"));
-    // The same answer as for a token that is not genuine (§5).
-    assert_eq!(
-        answer.1["message"].as_str(),
-        Some(body_message_of_invalid(&w, &socket).as_str())
-    );
-    grant_viewer(&w, "alice", "viewer-token", "bob");
-    let (_, bob_space) = w.hub.open_space("viewer-token", "/", &bob_hub);
-    let identity = fixture(&w, "viewer-token", &bob_space, "/")["identity"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let answer = on_socket(
-        &socket,
-        "POST",
-        "/v1/integrations/gh/token",
-        &token_body(Some(&identity)),
-    );
-    expect(&w, &answer, 200, None);
-    // Disabling the account also ends its sessions and content sessions.
-    w.cli(
-        "admin",
-        &["admin", "users", "update", "bob", "--disable"],
-        None,
-    )
-    .ok();
-    let answer = w
-        .hub
-        .wait_for("the account to be off", Duration::from_secs(10), || {
-            let answer = on_socket(
-                &socket,
-                "POST",
-                "/v1/integrations/gh/token",
-                &token_body(Some(&identity)),
-            );
-            (answer.0 != 200).then_some(answer)
-        });
-    expect(&w, &answer, 403, Some("integration.identity_invalid"));
-    // Detached; then the integration is removed.
-    w.cli(
-        "alice",
-        &["integrations", "detach", "viewer-token", "gh"],
-        None,
-    )
-    .ok();
-    let answer = on_socket(
-        &socket,
-        "POST",
-        "/v1/integrations/gh/token",
-        &token_body(Some(&identity)),
-    );
-    expect(&w, &answer, 403, Some("integration.not_attached"));
-    w.cli(
-        "alice",
-        &[
-            "integrations",
-            "attach",
-            "viewer-token",
-            "gh",
-            "--as",
-            "viewer",
-        ],
-        None,
-    )
-    .ok();
-    w.cli(
-        "admin",
-        &["admin", "integrations", "delete", "gh", "--yes"],
-        None,
-    )
-    .ok();
-    let answer = on_socket(
-        &socket,
-        "POST",
-        "/v1/integrations/gh/token",
-        &token_body(Some(&identity)),
-    );
-    expect(&w, &answer, 403, Some("integration.not_attached"));
+        w.cli(
+            "admin",
+            &["admin", "integrations", "delete", "gh", "--yes"],
+            None,
+        )
+        .ok();
+        let answer = on_socket(
+            &socket,
+            "POST",
+            "/v1/integrations/gh/token",
+            &token_body(Some(&identity)),
+        );
+        expect(&w, &answer, 403, Some("integration.not_attached"));
+    }
     // --- G-8: no token outside the answers on Hub sockets ---
     let mut outside = w.seen.0.borrow().clone();
     // The fixture's answers carry tokens by design: they are the answers
@@ -1413,15 +1428,17 @@ fn g6_g7_service_and_owner_tokens_and_the_spaces_own_state() {
     // An instance of another space cannot use this space's socket: the
     // socket is served to the space's user only, which the process
     // backend cannot tell apart; the systemd host tests show it.
-    let restarted_socket = PathBuf::from(
-        fixture(&w, "viewer-token", &alice_space, "/")["socket"]
-            .as_str()
-            .unwrap(),
-    );
-    w.hub.stop();
-    w.hub.start();
-    let answer = on_socket(&restarted_socket, "GET", "/v1/space", b"");
-    expect(&w, &answer, 200, None);
+    if !common::mechanism_only("the test speaks on a Hub socket as the space's user") {
+        let restarted_socket = PathBuf::from(
+            fixture(&w, "viewer-token", &alice_space, "/")["socket"]
+                .as_str()
+                .unwrap(),
+        );
+        w.hub.stop();
+        w.hub.start();
+        let answer = on_socket(&restarted_socket, "GET", "/v1/space", b"");
+        expect(&w, &answer, 200, None);
+    }
 
     // --- G-8 ---
     let mut outside = w.seen.0.borrow().clone();
@@ -1569,9 +1586,25 @@ fn a_run_of_an_unapproved_version_keeps_the_owners_token_from_every_run() {
     wait_for_run(&w, &bob, &held, "running");
 
     // With self-access on, a run starts another run of its job through
-    // its socket: trigger `self`.
+    // its socket: trigger `self`. The test speaks on the socket itself,
+    // which only the `process` backend allows; elsewhere only the part
+    // that needs no socket runs.
     let socket = held_socket(&w, &bob, &held);
     assert!(socket.exists(), "{socket:?}");
+    if common::mechanism_only("the test speaks on a Hub socket as the space's user") {
+        let rolled = w.hub.cli("bob", Some(&dir), &["rollback", "1"], None);
+        assert_eq!(rolled.code, 0, "{}", rolled.all());
+        let alice = w.hub.token("alice");
+        let space = w.api("GET", "/api/v1/spaces/overlap", &alice, None).json();
+        assert_eq!(space["owner_approval"]["approved"], true, "{space}");
+        let needed = "OWNER-TOKEN refused 409 integration.owner_approval_needed";
+        assert_eq!(owner_run(&w, "alice", "overlap"), needed);
+        let cancelled = w.api("POST", &format!("/api/v1/runs/{held}/cancel"), &bob, None);
+        assert_eq!(cancelled.status, 202, "{}", cancelled.text());
+        wait_for_run(&w, &bob, &held, "cancelled");
+        assert!(owner_run(&w, "alice", "overlap").starts_with("OWNER-TOKEN ok "));
+        return;
+    }
     let answer = on_socket(&socket, "POST", "/v1/space/runs", b"");
     expect(&w, &answer, 403, Some("hub.self_access_off"));
     w.cli(
@@ -1730,6 +1763,9 @@ fn an_instance_started_for_a_user_presents_its_viewers_identity_token() {
     let alice_socket = PathBuf::from(hers["socket"].as_str().unwrap());
     assert_ne!(alice_socket, bob_socket, "one instance per user");
     let alice_identity = hers["identity"].as_str().unwrap().to_owned();
+    if common::mechanism_only("the test speaks on a Hub socket as the space's user") {
+        return;
+    }
     let on_hers = on_socket(
         &alice_socket,
         "POST",

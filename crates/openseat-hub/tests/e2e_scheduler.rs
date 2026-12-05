@@ -7,6 +7,9 @@
 //! `openseat-deploy/tests/scheduler.rs`.
 //!
 //! The script needs bash.
+//!
+//! Part of the neutral suite: with `OPENSEAT_TEST_BACKEND=systemd` it runs
+//! on the systemd backend (`scripts/host-tests.sh neutral`).
 
 mod common;
 
@@ -131,14 +134,19 @@ impl World {
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         held.set_nonblocking(true).unwrap();
         let port = held.local_addr().unwrap().port();
-        let text = format!(
-            "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:{port}\"\n\
-             data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\n\
-             [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
-             [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
-             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
-            dir.path().display()
-        );
+        let text = match common::test_backend() {
+            common::TestBackend::Process => format!(
+                "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:{port}\"\n\
+                 data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\n\
+                 [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+                 [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
+                 [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
+                dir.path().display()
+            ),
+            common::TestBackend::Systemd => {
+                common::fresh_systemd_config(port, "mode = \"subdomain\"\ndomain = \"apps.test\"\n")
+            }
+        };
         let config = HubConfig::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         listener::install_crypto_provider();
         let clock = Arc::new(MovedClock::new());
@@ -254,6 +262,16 @@ impl World {
         .unwrap();
         std::fs::write(dir.join("main.sh"), "#!/bin/bash\necho hello\n").unwrap();
         dir
+    }
+}
+
+/// On the systemd backend the tests share the helper's data directory,
+/// and its units outlive the Hub: this test's spaces go.
+impl Drop for World {
+    fn drop(&mut self) {
+        if common::test_backend() == common::TestBackend::Systemd {
+            common::delete_spaces_at(self.port, "localhost", &self.token);
+        }
     }
 }
 

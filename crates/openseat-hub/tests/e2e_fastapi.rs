@@ -3,6 +3,10 @@
 //!
 //! Needs uv on the `PATH`, Python at `/usr/local/bin/python3`, and a
 //! network that reaches `pypi.org` and `files.pythonhosted.org`.
+//!
+//! Part of the neutral suite: with `OPENSEAT_TEST_BACKEND=systemd` it runs
+//! on the systemd backend (`scripts/host-tests.sh neutral`), and the parts
+//! that name the `process` backend say that they are skipped.
 
 mod common;
 
@@ -47,27 +51,29 @@ fn a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart() {
     // --- check: the testing backend is named with what it lacks ---
     let check = hub.operator(&["check"]);
     assert_eq!(check.code, 0, "{}", check.all());
-    assert!(
-        check
-            .stdout
-            .starts_with("warning: TESTING ONLY: content is not isolated"),
-        "{}",
-        check.stdout
-    );
-    for protection in [
-        "fs_isolation",
-        "distinct_identity",
-        "resource_limits",
-        "peer_isolation",
-        "network_policy",
-        "survives_hub_restart",
-    ] {
-        let line = check
-            .stdout
-            .lines()
-            .find(|l| l.trim_start().starts_with(&format!("{protection}:")))
-            .unwrap_or_else(|| panic!("{protection} is not reported:\n{}", check.stdout));
-        assert!(line.contains("MISSING"), "{line}");
+    if !common::mechanism_only("check names the testing backend and what it lacks") {
+        assert!(
+            check
+                .stdout
+                .starts_with("warning: TESTING ONLY: content is not isolated"),
+            "{}",
+            check.stdout
+        );
+        for protection in [
+            "fs_isolation",
+            "distinct_identity",
+            "resource_limits",
+            "peer_isolation",
+            "network_policy",
+            "survives_hub_restart",
+        ] {
+            let line = check
+                .stdout
+                .lines()
+                .find(|l| l.trim_start().starts_with(&format!("{protection}:")))
+                .unwrap_or_else(|| panic!("{protection} is not reported:\n{}", check.stdout));
+            assert!(line.contains("MISSING"), "{line}");
+        }
     }
     assert!(check.stdout.contains("python"), "{}", check.stdout);
     assert!(check.stdout.contains("uv: found"), "{}", check.stdout);
@@ -85,7 +91,9 @@ fn a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart() {
     );
 
     hub.start();
-    assert!(hub.log().contains("TESTING ONLY: content is not isolated"));
+    if !common::mechanism_only("the Hub's log names the testing backend") {
+        assert!(hub.log().contains("TESTING ONLY: content is not isolated"));
+    }
 
     // --- login: a wrong password, then the one-time password is replaced ---
     let wrong = hub.login("admin", "admin", "not the password", None, true);
@@ -108,7 +116,9 @@ fn a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart() {
     let who = hub.cli("admin", None, &["whoami"], None).ok();
     assert!(who.stdout.contains("admin"), "{}", who.stdout);
     let status = hub.cli("admin", None, &["admin", "status"], None).ok();
-    assert!(status.stdout.contains("TESTING ONLY"), "{}", status.stdout);
+    if !common::mechanism_only("`admin status` names the testing backend") {
+        assert!(status.stdout.contains("TESTING ONLY"), "{}", status.stdout);
+    }
 
     add_user(&hub, "alice", "publisher", ALICE_PASSWORD);
     add_user(&hub, "bob", "viewer", BOB_PASSWORD);
@@ -137,11 +147,13 @@ fn a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart() {
         "{}",
         deployed.all()
     );
-    assert!(
-        deployed.all().contains("TESTING ONLY"),
-        "{}",
-        deployed.all()
-    );
+    if !common::mechanism_only("a deployment names the testing backend") {
+        assert!(
+            deployed.all().contains("TESTING ONLY"),
+            "{}",
+            deployed.all()
+        );
+    }
 
     // A browser without a session is sent to sign in, and after it lands
     // on the page it asked for, with a content session.
@@ -546,18 +558,20 @@ fn a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart() {
     assert_eq!(refused.status, 403);
     assert_eq!(refused.json()["code"], "auth.forbidden");
     // The testing backend is not shown to the world.
-    let public = hub.cli(
-        "alice",
-        None,
-        &["access", "visibility", "public", "--space", SPACE],
-        None,
-    );
-    assert_ne!(public.code, 0);
-    assert!(
-        public.stderr.contains("isolation.protection_missing"),
-        "{}",
-        public.stderr
-    );
+    if !common::mechanism_only("the testing backend refuses a public space") {
+        let public = hub.cli(
+            "alice",
+            None,
+            &["access", "visibility", "public", "--space", SPACE],
+            None,
+        );
+        assert_ne!(public.code, 0);
+        assert!(
+            public.stderr.contains("isolation.protection_missing"),
+            "{}",
+            public.stderr
+        );
+    }
 
     // --- the origin rule of the Hub host ---
     let session = alice_hub.header();
@@ -708,13 +722,15 @@ fn a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart() {
     // --- stopping leaves the instance for the next Hub ---
     hub.stop();
     assert!(hub.log().contains("SIGTERM received"));
-    let pattern = format!("{}/", hub.dir.path().display());
-    let alive = std::process::Command::new("pgrep")
-        .args(["-f", &pattern])
-        .output()
-        .unwrap();
-    assert!(
-        alive.status.success(),
-        "the instance did not outlive the Hub"
-    );
+    if !common::mechanism_only("the instance is a process that names the test's directory") {
+        let pattern = format!("{}/", hub.dir.path().display());
+        let alive = std::process::Command::new("pgrep")
+            .args(["-f", &pattern])
+            .output()
+            .unwrap();
+        assert!(
+            alive.status.success(),
+            "the instance did not outlive the Hub"
+        );
+    }
 }

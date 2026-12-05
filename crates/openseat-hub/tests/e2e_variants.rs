@@ -8,6 +8,9 @@
 //!
 //! Needs bash, uv on the `PATH` and Python at `/usr/local/bin/python3`, as
 //! every Hub of these tests does. Nothing is fetched from the network.
+//!
+//! Part of the neutral suite: with `OPENSEAT_TEST_BACKEND=systemd` it runs
+//! on the systemd backend (`scripts/host-tests.sh neutral`).
 
 mod common;
 #[path = "common/types_dir.rs"]

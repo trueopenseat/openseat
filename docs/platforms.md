@@ -24,6 +24,26 @@ helper against a real systemd (10 tests), the conformance suite of the
 and deployments of FastAPI, Shiny for Python and Streamlit through the Hub
 (8, of which the three R tests are skipped by name without R).
 
+The neutral suite (stage 4, C46) is the end-to-end tests of the Hub that
+name no mechanism: `e2e_fastapi`, `e2e_sessions`, `e2e_per_user`,
+`e2e_jobs`, `e2e_hub_socket`, `e2e_unstable_parts`, `e2e_variants` and
+`e2e_scheduler`. They take their backend from `OPENSEAT_TEST_BACKEND`:
+unset, `process`; `systemd` on a host that `scripts/host-tests.sh` set
+up; any other value fails them and names the variable. Locally and in
+the `check` job of `ci.yml` they run on `process`, as before.
+`scripts/host-tests.sh` runs them on `systemd` as the Hub's user, one
+test at a time: after the host tests by default, or alone with the name
+`neutral`. So the `host` job of `ci.yml` and the `aarch64` and `userland`
+jobs of `platforms.yml` run them there. The tests of a run share the
+helper's data directory: each empties it first, since each makes its own
+first administrator, and deletes its spaces at its end. A part that names
+a mechanism of the `process` backend (its files, `/proc`, a run that reads
+a file of the test's, the test speaking on a Hub socket as the space's
+user) prints `SKIPPED (names a mechanism)` and what it is; nothing else is
+skipped without saying so. The R and Quarto parts run where the job has
+the tool, as in the other tests. What the neutral suite showed on each
+platform is not in the table above until a run shows it.
+
 ### Debian 13 and Rocky Linux 9
 
 Two kinds of runs exist, and they are not the same evidence.

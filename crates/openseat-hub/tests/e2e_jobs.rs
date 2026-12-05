@@ -24,6 +24,10 @@
 //! stopped keeps its exit code only on a backend whose runs outlive the
 //! Hub. The `process` backend loses it. `e2e_systemd.rs` tests that line
 //! on the systemd backend, and `openseat-deploy` tests it on the fake one.
+//!
+//! Part of the neutral suite: with `OPENSEAT_TEST_BACKEND=systemd` it runs
+//! on the systemd backend (`scripts/host-tests.sh neutral`), and the parts
+//! that name the `process` backend say that they are skipped.
 
 mod common;
 
@@ -104,6 +108,21 @@ fn append_config(hub: &Hub, text: &str) {
 }
 
 fn install(hub: &Hub, tool: &Tool) {
+    // On systemd the Hub lists the helper's tools already, which
+    // `scripts/host-tests.sh` took from the same variables.
+    if common::test_backend() == common::TestBackend::Systemd {
+        assert!(
+            common::host_config()
+                .tools
+                .installed
+                .iter()
+                .any(|t| t.name == tool.name),
+            "the helper's configuration lists no tool `{}`; run the test through \
+             `scripts/host-tests.sh`",
+            tool.name
+        );
+        return;
+    }
     append_config(
         hub,
         &format!(
@@ -123,22 +142,32 @@ struct R {
 
 /// R, or `None` where the skip was asked for by name. A machine without R
 /// fails the test otherwise, as it fails the R tests.
+/// On systemd it is the R of the helper's configuration, which the Hub
+/// lists already.
 fn r_or_skip(what: &str) -> Option<R> {
-    let output = Command::new(hub_binary())
-        .arg("detect-interpreters")
-        .output()
-        .expect("the Hub binary runs");
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    let found: toml::Table = text.parse().expect("the output is configuration");
-    let first = found
-        .get("interpreters")
-        .and_then(|i| i.get("r"))
-        .and_then(|r| r.get(0));
+    let first = if common::test_backend() == common::TestBackend::Systemd {
+        common::host_config().interpreters.r.first().map(|r| R {
+            version: r.version.clone(),
+            path: r.path.clone(),
+        })
+    } else {
+        let output = Command::new(hub_binary())
+            .arg("detect-interpreters")
+            .output()
+            .expect("the Hub binary runs");
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let found: toml::Table = text.parse().expect("the output is configuration");
+        found
+            .get("interpreters")
+            .and_then(|i| i.get("r"))
+            .and_then(|r| r.get(0))
+            .map(|first| R {
+                version: first["version"].as_str().unwrap().to_owned(),
+                path: first["path"].as_str().unwrap().into(),
+            })
+    };
     match first {
-        Some(first) => Some(R {
-            version: first["version"].as_str().unwrap().to_owned(),
-            path: first["path"].as_str().unwrap().into(),
-        }),
+        Some(first) => Some(first),
         None if std::env::var(SKIP_R_VARIABLE).as_deref() == Ok("1") => {
             eprintln!("SKIPPED: {what} did not run: no R was found ({SKIP_R_VARIABLE}=1)");
             None
@@ -152,7 +181,11 @@ fn r_or_skip(what: &str) -> Option<R> {
 }
 
 /// Lists R with its package repository and the hosts a build may reach.
+/// On systemd the Hub lists the helper's already.
 fn configure_r(hub: &Hub, r: &R) {
+    if common::test_backend() == common::TestBackend::Systemd {
+        return;
+    }
     if let Ok(version) = std::env::var(RENV_VARIABLE) {
         let config = std::fs::read_to_string(hub.config_path()).unwrap();
         let config = config.replace(
@@ -551,6 +584,9 @@ fn a_run_longer_than_its_time_limit_is_ended_also_when_the_hub_is_stopped_during
     let ended = wait_state(&hub, &id_of(&run), "timed_out");
     assert_eq!(ended["reason"], "run.timed_out");
     // The script's process is gone.
+    if common::mechanism_only("the run is a process that names the test's directory") {
+        return;
+    }
     let left = Command::new("pgrep")
         .args(["-f", &format!("{}/", hub.dir.path().display())])
         .output()
@@ -567,6 +603,9 @@ fn a_run_longer_than_its_time_limit_is_ended_also_when_the_hub_is_stopped_during
 
 #[test]
 fn skip_refuses_a_second_request_and_queue_runs_it_later_with_the_version_it_asked_for() {
+    if common::mechanism_only("a run waits for a file of the test's directory") {
+        return;
+    }
     let hub = Hub::new();
     append_config(&hub, "\n[limits]\nrun_queue = 1\n");
     let hub = started(hub);
@@ -628,6 +667,9 @@ fn skip_refuses_a_second_request_and_queue_runs_it_later_with_the_version_it_ask
 
 #[test]
 fn with_one_run_at_a_time_two_spaces_with_waiting_runs_take_turns() {
+    if common::mechanism_only("a run waits for and writes files of the test's directory") {
+        return;
+    }
     let hub = Hub::new();
     append_config(&hub, "\n[limits]\nconcurrent_runs = 1\nrun_queue = 5\n");
     let hub = started(hub);
@@ -1160,6 +1202,9 @@ fn a_late_run_of_an_old_version_does_not_replace_the_output_and_rollback_serves_
     let Some(quarto) = quarto_or_skip("the test of old versions' outputs") else {
         return;
     };
+    if common::mechanism_only("a run waits for a file of the test's directory") {
+        return;
+    }
     let hub = hub_with_quarto(&quarto, "");
     let space = "old-and-new";
     let (dir, hold) = versioned(&hub, space);
@@ -1448,6 +1493,15 @@ fn hostile_output_is_refused_and_nothing_outside_the_tree_changes() {
         ("setuid", vec![]),
         ("hardlink", vec![("HOSTILE_TARGET", outside_path.as_str())]),
     ] {
+        // A run that sees the test's directory, and may make a file of
+        // its own setuid, is the `process` backend's.
+        if matches!(what, "setuid" | "hardlink")
+            && common::mechanism_only(&format!(
+                "a run plants `{what}` with what only the testing backend allows"
+            ))
+        {
+            continue;
+        }
         let run = plant(&hub, &dir, space, what, &more);
         assert_eq!(run["reason"], "run.output_refused", "{what}: {run}");
         // The space serves what it served, and nothing planted.

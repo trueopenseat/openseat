@@ -9,7 +9,8 @@
 #                                      booted TEST host (see below)
 #   scripts/host-tests.sh ... NAME     only the test programs whose name
 #                                      contains NAME (host_systemd, conformance, g3,
-#                                      e2e, host_pam, e2e_pam)
+#                                      e2e, host_pam, e2e_pam), or with NAME
+#                                      `neutral` the neutral suite
 #   scripts/host-tests.sh ... NAME TEST  and of those only the tests whose
 #                                      name contains TEST
 #
@@ -43,7 +44,7 @@
 #      units as openseat-test-pam.socket and openseat-test-pam@.service,
 #      listening on /run/openseat-pam/test.sock;
 #   5. runs the host tests of the helper and of openseat-pam as root and the
-#      others as `openseat`;
+#      others as `openseat`; then the neutral suite as `openseat`;
 #   6. stops the helpers and the units they started, and removes what step 4
 #      made.
 #
@@ -58,6 +59,14 @@
 # password is made at random for each run and given to the tests in
 # OPENSEAT_PAM_TEST_PASSWORD; it is never printed or written to a file.
 # Each account expires by itself after tomorrow.
+#
+# The neutral suite (C46) is the end-to-end tests of the Hub that name no
+# mechanism (e2e_fastapi, e2e_sessions, e2e_per_user, e2e_jobs,
+# e2e_hub_socket, e2e_unstable_parts, e2e_variants, e2e_scheduler). Here
+# they run with OPENSEAT_TEST_BACKEND=systemd, one test at a time, on the
+# helper's data directory: each test empties it first and deletes its
+# spaces at its end. A part of a test that names a mechanism of the
+# `process` backend prints `SKIPPED (names a mechanism)`.
 #
 # Environment:
 #   OPENSEAT_HOST_WORK   where state is kept (default: target/host-tests).
@@ -102,7 +111,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --on-host) mode=host ;;
     --inner) inner=$2; shift ;;
-    -h|--help) sed -n '2,88p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,97p' "$0"; exit 0 ;;
     *) if [ -z "$filter" ]; then filter=$1; else test_filter=$1; fi ;;
   esac
   shift
@@ -368,11 +377,15 @@ TOML
   unset OPENSEAT_SKIP_HOST_TESTS
 
   failed=0; ran=0
-  while read -r who binary; do
+  while read -r who suite binary; do
     name=$(basename "$binary")
-    if [ -n "$filter" ] && [[ "$name" != *"$filter"* ]]; then continue; fi
+    if [ -n "$filter" ] && [[ "$name" != *"$filter"* ]] && [ "$filter" != "$suite" ]; then continue; fi
     ran=$((ran + 1))
-    say "running $name as $who"
+    # The neutral suite runs on the systemd backend; the host tests name
+    # theirs.
+    backend=
+    if [ "$suite" = neutral ]; then backend=systemd; fi
+    say "running $name as $who${backend:+ on the backend $backend}"
     since=$(date '+%Y-%m-%d %H:%M:%S')
     if [ "$who" = root ]; then
       if ! "$binary" --test-threads=1 --nocapture ${test_filter:+"$test_filter"}; then
@@ -396,7 +409,8 @@ TOML
       # accounts' password from OPENSEAT_PAM_TEST_PASSWORD, and fail if it
       # is missing.
       setpriv --reuid=openseat --regid=openseat --init-groups \
-        env HOME="$state/home" "$binary" --test-threads=1 --nocapture ${test_filter:+"$test_filter"} || failed=$((failed + 1))
+        env HOME="$state/home" ${backend:+OPENSEAT_TEST_BACKEND=$backend} \
+        "$binary" --test-threads=1 --nocapture ${test_filter:+"$test_filter"} || failed=$((failed + 1))
     fi
   done < "$list"
   stop_all
@@ -416,8 +430,8 @@ mkdir -p "$state"
 chmod 0755 "$work" "$state"
 list=$state/tests.list
 : > "$list"
-programs() { # user, then cargo test arguments
-  local who=$1; shift
+programs() { # user, suite (host or neutral), then cargo test arguments
+  local who=$1 suite=$2; shift 2
   cargo test -q --no-run --message-format=json "$@" 2>"$state/build.err" \
     | python3 -c '
 import json, sys
@@ -425,15 +439,19 @@ for line in sys.stdin:
     try: m = json.loads(line)
     except ValueError: continue
     if m.get("reason") == "compiler-artifact" and m.get("profile", {}).get("test") and m.get("executable"):
-        print(sys.argv[1], m["executable"])' "$who" >> "$list"
+        print(sys.argv[1], sys.argv[2], m["executable"])' "$who" "$suite" >> "$list"
 }
-programs root -p openseat-helper --test host_systemd \
-  && programs root -p openseat-pam --test host_pam \
-  && programs openseat -p openseat-exec --test systemd_conformance --test g3_isolation \
-  && programs openseat -p openseat-hub --test e2e_systemd \
-  && programs openseat -p openseat-hub --test e2e_pam \
+# The neutral suite last: its tests empty the helper's data directory.
+programs root host -p openseat-helper --test host_systemd \
+  && programs root host -p openseat-pam --test host_pam \
+  && programs openseat host -p openseat-exec --test systemd_conformance --test g3_isolation \
+  && programs openseat host -p openseat-hub --test e2e_systemd \
+  && programs openseat host -p openseat-hub --test e2e_pam \
+  && programs openseat neutral -p openseat-hub --test e2e_fastapi --test e2e_sessions \
+       --test e2e_per_user --test e2e_jobs --test e2e_hub_socket --test e2e_unstable_parts \
+       --test e2e_variants --test e2e_scheduler \
   || { cat "$state/build.err" >&2; die "a test program did not build"; }
-[ "$(wc -l < "$list")" = 6 ] || die "expected six test programs, built: $(cat "$list")"
+[ "$(wc -l < "$list")" = 14 ] || die "expected fourteen test programs, built: $(cat "$list")"
 
 if [ "$mode" = host ]; then
   [ -d /run/systemd/system ] || die "--on-host needs systemd as this machine's service manager"

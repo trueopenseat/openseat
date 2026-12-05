@@ -4,6 +4,9 @@
 //!
 //! Needs uv on the `PATH`, Python at `/usr/local/bin/python3`, and a
 //! network that reaches `pypi.org` and `files.pythonhosted.org`.
+//!
+//! Part of the neutral suite: with `OPENSEAT_TEST_BACKEND=systemd` it runs
+//! on the systemd backend (`scripts/host-tests.sh neutral`).
 
 mod common;
 
