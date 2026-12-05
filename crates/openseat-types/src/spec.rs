@@ -349,6 +349,80 @@ mod tests {
         }
     }
 
+    fn recorded_instance() -> InstanceSpec {
+        let instance: InstanceId = "abcdefgh2345".parse().unwrap();
+        let space: SpaceId = "0193a5b0-0000-7000-8000-0000000000a1".parse().unwrap();
+        let version: VersionId = "0193a5b0-0000-7000-8000-0000000000b2".parse().unwrap();
+        InstanceSpec {
+            instance_id: instance.clone(),
+            space_id: space,
+            version_id: version,
+            command: vec!["/data/envs/k/bin/python".into(), "app.py".into()],
+            env: BTreeMap::from([("PORT_SOCKET".into(), "/run/s".into())]),
+            workdir: "/data/bundles/s/b".into(),
+            bundle_path: "/data/bundles/s/b".into(),
+            env_path: "/data/envs/k".into(),
+            interpreter_path: "/usr/bin/python3.12".into(),
+            space_data_path: "/data/spaces/s/data".into(),
+            limits: Limits {
+                cpu: 1.0,
+                memory: ByteSize::from_gib(2),
+                pids: 256,
+            },
+            network: Network::Deny,
+            metadata: InstanceMetadata {
+                instance_id: instance,
+                space_id: space,
+                version_id: version,
+                spec_hash: "ab".repeat(32),
+                started_at: 1_800_000_000_000,
+                user_id: None,
+            },
+        }
+    }
+
+    fn recorded_run() -> RunSpec {
+        let instance = recorded_instance();
+        RunSpec {
+            run_id: "0193a5b0-0000-7000-8000-0000000000c3".parse().unwrap(),
+            instance_id: instance.instance_id,
+            space_id: instance.space_id,
+            version_id: instance.version_id,
+            command: vec!["quarto".into(), "render".into()],
+            env: BTreeMap::new(),
+            workdir: "/data/runs/r/work".into(),
+            bundle_path: "/data/bundles/s/b".into(),
+            env_path: None,
+            interpreter_path: None,
+            space_data_path: "/data/spaces/s/data".into(),
+            work_path: Some("/data/runs/r/work".into()),
+            output_path: Some("/data/runs/r/output".into()),
+            tool_paths: vec!["/opt/quarto/bin".into()],
+            limits: instance.limits,
+            network: Network::Allow,
+            loopback: true,
+            timeout: Duration::from_secs(600),
+            state: Some("cd".repeat(32)),
+            params_file: Some("{\"n\":1}".into()),
+        }
+    }
+
+    /// The specs of an instance and of a run as stage 3d wrote them
+    /// (piece 4.3-D): a spec without an image is written as before, byte
+    /// for byte, so that what a backend stored with an instance reads the
+    /// same.
+    #[test]
+    fn a_spec_without_an_image_serialises_as_before() {
+        assert_eq!(
+            serde_json::to_string(&recorded_instance()).unwrap(),
+            r#"{"instance_id":"abcdefgh2345","space_id":"0193a5b0-0000-7000-8000-0000000000a1","version_id":"0193a5b0-0000-7000-8000-0000000000b2","command":["/data/envs/k/bin/python","app.py"],"env":{"PORT_SOCKET":"/run/s"},"workdir":"/data/bundles/s/b","bundle_path":"/data/bundles/s/b","env_path":"/data/envs/k","interpreter_path":"/usr/bin/python3.12","space_data_path":"/data/spaces/s/data","limits":{"cpu":1.0,"memory":"2GiB","pids":256},"network":"deny","metadata":{"instance_id":"abcdefgh2345","space_id":"0193a5b0-0000-7000-8000-0000000000a1","version_id":"0193a5b0-0000-7000-8000-0000000000b2","spec_hash":"abababababababababababababababababababababababababababababababab","started_at":1800000000000}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&recorded_run()).unwrap(),
+            r#"{"run_id":"0193a5b0-0000-7000-8000-0000000000c3","instance_id":"abcdefgh2345","space_id":"0193a5b0-0000-7000-8000-0000000000a1","version_id":"0193a5b0-0000-7000-8000-0000000000b2","command":["quarto","render"],"env":{},"workdir":"/data/runs/r/work","bundle_path":"/data/bundles/s/b","env_path":null,"interpreter_path":null,"space_data_path":"/data/spaces/s/data","work_path":"/data/runs/r/work","output_path":"/data/runs/r/output","tool_paths":["/opt/quarto/bin"],"limits":{"cpu":1.0,"memory":"2GiB","pids":256},"network":"allow","loopback":true,"timeout":"10m","state":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","params_file":"{\"n\":1}"}"#
+        );
+    }
+
     #[test]
     fn the_order_of_variables_does_not_matter() {
         let mut a = Parts::new();

@@ -2042,6 +2042,63 @@ mod tests {
         );
     }
 
+    /// Environments as stage 3d recorded them, one of each shape, with
+    /// their keys as stage 3d computed them (piece 4.3-D): the part
+    /// `platform.image` exists only with an image, so none of these keys
+    /// changes, byte for byte.
+    #[test]
+    fn the_keys_of_stage_3d_environments_are_the_same() {
+        let space: SpaceId = "0193a5b0-0000-7000-8000-0000000000a1".parse().unwrap();
+        let cases: Vec<(&str, Change, &str)> = vec![
+            (
+                "python uv.lock, shared",
+                Box::new(|_| {}),
+                "d0bcf799d6098272c891f65b0a0a4519d0e1bab87c6401f03f193aaa27b374a9",
+            ),
+            (
+                "python pylock.toml, on process",
+                Box::new(|p| {
+                    p.kind = EnvKind::PythonPylock;
+                    p.backend = "process".into();
+                }),
+                "4a9f62b412f70b14d359b83b56c11fce47d9b5bd4fb1fd82e774c35594d107d8",
+            ),
+            (
+                "r renv.lock, with its repository",
+                Box::new(|p| {
+                    p.kind = EnvKind::RRenv;
+                    p.version = "4.4.1".into();
+                    p.path = "/opt/R/4.4.1/bin/Rscript".into();
+                    p.repositories = vec!["https://packagemanager.example/cran".into()];
+                    p.tool = "renv 1.1.5".into();
+                }),
+                "b8f8b0bac685dd26040d009684baa5e3cfdf19f9358444eace4759adfd49f1ff",
+            ),
+            (
+                "python, private to its space",
+                Box::new(move |p| p.space = Some(space)),
+                "9065f440b37195b68fac07f652e23b76878e09d881a4540ca9e6c8b4e3b9767a",
+            ),
+            (
+                "python on aarch64 Debian, no repositories",
+                Box::new(|p| {
+                    p.platform = Platform {
+                        os: "debian".into(),
+                        os_version: "13".into(),
+                        arch: "aarch64".into(),
+                    };
+                    p.repositories.clear();
+                }),
+                "56b406e1d374328af2f0027863658601e3e21e28cf9165965f465a736da9e48a",
+            ),
+        ];
+        for (name, change, recorded) in cases {
+            let mut parts = Parts::new();
+            change(&mut parts);
+            assert_eq!(parts.key(), recorded, "{name}");
+        }
+    }
+
     #[test]
     fn every_part_changes_the_key() {
         let base = Parts::new().key();
