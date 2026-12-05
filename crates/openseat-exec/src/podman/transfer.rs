@@ -29,11 +29,24 @@
 //!     the shim library's archive rules ([`openseat_shim::archive`]):
 //!     no link leading out, device, pipe, hard link or set-id bit, names
 //!     inside the tree only, within the limits; a refusal names the entry.
-//! *   [`OpDir::remove`] removes the directory and what it holds through
+//! *   [`OpDir::remove`] first closes the directory to the runtime user
+//!     through its descriptor (mode 0700), so that nothing more can be
+//!     added by its path, then removes it and what it holds through
 //!     `transfer`'s descriptor, by the shim library's removal, which
-//!     removes names only and follows no link. [`Transfer::clean`] does
-//!     the same at the Hub's start for every operation directory a Hub
-//!     left behind.
+//!     removes names only and follows no link, within a bound of passes
+//!     and time ([`REMOVE_PASSES`], [`REMOVE_TIME`], C120(3)): what was
+//!     added through a descriptor opened before cannot keep it going for
+//!     ever. A directory it could not remove is kept, counted
+//!     ([`Transfer::kept`]) and said. Dropping an [`OpDir`] does only a
+//!     constant amount of work (the archive and the empty directory).
+//!     [`Transfer::clean`] removes, at the Hub's start and in
+//!     housekeeping, every operation directory a Hub left behind, reading
+//!     `transfer`'s names as they come, with bounded memory and time
+//!     ([`CLEAN_TIME`]).
+//!
+//! Everything here blocks on the file system: an `async` caller runs it
+//! with `tokio::task::spawn_blocking` (as `maint` does), never on a thread
+//! of the runtime.
 //!
 //! The paths of [`OpDir::path`] and [`OpDir::archive_path`] are only ever
 //! written into a maintenance container's create body, as the place of
@@ -44,6 +57,9 @@ use std::fmt;
 use std::io::{self, BufReader, BufWriter, Read};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use openseat_shim::{Limits, Refusal, Summary, archive, walk};
 use openseat_types::podman::Trees;
@@ -61,6 +77,21 @@ pub const OP_MODE: u32 = 0o770;
 
 /// The mode of an archive the Hub writes (§3 "File work").
 pub const ARCHIVE_MODE: u32 = 0o644;
+
+/// The most passes (of at most 4096 names each) the Hub's removal of one
+/// operation directory makes (C120(3)).
+pub const REMOVE_PASSES: u64 = 1024;
+
+/// The longest the Hub's removal of one operation directory goes on.
+pub const REMOVE_TIME: Duration = Duration::from_secs(10);
+
+/// The longest [`Transfer::clean`] goes on, removals included; past it,
+/// `transfer` cannot be cleaned and the kind's entry is unavailable.
+pub const CLEAN_TIME: Duration = Duration::from_secs(120);
+
+/// The most names of kept operation directories [`Cleaned`] holds; the
+/// rest are counted only.
+pub const KEPT_NAMES: usize = 16;
 
 /// What went wrong with an operation directory or its archive.
 #[derive(Debug)]
@@ -200,6 +231,8 @@ fn open_beneath(dir: BorrowedFd<'_>, name: &str, flags: OFlags, mode: Mode) -> i
 #[derive(Debug)]
 pub struct Transfer {
     dir: OwnedFd,
+    /// Operation directories this Hub knows it left (C120(3)).
+    kept: Arc<AtomicU64>,
     path: PathBuf,
     /// Where the create bodies of maintenance name it: always the kind's
     /// `<DATA_ROOT>/transfer`, the only place their check admits.
@@ -217,14 +250,18 @@ pub struct Transfer {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cleaned {
     /// Operation directories of the Hub's that were removed.
-    pub removed: Vec<String>,
-    /// Operation directories of the Hub's that could not be removed, each
-    /// with why: what maintenance wrote there and the Hub may not remove.
-    pub kept: Vec<(String, String)>,
+    pub removed: u64,
+    /// Operation directories of the Hub's that could not be removed
+    /// (what maintenance wrote there and the Hub may not remove, or a
+    /// removal past its bound).
+    pub kept: u64,
+    /// The first [`KEPT_NAMES`] of those, each with why.
+    pub kept_names: Vec<(String, String)>,
     /// Entries that are not the Hub's operation directories (another
-    /// name, another kind, another owner): left as they are. The runtime
-    /// user can make entries in `transfer`; nothing reads them.
-    pub foreign: Vec<String>,
+    /// name, another kind, another owner): left as they are and counted,
+    /// not kept (C120(3)). The runtime user can make entries in
+    /// `transfer`; nothing reads them.
+    pub foreign: u64,
 }
 
 impl Transfer {
@@ -255,6 +292,7 @@ impl Transfer {
         }
         Ok(Transfer {
             dir,
+            kept: Arc::new(AtomicU64::new(0)),
             path: trees.transfer.clone(),
             mount: Path::new(crate::podman::spec::DATA_ROOT).join("transfer"),
             hub_uid,
@@ -275,44 +313,139 @@ impl Transfer {
         &self.mount
     }
 
+    /// A second handle on the same `transfer` (its descriptor duplicated,
+    /// the count of kept directories shared): for blocking work on another
+    /// thread.
+    pub fn try_clone(&self) -> io::Result<Transfer> {
+        Ok(Transfer {
+            dir: self.dir.try_clone()?,
+            kept: self.kept.clone(),
+            path: self.path.clone(),
+            mount: self.mount.clone(),
+            hub_uid: self.hub_uid,
+            group: self.group,
+            runtime_uid: self.runtime_uid,
+        })
+    }
+
+    /// How many operation directories this Hub knows it left: those it
+    /// could not remove after their operation, or that [`Transfer::clean`]
+    /// kept last. Each is counted until a later [`Transfer::clean`]
+    /// removes it.
+    pub fn kept(&self) -> u64 {
+        self.kept.load(Ordering::Relaxed)
+    }
+
     /// Removes every operation directory a Hub left in `transfer` (at the
-    /// Hub's start, before any operation): each entry named
-    /// [`OP_PREFIX`]... that is a directory of the Hub's user, with what it
-    /// holds, through the held descriptor, following no link. Anything
-    /// else is left and listed.
+    /// Hub's start, before any operation, and in housekeeping when
+    /// [`Transfer::kept`] is not 0): each entry named [`OP_PREFIX`]... that
+    /// is a directory of the Hub's user, closed to the runtime user first,
+    /// with what it holds, through the held descriptor, following no link,
+    /// within [`REMOVE_PASSES`] and [`REMOVE_TIME`]. The names are read as
+    /// they come, never all kept: anything else is counted and left.
+    ///
+    /// An error, when `transfer` cannot be read or the whole does not end
+    /// within [`CLEAN_TIME`], means the transfer directory cannot be
+    /// cleaned: the kind's entry is unavailable with that reason (C120(3)).
+    /// It never blocks for longer.
     pub fn clean(&self) -> io::Result<Cleaned> {
+        let deadline = Instant::now() + CLEAN_TIME;
         let mut out = Cleaned::default();
-        let mut names = Vec::new();
-        let mut entries = rustix::fs::Dir::read_from(&self.dir)
+        // A descriptor of its own: reading it moves its position.
+        let listed = rustix::fs::openat(
+            &self.dir,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| context(format_args!("cannot list {}", self.path.display()), e))?;
+        let mut entries = rustix::fs::Dir::read_from(&listed)
             .map_err(|e| context(format_args!("cannot list {}", self.path.display()), e))?;
         while let Some(entry) = entries.read() {
-            let entry = entry?;
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "{} could not be cleaned within {} s ({} operation directories removed, \
+                         {} kept, {} other entries so far)",
+                        self.path.display(),
+                        CLEAN_TIME.as_secs(),
+                        out.removed,
+                        out.kept,
+                        out.foreign
+                    ),
+                ));
+            }
+            let entry = entry
+                .map_err(|e| context(format_args!("cannot list {}", self.path.display()), e))?;
             let name = entry.file_name().to_bytes();
             if name == b"." || name == b".." {
                 continue;
             }
-            names.push(String::from_utf8_lossy(name).into_owned());
-        }
-        for name in names {
-            let ours = is_op_name(&name)
-                && match rustix::fs::statat(&self.dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(stat) => {
-                        FileType::from_raw_mode(stat.st_mode) == FileType::Directory
-                            && stat.st_uid == self.hub_uid
-                    }
-                    Err(_) => false,
-                };
+            let Some(name) = std::str::from_utf8(name).ok().filter(|n| is_op_name(n)) else {
+                out.foreign += 1;
+                continue;
+            };
+            let ours = match rustix::fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => {
+                    FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+                        && stat.st_uid == self.hub_uid
+                }
+                // Removed meanwhile (a name the listing gives twice).
+                Err(Errno::NOENT) => continue,
+                Err(_) => false,
+            };
             if !ours {
-                out.foreign.push(name);
+                out.foreign += 1;
                 continue;
             }
-            match walk::remove(self.dir.as_fd(), std::ffi::OsStr::new(&name)) {
-                Ok(()) => out.removed.push(name),
-                Err(e) => out.kept.push((name, e.to_string())),
+            match remove_op_dir(self.dir.as_fd(), name, None) {
+                Ok(()) => out.removed += 1,
+                Err(e) => {
+                    out.kept += 1;
+                    if out.kept_names.len() < KEPT_NAMES {
+                        out.kept_names.push((name.to_owned(), e.to_string()));
+                    }
+                }
             }
         }
+        self.kept.store(out.kept, Ordering::Relaxed);
         Ok(out)
     }
+}
+
+/// Removes the operation directory `name` in `transfer`: closed to the
+/// runtime user first (mode 0700, through `dir` if the caller holds it,
+/// else through a descriptor opened here without following a link), then
+/// removed within [`REMOVE_PASSES`] and [`REMOVE_TIME`].
+fn remove_op_dir(
+    transfer: BorrowedFd<'_>,
+    name: &str,
+    dir: Option<BorrowedFd<'_>>,
+) -> io::Result<()> {
+    let opened;
+    let dir = match dir {
+        Some(dir) => dir,
+        None => {
+            opened = match open_beneath(
+                transfer,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(e) if e.raw_os_error() == Some(Errno::NOENT.raw_os_error()) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            opened.as_fd()
+        }
+    };
+    rustix::fs::fchmod(dir, Mode::from_bits_truncate(0o700))?;
+    walk::remove_within(
+        transfer,
+        std::ffi::OsStr::new(name),
+        walk::Bound::within(REMOVE_PASSES, REMOVE_TIME),
+    )
 }
 
 /// Whether `name` is the name of an operation directory.
@@ -336,6 +469,7 @@ pub struct OpDir {
     name: String,
     dir: OwnedFd,
     runtime_uid: u32,
+    kept: Arc<AtomicU64>,
     removed: bool,
 }
 
@@ -366,6 +500,7 @@ impl OpDir {
             name,
             dir: placeholder,
             runtime_uid: transfer.runtime_uid,
+            kept: transfer.kept.clone(),
             removed: false,
         };
         // From here on a failure removes the directory (on drop).
@@ -431,12 +566,21 @@ impl OpDir {
         self.dir.as_fd()
     }
 
-    /// Removes the directory and what it holds, without following a link.
+    /// Removes the directory and what it holds, without following a link:
+    /// closed to the runtime user first (mode 0700, through its
+    /// descriptor), then within [`REMOVE_PASSES`] and [`REMOVE_TIME`]. A
+    /// directory that could not be removed is kept and counted
+    /// ([`Transfer::kept`]) until [`Transfer::clean`] removes it; the
+    /// error says so.
     pub fn remove(mut self) -> io::Result<()> {
         self.removed = true;
-        walk::remove(self.parent.as_fd(), std::ffi::OsStr::new(&self.name)).map_err(|e| {
+        remove_op_dir(self.parent.as_fd(), &self.name, Some(self.dir.as_fd())).map_err(|e| {
+            self.kept.fetch_add(1, Ordering::Relaxed);
             context(
-                format_args!("cannot remove {}", self.host_path().display()),
+                format_args!(
+                    "cannot remove {}; it is kept until the transfer directory is next cleaned",
+                    self.host_path().display()
+                ),
                 e,
             )
         })
@@ -497,37 +641,116 @@ impl OpDir {
 }
 
 impl Drop for OpDir {
+    /// A constant amount of work, never a walk (C120(3)): the directory is
+    /// closed to the runtime user, its archive and then the directory
+    /// itself removed if it is empty; anything more is kept and counted
+    /// for [`Transfer::clean`].
     fn drop(&mut self) {
-        if !self.removed {
-            let _ = walk::remove(self.parent.as_fd(), std::ffi::OsStr::new(&self.name));
+        if self.removed {
+            return;
+        }
+        let _ = rustix::fs::fchmod(&self.dir, Mode::from_bits_truncate(0o700));
+        let _ = rustix::fs::unlinkat(&self.dir, ARCHIVE, AtFlags::empty());
+        match rustix::fs::unlinkat(&self.parent, self.name.as_str(), AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(_) => {
+                self.kept.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
 
 /// Out of the runtime's tree (C90): reads the archive maintenance wrote
-/// into `op` and unpacks it into the Hub's empty directory `into`, as the
-/// Hub's own, by the archive's rules and within `limits`, checking it
-/// again. The archive is removed whatever the outcome; on a refusal what
-/// was unpacked is removed too, and `into` is left empty. `into` is a
-/// directory of the Hub's own tree (under its data directory, which the
-/// runtime cannot reach), opened without following a link in any
-/// component.
+/// into `op` and unpacks it into the Hub's directory `into`, which must be
+/// empty, as the Hub's own, by the archive's rules and within `limits`,
+/// checking it again. The archive is removed whatever the outcome. On a
+/// refusal, what was unpacked is removed again (each directory first
+/// opened to the Hub, which owns it: an archive may leave one 0500 or
+/// 0000), and `into` is left empty; when it cannot be, the error says so
+/// beside the refusal (C120(6)). `into` is a directory of the Hub's own
+/// tree (under its data directory, which the runtime cannot reach),
+/// opened without following a link in any component.
 pub fn to_hub(op: &OpDir, into: &Path, limits: Limits) -> Result<Summary, TransferError> {
     let done = (|| {
         let bound = archive_bound(limits);
-        let file = op.open_archive(bound)?;
         let target = open_dir_no_links(into)?;
-        let mut input = BufReader::new(file.take(bound));
-        let unpacked = archive::unpack(&mut input, target.as_fd(), limits);
-        if unpacked.is_err() {
-            let _ = walk::empty_dir(target.as_fd());
+        if !walk::is_empty(target.as_fd())? {
+            return Err(TransferError::Io(wrong(format!(
+                "{} is not empty; the archive is unpacked only into an empty directory",
+                into.display()
+            ))));
         }
-        unpacked.map_err(TransferError::Refused)
+        let file = op.open_archive(bound)?;
+        let mut input = BufReader::new(file.take(bound));
+        match archive::unpack(&mut input, target.as_fd(), limits) {
+            Ok(summary) => Ok(summary),
+            Err(refusal) => {
+                let emptied = open_up(
+                    target.as_fd(),
+                    u64::from(limits.max_depth).saturating_add(1),
+                )
+                .and_then(|()| {
+                    walk::empty_dir_within(
+                        target.as_fd(),
+                        walk::Bound::within(REMOVE_PASSES, REMOVE_TIME),
+                    )
+                });
+                match emptied {
+                    Ok(()) => Err(TransferError::Refused(refusal)),
+                    Err(e) => Err(TransferError::Io(wrong(format!(
+                        "the archive is refused: {refusal}; and what was unpacked into {} could \
+                         not be removed: {e}",
+                        into.display()
+                    )))),
+                }
+            }
+        }
     })();
     let removed = op.remove_archive();
     let summary = done?;
     removed?;
     Ok(summary)
+}
+
+/// Gives every directory beneath `dir` (the Hub's own, just unpacked)
+/// mode 0700, so that the Hub can empty it; `depth` levels at most. No
+/// link is followed: only what `statat` without following shows as a
+/// directory is changed, and opened with `O_NOFOLLOW`.
+fn open_up(dir: BorrowedFd<'_>, depth: u64) -> io::Result<()> {
+    if depth == 0 {
+        return Ok(());
+    }
+    let listed = rustix::fs::openat(
+        dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut entries = rustix::fs::Dir::read_from(&listed)?;
+    while let Some(entry) = entries.read() {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+            continue;
+        }
+        rustix::fs::chmodat(dir, name, Mode::from_bits_truncate(0o700), AtFlags::empty())?;
+        let child = rustix::fs::openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        open_up(child.as_fd(), depth - 1)?;
+    }
+    Ok(())
 }
 
 /// Into the runtime's tree (C90): writes the Hub's tree `tree` as the one

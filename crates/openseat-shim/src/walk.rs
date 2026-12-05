@@ -976,11 +976,63 @@ pub fn is_empty(dir: BorrowedFd<'_>) -> io::Result<bool> {
     Ok(true)
 }
 
+/// How far a removal may go before it gives up: at most `passes` passes
+/// over a directory's names (one pass reads at most 4096 names), and not
+/// after `deadline`. A removal that gives up fails with
+/// [`io::ErrorKind::TimedOut`] and leaves what it did not remove.
+///
+/// The Hub's own removals in a directory the runtime user can write to
+/// are bounded (C120(3)): a writer that keeps adding names would
+/// otherwise keep the removal going for ever. Inside a maintenance
+/// container the container's own time limit bounds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bound {
+    pub passes: u64,
+    pub deadline: Option<std::time::Instant>,
+}
+
+impl Bound {
+    /// No bound but the one against a tree that stops getting smaller.
+    pub const NONE: Bound = Bound {
+        passes: u64::MAX,
+        deadline: None,
+    };
+
+    /// At most `passes` passes and `time` from now.
+    pub fn within(passes: u64, time: std::time::Duration) -> Bound {
+        Bound {
+            passes,
+            deadline: std::time::Instant::now().checked_add(time),
+        }
+    }
+
+    /// Takes one pass, or says why there is none left.
+    fn take(&mut self) -> io::Result<()> {
+        let late = self
+            .deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline);
+        if self.passes == 0 || late {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the removal was given up at its bound (passes or time): the tree is too large, \
+                 or something keeps adding to it",
+            ));
+        }
+        self.passes -= 1;
+        Ok(())
+    }
+}
+
 /// Removes `name` inside `parent` and everything beneath it; a name that
 /// is not there is not an error. Only names are removed: no link is
 /// followed, no file is opened, nothing outside the tree is changed. A
 /// mount point, `name` itself or one inside it, is refused.
 pub fn remove(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
+    remove_within(parent, name, Bound::NONE)
+}
+
+/// [`remove`], giving up at `bound`.
+pub fn remove_within(parent: BorrowedFd<'_>, name: &OsStr, bound: Bound) -> io::Result<()> {
     let bytes = names::os(name);
     if !names::is_single(bytes) {
         return Err(io::Error::new(
@@ -1014,7 +1066,8 @@ pub fn remove(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
         )));
     }
     let mut moved = 0u64;
-    empty(top.as_fd(), top.as_fd(), device, 0, &mut moved)?;
+    let mut bound = bound;
+    empty(top.as_fd(), top.as_fd(), device, 0, &mut moved, &mut bound)?;
     match rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR) {
         Ok(()) | Err(Errno::NOENT) => Ok(()),
         Err(e) => Err(failed("remove the directory", bytes, e)),
@@ -1023,9 +1076,15 @@ pub fn remove(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
 
 /// Removes everything inside the directory `dir`, and leaves `dir`.
 pub fn empty_dir(dir: BorrowedFd<'_>) -> io::Result<()> {
+    empty_dir_within(dir, Bound::NONE)
+}
+
+/// [`empty_dir`], giving up at `bound`.
+pub fn empty_dir_within(dir: BorrowedFd<'_>, bound: Bound) -> io::Result<()> {
     let device = rustix::fs::fstat(dir)?.st_dev;
     let mut moved = 0u64;
-    empty(dir, dir, device, 0, &mut moved)
+    let mut bound = bound;
+    empty(dir, dir, device, 0, &mut moved, &mut bound)
 }
 
 /// How many names are read from a directory in one pass of a removal.
@@ -1056,11 +1115,13 @@ fn empty(
     device: u64,
     depth: usize,
     moved: &mut u64,
+    bound: &mut Bound,
 ) -> io::Result<()> {
     // Passes in a row that removed nothing: a tree that something keeps
     // filling is given up on.
     let mut stalled = 0;
     loop {
+        bound.take()?;
         let names = batch(dir)?;
         if names.is_empty() {
             return Ok(());
@@ -1114,7 +1175,7 @@ fn empty(
                     names::show(bytes)
                 )));
             }
-            empty(child.as_fd(), top, device, depth + 1, moved)?;
+            empty(child.as_fd(), top, device, depth + 1, moved, bound)?;
             match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
                 Ok(()) => progress = true,
                 Err(Errno::NOENT | Errno::NOTDIR | Errno::NOTEMPTY | Errno::EXIST) => {}

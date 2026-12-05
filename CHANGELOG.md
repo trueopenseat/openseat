@@ -4643,3 +4643,58 @@ own. Nothing calls it yet: piece 4.3-F starts the kind and uses it.
   Tests that prepare a space on the same helper after a hand-over now
   prepare it before the neutral form arrives, as a target kind does. The
   test of the real `/proc` moved to `ids::tests`.
+
+### Stage 4, piece 4.3-M: changed after its review
+
+After the review of piece 4.3-M (C120).
+
+- `Maint::run` inspects each maintenance container between create and
+  start and compares it with `drift` (C120(1)); a difference deletes it
+  and is `MaintError::Differs`. `drift` now knows the roots' masks: it
+  compares `HostConfig.Tmpfs` (exactly `/tmp` and, for maintenance, the
+  two roots, with their options), each bind's options and the rlimits by
+  type. `drift::MASK_OPTIONS` is how Podman 4.9.3 is assumed to report a
+  mask until `inspect-maint.json` is recorded. An absent time zone,
+  sysctl list or first process counts as empty only for a version that
+  omits them (`drift::OMITS_EMPTY`, Podman 4.9); a restart policy other
+  than `no`, absent included, is a difference.
+- `Maint::new` takes a `maint::Runtime` (the `info` answer and the
+  service's limits). What is left is bounded (C120(2)): a container that
+  could not be removed is counted; with `MAX_LEFT_OVER` (8) counted, or
+  when one that may still run mounted the tree or a tree around it, a new
+  operation is `MaintError::Busy` (`is_busy`) and nothing is made.
+  `trees::housekeeping` removes them by label and cleans what `transfer`
+  kept; `Maint::left_over` counts them.
+- The Hub's removal of an operation directory always ends (C120(3)): it
+  closes the directory (mode 0700) through its descriptor first, then
+  removes within bounded passes and time (`walk::Bound`,
+  `walk::remove_within`, `walk::empty_dir_within`); a directory it gave
+  up on is kept, counted (`Transfer::kept`) and reported
+  (`MaintError::OpDirKept`, also after a failed operation).
+  `Transfer::clean` reads in batches within a time limit, counts foreign
+  names without keeping them (`Cleaned`), and `Drop` does constant work
+  only. The blocking file work of `cross_in`, `cross_out` and `start`
+  runs in `spawn_blocking`.
+- `remove_space` takes the space's runs and runtime directories and is
+  `Ok` only when every one is gone (C120(4)).
+- `to_hub` refuses a directory that is not empty and, after a refusal,
+  opens what it unpacked to the Hub's user before emptying it.
+- `make_unless_there` first asks `shim maint check-dir` (read-only)
+  whether the directory is there with the owner, group and mode asked
+  for; otherwise `mkdir`, which fails on one that differs. `mkdir` removes
+  a directory it made whose owner or mode it could not set.
+- `read_claims` (the shim's) refuses a record with more than one name.
+  `maint::describe_end` returns `Ended`: Podman's status and kill for
+  memory, the deadline where the Hub's clock agrees, the record kept as
+  claims.
+- `tests/research/record-podman-fixtures.sh` also records a maintenance
+  container's create and inspect (`create-maint.json`,
+  `inspect-maint.json`) from the new reference `maint-body.json`, and
+  prints how Podman reports the masks and what a container of that body
+  sees. Section F8 of `podman-step0b.sh` runs maintenance with
+  `--read-only-tmpfs=false` and the body's `/tmp`, as the kind does.
+- Changed tests: the maintenance tests expect the inspect between create
+  and start and the `check-dir` before each `mkdir`; the walk over the
+  create body in `podman_api.rs` now descends into `mounts`, `r_limits`
+  and their options; the categories test covers every role but
+  maintenance and names the refusal of nested mounts.

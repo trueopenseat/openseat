@@ -15,6 +15,10 @@
 //! runtime's `info` answer, the plan and the runtime service's own limits
 //! ([`ServiceLimits`]), after the create and before the start, and refuses
 //! to start a container for which it reports anything (and deletes it).
+//! Every maintenance container is compared so too, by
+//! [`crate::podman::maint::Maint::run`] (C120(1)); its roots' masks are in
+//! `HostConfig.Tmpfs` beside `/tmp` ([`MASK_OPTIONS`] says what is assumed
+//! of them until a maintenance container's answer is recorded).
 //!
 //! # What an inspect answer cannot show
 //!
@@ -56,7 +60,7 @@ use serde_json::{Value, json};
 use crate::podman::api::{ContainerInspect, Info};
 use crate::podman::spec::{
     self, CPU_PERIOD, ContainerPlan, DNS_ADDRESS, LABEL_PREFIX, MAINT_CAPABILITIES, Net,
-    OCI_RUNTIME, OOM_SCORE_ADJ, ROLE_LABEL, Role, SHIM_PATH, SHM_BYTES,
+    OCI_RUNTIME, OOM_SCORE_ADJ, ROLE_LABEL, ROOT_MASK_BYTES, ROOTS, Role, SHIM_PATH, SHM_BYTES,
 };
 
 /// The annotations of a container of the Hub's, exactly: Podman's own two
@@ -76,13 +80,39 @@ pub const SELINUX_TYPE: &str = "container_t";
 /// inspect answer names them.
 pub const ULIMITS: [&str; 2] = ["RLIMIT_NOFILE", "RLIMIT_NPROC"];
 
+/// The Podman versions (by the start of `info`'s version) whose recorded
+/// inspect answers leave out `Config.Timezone`, `HostConfig.Sysctls` and
+/// `HostConfig.Init` when they are empty or false (Go's `omitempty`).
+/// For these, and only these, an absent key is read as the empty value;
+/// for any other version it is a difference (C120(6)): a later Podman that
+/// reports a key under another name must not look like one that has none.
+pub const OMITS_EMPTY: &[&str] = &["4.9."];
+
+/// The options of a root's mask (C116(1)) as `HostConfig.Tmpfs` is
+/// assumed to report them: the body's options in order, but
+/// `notmpcopyup`, which Podman reads as "no `tmpcopyup`" and is assumed
+/// not to repeat, then `rprivate`; the recorded `/tmp` shows the same
+/// order with `tmpcopyup` at the end. **Assumed until a maintenance
+/// container's inspect is recorded** (`tests/research/record-podman-fixtures.sh`,
+/// `inspect-maint.json`): what is compared is the set below, not the order.
+///
+/// A mask must have `ro`, `nosuid`, `nodev`, `noexec`, its size
+/// ([`ROOT_MASK_BYTES`]) and mode 0755 (as `mode=0755` or `mode=755`), and
+/// none of `rw`, `exec`, `suid`, `dev` or `tmpcopyup`.
+pub const MASK_OPTIONS: [&str; 4] = ["ro", "nosuid", "nodev", "noexec"];
+
 /// The variables Podman 4.9 adds to the body's `PATH` and `LANG`; their
 /// values are its own (the user's home or `/`, the container's host name).
 pub const ADDED_ENV: [&str; 2] = ["HOME", "HOSTNAME"];
 
 /// Every field of the create body that [`differences`] compares, as a path
 /// of keys in the body (`.` between keys), with what each reports when it
-/// differs ([`Difference::what`]). A path covers everything under it.
+/// differs ([`Difference::what`]). A path covers the object under it, but
+/// never an array: an array of objects is walked element by element,
+/// each named by its `type` (`mounts[bind]`, `r_limits[nofile]`), and a
+/// list of mount options option by option, each named by its word before
+/// any `=` (`mounts[tmpfs].options[size]`). So a mount kind, an option or
+/// a limit added to the body later needs its own line here (C120(1)).
 pub const COMPARED: &[(&str, &[&str])] = &[
     ("name", &["the name"]),
     ("image", &["the image"]),
@@ -110,7 +140,30 @@ pub const COMPARED: &[(&str, &[&str])] = &[
     ("devices", &["the devices"]),
     ("shm_size", &["the shared memory size"]),
     ("oom_score_adj", &["the OOM score"]),
-    ("r_limits", &["the limits on open files and processes"]),
+    (
+        "r_limits[nofile].type",
+        &["the limits on open files and processes"],
+    ),
+    (
+        "r_limits[nofile].soft",
+        &["the limits on open files and processes"],
+    ),
+    (
+        "r_limits[nofile].hard",
+        &["the limits on open files and processes"],
+    ),
+    (
+        "r_limits[nproc].type",
+        &["the limits on open files and processes"],
+    ),
+    (
+        "r_limits[nproc].soft",
+        &["the limits on open files and processes"],
+    ),
+    (
+        "r_limits[nproc].hard",
+        &["the limits on open files and processes"],
+    ),
     ("netns", &["the network"]),
     ("dns_server", &["the name servers"]),
     ("dns_search", &["the search domains"]),
@@ -132,7 +185,39 @@ pub const COMPARED: &[(&str, &[&str])] = &[
     ("resource_limits.pids.limit", &["the process limit"]),
     ("log_configuration", &["the log driver"]),
     ("labels", &["the labels"]),
-    ("mounts", &["the mounts", "the memory-backed mounts"]),
+    // Binds: `Mounts`, each `nosuid`, `nodev`, `rprivate`, as writable as
+    // the plan says.
+    ("mounts[bind].destination", &["the mounts"]),
+    ("mounts[bind].source", &["the mounts"]),
+    ("mounts[bind].type", &["the mounts"]),
+    ("mounts[bind].options[rw]", &["the mounts"]),
+    ("mounts[bind].options[ro]", &["the mounts"]),
+    ("mounts[bind].options[nosuid]", &["the mounts"]),
+    ("mounts[bind].options[nodev]", &["the mounts"]),
+    // Memory file systems: `HostConfig.Tmpfs`, `/tmp` and, for a role whose
+    // roots are masked, each root's mask (C116(1), C120(1)).
+    ("mounts[tmpfs].destination", &["the memory-backed mounts"]),
+    ("mounts[tmpfs].type", &["the memory-backed mounts"]),
+    ("mounts[tmpfs].options[rw]", &["the memory-backed mounts"]),
+    ("mounts[tmpfs].options[ro]", &["the memory-backed mounts"]),
+    (
+        "mounts[tmpfs].options[nosuid]",
+        &["the memory-backed mounts"],
+    ),
+    (
+        "mounts[tmpfs].options[nodev]",
+        &["the memory-backed mounts"],
+    ),
+    (
+        "mounts[tmpfs].options[noexec]",
+        &["the memory-backed mounts"],
+    ),
+    (
+        "mounts[tmpfs].options[notmpcopyup]",
+        &["the memory-backed mounts"],
+    ),
+    ("mounts[tmpfs].options[mode]", &["the memory-backed mounts"]),
+    ("mounts[tmpfs].options[size]", &["the memory-backed mounts"]),
     ("stop_signal", &["the stop signal"]),
     ("stop_timeout", &["the stop timeout"]),
     ("restart_policy", &["the restart policy"]),
@@ -145,13 +230,15 @@ pub const NOT_COMPARED: &[(&str, &str)] = &[
     (
         "seccomp_policy",
         "not in the answer. Stands in: `SecurityOpt` holds no `seccomp=` (a filter turned off \
-         from the command line); the filter itself is read in the container (`Seccomp: 2` in \
-         /proc/1/status) by 4.3-F and the recorder",
+         from the command line); `Seccomp: 2` in /proc/1/status shows that some filter is in \
+         force, not which; which one is told by 4.3-F's establishment, where a user-namespace \
+         attempt (`unshare`) answers \"not permitted\" only under the Hub's filter (C120(5))",
     ),
     (
         "seccomp_profile_path",
-        "not in the answer (the path is in the runtime's own config.json only). Stands in: as \
-         `seccomp_policy`",
+        "not in the answer (the path is in the runtime's own config.json only), and Podman's \
+         default filter would also give `Seccomp: 2`. Stands in: 4.3-F's establishment's \
+         user-namespace attempt, which tells the Hub's filter from Podman's default (C120(5))",
     ),
     (
         "read_only_tmpfs",
@@ -160,8 +247,17 @@ pub const NOT_COMPARED: &[(&str, &str)] = &[
     ),
     (
         "network_options",
-        "pasta's options are not in the answer. Stands in: `NetworkMode`; the recorder keeps \
-         pasta's arguments from the host's process list, and a test compares them",
+        "pasta's options are not in an answer of Podman 4.9. Stands in: `NetworkMode`, and, on \
+         the operator's host, 4.3-F's establishment: a probe container with an allowed network \
+         tries a listener the Hub opens on the host's loopback, through its own loopback and \
+         through the gateway's address, and any reach refuses `allow` (C120(5)). The research \
+         recorder keeps pasta's arguments of one recording only; it is not a check at run time",
+    ),
+    (
+        "mounts[tmpfs].source",
+        "a memory file system has no source: the word `tmpfs` is only a name, and an inspect \
+         answer shows none. Stands in: `HostConfig.Tmpfs` holds the destination, and no other \
+         kind of mount is accepted at it",
     ),
     (
         "use_image_hosts",
@@ -266,8 +362,9 @@ fn caps(value: &Option<Value>) -> Option<BTreeSet<String>> {
 /// *   the time zone: none; no sysctl.
 ///
 /// What the answer or `info` does not say is a difference, never taken
-/// for a match; the one exception is `HostConfig.Init`, which Podman 4.9
-/// leaves out when it is false.
+/// for a match. The one exception: for the versions of [`OMITS_EMPTY`],
+/// whose recorded answers leave them out when empty, an absent time zone,
+/// sysctl list or `HostConfig.Init` is read as empty (C120(6)).
 pub fn differences(
     container: &ContainerInspect,
     info: &Info,
@@ -284,6 +381,9 @@ pub fn differences(
     };
     let security = &info.host.security;
     let config = &container.config;
+    let omits_empty = OMITS_EMPTY
+        .iter()
+        .any(|v| info.version.version.starts_with(v));
 
     // What `containers.conf` could add (C113(3)).
     let profile = container.apparmor_profile.as_deref();
@@ -352,7 +452,11 @@ pub fn differences(
         );
     }
 
-    if config.timezone.as_deref().is_some_and(|z| !z.is_empty()) {
+    let timezone_right = match config.timezone.as_deref() {
+        Some(zone) => zone.is_empty(),
+        None => omits_empty,
+    };
+    if !timezone_right {
         differ("the time zone", "none".into(), found(&config.timezone));
     }
 
@@ -536,7 +640,11 @@ pub fn differences(
                     differ(what, format!("`{wanted}`"), found(got));
                 }
             }
-            if host.init.unwrap_or(false) || container.path.as_deref() != Some(SHIM_PATH) {
+            let init_right = match host.init {
+                Some(init) => !init,
+                None => omits_empty,
+            };
+            if !init_right || container.path.as_deref() != Some(SHIM_PATH) {
                 differ(
                     "the first process",
                     format!("`{SHIM_PATH}`, with no init"),
@@ -547,7 +655,7 @@ pub fn differences(
                 .restart_policy
                 .as_ref()
                 .and_then(|r| r.name.as_deref())
-                .is_some_and(|n| n == "no" || n.is_empty())
+                .is_some_and(|n| n == "no")
             {
                 differ(
                     "the restart policy",
@@ -659,32 +767,30 @@ pub fn differences(
                     found(&host.ulimits),
                 );
             }
-            if host.sysctls.as_ref().is_some_and(|s| !s.is_empty()) {
+            let sysctls_right = match &host.sysctls {
+                Some(sysctls) => sysctls.is_empty(),
+                None => omits_empty,
+            };
+            if !sysctls_right {
                 differ("the sysctls", "none".into(), found(&host.sysctls));
             }
             if host.devices.as_ref().is_none_or(|d| !d.is_empty()) {
                 differ("the devices", "none".into(), found(&host.devices));
             }
-            let tmp_right = host.tmpfs.as_ref().is_some_and(|t| {
-                t.len() == 1
-                    && t.get("/tmp").is_some_and(|options| {
-                        let options: Vec<&str> = options.split(',').collect();
-                        let sizes: Vec<&&str> =
-                            options.iter().filter(|o| o.starts_with("size=")).collect();
-                        sizes == [&format!("size={}", plan.tmp_bytes).as_str()]
-                            && options.contains(&"nosuid")
-                            && options.contains(&"nodev")
-                            && options.contains(&"rw")
-                            && !options
-                                .iter()
-                                .any(|o| *o == "exec" || *o == "suid" || *o == "dev")
-                    })
-            });
-            if !tmp_right {
+            if !tmpfs_right(host.tmpfs.as_ref(), plan) {
+                let masks = if spec::masks_roots(plan.role) {
+                    format!(
+                        ", and each of {} masked: `ro`, `noexec`, mode 0755, of {ROOT_MASK_BYTES} \
+                         bytes, nothing copied up",
+                        ROOTS.join(" and ")
+                    )
+                } else {
+                    String::new()
+                };
                 differ(
                     "the memory-backed mounts",
                     format!(
-                        "`/tmp` alone, of {} bytes, `nosuid` and `nodev`",
+                        "`/tmp` of {} bytes, `nosuid` and `nodev`{masks}; no other",
                         plan.tmp_bytes
                     ),
                     found(&host.tmpfs),
@@ -703,6 +809,49 @@ pub fn differences(
         );
     }
     out
+}
+
+/// `HostConfig.Tmpfs`: exactly `/tmp` and, where the plan's role has the
+/// roots masked, each root (C116(1)), each with its options.
+fn tmpfs_right(tmpfs: Option<&BTreeMap<String, String>>, plan: &ContainerPlan) -> bool {
+    let Some(tmpfs) = tmpfs else {
+        return false;
+    };
+    let masks = if spec::masks_roots(plan.role) {
+        &ROOTS[..]
+    } else {
+        &[]
+    };
+    if tmpfs.len() != 1 + masks.len() {
+        return false;
+    }
+    let one_size = |options: &[&str], bytes: u64| {
+        let sizes: Vec<&&str> = options.iter().filter(|o| o.starts_with("size=")).collect();
+        sizes == [&format!("size={bytes}").as_str()]
+    };
+    let tmp_right = tmpfs.get("/tmp").is_some_and(|options| {
+        let options: Vec<&str> = options.split(',').collect();
+        one_size(&options, plan.tmp_bytes)
+            && options.contains(&"nosuid")
+            && options.contains(&"nodev")
+            && options.contains(&"rw")
+            && !options
+                .iter()
+                .any(|o| *o == "ro" || *o == "exec" || *o == "suid" || *o == "dev")
+    });
+    tmp_right
+        && masks.iter().all(|root| {
+            tmpfs.get(*root).is_some_and(|options| {
+                let options: Vec<&str> = options.split(',').collect();
+                let modes: Vec<&&str> = options.iter().filter(|o| o.starts_with("mode=")).collect();
+                one_size(&options, ROOT_MASK_BYTES)
+                    && MASK_OPTIONS.iter().all(|o| options.contains(o))
+                    && (modes == [&"mode=0755"] || modes == [&"mode=755"])
+                    && !options
+                        .iter()
+                        .any(|o| matches!(*o, "rw" | "exec" | "suid" | "dev" | "tmpcopyup"))
+            })
+        })
 }
 
 /// `PATH` and `LANG` exactly the plan's, and no other name than

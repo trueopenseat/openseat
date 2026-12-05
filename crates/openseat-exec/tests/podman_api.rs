@@ -27,6 +27,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 
+#[path = "support/assumed_inspect.rs"]
+mod assumed_inspect;
+
 // ---------------------------------------------------------------------
 // Fixtures
 
@@ -3432,6 +3435,11 @@ fn every_field_of_the_body_is_compared_or_said_not_comparable() {
     for (path, why) in drift::NOT_COMPARED {
         assert!(why.len() > 40, "{path}: say why, and what stands in");
     }
+    // [C120(1), third review C3] Into every array: an array of objects
+    // element by element, each named by its `type` (`mounts[bind]`), or
+    // `*` where it has none; a list of options option by option, each
+    // named by its word before any `=`. An array of anything else is one
+    // value. A listed path covers the object under it, never an array.
     fn walk(
         value: &Value,
         path: String,
@@ -3439,11 +3447,30 @@ fn every_field_of_the_body_is_compared_or_said_not_comparable() {
         used: &mut BTreeSet<String>,
         unlisted: &mut Vec<String>,
     ) {
-        if listed.contains(path.as_str()) {
-            used.insert(path);
-            return;
-        }
+        let mut leaf = |path: String| {
+            if listed.contains(path.as_str()) {
+                used.insert(path);
+            } else {
+                unlisted.push(path);
+            }
+        };
         match value {
+            Value::Array(items) if !items.is_empty() && items.iter().all(Value::is_object) => {
+                for item in items {
+                    let kind = item["type"].as_str().unwrap_or("*");
+                    walk(item, format!("{path}[{kind}]"), listed, used, unlisted);
+                }
+            }
+            Value::Array(items) if path.ends_with(".options") => {
+                for item in items {
+                    let word = item.as_str().unwrap_or("?");
+                    let word = word.split('=').next().unwrap_or(word);
+                    leaf(format!("{path}[{word}]"));
+                }
+            }
+            _ if listed.contains(path.as_str()) => {
+                used.insert(path);
+            }
             Value::Object(fields) if !fields.is_empty() => {
                 for (key, value) in fields {
                     let inner = if path.is_empty() {
@@ -3454,7 +3481,7 @@ fn every_field_of_the_body_is_compared_or_said_not_comparable() {
                     walk(value, inner, listed, used, unlisted);
                 }
             }
-            _ => unlisted.push(path),
+            _ => leaf(path),
         }
     }
     let listed: BTreeSet<&str> = compared.union(&not).copied().collect();
@@ -3650,17 +3677,37 @@ fn hostile_answers() -> Vec<(&'static str, &'static str, Change)> {
             set("/HostConfig/OomScoreAdj", json!(0)),
         ),
         (
-            "r_limits",
+            "r_limits[nofile].soft",
             "the limits on open files and processes",
             set("/HostConfig/Ulimits/0/Soft", json!(1024)),
         ),
         (
-            "r_limits",
+            "r_limits[nofile].hard",
+            "the limits on open files and processes",
+            set("/HostConfig/Ulimits/0/Hard", json!(1024)),
+        ),
+        (
+            "r_limits[nofile].type",
+            "the limits on open files and processes",
+            set("/HostConfig/Ulimits/0/Name", json!("RLIMIT_MEMLOCK")),
+        ),
+        (
+            "r_limits[nproc].soft",
+            "the limits on open files and processes",
+            set("/HostConfig/Ulimits/1/Soft", json!(4096)),
+        ),
+        (
+            "r_limits[nproc].hard",
             "the limits on open files and processes",
             set("/HostConfig/Ulimits/1/Hard", json!(4096)),
         ),
         (
-            "r_limits",
+            "r_limits[nproc].type",
+            "the limits on open files and processes",
+            set("/HostConfig/Ulimits/1/Name", json!("RLIMIT_NOFILE")),
+        ),
+        (
+            "r_limits[nproc].type",
             "the limits on open files and processes",
             push(
                 "/HostConfig/Ulimits",
@@ -3762,20 +3809,87 @@ fn hostile_answers() -> Vec<(&'static str, &'static str, Change)> {
             "the labels",
             set("/Config/Labels/openseat.hub", json!("other-hub")),
         ),
-        ("mounts", "the mounts", set("/Mounts/1/RW", json!(true))),
-        ("mounts", "the mounts", no_nosuid),
         (
-            "mounts",
+            "mounts[bind].options[ro]",
+            "the mounts",
+            set("/Mounts/1/RW", json!(true)),
+        ),
+        (
+            "mounts[bind].options[rw]",
+            "the mounts",
+            set("/Mounts/3/RW", json!(false)),
+        ),
+        ("mounts[bind].options[nosuid]", "the mounts", no_nosuid),
+        (
+            "mounts[bind].options[nodev]",
+            "the mounts",
+            set("/Mounts/2/Options", json!(["nosuid", "rbind"])),
+        ),
+        (
+            "mounts[bind].type",
             "the mounts",
             set("/Mounts/0/Propagation", json!("rshared")),
         ),
         (
-            "mounts",
+            "mounts[bind].type",
+            "the mounts",
+            set("/Mounts/1/Type", json!("volume")),
+        ),
+        (
+            "mounts[bind].destination",
+            "the mounts",
+            set("/Mounts/3/Destination", json!("/var/lib/other")),
+        ),
+        (
+            "mounts[bind].source",
+            "the mounts",
+            set("/Mounts/3/Source", json!("/var/lib/other")),
+        ),
+        (
+            "mounts[tmpfs].options[nosuid]",
             "the memory-backed mounts",
             set(
                 "/HostConfig/Tmpfs/~1tmp",
                 json!("rw,nodev,size=16777216,rprivate"),
             ),
+        ),
+        (
+            "mounts[tmpfs].options[nodev]",
+            "the memory-backed mounts",
+            set(
+                "/HostConfig/Tmpfs/~1tmp",
+                json!("rw,nosuid,size=16777216,rprivate"),
+            ),
+        ),
+        (
+            "mounts[tmpfs].options[rw]",
+            "the memory-backed mounts",
+            set(
+                "/HostConfig/Tmpfs/~1tmp",
+                json!("ro,nosuid,nodev,size=16777216,rprivate"),
+            ),
+        ),
+        (
+            "mounts[tmpfs].options[size]",
+            "the memory-backed mounts",
+            set(
+                "/HostConfig/Tmpfs/~1tmp",
+                json!("rw,nosuid,nodev,size=65536,rprivate"),
+            ),
+        ),
+        (
+            "mounts[tmpfs].destination",
+            "the memory-backed mounts",
+            Box::new(|b| {
+                let tmpfs = b["HostConfig"]["Tmpfs"].as_object_mut().unwrap();
+                let options = tmpfs.remove("/tmp").unwrap();
+                tmpfs.insert("/var/tmp".into(), options);
+            }),
+        ),
+        (
+            "mounts[tmpfs].type",
+            "the memory-backed mounts",
+            set("/HostConfig/Tmpfs", json!({})),
         ),
         (
             "stop_signal",
@@ -3807,7 +3921,12 @@ fn hostile_answers() -> Vec<(&'static str, &'static str, Change)> {
 fn an_answer_that_differs_in_one_field_gives_exactly_that_difference() {
     let info = recorded_info();
     let cases = hostile_answers();
-    let covered: BTreeSet<(&str, &str)> = cases.iter().map(|(p, w, _)| (*p, *w)).collect();
+    let maint_cases = maint_hostile_answers();
+    let covered: BTreeSet<(&str, &str)> = cases
+        .iter()
+        .chain(&maint_cases)
+        .map(|(p, w, _)| (*p, *w))
+        .collect();
     for (path, whats) in drift::COMPARED {
         for what in *whats {
             assert!(
@@ -3884,38 +4003,301 @@ fn the_limits_are_the_services_not_merely_equal() {
     assert_eq!(drift::differences(&container, &info, &plan, &none), []);
 }
 
+// ---------------------------------------------------------------------
+// [C120(1); third review M1, M9] A maintenance container, compared.
+
+const MAINT_NAME: &str = "openseat-maint-0123456789abcdef0123456789abcdef";
+
+/// The maintenance container of `maint-body.json`: `shim maint mkdir` of a
+/// space's data directory, with the category `data/spaces` mounted
+/// beneath the masked roots, as `maint::Maint::plan` makes it.
+fn maint_plan(image: &str) -> ContainerPlan {
+    let spaces = format!("{DATA_ROOT}/data/spaces");
+    ContainerPlan {
+        role: Role::Maint,
+        name: MAINT_NAME.into(),
+        image_id: image.into(),
+        user: (0, 0),
+        work_dir: p("/"),
+        image_env: ImageEnv {
+            path: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+            lang: Some("C.UTF-8".into()),
+        },
+        mounts: vec![Mount {
+            source: p(&spaces),
+            target: p(&spaces),
+            writable: true,
+        }],
+        tmp_bytes: 1 << 20,
+        limits: Limits {
+            memory_bytes: 256 << 20,
+            cpu_quota: 100_000,
+            pids: 16,
+        },
+        network: Net::None,
+        labels: BTreeMap::from([
+            ("openseat.hub".into(), "fixture-hub".into()),
+            ("openseat.maint".into(), "mkdir".into()),
+        ]),
+        shim_args: [
+            "maint",
+            "mkdir",
+            &format!("{spaces}/{SPACE}"),
+            "10001",
+            "10001",
+            "0700",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
+        stop_timeout: Duration::from_secs(5),
+        capabilities: MAINT_CAPABILITIES.to_vec(),
+    }
+}
+
+/// The inspect answer of the maintenance container and its plan: the
+/// recording (`inspect-maint.json`) once there is one, else the answer
+/// assumed from the instance's recording ([`assumed_inspect`]: the roots'
+/// masks in `HostConfig.Tmpfs` like `/tmp`, without `tmpcopyup`, and not
+/// in `Mounts`). **Until the recording exists, what this file shows of
+/// the masks rests on that assumption.**
+fn maint_answer() -> (Value, ContainerPlan) {
+    if is_recorded("inspect-maint") {
+        let image = fixture("create-maint")["args"]["image"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        return (recorded_body("inspect-maint"), maint_plan(&image));
+    }
+    let plan = maint_plan(IMAGE);
+    let answer =
+        assumed_inspect::assumed_inspect(&recorded_body("inspect"), &body(&plan), &"c".repeat(64));
+    (answer, plan)
+}
+
+fn maint_differs(answer: &Value, info: &Info, plan: &ContainerPlan) -> Vec<&'static str> {
+    let container: ContainerInspect = serde_json::from_value(answer.clone()).unwrap();
+    drift::differences(&container, info, plan, &service_of("inspect"))
+        .iter()
+        .map(|d| d.what)
+        .collect()
+}
+
+/// The maintenance body is the reference fixture's but for its
+/// placeholders: what the recorder sends.
+#[test]
+fn the_maintenance_body_is_the_fixtures() {
+    let template = fixture("maint-body");
+    assert_eq!(body(&maint_plan(IMAGE)), fill(&template, IMAGE));
+}
+
+/// The rules of [`assumed_inspect`] give back the recorded answer from the
+/// instance's body: what they assume beyond that is the masks alone.
+#[test]
+fn the_assumed_answer_of_the_instance_is_the_recorded_one() {
+    let fx = fixture("create");
+    let image = arg(&fx["args"], "image");
+    let recorded = recorded_body("inspect");
+    let assumed = assumed_inspect::assumed_inspect(
+        &recorded,
+        &fill(&fixture("create-instance"), image),
+        recorded["Id"].as_str().unwrap(),
+    );
+    assert_eq!(assumed, recorded);
+}
+
+/// A maintenance container as planned does not differ; with the recording
+/// it is the real answer, until then the assumed one (see [`maint_answer`]).
+#[test]
+fn a_maintenance_container_as_planned_does_not_differ() {
+    let (answer, plan) = maint_answer();
+    if !is_recorded("inspect-maint") {
+        assert!(
+            !fixture_dir().join("inspect-maint.json").exists(),
+            "inspect-maint.json is there but not marked recorded"
+        );
+    }
+    assert_eq!(
+        maint_differs(&answer, &recorded_info(), &plan),
+        Vec::<&str>::new()
+    );
+    // Both masks are there, read-only, nothing copied up.
+    let tmpfs = answer["HostConfig"]["Tmpfs"].as_object().unwrap();
+    for root in [DATA_ROOT, RUN_ROOT] {
+        let options = tmpfs[root].as_str().unwrap();
+        assert!(options.split(',').any(|o| o == "ro"), "{root}: {options}");
+        assert!(!options.contains("tmpcopyup"), "{root}: {options}");
+    }
+}
+
+/// The maintenance answer's own cases: the masks, one field each.
+fn maint_hostile_answers() -> Vec<(&'static str, &'static str, Change)> {
+    const MASK: &str = "/HostConfig/Tmpfs/~1var~1lib~1openseat-podman";
+    vec![
+        (
+            "mounts[tmpfs].options[ro]",
+            "the memory-backed mounts",
+            set(
+                MASK,
+                json!("rw,nosuid,nodev,noexec,mode=0755,size=65536,rprivate"),
+            ),
+        ),
+        (
+            "mounts[tmpfs].options[noexec]",
+            "the memory-backed mounts",
+            set(MASK, json!("ro,nosuid,nodev,mode=0755,size=65536,rprivate")),
+        ),
+        (
+            "mounts[tmpfs].options[notmpcopyup]",
+            "the memory-backed mounts",
+            set(
+                MASK,
+                json!("ro,nosuid,nodev,noexec,mode=0755,size=65536,rprivate,tmpcopyup"),
+            ),
+        ),
+        (
+            "mounts[tmpfs].options[mode]",
+            "the memory-backed mounts",
+            set(
+                MASK,
+                json!("ro,nosuid,nodev,noexec,mode=1777,size=65536,rprivate"),
+            ),
+        ),
+        (
+            "mounts[tmpfs].options[size]",
+            "the memory-backed mounts",
+            set(MASK, json!("ro,nosuid,nodev,noexec,mode=0755,rprivate")),
+        ),
+        (
+            "mounts[tmpfs].destination",
+            "the memory-backed mounts",
+            Box::new(|b| {
+                b["HostConfig"]["Tmpfs"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("/run/openseat-ctr");
+            }),
+        ),
+        (
+            "mounts[bind].type",
+            "the mounts",
+            push(
+                "/Mounts",
+                json!({"Type": "tmpfs", "Source": "tmpfs", "Destination": "/var/lib/openseat-podman",
+                       "Options": ["nosuid", "nodev"], "RW": false, "Propagation": "rprivate"}),
+            ),
+        ),
+        (
+            "mounts[bind].options[rw]",
+            "the mounts",
+            set("/Mounts/1/RW", json!(false)),
+        ),
+        (
+            "cap_add",
+            "the capabilities",
+            set("/EffectiveCaps", json!(["CAP_CHOWN"])),
+        ),
+        (
+            "user",
+            "the user",
+            set("/Config/User", json!("10001:10001")),
+        ),
+        (
+            "entrypoint",
+            "the entrypoint",
+            set("/Config/Entrypoint", json!("/bin/sh")),
+        ),
+    ]
+}
+
+/// [C120(1)] Each case of the maintenance answer gives exactly its
+/// difference.
+#[test]
+fn a_maintenance_answer_that_differs_in_one_field_gives_exactly_that_difference() {
+    let info = recorded_info();
+    let (clean, plan) = maint_answer();
+    for (path, what, change) in maint_hostile_answers() {
+        let mut answer = clean.clone();
+        change(&mut answer);
+        assert_ne!(answer, clean, "{path}: the change changes nothing");
+        assert_eq!(maint_differs(&answer, &info, &plan), [what], "{path}");
+    }
+}
+
 /// [A1] A maintenance container has exactly the four capabilities in both
 /// sets; an instance has none.
 #[test]
 fn the_capabilities_follow_the_role() {
     let info = recorded_info();
-    let mut maint = plan_of("inspect");
-    maint.role = Role::Maint;
-    maint.capabilities = MAINT_CAPABILITIES.to_vec();
+    let (mut answer, maint) = maint_answer();
     let caps: Vec<String> = MAINT_CAPABILITIES
         .iter()
         .map(|c| format!("CAP_{c}"))
         .collect();
+    assert_eq!(answer["BoundingCaps"], json!(caps));
+    assert_eq!(maint_differs(&answer, &info, &maint), Vec::<&str>::new());
+    answer["EffectiveCaps"] = json!(caps[..3]);
+    assert_eq!(maint_differs(&answer, &info, &maint), ["the capabilities"]);
+    answer["EffectiveCaps"] = Value::Null;
+    answer["BoundingCaps"] = Value::Null;
+    assert_eq!(maint_differs(&answer, &info, &maint), ["the capabilities"]);
+    // An instance with the four: refused.
     let mut body = recorded_body("inspect");
-    body["Config"]["Labels"]["openseat.role"] = json!("maint");
-    assert_eq!(
-        differs(&body, &info, &maint, "inspect"),
-        ["the capabilities"]
-    );
     body["BoundingCaps"] = json!(caps);
     body["EffectiveCaps"] = json!(caps);
-    assert_eq!(differs(&body, &info, &maint, "inspect"), Vec::<&str>::new());
-    body["EffectiveCaps"] = json!(caps[..3]);
-    assert_eq!(
-        differs(&body, &info, &maint, "inspect"),
-        ["the capabilities"]
-    );
-    // The instance's plan: none.
-    body["EffectiveCaps"] = json!(caps);
-    body["Config"]["Labels"]["openseat.role"] = json!("instance");
     assert_eq!(
         differs(&body, &info, &plan_of("inspect"), "inspect"),
         ["the capabilities"]
+    );
+}
+
+/// [C120(6); third review C4] An absent time zone, sysctl list or `Init`
+/// is read as empty only for a version whose recorded answers leave them
+/// out when empty; a restart policy named `""` is never `no`.
+#[test]
+fn an_absent_key_is_empty_only_for_a_version_that_omits_it() {
+    let mut info = recorded_info();
+    assert!(
+        info.version.version.starts_with("4.9."),
+        "{}",
+        info.version.version
+    );
+    let plan = plan_of("inspect");
+    let clean = recorded_body("inspect");
+    assert!(clean["Config"].get("Timezone").is_none());
+    for key in ["Sysctls", "Init"] {
+        assert!(clean["HostConfig"].get(key).is_none(), "{key}");
+    }
+    assert_eq!(differs(&clean, &info, &plan, "inspect"), Vec::<&str>::new());
+    // Written as empty: equal for any version.
+    let mut written = clean.clone();
+    written["Config"]["Timezone"] = json!("");
+    written["HostConfig"]["Sysctls"] = json!({});
+    written["HostConfig"]["Init"] = json!(false);
+    info.version.version = "5.4.0".into();
+    assert_eq!(
+        differs(&written, &info, &plan, "inspect"),
+        Vec::<&str>::new()
+    );
+    // Left out by a version not known to leave them out: each a difference.
+    assert_eq!(
+        differs(&clean, &info, &plan, "inspect"),
+        ["the time zone", "the first process", "the sysctls"]
+    );
+    let info = recorded_info();
+    let mut nameless = clean.clone();
+    nameless["HostConfig"]["RestartPolicy"]["Name"] = json!("");
+    assert_eq!(
+        differs(&nameless, &info, &plan, "inspect"),
+        ["the restart policy"]
+    );
+    nameless["HostConfig"]
+        .as_object_mut()
+        .unwrap()
+        .remove("RestartPolicy");
+    assert_eq!(
+        differs(&nameless, &info, &plan, "inspect"),
+        ["the restart policy"]
     );
 }
 
