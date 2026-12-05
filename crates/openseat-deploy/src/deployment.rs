@@ -1314,6 +1314,25 @@ impl<S: Store + 'static> Deployer<S> {
             Some(asked) if first => asked,
             _ => space.visibility,
         };
+        // A first deployment may not make its space public where the Hub
+        // would refuse that through the API (C50): refused here, in the
+        // plan, before anything is built or the space changes.
+        if first
+            && visibility == Visibility::Public
+            && space.visibility != Visibility::Public
+            && let Some(check) = inner.public_check.get()
+        {
+            check().map_err(|e| {
+                Error::new(
+                    e.code,
+                    format!(
+                        "{}: `[access] visibility = \"public\"` is refused: {}",
+                        project::FILE_NAME,
+                        e.message
+                    ),
+                )
+            })?;
+        }
         crate::change::per_user_needs_sign_in(settings.identity, visibility).map_err(|e| {
             Error::new(
                 ErrorCode::PlanInvalidProjectFile,

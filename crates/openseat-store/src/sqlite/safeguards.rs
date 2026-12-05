@@ -15,6 +15,9 @@ pub struct SafeguardFacts {
     pub integrations: u64,
     pub connections: u64,
     pub secrets: u64,
+    /// The spaces that hold secrets, by name, with the backend each is on
+    /// (`None`: none yet, or a database from before stage 4).
+    pub secret_spaces: Vec<(String, Option<String>)>,
     /// One per backend, by name. Empty in a database from before stage 4.
     pub checks: Vec<ProtectionCheck>,
 }
@@ -70,6 +73,21 @@ impl SqliteStore {
                         .map_err(map_error)?;
                     *field = u64::try_from(count).unwrap_or(0);
                 }
+            }
+            if has("secrets") {
+                // The backend column comes with the same migration as
+                // `protection_checks` (0017).
+                let sql = if has("protection_checks") {
+                    "SELECT DISTINCT spaces.name, spaces.backend FROM secrets
+                     JOIN spaces ON spaces.id = secrets.space_id ORDER BY spaces.name"
+                } else {
+                    "SELECT DISTINCT spaces.name, NULL FROM secrets
+                     JOIN spaces ON spaces.id = secrets.space_id ORDER BY spaces.name"
+                };
+                facts.secret_spaces = sqlx::query_as(sql)
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(map_error)?;
             }
             if has("protection_checks") {
                 let rows: Vec<(String, String, i64, String, String, String)> = sqlx::query_as(

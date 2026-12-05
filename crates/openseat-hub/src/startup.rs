@@ -396,11 +396,14 @@ enum ProbeAgain {
 }
 
 /// Whether what a backend established calls for another try. It does not
-/// when every required protection is decided: established, or seen
+/// when every watched protection is decided: established, or seen
 /// missing. Another try would only say the same. A backend that could not
 /// establish anything (its helper does not answer) is tried again, and so
-/// is one that left a required protection pending: nothing speaks against
+/// is one that left a watched protection pending: nothing speaks against
 /// it, and a later try may establish it.
+///
+/// The watched protections are the required ones and, whatever `require`
+/// says, the two the safeguards are decided by ([`watched`]).
 fn probe_again(
     result: &Result<Capabilities, String>,
     required: &[Protection],
@@ -427,7 +430,20 @@ fn probe_again(
     }
 }
 
-/// Probes again, on a timer, until a probe has decided every required
+/// The protections a backend is probed again for while one is pending:
+/// the required ones, with `distinct_identity` and `fs_isolation`, which
+/// decide whether the backend is unprotected (C50) whatever `require` says.
+fn watched(required: &[Protection]) -> Vec<Protection> {
+    let mut watched = required.to_vec();
+    for protection in [Protection::DistinctIdentity, Protection::FsIsolation] {
+        if !watched.contains(&protection) {
+            watched.push(protection);
+        }
+    }
+    watched
+}
+
+/// Probes again, on a timer, until a probe has decided every watched
 /// protection. `again` is why the probe before did not.
 async fn probe_until_decided<F, Fut>(
     mut probe: F,
@@ -452,8 +468,8 @@ async fn probe_until_decided<F, Fut>(
         match probe_again(&probe().await, &required) {
             None => {
                 tracing::info!(
-                    "the host was probed again and every required protection is decided; \
-                     `openseat-hub check` shows each"
+                    "the host was probed again and every required protection, and each the \
+                     safeguards are decided by, is decided; `openseat-hub check` shows each"
                 );
                 return;
             }
@@ -484,21 +500,28 @@ async fn probe_until_decided<F, Fut>(
 /// sign of a missing protection either, so the Hub does not stay that way
 /// until it is restarted: the backend is tried again.
 async fn establish_at_start(backends: &Backends, observer: &Arc<crate::safeguards::Observer>) {
+    // Each backend starts from what its last recorded check decided, so a
+    // probe that fails now keeps a protection found missing before.
+    for name in backends.names() {
+        observer.start_from_record(name).await;
+    }
     for (name, result) in backends.establish_all().await {
         let Some(named) = backends.get(&name) else {
             continue;
         };
-        // What it declares now, established or still pending, is recorded,
-        // counted and, when unprotected, written as an event (C25, C43).
+        // What it declares now, established or still pending, is recorded
+        // when the probe answered, counted and, when unprotected, written
+        // as an event (C25, C43).
         observer
             .established(
                 &name,
                 &named.backend.capabilities(),
                 named.backend.kind_version(),
                 true,
+                result.is_ok(),
             )
             .await;
-        let required = crate::state::config_protections(&named.required);
+        let required = watched(&crate::state::config_protections(&named.required));
         let result = result.map_err(|e| e.message);
         let Some(again) = probe_again(&result, &required) else {
             continue;
@@ -512,9 +535,10 @@ async fn establish_at_start(backends: &Backends, observer: &Arc<crate::safeguard
             ),
             ProbeAgain::Undecided(names) => tracing::error!(
                 backend = %name,
-                "the probe did not get to every attempt, so these required protections are \
-                 undecided: {}. Nothing was seen to be allowed. Deployments are refused until a \
-                 probe has decided them; trying again in {} seconds, then less often.",
+                "the probe did not get to every attempt, so these protections are undecided: \
+                 {}. Nothing was seen to be allowed. Deployments that require them are refused, \
+                 and the safeguards keep what an earlier probe decided, until a probe has \
+                 decided them; trying again in {} seconds, then less often.",
                 names.join(", "),
                 PROBE_DELAYS.undecided.as_secs()
             ),
@@ -534,6 +558,7 @@ async fn establish_at_start(backends: &Backends, observer: &Arc<crate::safeguard
                             &backend.capabilities(),
                             backend.kind_version(),
                             false,
+                            result.is_ok(),
                         )
                         .await;
                     result
@@ -775,6 +800,7 @@ async fn build_app(
         Arc::clone(&sink),
         metrics.clone(),
         kinds,
+        &config,
     ));
     establish_at_start(&backends, &observer).await;
     let signer: Arc<dyn Signer> = Arc::new(keys.signer());
@@ -917,9 +943,11 @@ async fn build_app(
         follows: Arc::default(),
         detects: Arc::default(),
         checker,
+        safeguards: observer.decided(),
     });
     app.hub_sockets.attach(&app);
     crate::follow::set_up(&app);
+    crate::safeguards::connect_deployer(&app);
     // `detect` and `plan` of the operator's definitions run in a process
     // of their own, at every call.
     app.registry
