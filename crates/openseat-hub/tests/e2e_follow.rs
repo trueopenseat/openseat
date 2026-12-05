@@ -702,13 +702,22 @@ fn g5_a_moved_branch_is_deployed_as_the_source_owner_within_one_interval() {
             "CREATED",
             "BUNDLE",
             "COMMIT",
-            "BY"
+            "BY",
+            "BACKEND"
         ]
     );
+    // The last three cells: the commit, what deployed it, and the
+    // backend the version was built on.
     let row: Vec<&str> = lines.next().unwrap().split_whitespace().collect();
     assert_eq!(row[0], "1");
-    assert_eq!(row[row.len() - 2], first.as_str());
-    assert_eq!(row[row.len() - 1], "follow");
+    assert_eq!(row[row.len() - 3], first.as_str());
+    assert_eq!(row[row.len() - 2], "follow");
+    assert_eq!(
+        Some(row[row.len() - 1]),
+        versions.json()["items"][0]["backend"].as_str(),
+        "{}",
+        listed.stdout
+    );
     let deployments = w.api(
         &w.admin,
         "GET",
