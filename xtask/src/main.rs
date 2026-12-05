@@ -2,9 +2,11 @@
 //! a crate may depend only on the workspace crates listed for it; a few
 //! outside crates may be used only by the crates listed for them; and no
 //! crate turns on a test-only feature of another in its normal
-//! dependencies.
+//! dependencies. `cargo xtask check-kinds` enforces kind-neutral code
+//! (C37, C53): only the code of a backend kind names that kind.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 /// The workspace crates each crate may depend on.
@@ -108,7 +110,43 @@ const RESTRICTED: &[(&str, &[&str])] = &[
 
 /// Features that are for tests only: (crate, feature). A dev-dependency may
 /// turn them on; a normal or build dependency may not.
-const TEST_ONLY_FEATURES: &[(&str, &str)] = &[("openseat-auth", "testing")];
+const TEST_ONLY_FEATURES: &[(&str, &str)] = &[
+    ("openseat-auth", "testing"),
+    // The `test` kind of backend: a release build does not know it.
+    ("openseat-exec", "test-kind"),
+    ("openseat-types", "test-kind"),
+];
+
+/// The names that only the code of a backend kind may use (C37, C53): the
+/// kinds' types, the kinds by variant, and the helper's socket. Other code
+/// reaches a backend through the set of backends, and displays a kind by
+/// its name (`BackendKind::as_str`), never by matching it.
+const KIND_NAMES: &[&str] = &[
+    "ProcessBackend",
+    "SystemdBackend",
+    "FakeBackend",
+    "BackendKind::",
+    "HELPER_SOCKET",
+];
+
+/// Where those names may be used: a file, or every file under a directory
+/// (ending in `/`), relative to the repository.
+const KIND_CODE: &[&str] = &[
+    "crates/openseat-exec/src/process.rs",
+    "crates/openseat-exec/src/systemd/",
+    "crates/openseat-exec/src/fake.rs",
+    "crates/openseat-exec/src/kinds.rs",
+    "crates/openseat-types/src/config.rs",
+    "crates/openseat-types/src/helper_protocol.rs",
+    "crates/openseat-helper/",
+];
+
+/// Single uses allowed elsewhere: (file, name, why).
+const KIND_EXCEPTIONS: &[(&str, &str, &str)] = &[(
+    "crates/openseat-hub/src/startup.rs",
+    "HELPER_SOCKET",
+    "the refusal of a testing backend beside the helper only looks for the socket (C22)",
+)];
 
 /// One dependency of a workspace crate, as `cargo metadata` lists it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -131,11 +169,120 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("check-kinds") => match check_kinds() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(problems) => {
+                for p in problems {
+                    eprintln!("check-kinds: {p}");
+                }
+                ExitCode::FAILURE
+            }
+        },
         _ => {
-            eprintln!("usage: cargo xtask check-deps");
+            eprintln!("usage: cargo xtask check-deps | check-kinds");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Reads every `.rs` file under each crate's `src` and reports each use of
+/// a kind's name outside the kind's code. Tests (`tests/` directories and
+/// a `#[cfg(test)] mod` at the end of a file) are not read.
+fn check_kinds() -> Result<(), Vec<String>> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| vec!["cannot find the repository".to_owned()])?;
+    let crates = std::fs::read_dir(root.join("crates"))
+        .map_err(|e| vec![format!("cannot read the crates: {e}")])?;
+    let mut files = Vec::new();
+    for entry in crates.flatten() {
+        rust_files(&entry.path().join("src"), &mut files);
+    }
+    files.sort();
+    let mut problems = Vec::new();
+    for file in files {
+        let relative = file
+            .strip_prefix(&root)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        match std::fs::read_to_string(&file) {
+            Ok(text) => problems.extend(kind_violations(&relative, &text)),
+            Err(e) => problems.push(format!("cannot read {relative}: {e}")),
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems)
+    }
+}
+
+fn rust_files(dir: &Path, into: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            rust_files(&path, into);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            into.push(path);
+        }
+    }
+}
+
+/// Returns one message per use of a kind's name in `text`, the file at
+/// `path` (relative to the repository), unless that file is a kind's code
+/// or the use is an exception. Comments are not read; reading stops at a
+/// `#[cfg(test)]` module.
+fn kind_violations(path: &str, text: &str) -> Vec<String> {
+    if KIND_CODE
+        .iter()
+        .any(|allowed| path == *allowed || (allowed.ends_with('/') && path.starts_with(allowed)))
+    {
+        return Vec::new();
+    }
+    let mut problems = Vec::new();
+    let mut lines = text.lines().enumerate().peekable();
+    while let Some((number, line)) = lines.next() {
+        let code = line.split("//").next().unwrap_or_default();
+        if code.trim() == "#[cfg(test)]"
+            && lines
+                .peek()
+                .is_some_and(|(_, next)| next.trim_start().starts_with("mod "))
+        {
+            break;
+        }
+        for name in KIND_NAMES {
+            if !names(code, name) {
+                continue;
+            }
+            if KIND_EXCEPTIONS
+                .iter()
+                .any(|(file, allowed, _)| *file == path && allowed == name)
+            {
+                continue;
+            }
+            problems.push(format!(
+                "{path}:{}: `{name}` is named outside the code of a backend kind: \
+                 reach the backend through the set of backends (C37, C53)",
+                number + 1
+            ));
+        }
+    }
+    problems
+}
+
+/// Whether `code` uses `name` as a whole identifier (or path).
+fn names(code: &str, name: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    code.match_indices(name).any(|(at, _)| {
+        let before = code[..at].chars().next_back();
+        let after = code[at + name.len()..].chars().next();
+        !before.is_some_and(ident) && (name.ends_with(':') || !after.is_some_and(ident))
+    })
 }
 
 fn check_deps() -> Result<(), Vec<String>> {
@@ -351,5 +498,71 @@ mod tests {
             vec![dep("openseat-auth", Some("build"), &["testing"])],
         );
         assert_eq!(outside_violations(&g).len(), 1);
+    }
+
+    #[test]
+    fn a_kind_is_named_only_in_its_own_code() {
+        let line = "let b = openseat_exec::process::ProcessBackend::new(dir);";
+        assert!(kind_violations("crates/openseat-exec/src/process.rs", line).is_empty());
+        assert!(kind_violations("crates/openseat-exec/src/systemd/mod.rs", line).is_empty());
+        assert!(kind_violations("crates/openseat-helper/src/main.rs", line).is_empty());
+        let found = kind_violations("crates/openseat-hub/src/startup.rs", line);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("crates/openseat-hub/src/startup.rs:1:"));
+        for name in [
+            "SystemdBackend::new(",
+            "FakeBackend::new()",
+            "BackendKind::Process =>",
+        ] {
+            assert_eq!(
+                kind_violations("crates/openseat-deploy/src/runner.rs", name).len(),
+                1,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_helper_socket_belongs_to_the_systemd_kind() {
+        let line = "connect(HELPER_SOCKET)";
+        assert_eq!(
+            kind_violations("crates/openseat-exec/src/set.rs", line).len(),
+            1
+        );
+        assert!(kind_violations("crates/openseat-types/src/helper_protocol.rs", line).is_empty());
+        // The one exception: the presence check of the refusal at start.
+        assert!(kind_violations("crates/openseat-hub/src/startup.rs", line).is_empty());
+        assert_eq!(
+            kind_violations("crates/openseat-hub/src/check.rs", line).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn comments_tests_and_longer_names_are_not_uses() {
+        let path = "crates/openseat-hub/src/state.rs";
+        assert!(kind_violations(path, "// once a SystemdBackend").is_empty());
+        assert!(kind_violations(path, "struct SocketProcessBackendish;").is_empty());
+        assert!(kind_violations(path, "let x = MY_HELPER_SOCKET_DIR;").is_empty());
+        let text = "fn f() {}\n#[cfg(test)]\nmod tests {\n    use FakeBackend;\n}\n";
+        assert!(kind_violations(path, text).is_empty());
+        // A test attribute on one item does not end the reading.
+        let text = "#[cfg(test)]\nfn helper() {}\nuse FakeBackend;\n";
+        assert_eq!(kind_violations(path, text).len(), 1);
+    }
+
+    #[test]
+    fn the_test_kind_is_for_dev_dependencies() {
+        let mut g = BTreeMap::new();
+        g.insert(
+            "openseat-hub".to_owned(),
+            vec![dep("openseat-exec", None, &["test-kind"])],
+        );
+        assert_eq!(outside_violations(&g).len(), 1);
+        g.insert(
+            "openseat-hub".to_owned(),
+            vec![dep("openseat-exec", Some("dev"), &["test-kind"])],
+        );
+        assert!(outside_violations(&g).is_empty());
     }
 }

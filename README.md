@@ -330,7 +330,7 @@ The project:
 | `openseat-deploy` | Bundles, deployments, changes of settings and secrets, and retention. |
 | `openseat-hub` | The server binary `openseat-hub`: the listener, the API, the sign-in pages and the operator's commands. |
 | `openseat-cli` | The client binary `openseat`. |
-| `xtask` | Repository tasks: `cargo xtask check-deps`. |
+| `xtask` | Repository tasks: `cargo xtask check-deps` and `cargo xtask check-kinds`. |
 
 ## Building and testing
 
@@ -429,6 +429,14 @@ nothing else, and the client uses only `openseat-types` and
 
 ```bash
 cargo xtask check-deps
+```
+
+Only the code of a backend kind names that kind: its types, its
+`BackendKind` variant, and the helper's socket. Everything else reaches a
+backend through the set of backends.
+
+```bash
+cargo xtask check-kinds
 ```
 
 `unsafe` code is forbidden by a workspace lint.
