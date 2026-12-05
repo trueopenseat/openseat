@@ -6,13 +6,17 @@ use super::protocol::{
     Reply, Request, Response, UnitInfo, decode_body, decode_len, encode_frame,
 };
 use openseat_types::error::{Error, ErrorCode};
-use openseat_types::id::{InstanceId, RunId};
+use openseat_types::id::{InstanceId, RunId, SpaceId};
 use openseat_types::spec::{RunFinished, RunStatus};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+
+/// How long the helper is given for each operation of a move: it walks a
+/// space's whole data tree (C78).
+pub const MOVE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// What went wrong with a request to the helper.
 #[derive(Debug)]
@@ -37,6 +41,19 @@ impl HelperError {
     /// request's protocol version or operation.
     pub fn is_older_helper(&self) -> bool {
         matches!(self, HelperError::OlderHelper(_))
+    }
+
+    /// Whether the helper does not speak the request's protocol version:
+    /// it answered in an earlier one, or said so with its own code.
+    pub fn is_unsupported_version(&self) -> bool {
+        matches!(
+            self,
+            HelperError::OlderHelper(_)
+                | HelperError::Refused {
+                    code: HelperErrorCode::UnsupportedVersion,
+                    ..
+                }
+        )
     }
 
     pub fn is_not_found(&self) -> bool {
@@ -300,6 +317,36 @@ impl HelperClient {
         }
     }
 
+    /// Whether the space's data directory has no entry (protocol 4).
+    pub async fn space_data_empty(
+        &self,
+        space_id: SpaceId,
+    ) -> std::result::Result<bool, HelperError> {
+        let operation = Operation::SpaceDataEmpty { space_id };
+        match self.call_within(operation, MOVE_TIMEOUT).await? {
+            Reply::Empty { empty } => Ok(empty),
+            other => Err(unexpected("space_data_empty", &other)),
+        }
+    }
+
+    /// Has the helper hand the space's data to the Hub's user (protocol
+    /// 4): `HandOverSpace` or `TakeSpace`, each answered with a path. A
+    /// walk of the whole tree, so it is given [`MOVE_TIMEOUT`].
+    pub async fn move_space(
+        &self,
+        operation: Operation,
+    ) -> std::result::Result<PathBuf, HelperError> {
+        debug_assert!(matches!(
+            operation,
+            Operation::HandOverSpace { .. } | Operation::TakeSpace { .. }
+        ));
+        let name = operation.name();
+        match self.call_within(operation, MOVE_TIMEOUT).await? {
+            Reply::Path { path } => Ok(path),
+            other => Err(unexpected(name, &other)),
+        }
+    }
+
     /// Runs an operation whose reply is only that it was done.
     pub async fn perform(&self, operation: Operation) -> std::result::Result<(), HelperError> {
         self.done(operation).await
@@ -315,6 +362,7 @@ fn unexpected(name: &str, reply: &Reply) -> HelperError {
         Reply::Probes { .. } => "the results of a probe",
         Reply::Run { .. } => "the status of a run",
         Reply::RunFinished { .. } => "the end of a run",
+        Reply::Empty { .. } => "whether a directory is empty",
     };
     HelperError::Protocol(format!("`{name}` was answered with {kind}"))
 }
@@ -570,5 +618,109 @@ mod tests {
             matches!(&err, HelperError::Unavailable(why) if why.contains("no answer")),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_operations_of_a_move_are_sent_in_version_four_and_given_more_time() {
+        assert_eq!(MOVE_TIMEOUT, Duration::from_secs(30 * 60));
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("slow.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let record = Arc::clone(&record);
+                tokio::spawn(async move {
+                    let mut prefix = [0u8; 4];
+                    conn.read_exact(&mut prefix).await.unwrap();
+                    let mut body = vec![0u8; decode_len(prefix).unwrap()];
+                    conn.read_exact(&mut body).await.unwrap();
+                    let request: Request = decode_body(&body).unwrap();
+                    // Slower than the client's ordinary limit.
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let reply = match &request.operation {
+                        Operation::SpaceDataEmpty { .. } => Reply::Empty { empty: false },
+                        _ => Reply::Path {
+                            path: "/var/lib/openseat/moving/x".into(),
+                        },
+                    };
+                    let response = Response {
+                        version: request.version,
+                        id: request.id,
+                        outcome: Outcome::Ok { reply },
+                    };
+                    record.lock().unwrap().push(request);
+                    let _ = conn.write_all(&encode_frame(&response).unwrap()).await;
+                });
+            }
+        });
+        let client = HelperClient::new(&socket).with_timeout(Duration::from_millis(100));
+        let space = SpaceId::new();
+        assert!(!client.space_data_empty(space).await.unwrap());
+        for operation in [
+            Operation::HandOverSpace { space_id: space },
+            Operation::TakeSpace { space_id: space },
+        ] {
+            client.move_space(operation).await.unwrap();
+        }
+        // Any other request still has the ordinary limit.
+        assert!(matches!(
+            client.list().await,
+            Err(HelperError::Unavailable(_))
+        ));
+        let versions: Vec<u32> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.operation.is_move())
+            .map(|r| r.version)
+            .collect();
+        assert_eq!(versions, [4, 4, 4]);
+        // An answer of the wrong kind is not believed.
+        let helper = FakeHelper::start(Arc::new(|_| Outcome::Ok { reply: Reply::Done }));
+        let client = HelperClient::new(&helper.socket);
+        assert!(matches!(
+            client.space_data_empty(space).await,
+            Err(HelperError::Protocol(_))
+        ));
+        assert!(matches!(
+            client
+                .move_space(Operation::TakeSpace { space_id: space })
+                .await,
+            Err(HelperError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_older_helper_is_told_apart_by_its_version_or_its_code() {
+        let older = FakeHelper::speaking(
+            Arc::new(|_| Outcome::Error {
+                code: HelperErrorCode::Invalid,
+                message: "the frame is not a valid message".into(),
+            }),
+            3,
+        );
+        let client = HelperClient::new(&older.socket);
+        let err = client.space_data_empty(SpaceId::new()).await.unwrap_err();
+        assert!(err.is_unsupported_version(), "{err}");
+        let says = FakeHelper::start(Arc::new(|_| Outcome::Error {
+            code: HelperErrorCode::UnsupportedVersion,
+            message: "no".into(),
+        }));
+        let err = HelperClient::new(&says.socket)
+            .space_data_empty(SpaceId::new())
+            .await
+            .unwrap_err();
+        assert!(err.is_unsupported_version(), "{err}");
+        let refused = FakeHelper::start(Arc::new(|_| Outcome::Error {
+            code: HelperErrorCode::Refused,
+            message: "no".into(),
+        }));
+        let err = HelperClient::new(&refused.socket)
+            .space_data_empty(SpaceId::new())
+            .await
+            .unwrap_err();
+        assert!(!err.is_unsupported_version(), "{err}");
     }
 }

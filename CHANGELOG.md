@@ -3982,3 +3982,51 @@ container is started yet, and a `podman` entry is still refused.
   - `SSL_CERT_FILE` and `SSL_CERT_DIR` are not refused: like OpenSSL,
     the system's CAs are read from them when either is set, as
     `PgSettings::ca` says.
+
+### Stage 4, piece 4.3-J: the helper's protocol 4
+
+- The helper speaks protocol 4 (C78, C99). It adds three operations:
+  `space_data_empty` (answered with `Reply::Empty { empty }`),
+  `hand_over_space` and `take_space` (each answered with a path). These
+  three are sent as version 4, and a request of an older version for them
+  is refused. Every older operation keeps both `version()` (2, and 3 for
+  `start_resolve`) and `introduced_in()` (1, and 3 for `start_resolve`):
+  a helper of an earlier release still answers them, and a Hub of
+  protocol 1 is still served. `PREVIOUS_PROTOCOL_VERSION` stays 2.
+- `Layout::moving(space)` is `<data_dir>/moving/<space>`, the neutral
+  form of a space while it moves. `packaging/openseat.tmpfiles` makes
+  `/var/lib/openseat/moving`, `openseat:openseat`, 0700;
+  `scripts/host-tests.sh` lists it among the package's paths.
+- The helper's `hand_over_space` renames `spaces/<space>/data` to
+  `moving/<space>` and gives every entry of the space's user to the Hub's
+  user, the top last. `take_space` renames the neutral form into an
+  absent or empty data directory, gives the top to the space's user first
+  (the empty directory's user, or a free id), then every entry. Both
+  check the whole tree before they change anything, and both finish or
+  confirm an earlier call that was interrupted. All three are refused
+  while a unit of the space is activating or active, and are serialised
+  per space; a start of a unit of the space, `prepare_space` and
+  `remove_space` are refused while one of them works on it.
+- The walk is the shim's: `openseat_shim::walk::{give_between, give_one,
+  Ids}` are new. Links are changed as links through a descriptor; every
+  changed entry is checked with `fstat` on the descriptor that is changed;
+  ACLs are removed; a socket, pipe or device, a set-user-id or
+  set-group-id bit (on a directory too), a hard link, a mount point, a
+  name with a control character, a `user.` or `trusted.` attribute and an
+  entry of another owner stop the walk. The helper's
+  `files::{give_space_tree, give_top, is_empty, rename_new,
+  remove_empty_dir}` wrap it.
+- The `systemd` kind implements `space_data_empty`, `hand_over_space` and
+  `take_space` through the helper, with a time limit of 30 minutes each
+  (`helper_client::MOVE_TIMEOUT`). A helper of an earlier release makes
+  the kind one that does not move spaces: its error counts as
+  `Unsupported` and says to upgrade `openseat-helper`
+  (`error::unsupported_here`). `kind_version()` is now "helper protocol
+  4". Real moves stay refused until piece 4.3-K: no other kind moves, and
+  a Hub has at most one `systemd` backend.
+- The conformance suite's `run_all` runs a round trip with data on a kind
+  that moves (`lifecycle::moves_data_unchanged`): modes 0600 and 0755, a
+  link leading out, an empty directory and a nested file are taken and
+  handed over again unchanged. On `systemd` it runs in the host job.
+- `docs/security-review.md` has the root review of the three operations;
+  `troubleshooting.md` and `upgrade.md` say what an older helper means.

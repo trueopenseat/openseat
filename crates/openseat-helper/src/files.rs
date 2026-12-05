@@ -883,6 +883,76 @@ pub fn share_hub_socket_dir(
     set_mode(dir, name, 0o750)
 }
 
+/// The owner as the shim's walk names it.
+fn ids(owner: Owner) -> openseat_shim::walk::Ids {
+    openseat_shim::walk::Ids {
+        uid: owner.uid,
+        gid: owner.gid,
+    }
+}
+
+/// Gives every entry beneath the open directory `tree` that belongs to
+/// `from` to `to`, and accepts one that is `to`'s already, for a move of a
+/// space (C78). The top is not changed; see [`give_top`]. Returns how many
+/// entries the tree holds beneath its top.
+///
+/// This is the shim's walk (`openseat_shim::walk::give_between`), the one
+/// set of tree rules for both kinds: `lchown` through a descriptor of each
+/// entry that `fstat` checked, links kept as links and never followed,
+/// POSIX ACLs removed; a socket, pipe or device, a set-user-id or
+/// set-group-id bit, a hard link, a mount point, a name with a control
+/// character, an extended attribute of the `user` or `trusted` namespace
+/// and an entry of any other owner stop it. With `change` false nothing is
+/// changed: the tree is only checked.
+pub fn give_space_tree(
+    tree: impl AsFd,
+    from: Option<Owner>,
+    to: Owner,
+    change: bool,
+) -> Result<u64> {
+    openseat_shim::walk::give_between(tree.as_fd(), from.map(ids), ids(to), change)
+        .map(|summary| summary.entries)
+        .map_err(|refusal| FileError::Refused(refusal.to_string()))
+}
+
+/// Gives the open directory `top` to `to` if it belongs to `from`, accepts
+/// it if it is `to`'s already, and refuses it otherwise.
+pub fn give_top(top: impl AsFd, from: Option<Owner>, to: Owner) -> Result<()> {
+    openseat_shim::walk::give_one(top.as_fd(), from.map(ids), ids(to))
+        .map_err(|e| FileError::Refused(e.to_string()))
+}
+
+/// Whether the open directory holds no entry.
+pub fn is_empty(dir: impl AsFd) -> Result<bool> {
+    openseat_shim::walk::is_empty(dir.as_fd())
+        .map_err(|e| FileError::Failed(format!("cannot read a directory: {e}")))
+}
+
+/// Renames `name` in `from` to `to_name` in `to`, both open directories,
+/// and never replaces what is there.
+pub fn rename_new(from: impl AsFd, name: &OsStr, to: impl AsFd, to_name: &OsStr) -> Result<()> {
+    if !is_single_name(name) || !is_single_name(to_name) {
+        return Err(refused(name, "is not a single name"));
+    }
+    rustix::fs::renameat_with(from, name, to, to_name, rustix::fs::RenameFlags::NOREPLACE).map_err(
+        |e| match e {
+            Errno::EXIST | Errno::NOTEMPTY => refused(to_name, "exists already"),
+            e => failed("move", name, e),
+        },
+    )
+}
+
+/// Removes the empty directory `name` in `parent`.
+pub fn remove_empty_dir(parent: impl AsFd, name: &OsStr) -> Result<()> {
+    if !is_single_name(name) {
+        return Err(refused(name, "is not a single name"));
+    }
+    rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR).map_err(|e| match e {
+        Errno::NOTEMPTY | Errno::EXIST => refused(name, "is not empty"),
+        e => failed("remove the directory", name, e),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

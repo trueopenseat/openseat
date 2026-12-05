@@ -329,3 +329,110 @@ reader should look at these points.
     name, on any host, without sign-in, with a fixed short text and no
     log line. They reveal whether the Hub runs and whether its database
     answered recently, nothing else.
+
+## The helper's protocol 4: moving a space (stage 4, piece 4.3-J, 2026-12-05)
+
+**Not read by either reading.** Piece 4.3-J adds three operations to the
+root helper (C78, C99): `space_data_empty`, `hand_over_space` and
+`take_space`. They run as root and change the owner of every entry of a
+space's data. This section is the review of them that the plan asks for;
+it was written by the author of the code, not by a second reader, and a
+reading by a person is advised before a release.
+
+### What the three operations do as root
+
+*   **`space_data_empty`** opens `spaces/<space>/data` and says whether it
+    has an entry. It changes nothing.
+*   **`hand_over_space`** renames `spaces/<space>/data` to
+    `moving/<space>` of the data directory, then gives every entry of the
+    tree that belongs to the space's user and group to the Hub's user and
+    group, the top last. It removes the space's account from the helper's
+    `userdb` directory and the empty, root-owned `spaces/<space>`.
+*   **`take_space`** renames `moving/<space>` to `spaces/<space>/data`
+    (absent, or empty and then removed first), gives the top to the
+    space's user (the one of the empty directory, or a free id of
+    `isolation.uid_range`), then every entry of the Hub's user to it.
+
+Nothing else is changed: no mode, no content, nothing outside the tree.
+Each operation is refused while a unit of the space's user is activating
+or active, as systemd says. The helper refuses to start a unit of a space
+while one of the three works on it, and refuses the three while a start
+of one of its units is under way. Two operations of a move on one space
+never run at once.
+
+### Why the walk cannot be turned against root
+
+The trees are hostile: the space's user wrote the data, and the Hub's user
+wrote the neutral form. The walk is the shim's (`openseat_shim::walk`,
+`give_between`), the one set of tree rules both kinds use:
+
+*   Every directory is opened relative to its open parent with
+    `O_DIRECTORY | O_NOFOLLOW`, and compared by device and inode with
+    what `statat(AT_SYMLINK_NOFOLLOW)` saw. No path string is resolved
+    twice.
+*   Every entry that is changed is checked with `fstat` on the descriptor
+    that is then changed: a regular file opened with `O_NOFOLLOW |
+    O_NONBLOCK | O_NOCTTY`, a directory through its own descriptor, a link
+    through an `O_PATH | O_NOFOLLOW` descriptor of the link itself
+    (`fchownat(AT_EMPTY_PATH)`). The check is the owner (exactly the
+    giving user and group, or already the receiving ones), the set-id bits
+    and, for a file, one hard link. A name swapped after the look cannot
+    redirect a change: the change goes to the inode that was checked.
+*   A link is changed as a link. What it points to is never opened or
+    looked at.
+*   A socket, a pipe or a device, a set-user-id or set-group-id bit (on a
+    file or a directory), a file with more than one hard link, a mount
+    point (device, or statx `MOUNT_ROOT`), a name with a control
+    character, more than 128 levels, an extended attribute of the `user`
+    or `trusted` namespace, and an entry of any other owner stop the walk.
+    A file with a hard link to a file outside the tree is refused before
+    it is changed, so root never gives away a file it was not meant to.
+*   POSIX ACLs of what is given are removed, so that no other user keeps
+    a right that the old owner granted.
+*   Before the rename, the whole tree is checked once without changing
+    anything. A tree that breaks a rule is refused where it is, unchanged.
+
+The rename uses `RENAME_NOREPLACE` between two open directories:
+`spaces/<space>` is root's, `moving` is the Hub's, mode 0700.
+
+What a tree can still do, accepted: the Hub's user owns `moving` and the
+Hub-owned directories of a neutral form, and can change them while a take
+walks them. It can only change its own files, and the walk then gives the
+space's user only inodes that were the Hub's user's when they were
+checked. A hard link it adds after the check of a file makes a file of its
+own the space's: it gives away its own file, which it could copy to the
+space anyway (below).
+
+### Why this does not widen K-2
+
+K-2 is that a Hub that has been taken over can already run commands of
+its choosing as any space (the systemd kind starts its units as the
+space's user). Such a Hub can read and change every space's data today.
+The three operations give it nothing beyond that:
+
+*   A hand-over gives the Hub's user a space's data: the Hub could read it
+    through a unit of the space.
+*   A take gives a space's user files that were the Hub's user's: the Hub
+    could write the same files into the space through a unit of the space.
+*   The space's user, the less trusted side, gains nothing: its units do
+    not run during a move, and the files it receives were given to it on
+    purpose.
+*   Root never changes an entry of any other owner, never follows a link,
+    never crosses a mount point and never changes a mode. No file outside
+    `spaces/<space>/data` and `moving/<space>` is touched, but the
+    space's account in `userdb`, which the helper writes anyway.
+
+So the new operations do not widen what root does for the Hub's user.
+
+### Tests
+
+`crates/openseat-helper/tests/hostile.rs`, as root with a recording
+systemd: a round trip that keeps modes 0600 and 0755, links and an empty
+directory; a link leading out changed as a link with its target
+untouched; a fifo, a device, a set-user-id file, a set-group-id directory,
+a hard link inside the tree and one to a file outside, a name with a
+newline, a `user.` attribute and an entry of root or of another user each
+stop the walk, with nothing changed; an ACL stripped; an interrupted
+hand-over and an interrupted take finished by a second call; refusals
+while a unit runs. The systemd host job runs the round trip through the
+real helper (`lifecycle::moves_data_unchanged`).

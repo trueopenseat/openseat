@@ -360,6 +360,16 @@ request breaks HTTP's rules. With status 421 it means the `Host` of the
 request is neither the Hub's host name nor a space's: use the Hub's own host
 name in `--server`. The message names what is wrong.
 
+The same code refuses an operation that a backend cannot do. A message
+that says "openseat-helper is of an earlier release that does not move
+spaces" and "Upgrade openseat-helper" comes from a `systemd` backend whose
+helper speaks protocol 3 or older: it answers every operation it had, but
+not the three operations of a move. Fault: operator. Install the
+`openseat-helper` of the Hub's release (the same package; see
+[upgrade.md](./upgrade.md)) and restart `openseat-helper.service`. Until
+then a space is not moved to or from that backend, and nothing else
+changes.
+
 ### `request.not_found`
 
 HTTP 404. Fault: caller.

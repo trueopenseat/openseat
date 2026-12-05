@@ -281,6 +281,8 @@ fn the_directories_have_the_owners_and_modes_of_the_specification() {
         "/var/lib/openseat/envs",
         "/var/lib/openseat/builds",
         "/var/lib/openseat/spaces",
+        // The neutral form of a moving space (C78): the Hub's alone.
+        "/var/lib/openseat/moving",
         "/var/lib/openseat/logs/instances",
         "/var/lib/openseat/logs/builds",
         "/var/lib/openseat/logs/deployments",
