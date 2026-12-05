@@ -1,0 +1,483 @@
+//! The guards of 5.1-B2's write methods, raced (C37): the first
+//! transaction is held at a point; with the guard the second waits, and
+//! with the guard taken out the anomaly it prevents appears, every run.
+
+use super::{NOW, StoreError, both_ways, content_session, race, random_hex, session, user};
+use openseat_store::conformance::{self as fx, integrations, mail, runs};
+use openseat_store::model::{
+    AddressAdded, ContentSession, ForeignBundle, SessionAddress, Space, User,
+};
+use openseat_store::postgres::{PgStore, Point};
+use openseat_store::repo::{
+    AddressRepo, DeploymentRepo, ForeignBundleRepo, IntegrationRepo, MailRepo, RunRepo,
+    SessionRepo, SpaceRepo, UserRepo,
+};
+use openseat_types::api::hub_socket::AttachedAs;
+use openseat_types::id::ForeignBundleId;
+
+/// A user and a space of theirs, stored.
+async fn owner_and_space(store: &PgStore) -> (User, Space) {
+    let owner = user(&format!("o{}", &random_hex()[..10]));
+    store.insert_user(&owner).await.unwrap();
+    let space = fx::space(&format!("s{}", &random_hex()[..10]), &owner);
+    store.insert_space(&space).await.unwrap();
+    let space = store.space(space.id).await.unwrap().unwrap();
+    (owner, space)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_space_guards_the_limit_on_aliases() {
+    both_ways(|store, guarded| async move {
+        let (_, space) = owner_and_space(&store).await;
+        if !guarded {
+            store.without_guard("insert_address");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let (one, two) = (fx::alias(&space, "one"), fx::alias(&space, "two"));
+        let (x, y, waited) = race(
+            &store,
+            "insert_address",
+            Point::BeforeCommit,
+            async move { a.insert_address(&one, 1).await },
+            async move { b.insert_address(&two, 1).await },
+        )
+        .await;
+        assert_eq!(x.unwrap(), AddressAdded::Added);
+        if guarded {
+            assert!(waited);
+            assert_eq!(y.unwrap(), AddressAdded::LimitReached);
+        } else {
+            // Two aliases, with room for one.
+            assert_eq!(y.unwrap(), AddressAdded::Added);
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_space_guards_its_primary_address() {
+    both_ways(|store, guarded| async move {
+        let (_, space) = owner_and_space(&store).await;
+        for value in ["one", "two"] {
+            store
+                .insert_address(&fx::alias(&space, value), 10)
+                .await
+                .unwrap();
+        }
+        if !guarded {
+            store.without_guard("set_primary_address");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let id = space.id;
+        let (x, y, waited) = race(
+            &store,
+            "set_primary_address",
+            Point::BeforeCommit,
+            async move { a.set_primary_address(id, "one", NOW).await },
+            async move { b.set_primary_address(id, "two", NOW).await },
+        )
+        .await;
+        assert!(x.unwrap().is_some());
+        if guarded {
+            assert!(waited);
+            assert!(y.unwrap().is_some());
+            let primary: Vec<String> = store
+                .addresses_of_space(id)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|a| a.is_primary)
+                .map(|a| a.value)
+                .collect();
+            assert_eq!(primary, ["two"]);
+        } else {
+            // The second did not see the first's primary, and made a
+            // second one, which the unique key refuses.
+            assert_eq!(y, Err(StoreError::NameTaken));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_address_is_locked_before_its_content_sessions_go() {
+    both_ways(|store, guarded| async move {
+        let (owner, space) = owner_and_space(&store).await;
+        let alias = fx::alias(&space, "one");
+        store.insert_address(&alias, 10).await.unwrap();
+        let s = session(&owner, &random_hex());
+        store.insert_session(&s).await.unwrap();
+        if !guarded {
+            store.without_guard("delete_address");
+        }
+        let opened = ContentSession {
+            at: Some(SessionAddress {
+                space_id: space.id,
+                address_id: alias.id,
+            }),
+            ..content_session(&s)
+        };
+        let (a, b) = (store.clone(), store.clone());
+        let id = space.id;
+        // Held once its content sessions are deleted: statement 3, after
+        // the read of the alias and the delete of codes.
+        let (deleted, inserted, waited) = race(
+            &store,
+            "delete_address",
+            Point::AfterStatement(3),
+            async move { a.delete_address(id, "one", NOW).await },
+            async move { b.insert_content_session(&opened).await },
+        )
+        .await;
+        if guarded {
+            assert!(waited);
+            assert!(deleted.unwrap().is_some());
+            assert_eq!(inserted, Err(StoreError::InUse));
+        } else {
+            inserted.unwrap();
+            assert_eq!(deleted, Err(StoreError::InUse));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_space_guards_its_one_deployment_at_a_time() {
+    both_ways(|store, guarded| async move {
+        let (owner, space) = owner_and_space(&store).await;
+        let files = fx::bundle(&space, &format!("sha256:{}", random_hex()));
+        store.insert_bundle(&files).await.unwrap();
+        if !guarded {
+            store.without_guard("lock_space");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let (one, two) = (
+            fx::deployment(&files, &owner),
+            fx::deployment(&files, &owner),
+        );
+        let (x, y, waited) = race(
+            &store,
+            "lock_space",
+            Point::BeforeCommit,
+            async move { a.lock_space(&one).await },
+            async move { b.lock_space(&two).await },
+        )
+        .await;
+        x.unwrap();
+        if guarded {
+            assert!(waited);
+            assert_eq!(y, Err(StoreError::InProgress));
+        } else {
+            // Two deployments of one space at once.
+            y.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_space_guards_the_numbers_of_its_versions() {
+    both_ways(|store, guarded| async move {
+        let (_, space) = owner_and_space(&store).await;
+        let files = fx::bundle(&space, &format!("sha256:{}", random_hex()));
+        store.insert_bundle(&files).await.unwrap();
+        if !guarded {
+            store.without_guard("insert_version");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let (one, two) = (fx::version(&files), fx::version(&files));
+        let (x, y, waited) = race(
+            &store,
+            "insert_version",
+            Point::BeforeCommit,
+            async move { a.insert_version(&one).await },
+            async move { b.insert_version(&two).await },
+        )
+        .await;
+        let first = x.unwrap().number;
+        if guarded {
+            assert!(waited);
+            assert_eq!(y.unwrap().number, first + 1);
+        } else {
+            // Both took the same number; the unique key refuses the second.
+            assert_eq!(y.map(|v| v.number), Err(StoreError::NameTaken));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_space_guards_the_limit_on_foreign_bundles() {
+    both_ways(|store, guarded| async move {
+        let (owner, space) = owner_and_space(&store).await;
+        if !guarded {
+            store.without_guard("put_foreign_bundle");
+        }
+        let bundle = |space: &Space, owner: &User| ForeignBundle {
+            id: ForeignBundleId::new(),
+            created_at: NOW,
+            space_id: space.id,
+            format: "zip".to_owned(),
+            size: 10,
+            uploaded_by: owner.id,
+            expires_at: NOW + 60_000,
+        };
+        let (one, two) = (bundle(&space, &owner), bundle(&space, &owner));
+        // Each keeps the other, so that one of them must be refused.
+        let keep = [one.id, two.id];
+        let (a, b) = (store.clone(), store.clone());
+        let (x, y, waited) = race(
+            &store,
+            "put_foreign_bundle",
+            Point::BeforeCommit,
+            async move { a.put_foreign_bundle(&one, &keep, 1).await },
+            async move { b.put_foreign_bundle(&two, &keep, 1).await },
+        )
+        .await;
+        x.unwrap();
+        if guarded {
+            assert!(waited);
+            assert_eq!(y.map(|_| ()), Err(StoreError::InProgress));
+        } else {
+            // Two bundles kept, with room for one.
+            y.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_space_guards_a_grant_against_a_detach() {
+    both_ways(|store, guarded| async move {
+        let (owner, space) = owner_and_space(&store).await;
+        let integration = integrations::integration(&format!("i{}", &random_hex()[..10]));
+        store.insert_integration(&integration).await.unwrap();
+        store
+            .put_connection(&integrations::connection(&owner, &integration))
+            .await
+            .unwrap();
+        store
+            .put_attachment(&integrations::attachment_of(
+                &space,
+                &integration,
+                AttachedAs::Viewer,
+                &owner,
+            ))
+            .await
+            .unwrap();
+        if !guarded {
+            store.without_guard("put_grant");
+        }
+        let grant = integrations::grant_of(&owner, &space, &integration);
+        let (a, b) = (store.clone(), store.clone());
+        let (sid, iid) = (space.id, integration.id);
+        let (detached, granted, waited) = race(
+            &store,
+            "delete_attachment",
+            Point::BeforeCommit,
+            async move { a.delete_attachment(sid, iid).await },
+            async move { b.put_grant(&grant).await },
+        )
+        .await;
+        assert!(detached.unwrap());
+        if guarded {
+            assert!(waited);
+            assert_eq!(granted, Err(StoreError::Conflict));
+        } else {
+            // A grant to a space the integration is no longer attached to.
+            granted.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_integration_is_locked_before_its_connections_go() {
+    both_ways(|store, guarded| async move {
+        let owner = user(&format!("o{}", &random_hex()[..10]));
+        store.insert_user(&owner).await.unwrap();
+        let integration = integrations::integration(&format!("i{}", &random_hex()[..10]));
+        store.insert_integration(&integration).await.unwrap();
+        if !guarded {
+            store.without_guard("delete_integration");
+        }
+        let connection = integrations::connection(&owner, &integration);
+        let (a, b) = (store.clone(), store.clone());
+        let id = integration.id;
+        // Held once its connections are deleted: statement 5, after the
+        // list and the deletes of grants, attachments and sources.
+        let (deleted, connected, waited) = race(
+            &store,
+            "delete_integration",
+            Point::AfterStatement(5),
+            async move { a.delete_integration(id).await },
+            async move { b.put_connection(&connection).await },
+        )
+        .await;
+        if guarded {
+            assert!(waited);
+            deleted.unwrap();
+            assert_eq!(connected.map(|_| ()), Err(StoreError::InUse));
+        } else {
+            connected.unwrap();
+            assert_eq!(deleted.map(|_| ()), Err(StoreError::InUse));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_space_guards_the_revision_of_mail_settings() {
+    both_ways(|store, guarded| async move {
+        let (owner, space) = owner_and_space(&store).await;
+        if !guarded {
+            store.without_guard("put_mail_settings");
+        }
+        let one = mail::settings(space.id, owner.id, &["owner"], &[]);
+        let two = mail::settings(space.id, owner.id, &[], &["owner"]);
+        let (a, b) = (store.clone(), store.clone());
+        // Both expect no settings yet.
+        let (x, y, waited) = race(
+            &store,
+            "put_mail_settings",
+            Point::BeforeCommit,
+            async move { a.put_mail_settings(&one, 0).await },
+            async move { b.put_mail_settings(&two, 0).await },
+        )
+        .await;
+        x.unwrap();
+        if guarded {
+            assert!(waited);
+            assert_eq!(y.map(|_| ()), Err(StoreError::Conflict));
+        } else {
+            // The second wrote over a revision it did not expect.
+            assert_ne!(y.map(|_| ()), Err(StoreError::Conflict));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_space_is_locked_before_its_rows_go() {
+    both_ways(|store, guarded| async move {
+        let (owner, space) = owner_and_space(&store).await;
+        if !guarded {
+            store.without_guard("delete_space");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let (id, revision) = (space.id, space.revision);
+        let late = ForeignBundle {
+            id: ForeignBundleId::new(),
+            created_at: NOW,
+            space_id: space.id,
+            format: "zip".to_owned(),
+            size: 10,
+            uploaded_by: owner.id,
+            expires_at: NOW + 60_000,
+        };
+        // Held once every child is deleted, before the space: statement
+        // 16, after the read of the revision, the two statements that keep
+        // the rebuilds' rows, and thirteen deletes.
+        let (deleted, added, waited) = race(
+            &store,
+            "delete_space",
+            Point::AfterStatement(16),
+            async move { a.delete_space(id, revision).await },
+            async move { b.put_foreign_bundle(&late, &[], 5).await },
+        )
+        .await;
+        if guarded {
+            assert!(waited);
+            deleted.unwrap();
+            // The bundle's put waited for the space and found it gone.
+            assert_eq!(added.map(|_| ()), Err(StoreError::NotFound));
+        } else {
+            added.unwrap();
+            assert_eq!(deleted, Err(StoreError::InUse));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_owner_guards_the_external_names_of_its_spaces() {
+    both_ways(|store, guarded| async move {
+        let owner = user(&format!("o{}", &random_hex()[..10]));
+        store.insert_user(&owner).await.unwrap();
+        if !guarded {
+            store.without_guard("insert_space");
+        }
+        let external = |name: &str| Space {
+            external: Some(openseat_store::model::External {
+                name: "report".to_owned(),
+                id: 0,
+            }),
+            ..fx::space(name, &owner)
+        };
+        let (one, two) = (external("sone"), external("stwo"));
+        let (a, b) = (store.clone(), store.clone());
+        let (x, y, waited) = race(
+            &store,
+            "insert_space",
+            Point::BeforeCommit,
+            async move { a.insert_space(&one).await },
+            async move { b.insert_space(&two).await },
+        )
+        .await;
+        x.unwrap();
+        if guarded {
+            assert!(waited);
+        }
+        // Without the guard, the counter of external numbers makes the
+        // second wait, and the unique key refuses its name: no anomaly
+        // shows (a finding of piece 5.1-B2).
+        assert_eq!(y, Err(StoreError::ExternalNameTaken));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_runs_pruned_are_locked_before_they_go() {
+    both_ways(|store, guarded| async move {
+        let (owner, space) = owner_and_space(&store).await;
+        let files = fx::bundle(&space, &format!("sha256:{}", random_hex()));
+        store.insert_bundle(&files).await.unwrap();
+        let version = store.insert_version(&fx::version(&files)).await.unwrap();
+        let old = openseat_store::model::Run {
+            state: openseat_types::api::runs::RunState::Failed,
+            ..runs::run(&version, &owner)
+        };
+        store.insert_run(&old).await.unwrap();
+        if !guarded {
+            store.without_guard("prune_runs");
+        }
+        let retry = openseat_store::model::Run {
+            retry_of: Some(old.id),
+            ..runs::run(&version, &owner)
+        };
+        let (a, b) = (store.clone(), store.clone());
+        let id = space.id;
+        // Held once the retries of the run are cleared, before it is
+        // deleted: statement 4 (the list, the list again among the locked
+        // runs, the deployments and the retries), or 3 without the guard,
+        // which lists once.
+        let (pruned, inserted, waited) = race(
+            &store,
+            "prune_runs",
+            Point::AfterStatement(if guarded { 4 } else { 3 }),
+            async move { a.prune_runs(id, 0, NOW).await },
+            async move { b.insert_run(&retry).await },
+        )
+        .await;
+        if guarded {
+            assert!(waited);
+            assert_eq!(pruned.unwrap(), [old.id]);
+            // The retry waited, and then referred to a run that is gone.
+            assert_eq!(inserted, Err(StoreError::InUse));
+        } else {
+            inserted.unwrap();
+            assert_eq!(pruned.map(|_| ()), Err(StoreError::InUse));
+        }
+    })
+    .await;
+}

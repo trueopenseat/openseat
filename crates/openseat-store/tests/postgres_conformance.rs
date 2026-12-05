@@ -54,6 +54,8 @@ use std::time::Duration;
 
 #[path = "postgres_calls/mod.rs"]
 mod calls;
+#[path = "postgres_races/mod.rs"]
+mod races;
 
 const NOW: i64 = 1_800_000_000_000;
 const DATABASE: &str = "openseat_test";
@@ -2132,6 +2134,80 @@ fn no_query_is_built_at_run_time() {
             }
         }
     }
+}
+
+/// The texts of `src/postgres/` that are statements: every string literal
+/// that starts with a statement's first word, as the compiler reads it.
+fn statements_of_the_source() -> Vec<(String, String)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/postgres");
+    let mut files = Vec::new();
+    rust_files(&dir, &mut files);
+    files.sort();
+    let mut found = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        let mut chars = text.chars().peekable();
+        let mut in_comment = false;
+        let mut previous = ' ';
+        while let Some(c) = chars.next() {
+            if in_comment {
+                in_comment = c != '\n';
+                previous = c;
+                continue;
+            }
+            if c == '/' && chars.peek() == Some(&'/') {
+                in_comment = true;
+                continue;
+            }
+            // A character literal such as '"' is not a string.
+            if c != '"' || previous == '\'' {
+                previous = c;
+                continue;
+            }
+            let mut literal = String::new();
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    '\\' => match chars.next() {
+                        Some('n') => literal.push('\n'),
+                        Some('\n') => {
+                            while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                                chars.next();
+                            }
+                        }
+                        Some(other) => literal.push(other),
+                        None => {}
+                    },
+                    other => literal.push(other),
+                }
+            }
+            previous = '"';
+            let first = literal.split_whitespace().next().unwrap_or("");
+            if ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH"].contains(&first) {
+                found.push((name.clone(), literal));
+            }
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn every_statement_of_the_source_is_prepared_by_the_server() {
+    // L-2: each text is parsed and planned against a migrated schema, with
+    // no type given for its parameters, as the server sees it first.
+    let Some(case) = case().await else { return };
+    let _store = case.open().await;
+    let mut conn = case.admin().await;
+    let statements = statements_of_the_source();
+    assert!(statements.len() > 300, "{} statements", statements.len());
+    let mut refused = Vec::new();
+    for (file, text) in &statements {
+        if let Err(e) = sqlx::Executor::prepare(&mut conn, text.as_str()).await {
+            refused.push(format!("{file}: {e}: {text}"));
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n\n"));
 }
 
 // ---------------------------------------------------------------------
