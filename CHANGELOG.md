@@ -5305,3 +5305,75 @@ These changes follow C122 and C124(8).
   `an_end_whose_result_cannot_be_written_is_answered_all_the_same`,
   `each_end_answered_without_a_result_is_written_as_itself`, and
   `the_result_appears_whole` now also for a result that is there.
+
+### Stage 4, piece 4.3-M: changed after its third review
+
+- A housekeeping that runs beside maintenance operations no longer
+  forgets what they leave (C127(1)). A pass stops counting only the
+  maintenance containers that were counted when it listed and that it
+  then found gone. A container counted while the pass ran, or one the
+  list showed but the pass skipped as under way, stays counted with its
+  busy trees. A create that had no answer stays counted until a list made
+  once the create's time limit (30 s) has passed still does not show it.
+- `trees::remove_space` checks the space's data directory first
+  (C127(2)). If something else is there, the call ends with
+  `MaintError::NotOwned` before anything is removed; if the check fails,
+  with that failure. A data directory that is not there lets the call go
+  on. A runtime directory is emptied only when every entry in it is the
+  space's id, with the new `shim maint clear <tree> <uid>`. The data
+  directory is removed last. The test that expected the bundles to be
+  removed after a `NotOwned` now expects nothing removed.
+- `remove_space`'s `limit` is now the whole call's (C127(7)): each
+  container waits at most what is left of it, and once nothing is left the
+  call ends with the new `MaintError::OutOfTime`. All of a run's trees are
+  checked by one container (the new `shim maint owns`).
+- The checks of a space's trees look at the owner, the group and the
+  type, never the mode (C127(3)): a space may `chmod` its own directories.
+  `shim maint check-dir` now exits 0 as asked, 3 nothing there, 4
+  something else there (not a directory, a link, another owner or
+  group), 5 the right owner and group with another mode; 1 is only a
+  failure of the check. Preparing a tree with another mode (5) sets the
+  mode back with `mkdir`, which now takes a directory of the right owner
+  and group and gives it the mode again. Something else there is
+  `MaintError::NotOwned`; a failed check is `MaintError::Failed`.
+- The clean of `transfer` skips the operation directories of crossings
+  under way in this process, and changes the count of kept directories by
+  what it found instead of overwriting it (C127(4)). `Cleaned.live` counts
+  what it skipped.
+- Only an operation that walks a tree (remove, clear, pack, unpack,
+  finish a build) waits for a busy tree above, at or beneath what it acts
+  on; one that only looks at or makes one name waits only for a busy tree
+  at or above that name (C127(5)). What is busy is what the left container
+  acts on, with its operation directory; after a restart it is read from
+  the listed container's command (`ContainerSummary.command`), else its
+  mounts. So one leftover no longer stops the categories at the start,
+  nor other spaces' preparation and removal. `MaintError::Busy` is now
+  `{ why, detail }`: `why`, which is shown, names only what the operation
+  acts on; `detail` names the other container and its tree for the log.
+- `trees::start` no longer fails when the categories are busy: it says
+  why in the new `Started.categories`, and `trees::housekeeping` makes
+  them later, once.
+- Every create body names `HOME` (C127(6)): the working directory, and
+  `/root` for maintenance (`spec::home_of`). `drift` expects the body's
+  value; `drift::home_of` is gone, and `drift::ADDED_ENV` is only
+  `HOSTNAME`. The two reference bodies (`create-instance.json`,
+  `maint-body.json`) name it. The recorder checks, with an image whose
+  user database gives the instance's id and root other homes, that
+  Podman keeps the body's `HOME` for an instance and a maintenance
+  container.
+- Texts: `drift::NOT_COMPARED` says that nothing stands in on the
+  operator's host until 4.3-F's establishment, and that its user-namespace
+  attempt cannot tell the two filters apart where the host forbids user
+  namespaces to everyone. `docs/platforms.md` says exactly which trees are
+  checked against the space's id. `cross_in` and `cross_out` say that a
+  half-unpacked tree, or a half-written `into`, is the caller's to remove.
+- New tests: `a_housekeeping_overlapping_an_operation_keeps_its_leftover`,
+  `a_housekeeping_during_a_crossing_leaves_its_directory`,
+  `a_clean_keeps_what_was_counted_while_it_ran`,
+  `a_lost_create_stays_counted_until_its_time_limit_has_passed`,
+  `a_refused_archive_with_many_directories_leaves_its_directory_empty`,
+  `a_leftover_beneath_one_name_stops_no_other`,
+  `remove_space_ends_within_its_limit`, and in the shim
+  `maint_owns_checks_owner_and_group_not_mode` and
+  `maint_clear_of_an_owner_removes_only_that_owners`. The test of a
+  dropped create now checks that it keeps nothing busy.

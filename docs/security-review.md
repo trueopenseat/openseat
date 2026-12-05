@@ -740,7 +740,10 @@ The check is therefore only as strong as the directories it admits.
     after `init`: the recording of Podman 4.9.3 shows that `init` adds
     Podman's two annotations and `HOME` and `HOSTNAME`, and that nothing
     but the state changes after it, so a container only created is never
-    taken as compared. The recorded maintenance answers
+    taken as compared. Since its third review (C127(6)) every create body
+    names `HOME` itself (the working directory, `/root` for maintenance),
+    so the image's user database never gives it, and `drift` expects the
+    body's value. The recorded maintenance answers
     (`inspect-maint-*.json`) show the masks as `drift` expects them. A
     mount that `mounts.conf` or a hook adds is in no inspect answer, in
     any state (recorded); the set-up's empty mounts file and 4.3-F's
@@ -806,7 +809,10 @@ What piece 4.3-M built (`crates/openseat-exec/src/podman/transfer.rs`):
     group again (0770), and a `shim maint clear` with only that directory
     mounted, bounded like every operation, empties it; the Hub then
     removes it. `Transfer::clean` reads in batches within a time limit and
-    counts any other entry without keeping its name. Dropping an `OpDir`
+    counts any other entry without keeping its name. Since the third
+    review (C127(4)) it skips the operation directories of crossings
+    under way in the same process, and it changes the count of kept
+    directories by what it found instead of overwriting it. Dropping an `OpDir`
     does constant work only; a directory it keeps is counted and named
     for the housekeeping's report (C122(5)).
 *   `to_hub` unpacks only into an empty directory; after a refusal it

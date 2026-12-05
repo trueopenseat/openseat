@@ -301,9 +301,29 @@ under `data`, a space's data directory, a run's directory, a bundle
 unpacked from the Hub's archive, an environment made read-only, a
 runtime directory emptied (`shim maint clear`, which removes every entry
 and leaves the directory), and a tree removed. A directory is made only
-after `shim maint check-dir` (read-only) found it absent (status 3) or not
-as asked (status 1); `mkdir` then fails on one with another owner or mode.
-A space's trees are removed only when `check-dir` finds them the space's.
+after `shim maint check-dir` (read-only) found it absent (status 3) or of
+the right owner and group with another mode (status 5); `mkdir` then makes
+it, or sets its mode back. Something else there (not a directory, a link,
+another owner or group: status 4) is never taken. The checks look at the
+owner, the group and the type, never the mode, because a space may change
+the modes of its own directories.
+
+A space's trees are removed only after these checks, each read-only
+(`shim maint owns`):
+
+*   its data directory `data/spaces/<space>` is checked first, as the
+    space's id. If something else is there, nothing of the space is
+    removed. If it is not there, the removal goes on;
+*   each of its runs `data/runs/<run>` is removed only when the directory
+    is the runtime user's and its `work` and `output` are the space's id
+    or not there, all checked by one container;
+*   each runtime directory of its instances and runs is emptied only when
+    every entry in it is the space's id (`shim maint clear <tree> <id>`);
+*   its bundles directory `data/bundles/<space>` is removed only when it is
+    the runtime user's;
+*   the data directory is removed last.
+
+The whole removal has one time limit.
 Each container is initialised, inspected and compared before it starts. Each runs `shim maint` as
 its only process, as the runtime user (id 0 of its mapping) with the
 four capabilities `CHOWN`, `DAC_OVERRIDE`, `FOWNER` and `FSETID`, no
@@ -312,7 +332,8 @@ directories. Both roots of the kind's trees are first covered by an
 empty, read-only memory file system of the container, so that a link
 the image holds there cannot send a mount elsewhere. The Hub learns how
 it ended only from the exit status (0 done, 1 refused or failed, 2 not
-understood): its log driver is `none`, so the shim's message is not
+understood, and for the checks 3 nothing there, 4 something else there, 5
+another mode): its log driver is `none`, so the shim's message is not
 kept. A container the Hub could not delete is removed at the Hub's next
 start, with any operation directory a stopped Hub left.
 

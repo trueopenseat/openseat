@@ -2,9 +2,10 @@
 //!
 //! ```text
 //! shim maint empty <tree>
-//! shim maint clear <tree>
+//! shim maint clear <tree> [<uid>]
 //! shim maint mkdir <path> <uid> <gid> <mode>
 //! shim maint check-dir <path> <uid> <gid> <mode>
+//! shim maint owns <path> <uid> <gid> [<name> <uid> <gid>]...
 //! shim maint remove <parent> <name>
 //! shim maint finish-build <tree>
 //! shim maint pack <tree> <archive> [<limits>]
@@ -21,23 +22,39 @@
 //! failed (for `empty`: the tree has an entry), 2 not understood. A
 //! refusal names the entry on standard error, one line.
 //!
+//! The checks answer with statuses of their own (C122(7), C127(3)), each
+//! said on standard error but 0: [`AS_ASKED`] 0, [`NOTHING`] 3 (there is
+//! nothing at the path: a tree that is gone), [`SOMETHING_ELSE`] 4 (not a
+//! directory, a link, or another owner or group: another id's tree), and
+//! for `check-dir` [`OTHER_MODE`] 5 (the directory of that owner and group,
+//! with another mode: its owner may have changed it). 1 stays a failure of
+//! the check itself (a parent that cannot be opened, an error of the
+//! kernel), never "another id's".
+//!
 //! `mkdir` makes the directory and gives it its owner and mode; when it
 //! cannot give them, it removes the directory it made, so that a failed
-//! `mkdir` never leaves a directory of the wrong owner. `check-dir`
-//! answers whether `<path>` is a directory (not a link) with exactly that
-//! owner, group and mode: 0 yes, 1 no (something else, or another owner or
-//! mode, said on standard error), 3 there is nothing at `<path>` (C122(7):
-//! the Hub tells a tree that is gone from one that is another id's).
+//! `mkdir` never leaves a directory of the wrong owner. A directory already
+//! there with that owner and group (not a link) is taken, and given the
+//! mode again (C127(3)); anything else there is [`SOMETHING_ELSE`].
+//! `check-dir` answers whether `<path>` is a directory (not a link) with
+//! exactly that owner, group and mode. `owns` answers whether `<path>` is a
+//! directory (not a link) of that owner and group, whatever its mode, and
+//! each `<name>` in it either not there or a directory of its own owner and
+//! group: a run's directory and its `work` and `output` in one container
+//! (C127(7)).
 //!
 //! `empty` only answers whether the tree has an entry. `clear` removes
 //! every entry of the tree and leaves the tree: what a runtime directory
-//! needs that its owner could not remove (C94). Like `remove` it removes
-//! names only, follows no link and refuses a mount point.
+//! needs that its owner could not remove (C94). With `<uid>`, it first
+//! looks at every entry of the tree and removes nothing unless each is
+//! that owner's ([`SOMETHING_ELSE`] otherwise; C127(2)). Like `remove` it
+//! removes names only, follows no link and refuses a mount point.
 
 use openseat_shim::{Limits, archive, walk};
 use rustix::fs::{FileType, Gid, Mode, OFlags, Uid};
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 /// The limits of `pack` and `unpack` when none are given.
@@ -47,10 +64,28 @@ pub const DEFAULT: Limits = Limits {
     max_depth: 128,
 };
 
-const USAGE: &str = "`maint` takes `empty <tree>`, `clear <tree>`, \
+const USAGE: &str = "`maint` takes `empty <tree>`, `clear <tree> [<uid>]`, \
     `mkdir <path> <uid> <gid> <mode>`, `check-dir <path> <uid> <gid> <mode>`, \
+    `owns <path> <uid> <gid> [<name> <uid> <gid>]...`, \
     `remove <parent> <name>`, `finish-build <tree>`, `pack <tree> <archive>` or \
     `unpack <archive> <tree> <uid> <gid>`";
+
+/// A check's answer: there, as asked.
+pub const AS_ASKED: u8 = 0;
+/// A check's answer: there is nothing at the path.
+pub const NOTHING: u8 = 3;
+/// A check's answer: something else is there (not a directory, a link,
+/// another owner or group, or an entry of another owner).
+pub const SOMETHING_ELSE: u8 = 4;
+/// `check-dir`'s answer: the directory of that owner and group, with
+/// another mode.
+pub const OTHER_MODE: u8 = 5;
+
+/// A check's answer other than [`AS_ASKED`], said on standard error.
+fn answer(status: u8, why: impl std::fmt::Display) -> u8 {
+    eprintln!("openseat-shim: {why}");
+    status
+}
 
 fn fail(why: impl std::fmt::Display) -> u8 {
     eprintln!("openseat-shim: {why}");
@@ -131,17 +166,27 @@ pub fn run(args: &[OsString]) -> u8 {
         }
         (Some("clear"), [tree]) => open_dir(Path::new(tree))
             .and_then(|dir| walk::empty_dir(dir.as_fd()).map_err(|e| e.to_string())),
-        (Some("mkdir"), [path, uid, gid, mode]) => mkdir(Path::new(path), uid, gid, mode),
+        (Some("clear"), [tree, uid]) => {
+            return match clear_owned(Path::new(tree), uid) {
+                Ok(status) => status,
+                Err(why) => fail(why),
+            };
+        }
+        (Some("mkdir"), [path, uid, gid, mode]) => {
+            return match mkdir(Path::new(path), uid, gid, mode) {
+                Ok(status) => status,
+                Err(why) => fail(why),
+            };
+        }
         (Some("check-dir"), [path, uid, gid, mode]) => {
             return match check_dir(Path::new(path), uid, gid, mode) {
-                Ok(true) => 0,
-                Ok(false) => {
-                    eprintln!(
-                        "openseat-shim: there is nothing at {}",
-                        Path::new(path).display()
-                    );
-                    3
-                }
+                Ok(status) => status,
+                Err(why) => fail(why),
+            };
+        }
+        (Some("owns"), [path, uid, gid, children @ ..]) if children.len() % 3 == 0 => {
+            return match owns(Path::new(path), uid, gid, children) {
+                Ok(status) => status,
                 Err(why) => fail(why),
             };
         }
@@ -178,11 +223,43 @@ fn ids_and_mode(
     Ok((uid, gid, mode))
 }
 
-fn mkdir(path: &Path, uid: &OsString, gid: &OsString, mode: &OsString) -> Result<(), String> {
+fn mkdir(path: &Path, uid: &OsString, gid: &OsString, mode: &OsString) -> Result<u8, String> {
     let (uid, gid, mode) = ids_and_mode(uid, gid, mode)?;
     let (parent, name) = parent_of(path)?;
-    rustix::fs::mkdirat(&parent, name, Mode::from_bits_truncate(0o700))
-        .map_err(|e| format!("cannot make {}: {e}", path.display()))?;
+    match rustix::fs::mkdirat(&parent, name, Mode::from_bits_truncate(0o700)) {
+        Ok(()) => {}
+        // There already: taken when it is that owner's directory, and
+        // given its mode again (C127(3)).
+        Err(rustix::io::Errno::EXIST) => {
+            let dir = match rustix::fs::openat(&parent, name, walk_dir_flags(), Mode::empty()) {
+                Ok(dir) => dir,
+                Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                    return Ok(answer(
+                        SOMETHING_ELSE,
+                        format_args!("{} is there and is not a directory", path.display()),
+                    ));
+                }
+                Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
+            };
+            let stat = rustix::fs::fstat(&dir)
+                .map_err(|e| format!("cannot look at {}: {e}", path.display()))?;
+            if (stat.st_uid, stat.st_gid) != (uid, gid) {
+                return Ok(answer(
+                    SOMETHING_ELSE,
+                    format_args!(
+                        "{} is there and is {}:{}, not {uid}:{gid}",
+                        path.display(),
+                        stat.st_uid,
+                        stat.st_gid
+                    ),
+                ));
+            }
+            rustix::fs::fchmod(&dir, Mode::from_bits_truncate(mode))
+                .map_err(|e| format!("cannot give {} its mode: {e}", path.display()))?;
+            return Ok(AS_ASKED);
+        }
+        Err(e) => return Err(format!("cannot make {}: {e}", path.display())),
+    }
     let given = rustix::fs::openat(&parent, name, walk_dir_flags(), Mode::empty())
         .map_err(|e| format!("cannot open {}: {e}", path.display()))
         .and_then(|dir| {
@@ -199,31 +276,137 @@ fn mkdir(path: &Path, uid: &OsString, gid: &OsString, mode: &OsString) -> Result
         };
         return Err(format!("{why}; {removed}"));
     }
-    Ok(())
+    Ok(AS_ASKED)
 }
 
-/// `Ok(true)` as asked, `Ok(false)` nothing there, `Err` anything else.
-fn check_dir(path: &Path, uid: &OsString, gid: &OsString, mode: &OsString) -> Result<bool, String> {
-    let (uid, gid, mode) = ids_and_mode(uid, gid, mode)?;
-    let (parent, name) = parent_of(path)?;
-    let stat = match rustix::fs::statat(&parent, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(stat) => stat,
-        Err(rustix::io::Errno::NOENT) => return Ok(false),
-        Err(e) => return Err(format!("cannot look at {}: {e}", path.display())),
-    };
-    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-        return Err(format!("{} is not a directory", path.display()));
+/// What is at `name` in `parent`, not following a link: `Ok(None)` when
+/// nothing is there.
+fn look(parent: &OwnedFd, name: &OsStr, path: &Path) -> Result<Option<rustix::fs::Stat>, String> {
+    match rustix::fs::statat(parent, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some(stat)),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(e) => Err(format!("cannot look at {}: {e}", path.display())),
     }
-    let found = stat.st_mode & 0o7777;
-    if (stat.st_uid, stat.st_gid, found) != (uid, gid, mode) {
-        return Err(format!(
-            "{} is {}:{} with mode {found:04o}, not {uid}:{gid} with {mode:04o}",
+}
+
+/// Whether `stat` is a directory of `uid` and `gid`: `None` yes, or why
+/// not.
+fn not_owned(stat: &rustix::fs::Stat, uid: u32, gid: u32, path: &Path) -> Option<String> {
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Some(format!("{} is not a directory", path.display()));
+    }
+    ((stat.st_uid, stat.st_gid) != (uid, gid)).then(|| {
+        format!(
+            "{} is {}:{}, not {uid}:{gid}",
             path.display(),
             stat.st_uid,
             stat.st_gid
+        )
+    })
+}
+
+/// `check-dir`: one of the checks' statuses, or `Err` when the check
+/// itself failed.
+fn check_dir(path: &Path, uid: &OsString, gid: &OsString, mode: &OsString) -> Result<u8, String> {
+    let (uid, gid, mode) = ids_and_mode(uid, gid, mode)?;
+    let (parent, name) = parent_of(path)?;
+    let Some(stat) = look(&parent, name, path)? else {
+        return Ok(answer(
+            NOTHING,
+            format_args!("there is nothing at {}", path.display()),
+        ));
+    };
+    if let Some(why) = not_owned(&stat, uid, gid, path) {
+        return Ok(answer(SOMETHING_ELSE, why));
+    }
+    let found = stat.st_mode & 0o7777;
+    if found != mode {
+        return Ok(answer(
+            OTHER_MODE,
+            format_args!("{} has mode {found:04o}, not {mode:04o}", path.display()),
         ));
     }
-    Ok(true)
+    Ok(AS_ASKED)
+}
+
+/// `owns`: `path` a directory of `uid` and `gid` whatever its mode, and
+/// each of `children` (name, uid, gid) not there or a directory of its own
+/// owner and group.
+fn owns(path: &Path, uid: &OsString, gid: &OsString, children: &[OsString]) -> Result<u8, String> {
+    let uid: u32 = number(uid, "the user")?;
+    let gid: u32 = number(gid, "the group")?;
+    let mut wanted = Vec::new();
+    for child in children.chunks(3) {
+        let name = &child[0];
+        if name.is_empty() || name.as_encoded_bytes().contains(&b'/') || name == "." || name == ".."
+        {
+            return Err(format!("`{}` is not one name", name.to_string_lossy()));
+        }
+        wanted.push((
+            name,
+            number::<u32>(&child[1], "the user")?,
+            number::<u32>(&child[2], "the group")?,
+        ));
+    }
+    let (parent, name) = parent_of(path)?;
+    let Some(stat) = look(&parent, name, path)? else {
+        return Ok(answer(
+            NOTHING,
+            format_args!("there is nothing at {}", path.display()),
+        ));
+    };
+    if let Some(why) = not_owned(&stat, uid, gid, path) {
+        return Ok(answer(SOMETHING_ELSE, why));
+    }
+    let dir = open_dir(path)?;
+    let opened =
+        rustix::fs::fstat(&dir).map_err(|e| format!("cannot look at {}: {e}", path.display()))?;
+    if (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino) {
+        return Err(format!("{} changed while it was looked at", path.display()));
+    }
+    for (child, uid, gid) in wanted {
+        let at = path.join(child);
+        if let Some(stat) = look(&dir, child, &at)?
+            && let Some(why) = not_owned(&stat, uid, gid, &at)
+        {
+            return Ok(answer(SOMETHING_ELSE, why));
+        }
+    }
+    Ok(AS_ASKED)
+}
+
+/// `clear <tree> <uid>`: every entry of the tree is first looked at, and
+/// nothing is removed unless each is `uid`'s (C127(2)).
+fn clear_owned(tree: &Path, uid: &OsString) -> Result<u8, String> {
+    let uid: u32 = number(uid, "the user")?;
+    let dir = open_dir(tree)?;
+    let listed = rustix::fs::openat(&dir, ".", walk_dir_flags(), Mode::empty())
+        .map_err(|e| format!("cannot list {}: {e}", tree.display()))?;
+    let mut entries = rustix::fs::Dir::read_from(&listed)
+        .map_err(|e| format!("cannot list {}: {e}", tree.display()))?;
+    while let Some(entry) = entries.read() {
+        let entry = entry.map_err(|e| format!("cannot list {}: {e}", tree.display()))?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let name = OsStr::from_bytes(name);
+        let at = tree.join(name);
+        if let Some(stat) = look(&dir, name, &at)?
+            && stat.st_uid != uid
+        {
+            return Ok(answer(
+                SOMETHING_ELSE,
+                format_args!(
+                    "{} belongs to {}, not {uid}; nothing was removed",
+                    at.display(),
+                    stat.st_uid
+                ),
+            ));
+        }
+    }
+    walk::empty_dir(dir.as_fd()).map_err(|e| e.to_string())?;
+    Ok(AS_ASKED)
 }
 
 fn walk_dir_flags() -> OFlags {
