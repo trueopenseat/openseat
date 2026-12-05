@@ -12,8 +12,10 @@
 
 use openseat_types::config::HubConfig;
 use openseat_types::podman::{
-    CONTAINERS_CONF, DATA_ROOT, DEFAULT_RUNTIME_USER, DEFAULT_SOCKET, HUB_GROUP, HUB_USER, Party,
-    RUN_ROOT, RUNTIME_GROUP, RUNTIME_HOME, SETUP_FILE, SETUP_VERSION, SUBID_COUNT, SUBID_FLOOR,
+    CONF_CANARY_KEY, CONF_CANARY_VALUE, CONTAINERS_CONF, DATA_ROOT, DEFAULT_RUNTIME_USER,
+    DEFAULT_SOCKET, DENIED_RANGES, DNS_ADDRESS, HUB_GROUP, HUB_USER, MOUNTS_FILE, Party, RUN_ROOT,
+    RUN_ROOT_INODES, RUN_ROOT_SIZE_MIB, RUN_ROOT_UNIT, RUN_ROOT_USER_INODES, RUN_ROOT_USER_MIB,
+    RUNTIME_GROUP, RUNTIME_HOME, SETUP_FILE, SETUP_VERSION, SUBID_COUNT, SUBID_FLOOR,
     TMPFILES_FILE, TREE_MODES,
 };
 use std::collections::BTreeSet;
@@ -64,11 +66,10 @@ const NOT_FOR_THE_SOCKET: &[&str] = &[
     RUNTIME_HOME,
 ];
 
-/// The address the DNS of a container with an allowed network comes
-/// from, through pasta, as on `systemd` (C92).
-pub const DNS_ADDRESS: &str = "169.254.1.1/32";
-/// What the address rules deny besides the host's own addresses (C92).
-pub const DENIED_RANGES: &str = "169.254.0.0/16 fe80::/10";
+/// The first name of the socket's directory (C115(3)): the set-up gives
+/// that directory to the runtime user, and the undo removes it, so it may
+/// only be one of the Hub's own names.
+pub const SOCKET_DIR_PREFIX: &str = "openseat-";
 
 impl Settings {
     /// The settings of a Hub. Until piece 4.3-D adds `[backends.podman]`,
@@ -86,10 +87,17 @@ impl Settings {
         let socket = plain_path(&self.socket, "the runtime's socket")?;
         let dir = self.socket_dir();
         let parts: Vec<_> = dir.components().collect();
-        if parts.len() != 3 || !dir.starts_with("/run") {
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if parts.len() != 3
+            || !dir.starts_with("/run")
+            || !name.starts_with(SOCKET_DIR_PREFIX)
+            || name.len() == SOCKET_DIR_PREFIX.len()
+        {
             return Err(format!(
                 "the runtime's socket {socket} is not in a directory of its own directly \
-                 under /run, such as {DEFAULT_SOCKET}"
+                 under /run whose name starts with `{SOCKET_DIR_PREFIX}`, such as \
+                 {DEFAULT_SOCKET}: the set-up gives that directory to the runtime user, and \
+                 the undo removes it"
             ));
         }
         for other in NOT_FOR_THE_SOCKET {
@@ -106,6 +114,7 @@ impl Settings {
         if let Some(version) = &self.accept_version {
             let fine = !version.is_empty()
                 && version.len() <= 40
+                && version.starts_with(|c: char| c.is_ascii_digit())
                 && version
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || ".+~-".contains(c));
@@ -195,7 +204,7 @@ fn check_helper_range((first, last): (u32, u32)) -> Result<(), String> {
 /// address of the host but loopback and those the ranges hold.
 fn deny_list(addresses: &[IpAddr]) -> (String, usize) {
     let kept = host_rule_addresses(addresses);
-    let mut list = DENIED_RANGES.to_owned();
+    let mut list = DENIED_RANGES.join(" ");
     for address in &kept {
         let prefix = if address.is_ipv4() { 32 } else { 128 };
         list.push_str(&format!(" {address}/{prefix}"));
@@ -270,6 +279,9 @@ fn common_vars(s: &Settings) -> Vec<(&'static str, String)> {
         ("TMPFILES_FILE", TMPFILES_FILE.to_owned()),
         ("SETUP_FILE", SETUP_FILE.to_owned()),
         ("CONTAINERS_CONF", CONTAINERS_CONF.to_owned()),
+        ("MOUNTS_FILE", MOUNTS_FILE.to_owned()),
+        ("RUN_ROOT_UNIT", RUN_ROOT_UNIT.to_owned()),
+        ("DENY_MARK", DENY_MARK.to_owned()),
     ]
 }
 
@@ -286,9 +298,31 @@ fn address_vars(addresses: &[IpAddr]) -> Vec<(&'static str, String)> {
 /// file of the runtime user's only when it begins so.
 const SETUP_MARK: &str = "# Made by the podman set-up of True Open Seat Hub; removed by its undo.";
 
+/// The line the set-up writes before the runtime user's name in
+/// `/etc/cron.deny` and `/etc/at.deny`: the undo removes the two lines,
+/// and no other.
+const DENY_MARK: &str = "# The next line: added by the podman set-up of True Open Seat Hub.";
+
+/// The options of the runtime root's tmpfs (C115(2)).
+fn run_root_options() -> String {
+    format!("mode=0710,nosuid,nodev,noexec,size={RUN_ROOT_SIZE_MIB}m,nr_inodes={RUN_ROOT_INODES}")
+}
+
+/// The options added where the kernel's tmpfs has user quotas (Linux 6.6
+/// and later; Documentation/filesystems/tmpfs.rst).
+fn run_root_quota() -> String {
+    format!(
+        "usrquota,usrquota_block_hardlimit={RUN_ROOT_USER_MIB}m,\
+         usrquota_inode_hardlimit={RUN_ROOT_USER_INODES}"
+    )
+}
+
 /// Functions of every script.
-const COMMON: &str = r#"say() { printf 'openseat podman set-up: %s\n' "$*"; }
-die() { printf 'openseat podman set-up: %s\n' "$*" >&2; exit 1; }
+const COMMON: &str = r#"# Every message is printed as text alone: a value the runtime user
+# controls cannot send escape sequences to root's terminal.
+printable() { printf '%s' "$*" | tr -cd '[:print:]'; }
+say() { printf 'openseat podman set-up: %s\n' "$(printable "$*")"; }
+die() { printf 'openseat podman set-up: %s\n' "$(printable "$*")" >&2; exit 1; }
 
 need_root() {
   [ "$(id -u)" = 0 ] || die "run this script as root"
@@ -304,8 +338,9 @@ runtime_uid() {
 }
 
 # Runs a command as the runtime user, as a service of the system's
-# manager: without root's terminal and root's environment (C98).
-# Standard input is the caller's.
+# manager: without root's terminal and root's environment (C98). Standard
+# input is the caller's. Its output reaches root's terminal only through
+# pipes that pass printable text and line ends.
 as_runtime() {
   local uid
   uid=$(runtime_uid)
@@ -313,7 +348,8 @@ as_runtime() {
   systemd-run --quiet --wait --pipe --collect --uid="$RUNTIME_USER" \
     -p "Environment=XDG_RUNTIME_DIR=/run/user/$uid" \
     -p "Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" \
-    -p WorkingDirectory=/ -- "$@"
+    -p WorkingDirectory=/ -- "$@" 2> >(tr -cd '[:print:]\n' >&2) | tr -cd '[:print:]\n'
+  return "${PIPESTATUS[0]}"
 }
 
 # The runtime user's own service manager.
@@ -327,6 +363,30 @@ dropin_dir() {
   uid=$(runtime_uid)
   [ -n "$uid" ] || die "there is no user $RUNTIME_USER"
   printf '/etc/systemd/system/user@%s.service.d\n' "$uid"
+}
+
+# The directory of the drop-ins for the runtime user's slice, which holds
+# its manager and every session of it (C115(5)).
+slice_dropin_dir() {
+  local uid
+  uid=$(runtime_uid)
+  [ -n "$uid" ] || die "there is no user $RUNTIME_USER"
+  printf '/etc/systemd/system/user-%s.slice.d\n' "$uid"
+}
+
+# The socket's directory that the installed set-up made: the first `d`
+# line of its tmpfiles.d file (C115(3)). Nothing when there is no such
+# file of the set-up's.
+installed_socket_dir() {
+  local dir
+  if ! [ -f "$TMPFILES_FILE" ] || [ -L "$TMPFILES_FILE" ]; then return 0; fi
+  [ "$(head -n 1 -- "$TMPFILES_FILE")" = "$SETUP_MARK" ] || return 0
+  dir=$(awk '$1 == "d" { print $2; exit }' "$TMPFILES_FILE")
+  case $dir in
+    "$RUN_ROOT" | /run/openseat-*/* | *[!A-Za-z0-9._/-]*) ;;
+    /run/openseat-?*) printf '%s\n' "$dir"; return 0 ;;
+  esac
+  die "$TMPFILES_FILE names $dir as the socket's directory, which is not one the set-up makes"
 }
 "#;
 
@@ -355,30 +415,38 @@ make_dir() {
   install -d -m "$2" -o root -g root -- "$1"
 }
 
-# Step 5 (C92): the address rules on the runtime user's manager. No
-# process of that user, pasta's included, reaches a link-local address or
-# an address of this host but loopback; DNS comes through 169.254.1.1.
-# They apply to new connections at `daemon-reload`, without a restart
-# (N6-b). `--network-rules` prints this step alone.
+# Step 5 (C92, C115(5)): the address rules on the runtime user's manager
+# and on its slice, which also holds every session of that user. No
+# process there, pasta's included, reaches a link-local address, a known
+# metadata address or an address of this host but loopback; DNS comes
+# through 169.254.1.1. They apply to new connections at `daemon-reload`,
+# without a restart (N6-b). `--network-rules` prints this step alone.
+# Jobs of cron and at would run elsewhere: step 11 refuses them.
 step_network() {
-  local dir shown
-  dir=$(dropin_dir)
-  make_dir "$dir" 0755
-  write_file "$dir/openseat-network.conf" 0644 <<EOF
+  local uid place shown entry
+  uid=$(runtime_uid)
+  for place in "$(dropin_dir):Service" "$(slice_dropin_dir):Slice"; do
+    make_dir "${place%:*}" 0755
+    write_file "${place%:*}/openseat-network.conf" 0644 <<EOF
 $SETUP_MARK
 # The addresses of this host when it was printed. When they change, print
 # this step again with: openseat-hub containers setup --print --network-rules
-[Service]
+[${place##*:}]
 IPAddressDeny=$ADDRESS_DENY
 IPAddressAllow=$ADDRESS_ALLOW
 EOF
+  done
   systemctl daemon-reload
-  shown=$(systemctl show --property=IPAddressDeny --value "user@$(runtime_uid).service")
-  case " $shown " in
-    *" 169.254.0.0/16 "*) ;;
-    *) die "systemd did not take the address rules of $dir/openseat-network.conf; it shows: $shown" ;;
-  esac
-  say "step 5: the address rules deny link-local addresses and $ADDRESS_COUNT addresses of this host"
+  for place in "user@$uid.service" "user-$uid.slice"; do
+    shown=$(systemctl show --property=IPAddressDeny --value "$place")
+    for entry in $ADDRESS_DENY; do
+      case " $shown " in
+        *" $entry "*) ;;
+        *) die "systemd did not take the address rules for $place: $entry is missing; it shows: $shown" ;;
+      esac
+    done
+  done
+  say "step 5: the address rules deny link-local and metadata addresses and $ADDRESS_COUNT addresses of this host"
 }
 "#;
 
@@ -412,11 +480,16 @@ check_host() {
 # Step 1 (C70): a user of its own, in a group of its own, with a closed
 # home for Podman's storage and no login shell. Not in the Hub's group.
 step_user() {
-  local line uid gid home group_gid hub_uid
+  local line uid gid home group_gid hub_uid shell groups members others
   if ! getent group "$RUNTIME_GROUP" >/dev/null; then
     groupadd --system -- "$RUNTIME_GROUP"
   fi
   if ! getent passwd "$RUNTIME_USER" >/dev/null; then
+    # An old home holds Podman's storage owned by an earlier user's ids,
+    # which may now be another user's.
+    if [ -e "$RUNTIME_HOME" ] || [ -L "$RUNTIME_HOME" ]; then
+      die "$RUNTIME_HOME exists, but there is no user $RUNTIME_USER: it is the home of an earlier runtime user. Remove it (rm -rf --one-file-system $RUNTIME_HOME) or move it away, then run this script again"
+    fi
     useradd --system --gid "$RUNTIME_GROUP" --home-dir "$RUNTIME_HOME" --create-home \
       --shell /usr/sbin/nologin -- "$RUNTIME_USER"
   fi
@@ -424,17 +497,133 @@ step_user() {
   uid=$(runtime_uid)
   gid=$(printf '%s\n' "$line" | cut -d: -f4)
   home=$(printf '%s\n' "$line" | cut -d: -f6)
+  shell=$(printf '%s\n' "$line" | cut -d: -f7)
   group_gid=$(getent group "$RUNTIME_GROUP" | cut -d: -f3)
   hub_uid=$(getent passwd "$HUB_USER" | cut -d: -f3)
   [ "$uid" != 0 ] || die "$RUNTIME_USER has the user id 0"
   [ "$uid" != "$hub_uid" ] || die "$RUNTIME_USER has the user id of $HUB_USER"
   [ "$gid" = "$group_gid" ] || die "the primary group of $RUNTIME_USER is not $RUNTIME_GROUP; change it, or choose another runtime user"
   [ "$home" = "$RUNTIME_HOME" ] || die "the home of $RUNTIME_USER is $home, not $RUNTIME_HOME; change it, or choose another runtime user"
-  if id -nG -- "$RUNTIME_USER" | tr ' ' '\n' | grep -qx -- "$HUB_GROUP"; then
+  case $shell in
+    /usr/sbin/nologin | /sbin/nologin | /usr/bin/false | /bin/false) ;;
+    *) die "$RUNTIME_USER has the login shell $shell; it must have none: usermod --shell /usr/sbin/nologin $RUNTIME_USER" ;;
+  esac
+  groups=$(id -nG -- "$RUNTIME_USER")
+  if printf '%s\n' "$groups" | tr ' ' '\n' | grep -qx -- "$HUB_GROUP"; then
     die "$RUNTIME_USER is a member of the group $HUB_GROUP; it must not be (C70): remove it with gpasswd -d $RUNTIME_USER $HUB_GROUP"
   fi
+  [ "$groups" = "$RUNTIME_GROUP" ] ||
+    die "$RUNTIME_USER is in the groups $groups; it must be in $RUNTIME_GROUP alone: remove each other with gpasswd -d $RUNTIME_USER GROUP"
+  members=$(getent group "$RUNTIME_GROUP" | cut -d: -f4)
+  [ -z "$members" ] ||
+    die "the group $RUNTIME_GROUP has the members $members; it must have none (they would enter the kind's directories): remove each with gpasswd -d USER $RUNTIME_GROUP"
+  others=$(getent passwd | awk -F: -v g="$group_gid" -v u="$RUNTIME_USER" '$4 == g && $1 != u { printf "%s ", $1 }')
+  [ -z "$others" ] ||
+    die "the users $others have $RUNTIME_GROUP as their primary group; no other user may"
   install -d -m 0700 -o "$RUNTIME_USER" -g "$RUNTIME_GROUP" -- "$RUNTIME_HOME"
   say "step 1: the user $RUNTIME_USER (id $uid) in the group $RUNTIME_GROUP, home $RUNTIME_HOME"
+}
+
+# deny_add FILE: the runtime user's name in FILE, after DENY_MARK, unless
+# FILE names it already. FILE is made when it is missing; its other lines,
+# owner and mode are kept.
+deny_add() {
+  local new="$1.openseat-new"
+  if [ -L "$1" ] || { [ -e "$1" ] && ! [ -f "$1" ]; }; then die "$1 is not a plain file"; fi
+  if [ -f "$1" ] && grep -qxF -- "$RUNTIME_USER" "$1"; then return 0; fi
+  rm -f -- "$new"
+  if [ -f "$1" ]; then cp -p -- "$1" "$new"; else install -m 0644 -o root -g root /dev/null "$new"; fi
+  if [ -s "$new" ] && [ -n "$(tail -c 1 -- "$new")" ]; then printf '\n' >>"$new"; fi
+  printf '%s\n%s\n' "$DENY_MARK" "$RUNTIME_USER" >>"$new"
+  mv -f -- "$new" "$1"
+}
+
+# Step 11 (C115(5)): no cron or at job of the runtime user. Such a job
+# runs outside its manager and its slice, without the address rules.
+step_jobs() {
+  local file
+  for file in /etc/cron.allow /etc/at.allow; do
+    if [ -f "$file" ] && grep -qxF -- "$RUNTIME_USER" "$file"; then
+      die "$file names $RUNTIME_USER; remove it there: its jobs would run without the address rules"
+    fi
+  done
+  if [ -e "/var/spool/cron/crontabs/$RUNTIME_USER" ]; then
+    die "$RUNTIME_USER has a crontab; remove it (crontab -r -u $RUNTIME_USER), then run this script again"
+  fi
+  deny_add /etc/cron.deny
+  deny_add /etc/at.deny
+  say "step 11: $RUNTIME_USER may use neither cron nor at (/etc/cron.deny, /etc/at.deny)"
+}
+
+# Whether this kernel's tmpfs takes user quotas: a small mount tried.
+tmpfs_has_quota() {
+  local probe rc=0
+  probe=$(mktemp -d)
+  mount -t tmpfs -o "size=1m,$RUN_ROOT_QUOTA" openseat-probe "$probe" 2>/dev/null || rc=$?
+  if [ "$rc" = 0 ]; then umount -- "$probe"; fi
+  rmdir -- "$probe"
+  return "$rc"
+}
+
+# Step 12 (C115(2)): a tmpfs of its own at the kind's runtime root, at
+# once and at every boot, before tmpfiles makes the directories in it:
+# what containers write there never fills the host's /run. It has a size
+# and an inode limit and, where the kernel's tmpfs has user quotas, a
+# default limit per user.
+step_run_root() {
+  local options quota=no got
+  options=$RUN_ROOT_OPTIONS
+  if tmpfs_has_quota; then
+    options="$options,$RUN_ROOT_QUOTA"
+    quota=yes
+  fi
+  write_file "/etc/systemd/system/$RUN_ROOT_UNIT" 0644 <<EOF
+$SETUP_MARK
+# The kind's runtime root (C115(2)): mounted before local-fs.target, and so
+# before systemd-tmpfiles-setup.service makes the directories in it.
+[Unit]
+Description=The runtime root of the podman kind of True Open Seat Hub
+DefaultDependencies=no
+Conflicts=umount.target
+Before=local-fs.target umount.target systemd-tmpfiles-setup.service
+
+[Mount]
+What=tmpfs
+Where=$RUN_ROOT
+Type=tmpfs
+Options=$options
+
+[Install]
+WantedBy=local-fs.target
+EOF
+  systemctl daemon-reload
+  if [ "$CHANGED" = 1 ] && mountpoint -q -- "$RUN_ROOT"; then
+    die "$RUN_ROOT is mounted, and its mount changed. Stop the Hub (no container of it may run), run systemctl restart '$RUN_ROOT_UNIT', then run this script again"
+  fi
+  systemctl enable --now -- "$RUN_ROOT_UNIT"
+  got=$(findmnt -n -o FSTYPE --mountpoint "$RUN_ROOT" | tail -n 1)
+  [ "$got" = tmpfs ] || die "$RUN_ROOT is not the set-up's tmpfs after $RUN_ROOT_UNIT started: '$got'"
+  if [ "$quota" = no ]; then
+    say "WARNING: this kernel's tmpfs has no user quotas (they came with Linux 6.6): only the total bound holds, and one space can use up the runtime root for the others (docs/podman.md)"
+  fi
+  say "step 12: a tmpfs of its own at $RUN_ROOT ($options)"
+}
+
+# The set-up's socket directory is new, or the one this set-up made
+# (C115(3)): tmpfiles would give any directory it names to the runtime
+# user.
+check_socket_dir() {
+  local installed got
+  installed=$(installed_socket_dir)
+  if [ -n "$installed" ] && [ "$installed" != "$SOCKET_DIR" ]; then
+    die "the set-up made $installed for the socket, and this script names $SOCKET_DIR. Run the undo printed with the earlier configuration first, or name that socket again"
+  fi
+  if [ -e "$SOCKET_DIR" ] || [ -L "$SOCKET_DIR" ]; then
+    [ "$installed" = "$SOCKET_DIR" ] ||
+      die "$SOCKET_DIR exists, and this set-up did not make it; name another socket directory"
+    got=$(stat -c '%F %U' -- "$SOCKET_DIR")
+    [ "$got" = "directory $RUNTIME_USER" ] || die "$SOCKET_DIR is a $got, not a directory of $RUNTIME_USER"
+  fi
 }
 
 # choose_subids SUBUID SUBGID IDS UID: the runtime user's subordinate
@@ -631,13 +820,16 @@ write_runtime_file() {
   ' sh "$RUNTIME_HOME/$1" "$2" "$SETUP_MARK" || die "could not write $RUNTIME_HOME/$1/$2 as $RUNTIME_USER"
 }
 
-# Step 9 (C112, C113): the one configuration file Podman reads, root's,
-# and a drop-in for the runtime user's podman.service that names it in
-# CONTAINERS_CONF. With it set, Podman reads no other system or user
-# containers.conf (containers.conf(5)), so nothing there can add volumes,
-# devices, limits, annotations or sysctls to a container, or switch a
-# layer off. The file holds what the API cannot set, and the one value of
-# the distribution's own file, which it would otherwise lose.
+# Step 9 (C112, C113, C115(4)): the one configuration file Podman reads,
+# root's, and a drop-in for the runtime user's podman.service that names
+# it in CONTAINERS_CONF and starts the service with an empty mounts file.
+# With CONTAINERS_CONF set, Podman reads no other system or user
+# containers.conf (containers.conf(5)). The file empties the hook
+# directories, switches the proxy variables off, keeps the one value of
+# the distribution's own file, and gives every container an annotation
+# that 4.3-F reads back. This guards against configuration from the host,
+# its packages, the operator or an accident; not against the runtime user
+# itself, which owns every container already (docs/podman.md).
 step_containers_conf() {
   write_file "$CONTAINERS_CONF" 0644 <<EOF
 $SETUP_MARK
@@ -645,6 +837,8 @@ $SETUP_MARK
 # Add nothing here: what is set here applies to every container of the
 # Hub (docs/podman.md).
 [containers]
+# Read back by the Hub from a probe container: this file was read.
+annotations = ["$CONF_CANARY_KEY=$CONF_CANARY_VALUE"]
 # No base file for /etc/hosts: nothing of the host's /etc/hosts is copied
 # into a container.
 base_hosts_file = "none"
@@ -652,63 +846,98 @@ base_hosts_file = "none"
 default_sysctls = [
   "net.ipv4.ping_group_range=0 0",
 ]
+# No proxy variable of the service's environment reaches a container.
+http_proxy = false
+
+[engine]
+# No OCI hook of the host: rootless Podman runs none when this is empty.
+hooks_dir = []
 EOF
+  CONF_CHANGED=$CHANGED
+  write_file "$MOUNTS_FILE" 0644 </dev/null
+  [ "$CHANGED" = 0 ] || CONF_CHANGED=1
   write_runtime_file .config/systemd/user/podman.service.d openseat.conf <<EOF
 $SETUP_MARK
-# Podman reads $CONTAINERS_CONF and no other containers.conf (C113).
+# Podman reads $CONTAINERS_CONF and no other containers.conf, and adds no
+# mount of a mounts.conf (C113, C115(4)).
 [Service]
 Environment=CONTAINERS_CONF=$CONTAINERS_CONF
+ExecStart=
+ExecStart=$PODMAN_SERVICE
 EOF
   user_manager daemon-reload
   check_containers_conf
-  say "step 9: Podman reads $CONTAINERS_CONF alone"
+  say "step 9: Podman reads $CONTAINERS_CONF alone, with the mounts file $MOUNTS_FILE"
 }
 
-# conf_value NAME: the value the runtime user's podman.service gives NAME,
-# the last one when several set it; empty when none does.
-conf_value() {
-  user_manager show --property=Environment --value podman.service |
-    tr ' ' '\n' | sed -n "s/^$1=//p" | tail -n 1
-}
-
-# The check of C113: the file is root's and nobody else can change it,
-# podman.service names it, and nothing adds another file.
-check_containers_conf() {
-  local got dir mode files
-  [ -f "$CONTAINERS_CONF" ] && ! [ -L "$CONTAINERS_CONF" ] ||
-    die "$CONTAINERS_CONF is not a plain file"
-  got=$(stat -c '%U %G %a' -- "$CONTAINERS_CONF")
-  [ "$got" = "root root 644" ] ||
-    die "$CONTAINERS_CONF is $got, not root root 644: only root may change it"
-  dir=$(dirname "$CONTAINERS_CONF")
+# root_file PATH: PATH is a plain file of root's, mode 0644, in a
+# directory only root can write.
+root_file() {
+  local got dir mode
+  [ -f "$1" ] && ! [ -L "$1" ] || die "$1 is not a plain file"
+  got=$(stat -c '%U %G %a' -- "$1")
+  [ "$got" = "root root 644" ] || die "$1 is $got, not root root 644: only root may change it"
+  dir=$(dirname "$1")
   got=$(stat -c '%U %a' -- "$dir")
   mode=${got#* }
   case $mode in '' | *[!0-7]*) die "cannot read the mode of $dir: $got" ;; esac
   [ "${got%% *}" = root ] && [ $((8#$mode & 8#022)) = 0 ] ||
     die "$dir is $got: it must be root's and writable by root alone"
-  got=$(conf_value CONTAINERS_CONF)
-  [ "$got" = "$CONTAINERS_CONF" ] ||
-    die "podman.service of $RUNTIME_USER sets CONTAINERS_CONF to '$got', not $CONTAINERS_CONF; remove the drop-in that changes it (systemctl --user -M $RUNTIME_USER@ cat podman.service)"
-  [ -z "$(conf_value CONTAINERS_CONF_OVERRIDE)" ] ||
-    die "podman.service of $RUNTIME_USER sets CONTAINERS_CONF_OVERRIDE, which adds a file to $CONTAINERS_CONF; remove it"
-  if user_manager show-environment | grep -q '^CONTAINERS_CONF_OVERRIDE='; then
-    die "the manager of $RUNTIME_USER has CONTAINERS_CONF_OVERRIDE in its environment, which adds a file to $CONTAINERS_CONF; remove it (systemctl --user -M $RUNTIME_USER@ unset-environment CONTAINERS_CONF_OVERRIDE) and where it is set"
+}
+
+# The check of C113 and C115(4): the two files are root's and nobody else
+# can change them; podman.service sets CONTAINERS_CONF to the file and
+# nothing else of its own, starts Podman as the set-up wrote it, and
+# reads no environment file; the manager's environment holds no variable
+# of Podman's configuration. `systemctl show` prints a unit's variables
+# separated by spaces: each one is read as a whole, and anything that
+# cannot be read so is refused.
+check_containers_conf() {
+  local env tokens token conf=0 files exec
+  root_file "$CONTAINERS_CONF"
+  root_file "$MOUNTS_FILE"
+  ! [ -s "$MOUNTS_FILE" ] || die "$MOUNTS_FILE is not empty: every line of it would be a mount in every container"
+  env=$(user_manager show --property=Environment --value podman.service)
+  case $env in
+    *[\"\'\\]*) die "podman.service of $RUNTIME_USER sets variables that cannot be read unambiguously: $env" ;;
+  esac
+  read -r -a tokens <<<"$env"
+  for token in ${tokens[@]+"${tokens[@]}"}; do
+    case $token in
+      "CONTAINERS_CONF=$CONTAINERS_CONF") conf=$((conf + 1)) ;;
+      # The package's; the set-up's ExecStart does not use it.
+      LOGGING=*) ;;
+      *) die "podman.service of $RUNTIME_USER sets ${token%%=*}; the set-up allows CONTAINERS_CONF=$CONTAINERS_CONF alone: remove the drop-in that sets it (systemctl --user -M $RUNTIME_USER@ cat podman.service)" ;;
+    esac
+  done
+  [ "$conf" = 1 ] ||
+    die "podman.service of $RUNTIME_USER sets CONTAINERS_CONF=$CONTAINERS_CONF $conf times, not once"
+  if user_manager show-environment | grep -q '^CONTAINERS_'; then
+    die "the manager of $RUNTIME_USER has a CONTAINERS_ variable in its environment, which changes what Podman reads; remove it (systemctl --user -M $RUNTIME_USER@ unset-environment NAME) and where it is set"
   fi
   files=$(user_manager show --property=EnvironmentFiles --value podman.service)
   [ -z "$files" ] ||
     die "podman.service of $RUNTIME_USER reads an environment file ($files), which may set CONTAINERS_CONF; remove that drop-in"
+  exec=$(user_manager show --property=ExecStart --value podman.service)
+  [ "$(printf '%s\n' "$exec" | grep -o 'path=' | wc -l)" = 1 ] &&
+    case $exec in *"argv[]=$PODMAN_SERVICE ;"*) true ;; *) false ;; esac ||
+    die "podman.service of $RUNTIME_USER does not start $PODMAN_SERVICE alone; it shows: $exec"
 }
 
-# The API service that runs, if one does, was started with the file of
-# step 9; one started before it is stopped. Stopping the API service stops
-# no container (O4), and the socket starts it again.
+# The API service that runs, if one does, was started as step 9 says,
+# with its file as it is now; one started otherwise is stopped. Stopping
+# the API service stops no container (O4), and the socket starts it
+# again.
 check_running_service() {
-  local pid
+  local pid envs argv
   pid=$(user_manager show --property=MainPID --value podman.service)
   case $pid in '' | 0) return 0 ;; *[!0-9]*) die "cannot read the process of podman.service: $pid" ;; esac
-  if ! tr '\0' '\n' <"/proc/$pid/environ" | grep -qxF -- "CONTAINERS_CONF=$CONTAINERS_CONF"; then
+  envs=$(tr '\0' '\n' <"/proc/$pid/environ" | grep '^CONTAINERS_' || true)
+  argv=$(tr '\0' ' ' <"/proc/$pid/cmdline")
+  if [ "$CONF_CHANGED" = 1 ] || [ "$envs" != "CONTAINERS_CONF=$CONTAINERS_CONF" ] ||
+    [ "$argv" != "$PODMAN_SERVICE " ]; then
     user_manager stop podman.service
-    say "stopped podman.service of $RUNTIME_USER, which ran without $CONTAINERS_CONF"
+    say "stopped podman.service of $RUNTIME_USER, which ran without the configuration of step 9 as it is now"
   fi
 }
 
@@ -753,9 +982,11 @@ main() {
   need_root
   check_host
   step_user
+  step_jobs
   step_subids
   step_delegate
   step_network
+  step_run_root
   step_trees
   step_linger
   step_environment
@@ -783,6 +1014,11 @@ pub fn setup_script(
         ("HELPER_LAST", helper_uids.1.to_string()),
         ("SUBID_FLOOR", SUBID_FLOOR.to_string()),
         ("SUBID_COUNT", SUBID_COUNT.to_string()),
+        ("RUN_ROOT_OPTIONS", run_root_options()),
+        ("RUN_ROOT_QUOTA", run_root_quota()),
+        ("CONF_CANARY_KEY", CONF_CANARY_KEY.to_owned()),
+        ("CONF_CANARY_VALUE", CONF_CANARY_VALUE.to_owned()),
+        ("PODMAN_SERVICE", podman_service()),
         (
             "ACCEPT_VERSION",
             s.accept_version.clone().unwrap_or_default(),
@@ -792,8 +1028,9 @@ pub fn setup_script(
     let mut out = header(
         "The host set-up",
         "# It makes the user that runs Podman, its subordinate ids, its manager\n\
-         # and the drop-ins of that manager, the kind's directories and the\n\
-         # runtime's API socket. It changes nothing the package installed.\n\
+         # and the drop-ins of that manager and its slice, the kind's runtime\n\
+         # root and directories, Podman's configuration and the runtime's API\n\
+         # socket. It changes nothing the package installed.\n\
          # The undo: openseat-hub containers setup --print --undo\n",
         &vars,
     );
@@ -803,6 +1040,13 @@ pub fn setup_script(
     out.push_str(&trees_step(s));
     out.push_str(SETUP_MAIN);
     Ok(out)
+}
+
+/// How the runtime user's `podman.service` starts Podman (C115(4)): the
+/// package's command, with its log level written out (the drop-in ignores
+/// the package's `LOGGING`) and the set-up's empty mounts file.
+fn podman_service() -> String {
+    format!("/usr/bin/podman --log-level=info --default-mounts-file={MOUNTS_FILE} system service")
 }
 
 /// Step 7: the set-up's own `tmpfiles.d` file, with exactly the lines of
@@ -834,7 +1078,7 @@ fn trees_step(s: &Settings) -> String {
         "\n# Step 7 (C70, C88, C89): the kind's directories and the socket's,\n\
          # from a tmpfiles.d file of the set-up's own, at once and at every\n\
          # boot. No path of the package is in it.\n\
-         step_trees() {{\n  write_file \"$TMPFILES_FILE\" 0644 <<'EOF'\n{SETUP_MARK}\n\
+         step_trees() {{\n  check_socket_dir\n  write_file \"$TMPFILES_FILE\" 0644 <<'EOF'\n{SETUP_MARK}\n\
          # Type Path Mode User Group Age\n{lines}EOF\n\
          \x20 systemd-tmpfiles --create -- \"$TMPFILES_FILE\"\n{checks}\
          \x20 say \"step 7: the kind's directories, from $TMPFILES_FILE\"\n}}\n"
@@ -852,7 +1096,9 @@ remove_file() {
 
 remove_tree() {
   case $1 in
-    "$DATA_ROOT" | "$RUN_ROOT" | "$SOCKET_DIR") ;;
+    "$DATA_ROOT" | "$RUN_ROOT") ;;
+    /run/openseat-*/*) die "will not remove $1: it is not a directory of the set-up" ;;
+    /run/openseat-?*) ;;
     *) die "will not remove $1: it is not a directory of the set-up" ;;
   esac
   if [ -e "$1" ] || [ -L "$1" ]; then
@@ -866,6 +1112,19 @@ remove_empty_dir() {
   if [ -d "$1" ] && ! [ -L "$1" ]; then
     rmdir -- "$1" 2>/dev/null && say "removed $1" ||
       say "left $1: it holds files the set-up did not write"
+  fi
+}
+
+# The socket's directory the set-up made, only when it is a directory of
+# the runtime user (C115(3)).
+remove_socket_dir() {
+  local got
+  [ -e "$1" ] || [ -L "$1" ] || return 0
+  got=$(stat -c '%F %U' -- "$1")
+  if [ "$got" = "directory $RUNTIME_USER" ]; then
+    remove_tree "$1"
+  else
+    say "left $1: it is a $got, not a directory of $RUNTIME_USER"
   fi
 }
 
@@ -886,6 +1145,22 @@ remove_runtime_file() {
   ' sh "$RUNTIME_HOME/$1" "$2" "$SETUP_MARK" </dev/null || die "could not remove $RUNTIME_HOME/$1/$2 as $RUNTIME_USER"
 }
 
+# remove_runtime_link DIR NAME: the link `enable` made, as the runtime
+# user, when it leads to podman.socket; then DIR when it is empty. With
+# it gone, lingering turned on again later does not start the socket.
+remove_runtime_link() {
+  as_runtime /bin/sh -c '
+    set -eu
+    if [ -L "$1/$2" ]; then
+      case $(readlink -- "$1/$2") in
+        */podman.socket) rm -f -- "$1/$2"; echo "openseat podman set-up: removed $1/$2" ;;
+        *) echo "openseat podman set-up: left $1/$2: it does not lead to podman.socket" ;;
+      esac
+    fi
+    if [ -d "$1" ] && ! [ -L "$1" ]; then rmdir -- "$1" 2>/dev/null || true; fi
+  ' sh "$RUNTIME_HOME/$1" "$2" </dev/null || die "could not remove $RUNTIME_HOME/$1/$2 as $RUNTIME_USER"
+}
+
 # The Hub's containers: those with its label.
 remove_containers() {
   local ids id
@@ -901,10 +1176,52 @@ remove_containers() {
   fi
 }
 
+# Every process of the runtime user ended before its trees go: its
+# manager, its sessions, and anything else that runs as it (containers
+# without the label, conmon, a FUSE server).
+stop_runtime_user() {
+  local procs=
+  systemctl stop "user@$1.service"
+  loginctl terminate-user -- "$RUNTIME_USER" 2>/dev/null || true
+  for _ in $(seq 1 30); do
+    procs=$(pgrep -u "$1" | tr '\n' ' ' || true)
+    [ -n "$procs" ] || { say "no process of $RUNTIME_USER runs"; return 0; }
+    sleep 1
+  done
+  die "processes of $RUNTIME_USER still run ($procs); end them (loginctl terminate-user $RUNTIME_USER, or kill them), then run this script again"
+}
+
+# deny_remove FILE: the two lines deny_add wrote, and no other.
+deny_remove() {
+  local new="$1.openseat-new"
+  if ! [ -f "$1" ] || [ -L "$1" ]; then return 0; fi
+  grep -qxF -- "$DENY_MARK" "$1" || return 0
+  rm -f -- "$new"
+  cp -p -- "$1" "$new"
+  awk -v mark="$DENY_MARK" -v user="$RUNTIME_USER" '
+    skip { skip = 0; if ($0 == user) next }
+    $0 == mark { skip = 1; next }
+    { print }' "$1" >"$new"
+  mv -f -- "$new" "$1"
+  say "removed $RUNTIME_USER from $1"
+}
+
+# The runtime root unmounted, and its unit off, before the tree goes.
+unmount_run_root() {
+  if systemctl cat -- "$RUN_ROOT_UNIT" >/dev/null 2>&1; then
+    systemctl disable --now -- "$RUN_ROOT_UNIT" || die "could not stop $RUN_ROOT_UNIT"
+  fi
+  if mountpoint -q -- "$RUN_ROOT"; then
+    die "$RUN_ROOT is still a mount point; unmount it (umount $RUN_ROOT), then run this script again"
+  fi
+}
+
 main() {
-  local uid dir ranges
+  local uid dir ranges socket_dir
   need_root
   uid=$(runtime_uid)
+  # Before its tmpfiles file goes: the directory this set-up made.
+  socket_dir=$(installed_socket_dir)
   if [ -n "$uid" ]; then
     if systemctl is-active --quiet "user@$uid.service"; then
       remove_containers
@@ -916,28 +1233,42 @@ main() {
     fi
     loginctl disable-linger -- "$RUNTIME_USER"
     say "lingering is off for $RUNTIME_USER"
+    stop_runtime_user "$uid"
+    remove_runtime_link .config/systemd/user/sockets.target.wants podman.socket
     remove_runtime_file .config/systemd/user/podman.socket.d openseat.conf
     remove_runtime_file .config/systemd/user/podman.service.d openseat.conf
   else
     say "there is no user $RUNTIME_USER"
   fi
+  deny_remove /etc/cron.deny
+  deny_remove /etc/at.deny
+  unmount_run_root
   remove_tree "$DATA_ROOT"
   remove_tree "$RUN_ROOT"
-  remove_tree "$SOCKET_DIR"
+  if [ -n "$socket_dir" ]; then
+    remove_socket_dir "$socket_dir"
+  else
+    say "no socket directory of the set-up is recorded in $TMPFILES_FILE"
+  fi
   remove_file "$TMPFILES_FILE"
+  remove_file "/etc/systemd/system/$RUN_ROOT_UNIT"
   if [ -n "$uid" ]; then
     dir=$(dropin_dir)
     remove_file "$dir/openseat.conf"
     remove_file "$dir/openseat-network.conf"
     remove_empty_dir "$dir"
+    dir=$(slice_dropin_dir)
+    remove_file "$dir/openseat-network.conf"
+    remove_empty_dir "$dir"
   fi
   remove_file "$CONTAINERS_CONF"
+  remove_file "$MOUNTS_FILE"
   remove_file "$SETUP_FILE"
   systemctl daemon-reload
   if [ -n "$uid" ]; then
     ranges=$(awk -F: -v u="$RUNTIME_USER" -v i="$uid" '$1 == u || $1 == i { printf "%s %s-%.0f; ", FILENAME, $2, $2 + $3 - 1 }' \
       "$(subid_file /etc/subuid)" "$(subid_file /etc/subgid)")
-    say "left for you: the user $RUNTIME_USER (id $uid), the group $RUNTIME_GROUP, the home $RUNTIME_HOME with Podman's storage, and the subordinate ids (${ranges:-none}). Files may still be owned by them. To remove them: userdel --remove $RUNTIME_USER, then groupdel $RUNTIME_GROUP if it is left, then check /etc/subuid and /etc/subgid"
+    say "left for you: the user $RUNTIME_USER (id $uid), the group $RUNTIME_GROUP, the home $RUNTIME_HOME with Podman's storage, and the subordinate ids (${ranges:-none}). Files may still be owned by them. To remove them: userdel --remove $RUNTIME_USER, then groupdel $RUNTIME_GROUP if it is left, then check /etc/subuid and /etc/subgid. Remove the home with the user: a new set-up refuses an old one"
   fi
   say "done"
 }
@@ -1016,11 +1347,17 @@ pub fn recover_script(runtime_user: &str, uid: u32) -> Result<String, String> {
 // The host.
 
 /// The user id of `user` in the text of `/etc/passwd`.
+/// Digits only: `u32::from_str` would also take a leading `+`.
 pub fn uid_in_passwd(passwd: &str, user: &str) -> Option<u32> {
     passwd.lines().find_map(|line| {
         let mut fields = line.split(':');
         (fields.next() == Some(user))
-            .then(|| fields.nth(1).and_then(|uid| uid.parse().ok()))
+            .then(|| {
+                fields
+                    .nth(1)
+                    .filter(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|uid| uid.parse().ok())
+            })
             .flatten()
     })
 }
@@ -1060,11 +1397,40 @@ pub fn parse_if_inet6(text: &str) -> BTreeSet<Ipv6Addr> {
 
 /// Every address of this host's network namespace, IPv4 then IPv6.
 pub fn host_addresses() -> Result<Vec<IpAddr>, String> {
-    let v4 = std::fs::read_to_string("/proc/net/fib_trie")
-        .map_err(|e| format!("cannot read the host's addresses from /proc/net/fib_trie: {e}"))?;
-    // No such file: IPv6 is off.
-    let v6 = std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
-    let mut all: Vec<IpAddr> = parse_fib_trie(&v4).into_iter().map(IpAddr::V4).collect();
+    let v4 = std::fs::read_to_string("/proc/net/fib_trie");
+    let v6 = std::fs::read_to_string("/proc/net/if_inet6");
+    addresses_from(v4, v6)
+}
+
+/// The host's addresses from the two files as read. Anything but a
+/// missing `if_inet6` (IPv6 off) is a refusal, and so is a `fib_trie`
+/// without 127.0.0.1: a format the parser does not know, or another
+/// network namespace, would otherwise give rules that deny nothing.
+pub fn addresses_from(
+    v4: std::io::Result<String>,
+    v6: std::io::Result<String>,
+) -> Result<Vec<IpAddr>, String> {
+    let v4 =
+        v4.map_err(|e| format!("cannot read the host's addresses from /proc/net/fib_trie: {e}"))?;
+    let v6 = match v6 {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(format!(
+                "cannot read the host's IPv6 addresses from /proc/net/if_inet6: {e}"
+            ));
+        }
+    };
+    let v4 = parse_fib_trie(&v4);
+    if !v4.contains(&Ipv4Addr::LOCALHOST) {
+        return Err(
+            "/proc/net/fib_trie does not list 127.0.0.1: its format is not one this Hub \
+             reads, or this is not the host's network namespace; print the script on the \
+             host itself"
+                .to_owned(),
+        );
+    }
+    let mut all: Vec<IpAddr> = v4.into_iter().map(IpAddr::V4).collect();
     all.extend(parse_if_inet6(&v6).into_iter().map(IpAddr::V6));
     Ok(all)
 }
@@ -1104,9 +1470,45 @@ fn check_apart(s: &Settings, config: &HubConfig) -> Result<(), String> {
         s.socket_dir(),
         Path::new(RUNTIME_HOME),
     ];
+    paths_apart(&hub, &kind)
+}
+
+/// A path as the kernel resolves it: `..` refused, links followed as far
+/// as the path exists, the rest added as written.
+fn resolved(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "{} is not an absolute path without `..`",
+            path.display()
+        ));
+    }
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = existing.canonicalize() {
+            return Ok(rest.iter().rev().fold(real, |p, name| p.join(name)));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                existing = parent;
+            }
+            _ => return Ok(path.to_path_buf()),
+        }
+    }
+}
+
+/// No path of `hub` is inside a path of `kind` or holds one, as written
+/// and as resolved.
+fn paths_apart(hub: &[&Path], kind: &[&Path]) -> Result<(), String> {
     for h in hub {
         for k in kind {
-            if h.starts_with(k) || k.starts_with(h) {
+            let (rh, rk) = (resolved(h)?, resolved(k)?);
+            if h.starts_with(k) || k.starts_with(h) || rh.starts_with(&rk) || rk.starts_with(&rh) {
                 return Err(format!(
                     "the Hub's directory {} and the podman kind's {} are inside one another; \
                      move the Hub's (server.data_dir, server.keys_dir) elsewhere",

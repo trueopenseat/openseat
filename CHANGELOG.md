@@ -3926,3 +3926,54 @@ container is started yet, and a `podman` entry is still refused.
   piece 4.3-D; until then the scripts use the defaults), the client's
   use of these constants in place of its own (4.3-F), and every check
   the Hub makes of the set-up (4.3-F).
+
+### Stage 4, piece 4.3-E: changed after its review
+
+- The socket's directory (C115(3)): its name must start with `openseat-`
+  and it must lie directly under `/run`; the set-up refuses one that
+  exists unless its own `tmpfiles.d` file names it. The undo takes the
+  directory from that file and removes it only when the runtime user
+  owns it. `/run/dbus`, `/run/lock`, `/run/sshd` and the like are
+  refused.
+- Podman's configuration (C113): `containers.conf` sets `hooks_dir = []`
+  and `http_proxy = false` and an annotation `io.openseat.containers-conf`
+  with the set-up's version. `default_mounts_file` cannot be set in that
+  file, so the service's drop-in replaces `ExecStart` and passes
+  `--default-mounts-file` naming an empty file of root's,
+  `/etc/openseat/podman-mounts.conf`. The check of the service reads
+  `systemctl show` without splitting on spaces, checks `ExecStart`, the
+  manager's `CONTAINERS_` variables and the running process's
+  environment and command, and stops a service that runs otherwise or
+  ran before the file changed.
+- The address rules also deny `fd00:ec2::254` and `100.100.100.200`, and
+  apply to the runtime user's slice `user-<uid>.slice` as well as to its
+  manager; every entry is checked on both. The runtime user is added to
+  `/etc/cron.deny` and `/etc/at.deny` (step 11); the undo removes exactly
+  its own lines.
+- `/var/lib/openseat-podman/transfer` is 3730 (sticky). The security
+  review record says what piece 4.3-M must do there.
+- The kind's runtime root `/run/openseat-ctr` is a tmpfs of its own
+  (C115(2), step 12): a mount unit the set-up writes and enables, before
+  `systemd-tmpfiles-setup.service`; 512 MiB and 1,048,576 inodes, and
+  where the kernel's tmpfs has user quotas 64 MiB and 163,840 inodes per
+  user. Without quotas the set-up warns. The undo stops, disables and
+  removes it.
+- Lows: messages and the runtime user's output reach root's terminal
+  without control characters; an unreadable `if_inet6` or a `fib_trie`
+  without loopback is refused; the undo stops the runtime user's manager
+  and waits for its processes before it removes the trees; the runtime
+  user is refused with any group besides its own, a login shell, or over
+  an old home; the check that the kind's paths are apart from the Hub's
+  compares canonical paths; `scripts/seccomp.sh` keeps x86_64 and
+  aarch64 only, pins the packaged filter's SHA-256 in
+  `verify-release.sh`, and `--check` refuses another architecture.
+- `docs/podman.md`: the new steps and order, whom C113 guards against,
+  that members of `openseat` can use Podman's API, the runtime root's
+  limits and their arithmetic, rotating addresses as a limit, and what
+  the address rules do not cover.
+- New in `openseat-types` for later pieces: `MOUNTS_FILE`,
+  `CONF_CANARY_KEY`, `CONF_CANARY_VALUE`, `METADATA_ADDRESSES`,
+  `RUN_ROOT_UNIT` and the runtime root's limits, `check_run_root_mount`
+  and `uncovered_addresses`.
+- `research.yml` runs `tests/research/podman-step0b.sh` with all its
+  sections, with a timeout of 120 minutes.
