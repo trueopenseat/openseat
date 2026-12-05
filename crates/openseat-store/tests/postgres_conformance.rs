@@ -1279,9 +1279,24 @@ async fn call(store: &PgStore, method: &str) {
 // held at a point; with its guard the second waits, without it the
 // anomaly the guard prevents appears.
 
+tokio::task_local! {
+    /// The role of the store a race runs on: its waits are watched.
+    static RACE_ROLE: String;
+}
+
+/// Whether a connection of `role` waits for a lock.
+const WAITS_FOR_A_LOCK: &str = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+    WHERE usename = $1 AND wait_event_type = 'Lock')";
+
+/// How long a race may take before the test fails: long, since nothing is
+/// decided by it.
+const RACE_LIMIT: Duration = Duration::from_secs(120);
+
 /// Runs `first` until it is held at `point`, then `second` beside it.
-/// Returns both answers, and whether `second` was still waiting 300 ms
-/// after it started.
+/// Returns both answers, and whether `second` waited for a lock while
+/// `first` was held: the server says so (`pg_stat_activity`), not a
+/// clock. A `second` that neither finishes nor waits for a lock within
+/// `RACE_LIMIT` fails the test.
 async fn race<A, B>(
     store: &PgStore,
     method: &'static str,
@@ -1293,17 +1308,38 @@ where
     A: Send + 'static,
     B: Send + 'static,
 {
+    let role = RACE_ROLE
+        .try_with(Clone::clone)
+        .expect("a race runs inside `both_ways`");
+    let mut watcher = admin(server().expect("a server"), DATABASE).await;
     let mut pause = store.pause(method, point);
     let first = tokio::spawn(first);
     pause.reached().await;
-    let mut second = tokio::spawn(second);
-    let early = tokio::time::timeout(Duration::from_millis(300), &mut second).await;
+    let second = tokio::spawn(second);
+    let started = std::time::Instant::now();
+    let waited = loop {
+        if second.is_finished() {
+            break false;
+        }
+        let waits: bool = sqlx::query_scalar(WAITS_FOR_A_LOCK)
+            .bind(&role)
+            .fetch_one(&mut watcher)
+            .await
+            .unwrap();
+        if waits {
+            break true;
+        }
+        assert!(
+            started.elapsed() < RACE_LIMIT,
+            "`{method}`: the second neither finished nor waited for a lock"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
     pause.release();
     let first = first.await.unwrap();
-    match early {
-        Ok(second) => (first, second.unwrap(), false),
-        Err(_) => (first, second.await.unwrap(), true),
-    }
+    let second = second.await.unwrap();
+    let _ = watcher.close().await;
+    (first, second, waited)
 }
 
 /// Both ways: with the guard, and with it taken out.
@@ -1313,8 +1349,11 @@ where
     Fut: Future<Output = ()>,
 {
     for guarded in [true, false] {
-        let Some(store) = fresh().await else { return };
-        test(store, guarded).await;
+        let Some(case) = case().await else { return };
+        let store = case.open().await;
+        RACE_ROLE
+            .scope(case.role.clone(), test(store, guarded))
+            .await;
     }
 }
 
