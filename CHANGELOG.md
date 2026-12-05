@@ -2778,7 +2778,9 @@ Connecting to an instance without following links (C74).
 - Protections are required per backend: a space's deployment and its
   runs are refused when its own backend lacks a protection that backend
   requires, never because another backend lacks one. The refusal's
-  detail names the backend in a new field `backend`. A deployment that
+  detail names the backend in a new field `backend`. A rebuild checks
+  the backend of each space it names, or every backend when it rebuilds
+  all spaces. A deployment that
   reaches the deployer on such a backend fails in the Restore phase,
   before an environment is built, where it failed in the Start phase.
 - At start, each backend's instances are adopted on it. A backend that
