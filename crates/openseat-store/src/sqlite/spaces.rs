@@ -140,6 +140,10 @@ pub(super) async fn check_active_version(
 
 impl SpaceRepo for SqliteStore {
     async fn insert_space(&self, space: &Space) -> StoreResult<()> {
+        // A version refers to its space, so none can be stored before it.
+        if space.active_version_id.is_some() {
+            return Err(StoreError::NotFound);
+        }
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let stored: Option<i64> = sqlx::query_scalar("SELECT revision FROM spaces WHERE id = ?")
             .bind(space.id.to_string())

@@ -3260,7 +3260,7 @@ pub async fn user_numbers_token_forms_and_sign_in_times<S: Store>(store: &S) {
 
 /// A version deleted first is refused by every write that would make it
 /// active, and so is a version of another space; the space keeps the
-/// version it had.
+/// version it had. A space is never inserted with an active version.
 pub async fn a_deleted_version_is_never_made_active<S: Store>(store: &S) {
     use super::runs::job_plan;
     let ada = user("ada");
@@ -3319,4 +3319,18 @@ pub async fn a_deleted_version_is_never_made_active<S: Store>(store: &S) {
     titled.title = Some("Report".to_owned());
     let titled = store.update_space(&titled).await.unwrap();
     assert_eq!(titled.active_version_id, Some(kept.id));
+
+    // A space inserted with an active version is refused: no version of
+    // it can be stored yet, and one of another space is not its own.
+    for target in [kept.id, foreign.id, gone.id] {
+        let mut born = space("born", &ada);
+        born.active_version_id = Some(target);
+        assert_eq!(
+            store.insert_space(&born).await,
+            Err(StoreError::NotFound),
+            "insert_space"
+        );
+        assert_eq!(store.space(born.id).await.unwrap(), None);
+        assert_eq!(store.space_by_name("born").await.unwrap(), None);
+    }
 }

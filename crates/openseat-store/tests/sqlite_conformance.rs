@@ -1431,8 +1431,15 @@ async fn the_schema_is_described_and_compared() {
     let path = dir.path().join("hub.db");
     let store = SqliteStore::open(&path, NOW).await.unwrap();
     let schema = store.schema().await.unwrap();
-    // The tables of the seventeen migrations and their record.
-    assert_eq!(schema.tables.len(), 48, "{:?}", schema.tables.keys());
+    // The tables of the seventeen migrations and their record. A
+    // migration that adds or drops a table changes this number: set it to
+    // the new count, and describe the new table below if it holds a flag.
+    assert_eq!(
+        schema.tables.len(),
+        48,
+        "the number of tables changed; update it here after a migration: {:?}",
+        schema.tables.keys()
+    );
     let users = &schema.tables["users"];
     assert_eq!(users.primary_key, ["id"]);
     let name = users.columns.iter().find(|c| c.name == "name").unwrap();
@@ -1461,8 +1468,27 @@ async fn the_schema_is_described_and_compared() {
     let primary = &schema.tables["addresses"].indexes["addresses_one_primary"];
     assert_eq!(primary.predicate.as_deref(), Some("is_primary = 1"));
     assert!(primary.unique);
-    assert_eq!(schema.tables["saml_requests"].checks, ["fresh IN (0, 1)"]);
-    assert_eq!(schema.tables["device_codes"].checks, ["fresh IN (0, 1)"]);
+    // A flag's own CHECK is part of its kind; other CHECKs are read.
+    assert_eq!(schema.tables["saml_requests"].checks, Vec::<String>::new());
+    assert_eq!(schema.tables["device_codes"].checks, Vec::<String>::new());
+    assert_eq!(schema.tables["external_ids"].checks, ["only = 1"]);
+    assert_eq!(
+        schema.tables["content_sessions"].checks,
+        ["(space_id IS NULL) = (address_id IS NULL)"]
+    );
+    // Defaults, as SQLite writes them.
+    let default = |table: &str, column: &str| {
+        schema.tables[table]
+            .columns
+            .iter()
+            .find(|c| c.name == column)
+            .unwrap()
+            .default
+            .clone()
+    };
+    assert_eq!(default("tokens", "form").as_deref(), Some("'hub'"));
+    assert_eq!(default("users", "mail_off").as_deref(), Some("0"));
+    assert_eq!(default("users", "name"), None);
     assert!(differences(&schema, &schema).is_empty());
 
     // An index more is found.
@@ -1478,6 +1504,86 @@ async fn the_schema_is_described_and_compared() {
         .map(|d| d.0)
         .collect();
     assert_eq!(found, ["index users_by_email of users: only on the right"]);
+}
+
+/// Every flag column of the migrations, and no other column, is read as a
+/// flag: those of the store's list. Each is an `INTEGER NOT NULL` on
+/// SQLite, and every column whose CHECK says it holds 0 or 1 is on the
+/// list.
+#[tokio::test]
+async fn the_flags_of_the_schema_are_those_of_the_list() {
+    use openseat_store::conformance::schema::Kind;
+    use openseat_store::model::FLAG_COLUMNS;
+    use std::collections::BTreeSet;
+    let dir = TempDir::new().unwrap();
+    let store = SqliteStore::open(&dir.path().join("hub.db"), NOW)
+        .await
+        .unwrap();
+    let schema = store.schema().await.unwrap();
+    let read: BTreeSet<(String, String)> = schema
+        .tables
+        .iter()
+        .flat_map(|(table, t)| {
+            t.columns
+                .iter()
+                .filter(|c| c.kind == Kind::Flag)
+                .map(move |c| (table.clone(), c.name.clone()))
+        })
+        .collect();
+    let listed: BTreeSet<(String, String)> = FLAG_COLUMNS
+        .iter()
+        .map(|(t, c)| ((*t).to_owned(), (*c).to_owned()))
+        .collect();
+    assert_eq!(read, listed);
+    assert_eq!(
+        listed.len(),
+        FLAG_COLUMNS.len(),
+        "no column is listed twice"
+    );
+    // The fourteen of the plan, and the two flags of a rebuild (stage 4).
+    assert_eq!(listed.len(), 16);
+
+    // On SQLite each is an integer that may not be null.
+    let pool = one_connection(&dir.path().join("hub.db")).await.unwrap();
+    for (table, column) in FLAG_COLUMNS {
+        let (declared, not_null): (String, i64) =
+            sqlx::query_as("SELECT type, \"notnull\" FROM pragma_table_info(?) WHERE name = ?")
+                .bind(table)
+                .bind(column)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            (declared.as_str(), not_null),
+            ("INTEGER", 1),
+            "{table}.{column}"
+        );
+    }
+    // A CHECK that a column holds 0 or 1 is on a listed column.
+    let sqls: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND sql IS NOT NULL",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut found = 0;
+    for (table, sql) in sqls {
+        let Some(described) = schema.tables.get(&table) else {
+            continue;
+        };
+        for column in &described.columns {
+            if sql.contains(&format!("CHECK ({} IN (0, 1))", column.name)) {
+                found += 1;
+                assert!(
+                    listed.contains(&(table.clone(), column.name.clone())),
+                    "{table}.{}",
+                    column.name
+                );
+            }
+        }
+    }
+    assert_eq!(found, 2, "the two flags with a CHECK of their own");
+    pool.close().await;
 }
 
 /// One writer, one step at a time: a version deleted first is refused
@@ -1500,6 +1606,34 @@ async fn a_stale_activation_is_refused() {
         .await
         .unwrap();
     conformance::runs::a_stale_activation_writes_nothing(&store).await;
+}
+
+/// The activation checks how many rows its compare-and-set changed. With
+/// one writer the revision read before it already refuses a stale space,
+/// so a trigger that ignores the update stands for a second writer coming
+/// between the two: the check alone refuses it, and nothing is written.
+#[tokio::test]
+async fn an_activation_that_changes_no_row_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    conformance::runs::an_activation_that_changes_no_row_writes_nothing(
+        &store,
+        async |next: &openseat_store::model::Space| {
+            // The activation's time marks its update, and no other.
+            assert_eq!(next.updated_at, 1_800_000_000_003);
+            let pool = one_connection(&path).await.unwrap();
+            sqlx::query(
+                "CREATE TRIGGER hold_the_activation BEFORE UPDATE ON spaces
+                 WHEN NEW.updated_at = 1800000000003 BEGIN SELECT RAISE(IGNORE); END",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+        },
+    )
+    .await;
 }
 
 /// The race cases fail on a method that reads, decides and writes without

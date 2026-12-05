@@ -456,6 +456,19 @@ impl Hub {
         self.clock.wall_ms()
     }
 
+    /// Runs one statement on the database through a connection of its
+    /// own, as another writer would: a trigger, for a test that needs a
+    /// write at a moment no call of the store gives.
+    pub async fn on_the_database(&self, statement: &str) {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&format!("sqlite://{}", self.layout.database().display()))
+            .await
+            .unwrap();
+        sqlx::query(statement).execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+
     /// A new `fastapi` space owned by the test's user.
     pub async fn space(&self, name: &str) -> Space {
         self.deployer

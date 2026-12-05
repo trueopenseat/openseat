@@ -294,6 +294,29 @@ pub struct Group {
 /// The `source` of a group whose members an administrator sets.
 pub const LOCAL_SOURCE: &str = "local";
 
+/// Every column that holds a flag, as `(table, column)`. SQLite keeps a
+/// flag in an `INTEGER` column holding 0 or 1; another database may keep
+/// it as a boolean. The schema description reads these, and only these,
+/// as flags.
+pub const FLAG_COLUMNS: [(&str, &str); 16] = [
+    ("addresses", "is_primary"),
+    ("deployments", "keep_settings"),
+    ("device_codes", "fresh"),
+    ("rebuilds", "allow_weaker"),
+    ("rebuilds", "include_owner_integrations"),
+    ("runs", "params_given"),
+    ("saml_requests", "fresh"),
+    ("schedules", "paused"),
+    ("sources", "follow"),
+    ("sources", "tried_given_up"),
+    ("space_hub", "self_access"),
+    ("tokens", "interactive"),
+    ("users", "disabled"),
+    ("users", "email_verified"),
+    ("users", "mail_off"),
+    ("users", "must_change_password"),
+];
+
 impl Group {
     /// Whether an administrator sets the members.
     pub fn is_local(&self) -> bool {
