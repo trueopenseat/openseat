@@ -8,6 +8,7 @@
 
 use openseat_shim::{envfile, exit};
 use rustix::fs::{FileType, Mode, OFlags};
+use rustix::io::Errno;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
@@ -610,6 +611,22 @@ fn a_missing_log_or_bad_arguments_end_the_shim_before_anything_runs() {
     let output = b.sh(r#"echo ran > "$OUT""#);
     assert_eq!(output.status.code(), Some(126));
     assert_eq!(b.out(), "");
+    // The environment file, with its secrets, is gone all the same, and the
+    // record says what failed.
+    assert!(!b.run.join("env").exists());
+    let record = b.record();
+    assert_eq!(
+        (record.status, record.failed),
+        (Some(126), Some(exit::Failure::Log))
+    );
+    // An environment file that cannot be used: the record says so.
+    let b = Run::new(&[]);
+    std::fs::write(b.run.join("env"), b"NO_EQUALS\0").unwrap();
+    let output = b.sh(r#"echo ran > "$OUT""#);
+    assert_eq!(output.status.code(), Some(126));
+    assert_eq!(b.out(), "");
+    assert!(!b.run.join("env").exists());
+    assert_eq!(b.record().failed, Some(exit::Failure::Env));
     for args in [
         &[][..],
         &["exec"],
@@ -778,11 +795,11 @@ fn maint_packs_unpacks_empties_makes_and_removes() {
         std::fs::read_link(into.join("a/l")).unwrap(),
         Path::new("/etc/passwd")
     );
-    // Unpacking again into a tree that has those names is refused.
+    // Unpacking again into that tree, which is not empty, is refused.
     let again = maint(&[s("unpack"), &archive, &into, s(&me), s(&gid)]);
     assert_eq!(again.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&again.stderr).contains("`a/`"),
+        String::from_utf8_lossy(&again.stderr).contains("is not empty"),
         "{again:?}"
     );
     // Limits are passed on.
@@ -883,13 +900,19 @@ fn probe_and_selftest_print_one_json_object() {
     assert!(ids.contains(&format!("\"uid\":{me}")), "{ids}");
     let opened = run(&["probe", "open", "/etc/hostname", "/no/such/file"]);
     assert!(
-        opened.contains(r#""ok":true"#) && opened.contains(r#""ok":false"#),
+        opened.contains(r#""ok":true,"kind":"file""#)
+            && opened.contains(r#""ok":false,"errno":2,"errno_name":"ENOENT""#),
         "{opened}"
     );
     let target = dir.path().join("w");
+    std::fs::create_dir(&target).unwrap();
     let written = run(&["probe", "write", target.to_str().unwrap()]);
     assert!(written.contains(r#""ok":true"#), "{written}");
-    assert!(!target.exists(), "the probe leaves nothing");
+    assert_eq!(
+        std::fs::read_dir(&target).unwrap().count(),
+        0,
+        "the probe leaves nothing"
+    );
     let forked = run(&["probe", "fork", "3"]);
     assert!(forked.contains(r#""started":3"#), "{forked}");
     let alloc = run(&["probe", "alloc", "8"]);
@@ -928,4 +951,403 @@ fn probe_and_selftest_print_one_json_object() {
     {
         assert!(selftest.contains("\"ID\":"), "{selftest}");
     }
+}
+
+// ------------------------------------------------- attacks of the review
+
+/// Whether a new pid namespace can be made here for `test`: root and
+/// `unshare --pid`. Where it cannot, the test is skipped by name, unless
+/// `OPENSEAT_TEST_AS_ROOT` is set, which makes it fail.
+fn pid_namespace(test: &str) -> bool {
+    let can = rustix::process::geteuid().is_root()
+        && Command::new("unshare")
+            .args(["--pid", "--fork", "--mount-proc", "true"])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+    if !can {
+        assert!(
+            std::env::var_os("OPENSEAT_TEST_AS_ROOT").is_none(),
+            "{test}: a pid namespace cannot be made here and OPENSEAT_TEST_AS_ROOT is set"
+        );
+        eprintln!("skipped: {test} needs root and `unshare --pid`");
+    }
+    can
+}
+
+/// `shim` run as the first process of a new pid namespace.
+fn in_pid_namespace(shim: &Command) -> Command {
+    let mut outer = Command::new("unshare");
+    outer
+        .args(["--pid", "--fork", "--mount-proc", "--"])
+        .arg(shim.get_program())
+        .args(shim.get_args())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin");
+    outer
+}
+
+/// Runs `command` for at most `limit`: where it takes longer, it and
+/// every process beneath it are killed and the test fails, rather than
+/// waits for ever.
+fn status_within(mut command: Command, limit: Duration) -> std::process::ExitStatus {
+    let mut child = command.spawn().unwrap();
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if started.elapsed() > limit {
+            let mut tree = vec![i32::try_from(child.id()).unwrap()];
+            let mut i = 0;
+            while let Some(parent) = tree.get(i).copied() {
+                let tasks = std::fs::read_dir(format!("/proc/{parent}/task"));
+                for task in tasks.into_iter().flatten().flatten() {
+                    let children =
+                        std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
+                    tree.extend(
+                        children
+                            .split_whitespace()
+                            .filter_map(|p| p.parse::<i32>().ok()),
+                    );
+                }
+                i += 1;
+            }
+            for pid in tree {
+                if let Some(pid) = rustix::process::Pid::from_raw(pid) {
+                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                }
+            }
+            let _ = child.wait();
+            panic!("still running after {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Whether `program` is here for `test`; skipped by name where not.
+fn have(program: &str, test: &str) -> bool {
+    let here = Path::new(program).exists();
+    if !here {
+        eprintln!("skipped: {test} needs {program}");
+    }
+    here
+}
+
+/// The review's escape (finding 1): the command ignores TERM, forks a
+/// child that makes a process group of its own, then moves itself into
+/// that group, so that its own group is empty. It writes the child's pid
+/// to `$OUT` and sleeps.
+const ESCAPE: &str = r#"
+$SIG{TERM} = 'IGNORE';
+my $child = fork();
+if ($child == 0) { setpgrp(0, 0); sleep 1000; exit 0; }
+select(undef, undef, undef, 0.3);
+setpgrp(0, $child) or die "setpgrp: $!";
+open(my $out, '>', $ENV{OUT}) or die; print $out "$child\n"; close $out;
+sleep 1000;
+"#;
+
+#[test]
+fn a_command_that_leaves_its_group_is_still_ended_at_the_deadline() {
+    let test = "a_command_that_leaves_its_group_is_still_ended_at_the_deadline";
+    if !have("/usr/bin/perl", test) {
+        return;
+    }
+    let b = Run::new(&[]);
+    let status = status_within(
+        b.command(&["--deadline", "1"], &["/usr/bin/perl", "-e", ESCAPE]),
+        Duration::from_secs(20),
+    );
+    assert_eq!(status.code(), Some(128 + 9), "{}", b.log());
+    let escaped: i32 = b.out().trim().parse().expect("the command wrote its child");
+    assert!(
+        !alive(escaped),
+        "the child that left the group outlived the shim"
+    );
+    let record = b.record();
+    assert!(record.deadline);
+    assert_eq!(record.signal, Some(9));
+
+    if !pid_namespace(test) {
+        return;
+    }
+    let b = Run::new(&[]);
+    let status = status_within(
+        in_pid_namespace(&b.command(&["--deadline", "1"], &["/usr/bin/perl", "-e", ESCAPE])),
+        Duration::from_secs(20),
+    );
+    assert_eq!(status.code(), Some(128 + 9), "{}", b.log());
+    assert!(b.record().deadline);
+}
+
+#[test]
+fn a_process_that_left_the_group_is_ended_when_the_command_ends() {
+    let test = "a_process_that_left_the_group_is_ended_when_the_command_ends";
+    if !have("/usr/bin/perl", test) {
+        return;
+    }
+    // The child makes a session of its own; the command then ends.
+    let script = r#"
+my $child = fork();
+if ($child == 0) { require POSIX; POSIX::setsid(); sleep 1000; exit 0; }
+select(undef, undef, undef, 0.3);
+open(my $out, '>', $ENV{OUT}) or die; print $out "$child\n"; close $out;
+exit 4;
+"#;
+    let b = Run::new(&[]);
+    let started = Instant::now();
+    let output = b
+        .command(&[], &["/usr/bin/perl", "-e", script])
+        .output()
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(output.status.code(), Some(4), "{}", b.log());
+    let escaped: i32 = b.out().trim().parse().unwrap();
+    assert!(
+        !alive(escaped),
+        "a process in another session outlived the shim"
+    );
+}
+
+/// Tries, from the command, `PTRACE_ATTACH` and `PTRACE_SEIZE` on its
+/// parent (the shim) and reading its `environ` and `mem`; writes the error
+/// numbers (0 for success) to `$OUT` as `attach seize environ mem`.
+const TRACE: &str = r#"
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+shim = os.getppid()
+def attempt(request):
+    ctypes.set_errno(0)
+    r = libc.ptrace(request, shim, None, None)
+    return 0 if r == 0 else ctypes.get_errno()
+result = [attempt(16), attempt(0x4206)]
+for name in ("environ", "mem"):
+    try:
+        with open("/proc/%d/%s" % (shim, name), "rb") as f:
+            f.read(1)
+        result.append(0)
+    except OSError as e:
+        result.append(e.errno)
+with open(os.environ["OUT"], "w") as out:
+    out.write(" ".join(str(n) for n in result) + "\n")
+# Where the shim was caught, it is left stopped: let it go on, so that the
+# test fails rather than waits.
+if 0 in result[:2]:
+    os.kill(shim, 18)
+"#;
+
+/// The user the attacks run as when the tests run as root: root could
+/// trace anything, so the shim and its command run as this user, with no
+/// capability, as in a container.
+const NOBODY: u32 = 65534;
+
+#[test]
+fn the_command_cannot_trace_the_shim_or_read_its_memory() {
+    let test = "the_command_cannot_trace_the_shim_or_read_its_memory";
+    if !have("/usr/bin/python3", test) {
+        return;
+    }
+    let root = rustix::process::geteuid().is_root();
+    let b = Run::new(&[]);
+    if root {
+        let top = b.run.parent().unwrap();
+        for entry in [top, &b.run, &b.run.join("env"), &b.log] {
+            std::os::unix::fs::chown(entry, Some(NOBODY), Some(NOBODY)).unwrap();
+        }
+    }
+    let shim = b.command(&[], &["/usr/bin/python3", "-I", "-c", TRACE]);
+    let as_user = |shim: &Command| {
+        if !root {
+            let mut c = Command::new(shim.get_program());
+            c.args(shim.get_args());
+            for (k, v) in shim.get_envs() {
+                if let Some(v) = v {
+                    c.env(k, v);
+                }
+            }
+            return c;
+        }
+        let mut c = Command::new("setpriv");
+        c.args([
+            "--reuid",
+            &NOBODY.to_string(),
+            "--regid",
+            &NOBODY.to_string(),
+            "--clear-groups",
+            "--inh-caps=-all",
+            "--bounding-set=-all",
+            "--",
+        ])
+        .arg(shim.get_program())
+        .args(shim.get_args())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin");
+        c
+    };
+    let output = as_user(&shim).output().unwrap();
+    assert!(output.status.success(), "{output:?} {}", b.log());
+    let eperm = Errno::PERM.raw_os_error().to_string();
+    let eacces = Errno::ACCESS.raw_os_error().to_string();
+    let expected = [
+        eperm.as_str(),
+        eperm.as_str(),
+        eacces.as_str(),
+        eacces.as_str(),
+    ];
+    let seen: Vec<String> = b.out().split_whitespace().map(str::to_owned).collect();
+    assert_eq!(seen, expected, "attach, seize, environ, mem; {}", b.log());
+
+    if !pid_namespace(test) || !root {
+        return;
+    }
+    // As the first process of a pid namespace, as the review ran it.
+    let b = Run::new(&[]);
+    let top = b.run.parent().unwrap();
+    for entry in [top, &b.run, &b.run.join("env"), &b.log] {
+        std::os::unix::fs::chown(entry, Some(NOBODY), Some(NOBODY)).unwrap();
+    }
+    let shim = b.command(&[], &["/usr/bin/python3", "-I", "-c", TRACE]);
+    let output = in_pid_namespace(&as_user(&shim)).output().unwrap();
+    assert!(output.status.success(), "{output:?} {}", b.log());
+    let seen: Vec<String> = b.out().split_whitespace().map(str::to_owned).collect();
+    assert_eq!(seen, expected, "as pid 1; {}", b.log());
+}
+
+/// The review's forgery (finding 3): the command takes every temporary
+/// name the shim used to try, writes its own record saying it was not
+/// ended at its deadline, and then waits for the deadline, ignoring TERM.
+const FORGE: &str = r#"
+RUNDIR=$(dirname "$ENVFILE")
+i=0
+while [ $i -lt 64 ]; do
+    : > "$RUNDIR/.exit.1.$i"; : > "$RUNDIR/.exit.$PPID.$i"; i=$((i+1))
+done
+printf 'status=0\noom_kills=0\ndeadline=false\n' > "$RUNDIR/exit"
+trap '' TERM
+while :; do sleep 0.1; done
+"#;
+
+#[test]
+fn a_record_the_command_forged_is_replaced() {
+    let test = "a_record_the_command_forged_is_replaced";
+    let run = |namespace: bool| {
+        let b = Run::new(&[]);
+        let shim = b.command(&["--deadline", "1"], &["/bin/sh", "-c", FORGE]);
+        let command = if namespace {
+            in_pid_namespace(&shim)
+        } else {
+            shim
+        };
+        let status = status_within(command, Duration::from_secs(20));
+        assert_eq!(status.code(), Some(128 + 9), "{}", b.log());
+        let record = b.record();
+        assert!(record.deadline, "the forged record was kept: {record:?}");
+        assert_eq!(record.signal, Some(9));
+    };
+    run(false);
+    if pid_namespace(test) {
+        run(true);
+    }
+}
+
+/// A `--version` that leaves a process in a session of its own holding
+/// its output (finding 4).
+#[test]
+fn selftest_does_not_wait_past_its_limit_for_what_a_program_left_behind() {
+    let test = "selftest_does_not_wait_past_its_limit_for_what_a_program_left_behind";
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("daemon");
+    let tool = dir.path().join("fakever");
+    std::fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\nsetsid sleep 40 &\necho $! > {}\necho 'Python 3.12.0'\nexit 0\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let shim = {
+        let mut c = Command::new(&*SHIM);
+        c.args(["selftest", "--interpreter"]).arg(&tool);
+        c
+    };
+    let started = Instant::now();
+    let mut copy = Command::new(shim.get_program());
+    copy.args(shim.get_args());
+    let output = copy.output().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains(r#""ran":false,"error":"did not answer within 10 s""#),
+        "{text}"
+    );
+    let daemon: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !alive(daemon),
+        "what the program left behind outlived selftest"
+    );
+
+    if !pid_namespace(test) {
+        return;
+    }
+    let started = Instant::now();
+    let output = in_pid_namespace(&shim).output().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// What an image can put at a name does not change `probe write`'s answer
+/// (finding 5): a pipe, a dangling link and a directory beside it are not
+/// what it writes, and a directory that is a link is refused with the
+/// error number the kernel gave.
+#[test]
+fn probe_write_says_what_the_kernel_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let writable = dir.path().join("w");
+    std::fs::create_dir(&writable).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        writable.join("fifo"),
+        FileType::Fifo,
+        Mode::from_bits_truncate(0o600),
+        0,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("/no/such/target", writable.join("dangling")).unwrap();
+    std::fs::create_dir(writable.join("sub")).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&writable, &link).unwrap();
+    let output = Command::new(&*SHIM)
+        .args(["probe", "write"])
+        .args([&writable, &link])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains(&format!(
+            r#"{{"target":"{}","ok":true}}"#,
+            writable.display()
+        )),
+        "{text}"
+    );
+    // `O_DIRECTORY | O_NOFOLLOW` on a link: the kernel says ENOTDIR.
+    assert!(text.contains(r#""errno_name":"ENOTDIR""#), "{text}");
+    assert_eq!(std::fs::read_dir(&writable).unwrap().count(), 3, "{text}");
 }

@@ -237,8 +237,9 @@ an image is; `shim probe` makes the attempts of the protection probes.
 
 It has to run in images whose C library is unknown, or that have none, so
 it is a static program for musl (`x86_64-unknown-linux-musl`;
-`aarch64-unknown-linux-musl` is built in CI too). It depends on `rustix`,
-and on `nix` with the feature `signal` only, and is built with
+`aarch64-unknown-linux-musl` is built in CI too). It depends on `rustix`
+(with the feature `rand`), and on `nix` with the features `signal` and
+`process` only, and is built with
 `panic = "abort"`. The package build and
 `scripts/verify-release.sh` refuse a shim with a program interpreter.
 
@@ -266,15 +267,102 @@ command, and an app can shut down cleanly.
 
 **Descriptors.** Before anything else, the shim closes every descriptor
 above 2 it inherited, by the numbers in `/proc/self/fd` (without `/proc`,
-every number up to the limit of open files, at most 65,536). Everything
+every number up to the hard limit of open files). Everything
 it opens afterwards is closed on `exec`. The command gets standard input,
 output and error and nothing else.
+
+**Ending everything the command started (C80).** A command can leave its
+process group, or start a new session, so its group alone is not enough.
+What the shim can reach depends on where it runs:
+
+| | The shim is the first process of the container (pid 1) | Anywhere else (the relay in a unit of the `systemd` backend, the tests) |
+|---|---|---|
+| At the deadline | `TERM`, and 5 s later `KILL`, to the group and to every other process of the container (`kill(-1)`) | The same signals to the group, its first process and every descendant the shim finds in `/proc` |
+| When the command's first process ends | `KILL` to every other process of the container, then all are reaped; the record is written when none is left | `KILL` to every descendant it finds, until none is left (at most 10 s) |
+| A signal passed on | To the group and to every other process of the container | To the group and its first process |
+| What is sure | No process of the command outlives the shim or the record | Every process that is still a descendant is ended. The shim makes itself the reaper of its descendants, so an orphan stays one. A process found in `/proc` can end, and its id be given to another, before the signal is sent. The unit's own control group ends what is left. |
+
+So `podman stop` reaches every process of the container, not only the
+group. The shim stops trying after 10 s, which only a process the kernel
+cannot end (in uninterruptible sleep) takes, and writes the record. When
+it is not pid 1 and a descendant is still there, the log says "a process
+of the command could not be ended".
+
+**No tracing.** In `exec`, `relay`, `selftest` and `probe`, before any
+child exists, the shim makes itself not dumpable (`PR_SET_DUMPABLE` 0).
+The command runs as the same user, but without `CAP_SYS_PTRACE` it can no
+longer attach to the shim (`PTRACE_ATTACH` and `PTRACE_SEIZE` give
+`EPERM`), and `/proc/<shim>/environ` and `/proc/<shim>/mem` give `EACCES`.
+The command itself, started by `exec`, is dumpable again. This holds
+whatever Yama says; the test host had no Yama, so tracing was allowed
+there by default and the test shows the refusal really comes from this.
+
+**The exit record.** It is written only after the sweep above. The shim
+makes a new file with `O_CREAT | O_EXCL | O_NOFOLLOW` under a random
+name (`.exit.<32 hex digits>` from the kernel's random numbers), writes
+it and renames it over `exit`. A name that is taken is not used; another
+random name is tried, with no fixed number of tries. So a file the
+command planted cannot become the record. As pid 1 no process of the
+command is left when the record is written. Anywhere else, a process that
+escaped the sweep could overwrite the record afterwards; the record is
+evidence there only as far as the unit's control group has ended
+everything.
+
+If the log cannot be opened, the environment file cannot be read, the
+relay cannot listen or the command cannot be started, the record says so:
+`status=126` and `failed=log`, `env`, `relay` or `start`. The environment
+file is removed on every path, also when the shim fails early.
+
+An OOM kill of the shim itself (the first process) leaves no record. For
+4.3-F that is a run whose record is missing: "lost" under C97.
+
+**`selftest`.** The 10 s limit is absolute: it covers both the program
+ending and its output closing. At the limit, or when the program has
+ended, the shim kills everything the program started (the sweep above)
+and reports `"ran":false,"error":"did not answer within 10 s"` with the
+output it had.
+
+**`probe`.** Each attempt gives `errno` (the number) and `errno_name`
+(such as `EROFS`) on failure. `open` gives `kind` (`file`, `directory`,
+`link`, ...). `write <dir>` makes its own file with a random name, with
+`O_CREAT | O_EXCL | O_NOFOLLOW`, in the directory opened with
+`O_DIRECTORY | O_NOFOLLOW`, and removes it. `ids` gives `dir_errno` when
+the directory could not be read.
+
+Which values come from the kernel alone, and which the image or another
+process in the container could shape:
+
+| From the kernel alone | Could be shaped |
+|---|---|
+| `ids`: the process's uid and gid | `ids`: the owner of a path in the image |
+| `write`: the error number (such as `EROFS`) | `open`: whether a path exists and what it is |
+| `cpu`: `cpu.max` from the cgroup file system | `connect`: a process in the container could listen on the socket |
+| `links`: the interfaces, from `sysfs` | `net`: a process in the container could listen on the address |
+| `alloc` and `fork`: the limits, though other processes of the same container count against them | `selftest`: `os_release` and the program's `--version` |
+
+**Maintenance.** A finished tree and a tree given to a space lose their
+access control lists (both kinds). A tree with an extended attribute in
+the `user.` or `trusted.` name space is refused, naming the entry;
+`security.` attributes (SELinux labels) are kept. Links are given to
+their owner through a descriptor opened on the link itself
+(`O_PATH | O_NOFOLLOW`), checked, then changed, so nothing can be put in
+their place in between. A mount point in the tree is refused by `check`
+and by `remove`, also a bind mount from the same file system.
+`unpack` refuses a directory that is not empty.
 
 What was run: the shim's tests on Ubuntu 24.04, x86_64, as root and as
 another user, against the debug build and against the static build. As
 root, a test runs the shim as the first process of a new pid namespace
 (`unshare --pid --fork --mount-proc`) and sends it `TERM` from outside:
-the command and its child get it. The aarch64 shim was built and checked
+the command and its child get it. In the same way, and also not as the
+first process, the tests make the attacks of the review: a command that
+leaves its group and ignores `TERM` is still ended at the deadline; a
+process that left the group is ended when the command ends; the command,
+run as another user without capabilities, tries `PTRACE_ATTACH`,
+`PTRACE_SEIZE` and reading the shim's `environ` and `mem`, and is refused;
+a command plants files at the names a record could be written to, and the
+record is still the shim's. Mount points (bind mounts on the same file
+system) are refused by `check` and `remove`. The aarch64 shim was built and checked
 for static linking, not run. Not run: the shim in a real container under
 podman.
 

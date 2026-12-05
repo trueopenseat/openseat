@@ -31,6 +31,15 @@
 //!     holds at most [`MAX_REMOVE_DEPTH`] directories open: a deeper
 //!     directory is first moved to the top of the tree with `renameat`
 //!     between two open directories.
+//! *   A link is given another owner through a descriptor of the link
+//!     itself (`O_PATH | O_NOFOLLOW`), checked with `fstat` to be the link
+//!     that was seen, and `fchownat(AT_EMPTY_PATH)`: never by its name
+//!     again.
+//! *   A finished tree and a tree given to another user lose their POSIX
+//!     ACLs (`system.posix_acl_access`, `system.posix_acl_default`), as
+//!     the helper's hand-over does; an entry with an extended attribute
+//!     in the `user` or `trusted` namespace is refused. Attributes of the
+//!     `security` namespace are the system's (SELinux labels) and are kept.
 
 pub use crate::{Limits, Refusal, Summary};
 
@@ -71,6 +80,26 @@ pub(crate) fn file_type(stat: &Stat) -> FileType {
 
 pub(crate) fn size_of(stat: &Stat) -> u64 {
     u64::try_from(stat.st_size).unwrap_or(u64::MAX)
+}
+
+/// Whether `name` in `parent` is the root of a mount, as `statx` says
+/// (`STATX_ATTR_MOUNT_ROOT`): this sees a bind mount from the same file
+/// system too, which a compare of devices does not. Where the kernel does
+/// not say (before Linux 5.8), false: the compare of devices stays.
+pub(crate) fn is_mount_root(parent: BorrowedFd<'_>, name: &[u8]) -> bool {
+    use rustix::fs::{StatxAttributes, StatxFlags};
+    match rustix::fs::statx(
+        parent,
+        name,
+        AtFlags::SYMLINK_NOFOLLOW,
+        StatxFlags::BASIC_STATS,
+    ) {
+        Ok(x) => {
+            x.stx_attributes_mask.contains(StatxAttributes::MOUNT_ROOT)
+                && x.stx_attributes.contains(StatxAttributes::MOUNT_ROOT)
+        }
+        Err(_) => false,
+    }
 }
 
 fn same_file(a: &Stat, b: &Stat) -> bool {
@@ -198,7 +227,7 @@ impl Walk<'_> {
         self.summary.depth = self.summary.depth.max(depth);
         match file_type(&stat) {
             FileType::Directory => {
-                if stat.st_dev != self.device {
+                if stat.st_dev != self.device || is_mount_root(parent, &name) {
                     return Err(self.refuse("is a mount point"));
                 }
                 let child = rustix::fs::openat(parent, name.as_slice(), DIR_FLAGS, Mode::empty())
@@ -221,6 +250,10 @@ impl Walk<'_> {
                 self.give(Kind::Leave, parent, &name, &stat, Some(child.as_fd()))
             }
             FileType::RegularFile => {
+                // A file bind-mounted onto a name of the tree.
+                if stat.st_dev != self.device || is_mount_root(parent, &name) {
+                    return Err(self.refuse("is a mount point"));
+                }
                 if stat.st_mode & 0o6000 != 0 {
                     return Err(self.refuse("has a set-user-id or set-group-id bit"));
                 }
@@ -297,6 +330,74 @@ pub(crate) fn open_file(entry: &Entry<'_>) -> Result<OwnedFd, Refusal> {
     Ok(file)
 }
 
+/// Gives the link `entry` to `uid` and `gid` through a descriptor of the
+/// link itself, after checking that it is still the link that was seen.
+fn chown_link(entry: &Entry<'_>, uid: Uid, gid: Gid) -> Result<(), Refusal> {
+    chown_link_at(entry.parent, entry.name, Some(entry.stat), uid, gid)
+        .map_err(|why| entry.refuse(why))
+}
+
+/// Gives the link `name` in `parent` to `uid` and `gid` through an
+/// `O_PATH | O_NOFOLLOW` descriptor; with `seen`, only if it is still that
+/// link. The reason on failure.
+pub(crate) fn chown_link_at(
+    parent: BorrowedFd<'_>,
+    name: &[u8],
+    seen: Option<&Stat>,
+    uid: Uid,
+    gid: Gid,
+) -> Result<(), String> {
+    let link = rustix::fs::openat(
+        parent,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("cannot be opened: {e}"))?;
+    let stat = rustix::fs::fstat(&link).map_err(|e| format!("cannot be looked at: {e}"))?;
+    if file_type(&stat) != FileType::Symlink || seen.is_some_and(|seen| !same_file(seen, &stat)) {
+        return Err("was swapped for something else while the tree was read".to_owned());
+    }
+    rustix::fs::chownat(
+        &link,
+        "",
+        Some(uid),
+        Some(gid),
+        AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(|e| format!("cannot be given its owner: {e}"))
+}
+
+/// The POSIX ACLs, which a finished tree and a tree given away lose.
+const ACLS: [&str; 2] = ["system.posix_acl_access", "system.posix_acl_default"];
+
+/// Removes the POSIX ACLs of an open file or directory, and refuses one
+/// with an extended attribute of the `user` or `trusted` namespace. The
+/// reason on failure.
+fn strip_attributes(fd: BorrowedFd<'_>) -> Result<(), String> {
+    for acl in ACLS {
+        match rustix::fs::fremovexattr(fd, acl) {
+            Ok(()) | Err(Errno::NODATA) | Err(Errno::OPNOTSUPP) => {}
+            Err(e) => return Err(format!("cannot lose its ACL: {e}")),
+        }
+    }
+    let mut list = vec![0u8; 64 * 1024];
+    let length = match rustix::fs::flistxattr(fd, &mut list[..]) {
+        Ok(length) => length,
+        Err(Errno::OPNOTSUPP) => 0,
+        Err(e) => return Err(format!("cannot list its extended attributes: {e}")),
+    };
+    for name in list.get(..length).unwrap_or(&[]).split(|b| *b == 0) {
+        if name.starts_with(b"user.") || name.starts_with(b"trusted.") {
+            return Err(format!(
+                "has the extended attribute `{}`",
+                names::show(name)
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The mode of a finished tree: directories 0555; files 0555 when any
 /// execute bit was set, else 0444.
 fn read_only_mode(kind: Kind, old: u32) -> u32 {
@@ -315,9 +416,11 @@ pub fn make_read_only(tree: BorrowedFd<'_>) -> io::Result<()> {
     check(tree, UNLIMITED).map_err(io::Error::other)?;
     let uid = rustix::process::geteuid();
     let gid = rustix::process::getegid();
-    let give = |fd: BorrowedFd<'_>, mode: u32| -> rustix::io::Result<()> {
-        rustix::fs::fchown(fd, Some(uid), Some(gid))?;
-        rustix::fs::fchmod(fd, Mode::from_bits_truncate(mode))
+    let give = |fd: BorrowedFd<'_>, mode: u32| -> Result<(), String> {
+        strip_attributes(fd)?;
+        rustix::fs::fchown(fd, Some(uid), Some(gid))
+            .and_then(|()| rustix::fs::fchmod(fd, Mode::from_bits_truncate(mode)))
+            .map_err(|e| format!("cannot be changed: {e}"))
     };
     visit(tree, UNLIMITED, &mut |entry| match entry.kind {
         Kind::Enter => Ok(()),
@@ -325,54 +428,44 @@ pub fn make_read_only(tree: BorrowedFd<'_>) -> io::Result<()> {
             let Some(dir) = entry.dir else {
                 return Err(entry.refuse("was not opened"));
             };
-            give(dir, 0o555).map_err(|e| entry.refuse(format!("cannot be changed: {e}")))
+            give(dir, 0o555).map_err(|why| entry.refuse(why))
         }
         Kind::File => {
             let file = open_file(entry)?;
             give(file.as_fd(), read_only_mode(Kind::File, entry.stat.st_mode))
-                .map_err(|e| entry.refuse(format!("cannot be changed: {e}")))
+                .map_err(|why| entry.refuse(why))
         }
-        Kind::Link => rustix::fs::chownat(
-            entry.parent,
-            entry.name,
-            Some(uid),
-            Some(gid),
-            AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .map_err(|e| entry.refuse(format!("cannot be changed: {e}"))),
+        Kind::Link => chown_link(entry, uid, gid),
     })
     .map_err(io::Error::other)?;
-    give(tree, 0o555).map_err(io::Error::from)
+    give(tree, 0o555).map_err(|why| io::Error::other(format!("the tree's top {why}")))
 }
 
 /// Gives every entry of the tree, the top included, to `uid` and `gid`,
 /// changing no mode. Links themselves change owner; what they point to
-/// is not looked at. Refuses a tree that breaks the rules.
+/// is not looked at. POSIX ACLs are removed, and an entry with an extended
+/// attribute of the `user` or `trusted` namespace is refused. Refuses a
+/// tree that breaks the rules.
 pub fn give_to(tree: BorrowedFd<'_>, uid: u32, gid: u32) -> io::Result<()> {
     let (uid, gid) = (Uid::from_raw(uid), Gid::from_raw(gid));
-    visit(tree, UNLIMITED, &mut |entry| {
-        let changed = match entry.kind {
-            Kind::Enter => return Ok(()),
-            Kind::Leave => match entry.dir {
-                Some(dir) => rustix::fs::fchown(dir, Some(uid), Some(gid)),
-                None => return Err(entry.refuse("was not opened")),
-            },
-            Kind::File => {
-                let file = open_file(entry)?;
-                rustix::fs::fchown(&file, Some(uid), Some(gid))
-            }
-            Kind::Link => rustix::fs::chownat(
-                entry.parent,
-                entry.name,
-                Some(uid),
-                Some(gid),
-                AtFlags::SYMLINK_NOFOLLOW,
-            ),
-        };
-        changed.map_err(|e| entry.refuse(format!("cannot be given: {e}")))
+    let give = |fd: BorrowedFd<'_>| -> Result<(), String> {
+        strip_attributes(fd)?;
+        rustix::fs::fchown(fd, Some(uid), Some(gid)).map_err(|e| format!("cannot be given: {e}"))
+    };
+    visit(tree, UNLIMITED, &mut |entry| match entry.kind {
+        Kind::Enter => Ok(()),
+        Kind::Leave => match entry.dir {
+            Some(dir) => give(dir).map_err(|why| entry.refuse(why)),
+            None => Err(entry.refuse("was not opened")),
+        },
+        Kind::File => {
+            let file = open_file(entry)?;
+            give(file.as_fd()).map_err(|why| entry.refuse(why))
+        }
+        Kind::Link => chown_link(entry, uid, gid),
     })
     .map_err(io::Error::other)?;
-    rustix::fs::fchown(tree, Some(uid), Some(gid)).map_err(io::Error::from)
+    give(tree).map_err(|why| io::Error::other(format!("the tree's top {why}")))
 }
 
 fn failed(what: &str, name: &[u8], e: Errno) -> io::Error {
@@ -398,7 +491,7 @@ pub fn is_empty(dir: BorrowedFd<'_>) -> io::Result<bool> {
 /// Removes `name` inside `parent` and everything beneath it; a name that
 /// is not there is not an error. Only names are removed: no link is
 /// followed, no file is opened, nothing outside the tree is changed. A
-/// mount point inside the tree is refused.
+/// mount point, `name` itself or one inside it, is refused.
 pub fn remove(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
     let bytes = names::os(name);
     if !names::is_single(bytes) {
@@ -421,6 +514,17 @@ pub fn remove(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
     let top = rustix::fs::openat(parent, name, DIR_FLAGS, Mode::empty())
         .map_err(|e| failed("open the directory", bytes, e))?;
     let device = rustix::fs::fstat(&top)?.st_dev;
+    // A mount point is refused, as inside the tree: what is mounted there
+    // is not the tree's to empty.
+    if device != rustix::fs::fstat(parent)?.st_dev
+        || stat.st_dev != device
+        || is_mount_root(parent, bytes)
+    {
+        return Err(io::Error::other(format!(
+            "`{}` is a mount point and is not removed",
+            names::show(bytes)
+        )));
+    }
     let mut moved = 0u64;
     empty(top.as_fd(), top.as_fd(), device, 0, &mut moved)?;
     match rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR) {
@@ -499,7 +603,7 @@ fn empty(
                 Err(Errno::NOTEMPTY | Errno::EXIST) => {}
                 Err(e) => return Err(failed("remove the directory", bytes, e)),
             }
-            if stat.st_dev != device {
+            if stat.st_dev != device || is_mount_root(dir, bytes) {
                 return Err(io::Error::other(format!(
                     "`{}` is a mount point inside the tree",
                     names::show(bytes)

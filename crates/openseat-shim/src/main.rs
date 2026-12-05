@@ -15,7 +15,9 @@
 //! Each mode is described in its module. Status 2 means the command line
 //! was not understood. Every mode first closes the descriptors above 2 it
 //! inherited; the modes that run a command (`exec`, `relay`, `selftest`)
-//! then block the signals they pass on to it (`signals`). They start the
+//! then block the signals they pass on to it (`signals`). The modes that
+//! run something beside the shim (`exec`, `relay`, `selftest`, `probe`)
+//! make it not dumpable first, before any child exists. They start the
 //! command through the internal mode `shim start -- <command...>`, which
 //! unblocks the signals and then becomes the command. The binary is static (musl) and built with
 //! `panic = "abort"`; it is written not to panic on anything it reads.
@@ -28,6 +30,7 @@ mod maint;
 mod probe;
 mod selftest;
 mod signals;
+mod sweep;
 
 /// JSON text for the modes that print an object.
 mod json {
@@ -73,6 +76,16 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     signals::close_inherited();
+    // The modes that run something beside the shim: not dumpable, so that
+    // a process of the same user cannot trace the shim or read its memory
+    // (`exec` makes the command dumpable again, which is right for it).
+    if matches!(mode.to_str(), Some("exec" | "relay" | "selftest" | "probe"))
+        && let Err(e) =
+            rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    {
+        eprintln!("openseat-shim: cannot make itself not dumpable: {e}");
+        return ExitCode::from(126);
+    }
     if matches!(mode.to_str(), Some("exec" | "relay" | "selftest"))
         && let Err(e) = signals::block()
     {
