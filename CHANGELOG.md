@@ -2991,3 +2991,40 @@ Connecting to an instance without following links (C74).
 - CI: a `postgres` job runs the suite on PostgreSQL 15 and 19, the
   official Alpine images pinned by digest, with a certificate and a
   password made in the job.
+
+### Stage 4, piece 4.0-C: changed after its review
+
+- A rebuild started right after a cancel, or at the moment another
+  ended, is now always driven. Before, it could stay `running` with every
+  space `waiting`, and every later rebuild got `rebuild.in_progress`. One
+  task of the Hub drives the stored rebuilds. A start, a cancel, a look at
+  a rebuild that is not settled, and the Hub's start wake it. A task that
+  is woken while it works looks at the store again before it ends.
+- When the database fails during a rebuild, the task tries again after a
+  pause (1, 5, 15 and 60 seconds). After the last try it ends the
+  rebuild, and the spaces not yet begun are `failed` with the reason. The
+  `rebuild.finished` event then has an `error`. A space whose end could
+  not be recorded takes it at the next wake of the task.
+- A cancel ends the rebuild and skips its waiting spaces in one step of
+  the store. A space that waited for someone else's deployment when the
+  rebuild was cancelled is now `skipped`; before, it stayed `deploying`
+  for ever, with no deployment. At its start, a Hub gives their end to the
+  spaces of rebuilds that are over and still `waiting` or `deploying`.
+- A rebuild goes on only while the administrator who started it is an
+  enabled administrator. Otherwise the spaces not yet begun are skipped
+  with the reason. Before, only deleting the account stopped it.
+- An integration attached as `owner` while a space is rebuilt is checked
+  again before the switch. If the rebuild does not include such spaces,
+  the space keeps what it ran, and is `failed` with the reason.
+- An environment whose record names another platform than the host's is
+  no longer reused when its key is the same: it is built again in its
+  place. Before, a rebuild of such a space reused it, and the space stayed
+  `platform_changed` after a rebuild that reported success. A real
+  upgrade changes the key, so this was seen only by the systemd host
+  test, which changes the record and keeps the key.
+- Store: `RebuildRepo::end_rebuild` (ends a running rebuild and gives its
+  waiting spaces an end, in one step) and
+  `RebuildRepo::unsettled_rebuilds` (the rebuilds that are over with a
+  space still `waiting` or `deploying`), with a conformance case. The
+  PostgreSQL store does not have them yet. The SQLite pins are taken
+  again for `src/sqlite/rebuilds.rs`.
