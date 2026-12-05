@@ -536,7 +536,9 @@ impl<S: Store + 'static> Deployer<S> {
     /// of the running rebuild that no task waits for.
     /// A move that cannot be finished or undone yet fails neither the
     /// Hub's start nor a later settle: the space stays held, and a task of
-    /// its own tries again (C114). `at_start` no longer changes that.
+    /// its own tries again (C114). At a Hub's start (`at_start`) a move's
+    /// space is only held, and its undo or finish goes to that task at
+    /// once, so that the start waits for no operation of a move (C119).
     async fn settle_rebuilds(&self, at_start: bool) -> Result<()> {
         self.settle_ended_with(at_start).await?;
         if let Some((row, _)) = self.inner.store.running_rebuild().await? {
@@ -595,7 +597,7 @@ impl<S: Store + 'static> Deployer<S> {
         &self,
         rebuild: &RebuildRow,
         space: &mut RebuildSpaceRow,
-        _at_start: bool,
+        at_start: bool,
     ) -> Result<()> {
         let store = &self.inner.store;
         let over = (rebuild.state != RebuildState::Running).then_some(rebuild.state);
@@ -607,6 +609,13 @@ impl<S: Store + 'static> Deployer<S> {
         {
             // A task of its own tries it again (C114).
             if self.retrying_move(space.space_id) {
+                return Ok(());
+            }
+            // At a start the space is held at once, and every operation of
+            // the move is that task's: the start waits for none (C119).
+            if at_start && space.phase.is_some() {
+                self.hold_move(space, to, rebuild.requested_by).await;
+                self.retry_move(space.clone(), to, rebuild.requested_by, true);
                 return Ok(());
             }
             // Its deployment ends first, if this process still drives it.
@@ -622,7 +631,8 @@ impl<S: Store + 'static> Deployer<S> {
                 // rebuilds do not wait for it (C114).
                 Err(e) => {
                     tracing::warn!(space = %space.space_name, "a move cannot be finished or undone yet: {}; the Hub tries again", e.message);
-                    self.retry_move(space.clone(), to, rebuild.requested_by);
+                    self.note_failed_try(space.space_id, &e).await;
+                    self.retry_move(space.clone(), to, rebuild.requested_by, false);
                     return Ok(());
                 }
             }
@@ -992,7 +1002,8 @@ impl<S: Store + 'static> Deployer<S> {
             // rebuild goes on with the next space (C114).
             Err(e) => {
                 tracing::warn!(space = %next.space_name, "a move cannot be finished or undone yet: {}; the Hub tries again", e.message);
-                self.retry_move(next.clone(), to, Some(by));
+                self.note_failed_try(next.space_id, &e).await;
+                self.retry_move(next.clone(), to, Some(by), false);
                 return Ok(());
             }
         };

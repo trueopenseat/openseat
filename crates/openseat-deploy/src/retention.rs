@@ -274,7 +274,7 @@ impl<S: Store + 'static> Deployer<S> {
         if last > cutoff {
             return Ok(false);
         }
-        self.delete_space_locked(space, None, gate, Some(holding))
+        self.delete_space_locked(space, None, Box::new(gate), Some(holding))
             .await?;
         Ok(true)
     }
@@ -503,26 +503,51 @@ impl<S: Store + 'static> Deployer<S> {
         }
         // Its runs are ended, and nothing of it is served any more.
         self.end_runs_of(space_id).await?;
-        // A move that holds the space lets go of it (C114); one that is
-        // giving the data back at this moment ends its step first.
-        let moved = self.end_move_for_deletion(space_id);
-        let Ok(gate) =
-            tokio::time::timeout(Duration::from_secs(60), self.gate(space_id).lock_owned()).await
-        else {
-            return Err(Error::new(
+        // The backends of a move the store holds a phase for, read while
+        // its rows are there: a deletion repeated after a failed one finds
+        // them still (C119).
+        let stored = self.stored_move_ends(space_id).await?;
+        // A move changes nothing of the space until the deletion holds its
+        // gate (C119): the step under way ends first, and no other begins.
+        // When it does not end in time, the move is left as it was.
+        let held_move = self.move_for_deletion(space_id).await.map_err(|e| {
+            Error::new(
                 ErrorCode::DeployInProgress,
-                format!(
-                    "a change to space `{}` did not end; delete the space again",
-                    space.name
-                ),
-            ));
+                format!("space `{}` was not deleted: {}", space.name, e.message),
+            )
+        })?;
+        let gate: Box<dyn Send> = match held_move.as_ref().and_then(|m| m.held.clone()) {
+            // The move holds the gate: the deletion holds it through the
+            // move.
+            Some(held) => Box::new(held),
+            None => {
+                let gate = tokio::select! {
+                    gate = self.gate(space_id).lock_owned() => gate,
+                    () = inner.clock.sleep(crate::moving::DELETION_WAIT) => {
+                        return Err(Error::new(
+                            ErrorCode::DeployInProgress,
+                            format!(
+                                "a change to space `{}` did not end; delete the space again",
+                                space.name
+                            ),
+                        ));
+                    }
+                };
+                Box::new(gate)
+            }
         };
-        self.delete_space_locked(space, actor, gate, None).await?;
-        // What the move left with the Hub's user, or on its other backend.
-        if let Some(ends) = moved {
-            self.discard_moved_data(space_id, ends).await;
+        let ends = held_move.as_ref().and_then(|m| m.ends.clone()).or(stored);
+        let deleted = self.delete_space_locked(space, actor, gate, None).await;
+        // Once the space is gone, the move's tries end, and what it left on
+        // either backend or with the Hub's user goes.
+        if matches!(inner.store.space(space_id).await, Ok(None)) {
+            self.end_move_for_deletion(space_id);
+            drop(held_move);
+            if let Some(ends) = ends {
+                self.discard_moved_data(space_id, ends).await;
+            }
         }
-        Ok(())
+        deleted
     }
 
     /// The rest of [`Deployer::delete_space`], under the space's gate.
@@ -531,7 +556,7 @@ impl<S: Store + 'static> Deployer<S> {
         &self,
         space: Space,
         actor: Option<UserId>,
-        gate: tokio::sync::OwnedMutexGuard<()>,
+        gate: Box<dyn Send>,
         holding: Option<tokio::sync::MutexGuard<'_, ()>>,
     ) -> Result<()> {
         let inner = &self.inner;

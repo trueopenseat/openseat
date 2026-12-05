@@ -44,13 +44,24 @@
 //! The undo records its own progress (C114): before `handed_over` the
 //! space starts again on its source, and an empty directory the target
 //! made goes; from `handed_over` on, the operation of the stored phase is
-//! first repeated to its end when this process did not see it end, then
-//! `giving_back` is stored and the target hands the data over, then
+//! first repeated to its end when this process did not see it succeed,
+//! then `giving_back` is stored and the target hands the data over, then
 //! `given_back` is stored and the source takes it. A repeated undo starts
-//! from the phase stored last. A step that fails leaves the space held and
-//! its phase stored; it is tried again without end, with a rebuild's
-//! pauses, and holds up no other space and no later rebuild. Deleting the
-//! space ends the hold, and removes what lies with the Hub's user.
+//! from the phase stored last.
+//!
+//! An operation counts as ended only when it succeeded (C119). The undo
+//! goes on past a repeat that failed only when the error says that the
+//! call changed nothing ([`changed_nothing`]): a refusal by a rule, a
+//! thing not found, a backend stopped or missing before it began. Any
+//! other error may have left the operation part-done; the same operation
+//! is asked again, and the kind finishes it. A step that fails leaves the
+//! space held and its phase stored; it is tried again without end, with a
+//! rebuild's pauses, by a task of its own that holds up no other space and
+//! no later rebuild. The row of the rebuild says how often, when last, and
+//! with what error. At a Hub's start the space is held at once, and the
+//! work goes to that task. A deletion of the space waits for the step
+//! under way; then the tries end, and what lies on either backend or with
+//! the Hub's user is removed.
 //!
 //! [`Dispatcher::hold`]: openseat_dispatch::Dispatcher::hold
 
@@ -89,8 +100,33 @@ pub fn already_on(to: &str) -> String {
 pub const NOT_ENDED: &str = "an earlier move of the space is not finished or undone yet; the \
      Hub tries it again, and the space can be rebuilt once it has ended";
 
-/// How often the end of the old instances and runs is looked at.
+/// How often the end of the old runs is looked at: first after this, then
+/// after twice as long each time, up to [`LOOK_MOST`].
 const LOOK: Duration = Duration::from_millis(20);
+const LOOK_MOST: Duration = Duration::from_secs(5);
+
+/// How long a deletion waits for the step of a move under way.
+pub(crate) const DELETION_WAIT: Duration = Duration::from_secs(60);
+
+/// Whether the error of an operation of a move says that the call changed
+/// nothing (C119): a refusal by a rule of the kind made before anything
+/// changed, a thing not found, a kind that does not move, or a backend
+/// that was stopped or missing before the operation began. Read from the
+/// error's kind together with its code. Anything else, `busy` included,
+/// may have left the operation part-done: it is asked again.
+pub fn changed_nothing(error: &Error) -> bool {
+    use openseat_exec::error::Error as Kind;
+    match Kind::of(error) {
+        Some(
+            kind @ (Kind::Refused(_)
+            | Kind::NotFound(_)
+            | Kind::Unsupported
+            | Kind::Stopped(_)
+            | Kind::Missing(_)),
+        ) => kind.code() == error.code,
+        Some(Kind::Busy(_) | Kind::Unassigned(_) | Kind::Mismatch { .. }) | None => false,
+    }
+}
 
 /// The moves this process drives, by space.
 #[derive(Default)]
@@ -98,7 +134,8 @@ pub(crate) struct Moves {
     moves: Mutex<HashMap<SpaceId, Moving>>,
     /// The spaces whose move a task of its own tries to end again.
     retrying: Mutex<HashSet<SpaceId>>,
-    /// The spaces deleted while a move held them: their tries end.
+    /// The spaces deleted while a move held them: their tries end, and
+    /// nothing of a move begins for them again.
     deleted: Mutex<HashSet<SpaceId>>,
 }
 
@@ -106,9 +143,14 @@ pub(crate) struct Moves {
 #[derive(Clone)]
 pub(crate) struct Moving {
     pub rebuild: RebuildId,
+    /// The space's name, for what an operator is told.
+    name: String,
     pub from: String,
     pub to: String,
-    pub by: UserId,
+    /// Whether `from` is known: a move a stopped Hub left is held before
+    /// its source is read from the store (C119).
+    from_known: bool,
+    pub by: Option<UserId>,
     /// Whether the rebuild allows a weaker target, for the checks made
     /// again under the gate.
     allow_weaker: bool,
@@ -121,15 +163,61 @@ pub(crate) struct Moving {
     /// The space's gate and the dispatcher's hold, from `stopping` to the
     /// end of the move.
     held: Option<Arc<Held>>,
+    /// Held by each attempt to finish or undo the move, and by a deletion
+    /// of the space: no two of them run at once.
+    step: Arc<tokio::sync::Mutex<()>>,
+    /// How often the move could not be finished or undone, and the last
+    /// error with its time.
+    tries: u32,
+    last_error: Option<(String, openseat_store::model::Millis)>,
     /// Whether the data was handed over; `None` until known.
     handed_over: Option<bool>,
     /// Set once the move's deployment has ended it: finished, or undone.
     ended: Option<MoveEnd>,
 }
 
-struct Held {
+impl Moving {
+    fn new(
+        rebuild: RebuildId,
+        row: &RebuildSpaceRow,
+        from: &str,
+        to: &str,
+        by: Option<UserId>,
+        allow_weaker: bool,
+    ) -> Self {
+        Self {
+            rebuild,
+            name: row.space_name.to_string(),
+            from: from.to_owned(),
+            to: to.to_owned(),
+            from_known: true,
+            by,
+            allow_weaker,
+            op_ended: false,
+            row: Arc::new(tokio::sync::Mutex::new(row.clone())),
+            held: None,
+            step: Arc::new(tokio::sync::Mutex::new(())),
+            tries: 0,
+            last_error: None,
+            handed_over: None,
+            ended: None,
+        }
+    }
+}
+
+pub(crate) struct Held {
     _gate: OwnedMutexGuard<()>,
     hold: Hold,
+}
+
+/// What a deletion holds of a space's move while it deletes the space:
+/// the move's step, and its gate and hold when it has them.
+pub(crate) struct ForDeletion {
+    /// The move's two backends, when this process knows them.
+    pub ends: Option<(String, String)>,
+    /// The space's gate and the dispatcher's hold, as the move took them.
+    pub held: Option<Arc<Held>>,
+    _step: tokio::sync::OwnedMutexGuard<()>,
 }
 
 /// How a move ended.
@@ -262,10 +350,22 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// `safeguards.backend_unprotected` when `to` is unprotected while the
     /// safeguards apply and the space holds secrets or integrations, or
-    /// is public: content there could read what the Hub's user reads.
+    /// is public: content there could read what the Hub's user reads. A
+    /// deployer with no check set refuses every move, as it refuses every
+    /// `public` (C119).
     async fn unprotected_refusal(&self, space: &Space, to: &str) -> Result<Option<Error>> {
         let Some(check) = self.inner.unprotected_check.get() else {
-            return Ok(None);
+            return Ok(Some(
+                Error::new(
+                    ErrorCode::SafeguardsBackendUnprotected,
+                    format!(
+                        "no check of unprotected backends is set on this deployer, so space `{}` \
+                         does not move to the backend `{to}`",
+                        space.name
+                    ),
+                )
+                .with_detail(json!({ "backend": to })),
+            ));
         };
         if !check(to) {
             return Ok(None);
@@ -358,22 +458,70 @@ impl<S: Store + 'static> Deployer<S> {
         by: UserId,
         allow_weaker: bool,
     ) {
-        locked(&self.inner.moves.deleted).remove(&row.space_id);
         locked(&self.inner.moves.moves).insert(
             row.space_id,
-            Moving {
-                rebuild,
-                from: from.to_owned(),
-                to: to.to_owned(),
-                by,
-                allow_weaker,
-                op_ended: false,
-                row: Arc::new(tokio::sync::Mutex::new(row.clone())),
-                held: None,
-                handed_over: None,
-                ended: None,
-            },
+            Moving::new(rebuild, row, from, to, Some(by), allow_weaker),
         );
+    }
+
+    /// Holds the space of a move no deployment of this process drives (a
+    /// move a stopped Hub left, or one whose task was let go), before
+    /// anything of it is read: its gate and the dispatcher's hold are
+    /// taken, so that nothing of the space starts and no deployment of it
+    /// goes on while the move is not ended (C119). Its source is read
+    /// later. Nothing when the move is known already.
+    pub(crate) async fn hold_move(&self, row: &RebuildSpaceRow, to: &str, by: Option<UserId>) {
+        let space = row.space_id;
+        if self.is_moving(space) || locked(&self.inner.moves.deleted).contains(&space) {
+            return;
+        }
+        let gate = self.gate(space).lock_owned().await;
+        // A deletion that held the gate meanwhile ended it for good.
+        if self.was_deleted(space) {
+            return;
+        }
+        let hold = self.inner.dispatcher.hold(space);
+        let mut moves = locked(&self.inner.moves.moves);
+        if moves.contains_key(&space) {
+            return;
+        }
+        let mut moving = Moving::new(row.rebuild_id, row, to, to, by, false);
+        moving.from_known = false;
+        moving.held = Some(Arc::new(Held { _gate: gate, hold }));
+        moves.insert(space, moving);
+    }
+
+    /// The spaces a move holds in this process that could not be finished
+    /// or undone yet, by name, with what an operator is told: the backends,
+    /// how often it was tried, when last, and the error (C119).
+    pub fn held_moves(&self) -> Vec<String> {
+        let mut held: Vec<String> = Vec::new();
+        for moving in locked(&self.inner.moves.moves).values() {
+            let Some((error, at)) = &moving.last_error else {
+                continue;
+            };
+            if moving.held.is_none() {
+                continue;
+            }
+            // A move a stopped Hub left may not have read its source yet.
+            let from = if moving.from_known {
+                format!("from `{}` ", moving.from)
+            } else {
+                String::new()
+            };
+            held.push(format!(
+                "space `{}` is held by a move {from}to `{}` that is not finished or undone \
+                 yet: tried {} time(s), last at {}: {error}. The Hub keeps trying; see \
+                 `openseat admin rebuilds {}`",
+                moving.name,
+                moving.to,
+                moving.tries,
+                openseat_types::api::Timestamp::from_millis(*at),
+                moving.rebuild
+            ));
+        }
+        held.sort();
+        held
     }
 
     /// The move of the space this process drives, if one.
@@ -557,20 +705,19 @@ impl<S: Store + 'static> Deployer<S> {
             log.hub(&format!(
                 "the space's data directory on `{from}` is empty; nothing is handed over"
             ));
-            let prepared = inner.backends.prepare_space_on(to, space.id).await;
+            inner.backends.prepare_space_on(to, space.id).await?;
             self.set_op_ended(space.id, true);
-            prepared?;
         } else {
             self.enter_phase(space.id, deployment, HANDED_OVER).await?;
-            let handed = inner.backends.hand_over_space(from, space.id).await;
+            // Ended only when it succeeded (C119): an error may have left
+            // it part-done, and the undo asks for it again first.
+            inner.backends.hand_over_space(from, space.id).await?;
             self.set_op_ended(space.id, true);
-            handed?;
             log.hub(&format!("`{from}` handed the space's data over"));
             go_on()?;
             self.enter_phase(space.id, deployment, TAKEN).await?;
-            let taken = inner.backends.take_space(to, space.id).await;
+            inner.backends.take_space(to, space.id).await?;
             self.set_op_ended(space.id, true);
-            taken?;
             log.hub(&format!("`{to}` took the space's data"));
         }
         if let Some(m) = locked(&inner.moves.moves).get_mut(&space.id) {
@@ -580,21 +727,24 @@ impl<S: Store + 'static> Deployer<S> {
         self.enter_phase(space.id, deployment, DEPLOYING).await
     }
 
-    /// Waits until no run of the space is going.
+    /// Waits until no run of the space is going: only the space's own
+    /// unfinished runs are read, with pauses that grow (C119).
     async fn runs_ended(&self, space: SpaceId) -> Result<()> {
+        let mut pause = LOOK;
         loop {
             let going = self
                 .inner
                 .store
-                .list_unfinished_runs()
+                .list_unfinished_runs_of(space)
                 .await?
                 .iter()
-                .any(|r| r.space_id == space && r.state == RunState::Running);
+                .any(|r| r.state == RunState::Running);
             if !going {
                 return Ok(());
             }
             self.inner.jobs.wake.notify_one();
-            tokio::time::sleep(LOOK).await;
+            tokio::time::sleep(pause).await;
+            pause = pause.saturating_mul(2).min(LOOK_MOST);
         }
     }
 
@@ -608,9 +758,10 @@ impl<S: Store + 'static> Deployer<S> {
         }
     }
 
-    /// The end of a move whose activation was stored: the queued runs
-    /// take the version active on the target, the space is let go, the
-    /// source's directory is removed, and `space.moved` written. An error
+    /// The end of a move whose activation was stored: the space is let go,
+    /// the source's directory is removed, and `space.moved` written. The
+    /// runs queued before or during the move take the version active on
+    /// the target when they are picked to start (C114, C119). An error
     /// leaves the space held, to be tried again.
     pub(crate) async fn finish_move(
         &self,
@@ -621,20 +772,6 @@ impl<S: Store + 'static> Deployer<S> {
         let Some(moving) = self.moving(space) else {
             return Ok(());
         };
-        // No run fails because of a move (C114): those queued before or
-        // during it start on the target, with the version active there.
-        if let Some(active) = inner
-            .store
-            .space(space)
-            .await?
-            .and_then(|s| s.active_version_id)
-            && let Some(version) = inner.store.version(active).await?
-        {
-            inner
-                .store
-                .move_queued_runs(space, &moving.to, version.id, version.number, self.now())
-                .await?;
-        }
         if let Some(m) = locked(&inner.moves.moves).get_mut(&space) {
             m.held = None;
             m.ended = Some(MoveEnd::Moved);
@@ -655,7 +792,7 @@ impl<S: Store + 'static> Deployer<S> {
         self.event(
             "space.moved",
             space,
-            Some(moving.by),
+            moving.by,
             None,
             json!({
                 "from": from,
@@ -696,35 +833,35 @@ impl<S: Store + 'static> Deployer<S> {
             inner.dispatcher.remove_space(space).await;
         }
         // The operation of the stored phase, when this process did not see
-        // it end, is repeated to its end before the reverse one starts: no
-        // two operations ever run on one tree (C114). Its error is the
-        // kind's to reverse; the undo goes on.
+        // it succeed, is repeated to its end before the reverse one starts:
+        // no two operations ever run on one tree (C114). The undo goes on
+        // past it only when it succeeded or its error says that nothing was
+        // changed; otherwise the phase stays, and it is asked again (C119).
         let repeat = !moving.op_ended;
         let backends = &inner.backends;
         match phase.as_deref() {
             Some(HANDED_OVER) => {
-                if repeat && let Err(e) = backends.hand_over_space(from, space).await {
-                    tracing::warn!(space = %space, "the hand-over repeated before the undo failed: {}", e.message);
+                if repeat {
+                    let repeated = backends.hand_over_space(from, space).await;
+                    self.repeated(space, "hand-over", repeated)?;
                 }
                 self.undo_phase(space, GIVEN_BACK).await?;
-                backends.take_space(from, space).await?;
+                self.take_back(from, space).await?;
             }
             Some(TAKEN | DEPLOYING | GIVING_BACK) => {
-                if repeat
-                    && phase.as_deref() == Some(TAKEN)
-                    && let Err(e) = backends.take_space(to, space).await
-                {
-                    tracing::warn!(space = %space, "the take repeated before the undo failed: {}", e.message);
+                if repeat && phase.as_deref() == Some(TAKEN) {
+                    let repeated = backends.take_space(to, space).await.map(|_| ());
+                    self.repeated(space, "take", repeated)?;
                 }
                 if phase.as_deref() != Some(GIVING_BACK) {
                     self.undo_phase(space, GIVING_BACK).await?;
                 }
                 backends.hand_over_space(to, space).await?;
                 self.undo_phase(space, GIVEN_BACK).await?;
-                backends.take_space(from, space).await?;
+                self.take_back(from, space).await?;
             }
             Some(GIVEN_BACK) => {
-                backends.take_space(from, space).await?;
+                self.take_back(from, space).await?;
             }
             // Nothing left the source. An empty directory the target made
             // for the move goes; one with anything in it stays.
@@ -760,6 +897,45 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(())
     }
 
+    /// The source takes the space's data back. A take it refuses is
+    /// followed by a hand-over of the source and a second take: a refused
+    /// hand-over may have left the tree in the neutral place with its top
+    /// still the space's user's (the helper's check that nothing of the
+    /// user runs, made again before the account goes), which a take
+    /// refuses and a hand-over finishes. In every other case of a refused
+    /// take the hand-over confirms, or refuses, and changes nothing
+    /// (C119, piece 4.3-J).
+    async fn take_back(&self, from: &str, space: SpaceId) -> Result<()> {
+        use openseat_exec::error::Error as Kind;
+        let backends = &self.inner.backends;
+        match backends.take_space(from, space).await {
+            Ok(_) => Ok(()),
+            Err(e) if matches!(Kind::of(&e), Some(Kind::Refused(_))) => {
+                tracing::info!(space = %space, backend = %from, "the source refused to take the data back: {}; its hand-over is asked first", e.message);
+                backends.hand_over_space(from, space).await?;
+                backends.take_space(from, space).await.map(|_| ())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The end of an operation repeated before an undo: it counts as ended
+    /// when it succeeded; the undo goes on past an error only when the
+    /// error says that nothing was changed ([`changed_nothing`]).
+    fn repeated(&self, space: SpaceId, what: &str, result: Result<()>) -> Result<()> {
+        match result {
+            Ok(()) => {
+                self.set_op_ended(space, true);
+                Ok(())
+            }
+            Err(e) if changed_nothing(&e) => {
+                tracing::info!(space = %space, "the {what} repeated before the undo changed nothing: {}; the undo goes on", e.message);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Ends a move no deployment of this process drives any more: one
     /// whose deployment ended, or one a stopped Hub left. It finishes if
     /// the space's record names the target, or its active version is on
@@ -775,6 +951,12 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// [`Deployer::settle_move`], with the reason an undo gives.
+    ///
+    /// The space is held before anything is read (C119): a move a stopped
+    /// Hub left takes the space's gate and the dispatcher's hold first, so
+    /// that a store that cannot be read leaves it held, not open. Each
+    /// attempt holds the move's step, which a deletion waits for; one that
+    /// finds the space deleted ends and touches no data.
     pub(crate) async fn settle_move_with(
         &self,
         row: &mut RebuildSpaceRow,
@@ -783,7 +965,9 @@ impl<S: Store + 'static> Deployer<S> {
         reason: Option<&str>,
     ) -> Result<Option<MoveEnd>> {
         let inner = &self.inner;
-        if let Some(moving) = self.moving(row.space_id) {
+        let id = row.space_id;
+        let deleted = || Ok(Some(MoveEnd::Undone("the space was deleted".to_owned())));
+        if let Some(moving) = self.moving(id) {
             if let Some(ended) = moving.ended.clone() {
                 *row = moving.row.lock().await.clone();
                 return Ok(Some(ended));
@@ -793,11 +977,34 @@ impl<S: Store + 'static> Deployer<S> {
         if row.phase.is_none() {
             return Ok(None);
         }
-        let Some(space) = inner.store.space(row.space_id).await? else {
+        if self.was_deleted(id) {
+            return deleted();
+        }
+        self.hold_move(row, to, by).await;
+        let Some(moving) = self.moving(id) else {
+            return deleted();
+        };
+        let _step = Arc::clone(&moving.step).lock_owned().await;
+        if self.was_deleted(id) {
+            return deleted();
+        }
+        // Another attempt may have ended it meanwhile.
+        let Some(moving) = self.moving(id) else {
+            return Ok(None);
+        };
+        if let Some(ended) = moving.ended.clone() {
+            *row = moving.row.lock().await.clone();
+            return Ok(Some(ended));
+        }
+        *row = moving.row.lock().await.clone();
+        if row.phase.is_none() {
+            return Ok(None);
+        }
+        let Some(space) = inner.store.space(id).await? else {
             // Deleted: its deletion removed its directories.
-            self.forget_move(row.space_id);
+            self.forget_move(id);
             row.phase = None;
-            return Ok(Some(MoveEnd::Undone("the space was deleted".to_owned())));
+            return deleted();
         };
         let recorded = inner.store.space_backend(space.id).await?;
         let active = match space.active_version_id {
@@ -805,9 +1012,10 @@ impl<S: Store + 'static> Deployer<S> {
             None => None,
         };
         let on_target = active.as_ref().and_then(|v| v.backend.as_deref()) == Some(to);
-        let from = match self.moving(space.id) {
-            Some(moving) => moving.from,
-            None => match &recorded {
+        let from = if moving.from_known {
+            moving.from.clone()
+        } else {
+            let from = match &recorded {
                 Some(name) if name != to => name.clone(),
                 _ => {
                     // The record names the target: the source is where an
@@ -822,18 +1030,14 @@ impl<S: Store + 'static> Deployer<S> {
                         .find(|b| b != to)
                         .unwrap_or_else(|| to.to_owned())
                 }
-            },
+            };
+            if let Some(m) = locked(&inner.moves.moves).get_mut(&id) {
+                m.from.clone_from(&from);
+                m.from_known = true;
+                m.by = m.by.or(by).or(Some(space.owner_id));
+            }
+            from
         };
-        if self.moving(space.id).is_none() {
-            self.begin_move(
-                row.rebuild_id,
-                row,
-                &from,
-                to,
-                by.unwrap_or(space.owner_id),
-                false,
-            );
-        }
         if recorded.as_deref() == Some(to) || on_target {
             if let Some(recorded) = recorded.as_deref()
                 && recorded != to
@@ -867,16 +1071,47 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(Some(MoveEnd::Undone(reason)))
     }
 
+    fn was_deleted(&self, space: SpaceId) -> bool {
+        locked(&self.inner.moves.deleted).contains(&space)
+    }
+
     /// Whether a task of its own tries to end the move of the space.
     pub(crate) fn retrying_move(&self, space: SpaceId) -> bool {
         locked(&self.inner.moves.retrying).contains(&space)
     }
 
+    /// Notes a try of a move that could not be finished or undone (C119):
+    /// how often, when, and the error, in memory for `admin status` and in
+    /// the reason of the space's row of the rebuild, whose phase stays.
+    pub(crate) async fn note_failed_try(&self, space: SpaceId, error: &Error) {
+        let now = self.now();
+        let noted = locked(&self.inner.moves.moves).get_mut(&space).map(|m| {
+            m.tries += 1;
+            m.last_error = Some((error.message.clone(), now));
+            (m.tries, Arc::clone(&m.row))
+        });
+        let Some((tries, row)) = noted else {
+            return;
+        };
+        let mut row = row.lock().await;
+        let mut next = row.clone();
+        next.reason = Some(format!(
+            "the move is not finished or undone yet; tried {tries} time(s), last at {}: {}. The \
+             Hub keeps trying, and the space stays stopped meanwhile",
+            openseat_types::api::Timestamp::from_millis(now),
+            error.message
+        ));
+        if self.write_move_row(&next).await.is_ok() {
+            *row = next;
+        }
+    }
+
     /// Tries to end a move that could not be finished or undone, again
     /// and again, with the pauses of a rebuild, until it ends or the space
     /// is deleted (C114). One task per space; the space stays held
-    /// meanwhile, and nothing else waits for it.
-    pub(crate) fn retry_move(&self, row: RebuildSpaceRow, to: &str, by: Option<UserId>) {
+    /// meanwhile, and nothing else waits for it. With `now`, the first try
+    /// is made at once: a move a stopped Hub left (C119).
+    pub(crate) fn retry_move(&self, row: RebuildSpaceRow, to: &str, by: Option<UserId>, now: bool) {
         let space = row.space_id;
         if !locked(&self.inner.moves.retrying).insert(space) {
             return;
@@ -888,10 +1123,12 @@ impl<S: Store + 'static> Deployer<S> {
             let pauses = crate::rebuild::PAUSES;
             let mut tries = 0;
             loop {
-                let pause = pauses[tries.min(pauses.len() - 1)];
+                if !(now && tries == 0) {
+                    let pause = pauses[(tries - usize::from(now)).min(pauses.len() - 1)];
+                    inner.clock.sleep(pause).await;
+                }
                 tries += 1;
-                inner.clock.sleep(pause).await;
-                if locked(&inner.moves.deleted).contains(&space) {
+                if deployer.was_deleted(space) {
                     break;
                 }
                 match deployer.settle_move(&mut row, &to, by).await {
@@ -907,6 +1144,7 @@ impl<S: Store + 'static> Deployer<S> {
                     }
                     Err(e) => {
                         tracing::warn!(space = %space, "a move could not be finished or undone yet: {}; the Hub tries again", e.message);
+                        deployer.note_failed_try(space, &e).await;
                     }
                 }
             }
@@ -915,16 +1153,83 @@ impl<S: Store + 'static> Deployer<S> {
         });
     }
 
-    /// Ends the hold of a move on a space about to be deleted (C114): its
-    /// tries stop, and the backends of the move are returned, so that
-    /// what lies with the Hub's user can be removed after the deletion.
-    pub(crate) fn end_move_for_deletion(&self, space: SpaceId) -> Option<(String, String)> {
-        let gone = locked(&self.inner.moves.moves).remove(&space)?;
+    /// Waits, up to [`DELETION_WAIT`], for the step of the space's move
+    /// under way, and keeps it from the next one: what a deletion holds
+    /// while it deletes the space (C119). `None` when no move is known in
+    /// this process; an error when the step did not end in time, and then
+    /// nothing of the move has changed.
+    pub(crate) async fn move_for_deletion(&self, space: SpaceId) -> Result<Option<ForDeletion>> {
+        let Some(moving) = self.moving(space) else {
+            return Ok(None);
+        };
+        let step = tokio::select! {
+            step = Arc::clone(&moving.step).lock_owned() => step,
+            () = self.inner.clock.sleep(DELETION_WAIT) => {
+                return Err(Error::new(
+                    ErrorCode::DeployInProgress,
+                    "a step of the space's move did not end in time; the move goes on as it \
+                     was. Delete the space again",
+                ));
+            }
+        };
+        // The step that ran may have ended the move.
+        let Some(moving) = self.moving(space) else {
+            return Ok(None);
+        };
+        Ok(Some(ForDeletion {
+            ends: moving
+                .from_known
+                .then(|| (moving.from.clone(), moving.to.clone())),
+            held: moving.held.clone(),
+            _step: step,
+        }))
+    }
+
+    /// Ends the move of a deleted space (C114, C119): its tries stop,
+    /// nothing of a move begins for it again, and its hold goes.
+    pub(crate) fn end_move_for_deletion(&self, space: SpaceId) {
         locked(&self.inner.moves.deleted).insert(space);
-        let ends = (gone.from.clone(), gone.to.clone());
+        let gone = locked(&self.inner.moves.moves).remove(&space);
         drop(gone);
         self.inner.jobs.wake.notify_one();
-        Some(ends)
+    }
+
+    /// The two backends of a move of the space that the store holds a
+    /// phase for: the rebuild's target, and the source that the space's
+    /// record or its versions name. Read before a deletion, so that a
+    /// deletion repeated after a failed one finds them still (C119).
+    pub(crate) async fn stored_move_ends(
+        &self,
+        space: SpaceId,
+    ) -> Result<Option<(String, String)>> {
+        let store = &self.inner.store;
+        let mut rebuilds = store.unsettled_rebuilds().await?;
+        if let Some(running) = store.running_rebuild().await? {
+            rebuilds.push(running);
+        }
+        for (rebuild, rows) in rebuilds {
+            let Some(to) = rebuild.to_backend else {
+                continue;
+            };
+            if !rows
+                .iter()
+                .any(|r| r.space_id == space && r.phase.is_some())
+            {
+                continue;
+            }
+            let from = match store.space_backend(space).await? {
+                Some(name) if name != to => name,
+                _ => store
+                    .list_versions(space)
+                    .await?
+                    .iter()
+                    .filter_map(|v| v.backend.clone())
+                    .find(|b| *b != to)
+                    .unwrap_or_else(|| to.clone()),
+            };
+            return Ok(Some((from, to)));
+        }
+        Ok(None)
     }
 
     /// Removes what a deleted space's move left with the Hub's user, and
@@ -932,7 +1237,11 @@ impl<S: Store + 'static> Deployer<S> {
     /// takes the data back removes it then. Best effort, logged.
     pub(crate) async fn discard_moved_data(&self, space: SpaceId, ends: (String, String)) {
         let backends = &self.inner.backends;
-        for name in [ends.0.as_str(), ends.1.as_str()] {
+        let mut names = vec![ends.0];
+        if ends.1 != names[0] {
+            names.push(ends.1);
+        }
+        for name in &names {
             if backends.take_space(name, space).await.is_ok()
                 && let Err(e) = backends.remove_space_on(Some(name), space).await
             {
@@ -969,5 +1278,68 @@ impl<S: Store + 'static> Deployer<S> {
             );
         }
         Ok(moving)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::changed_nothing;
+    use openseat_exec::error::{self as kind, Error as Kind};
+    use openseat_types::error::{Error, ErrorCode};
+
+    /// C119: one test for each class of error of an operation of a move.
+    #[test]
+    fn a_refusal_by_a_rule_changed_nothing() {
+        assert!(changed_nothing(&kind::refused(
+            "`take_space`",
+            "a unit of the space's user runs"
+        )));
+        // A kind that does not move asked nothing either.
+        assert!(changed_nothing(&kind::unsupported("take_space")));
+    }
+
+    #[test]
+    fn a_thing_not_found_changed_nothing() {
+        assert!(changed_nothing(&kind::not_found(
+            "`hand_over_space`",
+            "no data directory here"
+        )));
+    }
+
+    #[test]
+    fn a_backend_stopped_or_missing_before_the_operation_began_changed_nothing() {
+        assert!(changed_nothing(&Error::from(Kind::Stopped("b".into()))));
+        assert!(changed_nothing(&Error::from(Kind::Missing("b".into()))));
+    }
+
+    #[test]
+    fn busy_is_always_asked_again() {
+        assert!(!changed_nothing(&kind::busy(
+            "the space's data",
+            "another request moves it"
+        )));
+    }
+
+    #[test]
+    fn an_error_of_no_known_class_may_have_changed_something() {
+        // A walk stopped part-way, a helper that did not answer, anything.
+        for error in [
+            Error::new(ErrorCode::InstanceLost, "the walk was stopped part-way"),
+            Error::new(
+                ErrorCode::IsolationProtectionMissing,
+                "the helper is not there",
+            ),
+            Error::new(ErrorCode::DeployInterrupted, "anything"),
+            Error::from(Kind::Mismatch {
+                recorded: "a".into(),
+                chosen: "b".into(),
+            }),
+        ] {
+            assert!(!changed_nothing(&error), "{error:?}");
+        }
+        // A mark whose code is not its kind's is not believed.
+        let mut odd = kind::refused("`take_space`", "refused");
+        odd.code = ErrorCode::DeployInterrupted;
+        assert!(!changed_nothing(&odd));
     }
 }
