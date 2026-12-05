@@ -223,12 +223,14 @@ async fn only_paths_under_the_prefix_on_the_hub_s_host_reach_a_space() {
     }
     assert_eq!(upstream.seen().len(), forwarded);
 
-    // Dots in the rest of the path are the application's to read; they
-    // do not change which space answers.
+    // A dot segment is refused before any space is looked for: it would
+    // not change which space answers, but the application, or a server
+    // before it, could read it as another path, `/.openseat/` among them.
     let private = hub.resolver.add("private");
+    let before = upstream.seen().len();
     let dotted = get(HUB, "/s/sales/../private/").send(hub.addr).await;
-    assert_eq!(dotted.status, 200);
-    assert_eq!(upstream.last().request_line(), "GET /../private/ HTTP/1.1");
+    assert_eq!(dotted.status, 400);
+    assert_eq!(upstream.seen().len(), before);
     let direct = get(HUB, "/s/private/").send(hub.addr).await;
     assert_eq!(direct.status, 401);
     let _ = private;

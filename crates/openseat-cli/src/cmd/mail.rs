@@ -30,7 +30,7 @@ pub struct MailArgs {
     clear: bool,
     /// A variant's own settings. A variant without them mails its
     /// failures to the space's on-failure list and its successes to nobody.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", value_parser = super::variants::parse_variant)]
     variant: Option<String>,
 }
 

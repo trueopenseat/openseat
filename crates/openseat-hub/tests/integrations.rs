@@ -9,6 +9,8 @@
 
 #[path = "common/standin.rs"]
 mod standin;
+#[path = "common/types_dir.rs"]
+mod types_dir;
 
 use openseat_auth::Principal;
 use openseat_hub::startup;
@@ -108,7 +110,16 @@ async fn fixture_in(content: &str) -> Fixture {
         &opentelemetry::metrics::MeterProvider::meter(&meters, "test"),
         Arc::new(openseat_telemetry::DropCounts::default()),
     );
-    let app = startup::build(config, Some(metrics)).await.unwrap();
+    // The Hub's program evaluates the operator's content types; this
+    // process is the test program.
+    let app = startup::build_with(
+        config,
+        Some(metrics),
+        Arc::new(openseat_auth::SystemClock),
+        openseat_hub::eval_child::Checker::new(env!("CARGO_BIN_EXE_openseat-hub")),
+    )
+    .await
+    .unwrap();
     let otp = app.auth.init_admin("admin", None).await.unwrap();
     let principal = admin_principal(&app, &otp.password).await;
     let other = app
@@ -1615,18 +1626,136 @@ async fn an_unapproved_part_shows_who_changed_it_after_a_later_approval_of_anoth
     assert_eq!(shown.changed[0].names, ["API_KEY"]);
 }
 
+/// A job type of the operator's that needs no tool: its run writes a page.
+const PAGE_STAR: &str = r#"content_type(name = "page", api_version = 1, definition_version = "1.0.0",
+             kind = "job")
+
+def detect(bundle):
+    return None
+
+def plan(ctx):
+    return job_plan(
+        environment = no_environment(),
+        run = run(command = ["/bin/bash", "./render.sh", "{output}"]),
+        outputs = outputs(),
+        params = params_env() if ctx.params else None,
+    )
+"#;
+
+/// A bundle of the `page` type, of the project file with `more` appended.
+fn page_bundle(more: &str) -> Vec<u8> {
+    let project = format!(
+        "schema_version = 1\n\n[space]\nname = \"report\"\ntype = \"page\"\n\n\
+         [params.region]\ntype = \"string\"\ndefault = \"EMEA\"\n{more}"
+    );
+    let files = [
+        ("openseat.toml", project.as_str()),
+        ("render.sh", "#!/bin/bash\necho page > \"$1/index.html\"\n"),
+    ];
+    let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    for (path, text) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(text.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, path, text.as_bytes())
+            .unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+/// Uploads the bundle and deploys it as `user`, with `keep_settings` or
+/// not, through the deployer as the API does; the deployment must succeed.
+async fn deploy_page(
+    f: &Fixture,
+    space: openseat_types::id::SpaceId,
+    user: UserId,
+    keep: bool,
+    more: &str,
+) {
+    let bundle = f
+        .app
+        .deployer
+        .bundles()
+        .store_archive(space, &page_bundle(more), now())
+        .await
+        .unwrap()
+        .bundle
+        .id;
+    let begun = f
+        .app
+        .deployer
+        .create_deployment_of(
+            space,
+            openseat_deploy::deployment::DeployFrom::Bundle(bundle),
+            user,
+            false,
+            keep,
+        )
+        .await
+        .unwrap();
+    let ended = f.app.deployer.wait_deployment(begun.id).await.unwrap();
+    assert_eq!(
+        ended.state,
+        model::DeploymentState::Succeeded,
+        "{:?}",
+        f.app.deployer.deployment_error(&ended)
+    );
+    assert_eq!(ended.keep_settings, keep);
+}
+
 /// A variant's values are settings, and the owner's approval covers them
 /// (G-3, C23): a deployment by a collaborator that adds a variant keeps the
 /// owner's token from the next run; so does an owner's deployment with
 /// `keep_settings` after it, which approves the version alone. The
-/// owner's approval of the whole state gives the token again.
+/// owner's approval of the whole state gives the token again. The
+/// deployments are real ones, so the part the deployer records is the
+/// one under test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_variant_added_by_a_collaborator_needs_the_owners_approval() {
     use openseat_deploy::approval::{self, Part};
     use openseat_store::repo::SpaceRepo;
-    let f = fixture().await;
+    let types = types_dir::new();
+    std::fs::write(types.path().join("page.star"), PAGE_STAR).unwrap();
+    let f = fixture_in(&format!(
+        "mode = \"subdomain\"\ndomain = \"apps.test\"\n[content_types]\ndir = \"{}\"",
+        types.path().display()
+    ))
+    .await;
     connect(&f, &f.app.integrations, f.admin, "s1").await;
-    let (space, _, _) = owner_job(&f, 0).await;
+    let (space, _) = f
+        .app
+        .deployer
+        .ensure_space(&"report".parse().unwrap(), "page", None, None, f.admin)
+        .await
+        .unwrap();
+    f.app
+        .store
+        .put_attachment(&model::Attachment {
+            space_id: space.id,
+            integration_id: f.o2.id,
+            attached_as: openseat_types::api::hub_socket::AttachedAs::Owner,
+            attached_by: f.admin,
+            attached_at: now(),
+        })
+        .await
+        .unwrap();
+    // The owner's first deployment, and the owner's approval of the whole.
+    deploy_page(&f, space.id, f.admin, false, "").await;
+    let space = f.app.store.space(space.id).await.unwrap().unwrap();
+    f.app
+        .store
+        .set_approved(
+            space.id,
+            &approval::everything(&space, f.admin, now()),
+            now(),
+        )
+        .await
+        .unwrap();
     let ask = |socket: std::path::PathBuf| async move {
         on_socket(&socket, "/v1/integrations/o2/token", "{}").await
     };
@@ -1656,40 +1785,34 @@ async fn a_variant_added_by_a_collaborator_needs_the_owners_approval() {
             .unwrap();
         (unit, socket)
     };
-
-    // A collaborator's deployment: a new version whose project file adds
-    // a variant. The deployer records nothing for someone who is not the
-    // owner.
     let (unit, socket) = next_run(space.clone());
     assert_eq!(ask(socket).await.0, 200);
     f.app.hub_sockets.release(&unit);
-    let mut deployed = f.app.store.space(space.id).await.unwrap().unwrap();
-    deployed.active_version_id = Some(openseat_types::id::VersionId::new());
-    deployed.settings.variants.insert(
-        openseat_types::params::VariantName::parse("apac").unwrap(),
-        openseat_types::settings::VariantSettings {
-            params: [("region".to_owned(), serde_json::json!("APAC"))].into(),
-            ..Default::default()
-        },
+
+    // A collaborator's deployment of a project file that adds a variant.
+    let apac = "\n[variants.apac]\nparams = { region = \"APAC\" }\n";
+    deploy_page(&f, space.id, f.other, false, apac).await;
+    let deployed = f.app.store.space(space.id).await.unwrap().unwrap();
+    assert_ne!(deployed.active_version_id, space.active_version_id);
+    assert_eq!(deployed.settings.variants.len(), 1);
+    let approved = f.app.store.space_hub(space.id).await.unwrap().approved;
+    assert_eq!(
+        approval::differing(&approved, &deployed),
+        [Part::Version, Part::Settings]
     );
-    deployed.updated_at = now();
-    let deployed = f.app.store.update_space(&deployed).await.unwrap();
-    approval::record(&f.app.store, &deployed, f.other, Part::Version, now())
-        .await
-        .unwrap();
     let (unit, socket) = next_run(deployed.clone());
     assert_eq!(code(ask(socket).await), needed);
     f.app.hub_sockets.release(&unit);
 
     // The owner deploys with `keep_settings`: the version is approved,
     // the collaborator's variant is not.
-    let mut kept = deployed.clone();
-    kept.active_version_id = Some(openseat_types::id::VersionId::new());
-    kept.updated_at = now();
-    let kept = f.app.store.update_space(&kept).await.unwrap();
-    approval::record(&f.app.store, &kept, f.admin, Part::VersionAlone, now())
-        .await
-        .unwrap();
+    deploy_page(&f, space.id, f.admin, true, apac).await;
+    let kept = f.app.store.space(space.id).await.unwrap().unwrap();
+    assert_ne!(kept.active_version_id, deployed.active_version_id);
+    assert_eq!(kept.settings, deployed.settings);
+    let approved = f.app.store.space_hub(space.id).await.unwrap().approved;
+    assert_eq!(approved.version_id, kept.active_version_id);
+    assert_eq!(approval::differing(&approved, &kept), [Part::Settings]);
     let (unit, socket) = next_run(kept.clone());
     assert_eq!(code(ask(socket.clone()).await), needed);
 

@@ -248,13 +248,7 @@ async fn access_is_checked_before_anything_is_said_about_a_file() {
     let mallory = openseat_types::id::UserId::new();
     let session = site.hub.access.session_for(mallory, "mallory", site.space);
     let cookie = format!("{CONTENT}={session}");
-    for target in [
-        "/",
-        "/report.html",
-        "/nothing.html",
-        "/chapters",
-        "/%2e%2e/x",
-    ] {
+    for target in ["/", "/report.html", "/nothing.html", "/chapters"] {
         let reply = get(REPORT, target)
             .cookie(&cookie)
             .send(site.hub.addr)
@@ -263,6 +257,14 @@ async fn access_is_checked_before_anything_is_said_about_a_file() {
         assert!(reply.header("etag").is_none());
         assert!(!reply.text().contains("the report"));
     }
+    // A dot segment is refused before anything, for everyone alike: the
+    // answer says nothing about the space or its files.
+    let dotted = get(REPORT, "/%2e%2e/x")
+        .cookie(&cookie)
+        .send(site.hub.addr)
+        .await;
+    assert_eq!(dotted.status, 400);
+    assert!(dotted.header("etag").is_none());
     // Also with a tag that matches: no `304` tells them the file is there.
     let conditional = get(REPORT, "/")
         .cookie(&cookie)
@@ -384,6 +386,7 @@ async fn a_path_that_would_leave_the_tree_never_gets_a_file() {
         "/%zz",
         "/%ff",
         "/%c0%ae%c0%ae/secret.txt",
+        "/%252e%252e/secret.txt",
     ];
     for target in malformed {
         let raw = send_raw(
@@ -403,7 +406,6 @@ async fn a_path_that_would_leave_the_tree_never_gets_a_file() {
     let not_found = [
         "//etc/passwd",
         "/site_libs//app.js",
-        "/%252e%252e/secret.txt",
         "/..%252fsecret.txt",
         "/etc/passwd",
         "/secret.txt",

@@ -2,7 +2,9 @@
 //! repository's `tests/fixtures` deployed with one parameter of each type,
 //! with the `openseat-hub` binary, the `process` backend and the CLI. Each
 //! run gets the defaults of `[params]`, or the values given for it; each
-//! page and script prints every value with its type. A run with values
+//! page and script prints every value with its type. The hostile values
+//! of the verification plan, given as a variant's values, reach each
+//! document as those exact strings and run nothing. A run with values
 //! given by a collaborator never gets the owner's token (C27), against the
 //! stand-ins of `common/standin.rs`.
 //!
@@ -572,6 +574,226 @@ esac
     }
     assert!(ran.stdout.contains("CMDLINE clean"), "{}", ran.all());
     assert!(!Path::new(marker).exists(), "a value was evaluated");
+}
+
+// ------------------------------------------- hostile values of a variant
+
+/// The hostile values of the verification plan (G-1), with the marker
+/// that a value which ran would create.
+fn hostile_values(marker: &str) -> [String; 10] {
+    [
+        format!("\"; touch {marker}; \""),
+        "--output-dir=/etc".to_owned(),
+        "../../secret".to_owned(),
+        "---".to_owned(),
+        "!!python/object:os.system".to_owned(),
+        format!("!expr file.create(\"{marker}\")"),
+        format!("`r file.create(\"{marker}\")`"),
+        "'''".to_owned(),
+        format!("$(touch {marker})"),
+        "{a: b}".to_owned(),
+    ]
+}
+
+/// A value's bytes in hexadecimal, as the documents below print them: a
+/// page escapes what it shows, its hexadecimal form is exact.
+fn hex(value: &str) -> String {
+    value.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The YAML header's declarations of the ten parameters, for R.
+fn r_params_header() -> String {
+    (0..10).map(|n| format!("  h{n}: \"none\"\n")).collect()
+}
+
+/// Prints each parameter's value in hexadecimal, with its class.
+const R_HEX_CHUNK: &str = r#"```{r}
+for (name in names(params)) {
+  value <- params[[name]]
+  bytes <- paste(sprintf("%02x", as.integer(charToRaw(enc2utf8(value)))), collapse = "")
+  cat(paste0("value ", name, "=", bytes, " (", class(value)[[1]], ")\n"))
+}
+```
+"#;
+
+/// A copy of the fixture whose document at `file` is replaced by
+/// `document`, and whose project file declares ten string parameters and
+/// a variant `hostile` that gives each one of the hostile values.
+fn hostile_project(
+    hub: &Hub,
+    fixture: &str,
+    space: &str,
+    expected: &str,
+    file: &str,
+    document: &str,
+    values: &[String; 10],
+) -> PathBuf {
+    let dir = hub.dir.path().join("projects").join(space);
+    copy_tree(&repo_fixture(fixture), &dir);
+    std::fs::write(dir.join(file), document).unwrap();
+    let ran = admin(hub, Some(&dir), &["init"]).ok();
+    let mut text = std::fs::read_to_string(dir.join("openseat.toml")).unwrap();
+    let parsed: toml::Table = text.parse().unwrap();
+    assert_eq!(
+        parsed["space"]["type"].as_str(),
+        Some(expected),
+        "{}",
+        ran.all()
+    );
+    let mut given = toml::Table::new();
+    for (n, value) in values.iter().enumerate() {
+        text.push_str(&format!(
+            "\n[params.h{n}]\ntype = \"string\"\ndefault = \"none\"\n"
+        ));
+        given.insert(format!("h{n}"), value.clone().into());
+    }
+    let mut variant = toml::Table::new();
+    variant.insert("params".to_owned(), toml::Value::Table(given));
+    let mut variants = toml::Table::new();
+    variants.insert("hostile".to_owned(), toml::Value::Table(variant));
+    let mut table = toml::Table::new();
+    table.insert("variants".to_owned(), toml::Value::Table(variants));
+    text.push('\n');
+    text.push_str(&table.to_string());
+    std::fs::write(dir.join("openseat.toml"), text).unwrap();
+    dir
+}
+
+/// Deploys, waits for the refresh of the variant that the activation
+/// queues, and checks that its page shows each hostile value exactly, as
+/// a string of the document's `string_class`, and that none ran.
+fn hostile_values_arrive_through(hub: &Hub, dir: &Path, space: &str, string_class: &str) {
+    deploy(hub, dir);
+    let bearer = format!("Bearer {}", hub.token("admin"));
+    let text = hub.wait_for(
+        &format!("the page of variant `hostile` of {space}"),
+        Duration::from_secs(900),
+        || {
+            let reply = hub.space(
+                space,
+                "GET",
+                "/.openseat/variants/hostile/",
+                &[("Authorization", bearer.as_str())],
+            );
+            (reply.status == 200).then(|| reply.text())
+        },
+    );
+    let marker = hub.dir.path().join("hostile-marker");
+    for (n, value) in hostile_values(marker.to_str().unwrap()).iter().enumerate() {
+        let line = format!("value h{n}={} ({string_class})", hex(value));
+        assert!(text.contains(&line), "no `{line}` (h{n}) in:\n{text}");
+    }
+    assert!(!marker.exists(), "a value was evaluated");
+    // The space's own page has the defaults.
+    let own = page(hub, space);
+    let line = format!("value h0={} ({string_class})", hex("none"));
+    assert!(own.contains(&line), "no `{line}` in:\n{own}");
+}
+
+/// [3d.2-C]: the hostile values, given as a variant's values, reach an R
+/// Markdown document as those exact strings, and nothing runs them.
+#[test]
+fn hostile_values_of_a_variant_reach_an_r_markdown_document_as_text() {
+    let what = "the R Markdown test of a variant's hostile values";
+    let Some(pandoc) = tool_or_skip("pandoc", PANDOC_VARIABLE, what) else {
+        return;
+    };
+    let Some(r) = r_or_skip(what) else {
+        return;
+    };
+    let hub = Hub::new();
+    configure_r(&hub, &r);
+    install(&hub, &pandoc);
+    let hub = started(hub);
+    let space = "rmarkdown-hostile";
+    let marker = hub.dir.path().join("hostile-marker");
+    let values = hostile_values(marker.to_str().unwrap());
+    let document = format!(
+        "---\ntitle: \"Hostile values\"\noutput: html_document\nparams:\n{}---\n\n\
+         OPENSEAT_FIXTURE rmarkdown-hostile\n\n{R_HEX_CHUNK}",
+        r_params_header()
+    );
+    let dir = hostile_project(
+        &hub,
+        "rmarkdown-params",
+        space,
+        "rmarkdown",
+        "report.Rmd",
+        &document,
+        &values,
+    );
+    set_runtime(&dir, "r", &r.version);
+    hostile_values_arrive_through(&hub, &dir, space, "character");
+}
+
+/// [3d.2-C]: the same through Quarto with knitr.
+#[test]
+fn hostile_values_of_a_variant_reach_a_quarto_document_with_r_as_text() {
+    let what = "the Quarto test of a variant's hostile values with R";
+    let Some(quarto) = tool_or_skip("quarto", QUARTO_VARIABLE, what) else {
+        return;
+    };
+    let Some(r) = r_or_skip(what) else {
+        return;
+    };
+    let hub = Hub::new();
+    configure_r(&hub, &r);
+    install(&hub, &quarto);
+    let hub = started(hub);
+    let space = "quarto-r-hostile";
+    let marker = hub.dir.path().join("hostile-marker");
+    let values = hostile_values(marker.to_str().unwrap());
+    let document = format!(
+        "---\ntitle: \"Hostile values\"\nformat: html\nparams:\n{}---\n\n\
+         OPENSEAT_FIXTURE quarto-r-hostile\n\n{R_HEX_CHUNK}",
+        r_params_header()
+    );
+    let dir = hostile_project(
+        &hub,
+        "quarto-r-params",
+        space,
+        "quarto",
+        "report.qmd",
+        &document,
+        &values,
+    );
+    set_runtime(&dir, "r", &r.version);
+    hostile_values_arrive_through(&hub, &dir, space, "character");
+}
+
+/// [3d.2-C]: the same through Quarto with Jupyter, which puts the values
+/// in the cell tagged `parameters`.
+#[test]
+fn hostile_values_of_a_variant_reach_a_quarto_document_with_python_as_text() {
+    let what = "the Quarto test of a variant's hostile values with Python";
+    let Some(quarto) = tool_or_skip("quarto", QUARTO_VARIABLE, what) else {
+        return;
+    };
+    let hub = Hub::new();
+    install(&hub, &quarto);
+    let hub = started(hub);
+    let space = "quarto-python-hostile";
+    let marker = hub.dir.path().join("hostile-marker");
+    let values = hostile_values(marker.to_str().unwrap());
+    let defaults: String = (0..10).map(|n| format!("h{n} = \"none\"\n")).collect();
+    let document = format!(
+        "---\ntitle: \"Hostile values\"\nformat: html\njupyter: python3\n---\n\n\
+         OPENSEAT_FIXTURE quarto-python-hostile\n\n\
+         ```{{python}}\n#| tags: [parameters]\n{defaults}```\n\n\
+         ```{{python}}\nfor n in range(10):\n    value = globals()[f\"h{{n}}\"]\n    \
+         print(f\"value h{{n}}={{value.encode().hex()}} ({{type(value).__name__}})\")\n```\n"
+    );
+    let dir = hostile_project(
+        &hub,
+        "quarto-python-params",
+        space,
+        "quarto",
+        "report.qmd",
+        &document,
+        &values,
+    );
+    set_runtime(&dir, "python", &common::python_version());
+    hostile_values_arrive_through(&hub, &dir, space, "str");
 }
 
 /// The script of the G-3 test: it waits for a file `go` in the space's

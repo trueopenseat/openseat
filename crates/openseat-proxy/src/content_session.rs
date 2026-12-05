@@ -57,43 +57,111 @@ const STATE_LIFE_S: u64 = 600;
 pub const VARIANTS_PREFIX: &str = "/.openseat/variants";
 
 /// Whether a path is reserved for the Hub. The first segment counts also
-/// when it is written with escapes (`/%2Eopenseat/`): an application that
-/// decodes its path must not receive what the Hub keeps for itself.
+/// when it is written otherwise than plainly: with escapes, decoded once
+/// or twice (`/%2Eopenseat/`, `/%252Eopenseat/`), with a `;` parameter or
+/// a NUL after the name, with an over-long UTF-8 form of a character, or
+/// in another letter case. An application that reads its path in any of
+/// those ways must not receive what the Hub keeps for itself.
 pub fn is_reserved(path: &str) -> bool {
     let plain = path
         .strip_prefix(RESERVED_PREFIX)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-    plain || first_segment_decoded(path).is_some_and(|first| first == RESERVED_PREFIX[1..])
+    plain
+        || first_segment_canonical(path)
+            .is_some_and(|first| first.eq_ignore_ascii_case(&RESERVED_PREFIX.as_bytes()[1..]))
 }
 
-/// The first segment of `path`, with its escapes decoded and cut at a
-/// decoded `/` or `\`; `None` when it holds no escape or a broken one.
-fn first_segment_decoded(path: &str) -> Option<String> {
+/// The first segment of `path` as the most lenient reader would take it:
+/// percent-decoded up to twice, cut at a decoded `/` or `\`, at `;` and at
+/// NUL, with over-long UTF-8 forms of ASCII characters read as those
+/// characters. `None` when the path does not begin with `/`.
+fn first_segment_canonical(path: &str) -> Option<Vec<u8>> {
     let rest = path.strip_prefix('/')?;
-    let raw = rest.split('/').next().unwrap_or("");
-    if !raw.contains('%') {
-        return None;
+    let mut bytes = rest.split('/').next().unwrap_or("").as_bytes().to_vec();
+    for _ in 0..2 {
+        if !bytes.contains(&b'%') {
+            break;
+        }
+        match percent_decoded(&bytes) {
+            Some(decoded) => bytes = decoded,
+            None => break,
+        }
     }
-    let bytes = raw.as_bytes();
+    let bytes = without_overlong(&bytes);
+    let end = bytes
+        .iter()
+        .position(|b| matches!(b, b'/' | b'\\' | b';' | 0))
+        .unwrap_or(bytes.len());
+    Some(bytes[..end].to_vec())
+}
+
+/// `bytes` with each `%XX` decoded; `None` for a broken escape.
+fn percent_decoded(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
-        let byte = if bytes[at] == b'%' {
-            let hex = raw
-                .get(at + 1..at + 3)
-                .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        if bytes[at] == b'%' {
+            let hex = bytes.get(at + 1..at + 3)?;
+            let hex = std::str::from_utf8(hex).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
             at += 3;
-            u8::from_str_radix(hex, 16).ok()?
         } else {
+            out.push(bytes[at]);
             at += 1;
-            bytes[at - 1]
-        };
-        if matches!(byte, b'/' | b'\\') {
-            break;
         }
-        out.push(byte);
     }
-    String::from_utf8(out).ok()
+    Some(out)
+}
+
+/// `bytes` with the over-long two- and three-byte UTF-8 forms of ASCII
+/// characters (`C0 AE` for `.`) replaced by those characters, as a lax
+/// decoder would read them.
+fn without_overlong(bytes: &[u8]) -> Vec<u8> {
+    let continuation = |b: Option<&u8>| b.copied().filter(|b| b & 0xC0 == 0x80);
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let lead = bytes[at];
+        if matches!(lead, 0xC0 | 0xC1)
+            && let Some(next) = continuation(bytes.get(at + 1))
+        {
+            out.push(((lead & 0x01) << 6) | (next & 0x3F));
+            at += 2;
+            continue;
+        }
+        // The three-byte forms of an ASCII character: `E0`, then `80` or
+        // `81`, then a continuation byte.
+        if lead == 0xE0
+            && let (Some(one), Some(two)) = (
+                continuation(bytes.get(at + 1)),
+                continuation(bytes.get(at + 2)),
+            )
+            && one <= 0x81
+        {
+            out.push(((one & 0x01) << 6) | (two & 0x3F));
+            at += 3;
+            continue;
+        }
+        out.push(lead);
+        at += 1;
+    }
+    out
+}
+
+/// Whether a path has a `.` or `..` segment, plainly, percent-encoded or
+/// before a `;` parameter, or a `\`, plainly or percent-encoded. Such a
+/// path is refused in every mode: an application or a server behind it
+/// could read it as another path than the one the Hub checked.
+pub fn has_dot_segment_or_backslash(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains('\\') || lower.contains("%5c") || lower.contains("%255c") {
+        return true;
+    }
+    lower.split('/').any(|segment| {
+        let segment = segment.split(';').next().unwrap_or("");
+        let plain = segment.replace("%252e", ".").replace("%2e", ".");
+        plain == "." || plain == ".."
+    })
 }
 
 /// A path under [`VARIANTS_PREFIX`], as it was sent.
@@ -588,6 +656,71 @@ mod tests {
             "/.openseat%5Cx",
         ] {
             assert!(is_reserved(path), "{path}");
+        }
+        // And so is every other way a lenient reader could take it for
+        // `.openseat`: decoded twice, cut at a parameter or a NUL, an
+        // over-long UTF-8 dot, another letter case (L1 of the review).
+        for path in [
+            "/%252eopenseat/variants/a/",
+            "/%252Eopenseat",
+            "/%25%32%65openseat/x",
+            "/.openseat;x/variants/a/",
+            "/.openseat;/x",
+            "/%2eopenseat%3bx/",
+            "/.openseat%00/x",
+            "/.openseat%2500/x",
+            "/%c0%aeopenseat/x",
+            "/.%C1%AFpenseat/x",
+            "/%e0%80%aeopenseat/x",
+            "/.%E0%81%AFpenseat/x",
+            "/%25c0%25aeopenseat/x",
+            "/.OpenSeat/x",
+            "/.OPENSEAT",
+        ] {
+            assert!(is_reserved(path), "{path}");
+        }
+        for path in [
+            "/.openseatx;y/",
+            "/%c0%afopenseat/",
+            "/x;.openseat/",
+            "/%2e%2eopenseat/",
+        ] {
+            assert!(!is_reserved(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn dot_segments_and_backslashes_are_found_however_written() {
+        for path in [
+            "/x/../.openseat/variants/a/",
+            "/./.openseat/x",
+            "/..",
+            "/.",
+            "/x/%2e%2e/y",
+            "/x/%2E./y",
+            "/x/.%2e",
+            "/%2e/.openseat/x",
+            "/x/..;/y",
+            "/x/.;a/y",
+            "/x/%252e%252e/y",
+            "/.openseat\\variants",
+            "/x%5cy",
+            "/x%5Cy",
+            "/x%255cy",
+        ] {
+            assert!(has_dot_segment_or_backslash(path), "{path}");
+        }
+        for path in [
+            "/",
+            "/x/...",
+            "/x/.hidden/y",
+            "/x/a..b",
+            "/x/..a",
+            "/.openseat/variants/a/",
+            "/x%2fy",
+            "/x;y/z",
+        ] {
+            assert!(!has_dot_segment_or_backslash(path), "{path}");
         }
     }
 

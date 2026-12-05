@@ -103,3 +103,12 @@ pub fn hub_knows_variants(client: &Client, space: &SpaceName) -> Result<()> {
         .map(|_| ())
         .map_err(|e| super::integrations::older_hub_for(client, e, "variants"))
 }
+
+/// Reads `--variant`: a variant name, refused before any request when it
+/// cannot be one. An empty name would mean the default to the Hub.
+pub fn parse_variant(text: &str) -> std::result::Result<String, String> {
+    match openseat_types::params::VariantName::refused(text) {
+        Some(why) => Err(format!("`{}` {why}", output::clean(text))),
+        None => Ok(text.to_owned()),
+    }
+}

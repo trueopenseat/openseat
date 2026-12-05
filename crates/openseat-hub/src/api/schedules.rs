@@ -12,9 +12,24 @@ use openseat_types::api::schedules::{ScheduleQuery, SetSchedule};
 use openseat_types::api::tokens::Needed;
 use std::sync::Arc;
 
-/// The variant a request names; `""`, the default, without one.
-fn variant(query: &ScheduleQuery) -> &str {
-    query.variant.as_deref().unwrap_or("")
+/// The variant a request names; `""`, the default, without one. An empty
+/// `?variant=` is refused: a misspelt request must not act on the
+/// default's schedule.
+fn variant(query: &ScheduleQuery) -> ApiResult<&str> {
+    match query.variant.as_deref() {
+        None => Ok(""),
+        Some("") => Err(empty_variant()),
+        Some(name) => Ok(name),
+    }
+}
+
+/// The refusal of `?variant=` with an empty value, on the schedule's and
+/// the mail's routes.
+pub fn empty_variant() -> super::ApiError {
+    invalid(
+        "`variant` is empty. Leave it out for the space's own; name a variant to mean one of \
+         its variants.",
+    )
 }
 
 pub async fn get(
@@ -26,7 +41,7 @@ pub async fn get(
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
     Ok(ok(&app
         .deployer
-        .variant_schedule_of(granted.space.id, variant(&query))
+        .variant_schedule_of(granted.space.id, variant(&query)?)
         .await?))
 }
 
@@ -91,7 +106,7 @@ pub async fn pause(
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
     Ok(ok(&app
         .deployer
-        .pause_variant_schedule(granted.space.id, variant(&query), caller.user_id(), true)
+        .pause_variant_schedule(granted.space.id, variant(&query)?, caller.user_id(), true)
         .await?))
 }
 
@@ -104,6 +119,6 @@ pub async fn resume(
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
     Ok(ok(&app
         .deployer
-        .pause_variant_schedule(granted.space.id, variant(&query), caller.user_id(), false)
+        .pause_variant_schedule(granted.space.id, variant(&query)?, caller.user_id(), false)
         .await?))
 }

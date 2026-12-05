@@ -439,6 +439,20 @@ impl ProxyService {
                 )
                 .into();
         }
+        // A dot segment or a backslash, plain or encoded, is refused in
+        // every mode, before anything reads the path: the application, or
+        // a server before it, could take it for another path than the one
+        // checked here, and reach `/.openseat/` that way.
+        if content_session::has_dot_segment_or_backslash(request.uri().path()) {
+            return self
+                .fail_code(
+                    rq,
+                    Page::Error,
+                    ErrorCode::RequestInvalid,
+                    "The request's path is not valid: it has a backslash or a dot segment.",
+                )
+                .into();
+        }
 
         // 2. The host, and who the client is.
         let host = match request_host(&request) {

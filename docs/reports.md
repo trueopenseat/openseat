@@ -131,9 +131,26 @@ own, or a default it takes), the variant shows the "no output yet" page
 until a run with the new values publishes. A name never shows a
 rendering of other values. The refresh at that activation renders it.
 
-A variant keeps its current output and the one before it. The default
-keeps `outputs_kept`. The disk a space's outputs may use is therefore at
-most `(outputs_kept + 2 × variants) × limits.output_size`.
+A variant keeps its two newest outputs. The default keeps its
+`outputs_kept` newest. Each is counted apart, and each is at most
+`limits.output_size`. What a space's outputs may use on disk is more than
+`(outputs_kept + 2 × variants) × limits.output_size`:
+
+*   The output served and the one before it are always kept, also when
+    newer outputs were stored but not published.
+*   An output beyond the kept count goes only once it has been out of
+    service for ten minutes, for requests that still read it. An output
+    that was stored but never published stays until the next pruning,
+    which follows each run and the Hub's periodic sweep.
+*   A removed variant's outputs are kept as a variant's are, for seven
+    days: its two newest, and the one it served and the one before. A space
+    keeps those of at most 32 removed variants; when more are removed,
+    those removed longest ago are purged first. These outputs are not
+    listed: `openseat runs outputs` and the API show none of them.
+
+So, between runs, a space with `variants` variants uses at most
+`(outputs_kept + 2 + 4 × (variants + 32)) × limits.output_size`, plus
+what its runs of the last ten minutes stored.
 
 ### A variant that is removed
 
@@ -173,8 +190,15 @@ prefix. `openseat variants` and the API show it under the primary address.
     output, shows the "no output yet" page (`404`).
 *   A name that is not a variant of the space, a variant that was
     removed, and every name on a service, are `404`. A path under
-    `/.openseat/`, also one written with escapes such as `/%2Eopenseat/`,
-    is never passed to an application.
+    `/.openseat/` is never passed to an application. Nor is one whose
+    first segment means `.openseat` once decoded once or twice, cut at
+    `;`, or with an overlong UTF-8 form undone, such as `/%2Eopenseat/`,
+    `/%252eopenseat/` or `/.openseat;x/`.
+*   In every mode, a path with a dot segment (`.` or `..`, also
+    percent-encoded once or twice) or a backslash (also `%5C`) is refused
+    with `400` before anything else, so `/x/../.openseat/` never reaches
+    an application either. An encoded `/` (`%2F`) is refused only in
+    `host` mode.
 *   Files are served from the variant's own output only, as for the
     default: no directory listing, no link followed, no path outside the
     output. Each answer has the headers of the default's files, and an
@@ -223,8 +247,11 @@ in one step.
 
 Each variant has mail settings of its own, set by the space's owner:
 
+A variant's own settings replace the default's for both lists. Name the
+failure mail too, or the variant's failures go to nobody:
+
 ```bash
-openseat mail sales-report --variant apac --on-success apac-sales@example.com
+openseat mail sales-report --variant apac --on-success apac-sales@example.com --on-failure owner
 ```
 
 *   A variant without settings of its own mails its failures to the
