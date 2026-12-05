@@ -1554,18 +1554,43 @@ tokio::task_local! {
     static RACE_ROLE: String;
 }
 
-/// Whether a connection of `role` waits for a lock.
-const WAITS_FOR_A_LOCK: &str = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-    WHERE usename = $1 AND wait_event_type = 'Lock')";
+/// The type of the lock a connection of `role` waits for, held by a
+/// transaction of `role` that is held between statements: the first of a
+/// race. B2-6 of the review of 5.1-B2: any lock wait of the role was
+/// counted as the wait on the guard before.
+const WAITS_FOR_A_LOCK: &str = "SELECT l.locktype FROM pg_stat_activity w
+    JOIN pg_locks l ON l.pid = w.pid AND NOT l.granted
+    WHERE w.usename = $1 AND w.wait_event_type = 'Lock'
+        AND EXISTS (SELECT 1 FROM pg_stat_activity h
+            WHERE h.pid = ANY(pg_blocking_pids(w.pid)) AND h.usename = $1
+                AND h.state = 'idle in transaction')
+    LIMIT 1";
+
+/// The types of lock a wait on the guard of `method` is: an advisory lock
+/// for an advisory guard, a row's (its transaction's, or the tuple's) for
+/// a guard that is a statement.
+fn guard_locks(method: &str) -> Vec<&'static str> {
+    let guard = KINDS
+        .iter()
+        .find(|(name, _, _)| *name == method)
+        .map(|(_, _, guard)| guard);
+    match guard {
+        Some(Guard::Advisory(_)) => vec!["advisory"],
+        Some(Guard::First(_)) => vec!["transactionid", "tuple"],
+        _ => vec!["advisory", "transactionid", "tuple", "relation"],
+    }
+}
 
 /// How long a race may take before the test fails: long, since nothing is
 /// decided by it.
 const RACE_LIMIT: Duration = Duration::from_secs(120);
 
 /// Runs `first` until it is held at `point`, then `second` beside it.
-/// Returns both answers, and whether `second` waited for a lock while
-/// `first` was held: the server says so (`pg_stat_activity`), not a
-/// clock. A `second` that neither finishes nor waits for a lock within
+/// Returns both answers, and whether `second` waited, while `first` was
+/// held, for a lock of the kind `method`'s guard takes, held by `first`:
+/// the server says so (`pg_stat_activity`, `pg_locks`), not a clock. A
+/// wait for another lock of `first` also ends the hold, as not waited. A
+/// `second` that neither finishes nor waits for a lock of `first` within
 /// `RACE_LIMIT` fails the test.
 async fn race<A, B>(
     store: &PgStore,
@@ -1591,17 +1616,19 @@ where
         if second.is_finished() {
             break false;
         }
-        let waits: bool = sqlx::query_scalar(WAITS_FOR_A_LOCK)
+        let waits: Option<String> = sqlx::query_scalar(WAITS_FOR_A_LOCK)
             .bind(&role)
-            .fetch_one(&mut watcher)
+            .fetch_optional(&mut watcher)
             .await
             .unwrap();
-        if waits {
-            break true;
+        // A wait of another kind (a row the first wrote, without the
+        // guard) lets the first go on too, but is not the guard's.
+        if let Some(locktype) = waits {
+            break guard_locks(method).contains(&locktype.as_str());
         }
         assert!(
             started.elapsed() < RACE_LIMIT,
-            "`{method}`: the second neither finished nor waited for a lock"
+            "`{method}`: the second neither finished nor waited for a lock of the first"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
