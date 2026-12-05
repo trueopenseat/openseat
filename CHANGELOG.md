@@ -2630,3 +2630,43 @@ unprivileged user (C64).
   `crates/openseat-store/src/conformance/backends.rs`,
   `crates/openseat-store/tests/sqlite_conformance.rs` (the migration
   undone, and the upgrade of a stage 3d database).
+
+### Stage 4, piece 4.1-G: the backend in the owner's approval
+
+- The backend a space runs on is part of what its owner approves (C56).
+  `openseat-deploy`'s `approval` has the part `backend`: `differing`
+  reports it when the space's backend is not the approved one, compared
+  as they are, so that a backend missing on one side never matches one
+  named on the other; the owner's token is withheld while it differs.
+- Only `openseat integrations approve` approves a backend, and the
+  owner's first deployment of a space: one while every deployment of the
+  space so far was the owner's own request, with no Git source. Any
+  later deployment or rollback of the owner's approves the version and
+  the settings as before, never the backend; attaching an integration as
+  the owner's keeps the backend the owner approved before.
+- The state's digest covers the backend, so that an approval and a run
+  made on one backend never match on another. A runner's unit is given
+  the digest on its version's backend. A state with no backend, or on
+  the backend `default` of an installation without `[[backends]]`, has
+  the digest it had before (C48): an approval given before the upgrade
+  stays valid, with the same digests, once the upgrade gave the space
+  and the approval that backend.
+- Whether a backend is unprotected is shown and approves nothing: a
+  backend found unprotected withholds tokens by the safeguards' rule,
+  and the approval holds as it was once it is protected again.
+- The API: `owner_approval` has `backend`, the backend the space runs
+  on, which `approve` approves, and `backend_unprotected`, which stays
+  `false` until the safeguards' piece says otherwise; a `changed` entry
+  of the part `backend` has `approved_backend`. A move's event
+  `space.moved` names who changed the part. Each new field is left out
+  when empty.
+- The CLI: `integrations approve` and `attach --as owner` show the
+  backend, whether it is unprotected, and for a moved space the backend
+  approved and the one the space is on now.
+- Tests: `crates/openseat-deploy/src/approval.rs` (the rule, the
+  digest of a state on the default backend against its value before
+  this stage), `crates/openseat-deploy/tests/approval.rs` (deployments,
+  a move, the upgrade's assignment), `crates/openseat-hub/tests/integrations.rs`
+  (the owner's token and the API across a move),
+  `crates/openseat-types/src/api/hub_socket.rs` and
+  `crates/openseat-cli/src/cmd/integrations.rs`.

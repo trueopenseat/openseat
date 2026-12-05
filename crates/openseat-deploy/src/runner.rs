@@ -1680,7 +1680,12 @@ impl<S: Store + 'static> Deployer<S> {
         // The space was read before the secrets: if the secrets changed in
         // between, the run holds newer ones than this names, and the state
         // named here can then never be approved again while the run lasts.
-        let state = crate::approval::unit_digest(&context.space, context.version.id);
+        // On the backend that runs it, its version's.
+        let state = crate::approval::unit_digest_on(
+            &context.space,
+            context.version.id,
+            context.version.backend.as_deref(),
+        );
         // The values stored with the run, read by their structure: they
         // were checked when the run was asked for, and a rule added since
         // must not fail a queued run or its retry. A run that was given no

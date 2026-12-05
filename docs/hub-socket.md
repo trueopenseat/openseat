@@ -284,8 +284,8 @@ in your account settings at the service.
 ## The owner's approval
 
 A job attached `as owner` gets its owner's token only while the space's
-state (its active version, its settings and its secrets) is one the owner
-put in place or approved. The owner's own deployment, rollback, change of
+state (its active version, its settings, its secrets and the backend it
+runs on) is one the owner put in place or approved. The owner's own deployment, rollback, change of
 settings or secrets approves the part it changed, and only that part: a
 part the owner never approved, such as the version a collaborator
 deployed first, stays unapproved however many other parts the owner
@@ -329,6 +329,40 @@ integration as the owner's approves nothing: the approval is the space's,
 not the integration's, and only the owner's own changes and `approve`
 change it.
 
+**The backend.** The backend a space runs on (see
+[configuration.md](./configuration.md)) is part of what the owner
+approves, so that the owner's token is never handed to code on a backend
+the owner has not seen. The owner's first deployment of a space approves
+the backend it was given, since the owner chose it; so does a later
+deployment of the owner's while every deployment of the space so far was
+the owner's own, with no Git source. After that, only `openseat
+integrations approve` approves a backend: an owner's deployment or
+rollback approves the version and the settings as before, but not the
+backend, and attaching an integration as the owner's keeps the backend the
+owner approved before. When an administrator moves the space to another
+backend, the next run is refused with `integration.owner_approval_needed`,
+and `approve` shows the part `backend`, the backend you approved and the
+one the space is on now, and approves the new one. The state's digest
+covers the backend, so an approval given on one backend, and a run made
+on it, never count on another. `owner_approval` in `GET
+/api/v1/spaces/{name}` has `backend`, the backend the space runs on, and
+`backend_unprotected` when the Hub found that backend unprotected; each
+`changed` entry of the part `backend` has `approved_backend`, the one you
+approved, if any.
+
+Whether a backend is unprotected is not part of the approval. A backend
+found unprotected, at start or later, gives no external token to any
+content (see
+[`safeguards.backend_unprotected`](./troubleshooting.md#safeguardsbackend_unprotected)),
+whatever the owner approved;
+once it is protected again, the approval holds as it was, with nothing for
+the owner to do.
+
+An installation without `[[backends]]` sees no change: at the upgrade,
+every space with a deployment and every approval by a space's owner are
+given the backend `default`, and the approval and the state's digest stay
+what they were.
+
 A deployment from a Git source counts as the owner's only if the owner
 also set the source. The owner sees `owner_approval` in `GET
 /api/v1/spaces/{name}`; nobody else does.
@@ -338,9 +372,9 @@ its user, so a run can reach another run's socket. The owner's token is
 therefore handed out, on any socket of the space, only when all of this
 holds at the moment of the request:
 
-*   the space's current state (its active version, its settings and the
-    revision of its secrets) is the state its current owner put in place
-    or approved, and the integration was attached by its current owner;
+*   the space's current state (its active version, its settings, the
+    revision of its secrets and its backend) is the state its current
+    owner put in place or approved, and the integration was attached by its current owner;
 *   no deployment of the space is under way (a deployment's own run, such
     as a document's render, is made from a version that is not active
     yet);

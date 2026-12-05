@@ -1713,6 +1713,13 @@ impl<S: Store + 'static> Deployer<S> {
     /// A deployment that kept the space's settings approves the version
     /// alone: the settings may be a collaborator's that the owner never
     /// saw (stage 3b).
+    ///
+    /// The backend is approved only by the owner's first deployment of the
+    /// space, whose backend the owner chose (C56): one while every
+    /// deployment of the space so far was the owner's own request, with no
+    /// source. A later one, or one after anyone else's, approves no
+    /// backend, so that a space moved to another backend needs the
+    /// owner's `approve` there.
     async fn record_approval(&self, row: &Deployment, kept: bool) {
         let inner = &self.inner;
         if row.trigger == DeploymentTrigger::Follow {
@@ -1730,21 +1737,49 @@ impl<S: Store + 'static> Deployer<S> {
                 _ => return,
             }
         }
-        if let Err(e) = crate::approval::record(
-            &*inner.store,
-            &space,
-            row.user_id,
-            if kept {
-                crate::approval::Part::VersionAlone
-            } else {
-                crate::approval::Part::Version
-            },
-            self.now(),
-        )
-        .await
-        {
+        let part = if kept {
+            crate::approval::Part::VersionAlone
+        } else {
+            crate::approval::Part::Version
+        };
+        let recorded = if self.only_owners_deployments(&space, row).await {
+            crate::approval::record_first_deployment(
+                &*inner.store,
+                &space,
+                row.user_id,
+                part,
+                self.now(),
+            )
+            .await
+        } else {
+            crate::approval::record(&*inner.store, &space, row.user_id, part, self.now()).await
+        };
+        if let Err(e) = recorded {
             tracing::warn!(space = %space.name, "the owner's approval was not recorded: {e}");
         }
+    }
+
+    /// Whether every deployment of `space` so far, `row` among them, was
+    /// its owner's own request with no source: the backend the space was
+    /// given was then chosen by its owner (C56). A failure to tell is a
+    /// no, which approves no backend.
+    async fn only_owners_deployments(&self, space: &Space, row: &Deployment) -> bool {
+        const AT_MOST: u32 = 20;
+        let Ok(rows) = self
+            .inner
+            .store
+            .list_deployments(space.id, None, AT_MOST)
+            .await
+        else {
+            return false;
+        };
+        rows.len() < AT_MOST as usize
+            && rows.iter().all(|d| {
+                d.id == row.id
+                    || (d.user_id == space.owner_id
+                        && d.trigger == DeploymentTrigger::Request
+                        && d.source.is_none())
+            })
     }
 
     /// The activate phase: the version is stored and becomes the space's
