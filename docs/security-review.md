@@ -495,4 +495,9 @@ must open each operation's directory with `O_NOFOLLOW | O_DIRECTORY`,
 relative to a descriptor of `transfer` the Hub holds open, never by a
 path, and must give each operation a name content cannot guess, so that
 a link or directory the runtime user planted there in advance is refused
-instead of followed. A reader of 4.3-M should check exactly this.
+instead of followed. The same holds for every entry inside an
+operation's directory: that directory is group-writable by the runtime
+user, so it can swap or plant entries there too. Each entry is opened
+relative to the descriptor of its operation's directory, with
+`O_NOFOLLOW` (or `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`),
+never by a path. A reader of 4.3-M should check exactly this.

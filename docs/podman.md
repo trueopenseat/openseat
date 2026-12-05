@@ -92,12 +92,12 @@ the way to repair a step.
 | --- | --- | --- | --- |
 | Before | Checks systemd, control groups version 2, SELinux, the Podman version, `newuidmap`, and that the package is installed | Refuses a host it cannot make work | C68, C100 |
 | 1 | Makes the group `openseat-runtime` and the system user `openseat-runtime` in it, with the home `/var/lib/openseat-runtime` (0700) and no login shell. Refuses a user that has another home, another primary group, a login shell or any group besides its own; a group with other members or that is another user's primary group; and a home that exists while the user does not (an old user's files: remove or move them first) | A user of its own for Podman. In the Hub's group it could read the Hub's files | Tried (U1) |
-| 11 | Adds the runtime user to `/etc/cron.deny` and `/etc/at.deny` (made when absent; one line, under a comment of the set-up's; no other line changes). Refuses the user named in `cron.allow` or `at.allow`, or a crontab of its own | A cron or at job would run outside the user's manager and slice, so without the address rules | C115(5). Planned; the research script tries it (N6-cron, N6-at) |
+| 11 | Refuses a crontab or a waiting at job of the runtime user (in `/var/spool/cron/crontabs`, `/var/spool/cron`, `/var/spool/cron/atjobs` or `/var/spool/at`), naming it, and the user named in `cron.allow` or `at.allow`. Then, for cron and for at, adds the runtime user to the deny file where that file already exists (one line, under a comment of the set-up's; no other line changes), and makes a deny file only where its absence lets every user in (see "Cron and at" below) | A cron or at job would run outside the user's manager and slice, so without the address rules. A deny file is never made where its absence refuses everyone but root: that would let other users in | C115(5). Planned; the research script tries it (N6-cron, N6-at, N6-jobs-refused) |
 | 2 | Gives that user 65,536 subordinate user and group ids, with `usermod --add-subuids --add-subgids` | Each space and each build gets a host id of its own inside that range | Tried (U1, I1) |
 | 3 | `loginctl enable-linger openseat-runtime`, then checks that the user's manager runs with the controllers `cpu`, `memory` and `pids`, and swap accounting | The user gets a manager, and so a control group with limits, without logging in | Tried (U2) |
-| 4 | A drop-in `/etc/systemd/system/user@<uid>.service.d/openseat.conf` with `Delegate=cpu memory pids` | Limits on memory, CPU and processes | Tried (U2, C-E9) |
-| 5 | A drop-in `user@<uid>.service.d/openseat-network.conf`, and the same rules in `/etc/systemd/system/user-<uid>.slice.d/openseat-network.conf`: `IPAddressDeny=` the link-local ranges of both families, the metadata addresses `fd00:ec2::254` and `100.100.100.200`, and every address of this host but loopback; `IPAddressAllow=169.254.1.1/32`. Then `systemctl daemon-reload`, and a check that every entry is in force on both units | A container with network access reaches no address of this host and no cloud metadata service, as on the `systemd` backend. The slice also covers the user's processes outside its manager (a session, `su`) | Tried for IPv4 on the manager (N6); the slice is planned (N6-session) |
-| 12 | A tmpfs of its own at `/run/openseat-ctr`: the unit `/etc/systemd/system/run-openseat\x2dctr.mount`, enabled (at every boot) and started. Size 512 MiB, 1,048,576 inodes, `nosuid,nodev,noexec`, mode 0710; where the kernel's tmpfs takes user quotas, also 64 MiB and 163,840 inodes per user. Without quotas it says so (a WARNING). Refuses to change the mount while it is mounted | What containers write at run time cannot fill the host's `/run` | C115(2). Planned; the research script tries it (RQ) |
+| 4 | A drop-in `/etc/systemd/system/user@<uid>.service.d/openseat.conf` with `RequiresMountsFor=/run/openseat-ctr` and `Delegate=cpu memory pids` | Limits on memory, CPU and processes. The runtime user's manager, and so Podman and every container, does not start while the runtime root is not mounted | Tried (U2, C-E9); the mount's requirement is planned |
+| 5 | A drop-in `user@<uid>.service.d/openseat-network.conf`, and the same rules in `/etc/systemd/system/user-<uid>.slice.d/openseat-network.conf`: `IPAddressDeny=` the link-local ranges of both families, the known metadata addresses outside them (below), and every address of this host but loopback; `IPAddressAllow=169.254.1.1/32`. Then `systemctl daemon-reload`, a check that every entry is in force on both units, and a check of the `IPAddressAllow=` lists of the manager's unit, its template's drop-ins and every slice above it up to `-.slice`: one that holds a denied address, or a range that contains one, is refused, naming the unit and the entry | A container with network access reaches no address of this host and no known cloud metadata service, as on the `systemd` backend. The slice also covers the user's processes outside its manager (a session, `su`). An allow list anywhere above overrides the deny lists (systemd.resource-control(5)) | Tried for IPv4 on the manager (N6); the slice and the allow lists are planned (N6-session, N6-allow-refused) |
+| 12 | A tmpfs of its own at `/run/openseat-ctr`: the unit `/etc/systemd/system/run-openseat\x2dctr.mount`, enabled (at every boot) and started. Size 512 MiB, 1,048,576 inodes, `nosuid,nodev,noexec`, mode 0710; where the kernel's tmpfs takes user quotas, also 96 MiB and 196,608 inodes per user. Without quotas it says so (a WARNING). Before any step installs anything, the script refuses a runtime root that is mounted with other options than it would write, and a directory there that is no mount point and holds anything but the empty `i`, `h` and `b` | What containers write at run time cannot fill the host's `/run` | C115(2). Planned; the research script tries it (RQ) |
 | 6 | A drop-in for the user's own `podman.socket`: the socket at `/run/openseat-podman/podman.sock`, mode 0666, no group. Written as that user, in its home | The Hub's user connects to Podman's API. Its directory is the runtime user's and the group `openseat`'s, mode 0750: **every member of the group `openseat` can use Podman's API**, and so start containers as the runtime user. Add no one to that group | Tried (A7, A8) |
 | 7 | Checks the socket's directory: its name starts with `openseat-` and it lies directly under `/run`, and it does not exist yet or is the one this set-up made (named by the set-up's `tmpfiles.d` file). Then writes `/etc/tmpfiles.d/openseat-podman.conf` with the kind's directories (below), and runs `systemd-tmpfiles --create` of that file | The directories exist at every boot, with owners and modes that keep everyone else out. tmpfiles would hand any directory it names to the runtime user, so it may name no one else's | Tried (Z1, F8, A9); the check is C115(3) |
 | 8 | Clears `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` from the user manager's environment when they belong to another user, and names the file that set them | On the runners `/etc/environment` set them, and Podman's service then failed | Tried (U0) |
@@ -113,8 +113,30 @@ socket.
 ordered `Before=local-fs.target systemd-tmpfiles-setup.service`; it is
 wanted by `local-fs.target`. `systemd-tmpfiles-setup.service`, which
 applies `/etc/tmpfiles.d/openseat-podman.conf` at boot, runs after
-`local-fs.target`. So the directories `i`, `h` and `b` are made on the
-tmpfs, never on the host's `/run` below it.
+`local-fs.target`. So when the mount succeeds, the directories `i`, `h`
+and `b` are made on the tmpfs.
+
+When the mount fails at boot, boot goes on (the unit is only wanted), and
+tmpfiles makes `/run/openseat-ctr` with `i`, `h` and `b` on the host's
+`/run`. The runtime user's manager then does not start: its drop-in has
+`RequiresMountsFor=/run/openseat-ctr`, so neither Podman nor any container
+uses the plain directory. The Hub's start check (planned, 4.3-F) reads
+the mount too and refuses a runtime root that is not a tmpfs of its own.
+The likeliest cause is a kernel without tmpfs user quotas, for example
+an older kernel picked at boot: the set-up decides once whether to write
+the quota options, from the kernel it ran on. Run the set-up again on the
+kernel you boot, after removing the plain directories (`rmdir
+/run/openseat-ctr/i /run/openseat-ctr/h /run/openseat-ctr/b`); the set-up
+refuses to mount over a directory that holds anything else.
+`openseat-hub containers check-run-root` prints what the Hub reads of the
+mount.
+
+**A runtime root that is already mounted.** The set-up never remounts it.
+When it is mounted with other options than the set-up would write (an
+older set-up, a kernel that now takes or no longer takes quotas), the
+script stops before it changes anything and says what to do: stop the
+Hub, then `systemctl stop 'run-openseat\x2dctr.mount'` (which stops every
+container that uses it), and run the set-up again.
 
 **The subordinate range.** The range starts at 1,000,000, or 1,000,000
 plus a multiple of 65,536: the lowest such start where it overlaps no
@@ -124,6 +146,52 @@ user already has a range, the script keeps it if it is one range of
 65,536 ids, the same for users and groups, and overlaps none of those. Any
 other range is refused; remove it with `usermod --del-subuids
 --del-subgids` and run the script again.
+
+**The metadata addresses** denied besides the link-local ranges
+(`169.254.0.0/16`, `fe80::/10`), each from its provider's documentation
+as read on 2026-12-05:
+
+| Address | Whose | Source |
+| --- | --- | --- |
+| `fd00:ec2::254` | AWS EC2, the instance metadata service over IPv6 | AWS EC2 user guide, "Instance metadata service" (IPv6 endpoint) |
+| `fd20:ce::254` | Google Compute Engine, the metadata server on IPv6-only instances | Google Cloud, "About VM metadata" |
+| `fd00:c1::a9fe:a9fe` | Oracle Cloud, the instance metadata service on IPv6-only VNICs | Oracle Cloud Infrastructure, "Getting Instance Metadata" |
+| `100.100.100.200` | Alibaba Cloud ECS, the metadata service | Alibaba Cloud ECS, "Instance metadata" |
+| `168.63.129.16` | Azure, the WireServer (VM agent, health probes and Azure's DNS) | Microsoft Learn, "What is IP address 168.63.129.16?" |
+
+This is a list of the endpoints known on that date, not a guarantee: a
+provider can add one, and a provider not listed may have its own. Check
+yours, and add an address the list lacks to a drop-in of your own with
+`IPAddressDeny=` on `user-<uid>.slice`. Addresses the list could not
+confirm from a provider's documentation are left out.
+
+On Azure, `168.63.129.16` is also the DNS server. Containers reach DNS
+through pasta, which forwards to the host's resolver. On Ubuntu that is
+systemd-resolved at `127.0.0.53`, and DNS works. On a host whose
+`/etc/resolv.conf` names `168.63.129.16` itself, containers have no DNS:
+point the host at a local resolver.
+
+**Allow lists.** systemd lets an `IPAddressAllow=` entry override every
+`IPAddressDeny=` entry, also one of a slice below it. The set-up and the
+address-rules script therefore read the `IPAddressAllow=` lists of
+`user@<uid>.service`, of `user-<uid>.slice`, `user.slice` and `-.slice`
+(with the template's drop-ins, as systemd shows them), and refuse to
+finish while one of them allows a denied address. The set-up's own
+`169.254.1.1/32` (pasta's DNS address inside the container's namespace) is
+the one exception. Planned (4.3-F): the Hub reads the same lists before
+it starts a container with network access.
+
+**Loopback is open to the runtime user.** The rules do not deny
+`127.0.0.0/8` or `::1` (the design's decision, C92), and this round does
+not change it. Containers do not reach the host's loopback: pasta runs
+with `--no-map-gw` and forwards no port. But a process of the runtime
+user itself, which is where an escape from a container lands, reaches
+every listener on the host's loopback. On such a host, a service that
+listens on loopback without authentication (a Redis, a memcached, a
+PostgreSQL with `trust` for local TCP, a cloud agent, the Hub's API if it
+listens there) is open to whoever escapes a container. Put such a service
+behind a password, a Unix socket with a mode that keeps `openseat-runtime`
+out, or a host other than this one.
 
 **The directories.** The set-up's own `tmpfiles.d` file makes these. None
 of them is a path of the package.
@@ -171,6 +239,36 @@ configuration, and the files of its home are its own. Against that, the
 Hub's checks of each container (planned, 4.3-F) and the bounds of the
 kernel (the user's ids, its control group, the address rules) hold.
 
+**What the annotation proves.** The annotation `io.openseat.containers-conf`
+shows that the set-up's file was read when the container was made. It
+does not show that no other file was read: `CONTAINERS_CONF_OVERRIDE`, set
+for example through the runtime user's `environment.d` after the set-up
+ran, can add keys such as `hooks_dir` and leave the annotation in place.
+The set-up checks the manager's environment once; nothing checks it at
+every start. The guard that holds is the Hub's own comparison of each
+container with what it asked for (planned, 4.3-F, C113(3)); added hooks
+and mounts that `inspect` does not show stay unproven.
+
+**Cron and at.** Whether a user may use cron or at when neither the allow
+nor the deny file exists depends on the implementation:
+
+| Implementation | Neither file exists | What the set-up does then |
+| --- | --- | --- |
+| Debian's and Ubuntu's `cron` | every user may use crontab | makes `/etc/cron.deny` with the runtime user alone, and records that it made it |
+| `at` (Debian's, Ubuntu's, Rocky's) | root alone may use at | nothing |
+| cronie (the RHEL family) | depends on how it was built | nothing; a WARNING says what to check |
+| not installed, or a package the script does not know | unknown | nothing; a WARNING says what to check |
+
+Where the deny file exists, the runtime user is added to it, whatever
+the implementation. Where an allow file exists, the user must not be in
+it, and nothing is added. The set-up records the files it made in
+`/etc/openseat/podman-setup.state`.
+
+A crontab or an at job that already waits for the runtime user runs
+whatever the deny files say afterwards. The set-up refuses one and names
+it: remove it (`crontab -r -u openseat-runtime`, `atrm`) and run the
+set-up again.
+
 **`/transfer` is sticky (3730).** The runtime user may create entries
 there, but may neither remove nor rename the Hub's, and cannot list it.
 
@@ -187,10 +285,13 @@ tmpfs are charged to the control group of the writer.
 
 Where the kernel's tmpfs takes user quotas (Linux 6.6 and later; the
 set-up tries a small mount instead of reading the version), every user
-is held to **64 MiB and 163,840 inodes** there: the Hub's user owns the
-three directories of every container (153,003), so the limit per user is
-that need, and one space's ids can use at most an eighth of the blocks
-and a sixth of the inodes. Without user quotas the set-up prints a
+is held to **96 MiB and 196,608 inodes** there. The Hub's user owns the
+three directories of every container and its own files there: 153,067
+inodes at the largest counts, plus a quarter for what the counts do not
+see, rounded up to 196,608. One space's ids can then use less than a
+fifth of the blocks and 19% of the inodes. Without user quotas, or with
+other limits than these, the Hub's check (`openseat-hub containers
+check-run-root`, and at start in 4.3-F) says so. Without user quotas the set-up prints a
 WARNING. Then only the total bound holds: one space can fill the runtime
 root, and other spaces' instances and builds then fail to start until
 it is emptied. The host's own `/run` is not touched either way. Nothing
@@ -217,6 +318,18 @@ file's own SHA-256 is pinned in `scripts/verify-release.sh`, which
 package. The filter holds rules for **x86_64 and aarch64 only**: the
 packaged Podman supports others, but they were not tried, and
 `seccomp.sh --check` refuses a file that names another architecture.
+
+What the pin proves: that the packaged file is byte for byte
+`packaging/seccomp.json` of the tree the release was built from, and, in
+CI, that this file is what the script makes from the pinned Ubuntu
+package. It proves nothing about a tree that never passed CI: the pin
+lives in the same tree, and the script's write mode rewrites both. So
+`seccomp.sh --check` and `verify-release.sh` also check what the filter
+means, without the download: the default action is `SCMP_ACT_ERRNO`; the
+architectures are exactly x86_64 and aarch64; `unshare` has exactly one
+rule, `EPERM`; `clone3` exactly one, `ENOSYS`; and `clone` exactly the one
+rule that allows it with `CLONE_NEWUSER` clear. `verify-release.sh` says
+when it skips this check (no `dpkg-deb` or no `jq`).
 
 ## When the host's addresses change
 
@@ -274,12 +387,19 @@ openseat-hub containers recover --print
 It prints one line:
 
 ```text
-systemd-run --quiet --wait --pipe --uid=openseat-runtime -p Environment=XDG_RUNTIME_DIR=/run/user/<uid> -p Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus -p WorkingDirectory=/ /usr/bin/podman system migrate </dev/null
+systemd-run --quiet --wait --pipe --uid=openseat-runtime -p Environment=XDG_RUNTIME_DIR=/run/user/<uid> -p Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus -p Environment=CONTAINERS_CONF=/etc/openseat/podman-containers.conf -p WorkingDirectory=/ /usr/bin/podman --default-mounts-file=/etc/openseat/podman-mounts.conf system migrate </dev/null 2>&1 | tr -cd '[:print:]\n'
 ```
 
-It runs Podman as the runtime user, as a service of the system, with no
-terminal of root's. Whatever that user's configuration says can act only
-as that user. Tried (R3-recover).
+It runs Podman as the runtime user, as a service of the system, with the
+same configuration file and mounts file as the API service, so that it
+sees the same store. Whatever that user's configuration says can act only
+as that user. Its standard input is `/dev/null` and its output goes
+through a pipe: with `--pipe`, systemd hands the service the caller's
+descriptors, and a descriptor of root's terminal in a process of the
+runtime user would let that user type into root's shell (`TIOCSTI`) or
+read from it. Through the pipe it holds none; `tr` drops control
+characters, so its output cannot drive root's terminal either. Tried
+(R3-recover), with the earlier form of this line.
 
 ## The undo
 
@@ -288,17 +408,22 @@ openseat-hub containers setup --print --undo > podman-undo.sh
 bash podman-undo.sh
 ```
 
-It removes the Hub's containers (those with the label `openseat.hub`),
-stops Podman's API service, turns lingering off, stops the runtime
+It removes the Hub's containers (those with the label `openseat.hub`;
+Podman is run with the API service's configuration file and mounts file,
+so that it sees the same store), stops Podman's API service, turns lingering off, stops the runtime
 user's manager and waits until it has no process, then removes the
 drop-ins in its home that the set-up wrote and the socket's link, its own
-lines in `/etc/cron.deny` and `/etc/at.deny` (and no other line), stops,
+lines in `/etc/cron.deny` and `/etc/at.deny` (and no other line; the file
+itself only when the set-up made it, as its state file records, and
+nothing else is left in it), stops,
 disables and removes the runtime root's mount unit, then the two
 directory trees, the socket's directory (the one the set-up's
 `tmpfiles.d` file names, and only when it is the runtime user's), the
-`tmpfiles.d` file, the drop-ins for `user@<uid>.service` and
-`user-<uid>.slice`, `/etc/openseat/podman-containers.conf`,
-`/etc/openseat/podman-mounts.conf` and `/etc/openseat/podman-setup`. Everything under
+`tmpfiles.d` file, the set-up's drop-ins for `user@<uid>.service` and
+`user-<uid>.slice` (found by the set-up's mark on their first line, for
+every numeric id, so also when the user is already gone),
+`/etc/openseat/podman-containers.conf`, `/etc/openseat/podman-mounts.conf`,
+`/etc/openseat/podman-setup` and `/etc/openseat/podman-setup.state`. Everything under
 `/var/lib/openseat-podman` is removed with it, the spaces' data included.
 
 It leaves the user `openseat-runtime`, its group, its home (with Podman's
@@ -333,8 +458,13 @@ package as it was before the set-up (ZU1).
     `containers.conf` and `mounts.conf`, a hook or a proxy, and that it
     carries the annotation. The research script's section CF tries these
     but has not been run.
-*   Steps 11 and 12, the slice's rules, and the tmpfs's limits and user
+*   Steps 11 and 12, the slice's rules, the refusal of allow lists, the
+    refusal of waiting cron and at jobs, and the tmpfs's limits and user
     quotas (sections N6 and RQ of the research script).
+*   cronie, and any cron or at but Debian's and Ubuntu's.
+*   A boot where the runtime root's mount fails.
+*   The metadata addresses but AWS's and the link-local ones: no runner
+    of another provider.
 *   A real reboot of a host with the backend.
 *   IPv6 address rules; a firewall; a real local network.
 *   SELinux; Debian 13 and Podman 5; hosts of the RHEL family.

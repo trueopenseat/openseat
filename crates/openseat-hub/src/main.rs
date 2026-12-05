@@ -121,6 +121,10 @@ enum ContainersCommand {
         #[arg(long)]
         print: bool,
     },
+    /// Whether the runtime root is the set-up's bounded tmpfs, as the Hub
+    /// will check it (C115(2)). For the research run.
+    #[command(hide = true)]
+    CheckRunRoot,
 }
 
 /// Reads the configuration of a command that opens the database, and
@@ -228,6 +232,9 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             print!("{}", containers::print_recover(&config.config)?);
         }
+        Command::Containers {
+            command: ContainersCommand::CheckRunRoot,
+        } => print!("{}", containers::check_run_root_now()?),
         // Handled in `main`, before any thread is started.
         Command::EvalDefinition { probe } => return Ok(openseat_hub::eval_child::run(probe)),
     }

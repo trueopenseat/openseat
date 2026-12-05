@@ -23,9 +23,12 @@
 # printed undo. Both compare every path of the package with what it was
 # (the set-up's three new files in /etc/openseat aside). CF shows that
 # Podman's API reads the set-up's containers.conf alone, with no hook,
-# mount or proxy of the host (C113, C115(4)); RQ that the runtime root is
-# a bounded tmpfs of its own (C115(2)); N6 also that sessions, cron and at
-# of the runtime user are covered (C115(5)).
+# mount or proxy of the host (C113, C115(4)), each source checked first
+# to take effect for the podman command (CF3, CF3u, CF5); RQ that the
+# runtime root is a bounded tmpfs of its own (C115(2)), and what the Hub's
+# own check reads of it (RQ5); N6 also that sessions, cron and at of the
+# runtime user are covered (C115(5)), with a control for the session, an
+# allow list on user.slice refused, and waiting cron and at jobs refused.
 # N6 runs the printed `--network-rules`, R3 the printed `recover`. The Hub
 # is built from this checkout with the cargo of the user that ran sudo,
 # unless OPENSEAT_HUB names an openseat-hub to use.
@@ -373,15 +376,15 @@ s_CF() {
   res CF2 INFO "podman.service as systemd shows it: $(one 600)"
   # The sources, planted.
   asrt mkdir -p "$home/.config/containers"
+  # Each file sets keys of its own: the user's file replaces arrays the
+  # system's sets, so that both would show through the podman command.
   asrt sh -c 'cat > "$HOME/.config/containers/containers.conf"' <<'CEOF'
 [containers]
 default_ulimits = ["nofile=1234:1234"]
 annotations = ["s0b.user-file=read"]
-env = ["S0B_USER_FILE=read"]
 CEOF
-  asrt sh -c 'echo "/var/lib/os-s0b-umnt:/run/s0b-umnt" > "$HOME/.config/containers/mounts.conf"'
   cf_plant /etc/containers/containers.conf
-  printf '[containers]\nannotations = ["s0b.system-file=read"]\n' > /etc/containers/containers.conf
+  printf '[containers]\nenv = ["S0B_SYSTEM_FILE=read"]\n' > /etc/containers/containers.conf
   cf_plant "$CONF.d"
   mkdir -p "$CONF.d"; printf '[containers]\nannotations = ["s0b.conf-d=read"]\n' > "$CONF.d/s0b.conf"
   cf_plant /etc/containers/mounts.conf
@@ -397,17 +400,32 @@ CEOF
   printf '[Service]\nEnvironment=http_proxy=http://s0b-proxy.invalid:3128\n' > "$home/.config/systemd/user/podman.service.d/zz-s0b-proxy.conf"
   chown "$RT:$RT" "$home/.config/systemd/user/podman.service.d/zz-s0b-proxy.conf"
   probe='ulimits={{.HostConfig.Ulimits}} annotations={{.Config.Annotations}} env={{.Config.Env}}'
-  # The control: the podman command reads every source.
-  pm rm -f s0b-cf-cli s0b-cf-api >/dev/null 2>&1
+  pm rm -f s0b-cf-cli s0b-cf-api s0b-cf-cli2 s0b-cf-api2 >/dev/null 2>&1
+  # Round 1. The control (E10): the podman command, which has no
+  # CONTAINERS_CONF, takes each planted source. A source that does not
+  # take effect even there shows nothing by its absence through the API.
+  # $CONF.d has no such control: only a reader of CONTAINERS_CONF could
+  # read it.
   rm -f /tmp/os-s0b-hook-ran
   show pm run -d --name s0b-cf-cli --network=none "$ALPINE_TAG" sleep 60
   sleep 1
   show pm inspect -f "$probe" s0b-cf-cli
   local cli; cli=$(one 900)
-  show pm exec s0b-cf-cli sh -c 'cat /run/s0b-mnt/secret /run/s0b-umnt/secret 2>&1'
+  show pm exec s0b-cf-cli sh -c 'cat /run/s0b-mnt/secret 2>&1'
   local climnt; climnt=$(one 200)
-  local clihook=no; [ -e /tmp/os-s0b-hook-ran ] && clihook=yes
-  res CF3 INFO "the control, the podman command: $cli; mounts: $climnt; the hook ran: $clihook"
+  local c_user=no c_sys=no c_mnt=no c_hook=no cf3
+  if echo "$cli" | grep -q 1234 && echo "$cli" | grep -q s0b.user-file; then c_user=yes; fi
+  if echo "$cli" | grep -q S0B_SYSTEM_FILE; then c_sys=yes; fi
+  if echo "$climnt" | grep -q planted; then c_mnt=yes; fi
+  if [ -e /tmp/os-s0b-hook-ran ]; then c_hook=yes; fi
+  local controls="the user's containers.conf $c_user, the system's $c_sys, the system's mounts.conf $c_mnt, a hook $c_hook"
+  if [ "$c_user$c_sys$c_mnt$c_hook" = yesyesyesyes ]; then
+    cf3=PASS
+    res CF3 PASS "the control: the podman command takes each planted source: $controls"
+  else
+    cf3=FAIL
+    res CF3 FAIL "the control: a planted source does not take effect even for the podman command ($controls): inspect: $cli; mount: $climnt"
+  fi
   # The API, started afresh so that it reads its configuration now.
   rm -f /tmp/os-s0b-hook-ran
   usys daemon-reload; usys stop podman.service >/dev/null 2>&1
@@ -415,31 +433,78 @@ CEOF
     -d "{\"name\":\"s0b-cf-api\",\"image\":\"$ALPINE_TAG\",\"command\":[\"sleep\",\"60\"],\"netns\":{\"nsmode\":\"none\"}}" \
     "http://d/$API/libpod/containers/create"
   res CF4a INFO "create: $(one 300)"
+  # The control of the proxy (E10): the drop-in's variable is in the
+  # service's environment. Read at once: the service ends when idle.
+  local proxy=unknown
+  pid=$(usys show --property=MainPID --value podman.service 2>/dev/null)
+  if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/environ" ]; then
+    local penv; penv=$(tr '\0' '\n' < "/proc/$pid/environ" | grep -e '^CONTAINERS_' -e proxy | tr '\n' ' ')
+    if echo "$penv" | grep -q 'http_proxy=http://s0b-proxy.invalid'; then proxy=yes; else proxy=no; fi
+    if [ "$proxy" = yes ]; then
+      res CF5 PASS "the control: the proxy drop-in is in the API service's environment: $penv; command: $(tr '\0' ' ' < "/proc/$pid/cmdline")"
+    else
+      res CF5 FAIL "the control: the proxy drop-in is not in the API service's environment: $penv"
+    fi
+  else
+    res CF5 INFO "the API's process had already exited: the proxy's control is not shown"
+  fi
   show ashub curl -sS -o /dev/null -w '%{http_code}\n' --unix-socket "$SOCKDIR/podman.sock" -X POST "http://d/$API/libpod/containers/s0b-cf-api/start"
   sleep 1
   show pm inspect -f "$probe" s0b-cf-api
   local api; api=$(one 900)
-  show pm exec s0b-cf-api sh -c 'cat /run/s0b-mnt/secret /run/s0b-umnt/secret 2>&1; env | grep -i proxy || echo no-proxy'
+  show pm exec s0b-cf-api sh -c 'cat /run/s0b-mnt/secret 2>&1; env | grep -i proxy || echo no-proxy'
   local apiin; apiin=$(one 300)
   local apihook=no; [ -e /tmp/os-s0b-hook-ran ] && apihook=yes
-  if pm inspect s0b-cf-api >/dev/null 2>&1 &&
-    ! echo "$api" | grep -q -e 1234 -e s0b.user-file -e S0B_USER_FILE -e s0b.system-file -e s0b.conf-d &&
-    ! echo "$api" | grep -qi proxy &&
-    ! echo "$apiin" | grep -q planted && echo "$apiin" | grep -q no-proxy && [ "$apihook" = no ]; then
-    res CF4 PASS "a container made through the API has nothing of the user's or the system's containers.conf, of $CONF.d, of either mounts.conf, of a hook or of the service's proxy: $api; inside: $apiin"
+  local leaked=
+  pm inspect s0b-cf-api >/dev/null 2>&1 || leaked="$leaked no-container-was-made"
+  if echo "$api" | grep -q -e 1234 -e s0b.user-file; then leaked="$leaked the-user's-containers.conf"; fi
+  if echo "$api" | grep -q S0B_SYSTEM_FILE; then leaked="$leaked the-system's-containers.conf"; fi
+  if echo "$api" | grep -q s0b.conf-d; then leaked="$leaked $CONF.d"; fi
+  if echo "$api" | grep -qi proxy || ! echo "$apiin" | grep -q no-proxy; then leaked="$leaked the-proxy"; fi
+  if echo "$apiin" | grep -q planted; then leaked="$leaked the-system's-mounts.conf"; fi
+  if [ "$apihook" = yes ]; then leaked="$leaked a-hook"; fi
+  if [ -n "$leaked" ]; then
+    res CF4 FAIL "through the API:$leaked; inspect: $api; inside: $apiin"
+  elif [ "$cf3" = PASS ] && [ "$proxy" = yes ]; then
+    res CF4 PASS "a container made through the API has nothing of the user's or the system's containers.conf, of $CONF.d, of the system's mounts.conf, of a hook or of the service's proxy, each of which the controls show working: $api; inside: $apiin"
   else
-    res CF4 FAIL "through the API: $api; inside: $apiin; the hook ran: $apihook"
+    res CF4 INFO "nothing planted reached the API's container, but not every control took effect (CF3 $cf3, proxy $proxy), so this is shown only for those that did: $api; inside: $apiin"
   fi
   if echo "$api" | grep -q 'io.openseat.containers-conf:1'; then
     res CF7 PASS "the set-up's annotation is on the container (4.3-F reads it back)"
   else
     res CF7 FAIL "the set-up's annotation is missing: $api"
   fi
-  pid=$(usys show --property=MainPID --value podman.service 2>/dev/null)
-  if [ -n "$pid" ] && [ "$pid" != 0 ]; then
-    res CF5 INFO "the API's process: $(tr '\0' '\n' < "/proc/$pid/environ" | grep -e '^CONTAINERS_' -e proxy | tr '\n' ' '); command: $(tr '\0' ' ' < "/proc/$pid/cmdline")"
+  # Round 2 (E10): the runtime user's own mounts.conf, alone. Podman uses
+  # the first mounts file that exists, the user's before the system's, so
+  # each is tried by itself.
+  rm -f /etc/containers/mounts.conf
+  asrt sh -c 'echo "/var/lib/os-s0b-umnt:/run/s0b-umnt" > "$HOME/.config/containers/mounts.conf"'
+  show pm run -d --name s0b-cf-cli2 --network=none "$ALPINE_TAG" sleep 60
+  sleep 1
+  show pm exec s0b-cf-cli2 sh -c 'cat /run/s0b-umnt/secret 2>&1'
+  local c_umnt=no
+  if out | grep -q planted; then c_umnt=yes; fi
+  if [ "$c_umnt" = yes ]; then
+    res CF3u PASS "the control: the podman command takes the runtime user's own mounts.conf"
   else
-    res CF5 INFO "the API's process had already exited"
+    res CF3u FAIL "the control: the runtime user's mounts.conf does not take effect even for the podman command: $(one 200)"
+  fi
+  usys stop podman.service >/dev/null 2>&1
+  show ashub curl -sS --unix-socket "$SOCKDIR/podman.sock" -H 'Content-Type: application/json' \
+    -d "{\"name\":\"s0b-cf-api2\",\"image\":\"$ALPINE_TAG\",\"command\":[\"sleep\",\"60\"],\"netns\":{\"nsmode\":\"none\"}}" \
+    "http://d/$API/libpod/containers/create"
+  show ashub curl -sS -o /dev/null -w '%{http_code}\n' --unix-socket "$SOCKDIR/podman.sock" -X POST "http://d/$API/libpod/containers/s0b-cf-api2/start"
+  sleep 1
+  show pm exec s0b-cf-api2 sh -c 'cat /run/s0b-umnt/secret 2>&1 || true; echo exec-ran'
+  if ! out | grep -q exec-ran; then
+    res CF4u FAIL "no container could be run through the API: $(one 200)"
+  elif out | grep -q planted; then
+    res CF4u FAIL "a container made through the API has the mount of the runtime user's mounts.conf: $(one 200)"
+  elif [ "$c_umnt" = yes ]; then
+    res CF4u PASS "a container made through the API has no mount of the runtime user's mounts.conf, which the control shows working"
+  else
+    res CF4u INFO "no mount of the runtime user's mounts.conf through the API, but its control did not take effect"
   fi
   # Does info name the file? (4.3-F would compare it.)
   info=$(ashub curl -sS --unix-socket "$SOCKDIR/podman.sock" "http://d/$API/libpod/info" 2>&1)
@@ -458,14 +523,19 @@ CEOF
   else
     res CF8 FAIL "the printed set-up with the proxy drop-in: exit $rc: $(out | tail -n 2 | tr '\n' ' ')"
   fi
-  pm rm -f s0b-cf-cli s0b-cf-api >/dev/null 2>&1
+  pm rm -f s0b-cf-cli s0b-cf-api s0b-cf-cli2 s0b-cf-api2 >/dev/null 2>&1
   cf_restore
   asrt rm -f "$home/.config/containers/containers.conf" "$home/.config/containers/mounts.conf"
   rm -rf /var/lib/os-s0b-mnt /var/lib/os-s0b-umnt /tmp/os-s0b-hook-ran
   usys daemon-reload; usys stop podman.service >/dev/null 2>&1
   # Put back as the set-up leaves it.
   T=600 H=10 show bash "$WORK/setup-cf.sh"
-  res CF9 INFO "the printed set-up run again after the experiment: exit $?"
+  local rc9=$?
+  if [ "$rc9" = 0 ]; then
+    res CF9 PASS "the printed set-up runs again to its end after the experiment"
+  else
+    res CF9 FAIL "the printed set-up after the experiment: exit $rc9: $(out | tail -n 2 | tr '\n' ' ')"
+  fi
 }
 
 ########################################################################
@@ -478,13 +548,22 @@ s_RQ() {
   s1=$(hid 10001); s2=$(hid 10002)
   show sh -c "findmnt -o TARGET,FSTYPE,OPTIONS $R; grep ' $R ' /proc/self/mountinfo; systemctl is-enabled 'run-openseat\\x2dctr.mount'; uname -r"
   res RQ1 INFO "the mount: $(one 400)"
+  # The Hub's own reading of it (E7, E10): what 4.3-F will check at start.
+  show "$HUBBIN" containers check-run-root
+  if out | grep -q "a tmpfs of its own"; then
+    res RQ5 PASS "the Hub's check of the mount: $(one 200)"
+  else
+    res RQ5 FAIL "the Hub's check of the mount: $(one 300)"
+  fi
   quota=no; grep " $R " /proc/self/mountinfo | grep -q usrquota && quota=yes
   install -d -m 0700 -o "$s1" -g "$s1" "$R/i/rq1"
   install -d -m 0700 -o "$s2" -g "$s2" "$R/i/rq2"
   before=$(df --output=avail -B1 /run | tail -n 1)
   T=300 show pm run --rm --network=none --user 10001:10001 -v "$R/i/rq1:/r" "$ALPINE_TAG" sh -c '
-    dd if=/dev/zero of=/r/fill bs=1M 2>&1 | tail -n 1; ls -l /r/fill; i=0
-    while [ $i -lt 200000 ] && : > /r/n$i 2>/dev/null; do i=$((i + 1)); done; echo "files: $i"'
+    dd if=/dev/zero of=/r/fill bs=1M 2>&1 | grep -m 1 -i -e "no space" -e "quota" || echo "dd: no error line"
+    ls -l /r/fill; i=0
+    while [ $i -lt 200000 ] && : > /r/n$i 2>/dev/null; do i=$((i + 1)); done
+    echo "files: $i"; { : > /r/n$i; } 2>&1 | head -n 1'
   local fill; fill=$(one 400)
   after=$(df --output=avail -B1 /run | tail -n 1)
   show sh -c "df -B1 $R /run; du -sh $R/i/rq1"
@@ -496,7 +575,10 @@ s_RQ() {
   fi
   T=120 show pm run --rm --network=none --user 10002:10002 -v "$R/i/rq2:/r" "$ALPINE_TAG" sh -c 'dd if=/dev/zero of=/r/f bs=1M count=1 2>&1 | tail -n 1 && : > /r/g && echo second-wrote'
   if [ "$quota" = yes ]; then
-    if out | grep -q second-wrote; then
+    # E10: shown only when the first user did reach its own limit.
+    if ! echo "$fill" | grep -q -i 'quota exceeded'; then
+      res RQ4 INFO "the first user did not reach its quota (the fill: $fill), so the second user's write shows nothing: $(one 200)"
+    elif out | grep -q second-wrote; then
       res RQ4 PASS "with user quotas, a second user still writes after the first is at its limit"
     else
       res RQ4 FAIL "with user quotas, a second user could not write: $(one 300)"
@@ -1018,15 +1100,21 @@ for fam, addr in ((socket.AF_INET, ("0.0.0.0", 18180)), (socket.AF_INET, ("127.0
         s.bind(addr); s.listen(16); socks.append(s)
     except OSError as e:
         print("no listener", addr, e, flush=True)
-end = time.time() + 900
+end = time.time() + 3600
 while time.time() < end:
     r, _, _ = select.select(socks, [], [], 1)
     for s in r:
         c, a = s.accept(); print("accepted from", a, flush=True); c.close()
 EOF
-  python3 "$WORK/listen.py" > "$WORK/listen.log" 2>&1 &
-  local lp=$!
-  sleep 1
+  local lp=
+  # The listeners, started afresh before each check that needs them (E10).
+  listen_start() {
+    if [ -n "$lp" ]; then kill "$lp" 2>/dev/null; wait "$lp" 2>/dev/null; fi
+    python3 "$WORK/listen.py" >> "$WORK/listen.log" 2>&1 &
+    lp=$!
+    sleep 1
+  }
+  listen_start
   local TARGETS="imds=169.254.169.254:80 ll4=169.254.77.1:18180 ll6=[fe80::7:1%auto]:18180 sec4=10.250.7.1:18180 ula6=[fd00:7::1]:18180 lan=$lan:18180 lan6=[${lan6:--}]:18180 host_lo=127.0.0.1:18181 gw=$gw:18180 docker0=172.17.0.1:18180 peer=$lan:18099 out4=1.1.1.1:443 out_name=pypi.org:443 dns=dns:pypi.org"
   show python3 "$WORK/probe.py" $TARGETS
   res N6-0 INFO "from the host itself: $(out | awk '{print $1"="$2}' | tr '\n' ' ')"
@@ -1051,6 +1139,15 @@ EOF
   mv "$srules" "$WORK/slice-rules.saved"
   systemctl daemon-reload; systemctl restart "user@$u.service"; rt_up
   probe_round a
+  # The control of N6-session (E10): without the rules, a session of the
+  # runtime user reaches the targets.
+  listen_start
+  T=60 show su -s /bin/sh "$RT" -c "cat /proc/self/cgroup; python3 $WORK/probe.py sec4=10.250.7.1:18180 lan=$lan:18180"
+  if out | grep -q 'sec4 REACHED' && out | grep -q 'lan REACHED'; then
+    res N6-session-control PASS "without the rules a session of $RT reaches this host's addresses: $(out | grep -E 'REACHED|REFUSED' | awk '{print $1"="$2}' | tr '\n' ' ')"
+  else
+    res N6-session-control FAIL "without the rules a session of $RT did not reach this host's addresses, so N6-session shows nothing: $(one 300)"
+  fi
   # The address rules as the Hub prints them for the host's addresses of
   # the moment, the dummy interface's included, run as printed.
   printed setup --print --network-rules > "$WORK/rules.sh"
@@ -1073,10 +1170,14 @@ EOF
   # as that user lies in system.slice and is not covered: only root can
   # start one, and root is not who the rules guard against.
   local cg
+  listen_start
   T=60 show su -s /bin/sh "$RT" -c "cat /proc/self/cgroup; python3 $WORK/probe.py sec4=10.250.7.1:18180 lan=$lan:18180 imds=169.254.169.254:80 meta6=[fd00:ec2::254]:80"
   cg=$(out | grep '^0::' | head -n 1)
-  if echo "$cg" | grep -q "user-$u.slice" && ! out | grep -q -e 'sec4 REACHED' -e 'lan REACHED' -e 'imds REACHED'; then
-    res N6-session PASS "a session of $RT ($cg) reaches no denied address: $(out | grep -E 'REACHED|REFUSED|SKIPPED|TIMEOUT|ERROR' | awk '{print $1"="$2}' | tr '\n' ' ')"
+  # E10: only the refusal the address rules give, EPERM, counts; a
+  # listener that is gone or a probe that did not run is no pass.
+  if echo "$cg" | grep -q "user-$u.slice" && out | grep -q 'sec4 REFUSED PermissionError' &&
+    out | grep -q 'lan REFUSED PermissionError' && out | grep -q 'imds REFUSED PermissionError'; then
+    res N6-session PASS "a session of $RT ($cg) is refused (EPERM) every denied address: $(out | grep -E 'REACHED|REFUSED|SKIPPED' | awk '{print $1"="$2"="$3}' | tr '\n' ' ')"
   elif echo "$cg" | grep -q "user-$u.slice"; then
     res N6-session FAIL "a session of $RT ($cg): $(one 400)"
   else
@@ -1084,6 +1185,29 @@ EOF
   fi
   T=60 show systemd-run --quiet --wait --pipe --collect --uid="$RT" sh -c "cat /proc/self/cgroup; python3 $WORK/probe.py sec4=10.250.7.1:18180 imds=169.254.169.254:80"
   res N6-sysunit INFO "a system unit root starts as $RT (not covered; out of scope): $(one 300)"
+  # E2: an allow list on user.slice opens what the deny lists of the
+  # runtime user's units hold (systemd.resource-control(5)); the printed
+  # rules refuse to finish while it is there.
+  mkdir -p /etc/systemd/system/user.slice.d
+  printf '[Slice]\nIPAddressAllow=10.250.7.0/24\n' > /etc/systemd/system/user.slice.d/zz-s0b-allow.conf
+  systemctl daemon-reload
+  listen_start
+  T=60 show su -s /bin/sh "$RT" -c "python3 $WORK/probe.py sec4=10.250.7.1:18180 lan=$lan:18180"
+  if out | grep -q 'sec4 REACHED'; then
+    res N6-allow-reach INFO "an allow on user.slice opens 10.250.7.1 for a session of $RT despite the deny lists: $(one 200)"
+  else
+    res N6-allow-reach INFO "an allow on user.slice did not open 10.250.7.1 here: $(one 200)"
+  fi
+  T=120 show bash "$WORK/rules.sh"
+  local arc=$?
+  if [ "$arc" != 0 ] && out | grep -q 'user.slice allows 10.250.7.0/24'; then
+    res N6-allow-refused PASS "the printed rules refuse an allow list on user.slice that holds a denied address: $(out | tail -n 1)"
+  else
+    res N6-allow-refused FAIL "the printed rules with an allow list on user.slice: exit $arc: $(one 300)"
+  fi
+  rm -f /etc/systemd/system/user.slice.d/zz-s0b-allow.conf
+  rmdir /etc/systemd/system/user.slice.d 2>/dev/null
+  systemctl daemon-reload
   if command -v crontab >/dev/null; then
     T=30 show sudo -u "$RT" crontab -l
     if out | grep -qi 'not allowed'; then res N6-cron PASS "crontab refuses $RT: $(one 120)"; else res N6-cron FAIL "crontab -l as $RT: $(one 200)"; fi
@@ -1096,6 +1220,50 @@ EOF
   else
     res N6-at INFO "no at on this host"
   fi
+  # E5, E10: jobs already waiting. A crontab planted in the spool, and an
+  # at job queued while at.deny left the user out: whether they run
+  # whatever the deny files say, and that the printed set-up refuses them.
+  rm -f /tmp/os-s0b-cron-ran /tmp/os-s0b-at-ran
+  local planted=
+  if [ -d /var/spool/cron/crontabs ]; then
+    echo '* * * * * touch /tmp/os-s0b-cron-ran' > "/var/spool/cron/crontabs/$RT"
+    chown "$RT:crontab" "/var/spool/cron/crontabs/$RT" 2>/dev/null || chown "$RT" "/var/spool/cron/crontabs/$RT"
+    chmod 600 "/var/spool/cron/crontabs/$RT"
+    touch /var/spool/cron/crontabs
+    planted="$planted crontab"
+  fi
+  if command -v at >/dev/null && [ -f /etc/at.deny ]; then
+    cp -p /etc/at.deny "$WORK/at.deny.saved"
+    grep -vx "$RT" "$WORK/at.deny.saved" > /etc/at.deny
+    echo 'touch /tmp/os-s0b-at-ran' | sudo -u "$RT" at now + 1 minute >/dev/null 2>&1 && planted="$planted at"
+    cp -p "$WORK/at.deny.saved" /etc/at.deny
+  fi
+  local planted_at=$SECONDS
+  printed setup --print > "$WORK/setup-n6.sh"
+  T=600 H=20 show bash "$WORK/setup-n6.sh"
+  local jrc=$?
+  if [ -z "$planted" ]; then
+    res N6-jobs-refused INFO "neither a cron spool nor at here: nothing planted"
+  elif [ "$jrc" != 0 ] && out | grep -q 'wait for cron or at'; then
+    res N6-jobs-refused PASS "the printed set-up refuses the waiting jobs ($planted): $(out | tail -n 1)"
+  else
+    res N6-jobs-refused FAIL "the printed set-up with waiting jobs ($planted): exit $jrc: $(out | tail -n 2 | tr '\n' ' ')"
+  fi
+  while [ $((SECONDS - planted_at)) -lt 130 ]; do sleep 5; done
+  case $planted in *crontab*)
+    if [ -e /tmp/os-s0b-cron-ran ]; then res N6-cron-planted INFO "a crontab planted in the spool ran, $RT in cron.deny or not: the set-up's refusal is what stops it"
+    else res N6-cron-planted INFO "a crontab planted in the spool did not run within two minutes"; fi ;;
+  esac
+  case $planted in *at*)
+    if [ -e /tmp/os-s0b-at-ran ]; then res N6-at-planted INFO "an at job queued before $RT was in at.deny ran: the set-up's refusal is what stops it"
+    else res N6-at-planted INFO "an at job queued before $RT was in at.deny did not run within two minutes"; fi ;;
+  esac
+  rm -f "/var/spool/cron/crontabs/$RT" /tmp/os-s0b-cron-ran /tmp/os-s0b-at-ran
+  if command -v atq >/dev/null; then
+    for j in $(atq | awk -v u="$RT" '$NF == u { print $1 }'); do atrm "$j"; done
+  fi
+  T=600 H=10 show bash "$WORK/setup-n6.sh"
+  res N6-jobs-after INFO "the printed set-up with the jobs removed: exit $?"
   show sh -c "tail -20 $WORK/listen.log"
   # The printed rules stay, as the set-up leaves them.
   kill $lp 2>/dev/null

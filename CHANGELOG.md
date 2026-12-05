@@ -4198,3 +4198,54 @@ to S8). `docs/platforms.md` ("The shim") says what holds where.
   and `uncovered_addresses`.
 - `research.yml` runs `tests/research/podman-step0b.sh` with all its
   sections, with a timeout of 120 minutes.
+
+### Stage 4, piece 4.3-E: changed after the review of its fixes
+
+- The address rules also deny `fd20:ce::254` (Google Compute Engine on
+  IPv6-only instances), `fd00:c1::a9fe:a9fe` (Oracle Cloud on IPv6-only
+  VNICs) and `168.63.129.16` (Azure's WireServer), each from its
+  provider's documentation; `docs/podman.md` names the sources and the
+  date, and says that the list is of known endpoints, not a guarantee.
+- The set-up and the address-rules script refuse an `IPAddressAllow=`
+  list of the runtime user's manager, its slice, `user.slice` or
+  `-.slice` that allows a denied address or a range containing one,
+  naming the unit and the entry. `uncovered_addresses` counts an address
+  as covered only when no allow list holds it; new
+  `allowed_against_rules`.
+- The runtime user's manager has `RequiresMountsFor=/run/openseat-ctr`:
+  it does not start while the runtime root is not mounted. Before it
+  installs anything, the set-up refuses a runtime root that is mounted
+  with other options than it would write, and one that is no mount point
+  and holds anything but the empty `i`, `h` and `b`. The probe mount for
+  user quotas that cannot be unmounted stops the set-up.
+- `check_run_root_mount` reads `/proc/meminfo` for the sizes tmpfs leaves
+  out of the mount options, refuses a bind mount, and checks the user
+  quotas' limits; the per-user limits are 96 MiB and 196,608 inodes. A
+  hidden `openseat-hub containers check-run-root` prints what it reads.
+- Cron and at: a deny file is made only where its absence lets every
+  user in (Debian's and Ubuntu's cron), and recorded in
+  `/etc/openseat/podman-setup.state`; where the implementation is not
+  known, nothing changes and a WARNING says what to check. Waiting
+  crontabs and at jobs of the runtime user are refused. The undo removes
+  only its own lines, and a deny file only when the set-up made it.
+- The undo finds the set-up's drop-ins by their mark, also when the
+  runtime user is gone, and refuses to remove the package's directories.
+  Its Podman calls, and the printed recovery command, use the API
+  service's configuration file and mounts file.
+- The recovery command reads `/dev/null` and writes through a pipe, so
+  that no process of the runtime user holds a descriptor of root's
+  terminal.
+- `scripts/seccomp.sh --check` and `scripts/verify-release.sh` check what
+  the filter means (default action, architectures, `unshare`, `clone3`,
+  `clone`); `verify-release.sh` runs that check on its own and says when
+  it skips it.
+- The research script asserts the controls of CF (new CF3u, CF4u), RQ
+  (new RQ5) and N6 (new N6-session-control, N6-allow-reach,
+  N6-allow-refused, N6-jobs-refused, N6-cron-planted, N6-at-planted,
+  N6-jobs-after); N6-session passes only on the refusal the rules give.
+- `docs/podman.md`: what the annotation proves, that loopback stays open
+  to the runtime user (C92) and what that means for services on
+  loopback, a failed mount at boot, cron and at per implementation, and
+  what the seccomp pin proves. `docs/security-review.md`: 4.3-M must
+  open the entries inside each operation directory without following
+  links.

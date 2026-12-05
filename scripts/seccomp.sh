@@ -8,9 +8,11 @@
 #   scripts/seccomp.sh --check             fail if packaging/seccomp.json
 #                                          is not what this script makes,
 #                                          names an architecture but x86_64
-#                                          and aarch64, or has another
-#                                          SHA-256 than verify-release.sh
-#                                          pins
+#                                          and aarch64, does not mean what
+#                                          verify-release.sh says it must
+#                                          (SECCOMP_MEANING), or has
+#                                          another SHA-256 than
+#                                          verify-release.sh pins
 #   scripts/seccomp.sh --source FILE --out FILE
 #                                          make the filter from another copy
 #                                          of Podman's filter (the research
@@ -57,6 +59,12 @@ ARCHES='["SCMP_ARCH_X86_64","SCMP_ARCH_AARCH64"]'
 # The SHA-256 that verify-release.sh pins.
 pinned_sha() {
     sed -n 's/^SECCOMP_SHA256="\([0-9a-f]*\)"$/\1/p' "$verify"
+}
+
+# What the filter must mean, as verify-release.sh says it (one text, so
+# that the two checks cannot differ).
+meaning() {
+    sed -n "/^SECCOMP_MEANING='\$/,/^'\$/p" "$verify" | sed '1d;$d'
 }
 
 die() {
@@ -107,7 +115,7 @@ while [ $# -gt 0 ]; do
     --print-source) mode=print-source ;;
     --source) source=$2; shift ;;
     --out) out=$2; shift ;;
-    -h | --help) sed -n '2,38p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,43p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
     esac
     shift
@@ -144,6 +152,9 @@ check)
     others=$(jq -c --argjson arches "$ARCHES" '[.archMap[].architecture | select(. as $a | $arches | index($a) | not)]' "$target")
     [ "$others" = "[]" ] ||
         die "packaging/seccomp.json names architectures the filter does not support: $others"
+    [ -n "$(meaning)" ] || die "cannot read SECCOMP_MEANING in $verify"
+    jq -e "$(meaning)" "$target" >/dev/null ||
+        die "packaging/seccomp.json does not mean what $verify says it must (SECCOMP_MEANING)"
     sha=$(sha256sum "$target" | cut -d' ' -f1)
     [ "$(pinned_sha)" = "$sha" ] ||
         die "scripts/verify-release.sh pins SECCOMP_SHA256=$(pinned_sha), and packaging/seccomp.json has $sha; run scripts/seccomp.sh and commit the result"
