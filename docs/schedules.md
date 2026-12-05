@@ -177,6 +177,10 @@ a scheduled run.
 | `POST /api/v1/spaces/{name}/schedule/pause` | `deploy` | `200` with the schedule, or `404` `schedule.not_set` |
 | `POST /api/v1/spaces/{name}/schedule/resume` | `deploy` | as `pause` |
 
+`GET`, `pause` and `resume` take `?variant=<name>` for a variant's
+schedule, `404` `variants.unknown` for a name the settings do not have;
+`PUT` and `DELETE` refuse it (see [Schedules of variants](#schedules-of-variants)).
+
 `PATCH /api/v1/spaces/{name}` (`openseat settings set`) does not change a
 schedule: `job.schedule`, `job.timezone` and `job.missed` are refused there,
 set or unset, with `settings.invalid`, and any other change of the settings
@@ -211,12 +215,19 @@ openseat schedule -s sales-report --variant apac --resume
     default and of every variant together may not exceed
     `limits.schedule_firings_per_day`. A deployment, or a `PUT` of the
     default's schedule, over it is refused with `schedule.too_frequent`,
-    though each schedule alone would pass.
+    though each schedule alone would pass. Schedules that stay as they
+    were are not checked again after the operator lowers the limit.
 *   A deployment that removes a variant deletes its schedule. One that
     brings it back starts it afresh, not paused.
-*   A firing of a variant that finds a run of the same variant queued or
-    running is refused by `concurrency = "skip"` and records
-    `schedule.firing_refused`, as the default's does.
+*   Each firing renders that variant. `concurrency` applies to the
+    variant alone: a firing that finds a run of the same variant queued
+    or running is refused by `skip` and records `schedule.firing_refused`,
+    as the default's does. So is a firing that finds the space's queue
+    full; it is not made up.
+*   Missed firings follow the variant's own `missed`. The events
+    `schedule.firing_refused`, `schedule.firings_missed`,
+    `schedule.clock_reset`, `schedule.paused`, `schedule.resumed` and
+    `schedule.changed` name the variant.
 
 ## One Hub
 

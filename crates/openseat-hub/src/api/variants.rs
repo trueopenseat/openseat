@@ -9,11 +9,10 @@ use axum::response::Response;
 use openseat_store::model;
 use openseat_store::repo::{DeploymentRepo, RunRepo};
 use openseat_types::api::Timestamp;
-use openseat_types::api::schedules::ScheduleState;
 use openseat_types::api::tokens::Needed;
-use openseat_types::api::variants::{Variant, VariantOutput, VariantSchedule, variant_url};
+use openseat_types::api::variants::{Variant, VariantOutput, VariantSchedule};
 use openseat_types::params::{ParamDecls, VariantName};
-use openseat_types::settings::VariantSettings;
+use openseat_types::settings::{VariantSettings, variant_url};
 use serde_json::{Map, Value as Json};
 use std::sync::Arc;
 
@@ -39,6 +38,8 @@ pub async fn variants_of(app: &App, space: &model::Space) -> ApiResult<Vec<Varia
         None => None,
     };
     let url = app.deployer.primary_url(space).await?;
+    // Each variant's schedule with its state, from the scheduler's row.
+    let mut schedules = app.deployer.variant_schedules(space.id).await?;
     let mut shown = Vec::with_capacity(space.settings.variants.len());
     for (name, settings) in &space.settings.variants {
         let output = app
@@ -53,8 +54,12 @@ pub async fn variants_of(app: &App, space: &model::Space) -> ApiResult<Vec<Varia
         shown.push(Variant {
             name: name.as_str().to_owned(),
             params: complete_values(declared.as_ref(), settings),
-            schedule: schedule_of(settings, declared.is_some()),
-            address: variant_url(&url, name),
+            schedule: schedules.remove(name.as_str()).map(|view| VariantSchedule {
+                schedule: view.schedule,
+                timezone: view.timezone,
+                state: view.state,
+            }),
+            address: variant_url(&url, name.as_str()),
             output,
         });
     }
@@ -73,23 +78,6 @@ fn complete_values(declared: Option<&ParamDecls>, settings: &VariantSettings) ->
             _ => None,
         })
         .unwrap_or(given)
-}
-
-/// The variant's own schedule as the settings hold it. Its row, with a
-/// pause, belongs to the scheduler; until a variant's schedule can be
-/// paused, one with an active version is active.
-fn schedule_of(settings: &VariantSettings, deployed: bool) -> Option<VariantSchedule> {
-    let job = settings.as_job();
-    let parsed = job.parsed_schedule().ok().flatten()?;
-    Some(VariantSchedule {
-        schedule: parsed.fields().to_owned(),
-        timezone: parsed.zone_name().to_owned(),
-        state: if deployed {
-            ScheduleState::Active
-        } else {
-            ScheduleState::Waiting
-        },
-    })
 }
 
 /// The variant a query names, if the space has it in its settings.

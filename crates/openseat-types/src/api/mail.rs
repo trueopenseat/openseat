@@ -5,8 +5,9 @@ use super::{Method, Route, path};
 use crate::id::SpaceName;
 use serde::{Deserialize, Serialize};
 
-/// `GET /spaces/{name}/mail`. `collaborator`, scope `read`. Answers `200`
-/// with [`MailSettings`], with empty lists when none are set.
+/// `GET /spaces/{name}/mail`. `collaborator`, scope `read`. Query
+/// [`MailQuery`]. Answers `200` with [`MailSettings`], with empty lists
+/// when none are set.
 pub const GET: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/mail");
 
 /// `PUT /spaces/{name}/mail`. `owner`, scope `deploy`. Takes `If-Match`
@@ -14,7 +15,8 @@ pub const GET: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/mail");
 /// [`SetMailSettings`]; answers `200` with [`MailSettings`]. Refused with
 /// `400` `mail.invalid` or `mail.recipient_not_allowed`, `409`
 /// `mail.not_configured`, `mail.not_job` or `conflict.revision`. Two
-/// empty lists remove the settings.
+/// empty lists remove the settings. Query [`MailQuery`]: a variant's
+/// settings take the revision of that variant's own.
 pub const PUT: Route = Route::new(Method::Put, "/api/v1/spaces/{name}/mail").with_if_match();
 
 /// `PUT /users/me/mail`. Any role, scope `deploy`. Body [`SetMailOff`];
@@ -27,6 +29,24 @@ pub const TEST: Route = Route::new(Method::Post, "/api/v1/admin/mail/test");
 
 pub fn mail_path(space: &SpaceName) -> String {
     path(&GET, &[space.as_str()])
+}
+
+/// The query of [`GET`] and [`PUT`] (stage 3d): the variant whose own
+/// settings are meant; absent, the space's. A name the settings do not
+/// have is `404` `variants.unknown`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+}
+
+impl MailQuery {
+    /// `?variant=<name>`, or nothing for the space's own.
+    pub fn to_query(&self) -> String {
+        super::QueryBuilder::new()
+            .opt("variant", self.variant.as_ref())
+            .finish()
+    }
 }
 
 /// A space's mail settings.

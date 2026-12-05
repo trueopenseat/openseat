@@ -128,13 +128,17 @@ openseat mail sales-report --variant apac --on-success apac-sales@example.com
 openseat mail sales-report --variant apac             # show them
 ```
 
-*   A run of a variant mails the variant's lists. The space's own lists
-    get nothing about it.
+*   A variant's settings take the revision of that variant's own, `0`
+    when it has none; two empty lists remove them.
+*   A run of a variant with settings of its own mails those lists only.
+    The space's own lists get nothing about it.
 *   A variant without settings of its own mails its failures to the
     default's `on_failure` list, and sends nothing when a run succeeds:
     readers of the default report are not sent the other variants.
-*   The mail names the space and the variant and links to the variant's
-    address. It never holds a parameter's value.
+*   The mail names the space and the variant in its subject
+    (`<space>, variant <name>: run succeeded`) and in a `Variant:` line of
+    its body, and links to `<space address>/.openseat/variants/<name>/`.
+    It never holds a parameter's value.
 *   The limits below are the space's, shared by the default and every
     variant. A space whose many variants fail at once can reach them.
 *   The runs that refresh the variants after each activation mail

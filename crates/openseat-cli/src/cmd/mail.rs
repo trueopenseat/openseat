@@ -7,7 +7,7 @@ use crate::client::Client;
 use crate::output::{self, EXIT_FAILED, Failure, Result};
 use openseat_types::api::Method;
 use openseat_types::api::mail::{
-    self, MailSettings, SetMailOff, SetMailSettings, TestMail, TestMailResult, mail_path,
+    self, MailQuery, MailSettings, SetMailOff, SetMailSettings, TestMail, TestMailResult, mail_path,
 };
 use openseat_types::api::users::User;
 use openseat_types::id::SpaceName;
@@ -28,6 +28,10 @@ pub struct MailArgs {
     /// Mail nobody about this space's runs.
     #[arg(long)]
     clear: bool,
+    /// A variant's own settings. A variant without them mails its
+    /// failures to the space's on-failure list and its successes to nobody.
+    #[arg(long, value_name = "NAME")]
+    variant: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -71,7 +75,17 @@ fn entries(text: &str) -> Vec<String> {
 pub fn mail(ctx: &Ctx, args: MailArgs) -> Result<()> {
     let space = space_name(args.space.as_deref())?;
     let client = ctx.client()?;
-    let path = mail_path(&space);
+    if args.variant.is_some() {
+        super::variants::hub_knows_variants(&client, &space)?;
+    }
+    let path = format!(
+        "{}{}",
+        mail_path(&space),
+        MailQuery {
+            variant: args.variant.clone(),
+        }
+        .to_query()
+    );
     let changing = args.clear || args.on_success.is_some() || args.on_failure.is_some();
     let shown: MailSettings = if changing {
         // A list not given keeps what it was. The revision read goes with
@@ -93,7 +107,18 @@ pub fn mail(ctx: &Ctx, args: MailArgs) -> Result<()> {
     } else {
         client.get(&path).map_err(|e| older_hub(&client, e))?
     };
-    ctx.out.emit(&shown, || print_settings(&space, &shown));
+    ctx.out.emit(&shown, || {
+        print_settings(&space, &shown);
+        if let Some(variant) = &args.variant {
+            println!("variant:    {}", output::clean(variant));
+            if shown.revision == 0 {
+                println!(
+                    "It has no settings of its own: its failures go to the space's on-failure \
+                     list, and its successes to nobody."
+                );
+            }
+        }
+    });
     Ok(())
 }
 

@@ -2,8 +2,10 @@
 //! and what each shows.
 
 use super::{Ctx, space_name};
+use crate::client::Client;
 use crate::output::{self, Result, table, word};
 use openseat_types::api::variants::{Variant, variants_path};
+use openseat_types::id::SpaceName;
 use serde_json::Value as Json;
 
 #[derive(clap::Args)]
@@ -90,4 +92,14 @@ pub fn variants(ctx: &Ctx, args: VariantsArgs) -> Result<()> {
         );
     });
     Ok(())
+}
+
+/// Fails unless the Hub knows variants. A Hub older than variants would
+/// ignore `?variant=` and show, pause or change the default's schedule or
+/// mail instead, so a command asks for the list first.
+pub fn hub_knows_variants(client: &Client, space: &SpaceName) -> Result<()> {
+    client
+        .get::<Vec<Variant>>(&variants_path(space))
+        .map(|_| ())
+        .map_err(|e| super::integrations::older_hub_for(client, e, "variants"))
 }

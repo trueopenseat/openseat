@@ -6,7 +6,7 @@ use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, word};
 use openseat_types::api::Method;
 use openseat_types::api::schedules::{
-    Schedule, SetSchedule, pause_path, resume_path, schedule_path,
+    Schedule, ScheduleQuery, SetSchedule, pause_path, resume_path, schedule_path,
 };
 use openseat_types::id::SpaceName;
 use openseat_types::schedule::Missed;
@@ -41,6 +41,10 @@ pub struct ScheduleArgs {
     /// Fire again from the next firing time.
     #[arg(long)]
     resume: bool,
+    /// A variant's own schedule: shown, paused or resumed. It is set in
+    /// `[variants.<name>]` of openseat.toml only.
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["fields", "clear"])]
+    variant: Option<String>,
 }
 
 fn parse_missed(text: &str) -> std::result::Result<Missed, String> {
@@ -54,6 +58,13 @@ fn older_hub(client: &Client, e: Failure) -> Failure {
 pub fn schedule(ctx: &Ctx, args: ScheduleArgs) -> Result<()> {
     let space = space_name(args.space.as_deref())?;
     let client = ctx.client()?;
+    if args.variant.is_some() {
+        super::variants::hub_knows_variants(&client, &space)?;
+    }
+    let query = ScheduleQuery {
+        variant: args.variant.clone(),
+    }
+    .to_query();
     if args.clear {
         client
             .send(
@@ -88,16 +99,19 @@ pub fn schedule(ctx: &Ctx, args: ScheduleArgs) -> Result<()> {
             resume_path(&space)
         };
         let shown = client
-            .call_empty(Method::Post, &path)
+            .call_empty(Method::Post, &format!("{path}{query}"))
             .map_err(|e| older_hub(&client, e))?;
         (shown, false)
     } else {
         let shown = client
-            .get(&schedule_path(&space))
+            .get(&format!("{}{query}", schedule_path(&space)))
             .map_err(|e| older_hub(&client, e))?;
         (shown, false)
     };
     ctx.out.emit(&shown, || {
+        if let Some(variant) = &args.variant {
+            println!("variant:  {}", output::clean(variant));
+        }
         print_schedule(&space, &shown);
         if changed {
             println!("\n{LASTING}");

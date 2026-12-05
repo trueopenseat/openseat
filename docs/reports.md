@@ -208,7 +208,10 @@ openseat schedule -s sales-report --variant apac --resume
 
 It is set in the project file only. `PUT` or `DELETE
 /spaces/{name}/schedule` with `?variant=` are refused with
-`request.invalid`.
+`request.invalid`; `GET`, `pause` and `resume` take `?variant=<name>`.
+A firing that finds a run of the same variant going, with
+`concurrency = "skip"`, or the space's queue full, is refused with
+`schedule.firing_refused` and not made up.
 
 The firings per day of the space's schedules, the default's and the
 variants' together, may not exceed `limits.schedule_firings_per_day`;
@@ -225,7 +228,9 @@ openseat mail sales-report --variant apac --on-success apac-sales@example.com
 *   A variant without settings of its own mails its failures to the
     default's `on_failure` list, and sends nothing when a run succeeds.
     Readers of the default report are not sent other regions' reports.
-*   A mail about a variant's run names the space and the variant and
+*   A variant with settings of its own mails those lists only.
+*   A mail about a variant's run names the space and the variant in its
+    subject (`sales-report, variant apac: run succeeded`) and body, and
     links to the variant's address. It never holds a value.
 *   The limits of mail are the space's, shared by the default and its
     variants. A space with many variants that fail at once can reach
@@ -267,6 +272,11 @@ the outputs of one variant.
 | `GET /api/v1/spaces/{name}/variants` | `viewer`, `read` | `200` with a list, `[]` for none |
 | `POST /api/v1/spaces/{name}/runs` with `{"variant": "<name>"}` | `collaborator`, `run` | `202` with the run; `400` `params.invalid`; `404` `variants.unknown` |
 | `GET /api/v1/spaces/{name}/outputs?variant=<name>` | `collaborator`, `read` | `200` with the outputs of that variant (`variant=` alone: the default's); `404` `variants.unknown` |
+| `GET /api/v1/spaces/{name}/schedule?variant=<name>` | `collaborator`, `read` | `200` with the variant's schedule; `404` `schedule.not_set` or `variants.unknown` |
+| `POST .../schedule/pause?variant=<name>`, `.../resume?variant=<name>` | `collaborator`, `deploy` | as `GET` |
+| `PUT`, `DELETE .../schedule?variant=<name>` | | `400` `request.invalid` |
+| `GET /api/v1/spaces/{name}/mail?variant=<name>` | `collaborator`, `read` | `200` with the variant's own settings, empty with revision `0` when it has none; `404` `variants.unknown` |
+| `PUT /api/v1/spaces/{name}/mail?variant=<name>` | owner, `deploy` | as `PUT .../mail`, with the revision of the variant's own settings |
 
 Without `?variant=`, `GET .../outputs` lists the outputs of the default
 and of every variant in the settings, each with its `variant` (`null`

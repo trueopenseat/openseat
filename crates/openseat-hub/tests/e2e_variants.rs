@@ -197,7 +197,7 @@ impl Site {
     }
 }
 
-const APAC: &str = "\n[variants.apac]\nparams = { region = \"APAC\" }\n";
+const APAC: &str = "\n[variants.apac]\nparams = { region = \"APAC\" }\nschedule = \"0 6 * * 1\"\ntimezone = \"Asia/Singapore\"\n";
 
 /// The checks of the variant's address that do not depend on the mode.
 fn a_variant_is_served_after_the_access_check(site: &Site) {
@@ -345,6 +345,48 @@ fn a_variant_is_served_after_the_access_check(site: &Site) {
     );
     assert_eq!(reply.status, 400, "{}", reply.text());
     assert_eq!(reply.json()["code"], "request.invalid", "{}", reply.text());
+
+    // Its schedule: shown and paused by name, through the API and the
+    // CLI, and shown paused in the list.
+    let reply = site.api(
+        "GET",
+        &format!("/api/v1/spaces/{SPACE}/schedule?variant=apac"),
+        None,
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["schedule"], "0 6 * * 1", "{}", reply.text());
+    assert_eq!(listed[0]["schedule"]["state"], "active", "{listed:?}");
+    let reply = site.api(
+        "GET",
+        &format!("/api/v1/spaces/{SPACE}/schedule?variant=emea"),
+        None,
+    );
+    assert_eq!(reply.status, 404, "{}", reply.text());
+    assert_eq!(reply.json()["code"], "variants.unknown", "{}", reply.text());
+    let ran = site
+        .admin(
+            Some(&dir),
+            &["schedule", "-s", SPACE, "--variant", "apac", "--pause"],
+        )
+        .ok();
+    assert!(ran.stdout.contains("paused"), "{}", ran.all());
+    assert_eq!(site.variants()[0]["schedule"]["state"], "paused");
+    // The default's schedule is not the variant's: it has none.
+    let reply = site.api("GET", &format!("/api/v1/spaces/{SPACE}/schedule"), None);
+    assert_eq!(reply.status, 404, "{}", reply.text());
+    site.admin(
+        Some(&dir),
+        &["schedule", "-s", SPACE, "--variant", "apac", "--resume"],
+    )
+    .ok();
+    // Its mail settings: none of its own yet.
+    let reply = site.api(
+        "GET",
+        &format!("/api/v1/spaces/{SPACE}/mail?variant=apac"),
+        None,
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["revision"], 0, "{}", reply.text());
 
     // The CLI lists it with what it shows.
     let ran = site.admin(Some(&dir), &["variants", SPACE]).ok();

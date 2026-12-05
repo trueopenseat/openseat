@@ -4,7 +4,6 @@
 use super::schedules::ScheduleState;
 use super::{Method, Route, Timestamp, path};
 use crate::id::{RunId, SpaceName};
-use crate::params::VariantName;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
@@ -17,16 +16,7 @@ pub fn variants_path(space: &SpaceName) -> String {
     path(&LIST, &[space.as_str()])
 }
 
-/// Where a variant is served under one of its space's addresses: `url`
-/// is the address, with or without its final `/`.
-pub fn variant_url(url: &str, variant: &VariantName) -> String {
-    format!(
-        "{}/.openseat/variants/{variant}/",
-        url.trim_end_matches('/')
-    )
-}
-
-/// A variant's own schedule, from the settings.
+/// A variant's own schedule, with its state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VariantSchedule {
     /// Five cron fields.
@@ -115,21 +105,7 @@ mod tests {
     }
 
     #[test]
-    fn a_variants_address_is_under_the_spaces() {
-        let apac = VariantName::parse("apac").unwrap();
-        for url in [
-            "https://report.apps.example.com/",
-            "https://report.apps.example.com",
-        ] {
-            assert_eq!(
-                variant_url(url, &apac),
-                "https://report.apps.example.com/.openseat/variants/apac/"
-            );
-        }
-        assert_eq!(
-            variant_url("https://apps.example.com/s/report/", &apac),
-            "https://apps.example.com/s/report/.openseat/variants/apac/"
-        );
+    fn the_list_has_its_path() {
         assert_eq!(
             variants_path(&"report".parse().unwrap()),
             "/api/v1/spaces/report/variants"

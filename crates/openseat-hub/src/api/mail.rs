@@ -1,12 +1,12 @@
 //! Mail (stage 3a): a space's mail settings, a user's own switch, and the
 //! administrator's test mail.
 
-use super::{ApiResult, Caller, IfMatch, Json, Role, ok, space_for, users::user_out};
+use super::{ApiResult, Caller, IfMatch, Json, Query, Role, ok, space_for, users::user_out};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_store::repo::MailRepo;
-use openseat_types::api::mail::{SetMailOff, SetMailSettings, TestMail, TestMailResult};
+use openseat_types::api::mail::{MailQuery, SetMailOff, SetMailSettings, TestMail, TestMailResult};
 use openseat_types::api::tokens::Needed;
 use openseat_types::mail::Address;
 use openseat_types::{Error, ErrorCode};
@@ -16,23 +16,30 @@ pub async fn get(
     State(app): State<Arc<App>>,
     caller: Caller,
     Path(name): Path<String>,
+    Query(query): Query<MailQuery>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
-    Ok(ok(&app.deployer.mail_settings(granted.space.id).await?))
+    let variant = query.variant.as_deref().unwrap_or("");
+    Ok(ok(&app
+        .deployer
+        .variant_mail_settings(granted.space.id, variant)
+        .await?))
 }
 
 pub async fn put(
     State(app): State<Arc<App>>,
     caller: Caller,
     Path(name): Path<String>,
+    Query(query): Query<MailQuery>,
     IfMatch(revision): IfMatch,
     Json(body): Json<SetMailSettings>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
     super::spaces::refuse_without_type(&granted.space)?;
+    let variant = query.variant.as_deref().unwrap_or("");
     Ok(ok(&app
         .deployer
-        .set_mail_settings(granted.space.id, caller.user_id(), revision, &body)
+        .set_variant_mail_settings(granted.space.id, variant, caller.user_id(), revision, &body)
         .await?))
 }
 

@@ -1,6 +1,8 @@
 //! The schedule of a job space (stage 3a). It lives in the space's
 //! settings: what is set here lasts until the next deployment, which takes
-//! the schedule from the project file.
+//! the schedule from the project file. `?variant=<name>` names a
+//! variant's schedule (stage 3d): shown, paused and resumed here, set only
+//! in the project file.
 
 use super::{ApiResult, Caller, Json, Query, Role, invalid, no_content, ok, space_for};
 use crate::state::App;
@@ -10,13 +12,22 @@ use openseat_types::api::schedules::{ScheduleQuery, SetSchedule};
 use openseat_types::api::tokens::Needed;
 use std::sync::Arc;
 
+/// The variant a request names; `""`, the default, without one.
+fn variant(query: &ScheduleQuery) -> &str {
+    query.variant.as_deref().unwrap_or("")
+}
+
 pub async fn get(
     State(app): State<Arc<App>>,
     caller: Caller,
     Path(name): Path<String>,
+    Query(query): Query<ScheduleQuery>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
-    Ok(ok(&app.deployer.schedule_of(granted.space.id).await?))
+    Ok(ok(&app
+        .deployer
+        .variant_schedule_of(granted.space.id, variant(&query))
+        .await?))
 }
 
 /// A variant's schedule is in the project file: it is set and cleared by
@@ -75,11 +86,12 @@ pub async fn pause(
     State(app): State<Arc<App>>,
     caller: Caller,
     Path(name): Path<String>,
+    Query(query): Query<ScheduleQuery>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
     Ok(ok(&app
         .deployer
-        .pause_schedule(granted.space.id, caller.user_id(), true)
+        .pause_variant_schedule(granted.space.id, variant(&query), caller.user_id(), true)
         .await?))
 }
 
@@ -87,10 +99,11 @@ pub async fn resume(
     State(app): State<Arc<App>>,
     caller: Caller,
     Path(name): Path<String>,
+    Query(query): Query<ScheduleQuery>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
     Ok(ok(&app
         .deployer
-        .pause_schedule(granted.space.id, caller.user_id(), false)
+        .pause_variant_schedule(granted.space.id, variant(&query), caller.user_id(), false)
         .await?))
 }

@@ -3263,3 +3263,103 @@ fn outputs_of_one_variant_are_asked_for_by_name_and_show_it() {
     let calls = mock.calls("GET", "/api/v1/spaces/sales/outputs");
     assert!(!calls[1].query.contains("variant"), "{:?}", calls[1].query);
 }
+
+#[test]
+fn a_variants_schedule_and_mail_are_asked_for_by_name_and_never_from_an_older_hub() {
+    let schedule = serde_json::json!({
+        "schedule": "0 6 * * 1", "timezone": "Asia/Singapore", "missed": "skip",
+        "state": "paused", "next": [], "last": null,
+    });
+    let mail = serde_json::json!({
+        "on_success": [], "on_failure": [], "set_by": null, "revision": 0,
+    });
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces/sales/variants") {
+            return Some(Reply::Json(200, serde_json::json!([])));
+        }
+        if r.is("GET", "/api/v1/spaces/old/variants") {
+            let body = ErrorBody::from(Error::new(
+                ErrorCode::RequestNotFound,
+                "The Hub has nothing at this address.",
+            ));
+            return Some(Reply::Json(404, serde_json::to_value(body).unwrap()));
+        }
+        if r.is("POST", "/api/v1/spaces/sales/schedule/pause")
+            || r.is("GET", "/api/v1/spaces/sales/schedule")
+        {
+            return Some(Reply::Json(200, schedule.clone()));
+        }
+        if r.is("GET", "/api/v1/spaces/sales/mail") {
+            return Some(Reply::Json(200, mail.clone()));
+        }
+        if r.is("PUT", "/api/v1/spaces/sales/mail") {
+            return Some(Reply::Json(
+                200,
+                serde_json::json!({
+                    "on_success": ["apac@example.com"], "on_failure": [],
+                    "set_by": "admin", "revision": 1,
+                }),
+            ));
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["schedule", "-s", "sales", "--variant", "apac", "--pause"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("variant:  apac"), "{ran:#?}");
+    let calls = mock.calls("POST", "/api/v1/spaces/sales/schedule/pause");
+    assert_eq!(calls[0].query, "variant=apac", "{calls:?}");
+    // A variant's schedule is set in the project file only.
+    run(
+        home.signed_in(&mock)
+            .args(["schedule", "0 6 * * 1", "-s", "sales", "--variant", "apac"]),
+        "",
+    )
+    .expect(2);
+    run(
+        home.signed_in(&mock)
+            .args(["schedule", "--clear", "-s", "sales", "--variant", "apac"]),
+        "",
+    )
+    .expect(2);
+
+    let ran = run(
+        home.signed_in(&mock).args([
+            "mail",
+            "sales",
+            "--variant",
+            "apac",
+            "--on-success",
+            "apac@example.com",
+        ]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("variant:    apac"), "{ran:#?}");
+    let read = mock.calls("GET", "/api/v1/spaces/sales/mail");
+    assert_eq!(read[0].query, "variant=apac", "{read:?}");
+    let put = mock.calls("PUT", "/api/v1/spaces/sales/mail");
+    assert_eq!(put[0].query, "variant=apac", "{put:?}");
+    assert_eq!(put[0].header("if-match"), Some("0"), "{put:?}");
+
+    // An older Hub would pause or change the default's instead: nothing
+    // is sent to it but the question whether it knows variants.
+    for args in [
+        &["schedule", "-s", "old", "--variant", "apac", "--pause"][..],
+        &["mail", "old", "--variant", "apac", "--on-failure", "owner"][..],
+    ] {
+        let ran = run(home.signed_in(&mock).args(args), "");
+        assert_ne!(ran.code, 0, "{ran:#?}");
+        assert!(ran.stderr.contains("does not know variants"), "{ran:#?}");
+    }
+    assert!(
+        mock.calls("POST", "/api/v1/spaces/old/schedule/pause")
+            .is_empty()
+    );
+    assert!(mock.calls("GET", "/api/v1/spaces/old/mail").is_empty());
+    assert!(mock.calls("PUT", "/api/v1/spaces/old/mail").is_empty());
+}
