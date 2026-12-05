@@ -8,13 +8,14 @@ mod common;
 
 use common::*;
 use openseat_deploy::approval::{self, Part};
-use openseat_deploy::moving::{DEPLOYING, DRAINING, HANDED_OVER, STOPPING, TAKEN};
+use openseat_deploy::moving::{DEPLOYING, DRAINING, GIVEN_BACK, HANDED_OVER, STOPPING, TAKEN};
 use openseat_dispatch::{Clock, InstanceState, Request};
 use openseat_exec::fake::{Behaviour, Call, FakeBackend};
 use openseat_exec::{Capabilities, Established, Protection};
 use openseat_store::model::{DeploymentState, Space, SpaceMail, User};
 use openseat_store::repo::{
-    BackendRepo, DeploymentRepo, IntegrationRepo, MailRepo, RebuildRepo, RunRepo, UserRepo,
+    BackendRepo, DeploymentRepo, IntegrationRepo, MailRepo, RebuildRepo, RunRepo, SpaceRepo,
+    UserRepo,
 };
 use openseat_store::sqlite::SqliteStore;
 use openseat_types::api::rebuilds::{Rebuild, RebuildRequest, RebuildSpaceState, RebuildState};
@@ -461,7 +462,11 @@ async fn a_move_whose_data_cannot_be_taken_back_yet_tries_again() {
     assert!(hub.fake.handed_over(space.id));
     assert_eq!(b.fake.space_files(space.id), None);
     assert_eq!(hub.fake.space_files(space.id), None);
-    assert_eq!(phase_of(&hub, rebuild.id).await.as_deref(), Some(DEPLOYING));
+    // The undo stored its progress (C114): `b` handed the data back.
+    assert_eq!(
+        phase_of(&hub, rebuild.id).await.as_deref(),
+        Some(GIVEN_BACK)
+    );
     assert!(hub.instances(space.id, InstanceState::Ready).is_empty());
 
     hub.fake.set_move_error_of("take_space", None);
@@ -540,6 +545,378 @@ async fn a_cancel_lets_the_move_end_and_a_cancelled_deployment_undoes_it() {
     let done = ended(&hub, rebuild.id).await;
     assert_eq!(done.spaces[0].state, RebuildSpaceState::Failed);
     assert_back(&hub, &b, space.id, &["notes.txt"]).await;
+
+    // C114(4): a cancel while an operation of the move is under way waits
+    // for it to end; nothing is given back meanwhile.
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    b.fake.pause_move_operation("take_space", space.id, true);
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    hub.until("the move to wait in `take`", || async {
+        b.fake.waits_in("take_space", space.id)
+    })
+    .await;
+    let (_, rows) = hub.store.rebuild(rebuild.id).await.unwrap().unwrap();
+    hub.deployer
+        .cancel_deployment(rows[0].deployment_id.unwrap())
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        hub.breathe().await;
+    }
+    assert!(b.fake.waits_in("take_space", space.id), "the take goes on");
+    assert!(
+        !hub.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::TakeSpace { space: s } if *s == space.id)),
+        "the source took the data back while the target took it: {:?}",
+        hub.fake.calls()
+    );
+    assert!(
+        !b.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::HandOverSpace { space: s } if *s == space.id)),
+        "{:?}",
+        b.fake.calls()
+    );
+    b.fake.pause_move_operation("take_space", space.id, false);
+    let done = ended(&hub, rebuild.id).await;
+    assert_eq!(done.spaces[0].state, RebuildSpaceState::Failed);
+    assert_back(&hub, &b, space.id, &["notes.txt"]).await;
+}
+
+/// C114(2): an undo that cannot finish is tried again without end, with
+/// the pauses of a rebuild. It holds up neither the next space of its
+/// rebuild nor a later rebuild, and once the source takes data again the
+/// space is back there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undo_that_cannot_finish_is_tried_again_without_end_and_holds_up_nothing_else() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    let zeta = hub.space("zeta").await;
+    hub.deploy(zeta.id, &fastapi_files(&project("zeta", ""), MAIN_PY))
+        .await;
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    b.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
+    hub.fake.set_move_error_of(
+        "take_space",
+        Some(Error::new(ErrorCode::InstanceLost, "the fake says no")),
+    );
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales", "zeta"]))
+        .await
+        .unwrap();
+    // The next space moves, and the rebuild ends, with no time passing.
+    hub.until("the rebuild to go on past the stuck move", || async {
+        let (row, rows) = hub.store.rebuild(rebuild.id).await.unwrap().unwrap();
+        row.state != RebuildState::Running
+            && rows
+                .iter()
+                .any(|r| r.space_id == zeta.id && r.state == RebuildSpaceState::Succeeded)
+    })
+    .await;
+    assert_moved(&hub, &b, zeta.id, Some(&[])).await;
+    let (_, rows) = hub.store.rebuild(rebuild.id).await.unwrap().unwrap();
+    let stuck = rows.iter().find(|r| r.space_id == space.id).unwrap();
+    assert_eq!(stuck.state, RebuildSpaceState::Deploying);
+    assert!(stuck.phase.is_some(), "{stuck:?}");
+    assert!(hub.fake.handed_over(space.id));
+
+    // A later rebuild is not held up.
+    let later = hub
+        .deployer
+        .start_rebuild(
+            admin,
+            RebuildRequest {
+                spaces: vec!["zeta".parse().unwrap()],
+                ..RebuildRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let done = ended(&hub, later.id).await;
+    assert_eq!(done.spaces[0].state, RebuildSpaceState::Succeeded);
+
+    // Many more tries than a rebuild's own pauses: the data stays with the
+    // Hub's user, and nothing serves the space.
+    let tries = || {
+        hub.fake
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, Call::TakeSpace { space: s } if *s == space.id))
+            .count()
+    };
+    for _ in 0..12 {
+        hub.clock.advance(Duration::from_secs(61));
+        for _ in 0..5 {
+            hub.breathe().await;
+        }
+    }
+    assert!(tries() > 6, "tried {} times", tries());
+    assert!(hub.fake.handed_over(space.id));
+    assert!(hub.instances(space.id, InstanceState::Ready).is_empty());
+
+    hub.fake.set_move_error_of("take_space", None);
+    hub.until("the space to be back on `a`", || async {
+        hub.clock.advance(Duration::from_secs(61));
+        hub.fake.space_files(space.id).is_some()
+    })
+    .await;
+    let done = ended(&hub, rebuild.id).await;
+    let row = done
+        .spaces
+        .iter()
+        .find(|r| r.space.as_str() == "sales")
+        .unwrap();
+    assert_eq!(row.state, RebuildSpaceState::Failed, "{row:?}");
+    assert_eq!(row.phase, None);
+    assert_back(&hub, &b, space.id, &["notes.txt"]).await;
+}
+
+/// C114(3): a script's move whose activation was stored and whose second
+/// write, of the space's backend, failed is finished, never undone: its
+/// data stays on the target with the version active there, and the
+/// second write is tried again until it is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_whose_activation_was_stored_is_finished_and_never_undone() {
+    let (hub, b) = Hub::with_backends_a_and_b().await;
+    hub.fake.share_moving_with(&b.fake);
+    let admin = admin(&hub).await;
+    hub.deployer.start_runner();
+    let space = hub
+        .deployer
+        .ensure_space(
+            &"nightly".parse().unwrap(),
+            "script-bash",
+            None,
+            None,
+            hub.user,
+        )
+        .await
+        .unwrap()
+        .0;
+    let project = "schema_version = 1\n\n[space]\nname = \"nightly\"\ntype = \"script-bash\"\n";
+    hub.deploy(
+        space.id,
+        &[("openseat.toml", project), ("main.sh", "echo hello\n")],
+    )
+    .await;
+    hub.fake.write_space_file(space.id, "state.json", "{}");
+    hub.on_the_database(
+        "CREATE TRIGGER refuse_moves BEFORE UPDATE OF backend ON spaces \
+         WHEN NEW.backend IS NOT OLD.backend \
+         BEGIN SELECT RAISE(ABORT, 'the test refuses it'); END",
+    )
+    .await;
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["nightly"]))
+        .await
+        .unwrap();
+    hub.until("the move's deployment to end", || async {
+        let (_, rows) = hub.store.rebuild(rebuild.id).await.unwrap().unwrap();
+        match rows[0].deployment_id {
+            Some(id) => hub.deployment(id).await.state.is_terminal(),
+            None => false,
+        }
+    })
+    .await;
+    for _ in 0..20 {
+        hub.breathe().await;
+    }
+    // The new version is active on `b`, and the data stays with it.
+    assert_eq!(
+        hub.active_version(space.id).await.backend.as_deref(),
+        Some("b")
+    );
+    assert_eq!(b.fake.space_files(space.id).unwrap()["state.json"], "{}");
+    assert_eq!(hub.fake.space_files(space.id), None);
+    assert!(!hub.fake.handed_over(space.id));
+
+    hub.on_the_database("DROP TRIGGER refuse_moves").await;
+    hub.until("the space's record to name `b`", || async {
+        hub.clock.advance(Duration::from_secs(61));
+        hub.reload(space.id).await.backend.as_deref() == Some("b")
+    })
+    .await;
+    let done = ended(&hub, rebuild.id).await;
+    assert_eq!(
+        done.spaces[0].state,
+        RebuildSpaceState::Succeeded,
+        "{done:?}"
+    );
+    assert_eq!(b.fake.space_files(space.id).unwrap()["state.json"], "{}");
+    assert!(hub.events.last("space.moved").is_some());
+}
+
+/// C114(8): the checks of a move are made again under the space's gate,
+/// before anything stops: a target closed while the move built there is
+/// refused, and the space stays where it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_target_closed_while_the_move_builds_is_refused_before_anything_stops() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    b.hold_prepare(true);
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    hub.until("the move to build on `b`", || async {
+        b.prepares_begun() > 0
+    })
+    .await;
+    hub.deployer
+        .set_backend_state("b", openseat_exec::set::BackendState::Closed, admin)
+        .await
+        .unwrap();
+    b.hold_prepare(false);
+    let done = ended(&hub, rebuild.id).await;
+    let row = &done.spaces[0];
+    assert_eq!(row.state, RebuildSpaceState::Failed, "{row:?}");
+    assert!(
+        row.reason.as_deref().unwrap_or("").contains("closed"),
+        "{row:?}"
+    );
+    assert!(!hub.fake.calls().iter().any(|c| matches!(
+        c,
+        Call::SpaceDataEmpty { space: s } | Call::HandOverSpace { space: s } if *s == space.id
+    )));
+    assert_back(&hub, &b, space.id, &["notes.txt"]).await;
+}
+
+/// C114(8): after a move, a project file that names the backend the space
+/// left is told so in one line of the deployment's log; the deployment
+/// goes on, on the space's backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_move_a_project_file_naming_the_old_backend_is_told_so() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    let done = ended(&hub, rebuild.id).await;
+    assert_eq!(done.spaces[0].state, RebuildSpaceState::Succeeded);
+    let deployed = hub
+        .deploy(
+            space.id,
+            &fastapi_files(&project("sales", "[backend]\nname = \"a\"\n"), MAIN_PY),
+        )
+        .await;
+    assert_eq!(hub.reload(space.id).await.backend.as_deref(), Some("b"));
+    let lines = hub.log_lines(deployed.id);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("[backend] name") && l.contains("moved")),
+        "{lines:?}"
+    );
+    assert_moved(&hub, &b, space.id, None).await;
+}
+
+/// C114(8): deleting a space whose move holds it, its data with the Hub's
+/// user, ends the hold and removes that data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_space_whose_move_cannot_be_undone_yet_ends_the_hold() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    b.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
+    hub.fake.set_move_error_of(
+        "take_space",
+        Some(Error::new(ErrorCode::InstanceLost, "the fake says no")),
+    );
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    hub.until("the move's deployment to end", || async {
+        let (_, rows) = hub.store.rebuild(rebuild.id).await.unwrap().unwrap();
+        match rows[0].deployment_id {
+            Some(id) => hub.deployment(id).await.state.is_terminal(),
+            None => false,
+        }
+    })
+    .await;
+    for _ in 0..20 {
+        hub.breathe().await;
+    }
+    assert!(hub.fake.handed_over(space.id));
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        hub.deployer.delete_space(space.id, Some(admin)),
+    )
+    .await
+    .expect("the deletion does not wait for the move")
+    .unwrap();
+    assert!(hub.store.space(space.id).await.unwrap().is_none());
+    assert!(!hub.fake.handed_over(space.id), "left in the neutral form");
+    assert_eq!(hub.fake.space_files(space.id), None);
+    assert_eq!(b.fake.space_files(space.id), None);
+}
+
+/// C114(6): a protection still undecided on the source counts as present:
+/// a move to a backend that lacks it is `backend.weaker`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_protection_still_pending_on_the_source_counts_as_present() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space: _,
+    } = moving().await;
+    hub.fake.set_protection(
+        Protection::PeerIsolation,
+        Established::pending("not probed yet"),
+        Established::pending("not probed yet"),
+    );
+    b.fake.set_protection(
+        Protection::PeerIsolation,
+        Established::missing("not on b"),
+        Established::missing("not on b"),
+    );
+    let refused = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::BackendWeaker, "{refused:?}");
+    assert_eq!(
+        refused.detail.unwrap()["lost"],
+        serde_json::json!(["peer_isolation"])
+    );
 }
 
 /// [4.1-E] The refusals of a move, before anything stops: a weaker
@@ -701,10 +1078,13 @@ async fn a_move_to_a_backend_that_does_not_admit_the_owner_is_refused() {
     assert_eq!(hub.reload(space.id).await.backend.as_deref(), Some("a"));
 }
 
-/// [4.1-E] A script's queued run is cancelled by its move; its outputs,
-/// schedule and mail settings stay as they were.
+/// [4.1-E] A script's runs and its move, as C114(7) amends it: a run
+/// going when the move stops the space is waited for, not cancelled; a run
+/// queued before the move, and one asked for during it, start after it on
+/// the target, with the version active there, which their records name.
+/// The outputs, schedule and mail settings stay as they were.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_moving_scripts_queued_run_is_cancelled_and_its_outputs_schedule_and_mail_stay() {
+async fn a_moving_scripts_runs_wait_and_run_after_it_on_the_target() {
     let (hub, b) = Hub::with_backends_a_and_b().await;
     hub.fake.share_moving_with(&b.fake);
     let admin = admin(&hub).await;
@@ -728,7 +1108,7 @@ async fn a_moving_scripts_queued_run_is_cancelled_and_its_outputs_schedule_and_m
         &[("openseat.toml", project), ("main.sh", "echo hello\n")],
     )
     .await;
-    // One run that made an output.
+    // One run, and the output it made, if any.
     let first = hub
         .deployer
         .request_run(space.id, Some(hub.user))
@@ -760,8 +1140,13 @@ async fn a_moving_scripts_queued_run_is_cancelled_and_its_outputs_schedule_and_m
     hub.store.put_mail_settings(&mail, 0).await.unwrap();
     hub.fake.write_space_file(space.id, "state.json", "{}");
     let before = hub.reload(space.id).await;
+    b.fake
+        .set_run_behaviour(openseat_exec::fake::RunBehaviour::succeeds(&[(
+            "index.html",
+            "<p>fake</p>",
+        )]));
 
-    // A run waits: the runner is held up by a run that does not end.
+    // A run that does not end holds up the next, which is queued.
     hub.fake
         .set_run_behaviour(openseat_exec::fake::RunBehaviour::Hangs);
     let going = hub
@@ -780,13 +1165,29 @@ async fn a_moving_scripts_queued_run_is_cancelled_and_its_outputs_schedule_and_m
         .unwrap();
     assert_eq!(queued.state, RunState::Queued);
 
+    b.fake.pause_move_operation("take_space", space.id, true);
     let rebuild = hub
         .deployer
         .start_rebuild(admin, to_b(&["nightly"]))
         .await
         .unwrap();
-    // The run that was going ends once its processes are gone, which the
-    // runner sees as time passes.
+    // The move waits for the run that is going, which it does not cancel.
+    hub.until("the move to drain", || async {
+        phase_of(&hub, rebuild.id).await.as_deref() == Some(DRAINING)
+    })
+    .await;
+    for _ in 0..20 {
+        hub.breathe().await;
+    }
+    assert_eq!(
+        hub.deployer.run(going.id).await.unwrap().state,
+        RunState::Running
+    );
+    // Its processes end of themselves.
+    assert!(
+        hub.fake
+            .end_run(going.id, openseat_types::spec::RunEnd::Success, Some(0))
+    );
     hub.until("the going run to end", || async {
         hub.clock.advance(Duration::from_millis(500));
         hub.deployer
@@ -797,34 +1198,57 @@ async fn a_moving_scripts_queued_run_is_cancelled_and_its_outputs_schedule_and_m
             .is_terminal()
     })
     .await;
+    assert_ne!(
+        hub.deployer.run(going.id).await.unwrap().state,
+        RunState::Cancelled
+    );
+    hub.until("the move to wait in `take`", || async {
+        b.fake.waits_in("take_space", space.id)
+    })
+    .await;
+    // A run asked for during the move waits, as the queued one does.
+    let during = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        hub.breathe().await;
+    }
+    for run in [queued.id, during.id] {
+        assert_eq!(hub.deployer.run(run).await.unwrap().state, RunState::Queued);
+    }
+    b.fake.pause_move_operation("take_space", space.id, false);
     let done = ended(&hub, rebuild.id).await;
     assert_eq!(
         done.spaces[0].state,
         RebuildSpaceState::Succeeded,
         "{done:?}"
     );
-    assert_eq!(
-        hub.deployer.run(queued.id).await.unwrap().state,
-        RunState::Cancelled
-    );
+    let active = hub.active_version(space.id).await;
+    assert_eq!(active.backend.as_deref(), Some("b"));
+    for run in [queued.id, during.id] {
+        hub.until("the run to end", || async {
+            hub.clock.advance(Duration::from_millis(500));
+            hub.deployer.run(run).await.unwrap().state.is_terminal()
+        })
+        .await;
+        let ran = hub.deployer.run(run).await.unwrap();
+        assert_eq!(ran.state, RunState::Succeeded, "{ran:?}");
+        assert_eq!(ran.version_id, active.id);
+        assert_eq!(ran.version_number, active.number);
+    }
     assert!(
-        hub.deployer
-            .run(going.id)
-            .await
-            .unwrap()
-            .state
-            .is_terminal()
+        b.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::StartRun { .. }))
     );
     let after = hub.reload(space.id).await;
     assert_eq!(after.backend.as_deref(), Some("b"));
-    assert_eq!(
-        hub.store
-            .current_output(space.id, "")
-            .await
-            .unwrap()
-            .map(|o| o.id),
-        output.map(|o| o.id)
-    );
+    if let Some(output) = &output {
+        assert!(hub.store.output(output.id).await.unwrap().is_some());
+    }
     assert_eq!(after.settings.job, before.settings.job);
     assert_eq!(
         hub.store
@@ -836,32 +1260,6 @@ async fn a_moving_scripts_queued_run_is_cancelled_and_its_outputs_schedule_and_m
         mail.on_success
     );
     assert_eq!(b.fake.space_files(space.id).unwrap()["state.json"], "{}");
-    // The next run runs on `b`.
-    b.fake
-        .set_run_behaviour(openseat_exec::fake::RunBehaviour::succeeds(&[(
-            "index.html",
-            "<p>fake</p>",
-        )]));
-    let next = hub
-        .deployer
-        .request_run(space.id, Some(hub.user))
-        .await
-        .unwrap();
-    hub.until("the next run to end", || async {
-        hub.clock.advance(Duration::from_millis(500));
-        hub.deployer.run(next.id).await.unwrap().state.is_terminal()
-    })
-    .await;
-    assert_eq!(
-        hub.deployer.run(next.id).await.unwrap().state,
-        RunState::Succeeded
-    );
-    assert!(
-        b.fake
-            .calls()
-            .iter()
-            .any(|c| matches!(c, Call::StartRun { .. }))
-    );
 }
 
 // ----- A Hub stopped during a move -----
@@ -882,6 +1280,15 @@ enum Stop {
     Deploying,
     /// After the activation of the move was stored, before its end.
     Activated,
+    /// As `Activated`, with no version left on the source: every version
+    /// of the space is recorded on the target.
+    ActivatedNoOlder,
+    /// An empty source: after the target made its empty directory, before
+    /// `deploying` was stored.
+    PreparedEmpty,
+    /// The new version failed to start, and the undo had the source take
+    /// the data back; before the undo's end was stored.
+    UndoTookBack,
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -904,17 +1311,30 @@ fn stopped_at(stop: Stop) -> bool {
             admin,
             space,
         } = moving().await;
-        hub.fake.write_space_file(space.id, "notes.txt", "kept");
+        if !matches!(stop, Stop::PreparedEmpty) {
+            hub.fake.write_space_file(space.id, "notes.txt", "kept");
+        }
+        // Where the Hub stops: the operation a fake waits in, and the phase
+        // stored then, when the test knows it.
         let (fake, op, phase) = match stop {
-            Stop::Stopping | Stop::Draining => (hub.fake.clone(), "space_data_empty", DRAINING),
-            Stop::HandedOver => (hub.fake.clone(), "hand_over_space", HANDED_OVER),
-            Stop::Taken => (b.fake.clone(), "take_space", TAKEN),
-            Stop::Deploying | Stop::Activated => (b.fake.clone(), "", DEPLOYING),
+            Stop::Stopping | Stop::Draining => {
+                (hub.fake.clone(), "space_data_empty", Some(DRAINING))
+            }
+            Stop::HandedOver => (hub.fake.clone(), "hand_over_space", Some(HANDED_OVER)),
+            Stop::Taken => (b.fake.clone(), "take_space", Some(TAKEN)),
+            Stop::Deploying | Stop::Activated | Stop::ActivatedNoOlder => {
+                (b.fake.clone(), "", Some(DEPLOYING))
+            }
+            Stop::PreparedEmpty => (b.fake.clone(), "prepare_space_done", Some(DRAINING)),
+            Stop::UndoTookBack => (hub.fake.clone(), "take_space_done", None),
         };
         if op.is_empty() {
             b.fake.push_behaviour(Behaviour::NeverReady);
         } else {
             fake.pause_move_operation(op, space.id, true);
+        }
+        if matches!(stop, Stop::UndoTookBack) {
+            b.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
         }
         let rebuild = hub
             .deployer
@@ -922,7 +1342,7 @@ fn stopped_at(stop: Stop) -> bool {
             .await
             .unwrap();
         hub.until("the move to reach its phase", || async {
-            phase_of(&hub, rebuild.id).await.as_deref() == Some(phase)
+            (phase.is_none() || phase_of(&hub, rebuild.id).await.as_deref() == phase)
                 && (op.is_empty() && starts(&b.fake) > 0
                     || !op.is_empty() && fake.waits_in(op, space.id))
         })
@@ -935,7 +1355,7 @@ fn stopped_at(stop: Stop) -> bool {
                 ))
                 .await;
             }
-            Stop::Activated => {
+            Stop::Activated | Stop::ActivatedNoOlder => {
                 // As the activation does: the version stored, active, and
                 // the space on `b`, in one step.
                 let space_row = hub.reload(space.id).await;
@@ -951,6 +1371,13 @@ fn stopped_at(stop: Stop) -> bool {
                     .update_space_moved(&moved, "a", "b")
                     .await
                     .unwrap();
+                if matches!(stop, Stop::ActivatedNoOlder) {
+                    hub.on_the_database(&format!(
+                        "UPDATE versions SET backend = 'b' WHERE space_id = '{}'",
+                        space.id
+                    ))
+                    .await;
+                }
             }
             _ => {}
         }
@@ -999,7 +1426,13 @@ fn stopped_at(stop: Stop) -> bool {
             dispatch,
         };
         // What waited is let go: the next Hub's calls go through.
-        for op in ["space_data_empty", "hand_over_space", "take_space"] {
+        for op in [
+            "space_data_empty",
+            "hand_over_space",
+            "take_space",
+            "take_space_done",
+            "prepare_space_done",
+        ] {
             host.fake.pause_move_operation(op, space, false);
             b.fake.pause_move_operation(op, space, false);
         }
@@ -1014,11 +1447,16 @@ fn stopped_at(stop: Stop) -> bool {
         let row = &done.spaces[0];
         assert_eq!(row.phase, None, "{stop:?}");
         let moved = row.state == RebuildSpaceState::Succeeded;
+        let files: &[&str] = if matches!(stop, Stop::PreparedEmpty) {
+            &[]
+        } else {
+            &["notes.txt"]
+        };
         if moved {
-            assert_moved(&hub, &b, space, Some(&["notes.txt"])).await;
+            assert_moved(&hub, &b, space, Some(files)).await;
         } else {
             assert_eq!(row.state, RebuildSpaceState::Failed, "{stop:?}: {row:?}");
-            assert_back(&hub, &b, space, &["notes.txt"]).await;
+            assert_back(&hub, &b, space, files).await;
         }
         moved
     });
@@ -1041,6 +1479,29 @@ fn a_hub_stopped_after_each_phase_finishes_or_undoes_the_move() {
     ] {
         assert_eq!(stopped_at(stop), finishes, "{stop:?}");
     }
+}
+
+/// C114(1): a Hub stopped after the undo had the source take the data
+/// back, before the undo's end was stored. At its next start the undo is
+/// repeated from where it was: only the source's take, which confirms.
+#[test]
+fn a_hub_stopped_after_the_undo_took_the_data_back_ends_the_undo() {
+    assert!(!stopped_at(Stop::UndoTookBack));
+}
+
+/// C114(4): a Hub stopped after an empty source's move made its directory
+/// on the target. The undo leaves no directory there.
+#[test]
+fn a_hub_stopped_after_the_target_made_an_empty_directory_leaves_none_there() {
+    assert!(!stopped_at(Stop::PreparedEmpty));
+}
+
+/// C114(8): a Hub stopped after the activation, with no version left on
+/// the source. The move finishes, and the target's directory, which holds
+/// the space's data now, is not taken for the source's and removed.
+#[test]
+fn a_hub_stopped_after_the_activation_never_takes_the_target_for_the_source() {
+    assert!(stopped_at(Stop::ActivatedNoOlder));
 }
 
 /// The owner's token is refused until the owner approves the new backend

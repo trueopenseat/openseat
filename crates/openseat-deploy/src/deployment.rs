@@ -113,7 +113,7 @@ impl Drop for GivenUpOnDrop {
     }
 }
 
-fn cancelled() -> Error {
+pub(crate) fn cancelled() -> Error {
     Error::new(
         ErrorCode::DeployCancelled,
         "the deployment was cancelled; the previous version is still active",
@@ -122,7 +122,7 @@ fn cancelled() -> Error {
 
 /// Runs one step of a deployment under its time limit, and gives it up
 /// when the deployment is cancelled.
-async fn step<T>(
+pub(crate) async fn step<T>(
     clock: &dyn openseat_dispatch::Clock,
     cancel: &watch::Receiver<bool>,
     limit: Duration,
@@ -1058,9 +1058,11 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// The rest of a move's deployment, from the stop of the space to its
-    /// activation on the target, under the space's gate. A failure after
-    /// the stop undoes the move; one while the data goes back leaves the
-    /// space held, for the task that drives rebuilds to try again.
+    /// activation on the target, under the space's gate. Then the move
+    /// ends as the store says (C114): it finishes when the space's active
+    /// version or its backend names the target, and is undone otherwise.
+    /// When that cannot be read, or the undo cannot finish, the space stays
+    /// held for the task that tries again.
     async fn drive_move(
         &self,
         run: &mut Run,
@@ -1071,20 +1073,10 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<Version> {
         let clock = self.inner.clock.as_ref();
         let timeouts = self.inner.config.timeouts;
+        let cancel = run.cancel.clone();
         let moved = async {
-            step(
-                clock,
-                &run.cancel,
-                timeouts.queue,
-                || {
-                    Error::new(
-                        ErrorCode::DeployInProgress,
-                        "the space's instances and runs did not end in time; the move is undone",
-                    )
-                },
-                self.move_out(space, run.row.id, gate, &run.log),
-            )
-            .await?;
+            self.move_out(space, run.row.id, gate, &cancel, &run.log)
+                .await?;
             let started = self.start(run, planned, restored).await?;
             self.enter(run, DeploymentState::Activating).await?;
             tokio::select! {
@@ -1095,54 +1087,38 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         .await;
-        match moved {
-            Ok(version) => {
-                self.finish_move(space.id, Some(run.row.id)).await;
-                Ok(version)
-            }
-            Err(error) => {
-                // The record still names the source unless the activation
-                // was stored; the store decides.
-                let mut row = match self.move_row(space.id).await {
-                    Some(row) => row,
-                    None => return Err(error),
-                };
-                let Some(to) = planned.moving.as_ref().map(|m| m.to.clone()) else {
-                    return Err(error);
-                };
-                if row.phase.is_none() {
-                    return Err(error);
-                }
-                let undone = format!(
-                    "the move to `{to}` failed and was undone: {}",
-                    error.message
-                );
-                if self.store_says_moved(space.id, &to).await {
-                    let _ = self.settle_move(&mut row, &to, None).await;
-                    return Err(error);
-                }
-                match self.undo_move(space.id, &undone).await {
-                    Ok(()) => run.log.hub(&format!(
-                        "the move was undone: the space is back on `{}` with its data",
-                        planned.moving.as_ref().map_or("", |m| m.from.as_str())
-                    )),
-                    Err(e) => run.log.hub(&format!(
-                        "the space's data could not be given back yet ({}); the Hub tries again",
-                        e.message
-                    )),
-                }
-                Err(error)
-            }
+        let Some(ends) = planned.moving.as_ref() else {
+            return moved;
+        };
+        let Some(mut row) = self.move_row(space.id).await else {
+            return moved;
+        };
+        // Nothing stopped: the space still serves on its source.
+        if row.phase.is_none() {
+            return moved;
         }
-    }
-
-    /// Whether the store records the space on `to`: the move's activation
-    /// was stored.
-    async fn store_says_moved(&self, space: SpaceId, to: &str) -> bool {
-        matches!(
-            self.inner.store.space_backend(space).await,
-            Ok(Some(on)) if on == to
-        )
+        let reason = moved.as_ref().err().map(|error| {
+            format!(
+                "the move to `{}` failed and was undone: {}",
+                ends.to, error.message
+            )
+        });
+        match self
+            .settle_move_with(&mut row, &ends.to, None, reason.as_deref())
+            .await
+        {
+            Ok(Some(crate::moving::MoveEnd::Undone(_))) => run.log.hub(&format!(
+                "the move was undone: the space is back on `{}` with its data",
+                ends.from
+            )),
+            Ok(_) => {}
+            Err(e) => run.log.hub(&format!(
+                "the move could not be finished or undone yet ({}); the space stays stopped, \
+                 and the Hub tries again",
+                e.message
+            )),
+        }
+        moved
     }
 
     /// What a publisher is told when the definition of an operator's
@@ -1173,6 +1149,43 @@ impl<S: Store + 'static> Deployer<S> {
             error.detail = None;
         }
         error
+    }
+
+    /// A project file that names the backend the space was moved away
+    /// from is told so in one line, and the name is not used: the space
+    /// deploys where it is (C114). The space left a backend when one of
+    /// its versions was built there.
+    async fn left_backend_named(
+        &self,
+        space: &Space,
+        project: &mut ProjectFile,
+        log: &DeployLog,
+    ) -> Result<()> {
+        let store = &self.inner.store;
+        let Some(asked) = project.backend.name.clone() else {
+            return Ok(());
+        };
+        let Some(recorded) = store.space_backend(space.id).await? else {
+            return Ok(());
+        };
+        if recorded == asked
+            || !store
+                .list_versions(space.id)
+                .await?
+                .iter()
+                .any(|v| v.backend.as_deref() == Some(asked.as_str()))
+        {
+            return Ok(());
+        }
+        log.hub(&format!(
+            "`[backend] name = \"{}\"` in the project file is not used: the space moved from \
+             `{}` to `{recorded}`, and deploys there. Change the project file to name \
+             `{recorded}`",
+            asked.escape_default(),
+            asked.escape_default()
+        ));
+        project.backend.name = None;
+        Ok(())
     }
 
     /// The plan phase: the project file, the space's backend, the content
@@ -1217,7 +1230,10 @@ impl<S: Store + 'static> Deployer<S> {
                 }
                 ends.to.clone()
             }
-            None => self.choose_backend(space, &project, user).await?,
+            None => {
+                self.left_backend_named(space, &mut project, log).await?;
+                self.choose_backend(space, &project, user).await?
+            }
         };
         if space.backend.is_none() {
             for line in self.backend_lines_of(&backend) {
@@ -2196,6 +2212,8 @@ impl<S: Store + 'static> Deployer<S> {
                     // A script or a document: the record follows its
                     // activation. A Hub stopped in between finishes this
                     // at its next start.
+                    // Its failure does not fail the activation, which is
+                    // stored: the move's end tries the write again (C114).
                     if planned.plan.is_job()
                         && let Some(ends) = &planned.moving
                     {
@@ -2205,7 +2223,11 @@ impl<S: Store + 'static> Deployer<S> {
                             .await
                         {
                             Ok(_) | Err(StoreError::Conflict) => {}
-                            Err(e) => return Err(e.into()),
+                            Err(e) => tracing::warn!(
+                                space = %space_id,
+                                "the moved space's backend could not be recorded yet: {e}; \
+                                 the move's end tries again"
+                            ),
                         }
                     }
                     break;

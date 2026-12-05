@@ -68,11 +68,26 @@ fn named(names: &[&str]) -> RebuildRequest {
 }
 
 /// Waits until the rebuild is no longer running.
+/// A finished rebuild is returned once its `rebuild.finished` event is
+/// written too: the event follows the store's write of its end.
 async fn ended(hub: &Hub, id: RebuildId) -> Rebuild {
+    let finished = || {
+        hub.events
+            .all()
+            .iter()
+            .any(|e| e.kind == "rebuild.finished" && e.detail["rebuild"] == id.to_string())
+    };
+    let mut waited = 0;
     for _ in 0..4000 {
         let rebuild = hub.deployer.rebuild(id).await.unwrap().unwrap();
-        if rebuild.state != RebuildState::Running {
+        // A rebuild a stopped Hub ended has its event in that Hub's sink.
+        if rebuild.state != RebuildState::Running
+            && (rebuild.state != RebuildState::Finished || finished() || waited >= 200)
+        {
             return rebuild;
+        }
+        if rebuild.state != RebuildState::Running {
+            waited += 1;
         }
         hub.breathe().await;
     }

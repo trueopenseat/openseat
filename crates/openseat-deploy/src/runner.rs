@@ -1180,8 +1180,9 @@ impl<S: Store + 'static> Deployer<S> {
                 run.trigger != RunTrigger::Refresh || !deploying.contains(&run.space_id)
             });
         }
-        // A moving space starts no run but its move's own render (C57):
-        // the others wait, and those queued before the move were cancelled.
+        // A space a move holds starts no run but its move's own render
+        // (C57): the others wait, and start after the move with the version
+        // active then (C114).
         if !waiting.is_empty() {
             let moving = match self.moving_spaces().await {
                 Ok(moving) => moving,
@@ -1764,8 +1765,9 @@ impl<S: Store + 'static> Deployer<S> {
         let inner = &self.inner;
         // On its version's backend: a move's render runs on the target
         // before the space's record names it (C57). Any other run of a
-        // version built elsewhere than the space is now, such as one
-        // queued before a move, would find no data there.
+        // version built elsewhere than the space is now would find no data
+        // there; a move gives its queued runs the version active on its
+        // target (C114), so none should be left.
         let on = backend_of(&context.version)?;
         if run.trigger != RunTrigger::Deploy
             && let Some(recorded) = inner.store.space_backend(context.space.id).await?
