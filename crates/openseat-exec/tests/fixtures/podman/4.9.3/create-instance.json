@@ -20,7 +20,8 @@
   "unsetenvall": true,
   "env": {
     "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    "LANG": "C.UTF-8"
+    "LANG": "C.UTF-8",
+    "HOME": "/var/lib/openseat-podman/data/bundles/7c9e6679-7425-40de-944b-e07fc1f90ae7/9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
   },
   "env_host": false,
   "httpproxy": false,

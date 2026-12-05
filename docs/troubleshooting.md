@@ -543,6 +543,16 @@ runs under way (`openseat runs cancel`), then deploy again. It is checked
 again right before the build: an instance that a request starts meanwhile
 waits for the build, and has the deployment refused the same way.
 
+### `deploy.unchecked_replace`
+
+HTTP none. Fault: hub.
+
+An environment built for another platform was to be built again in its
+place, but the Hub had not first checked that nothing uses it. Nothing was
+moved and nothing was activated; the version that was active is still
+active. This is a fault in the Hub, not in the bundle. Deploy again; if it
+happens again, report it with the Hub's log.
+
 ## The plan phase
 
 ### `plan.unknown_type`
@@ -848,11 +858,26 @@ Someone cancelled the run, or the deployment it belonged to.
 HTTP none. Fault: hub.
 
 The Hub found neither a result nor a unit for the run. This happens when the
-host restarts while a run is going. It also happens when the Hub stops just
-after it recorded a run as `running` and before it started the run's unit:
-the next Hub finds nothing of the run, and its message says so. A run with
-`retries` set is tried again; otherwise start it again with
-`openseat run <space>`.
+host restarts while a run is going: the message then says that the run was
+started and is gone. It also happens when the Hub stops just after it
+recorded a run as `running` and before it asked for the run to be started:
+the next Hub finds nothing of the run, the backend has no record of the
+start, and the message says that the Hub stopped before the run was
+started. A run with `retries` set is tried again; otherwise start it again
+with `openseat run <space>`.
+
+On the `systemd` backend a run whose unit failed before it wrote its result
+is not `lost`: when systemd recorded an exit status of the run's program,
+the run is `failed` with that status, and when a signal ended the program
+it is `failed` without one. A signal, or an exit status of 0, at or after
+the run's time limit (from systemd's own times of the unit) makes the run
+`timed_out`, and an exit status of 0 before it `succeeded`. The helper
+writes such an answer as the run's result, so that it holds after the
+unit is gone; when it cannot, its log says so. Only a status systemd gives for one of its own
+set-up steps (200 to 243), or none at all, ends the run with the message
+"the run's sandbox could not be set up". The helper's log has what systemd
+said of the unit: its state, its own result word (`Result`), the exit
+status or signal, and how the step that writes the result ended.
 
 The same code ends a run that the Hub gave up: the helper answered 30 times
 in a row that it knows no run under the run's ids, or still could not say
@@ -1911,8 +1936,9 @@ end: after 1, 5, 15 and 60 seconds, then every minute. It does so also
 after a restart of the Hub. Nothing else waits for it: other spaces
 start, and later rebuilds run.
 
-`openseat admin status` names each such space, with the backends, how
-often the step was tried, when last, and its error.
+`openseat admin status` names each such space from the moment the move
+stops it, with the backends and since when the space is stopped; once a
+step failed, also how often it was tried, when last, and its error.
 `openseat admin rebuilds <id>` shows the space's row of the move: its
 state stays `deploying`, its `phase` says where the move is, and its
 reason says how often and when the step was tried last, with the error.
@@ -1924,6 +1950,11 @@ reason says how often and when the step was tried last, with the error.
 | `taken` | With the Hub's user, or taken by the new backend. | The take, to its end, then the new backend hands the data back. |
 | `deploying`, `giving_back` | On the new backend. | The new backend hands the data back to the Hub's user. |
 | `given_back` | With the Hub's user. | The old backend takes it. |
+
+On the way forward, a backend that answers `busy` (a unit of the space's
+user is still stopping) is asked again after 1, 5, 15 and 60 seconds,
+then every minute, and the move goes on when it answers. Only a final
+answer undoes the move.
 
 A step is repeated when its error does not show that nothing was
 changed: a helper that did not answer, a walk of the data stopped
@@ -1947,7 +1978,19 @@ Deleting the space ends the tries and removes its data on both backends
 and with the Hub's user. If a step is under way, the deletion waits for
 it up to a minute. If the step does not end in that time, the deletion
 is refused with `deploy.in_progress`; the move goes on as before, and the
-space can be deleted again.
+space can be deleted again. A deletion that is refused changes nothing:
+the move's deployment is stopped only once the deletion holds the move.
+
+A deletion asks again, for up to a minute, while a backend answers
+`busy`. When the data of a space without a move cannot be removed, the
+space is not deleted: it stays, stopped, and the deletion says why;
+delete it again. When a deleted space's data cannot be removed on a
+backend or with the Hub's user after a move, the space is deleted and
+the deletion says what is left and where. Its row of the move keeps the
+state `deploying` with the phase `left:` and the backends, the Hub tries
+again in its housekeeping until the data is gone, and
+`openseat admin status` names it until then. A second deletion of the
+space says what is still left.
 
 ### A variant's address is not found
 
@@ -2021,8 +2064,11 @@ program could read and change the space's files, and the space its.
 1.  Find what holds the id: `getent passwd <id>` names the account, and
     `ls /run/systemd/dynamic-uid/` lists the ids systemd gave out. For a
     process, the message names it: `ps -o pid,user,unit -p <pid>`.
-2.  Make sure the helper's accounts are there:
-    `systemctl enable --now openseat-helper-accounts.service`.
+2.  Make sure the helper's accounts are there, and are written again at
+    the next boot: `systemctl enable openseat-helper-accounts.service`,
+    then `systemctl restart openseat-helper.service`, which writes them
+    under its lock. Start `openseat-helper-accounts.service` by hand only
+    while the helper is stopped.
 3.  Restart the service that holds the id (`systemctl restart <unit>`).
     systemd then gives it another id: it sees the helper's account now.
     Stop a process that is not a service's.

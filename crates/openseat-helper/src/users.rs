@@ -46,6 +46,54 @@ fn group_record(id: u32) -> String {
     format!("{{\"groupName\":\"{name}\",\"gid\":{id},\"disposition\":\"system\"}}\n")
 }
 
+/// The name of the lock file in the records' directory: the serving
+/// helper and `openseat-helper restore-accounts` (the early unit) both
+/// hold it while they write or remove accounts (C124(9)). A name that
+/// ends neither in `.user` nor in `.group` is no record.
+pub const LOCK_NAME: &str = ".openseat-helper.lock";
+
+/// Holds the lock on the accounts until dropped.
+#[derive(Debug)]
+pub struct AccountsLock {
+    _file: std::fs::File,
+}
+
+/// Takes the lock on the accounts in `dir`, waiting for another process
+/// that holds it. Makes the directory when it is missing.
+pub fn lock_accounts(dir: &Path) -> std::io::Result<AccountsLock> {
+    make_dir(dir)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(dir.join(LOCK_NAME))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)?;
+    Ok(AccountsLock { _file: file })
+}
+
+/// A temporary name in the records' directory that no other process, and
+/// no other call of this one, uses: the process id and a counter.
+fn temporary_name(dir: &Path, name: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{name}.{}-{n}.new", std::process::id()))
+}
+
+/// Makes the records' directory when it is missing: 0755, whatever the
+/// umask, since everyone reads the records.
+fn make_dir(dir: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(dir).is_err() {
+        std::fs::create_dir_all(dir)?;
+        // Made here: under the helper's umask it would be 0700.
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
 /// The mode of a record: everyone looks accounts up.
 const RECORD_MODE: u32 = 0o644;
 
@@ -62,8 +110,7 @@ fn write_file(dir: &Path, name: &str, content: &str) -> std::io::Result<()> {
     {
         return Ok(());
     }
-    let temporary = dir.join(format!(".{name}.new"));
-    let _ = std::fs::remove_file(&temporary);
+    let temporary = temporary_name(dir, name);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -72,7 +119,9 @@ fn write_file(dir: &Path, name: &str, content: &str) -> std::io::Result<()> {
     file.set_permissions(std::fs::Permissions::from_mode(RECORD_MODE))?;
     file.write_all(content.as_bytes())?;
     file.sync_all()?;
-    std::fs::rename(&temporary, &target)
+    std::fs::rename(&temporary, &target).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })
 }
 
 fn link(dir: &Path, name: &str, to: &str) -> std::io::Result<()> {
@@ -80,10 +129,11 @@ fn link(dir: &Path, name: &str, to: &str) -> std::io::Result<()> {
     if std::fs::read_link(&target).is_ok_and(|have| have == Path::new(to)) {
         return Ok(());
     }
-    let temporary = dir.join(format!(".{name}.new"));
-    let _ = std::fs::remove_file(&temporary);
+    let temporary = temporary_name(dir, name);
     std::os::unix::fs::symlink(to, &temporary)?;
-    std::fs::rename(&temporary, &target)
+    std::fs::rename(&temporary, &target).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })
 }
 
 /// The four names of one account: the records by name and the links by id.
@@ -105,11 +155,7 @@ pub fn ensure_account(dir: &Path, id: u32) -> Result<(), String> {
     }
     let [user, group, user_link, group_link] = names(id);
     let all = || -> std::io::Result<()> {
-        if std::fs::symlink_metadata(dir).is_err() {
-            std::fs::create_dir_all(dir)?;
-            // Made here: under the helper's umask it would be 0700.
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
-        }
+        make_dir(dir)?;
         let meta = std::fs::symlink_metadata(dir)?;
         use std::os::unix::fs::MetadataExt;
         if !meta.file_type().is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
@@ -180,6 +226,50 @@ mod tests {
         remove_account(&db, 61300);
         assert_eq!(std::fs::read_dir(&db).unwrap().count(), 0);
         remove_account(&db, 61300);
+    }
+
+    /// A temporary name of another writer (another process, or an earlier
+    /// release) is not taken or removed (C124(9)).
+    #[test]
+    fn the_temporary_names_are_this_call_s_own() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["openseat-u61303.user", "61303.user"] {
+            std::fs::write(dir.path().join(format!(".{name}.new")), "theirs").unwrap();
+        }
+        ensure_account(dir.path(), 61303).unwrap();
+        for name in ["openseat-u61303.user", "61303.user"] {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(format!(".{name}.new"))).unwrap(),
+                "theirs"
+            );
+        }
+        // Besides those two, only the four names of the account.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 6);
+    }
+
+    /// The lock is one for every process: a second holder waits.
+    #[test]
+    fn the_lock_on_the_accounts_waits_for_its_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("userdb");
+        let held = lock_accounts(&db).unwrap();
+        let (sent, waited) = std::sync::mpsc::channel();
+        let other = db.clone();
+        let thread = std::thread::spawn(move || {
+            let _lock = lock_accounts(&other).unwrap();
+            sent.send(()).unwrap();
+        });
+        assert!(
+            waited
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "the lock was taken twice"
+        );
+        drop(held);
+        waited
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the lock is free once dropped");
+        thread.join().unwrap();
     }
 
     #[test]

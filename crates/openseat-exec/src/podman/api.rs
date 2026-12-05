@@ -1,7 +1,7 @@
 //! The client of the container runtime's API (C72): libpod's HTTP API,
 //! under the fixed prefix [`PREFIX`], over the runtime's Unix socket.
 //!
-//! *   Fifteen calls, listed in [`CALLS`], and no other: no pull, build,
+//! *   Sixteen calls, listed in [`CALLS`], and no other: no pull, build,
 //!     exec, attach, logs, archive, volume, network, secret or system
 //!     call. Every request's path is made from its entry of `CALLS`; each
 //!     argument that goes into a path is percent-encoded as one segment,
@@ -131,7 +131,7 @@ pub fn socket_connector(dir: PathBuf, name: String, owner: Owner) -> Connector {
 
 /// Every path the client knows, with its method, in the order of
 /// [`Call::ALL`]. `{…}` is one path segment given by the caller.
-pub const CALLS: [(Method, &str); 15] = [
+pub const CALLS: [(Method, &str); 16] = [
     (Method::GET, "/_ping"),
     (Method::GET, "/info"),
     (Method::GET, "/version"),
@@ -140,6 +140,7 @@ pub const CALLS: [(Method, &str); 15] = [
     (Method::POST, "/images/{id}/tag"),
     (Method::POST, "/images/{id}/untag"),
     (Method::POST, "/containers/create"),
+    (Method::POST, "/containers/{id}/init"),
     (Method::POST, "/containers/{id}/start"),
     (Method::POST, "/containers/{id}/stop"),
     (Method::POST, "/containers/{id}/kill"),
@@ -149,7 +150,7 @@ pub const CALLS: [(Method, &str); 15] = [
     (Method::DELETE, "/containers/{id}"),
 ];
 
-/// One of the fifteen calls.
+/// One of the sixteen calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Call {
     Ping,
@@ -160,6 +161,7 @@ pub enum Call {
     Tag,
     Untag,
     Create,
+    Init,
     Start,
     Stop,
     Kill,
@@ -171,7 +173,7 @@ pub enum Call {
 
 impl Call {
     /// Every call, in the order of [`CALLS`].
-    pub const ALL: [Call; 15] = [
+    pub const ALL: [Call; 16] = [
         Call::Ping,
         Call::Info,
         Call::Version,
@@ -180,6 +182,7 @@ impl Call {
         Call::Tag,
         Call::Untag,
         Call::Create,
+        Call::Init,
         Call::Start,
         Call::Stop,
         Call::Kill,
@@ -204,13 +207,14 @@ impl Call {
     }
 
     /// The statuses that are success, as libpod 4.9 documents them. `304`
-    /// is a start of a running container or a stop of a stopped one.
+    /// is an init of a container already initialised, a start of a running
+    /// container or a stop of a stopped one.
     pub fn success(self) -> &'static [u16] {
         match self {
             Call::Ping | Call::Info | Call::Version | Call::Images => &[200],
             Call::ImageInspect | Call::Inspect | Call::List | Call::Wait => &[200],
             Call::Tag | Call::Untag | Call::Create => &[201],
-            Call::Start | Call::Stop => &[204, 304],
+            Call::Init | Call::Start | Call::Stop => &[204, 304],
             Call::Kill => &[204],
             // 4.x answers 200 with a report per container; 204 earlier.
             Call::Delete => &[200, 204],
@@ -225,7 +229,7 @@ impl Call {
             Call::List => &[400, 500],
             Call::Wait => &[400, 404, 500],
             Call::Tag | Call::Untag | Call::Create | Call::Delete => &[400, 404, 409, 500],
-            Call::Start | Call::Stop => &[404, 500],
+            Call::Init | Call::Start | Call::Stop => &[404, 500],
             Call::Kill => &[404, 409, 500],
         }
     }
@@ -817,6 +821,20 @@ impl Client {
             Ok(()) | Err(ApiError::Status { code: 404, .. }) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// `POST /containers/{id}/init`: the container is prepared to run (its
+    /// monitor and first process made, its environment and Podman's own
+    /// annotations completed: state `initialized`) but not started. Already
+    /// initialised is success. Its answers and errors are those of
+    /// [`Client::start`]: a refusal is [`ApiError::Status`]; after any
+    /// other failure the caller treats the container as one that may have
+    /// been started, as after a start.
+    pub async fn init(&self, id: &str) -> Result<(), ApiError> {
+        let call = Call::Init;
+        self.plain(call, target(call, &[id], &[])?, None, self.time_limit(call))
+            .await?;
+        Ok(())
     }
 
     /// `POST /containers/{id}/start`. Already running is success.
@@ -1554,6 +1572,15 @@ pub struct ContainerSummary {
     pub exit_code: Option<i32>,
     #[serde(rename = "Pid", default)]
     pub pid: Option<i64>,
+    /// The targets of its mounts, as `list` gives them: what a container
+    /// the Hub could not remove may still have mounted (C122(5)).
+    #[serde(rename = "Mounts", default, deserialize_with = "nullable")]
+    pub mounts: Vec<String>,
+    /// Its command: the arguments after the entrypoint (for maintenance,
+    /// `maint <op> ...`): what a maintenance container that may still run
+    /// acts on (C127(5)).
+    #[serde(rename = "Command", default, deserialize_with = "nullable")]
+    pub command: Vec<String>,
 }
 
 #[cfg(test)]

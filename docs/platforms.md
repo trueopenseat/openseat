@@ -201,8 +201,17 @@ Not tried: aarch64, Podman, Kubernetes, a host directory as the volume.
     in `/run`, which a reboot empties: the package's unit
     `openseat-helper-accounts.service` writes them again early in the
     boot, before `sysinit.target`, so before any service with
-    `DynamicUser=` can start; the helper writes them again when it starts,
-    too. It does not choose an id that the name service resolves to an
+    `DynamicUser=` and the default dependencies can start; the helper
+    writes them again when it starts, too. Both hold one lock file,
+    `/run/userdb/.openseat-helper.lock`, while they write. The unit does
+    not cover a data directory that is not mounted by `local-fs.target`
+    (a network or `nofail` mount: keep `server.data_dir` on a local file
+    system), nor services without the default dependencies that use
+    dynamic users. It requires the mount of `/var/lib/openseat`, the
+    packaged default; an installation with another `server.data_dir` adds
+    a drop-in (`systemctl edit openseat-helper-accounts.service`) with
+    `RequiresMountsFor=` and `ReadWritePaths=` for that directory. Every
+    start of a unit of a space checks the space's id again in any case. It does not choose an id that the name service resolves to an
     account it did not make, that systemd gave to a dynamic user
     (`/run/systemd/dynamic-uid/`), or that a live process holds; it asks
     the name service through `getent`, with a time limit of 10 seconds and
@@ -210,9 +219,17 @@ Not tried: aarch64, Podman, Kubernetes, a host directory as the volume.
     refuses the choice. Before it starts a unit of a space it checks the
     space's id again: given to a dynamic user, or held by a process outside
     the space's own units, the start is refused with the id and what holds
-    it. It needs to see the processes of every user: with `/proc` mounted
-    with `hidepid=` or `subset=pid`, moves, new spaces and builds, starts
-    and removals of spaces are refused with what to change.
+    it. It needs to see the processes of every user. With `/proc` mounted
+    with `hidepid=` alone it does: the group that may see every process
+    is then 0 (`gid=` unset), and the helper runs as root with group 0.
+    With `hidepid=` and `gid=<group>` it does not (it has no
+    `CAP_SYS_PTRACE`, and is not given it: that would let it trace any
+    process), and moves, new spaces and builds, starts and removals of
+    spaces are refused with what to change: give the helper's unit that
+    group, with `SupplementaryGroups=<group>` in a drop-in for
+    `openseat-helper.service` (`systemctl edit openseat-helper.service`).
+    `subset=pid` hides no process. Tried on Linux 6.18 with a separate
+    mount of `/proc` and the capabilities of the helper's unit.
     **What the helper does not see.** The helper's unit has no network
     (`IPAddressDeny=any`). A name service that `/etc/nsswitch.conf` names
     and that asks a server itself, such as `ldap` (`libnss-ldap`) or `nis`,
@@ -284,9 +301,30 @@ under `data`, a space's data directory, a run's directory, a bundle
 unpacked from the Hub's archive, an environment made read-only, a
 runtime directory emptied (`shim maint clear`, which removes every entry
 and leaves the directory), and a tree removed. A directory is made only
-after `shim maint check-dir` (read-only) found it absent or not as asked;
-`mkdir` then fails on one with another owner or mode. Each container is
-inspected and compared before it starts. Each runs `shim maint` as
+after `shim maint check-dir` (read-only) found it absent (status 3) or of
+the right owner and group with another mode (status 5); `mkdir` then makes
+it, or sets its mode back. Something else there (not a directory, a link,
+another owner or group: status 4) is never taken. The checks look at the
+owner, the group and the type, never the mode, because a space may change
+the modes of its own directories.
+
+A space's trees are removed only after these checks, each read-only
+(`shim maint owns`):
+
+*   its data directory `data/spaces/<space>` is checked first, as the
+    space's id. If something else is there, nothing of the space is
+    removed. If it is not there, the removal goes on;
+*   each of its runs `data/runs/<run>` is removed only when the directory
+    is the runtime user's and its `work` and `output` are the space's id
+    or not there, all checked by one container;
+*   each runtime directory of its instances and runs is emptied only when
+    every entry in it is the space's id (`shim maint clear <tree> <id>`);
+*   its bundles directory `data/bundles/<space>` is removed only when it is
+    the runtime user's;
+*   the data directory is removed last.
+
+The whole removal has one time limit.
+Each container is initialised, inspected and compared before it starts. Each runs `shim maint` as
 its only process, as the runtime user (id 0 of its mapping) with the
 four capabilities `CHOWN`, `DAC_OVERRIDE`, `FOWNER` and `FSETID`, no
 network, and one tree mounted, with at most one of the Hub's operation
@@ -294,7 +332,8 @@ directories. Both roots of the kind's trees are first covered by an
 empty, read-only memory file system of the container, so that a link
 the image holds there cannot send a mount elsewhere. The Hub learns how
 it ended only from the exit status (0 done, 1 refused or failed, 2 not
-understood): its log driver is `none`, so the shim's message is not
+understood, and for the checks 3 nothing there, 4 something else there, 5
+another mode): its log driver is `none`, so the shim's message is not
 kept. A container the Hub could not delete is removed at the Hub's next
 start, with any operation directory a stopped Hub left.
 

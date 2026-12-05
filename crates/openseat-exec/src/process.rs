@@ -93,6 +93,14 @@ pub struct ProcessBackend {
     /// The instances this process started and whose exit it has yet to
     /// record. For these, "the process is gone" is not yet "lost".
     recording: Arc<Mutex<HashSet<InstanceId>>>,
+    /// The runs this object ended at their time limit. Each answers
+    /// `timed_out` at every later look, also when the record of that end
+    /// could not be written (C123(5)); `remove_run` forgets it.
+    timed_out: Arc<Mutex<HashSet<InstanceId>>>,
+    /// The runs this object sent SIGKILL at their time limit that had not
+    /// ended when it last looked. A later look that finds the process gone
+    /// records the end at the time limit then.
+    killing: Arc<Mutex<HashSet<InstanceId>>>,
     output_limits: OutputLimits,
 }
 
@@ -125,6 +133,8 @@ impl ProcessBackend {
             options,
             builder,
             recording: Arc::new(Mutex::new(HashSet::new())),
+            timed_out: Arc::new(Mutex::new(HashSet::new())),
+            killing: Arc::new(Mutex::new(HashSet::new())),
             output_limits: OutputLimits::default(),
         }
     }
@@ -286,6 +296,39 @@ impl Backend for ProcessBackend {
         caps.capacity = Capacity::Host;
         caps.testing_only = true;
         caps
+    }
+
+    async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {
+        let _ = space;
+        Err(crate::error::unsupported("space_data_empty"))
+    }
+
+    async fn hand_over_space(&self, space: SpaceId) -> Result<()> {
+        let _ = space;
+        Err(crate::error::unsupported("hand_over_space"))
+    }
+
+    async fn take_space(&self, space: SpaceId) -> Result<PathBuf> {
+        let _ = space;
+        Err(crate::error::unsupported("take_space"))
+    }
+
+    /// Nothing to probe: the declarations as they are.
+    async fn establish(&self) -> Result<Capabilities> {
+        Ok(Backend::capabilities(self))
+    }
+
+    fn kind_version(&self) -> String {
+        String::new()
+    }
+
+    fn attempts(&self) -> Option<Vec<openseat_types::helper_protocol::ProbeCheck>> {
+        None
+    }
+
+    /// No images.
+    async fn images(&self) -> Result<Vec<crate::backend::FoundImage>> {
+        Ok(Vec::new())
     }
 
     /// Rotates the instances' logs.
@@ -486,6 +529,13 @@ impl Backend for ProcessBackend {
     }
 
     async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
+        let timed_out = RunStatus::Ended {
+            end: RunEnd::TimedOut,
+            exit_code: None,
+        };
+        if lock(&self.timed_out).contains(&run.instance_id) {
+            return Ok(timed_out);
+        }
         let dir = self.layout.run_run_dir(&run.instance_id);
         let deadline = Instant::now() + Duration::from_millis(500);
         loop {
@@ -504,24 +554,18 @@ impl Backend for ProcessBackend {
                     // its time limit. This backend is for testing only;
                     // the limit is applied when the run is next looked at.
                     if !self.is_recording(&run.instance_id) && now_ms() > state.deadline_ms {
-                        let ended = end_process(state.pid, state.start_time, Duration::ZERO).await;
-                        // The record is written also when the process was
-                        // slow to go: it was sent SIGKILL, and a later look
-                        // that finds it gone must not take it for lost.
-                        let result = RunResultFile {
-                            end: RunEnd::TimedOut,
-                            exit_code: None,
-                        };
-                        let _ = write_json(&dir.join(RUN_RESULT_FILE), &result);
-                        ended?;
-                        // Ended by its time limit here, whether or not the
-                        // record could be written.
-                        return Ok(RunStatus::Ended {
-                            end: result.end,
-                            exit_code: result.exit_code,
-                        });
+                        // A process that outlived SIGKILL still runs: no
+                        // end is recorded for it, and the error says so.
+                        // A later look that finds it gone records the end.
+                        lock(&self.killing).insert(run.instance_id.clone());
+                        end_process(state.pid, state.start_time, Duration::ZERO).await?;
+                        return Ok(self.ended_at_limit(run, &dir));
                     }
                     return Ok(RunStatus::Running);
+                }
+                // Ended after this object sent it SIGKILL at its limit.
+                _ if lock(&self.killing).contains(&run.instance_id) => {
+                    return Ok(self.ended_at_limit(run, &dir));
                 }
                 // Ended, and the record of it is being written: by this
                 // object, or by whatever outlived the object that started
@@ -532,6 +576,21 @@ impl Backend for ProcessBackend {
                 _ => return Ok(RunStatus::Lost),
             }
         }
+    }
+
+    /// The run's state file is written once its process was made; its
+    /// result file only after that.
+    async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
+        let dir = self.layout.run_run_dir(&run.instance_id);
+        let mut known = false;
+        for name in [RUN_STATE_FILE, RUN_RESULT_FILE] {
+            match std::fs::symlink_metadata(dir.join(name)) {
+                Ok(_) => known = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+        Some(known)
     }
 
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
@@ -591,12 +650,33 @@ impl Backend for ProcessBackend {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 Err(io_error("cannot remove the run's runtime directory", &e))
             }
-            _ => Ok(()),
+            _ => {
+                lock(&self.timed_out).remove(&run.instance_id);
+                lock(&self.killing).remove(&run.instance_id);
+                Ok(())
+            }
         }
     }
 }
 
 impl ProcessBackend {
+    /// A run this object ended at its time limit, whose process is gone.
+    /// The mark keeps the answer for this object's later looks, also when
+    /// the record cannot be written; the record keeps it for others.
+    fn ended_at_limit(&self, run: &RunRef, dir: &Path) -> RunStatus {
+        lock(&self.timed_out).insert(run.instance_id.clone());
+        lock(&self.killing).remove(&run.instance_id);
+        let result = RunResultFile {
+            end: RunEnd::TimedOut,
+            exit_code: None,
+        };
+        let _ = write_json(&dir.join(RUN_RESULT_FILE), &result);
+        RunStatus::Ended {
+            end: result.end,
+            exit_code: result.exit_code,
+        }
+    }
+
     async fn stop_process(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
         let dir = self.run_dir(instance);
         if !dir.exists() {
@@ -949,6 +1029,12 @@ impl ProcessBackend {
     /// [`crate::env::EnvBuilder::heal`] with this kind's runner.
     pub async fn heal_environment(&self, key: &str) -> Result<()> {
         self.builder.heal(key, &LocalRunner).await
+    }
+
+    /// [`crate::env::EnvBuilder::remove`] with this kind's runner, which
+    /// puts right first what a build that was cut off left.
+    pub async fn remove_environment(&self, key: &str) -> Result<()> {
+        self.builder.remove(key, &LocalRunner).await
     }
 
     /// [`crate::env::EnvBuilder::heal_all`] with this kind's runner.

@@ -7,7 +7,8 @@ use openseat_exec::env::{ResolveRequest, Resolved};
 use openseat_exec::set::KindBackend;
 use openseat_exec::{
     BoxFuture, Capabilities, Check, DynBackend, EnvironmentRef, EnvironmentSpec, Environments,
-    HubSocketPlace, InstanceRef, ListedInstance, LogSink, LogStream, ProbeResult, RunRef, Status,
+    FoundImage, HubSocketPlace, ImageUse, InstanceRef, ListedInstance, LogSink, LogStream,
+    ProbeResult, RunRef, Status,
 };
 use openseat_types::api::hub_socket::HUB_SOCKET_ENV;
 use openseat_types::error::{Error, ErrorCode, Result};
@@ -223,6 +224,10 @@ impl DynBackend for SocketBackend {
         self.inner.run_status(run)
     }
 
+    fn run_was_started<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Option<bool>> {
+        self.inner.run_was_started(run)
+    }
+
     fn stop_run<'a>(&'a self, run: &'a RunRef, grace: Duration) -> BoxFuture<'a, Result<()>> {
         self.inner.stop_run(run, grace)
     }
@@ -293,6 +298,10 @@ impl DynBackend for SocketBackend {
     fn attempts(&self) -> Option<Vec<ProbeCheck>> {
         self.inner.attempts()
     }
+
+    fn images(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>> {
+        self.inner.images()
+    }
 }
 
 /// Environments are the wrapped backend's: nothing of a socket is in them.
@@ -318,12 +327,33 @@ impl Environments for SocketBackend {
             .plan_with_steps(plan, bundle_dir, space, steps, bundle)
     }
 
+    fn plan_on_image(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        steps: &[PlanStep],
+        bundle: &str,
+        image: &ImageUse,
+    ) -> Result<EnvironmentSpec> {
+        self.inner
+            .plan_on_image(plan, bundle_dir, space, steps, bundle, image)
+    }
+
     fn platform_changed(&self, key: &str) -> Option<bool> {
         self.inner.platform_changed(key)
     }
 
-    fn remove(&self, key: &str) -> Result<()> {
+    fn remove(&self, key: &str) -> BoxFuture<'_, Result<()>> {
         self.inner.remove(key)
+    }
+
+    fn heal(&self, key: &str) -> BoxFuture<'_, Result<()>> {
+        self.inner.heal(key)
+    }
+
+    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
+        self.inner.heal_all()
     }
 
     fn resolve(&self, request: ResolveRequest, log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
@@ -358,5 +388,53 @@ mod tests {
         let removed = backend.sweep(&HashSet::from([kept.clone()])).await;
         assert_eq!(removed, 1);
         assert_eq!(inner.hub_socket_dirs().await.unwrap(), vec![kept]);
+    }
+
+    /// C124(1): the wrapper the Hub puts around every backend forwards the
+    /// putting right of cut-off builds, the removal of an environment,
+    /// the images and the plan inside one to the backend it wraps.
+    #[tokio::test]
+    async fn the_wrapper_forwards_what_puts_cut_off_builds_right_and_the_images() {
+        let fake = FakeBackend::new();
+        let backend = SocketBackend::new(Arc::new(fake.clone()), Arc::new(HubSockets::new()));
+        let key = "c".repeat(64);
+
+        assert!(backend.heal_all().await.is_empty());
+        backend.heal(&key).await.unwrap();
+        Environments::remove(&backend, &key).await.unwrap();
+        assert_eq!(
+            fake.healed(),
+            [None, Some(key.clone()), Some(format!("removed {key}"))]
+        );
+
+        assert!(backend.images().await.unwrap().is_empty());
+        let image = ImageUse {
+            backend: "default".into(),
+            id: "ab".repeat(32),
+            platform: openseat_exec::env::Platform {
+                os: "ubuntu".into(),
+                os_version: "24.04".into(),
+                arch: "x86_64".into(),
+            },
+            interpreters: Default::default(),
+            tools: Default::default(),
+            r_platform: None,
+        };
+        let plan = EnvironmentPlan::PythonUv {
+            lockfile: "uv.lock".into(),
+            python: None,
+        };
+        let refused = backend
+            .plan_on_image(
+                &plan,
+                Path::new("/b"),
+                SpaceId::new(),
+                &[],
+                "bundle",
+                &image,
+            )
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::RequestInvalid);
+        assert_eq!(fake.asked(), ["images", "plan_on_image"]);
     }
 }

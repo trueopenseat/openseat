@@ -1696,6 +1696,8 @@ pub trait BackendRepo: Send + Sync {
     ///    may not take them, it refuses (`SpacesWait`).
     /// 3. The configured backends the store does not know are recorded,
     ///    `open`; a name recorded with another kind refuses (`Clash`).
+    /// 4. Every environment that still has no backend is given the
+    ///    default (C124(4)).
     ///
     /// A refusal, an error or a stop at any point changes nothing, so the
     /// next start decides again.

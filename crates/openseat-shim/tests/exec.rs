@@ -874,26 +874,45 @@ fn maint_check_dir_and_a_failed_mkdir_leaves_nothing() {
         maint(&[s("check-dir"), path, s(uid), s(gid), s(mode)])
     };
     assert_eq!(check(&made, &me_s, &gid_s, "0700").status.code(), Some(0));
+    // [C127(3)] Another owner, a link, or not a directory: something else
+    // is there (4); the owner's directory with another mode: 5.
     let other = (me + 1).to_string();
     let wrong = check(&made, &other, &gid_s, "0700");
-    assert_eq!(wrong.status.code(), Some(1));
+    assert_eq!(wrong.status.code(), Some(4));
     assert!(
-        String::from_utf8_lossy(&wrong.stderr).contains("with mode 0700, not"),
+        String::from_utf8_lossy(&wrong.stderr).contains(&format!("not {other}:")),
         "{wrong:?}"
     );
-    assert_eq!(check(&made, &me_s, &gid_s, "0750").status.code(), Some(1));
+    let mode = check(&made, &me_s, &gid_s, "0750");
+    assert_eq!(mode.status.code(), Some(5), "{mode:?}");
     std::os::unix::fs::symlink(&made, dir.path().join("link")).unwrap();
     assert_eq!(
         check(&dir.path().join("link"), &me_s, &gid_s, "0700")
             .status
             .code(),
-        Some(1)
+        Some(4)
     );
+    std::fs::write(dir.path().join("file"), b"").unwrap();
     assert_eq!(
-        check(&dir.path().join("absent"), &me_s, &gid_s, "0700")
+        check(&dir.path().join("file"), &me_s, &gid_s, "0700")
+            .status
+            .code(),
+        Some(4)
+    );
+    // A check that cannot look is a failure (1), never "something else".
+    assert_eq!(
+        check(&dir.path().join("absent/below"), &me_s, &gid_s, "0700")
             .status
             .code(),
         Some(1)
+    );
+    // [C122(7)] Nothing there is its own answer, 3: the Hub tells a tree
+    // that is gone from one that is another id's.
+    let absent = check(&dir.path().join("absent"), &me_s, &gid_s, "0700");
+    assert_eq!(absent.status.code(), Some(3), "{absent:?}");
+    assert!(
+        String::from_utf8_lossy(&absent.stderr).contains("there is nothing at"),
+        "{absent:?}"
     );
     assert_eq!(check(&made, "x", &gid_s, "0700").status.code(), Some(1));
 
@@ -919,6 +938,86 @@ fn maint_check_dir_and_a_failed_mkdir_leaves_nothing() {
         "{failed:?}"
     );
     assert!(!target.exists(), "no directory of the wrong owner is left");
+
+    // [C127(3)] `mkdir` of a directory already there: the owner's is taken
+    // and given its mode again (its workload changed it); another owner's
+    // is something else (4), and left as it is.
+    std::fs::set_permissions(&made, PermissionsExt::from_mode(0o755)).unwrap();
+    let again = maint(&[s("mkdir"), &made, s(&me_s), s(&gid_s), s("0700")]);
+    assert_eq!(again.status.code(), Some(0), "{again:?}");
+    let mode = std::fs::metadata(&made).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o700);
+    let theirs = maint(&[s("mkdir"), &made, s(&other), s(&gid_s), s("0700")]);
+    assert_eq!(theirs.status.code(), Some(4), "{theirs:?}");
+    let link = maint(&[
+        s("mkdir"),
+        &dir.path().join("link"),
+        s(&me_s),
+        s(&gid_s),
+        s("0700"),
+    ]);
+    assert_eq!(link.status.code(), Some(4), "{link:?}");
+}
+
+/// [C127(3), C127(7)] `owns`: a directory of that owner and group whatever
+/// its mode, and each named entry in it not there or its own owner's; all
+/// of a run's trees in one call.
+#[test]
+fn maint_owns_checks_owner_and_group_not_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let me = rustix::process::geteuid().as_raw();
+    let gid = rustix::process::getegid().as_raw();
+    let (me_s, gid_s) = (me.to_string(), gid.to_string());
+    let other = (me + 1).to_string();
+    let run = dir.path().join("run");
+    std::fs::create_dir_all(run.join("work")).unwrap();
+    std::fs::set_permissions(&run, PermissionsExt::from_mode(0o555)).unwrap();
+    let owns = |path: &Path, rest: &[&str]| {
+        let mut args = vec![s("owns"), path, s(&me_s), s(&gid_s)];
+        args.extend(rest.iter().map(|r| s(r)));
+        maint(&args).status.code()
+    };
+    assert_eq!(owns(&run, &[]), Some(0));
+    assert_eq!(
+        owns(&run, &["work", &me_s, &gid_s, "output", &me_s, &gid_s]),
+        Some(0),
+        "an entry not there is fine"
+    );
+    assert_eq!(owns(&run, &["work", &other, &gid_s]), Some(4));
+    assert_eq!(owns(&dir.path().join("absent"), &[]), Some(3));
+    std::os::unix::fs::symlink(&run, dir.path().join("link")).unwrap();
+    assert_eq!(owns(&dir.path().join("link"), &[]), Some(4));
+    assert_eq!(owns(&run, &["../x", &me_s, &gid_s]), Some(1));
+    assert_eq!(
+        owns(&run, &["work", &me_s]),
+        Some(2),
+        "names come in threes"
+    );
+    std::fs::set_permissions(&run, PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// [C127(2)] `clear <tree> <uid>` removes nothing unless every entry is
+/// that owner's.
+#[test]
+fn maint_clear_of_an_owner_removes_only_that_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let me = rustix::process::geteuid().as_raw();
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("d")).unwrap();
+    std::fs::write(tree.join("f"), b"x").unwrap();
+    let other = (me + 1).to_string();
+    let refused = maint(&[s("clear"), &tree, s(&other)]);
+    assert_eq!(refused.status.code(), Some(4), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("nothing was removed"),
+        "{refused:?}"
+    );
+    assert!(tree.join("f").exists() && tree.join("d").exists());
+    let cleared = maint(&[s("clear"), &tree, s(&me.to_string())]);
+    assert_eq!(cleared.status.code(), Some(0), "{cleared:?}");
+    assert_eq!(std::fs::read_dir(&tree).unwrap().count(), 0);
+    assert!(tree.exists());
 }
 
 #[test]

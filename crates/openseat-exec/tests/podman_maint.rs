@@ -18,8 +18,8 @@ use openseat_exec::connect::Owner;
 use openseat_exec::podman::api::{self, Client, Info};
 use openseat_exec::podman::drift::ServiceLimits;
 use openseat_exec::podman::maint::{
-    Ended, MAX_LEFT_OVER, Maint, MaintError, MaintImage, MaintLimits, OP_LABEL, Runtime, Tree,
-    claims, describe_end,
+    self, Ended, MAX_LEFT_OVER, Maint, MaintError, MaintImage, MaintLimits, OP_LABEL, Runtime,
+    Tree, claims, describe_end,
 };
 use openseat_exec::podman::spec::{
     self, Category, DATA_ROOT, ImageEnv, MAINT_CAPABILITIES, RUN_ROOT, SHIM_PATH,
@@ -74,6 +74,10 @@ struct Script {
     /// `create` makes the container but its answer is lost (the
     /// connection is closed without one).
     create_lost: bool,
+    /// `create`'s answer is lost and the container is not made (yet).
+    create_lost_unmade: bool,
+    /// A status `init` answers with instead of initialising.
+    init_refused: Option<u16>,
     /// A status `start` answers with instead of starting.
     start_refused: Option<u16>,
     /// `wait` never answers in time.
@@ -88,6 +92,19 @@ struct Script {
     /// keeps adding files in it, as the runtime user could (stopped by
     /// [`Fake::stop_writers`]): (the transfer directory's host path).
     fill_op_dir: Option<PathBuf>,
+    /// `create` makes the container and then answers only after 30 s.
+    create_hangs: bool,
+    /// `delete` of a container of [`Script::listed`] fails.
+    listed_undeletable: bool,
+    /// `delete` of a container of [`Script::listed`] answers only after
+    /// this long.
+    listed_slow_delete: Option<Duration>,
+    /// The transfer directory's host path, for what follows.
+    transfer: Option<PathBuf>,
+    /// When the create body of an `unpack` or a `pack` mounts an operation
+    /// directory, so many directories (each holding an empty one) are made in it, as the runtime
+    /// user could (needs [`Script::transfer`]).
+    plant_dirs: usize,
 }
 
 impl Default for Script {
@@ -96,11 +113,18 @@ impl Default for Script {
             codes: vec![0],
             create_refused: None,
             create_lost: false,
+            create_lost_unmade: false,
+            init_refused: None,
             start_refused: None,
             wait_hangs: false,
             listed: Vec::new(),
             inspect_change: None,
             fill_op_dir: None,
+            create_hangs: false,
+            listed_undeletable: false,
+            listed_slow_delete: None,
+            transfer: None,
+            plant_dirs: 0,
         }
     }
 }
@@ -113,6 +137,9 @@ struct World {
     bodies: BTreeMap<String, Value>,
     /// The containers not deleted, as `list` gives them, by id.
     alive: BTreeMap<String, Value>,
+    /// The operation directories a `maint clear` emptied, each with its
+    /// mode when the container was made.
+    cleared: Vec<(String, u32)>,
 }
 
 struct Fake {
@@ -201,13 +228,7 @@ fn recorded(name: &str) -> Value {
 /// Keeps adding files to the operation directory a create body mounts,
 /// as the runtime user could, until `stop`.
 fn start_writer(body: &Value, transfer: &Path, stop: Arc<AtomicBool>) {
-    let Some(op) = body["mounts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|m| m["source"].as_str())
-        .find_map(|s| s.split("/transfer/").nth(1))
-    else {
+    let Some(op) = mounted_op_dir(body) else {
         return;
     };
     // Through a descriptor of the operation directory itself, as a writer
@@ -247,6 +268,48 @@ fn start_writer(body: &Value, transfer: &Path, stop: Arc<AtomicBool>) {
     }
 }
 
+/// The operation directory under `transfer` a create body mounts, if any.
+fn mounted_op_dir(body: &Value) -> Option<String> {
+    body["mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["source"].as_str())
+        .find_map(|s| s.split("/transfer/").nth(1))
+        .map(str::to_owned)
+}
+
+/// What the runtime does to an operation directory for a create body: a
+/// `maint clear` of it empties it (as the maintenance container would,
+/// whatever the runtime user made there), and returns its name and mode;
+/// an `unpack` or a `pack` gets `plant` directories in it, each holding
+/// an empty one.
+fn act_on_op_dir(body: &Value, transfer: &Path, plant: usize) -> Option<(String, u32)> {
+    let op = mounted_op_dir(body)?;
+    let host = transfer.join(&op);
+    match body["command"][1].as_str() {
+        Some("clear") => {
+            let mode = std::fs::metadata(&host).unwrap().mode() & 0o7777;
+            for entry in std::fs::read_dir(&host).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    std::fs::remove_dir_all(&path).unwrap();
+                } else {
+                    std::fs::remove_file(&path).unwrap();
+                }
+            }
+            Some((op, mode))
+        }
+        Some("unpack" | "pack") => {
+            for n in 0..plant {
+                std::fs::create_dir_all(host.join(format!("d{n}/e"))).unwrap();
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 impl Fake {
     fn start(script: Script) -> Fake {
         let root = tempfile::tempdir().unwrap();
@@ -260,7 +323,8 @@ impl Fake {
         let fails = delete_fails.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
-        let inspected = recorded("inspect");
+        // The kind compares once initialised.
+        let inspected = recorded("inspect-initialized");
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -291,6 +355,8 @@ impl Fake {
                     let (status, body) = if path == "/containers/create" {
                         if let Some(status) = script.create_refused {
                             (status, br#"{"message":"refused by the fake"}"#.to_vec())
+                        } else if script.create_lost_unmade {
+                            return;
                         } else {
                             let body: Value = serde_json::from_slice(&request.body).unwrap();
                             let id = {
@@ -312,6 +378,13 @@ impl Fake {
                             if let Some(transfer) = &script.fill_op_dir {
                                 start_writer(&body, transfer, stopping.clone());
                             }
+                            if let Some(transfer) = &script.transfer {
+                                let cleared = act_on_op_dir(&body, transfer, script.plant_dirs);
+                                world.lock().unwrap().cleared.extend(cleared);
+                            }
+                            if script.create_hangs {
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                            }
                             if script.create_lost {
                                 // Made; the answer is lost.
                                 return;
@@ -320,8 +393,10 @@ impl Fake {
                             (201, serde_json::to_vec(&body).unwrap())
                         }
                     } else if path == "/containers/json" {
-                        let mut listed = script.listed.clone();
-                        listed.extend(world.lock().unwrap().alive.values().cloned());
+                        // What the fake made first, then the others.
+                        let mut listed: Vec<Value> =
+                            world.lock().unwrap().alive.values().cloned().collect();
+                        listed.extend(script.listed.iter().cloned());
                         (200, serde_json::to_vec(&listed).unwrap())
                     } else if path.ends_with("/json") && request.method == "GET" {
                         let id = id_of(&path);
@@ -336,6 +411,14 @@ impl Fake {
                                 (200, serde_json::to_vec(&answer).unwrap())
                             }
                             None => (404, br#"{"message":"no such container"}"#.to_vec()),
+                        }
+                    } else if path.ends_with("/init") {
+                        match script.init_refused {
+                            Some(status) => (
+                                status,
+                                br#"{"message":"not initialised by the fake"}"#.to_vec(),
+                            ),
+                            None => (204, Vec::new()),
                         }
                     } else if path.ends_with("/start") {
                         match script.start_refused {
@@ -357,7 +440,15 @@ impl Fake {
                             .unwrap_or(0);
                         (200, code.to_string().into_bytes())
                     } else if request.method == "DELETE" {
-                        if fails.load(Ordering::Relaxed) {
+                        let of_listed = script
+                            .listed
+                            .iter()
+                            .any(|c| c["Id"] == id_of(&path).as_str());
+                        if of_listed && let Some(delay) = script.listed_slow_delete {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let listed = script.listed_undeletable && of_listed;
+                        if listed || fails.load(Ordering::Relaxed) {
                             (500, br#"{"message":"cannot delete"}"#.to_vec())
                         } else {
                             // By id, that id; by name, the one of that name.
@@ -492,7 +583,7 @@ fn op_dirs(trees: &Trees) -> Vec<String> {
 /// limits as the recorded answer (which the assumed one copies) has them.
 fn runtime() -> Runtime {
     let info: Info = serde_json::from_value(recorded("info")).unwrap();
-    let inspect = recorded("inspect");
+    let inspect = recorded("inspect-initialized");
     let limit = |name: &str| {
         let list = inspect["HostConfig"]["Ulimits"].as_array().unwrap();
         let hard = list.iter().find(|u| u["Name"] == name).unwrap()["Hard"]
@@ -506,6 +597,7 @@ fn runtime() -> Runtime {
             open_files: limit("RLIMIT_NOFILE"),
             processes: limit("RLIMIT_NPROC"),
         },
+        setup: false,
     }
 }
 
@@ -590,7 +682,9 @@ fn assert_maint_body(body: &Value, binds: &[Value], command: &[&str]) {
                 .starts_with(&format!("{DATA_ROOT}/transfer/"))
         })
         .count();
-    assert_eq!(binds.len() - transfers, 1);
+    // (An operation directory handed to maintenance is itself the tree.)
+    let handed_over = command[1] == "clear" && transfers == 1;
+    assert_eq!(binds.len() - transfers + usize::from(handed_over), 1);
     assert!(transfers <= 1);
     assert!(
         body["name"]
@@ -604,10 +698,11 @@ fn data(rest: &str) -> String {
     format!("{DATA_ROOT}/data/{rest}")
 }
 
-/// The five calls of one maintenance container, in order: made, compared
-/// (C120(1)), started, waited for, deleted.
-const ONE_CONTAINER: [&str; 5] = [
+/// The six calls of one maintenance container, in order: made,
+/// initialised, compared (C120(1), C123(1)), started, waited for, deleted.
+const ONE_CONTAINER: [&str; 6] = [
     "POST /containers/create",
+    "POST /containers/{id}/init",
     "GET /containers/{id}/json",
     "POST /containers/{id}/start",
     "POST /containers/{id}/wait",
@@ -624,11 +719,28 @@ fn mkdir<'a>(path: &'a str, uid: &'a str) -> [&'a str; 6] {
     ["maint", "mkdir", path, uid, uid, "0700"]
 }
 
+/// `owns` of `path` as `uid`'s (its group the same), with each child and
+/// its owner: owner, group and type, never a mode (C127(3)).
+fn owns(path: &str, uid: &str, children: &[(&str, &str)]) -> Vec<String> {
+    let mut words: Vec<String> = ["maint", "owns", path, uid, uid]
+        .iter()
+        .map(|w| (*w).to_owned())
+        .collect();
+    for (child, uid) in children {
+        words.extend([(*child).to_owned(), (*uid).to_owned(), (*uid).to_owned()]);
+    }
+    words
+}
+
+fn strs(words: &[String]) -> Vec<&str> {
+    words.iter().map(String::as_str).collect()
+}
+
 #[tokio::test]
 async fn prepare_categories_mounts_data_and_makes_the_four() {
-    // Each category: not there as asked (1), then made (0).
+    // Each category: nothing there (3), then made (0).
     let fake = Fake::start(Script {
-        codes: vec![1, 0, 1, 0, 1, 0, 1, 0],
+        codes: vec![3, 0, 3, 0, 3, 0, 3, 0],
         ..Script::default()
     });
     let layout = layout();
@@ -651,9 +763,9 @@ async fn prepare_categories_mounts_data_and_makes_the_four() {
     }
     // Each container made, compared, started, waited for and deleted.
     let calls = fake.calls();
-    assert_eq!(calls.len(), 8 * 5);
-    for five in calls.chunks(5) {
-        assert_eq!(five, ONE_CONTAINER);
+    assert_eq!(calls.len(), 8 * ONE_CONTAINER.len());
+    for one in calls.chunks(ONE_CONTAINER.len()) {
+        assert_eq!(one, ONE_CONTAINER);
     }
     assert_eq!(fake.alive(), 0);
 }
@@ -661,7 +773,7 @@ async fn prepare_categories_mounts_data_and_makes_the_four() {
 #[tokio::test]
 async fn prepare_space_mounts_the_category_only() {
     let fake = Fake::start(Script {
-        codes: vec![1, 0],
+        codes: vec![3, 0],
         ..Script::default()
     });
     let layout = layout();
@@ -700,10 +812,61 @@ async fn prepare_space_takes_a_directory_only_as_asked() {
         &[bind(&data("spaces"), false)],
         &check_dir(&data(&format!("spaces/{}", space())), "10001"),
     );
-    // There, but another owner's or of another mode (1): `mkdir` then
-    // fails on it (1), and so does the whole, naming `mkdir`.
+    // [C127(3)] The space's own, with another mode (5): a workload's
+    // `chmod`. `mkdir` takes it and sets the mode back (0).
     let fake = Fake::start(Script {
-        codes: vec![1, 1],
+        codes: vec![5, 0],
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    trees::prepare_space(&m, space(), 10001).await.unwrap();
+    let path = data(&format!("spaces/{}", space()));
+    assert_eq!(fake.creates()[1]["command"], json!(mkdir(&path, "10001")));
+    // Something else there (4: not a directory, a link, another owner or
+    // group): never taken, its own error, and no `mkdir` is sent.
+    let fake = Fake::start(Script {
+        codes: vec![4],
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let err = trees::prepare_space(&m, space(), 10001).await.unwrap_err();
+    assert!(
+        matches!(&err, MaintError::NotOwned { tree, uid: 10001 } if tree == Path::new(&path)),
+        "{err}"
+    );
+    assert_eq!(fake.creates().len(), 1);
+    // Made in between by something else: `mkdir` answers 4, the same.
+    let fake = Fake::start(Script {
+        codes: vec![3, 4],
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let err = trees::prepare_space(&m, space(), 10001).await.unwrap_err();
+    assert!(matches!(err, MaintError::NotOwned { .. }), "{err}");
+    // [C127(3); review P8] A check that failed (1) is a failure, never
+    // "something else": nothing is made.
+    let fake = Fake::start(Script {
+        codes: vec![1],
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let err = trees::prepare_space(&m, space(), 10001).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MaintError::Failed {
+                op: "check-dir",
+                status: 1,
+                ..
+            }
+        ),
+        "{err}"
+    );
+    assert!(err.to_string().contains("shim maint check-dir"), "{err}");
+    assert_eq!(fake.creates().len(), 1);
+    // A `mkdir` that failed (1) is a failure naming `mkdir`.
+    let fake = Fake::start(Script {
+        codes: vec![3, 1],
         ..Script::default()
     });
     let m = maint(&fake, &layout);
@@ -731,7 +894,7 @@ async fn prepare_space_takes_a_directory_only_as_asked() {
 #[tokio::test]
 async fn a_spaces_bundles_and_a_runs_directory_are_the_runtime_users() {
     let fake = Fake::start(Script {
-        codes: vec![1, 0, 1, 0, 1, 0, 1, 0, 0],
+        codes: vec![3, 0, 3, 0, 3, 0, 3, 0, 0],
         ..Script::default()
     });
     let layout = layout();
@@ -783,21 +946,44 @@ async fn remove_space_removes_both_trees_by_their_categories() {
     let fake = Fake::start(Script::default());
     let layout = layout();
     let m = maint(&fake, &layout);
-    trees::remove_space(&m, space(), &[], &[], LIMIT)
+    let covered = trees::remove_space(&m, space(), 10001, &[], &[], LIMIT)
         .await
         .unwrap();
+    assert_eq!(
+        covered,
+        trees::SpaceRemoved {
+            data: true,
+            bundles: true,
+            ..Default::default()
+        }
+    );
+    // [C127(2)] The data directory checked first, as the space's; the
+    // bundles checked as the runtime user's and removed; the data
+    // directory removed last. Each check is of owner, group and type only.
     let bodies = fake.creates();
-    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies.len(), 4);
     let name = space().to_string();
+    let spaces = data(&format!("spaces/{name}"));
+    let bundles = data(&format!("bundles/{name}"));
     assert_maint_body(
         &bodies[0],
-        &[bind(&data("spaces"), true)],
-        &["maint", "remove", &data("spaces"), &name],
+        &[bind(&data("spaces"), false)],
+        &strs(&owns(&spaces, "10001", &[])),
     );
     assert_maint_body(
         &bodies[1],
+        &[bind(&data("bundles"), false)],
+        &strs(&owns(&bundles, "0", &[])),
+    );
+    assert_maint_body(
+        &bodies[2],
         &[bind(&data("bundles"), true)],
         &["maint", "remove", &data("bundles"), &name],
+    );
+    assert_maint_body(
+        &bodies[3],
+        &[bind(&data("spaces"), true)],
+        &["maint", "remove", &data("spaces"), &name],
     );
 }
 
@@ -811,54 +997,261 @@ async fn remove_space_removes_its_runs_and_a_left_run_keeps_the_id() {
     let fake = Fake::start(Script::default());
     let layout = layout();
     let m = maint(&fake, &layout);
-    trees::remove_space(&m, space(), &runs, &dirs, LIMIT)
+    let covered = trees::remove_space(&m, space(), 10001, &runs, &dirs, LIMIT)
         .await
         .unwrap();
+    assert_eq!(covered.runs, runs);
+    assert_eq!(covered.run_dirs, dirs);
+    assert!(covered.data && covered.bundles);
     let bodies = fake.creates();
-    assert_eq!(bodies.len(), 5);
-    for (body, run) in bodies.iter().zip(&runs) {
+    // [C127(7)] The data directory's check, each run's trees checked in
+    // one container and the run removed, the runtime directory, the
+    // bundles' check and removal, the data directory's removal.
+    assert_eq!(bodies.len(), 1 + 2 * 2 + 1 + 2 + 1);
+    for (two, run) in bodies[1..5].chunks(2).zip(&runs) {
+        let at = data(&format!("runs/{run}"));
         assert_maint_body(
-            body,
+            &two[0],
+            &[bind(&data("runs"), false)],
+            &strs(&owns(&at, "0", &[("work", "10001"), ("output", "10001")])),
+        );
+        assert_maint_body(
+            &two[1],
             &[bind(&data("runs"), true)],
             &["maint", "remove", &data("runs"), run],
         );
     }
+    // [C127(2)] Emptied only when every entry is the space's id.
     let dir = format!("{RUN_ROOT}/i/i1");
-    assert_maint_body(&bodies[2], &[bind(&dir, true)], &["maint", "clear", &dir]);
+    assert_maint_body(
+        &bodies[5],
+        &[bind(&dir, true)],
+        &["maint", "clear", &dir, "10001"],
+    );
     // The first run's removal fails: not `Ok`, so the caller keeps the
     // space's container id (C104); the rest was still removed.
     let fake = Fake::start(Script {
-        codes: vec![1, 0],
+        codes: vec![0, 0, 1, 0],
         ..Script::default()
     });
     let m = maint(&fake, &layout);
-    let err = trees::remove_space(&m, space(), &runs, &dirs, LIMIT)
+    let err = trees::remove_space(&m, space(), 10001, &runs, &dirs, LIMIT)
         .await
         .unwrap_err();
     assert!(
         matches!(&err, MaintError::Failed { op: "remove", status: 1, tree } if tree == Path::new(&data("runs"))),
         "{err}"
     );
-    assert_eq!(fake.creates().len(), 5, "every tree was still tried");
+    assert_eq!(fake.creates().len(), 9, "every tree was still tried");
 }
 
 #[tokio::test]
 async fn remove_space_fails_while_a_tree_is_left() {
-    // The second removal is refused: not `Ok`, so the caller keeps the
+    // The bundles' removal is refused: not `Ok`, so the caller keeps the
     // space's container id (C104).
     let fake = Fake::start(Script {
-        codes: vec![0, 1],
+        codes: vec![0, 0, 1, 0],
         ..Script::default()
     });
     let layout = layout();
     let m = maint(&fake, &layout);
-    let err = trees::remove_space(&m, space(), &[], &[], LIMIT)
+    let err = trees::remove_space(&m, space(), 10001, &[], &[], LIMIT)
         .await
         .unwrap_err();
     assert!(
         matches!(&err, MaintError::Failed { op: "remove", status: 1, tree } if tree == Path::new(&data("bundles"))),
         "{err}"
     );
+}
+
+/// [C122(7), C127(2); reviews N7, P2] A space's tree is removed only when
+/// it is the space's. The data directory is the proof and is checked
+/// first: another id's (or a check that failed) ends the call before
+/// anything is removed or even looked at; not there lets it go on. A run or
+/// a runtime directory with another id's entry is refused and left; one not
+/// there is covered; a name that is not one refuses the whole before
+/// anything runs. Mutation caught: `remove_space` going on after the data
+/// directory's `NotOwned` (the first case then sees the bundles removed),
+/// removing a tree without its check first, or taking status 1 as "not
+/// there".
+#[tokio::test]
+async fn remove_space_removes_only_what_is_the_spaces() {
+    let layout = layout();
+    let words = |fake: &Fake| -> Vec<(String, String)> {
+        fake.creates()
+            .iter()
+            .map(|b| {
+                let word = b["command"][1].as_str().unwrap().to_owned();
+                // `owns <path> …`, `clear <tree> <uid>`, `remove <category> <name>`.
+                let at = if word == "remove" { 3 } else { 2 };
+                (word, b["command"][at].as_str().unwrap().to_owned())
+            })
+            .collect()
+    };
+    let name = space().to_string();
+    let spaces = data(&format!("spaces/{name}"));
+    // `data/spaces/<space>` is there, but not the space's (4): refused,
+    // and nothing else of the space is looked at or removed.
+    let fake = Fake::start(Script {
+        codes: vec![4, 0],
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let err = trees::remove_space(
+        &m,
+        space(),
+        10001,
+        &["r1".to_owned()],
+        &["i1".to_owned()],
+        LIMIT,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, MaintError::NotOwned { tree, uid: 10001 } if tree == Path::new(&spaces)),
+        "{err}"
+    );
+    assert!(
+        err.to_string().contains("neither removed nor taken"),
+        "{err}"
+    );
+    assert_eq!(words(&fake), [("owns".to_owned(), spaces.clone())]);
+    // [review P8] The check itself failed (1): a failure, not "another
+    // id's", and nothing is removed either.
+    let fake = Fake::start(Script {
+        codes: vec![1, 0],
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let err = trees::remove_space(&m, space(), 10001, &[], &[], LIMIT)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MaintError::Failed {
+                op: "owns",
+                status: 1,
+                ..
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(fake.creates().len(), 1);
+    // A run whose `output` is another id's (4 for the run's one check):
+    // nothing of that run is removed; the space's own trees still are.
+    let fake = Fake::start(Script {
+        codes: vec![0, 4, 0],
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let err = trees::remove_space(&m, space(), 10001, &["r1".to_owned()], &[], LIMIT)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, MaintError::NotOwned { tree, .. } if tree == Path::new(&data("runs/r1"))),
+        "{err}"
+    );
+    let removed: Vec<_> = words(&fake)
+        .into_iter()
+        .filter(|(word, _)| word == "remove")
+        .map(|(_, name)| name)
+        .collect();
+    assert_eq!(removed, [name.clone(), name.clone()]);
+    // A runtime directory with an entry of another id (4): refused and
+    // left; the rest still goes.
+    let fake = Fake::start(Script {
+        codes: vec![0, 4, 0],
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let err = trees::remove_space(&m, space(), 10001, &[], &["i1".to_owned()], LIMIT)
+        .await
+        .unwrap_err();
+    let dir = format!("{RUN_ROOT}/i/i1");
+    assert!(
+        matches!(&err, MaintError::NotOwned { tree, uid: 10001 } if tree == Path::new(&dir)),
+        "{err}"
+    );
+    assert_eq!(
+        words(&fake)[1..],
+        [
+            ("clear".to_owned(), dir.clone()),
+            ("owns".to_owned(), data(&format!("bundles/{name}"))),
+            ("remove".to_owned(), name.clone()),
+            ("remove".to_owned(), name.clone()),
+        ]
+    );
+    // Nothing there (3): covered, and nothing removed.
+    let fake = Fake::start(Script {
+        codes: vec![3],
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let covered = trees::remove_space(&m, space(), 10001, &["r1".to_owned()], &[], LIMIT)
+        .await
+        .unwrap();
+    assert_eq!(
+        covered,
+        trees::SpaceRemoved {
+            runs: vec!["r1".to_owned()],
+            run_dirs: Vec::new(),
+            data: true,
+            bundles: true,
+        }
+    );
+    assert!(words(&fake).iter().all(|(word, _)| word == "owns"));
+    assert_eq!(fake.creates().len(), 3);
+    // A name that is not one, or the id 0: refused before anything runs.
+    let fake = Fake::start(Script::default());
+    let m = maint(&fake, &layout);
+    for (uid, runs, dirs) in [
+        (10001, vec!["../r".to_owned()], vec![]),
+        (10001, vec!["r1".to_owned()], vec!["a/b".to_owned()]),
+        (0, vec![], vec![]),
+    ] {
+        let err = trees::remove_space(&m, space(), uid, &runs, &dirs, LIMIT)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MaintError::Plan(_)), "{err}");
+    }
+    assert!(fake.creates().is_empty());
+}
+
+/// [C127(7); review P11] `remove_space`'s limit is the whole call's: a
+/// container that does not end in time uses it up, and what is left is not
+/// tried; the call says so. Mutation caught: each container waiting the
+/// whole `limit` (the call then takes several times it, and ends with the
+/// container's own timeout).
+#[tokio::test]
+async fn remove_space_ends_within_its_limit() {
+    let layout = layout();
+    let fake = Fake::start(Script {
+        wait_hangs: true,
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let limit = Duration::from_secs(2);
+    let began = Instant::now();
+    let runs: Vec<String> = (0..5).map(|n| format!("r{n}")).collect();
+    let err = trees::remove_space(&m, space(), 10001, &runs, &[], limit)
+        .await
+        .unwrap_err();
+    // The first check's wait uses up the whole limit; nothing more is
+    // made, and the call ends soon after its limit (the delete of the
+    // container that timed out included).
+    assert!(began.elapsed() < limit + LIMIT, "{:?}", began.elapsed());
+    assert!(matches!(err, MaintError::TimedOut { .. }), "{err}");
+    assert_eq!(fake.creates().len(), 1);
+    // With no time left, nothing is made: out of time, to be tried again.
+    let fake = Fake::start(Script::default());
+    let m = maint(&fake, &layout);
+    let err = trees::remove_space(&m, space(), 10001, &runs, &[], Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MaintError::OutOfTime { .. }), "{err}");
+    assert!(err.to_string().contains("may be tried again"), "{err}");
+    assert!(fake.creates().is_empty());
 }
 
 #[tokio::test]
@@ -1037,8 +1430,10 @@ async fn at_start_left_over_containers_and_operation_directories_are_removed() {
     });
     let layout = layout();
     let m = maint(&fake, &layout);
-    // A stopped Hub left an operation directory with its archive.
-    let left = OpDir::make(m.transfer()).unwrap();
+    // A stopped Hub left an operation directory with its archive (made
+    // through that Hub's own handle: not one of this process's).
+    let stopped = Transfer::open(&layout.trees, me()).unwrap();
+    let left = OpDir::make(&stopped).unwrap();
     std::fs::write(left.host_path().join(ARCHIVE), b"left").unwrap();
     std::mem::forget(left);
     // The runtime user planted entries; they are not the Hub's, and are
@@ -1116,7 +1511,7 @@ async fn a_maintenance_container_that_differs_is_deleted_before_it_starts() {
         });
         let layout = layout();
         let m = maint(&fake, &layout);
-        let err = trees::remove_space(&m, space(), &[], &[], LIMIT)
+        let err = trees::remove_space(&m, space(), 10001, &[], &[], LIMIT)
             .await
             .unwrap_err();
         match &err {
@@ -1126,12 +1521,13 @@ async fn a_maintenance_container_that_differs_is_deleted_before_it_starts() {
             }
             other => panic!("{what}: {other}"),
         }
-        // Made, compared, deleted; never started.
+        // Made, initialised, compared, deleted; never started.
         let calls = fake.calls();
         assert_eq!(
-            &calls[..3],
+            &calls[..4],
             [
                 "POST /containers/create",
+                "POST /containers/{id}/init",
                 "GET /containers/{id}/json",
                 "DELETE /containers/{id}",
             ]
@@ -1143,6 +1539,37 @@ async fn a_maintenance_container_that_differs_is_deleted_before_it_starts() {
 
 // ---------------------------------------------------------------------
 // [C120(2); third review M2, M11] What is left is bounded
+
+/// [C123(1)] An `init` the runtime refused: the container is deleted, never
+/// inspected or started, and nothing is left; when its delete fails too,
+/// it is left but never ran (as after a refused start).
+#[tokio::test]
+async fn a_refused_init_is_deleted_and_never_started() {
+    let layout = layout();
+    let fake = Fake::start(Script {
+        init_refused: Some(500),
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let err = trees::empty_run_dir(&m, "i1").await.unwrap_err();
+    assert!(matches!(err, MaintError::Api(_)), "{err}");
+    assert_eq!(
+        fake.calls(),
+        [
+            "POST /containers/create",
+            "POST /containers/{id}/init",
+            "DELETE /containers/{id}",
+        ]
+    );
+    assert_eq!((m.left_over(), fake.alive()), (0, 0));
+    fake.deletes_fail(true);
+    let err = trees::empty_run_dir(&m, "i1").await.unwrap_err();
+    assert!(
+        matches!(err, MaintError::LeftOver { may_run: false, .. }),
+        "{err}"
+    );
+    assert_eq!(m.left_over(), 1);
+}
 
 #[tokio::test]
 async fn a_refused_start_is_deleted_and_a_lost_create_is_counted() {
@@ -1223,26 +1650,119 @@ async fn a_container_that_may_still_run_keeps_its_tree_busy() {
     assert!(err.to_string().contains("did not end within 1 s"), "{err}");
     assert_eq!(m.left_over(), 1);
     let made = fake.creates().len();
-    // Its tree is busy, and every tree inside it; nothing is made.
+    // What it acts on is busy: another removal of it, and a look at it or
+    // at a name inside it; nothing is made.
+    let r1 = data("runs/r1");
     for busy in [
-        trees::remove_run(&m, "r2", short).await,
-        trees::prepare_run(&m, "r3", 10001).await.map(|_| ()),
+        trees::remove_run(&m, "r1", short).await,
+        trees::prepare_run(&m, "r1", 10001).await.map(|_| ()),
     ] {
         let err = busy.unwrap_err();
         assert!(err.is_busy(), "{err}");
         assert!(err.to_string().contains("may still run"), "{err}");
+        assert!(err.to_string().contains(&r1), "{err}");
+    }
+    // [C127(5); review P7] An operation that walks a tree above it waits,
+    // and its answer names only its own tree, never the other container's
+    // (which may be another space's).
+    let err = m
+        .run(
+            &maint::MaintOp::Remove {
+                name: "runs".into(),
+            },
+            &Tree::Category(Category::Data),
+            None,
+            short,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.is_busy(), "{err}");
+    assert!(err.to_string().contains(&data("runs")), "{err}");
+    assert!(!err.to_string().contains("r1"), "{err}");
+    match &err {
+        MaintError::Busy { detail, .. } => assert!(detail.contains(&r1), "{detail}"),
+        other => panic!("{other}"),
     }
     assert_eq!(fake.creates().len(), made, "nothing was made while busy");
-    // Another tree is not.
-    let other = trees::empty_run_dir(&m, "i1").await.unwrap_err();
-    assert!(!other.is_busy(), "{other}");
+    // Another name beside it is not busy: neither a look at it nor a
+    // removal of it waits (the fake then hangs as before).
+    for other in [
+        trees::remove_run(&m, "r2", short).await,
+        trees::empty_run_dir(&m, "i1").await,
+    ] {
+        let err = other.unwrap_err();
+        assert!(!err.is_busy(), "{err}");
+    }
     // Once housekeeping removed them, the tree is free again.
     fake.deletes_fail(false);
     trees::housekeeping(&m).await.unwrap();
     assert_eq!(m.left_over(), 0);
     let fake2 = Fake::start(Script::default());
     let m2 = maint(&fake2, &layout);
-    trees::remove_run(&m2, "r2", short).await.unwrap();
+    trees::remove_run(&m2, "r1", short).await.unwrap();
+}
+
+/// [C127(5); reviews P5, P7] A container left that may still run keeps
+/// busy only what it acts on: one beneath a space's name never stops the
+/// categories at the Hub's start, nor another space's preparation or
+/// removal. Mutation caught: `admit` taking every overlap as busy (the
+/// start then fails, and the other space waits).
+#[tokio::test]
+async fn a_leftover_beneath_one_name_stops_no_other() {
+    let layout = layout();
+    let other: SpaceId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+    let mine = data(&format!("spaces/{}", space()));
+    // A stopped Hub left one that may run, removing in the space's
+    // directory (its command names what it acts on).
+    let mut left = listed(1, "running", &[data("spaces")]);
+    left["Command"] = json!(["maint", "remove", mine, "x"]);
+    let fake = Fake::start(Script {
+        listed: vec![left],
+        listed_undeletable: true,
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let started = trees::start(&m).await.unwrap();
+    assert_eq!(started.categories, None);
+    assert_eq!(m.left_over(), 1);
+    // The other space's preparation and removal go on.
+    trees::prepare_space(&m, other, 10002).await.unwrap();
+    trees::remove_space(&m, other, 10002, &[], &[], LIMIT)
+        .await
+        .unwrap();
+    // This space's: a look at its directory goes on (nothing beneath
+    // another name waits), its removal waits.
+    trees::prepare_space(&m, space(), 10001).await.unwrap();
+    let err = trees::remove_space(&m, space(), 10001, &[], &[], LIMIT)
+        .await
+        .unwrap_err();
+    assert!(err.is_busy(), "{err}");
+    // One that may run and whose command names nothing it acts on keeps
+    // the trees it mounts busy: here `data`, which stops the categories at
+    // the start. The start says so and goes on; housekeeping makes them
+    // once the leftover is gone.
+    let mut left = listed(2, "running", &[format!("{DATA_ROOT}/data")]);
+    left["Command"] = json!(["maint", "something"]);
+    let fake = Fake::start(Script {
+        listed: vec![left],
+        ..Script::default()
+    });
+    fake.deletes_fail(true);
+    let m = maint(&fake, &layout);
+    let started = trees::start(&m).await.unwrap();
+    let why = started.categories.expect("the categories were busy");
+    assert!(why.contains("busy"), "{why}");
+    assert!(!why.contains("something"), "{why}");
+    assert!(fake.creates().is_empty());
+    let done = trees::housekeeping(&m).await.unwrap();
+    assert!(done.categories.is_some(), "still busy");
+    // Once housekeeping can remove it, it makes the categories, once.
+    fake.deletes_fail(false);
+    let done = trees::housekeeping(&m).await.unwrap();
+    assert_eq!(done.categories, None);
+    assert_eq!(fake.creates().len(), 4);
+    trees::housekeeping(&m).await.unwrap();
+    assert_eq!(fake.creates().len(), 4, "made once");
 }
 
 #[tokio::test]
@@ -1275,6 +1795,210 @@ async fn above_the_bound_of_leftovers_nothing_is_made() {
     trees::empty_run_dir(&m, "other").await.unwrap();
 }
 
+/// A maintenance container of this Hub's, as `list` gives it.
+fn listed(n: usize, state: &str, mounts: &[String]) -> Value {
+    json!({
+        "Id": container_id(2000 + n),
+        "Names": [format!("openseat-maint-l{n}")],
+        "Labels": {"openseat.hub": HUB, "openseat.role": "maint"},
+        "State": state,
+        "Mounts": mounts,
+    })
+}
+
+/// [C122(5); review N1] A leftover the housekeeping cannot delete is
+/// counted, also when another Hub process left it (a restart), and keeps
+/// the trees it mounts busy while its state says it may run. Mutation
+/// caught: `remove_left_over` not counting what it keeps (nothing is then
+/// counted or busy), or `may_run` taking every state as ended.
+#[tokio::test]
+async fn a_left_over_that_cannot_be_deleted_is_counted_across_a_restart() {
+    let layout = layout();
+    let x = |id: &str| format!("{RUN_ROOT}/i/{id}");
+    let fake = Fake::start(Script {
+        listed: vec![
+            listed(1, "running", &[SHIM_PATH.to_owned(), x("x1")]),
+            listed(2, "exited", &[x("x2")]),
+        ],
+        listed_undeletable: true,
+        ..Script::default()
+    });
+    // A new `Maint`: this process knows of neither.
+    let m = maint(&fake, &layout);
+    let started = trees::start(&m).await.unwrap();
+    assert!(started.containers.removed.is_empty());
+    assert_eq!(started.containers.kept.len(), 2);
+    assert_eq!(m.left_over(), 2);
+    let err = trees::empty_run_dir(&m, "x1").await.unwrap_err();
+    assert!(err.is_busy(), "{err}");
+    assert!(err.to_string().contains("may still run"), "{err}");
+    trees::empty_run_dir(&m, "x2").await.unwrap();
+    // Still counted at the next housekeeping, which cannot delete them
+    // either.
+    let done = trees::housekeeping(&m).await.unwrap();
+    assert_eq!(done.containers.kept.len(), 2);
+    assert_eq!(m.left_over(), 2);
+    // One that may run and names no mount of the kind's: every tree is
+    // busy.
+    let fake = Fake::start(Script {
+        listed: vec![listed(3, "running", &[])],
+        listed_undeletable: true,
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    m.remove_left_over().await.unwrap();
+    for busy in [
+        trees::empty_run_dir(&m, "x3").await,
+        trees::prepare_space(&m, space(), 10001).await.map(|_| ()),
+    ] {
+        let err = busy.unwrap_err();
+        assert!(err.is_busy(), "{err}");
+    }
+    assert!(fake.creates().is_empty());
+}
+
+/// [C122(5); review N2] An operation whose future is dropped after its
+/// create counts its container: once made, as one that may run, its tree
+/// busy until the housekeeping removed it; while its create is under way,
+/// as one that cannot have run. The operation directory a dropped crossing
+/// kept is reported. Mutation caught: `Running`'s drop only taking the name
+/// out of those under way (nothing is then counted or busy), or `OpDir`'s
+/// drop not keeping the name (`dropped` is then empty).
+#[tokio::test]
+async fn an_operation_dropped_after_its_create_counts_its_container() {
+    let layout = layout();
+    let hub = tempfile::tempdir().unwrap();
+    let from = hub.path().join("bundle");
+    std::fs::create_dir(&from).unwrap();
+    std::fs::write(from.join("f"), b"x").unwrap();
+    let fake = Fake::start(Script {
+        wait_hangs: true,
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let bundle = Tree::Bundle(space(), "b1".into());
+    let mut crossing = Box::pin(m.cross_in(&from, &bundle, (0, 0), LIMITS, LIMIT));
+    let waited = async {
+        while !fake.calls().iter().any(|c| c.ends_with("/wait")) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut crossing => panic!("the crossing ended"),
+        () = waited => {}
+    }
+    assert_eq!(m.under_way(), 1);
+    let op = op_dirs(&layout.trees);
+    assert_eq!(op.len(), 1);
+    // What the container wrote there, which the drop does not remove.
+    std::fs::write(layout.trees.transfer.join(&op[0]).join("written"), b"x").unwrap();
+    drop(crossing);
+    assert_eq!(m.under_way(), 0);
+    assert_eq!(m.left_over(), 1);
+    assert_eq!(m.transfer().kept(), 1);
+    // The bundle it unpacks into is busy for another crossing into it.
+    let err = m
+        .cross_in(&from, &bundle, (0, 0), LIMITS, LIMIT)
+        .await
+        .unwrap_err();
+    assert!(err.is_busy(), "{err}");
+    assert!(err.to_string().contains("may still run"), "{err}");
+    // The housekeeping removes the container and the directory, and says
+    // which directory the dropped operation kept.
+    let done = trees::housekeeping(&m).await.unwrap();
+    assert_eq!(done.containers.removed.len(), 1);
+    assert_eq!(done.dropped, op);
+    assert_eq!(done.op_dirs.unwrap().removed, 1);
+    assert_eq!((m.left_over(), m.transfer().kept()), (0, 0));
+    assert!(op_dirs(&layout.trees).is_empty());
+    assert!(trees::housekeeping(&m).await.unwrap().dropped.is_empty());
+    // Dropped while its create is under way.
+    let fake = Fake::start(Script {
+        create_hangs: true,
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let mut removing = Box::pin(trees::remove_run(&m, "r1", LIMIT));
+    let sent = async {
+        while fake.creates().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut removing => panic!("the removal ended"),
+        () = sent => {}
+    }
+    drop(removing);
+    assert_eq!((m.under_way(), m.left_over()), (0, 1));
+    // [review P10] Not busy: it was never started. The same removal is
+    // admitted and sends its create (dropped again once it is sent).
+    let mut again = Box::pin(trees::remove_run(&m, "r1", LIMIT));
+    let sent = async {
+        while fake.creates().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        ended = &mut again => panic!("the removal ended: {ended:?}"),
+        () = sent => {}
+    }
+    drop(again);
+    assert_eq!((m.under_way(), m.left_over()), (0, 2));
+    let done = trees::housekeeping(&m).await.unwrap();
+    assert_eq!(done.containers.removed.len(), 2);
+    assert_eq!(m.left_over(), 0);
+}
+
+/// [C122(5); review N8] Operations under way count against the bound of
+/// eight with those left: each may be left. Mutation caught: `admit`
+/// counting only what is left (the ninth is then made).
+#[tokio::test]
+async fn operations_under_way_count_against_the_bound() {
+    // Eight left at most, inside the reserve of containers per entry; the
+    // rest of the reserve is for probes and self-tests (4.3-D, 4.3-F).
+    assert_eq!(maint::CONTAINER_RESERVE, 32);
+    assert_eq!(
+        MAX_LEFT_OVER + maint::OTHER_RESERVE,
+        maint::CONTAINER_RESERVE
+    );
+    let layout = layout();
+    let fake = Fake::start(Script {
+        wait_hangs: true,
+        ..Script::default()
+    });
+    let m = Arc::new(maint(&fake, &layout));
+    let short = Duration::from_secs(2);
+    let tasks: Vec<_> = (0..MAX_LEFT_OVER)
+        .map(|n| {
+            let m = m.clone();
+            tokio::spawn(async move { trees::remove_run(&m, &format!("r{n}"), short).await })
+        })
+        .collect();
+    while fake.calls().iter().filter(|c| c.ends_with("/wait")).count() < MAX_LEFT_OVER {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(m.under_way(), MAX_LEFT_OVER);
+    let err = trees::remove_run(&m, "other", short).await.unwrap_err();
+    assert!(err.is_busy(), "{err}");
+    assert!(
+        err.to_string()
+            .contains(&format!("{MAX_LEFT_OVER} are under way")),
+        "{err}"
+    );
+    assert_eq!(
+        fake.creates().len(),
+        MAX_LEFT_OVER,
+        "the ninth was not made"
+    );
+    for task in tasks {
+        let err = task.await.unwrap().unwrap_err();
+        assert!(matches!(err, MaintError::TimedOut { .. }), "{err}");
+    }
+    assert_eq!((m.under_way(), m.left_over()), (0, 0));
+    let err = trees::remove_run(&m, "other", short).await.unwrap_err();
+    assert!(!err.is_busy(), "{err}");
+}
+
 // ---------------------------------------------------------------------
 // [C120(3), C120(6); third review M3, M8] The Hub's removal always ends
 
@@ -1290,6 +2014,7 @@ async fn a_crossing_whose_operation_directory_keeps_filling_ends_and_says_so() {
     let fake = Fake::start(Script {
         codes: vec![1],
         fill_op_dir: Some(layout.trees.transfer.clone()),
+        transfer: Some(layout.trees.transfer.clone()),
         ..Script::default()
     });
     let m = maint(&fake, &layout);
@@ -1304,6 +2029,8 @@ async fn a_crossing_whose_operation_directory_keeps_filling_ends_and_says_so() {
         )
         .await
         .unwrap_err();
+    // The writers stop at once: what follows does not race them.
+    fake.stop_writers();
     assert!(
         started.elapsed() < transfer::REMOVE_TIME + Duration::from_secs(10),
         "the removal was bounded"
@@ -1317,7 +2044,8 @@ async fn a_crossing_whose_operation_directory_keeps_filling_ends_and_says_so() {
                 ),
                 "{err}"
             );
-            assert!(why.contains("kept"), "{err}");
+            // Ended by its bound, not by any other failure (review N9).
+            assert!(why.contains("given up at its bound"), "{err}");
         }
         other => panic!("{other}"),
     }
@@ -1330,14 +2058,88 @@ async fn a_crossing_whose_operation_directory_keeps_filling_ends_and_says_so() {
         .unwrap()
         .mode();
     assert_eq!(mode & 0o777, 0o700);
-    // Once the writer stops, housekeeping removes it.
-    fake.stop_writers();
+    // With the writers stopped, housekeeping removes it: the Hub itself,
+    // or, when what they wrote is more than its bound, maintenance.
     std::thread::sleep(Duration::from_millis(100));
     let done = trees::housekeeping(&m).await.unwrap();
-    let cleaned = done.op_dirs.expect("a directory was kept");
-    assert_eq!((cleaned.removed, cleaned.kept), (1, 0));
+    let cleaned = done.op_dirs.clone().expect("a directory was kept");
+    let handed: Vec<_> = done
+        .by_maintenance
+        .iter()
+        .filter(|(_, why)| why.is_none())
+        .collect();
+    assert_eq!(cleaned.removed + handed.len() as u64, 1, "{done:?}");
     assert_eq!(m.transfer().kept(), 0);
     assert!(op_dirs(&layout.trees).is_empty());
+}
+
+/// [C122(6); review N5, N6] An operation directory the Hub cannot empty
+/// within its bound (here more directories than [`transfer::REMOVE_DIRS`],
+/// per operation; on a real host also a subdirectory the runtime user
+/// made 0700) is kept, and the housekeeping hands it to a maintenance
+/// container that mounts only that directory and clears it, after opening
+/// it to the runtime's group again; the Hub then removes it. Mutation
+/// caught: the housekeeping without the hand-over (the directory then stays
+/// kept for ever), or the hand-over without reopening it (the fake sees
+/// mode 0700).
+#[tokio::test]
+async fn an_operation_directory_the_hub_cannot_empty_is_handed_to_maintenance() {
+    let layout = layout();
+    let hub = tempfile::tempdir().unwrap();
+    let from = hub.path().join("bundle");
+    std::fs::create_dir(&from).unwrap();
+    std::fs::write(from.join("f"), b"x").unwrap();
+    let fake = Fake::start(Script {
+        transfer: Some(layout.trees.transfer.clone()),
+        plant_dirs: 2 * usize::try_from(transfer::REMOVE_DIRS).unwrap() + 16,
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let err = m
+        .cross_in(
+            &from,
+            &Tree::Bundle(space(), "b1".into()),
+            (0, 0),
+            LIMITS,
+            LIMIT,
+        )
+        .await
+        .unwrap_err();
+    match &err {
+        MaintError::OpDirKept {
+            after: None, why, ..
+        } => assert!(why.contains("given up at its bound"), "{err}"),
+        other => panic!("{other}"),
+    }
+    assert_eq!(m.transfer().kept(), 1);
+    let left = op_dirs(&layout.trees);
+    assert_eq!(left.len(), 1);
+    // The Hub's own clean gives up again; maintenance takes it.
+    let done = trees::housekeeping(&m).await.unwrap();
+    let cleaned = done.op_dirs.unwrap();
+    assert_eq!((cleaned.removed, cleaned.kept), (0, 1));
+    assert_eq!(done.by_maintenance, [(left[0].clone(), None)]);
+    let at = format!("{DATA_ROOT}/transfer/{}", left[0]);
+    let bodies = fake.creates();
+    assert_eq!(bodies.len(), 2);
+    assert_maint_body(&bodies[1], &[bind(&at, true)], &["maint", "clear", &at]);
+    let cleared = fake.world.lock().unwrap().cleared.clone();
+    assert_eq!(cleared.len(), 1);
+    assert_eq!(cleared[0].0, left[0]);
+    assert_eq!(cleared[0].1 & 0o777, OP_MODE);
+    assert_eq!(m.transfer().kept(), 0);
+    assert!(op_dirs(&layout.trees).is_empty());
+    // Only an operation directory's name is handed over.
+    for bad in ["op-../x", "x", &format!("{OP_PREFIX}{}", "g".repeat(32))] {
+        assert!(matches!(
+            m.plan(
+                &openseat_exec::podman::maint::MaintOp::Clear,
+                &Tree::OpDir(bad.to_owned()),
+                None
+            ),
+            Err(MaintError::Plan(_))
+        ));
+    }
 }
 
 #[test]
@@ -1347,7 +2149,9 @@ fn clean_counts_what_is_not_the_hubs_and_keeps_no_name_of_it() {
     for n in 0..5000 {
         std::fs::write(layout.trees.transfer.join(format!("planted-{n}")), b"").unwrap();
     }
-    let left = OpDir::make(&transfer).unwrap();
+    // Left by a stopped Hub: made through its own handle.
+    let stopped = Transfer::open(&layout.trees, me()).unwrap();
+    let left = OpDir::make(&stopped).unwrap();
     std::mem::forget(left);
     let cleaned = transfer.clean().unwrap();
     assert_eq!(cleaned.removed, 1);
@@ -1882,4 +2686,251 @@ fn categories_are_mounted_by_maintenance_only() {
             assert!(!spec::masks_roots(role));
         }
     }
+}
+
+// ---------------------------------------------------------------------
+// [C127(1), C127(4), C127(9); third review P1, P4, P10, P13] Housekeeping
+// beside operations under way
+
+/// [C127(1); review P1] A housekeeping that overlaps an operation keeps
+/// what that operation records meanwhile: here the operation's wait does
+/// not answer and its delete fails while the housekeeping is between its
+/// list and its count (deleting a slow listed container). The leftover
+/// stays counted and its tree busy. Mutation caught: the pass dropping
+/// every entry it did not keep itself (the leftover is then forgotten and
+/// its tree free).
+#[tokio::test]
+async fn a_housekeeping_overlapping_an_operation_keeps_its_leftover() {
+    let layout = layout();
+    let fake = Fake::start(Script {
+        wait_hangs: true,
+        listed: vec![listed(1, "exited", &[])],
+        listed_slow_delete: Some(Duration::from_secs(3)),
+        ..Script::default()
+    });
+    let m = Arc::new(maint(&fake, &layout));
+    let short = Duration::from_secs(1);
+    let op = {
+        let m = m.clone();
+        tokio::spawn(async move { trees::remove_run(&m, "r1", short).await })
+    };
+    while !fake.calls().iter().any(|c| c.ends_with("/wait")) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // From now on deletes fail: the operation's container is left.
+    fake.deletes_fail(true);
+    let housekeeping = {
+        let m = m.clone();
+        tokio::spawn(async move { trees::housekeeping(&m).await })
+    };
+    let err = op.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, MaintError::LeftOver { may_run: true, .. }),
+        "{err}"
+    );
+    let done = housekeeping.await.unwrap().unwrap();
+    // The operation's container was listed while under way and skipped.
+    assert!(done.containers.removed.is_empty(), "{done:?}");
+    assert_eq!(done.containers.kept.len(), 1, "{done:?}");
+    assert_eq!(m.left_over(), 2);
+    let err = trees::remove_run(&m, "r1", short).await.unwrap_err();
+    assert!(err.is_busy(), "{err}");
+}
+
+/// [C127(4); review P4] A housekeeping during a crossing leaves the
+/// crossing's operation directory and its archive; the directory a
+/// dropped operation kept is removed. Mutation caught: `clean` without
+/// the skip (the crossing's directory is then removed under it).
+#[tokio::test]
+async fn a_housekeeping_during_a_crossing_leaves_its_directory() {
+    let layout = layout();
+    let hub = tempfile::tempdir().unwrap();
+    let from = hub.path().join("bundle");
+    std::fs::create_dir(&from).unwrap();
+    std::fs::write(from.join("f"), b"x").unwrap();
+    let fake = Fake::start(Script {
+        wait_hangs: true,
+        ..Script::default()
+    });
+    let m = Arc::new(maint(&fake, &layout));
+    // A directory a dropped operation kept: something to clean.
+    let kept = OpDir::make(m.transfer()).unwrap();
+    std::fs::write(kept.host_path().join("written"), b"x").unwrap();
+    let kept_name = kept.name().to_owned();
+    drop(kept);
+    assert_eq!(m.transfer().kept(), 1);
+    let crossing = {
+        let m = m.clone();
+        let from = from.clone();
+        tokio::spawn(async move {
+            m.cross_in(
+                &from,
+                &Tree::Bundle(space(), "b1".into()),
+                (0, 0),
+                LIMITS,
+                Duration::from_secs(2),
+            )
+            .await
+        })
+    };
+    while !fake.calls().iter().any(|c| c.ends_with("/wait")) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let live: Vec<String> = op_dirs(&layout.trees)
+        .into_iter()
+        .filter(|n| *n != kept_name)
+        .collect();
+    assert_eq!(live.len(), 1);
+    let done = trees::housekeeping(&m).await.unwrap();
+    let cleaned = done.op_dirs.unwrap();
+    assert_eq!((cleaned.removed, cleaned.kept, cleaned.live), (1, 0, 1));
+    assert_eq!(
+        op_dirs(&layout.trees),
+        live,
+        "the crossing's is still there"
+    );
+    assert!(layout.trees.transfer.join(&live[0]).join(ARCHIVE).exists());
+    assert_eq!(m.transfer().kept(), 0);
+    // The crossing ends (its wait timed out) and removes its own.
+    let err = crossing.await.unwrap().unwrap_err();
+    assert!(matches!(err, MaintError::TimedOut { .. }), "{err}");
+    assert!(op_dirs(&layout.trees).is_empty());
+}
+
+/// [C127(4)] What operations count while a clean runs stays counted: the
+/// clean changes the count by what it found, never overwrites it. Here a
+/// directory the clean cannot empty within its bound (the runtime user
+/// keeps writing into it) holds it, and meanwhile a dropped operation keeps
+/// one more. Mutation caught: `clean` storing what it found (the count is
+/// then 1, and the dropped operation's directory is not counted).
+#[test]
+fn a_clean_keeps_what_was_counted_while_it_ran() {
+    let layout = layout();
+    let transfer = Transfer::open(&layout.trees, me()).unwrap();
+    // Left by a stopped Hub, and kept filling by the runtime user.
+    let stopped = Transfer::open(&layout.trees, me()).unwrap();
+    let left = OpDir::make(&stopped).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let written = Arc::new(AtomicU64::new(0));
+    let mut writers = Vec::new();
+    for writer in 0..4 {
+        let fd = rustix::fs::open(
+            left.host_path(),
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        let (stop, written) = (stop.clone(), written.clone());
+        writers.push(std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                n += 1;
+                let name = format!("w{writer}-{n}");
+                if rustix::fs::openat(
+                    &fd,
+                    name.as_str(),
+                    rustix::fs::OFlags::CREATE | rustix::fs::OFlags::WRONLY,
+                    rustix::fs::Mode::from_bits_truncate(0o644),
+                )
+                .is_ok()
+                {
+                    written.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+    std::mem::forget(left);
+    while written.load(Ordering::Relaxed) < 20_000 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // This process counted one before the clean began.
+    let before = OpDir::make(&transfer).unwrap();
+    std::fs::write(before.host_path().join("written"), b"x").unwrap();
+    drop(before);
+    assert_eq!(transfer.kept(), 1);
+    let cleaner = transfer.try_clone().unwrap();
+    let cleaning = std::thread::spawn(move || cleaner.clean());
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!cleaning.is_finished(), "the clean is still at its bound");
+    // Meanwhile a dropped operation keeps one more.
+    let during = OpDir::make(&transfer).unwrap();
+    std::fs::write(during.host_path().join("written"), b"x").unwrap();
+    drop(during);
+    let cleaned = cleaning.join().unwrap().unwrap();
+    stop.store(true, Ordering::Relaxed);
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    assert_eq!(cleaned.kept, 1, "{cleaned:?}");
+    // Counted before, kept by the clean, counted during it: what the clean
+    // found replaces the first, the last stays.
+    assert_eq!(transfer.kept(), 2);
+    assert!(transfer.kept() >= op_dirs(&layout.trees).len() as u64);
+}
+
+/// [C127(1); review P13] A create that had no answer and that the runtime
+/// has not made (yet) stays counted until a list made once the create's
+/// time limit has passed still does not show it. Mutation caught: the pass
+/// dropping every entry the list does not show (the create is then not
+/// counted at once, and a ninth container can be made).
+#[tokio::test]
+async fn a_lost_create_stays_counted_until_its_time_limit_has_passed() {
+    let layout = layout();
+    let fake = Fake::start(Script {
+        create_lost_unmade: true,
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let err = trees::empty_run_dir(&m, "i1").await.unwrap_err();
+    assert!(
+        matches!(err, MaintError::LeftOver { may_run: false, .. }),
+        "{err}"
+    );
+    assert_eq!(m.left_over(), 1);
+    // Not listed, but the runtime may still make it.
+    trees::housekeeping(&m).await.unwrap();
+    assert_eq!(m.left_over(), 1);
+    // Not busy: it never ran.
+    assert!(!trees::empty_run_dir(&m, "i1").await.unwrap_err().is_busy());
+    // Once the create's time limit has passed, a list that still does not
+    // show them ends their count.
+    tokio::time::pause();
+    tokio::time::advance(api::CREATE_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    trees::housekeeping(&m).await.unwrap();
+    assert_eq!(m.left_over(), 0);
+}
+
+/// [C127(9); review P10] `to_hub` empties `into` after a refusal also when
+/// what was unpacked holds more directories than one removal's default
+/// bound: its own bound follows the archive's count of entries. Mutation
+/// caught: a fixed bound of [`transfer::REMOVE_DIRS`] (the directory is
+/// then left full, and the error says so).
+#[test]
+fn a_refused_archive_with_many_directories_leaves_its_directory_empty() {
+    let layout = layout();
+    let transfer = Transfer::open(&layout.trees, me()).unwrap();
+    let hub = tempfile::tempdir().unwrap();
+    let into = hub.path().join("into");
+    std::fs::create_dir(&into).unwrap();
+    let many = 5000;
+    assert!(many > transfer::REMOVE_DIRS);
+    let mut entries: Vec<Vec<u8>> = (0..many)
+        .map(|n| entry(&format!("d{n}/"), b'5', 0o500, b"", ""))
+        .collect();
+    entries.push(entry("p", b'6', 0o644, b"", ""));
+    let op = OpDir::make(&transfer).unwrap();
+    planted(&op, &archive_of(&entries));
+    let limits = Limits {
+        max_bytes: 64 << 20,
+        max_entries: 10_000,
+        max_depth: 16,
+    };
+    let err = transfer::to_hub(&op, &into, limits).unwrap_err();
+    assert!(
+        matches!(&err, TransferError::Refused(r) if r.entry == "p"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_dir(&into).unwrap().count(), 0);
+    op.remove().unwrap();
 }

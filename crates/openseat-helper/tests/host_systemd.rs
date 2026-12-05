@@ -160,6 +160,9 @@ impl World {
             }
             None => PathBuf::from("/usr/lib/openseat/uv"),
         };
+        // The configuration refuses a range of one id; a test that wants
+        // one narrows the policy made from it.
+        let config_last = last_id.max(first_id + 1);
         let config_text = format!(
             "[server]\nhub_host = \"hub.example.com\"\ndata_dir = \"{}\"\nkeys_dir = \"{}\"\n\
              [content]\nmode = \"subdomain\"\ndomain = \"example-apps.com\"\n\
@@ -171,7 +174,7 @@ impl World {
              [tools]\nuv = \"{}\"\n",
             data.display(),
             dir.path().join("keys").display(),
-            last_id,
+            config_last,
             python.display(),
             uv_path.display(),
         );
@@ -180,7 +183,7 @@ impl World {
             "root:x:0:0::/root:/bin/sh\nopenseat:x:60001:60001::/:/usr/sbin/nologin\n",
             "root:x:0:\nopenseat:x:60001:\n",
         );
-        let policy = Policy::from_config(
+        let mut policy = Policy::from_config(
             &config,
             &run,
             &accounts,
@@ -194,6 +197,7 @@ impl World {
             },
         )
         .unwrap();
+        policy.uid_range = (first_id, last_id);
         let (log, records) = Log::memory();
         let bus = Bus::connect().expect("the system bus of a host with systemd");
         Self {
@@ -2566,6 +2570,55 @@ fn hostile_output_of_a_run_is_refused_and_nothing_outside_the_tree_changes() {
 
 // ---- Ids across a boot, and systemd's dynamic users (C121) ----
 
+/// What a test made on the host, removed when the test ends, also when
+/// it fails half way (C124(11)): units it started itself, unit files,
+/// spaces of the world's helper and accounts. Made after the world, so
+/// that it is dropped before it.
+struct Leftovers<'w> {
+    world: &'w World,
+    units: std::cell::RefCell<Vec<String>>,
+    unit_files: std::cell::RefCell<Vec<PathBuf>>,
+    spaces: std::cell::RefCell<Vec<SpaceId>>,
+    accounts: std::cell::RefCell<Vec<u32>>,
+}
+
+impl<'w> Leftovers<'w> {
+    fn new(world: &'w World) -> Self {
+        Self {
+            world,
+            units: Default::default(),
+            unit_files: Default::default(),
+            spaces: Default::default(),
+            accounts: Default::default(),
+        }
+    }
+}
+
+impl Drop for Leftovers<'_> {
+    fn drop(&mut self) {
+        for unit in self.units.borrow().iter() {
+            let _ = std::process::Command::new("systemctl")
+                .args(["stop", unit])
+                .status();
+        }
+        let files = self.unit_files.borrow();
+        for file in files.iter() {
+            let _ = std::fs::remove_file(file);
+        }
+        if !files.is_empty() {
+            let _ = std::process::Command::new("systemctl")
+                .arg("daemon-reload")
+                .status();
+        }
+        for space in self.spaces.borrow().iter() {
+            let _ = self.world.call(Operation::RemoveSpace { space_id: *space });
+        }
+        for id in self.accounts.borrow().iter() {
+            openseat_helper::users::remove_account(&self.world.helper.policy().userdb, *id);
+        }
+    }
+}
+
 /// The id systemd gives a dynamic user named `user`, in a unit of its own
 /// that is gone when this returns. systemd first tries an id made from the
 /// name, so the same name is given the same id while it is free.
@@ -2625,7 +2678,10 @@ fn systemd_never_gives_a_dynamic_user_an_id_the_helper_chose() {
         .expect("a name whose dynamic id is above 61700");
     // The helper's range is that one id: the helper must choose it.
     let world = World::with_range(chosen, chosen, None, Vec::new());
+    let made = Leftovers::new(&world);
     let space = SpaceId::new();
+    made.spaces.borrow_mut().push(space);
+    made.accounts.borrow_mut().push(chosen);
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         // systemd releases the id of a unit that has gone a moment later.
@@ -2662,6 +2718,11 @@ fn systemd_never_gives_a_dynamic_user_an_id_the_helper_chose() {
         assert_ne!(id, chosen, "systemd gave the helper's id to {other}");
     }
     world.done(Operation::RemoveSpace { space_id: space });
+    made.spaces.borrow_mut().clear();
+    assert!(
+        !getent_passwd(chosen).starts_with(&format!("openseat-u{chosen}:")),
+        "the account went with the space"
+    );
 }
 
 /// The packaged unit that writes the accounts early in the boot: systemd
@@ -2675,9 +2736,10 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
         return;
     }
     let world = World::new(61600, None, Vec::new());
-    let data = world.call(Operation::PrepareSpace {
-        space_id: SpaceId::new(),
-    });
+    let made = Leftovers::new(&world);
+    let space = SpaceId::new();
+    made.spaces.borrow_mut().push(space);
+    let data = world.call(Operation::PrepareSpace { space_id: space });
     let Outcome::Ok {
         reply: openseat_types::helper_protocol::Reply::Path { path },
     } = data
@@ -2685,6 +2747,7 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
         panic!("{data:?}")
     };
     let id = std::fs::metadata(&path).unwrap().uid();
+    made.accounts.borrow_mut().push(id);
     let userdb = Path::new("/run/userdb");
     let record = userdb.join(format!("openseat-u{id}.user"));
     assert!(record.exists());
@@ -2721,6 +2784,8 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
         .collect();
     let name = "openseat-ht-accounts.service";
     let file = Path::new("/run/systemd/system").join(name);
+    made.unit_files.borrow_mut().push(file.clone());
+    made.units.borrow_mut().push(name.to_owned());
     std::fs::write(&file, unit_text).unwrap();
     systemctl(&["daemon-reload"]);
     let started = std::process::Command::new("systemctl")
@@ -2763,6 +2828,7 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
     // A service with a dynamic user, with the default dependencies, is
     // ordered after sysinit.target.
     let dynamic = "openseat-ht-dynamic-order.service";
+    made.units.borrow_mut().push(dynamic.to_owned());
     let output = std::process::Command::new("systemd-run")
         .args([
             "--quiet",
@@ -2785,6 +2851,10 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
             .any(|u| u.trim_start_matches("After=") == "sysinit.target"),
         "{after}"
     );
+    // The space and the account it restored go, also when it passed.
+    world.done(Operation::RemoveSpace { space_id: space });
+    made.spaces.borrow_mut().clear();
+    assert!(!record.exists(), "the restored account went with the space");
 }
 
 /// No content reaches the kernel's keyrings: a run's `keyctl` fails with
@@ -2807,6 +2877,8 @@ fn a_run_cannot_reach_the_kernel_keyrings() {
         world.python.display()
     );
     let run = HostRun::new(&world, &script);
+    let made = Leftovers::new(&world);
+    made.spaces.borrow_mut().push(run.space);
     run.start(&world, Duration::from_secs(60));
     assert_eq!(run.ended(&world), SUCCESS, "{}", run.log(&world));
     let log = run.log(&world);

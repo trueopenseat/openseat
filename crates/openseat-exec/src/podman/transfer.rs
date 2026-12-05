@@ -79,11 +79,23 @@ pub const OP_MODE: u32 = 0o770;
 pub const ARCHIVE_MODE: u32 = 0o644;
 
 /// The most passes (of at most 4096 names each) the Hub's removal of one
-/// operation directory makes (C120(3)).
+/// operation directory makes over **each** directory in it (C120(3),
+/// C122(6)): counted per directory and per removal, never globally.
 pub const REMOVE_PASSES: u64 = 1024;
+
+/// The most directories the Hub's removal of one operation directory
+/// enters (C122(6)). An operation directory holds one archive; more is
+/// what the runtime user put there, and what the Hub gives up on is handed
+/// to maintenance by the housekeeping (`podman::trees::housekeeping`).
+pub const REMOVE_DIRS: u64 = 4096;
 
 /// The longest the Hub's removal of one operation directory goes on.
 pub const REMOVE_TIME: Duration = Duration::from_secs(10);
+
+/// The longest the Hub's emptying of its own directory after a refused
+/// archive goes on ([`to_hub`]); its passes and directories are counted
+/// from the archive's limits (C122(6), review N5).
+pub const UNPACKED_REMOVE_TIME: Duration = Duration::from_secs(300);
 
 /// The longest [`Transfer::clean`] goes on, removals included; past it,
 /// `transfer` cannot be cleaned and the kind's entry is unavailable.
@@ -227,12 +239,28 @@ fn open_beneath(dir: BorrowedFd<'_>, name: &str, flags: OFlags, mode: Mode) -> i
     }
 }
 
+/// The names of the live operation directories, shared by every handle.
+type Live = Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>;
+
+fn live_names(live: &Live) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<String>> {
+    live.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The kind's `transfer` directory, held open by the Hub.
 #[derive(Debug)]
 pub struct Transfer {
     dir: OwnedFd,
     /// Operation directories this Hub knows it left (C120(3)).
     kept: Arc<AtomicU64>,
+    /// The names of operation directories an [`OpDir`] dropped without
+    /// its removal had to keep, until [`Transfer::take_dropped`] says them
+    /// (C122(5)); at most [`KEPT_NAMES`].
+    dropped: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The names of the operation directories of operations under way in
+    /// this process ([`OpDir`]s not yet removed or dropped):
+    /// [`Transfer::clean`] skips them (C127(4)).
+    live: Live,
     path: PathBuf,
     /// Where the create bodies of maintenance name it: always the kind's
     /// `<DATA_ROOT>/transfer`, the only place their check admits.
@@ -257,6 +285,9 @@ pub struct Cleaned {
     pub kept: u64,
     /// The first [`KEPT_NAMES`] of those, each with why.
     pub kept_names: Vec<(String, String)>,
+    /// Operation directories of operations under way in this process,
+    /// skipped (C127(4)).
+    pub live: u64,
     /// Entries that are not the Hub's operation directories (another
     /// name, another kind, another owner): left as they are and counted,
     /// not kept (C120(3)). The runtime user can make entries in
@@ -293,6 +324,8 @@ impl Transfer {
         Ok(Transfer {
             dir,
             kept: Arc::new(AtomicU64::new(0)),
+            dropped: Arc::default(),
+            live: Arc::default(),
             path: trees.transfer.clone(),
             mount: Path::new(crate::podman::spec::DATA_ROOT).join("transfer"),
             hub_uid,
@@ -320,6 +353,8 @@ impl Transfer {
         Ok(Transfer {
             dir: self.dir.try_clone()?,
             kept: self.kept.clone(),
+            dropped: self.dropped.clone(),
+            live: self.live.clone(),
             path: self.path.clone(),
             mount: self.mount.clone(),
             hub_uid: self.hub_uid,
@@ -336,10 +371,71 @@ impl Transfer {
         self.kept.load(Ordering::Relaxed)
     }
 
+    /// The names of the operation directories kept when their [`OpDir`]
+    /// was dropped without its removal (an operation whose future was
+    /// dropped, C122(5)) since the last call, at most [`KEPT_NAMES`]: for
+    /// the housekeeping to report. Each is also counted in
+    /// [`Transfer::kept`].
+    pub fn take_dropped(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .dropped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Opens the kept operation directory `name` to the runtime's group
+    /// again (mode 0770, through a descriptor opened without following a
+    /// link), so that a maintenance container can empty what the Hub could
+    /// not (C122(6)): a subdirectory the runtime user made and closed.
+    pub fn open_for_maintenance(&self, name: &str) -> io::Result<()> {
+        if !is_op_name(name) {
+            return Err(wrong(format!(
+                "`{name}` is not an operation directory's name"
+            )));
+        }
+        let dir = open_beneath(
+            self.dir.as_fd(),
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?;
+        let stat = rustix::fs::fstat(&dir)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+            || stat.st_uid != self.hub_uid
+        {
+            return Err(wrong(format!(
+                "{} is not an operation directory of the Hub's",
+                self.path.join(name).display()
+            )));
+        }
+        rustix::fs::fchmod(&dir, Mode::from_bits_truncate(OP_MODE))?;
+        Ok(())
+    }
+
+    /// Removes the kept operation directory `name` again, after
+    /// maintenance emptied it, as [`OpDir::remove`] does; when it is gone
+    /// it is no longer counted.
+    pub fn remove_kept(&self, name: &str) -> io::Result<()> {
+        if !is_op_name(name) {
+            return Err(wrong(format!(
+                "`{name}` is not an operation directory's name"
+            )));
+        }
+        remove_op_dir(self.dir.as_fd(), name, None)?;
+        let _ = self
+            .kept
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        Ok(())
+    }
+
     /// Removes every operation directory a Hub left in `transfer` (at the
     /// Hub's start, before any operation, and in housekeeping when
     /// [`Transfer::kept`] is not 0): each entry named [`OP_PREFIX`]... that
-    /// is a directory of the Hub's user, closed to the runtime user first,
+    /// is a directory of the Hub's user and not one of an operation under
+    /// way in this process (those are skipped, C127(4)), closed to the
+    /// runtime user first,
     /// with what it holds, through the held descriptor, following no link,
     /// within [`REMOVE_PASSES`] and [`REMOVE_TIME`]. The names are read as
     /// they come, never all kept: anything else is counted and left.
@@ -348,8 +444,13 @@ impl Transfer {
     /// within [`CLEAN_TIME`], means the transfer directory cannot be
     /// cleaned: the kind's entry is unavailable with that reason (C120(3)).
     /// It never blocks for longer.
+    ///
+    /// [`Transfer::kept`] is then changed by what the clean found, never
+    /// overwritten: what was counted when it began is replaced by what it
+    /// kept, and what operations counted meanwhile stays counted.
     pub fn clean(&self) -> io::Result<Cleaned> {
         let deadline = Instant::now() + CLEAN_TIME;
+        let counted = self.kept.load(Ordering::SeqCst);
         let mut out = Cleaned::default();
         // A descriptor of its own: reading it moves its position.
         let listed = rustix::fs::openat(
@@ -399,6 +500,10 @@ impl Transfer {
                 out.foreign += 1;
                 continue;
             }
+            if live_names(&self.live).contains(name) {
+                out.live += 1;
+                continue;
+            }
             match remove_op_dir(self.dir.as_fd(), name, None) {
                 Ok(()) => out.removed += 1,
                 Err(e) => {
@@ -409,7 +514,12 @@ impl Transfer {
                 }
             }
         }
-        self.kept.store(out.kept, Ordering::Relaxed);
+        let found = out.kept;
+        let _ = self
+            .kept
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |now| {
+                Some(now.saturating_sub(counted).saturating_add(found))
+            });
         Ok(out)
     }
 }
@@ -444,12 +554,12 @@ fn remove_op_dir(
     walk::remove_within(
         transfer,
         std::ffi::OsStr::new(name),
-        walk::Bound::within(REMOVE_PASSES, REMOVE_TIME),
+        walk::Bound::within(REMOVE_PASSES, REMOVE_DIRS, REMOVE_TIME),
     )
 }
 
 /// Whether `name` is the name of an operation directory.
-fn is_op_name(name: &str) -> bool {
+pub fn is_op_name(name: &str) -> bool {
     name.strip_prefix(OP_PREFIX).is_some_and(|rest| {
         rest.len() == 32 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     })
@@ -470,6 +580,8 @@ pub struct OpDir {
     dir: OwnedFd,
     runtime_uid: u32,
     kept: Arc<AtomicU64>,
+    dropped: Arc<std::sync::Mutex<Vec<String>>>,
+    live: Live,
     removed: bool,
 }
 
@@ -478,10 +590,16 @@ impl OpDir {
     pub fn make(transfer: &Transfer) -> io::Result<OpDir> {
         let name = format!("{OP_PREFIX}{}", random_hex()?);
         let parent = transfer.dir.try_clone()?;
+        // Live before it is there: a clean never takes it for a left one.
+        live_names(&transfer.live).insert(name.clone());
+        let unlive = |e: io::Error| {
+            live_names(&transfer.live).remove(&name);
+            e
+        };
         // A descriptor of `transfer` until the directory's own replaces it.
-        let placeholder = transfer.dir.try_clone()?;
-        rustix::fs::mkdirat(&parent, name.as_str(), Mode::from_bits_truncate(0o700)).map_err(
-            |e| match e {
+        let placeholder = transfer.dir.try_clone().map_err(unlive)?;
+        rustix::fs::mkdirat(&parent, name.as_str(), Mode::from_bits_truncate(0o700))
+            .map_err(|e| match e {
                 Errno::EXIST => wrong(format!(
                     "{} already holds an entry named {name}, which the Hub did not make; it is \
                      not used",
@@ -491,8 +609,8 @@ impl OpDir {
                     format_args!("cannot make a directory in {}", transfer.path.display()),
                     e,
                 ),
-            },
-        )?;
+            })
+            .map_err(unlive)?;
         let mut op = OpDir {
             parent,
             parent_path: transfer.path.clone(),
@@ -501,6 +619,8 @@ impl OpDir {
             dir: placeholder,
             runtime_uid: transfer.runtime_uid,
             kept: transfer.kept.clone(),
+            dropped: transfer.dropped.clone(),
+            live: transfer.live.clone(),
             removed: false,
         };
         // From here on a failure removes the directory (on drop).
@@ -574,6 +694,8 @@ impl OpDir {
     /// error says so.
     pub fn remove(mut self) -> io::Result<()> {
         self.removed = true;
+        // No longer live once this ends (on drop): a directory kept is a
+        // clean's from then on.
         remove_op_dir(self.parent.as_fd(), &self.name, Some(self.dir.as_fd())).map_err(|e| {
             self.kept.fetch_add(1, Ordering::Relaxed);
             context(
@@ -643,10 +765,12 @@ impl OpDir {
 impl Drop for OpDir {
     /// A constant amount of work, never a walk (C120(3)): the directory is
     /// closed to the runtime user, its archive and then the directory
-    /// itself removed if it is empty; anything more is kept and counted
-    /// for [`Transfer::clean`].
+    /// itself removed if it is empty; anything more is kept, counted for
+    /// [`Transfer::clean`] and its name kept for the housekeeping to report
+    /// ([`Transfer::take_dropped`], C122(5)).
     fn drop(&mut self) {
         if self.removed {
+            live_names(&self.live).remove(&self.name);
             return;
         }
         let _ = rustix::fs::fchmod(&self.dir, Mode::from_bits_truncate(0o700));
@@ -655,8 +779,16 @@ impl Drop for OpDir {
             Ok(()) | Err(Errno::NOENT) => {}
             Err(_) => {
                 self.kept.fetch_add(1, Ordering::Relaxed);
+                let mut dropped = self
+                    .dropped
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if dropped.len() < KEPT_NAMES {
+                    dropped.push(self.name.clone());
+                }
             }
         }
+        live_names(&self.live).remove(&self.name);
     }
 }
 
@@ -690,16 +822,20 @@ pub fn to_hub(op: &OpDir, into: &Path, limits: Limits) -> Result<Summary, Transf
                     u64::from(limits.max_depth).saturating_add(1),
                 )
                 .and_then(|()| {
+                    // The Hub's own tree, which only this unpacking wrote:
+                    // bounded by the archive's own count of entries, per
+                    // directory and in all, and by time (review N5).
+                    let entries = limits.max_entries.saturating_add(1);
                     walk::empty_dir_within(
                         target.as_fd(),
-                        walk::Bound::within(REMOVE_PASSES, REMOVE_TIME),
+                        walk::Bound::within(entries / 4096 + 2, entries, UNPACKED_REMOVE_TIME),
                     )
                 });
                 match emptied {
                     Ok(()) => Err(TransferError::Refused(refusal)),
                     Err(e) => Err(TransferError::Io(wrong(format!(
                         "the archive is refused: {refusal}; and what was unpacked into {} could \
-                         not be removed: {e}",
+                         not be removed: {e}; the caller removes that directory of the Hub's",
                         into.display()
                     )))),
                 }

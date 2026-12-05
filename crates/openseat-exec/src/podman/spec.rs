@@ -229,7 +229,9 @@ pub const HUB_LABEL: &str = "openseat.hub";
 pub const MAX_COMMAND_BYTES: usize = 8 * 1024;
 /// The labels, the role's included, as a JSON object.
 pub const MAX_LABEL_BYTES: usize = 4 * 1024;
-/// The environment (`PATH` and `LANG`), as a JSON object.
+/// The environment's `PATH` and `LANG`, as a JSON object; `HOME`, the
+/// working directory or `/root` ([`home_of`]), is counted with the
+/// working directory's path.
 pub const MAX_ENV_BYTES: usize = 4 * 1024;
 /// The plan's mounts: every source and target, as JSON strings.
 pub const MAX_MOUNT_BYTES: usize = 8 * 1024;
@@ -1157,6 +1159,17 @@ fn bind(source: &str, target: &str, writable: bool) -> Value {
 /// The body of `POST /containers/create` for the plan: every field of
 /// [`FIELDS`], each with the value §3's table gives (C93), and no larger
 /// than [`MAX_BODY_BYTES`].
+/// The `HOME` every create body names (C127(6)), so that it never comes
+/// from the image's user database: `/root` for maintenance, which runs as
+/// the id 0, and the working directory for every other role.
+pub fn home_of(plan: &ContainerPlan) -> String {
+    if plan.role == Role::Maint {
+        "/root".to_owned()
+    } else {
+        plan.work_dir.to_string_lossy().into_owned()
+    }
+}
+
 /// The body's `stop_timeout`: the plan's, in whole seconds, rounded up.
 pub fn stop_timeout_secs(plan: &ContainerPlan) -> u64 {
     plan.stop_timeout.as_secs() + u64::from(plan.stop_timeout.subsec_nanos() > 0)
@@ -1170,6 +1183,7 @@ pub fn create_body(plan: &ContainerPlan) -> Result<Value, PlanError> {
     if let Some(lang) = &plan.image_env.lang {
         env.insert("LANG".into(), Value::String(lang.clone()));
     }
+    env.insert("HOME".into(), Value::String(home_of(plan)));
 
     let mut labels = Map::new();
     for (key, value) in &plan.labels {

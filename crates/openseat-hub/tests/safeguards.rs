@@ -498,8 +498,40 @@ impl Environments for Planner {
         Some(false)
     }
 
-    fn remove(&self, _key: &str) -> openseat_types::error::Result<()> {
-        Ok(())
+    fn plan_with_steps(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+    ) -> openseat_types::error::Result<EnvironmentSpec> {
+        openseat_exec::backend::plan_then_steps(self, plan, bundle_dir, space, steps, bundle)
+    }
+
+    fn plan_on_image(
+        &self,
+        _plan: &EnvironmentPlan,
+        _bundle_dir: &Path,
+        _space: SpaceId,
+        _steps: &[openseat_types::plan::PlanStep],
+        _bundle: &str,
+        _image: &openseat_exec::ImageUse,
+    ) -> openseat_types::error::Result<EnvironmentSpec> {
+        Err(openseat_exec::backend::no_images())
+    }
+
+    // It builds nothing, so nothing is cut off or removed.
+    fn remove(&self, _key: &str) -> BoxFuture<'_, openseat_types::error::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn heal(&self, _key: &str) -> BoxFuture<'_, openseat_types::error::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, openseat_types::error::Error)>> {
+        Box::pin(async { Vec::new() })
     }
 
     fn resolve(

@@ -1608,6 +1608,14 @@ impl<S: Store + 'static> Deployer<S> {
             }
         );
         let keep = succeeded && !cancelled && !log_over && context.job.outputs.is_some();
+        // Of a run found gone, whether its backend was ever asked to start
+        // it, from the backend's own record of the start; read before
+        // `finish_run` can remove that record.
+        let asked = if status == RunStatus::Lost && !fresh {
+            inner.backends.run_was_started(&target).await.ok().flatten()
+        } else {
+            None
+        };
         let finished = inner.backends.finish_run(&target, keep).await;
         let (ending, output) = if cancelled {
             (
@@ -1646,23 +1654,33 @@ impl<S: Store + 'static> Deployer<S> {
                 ),
                 // A run this Hub took up is recorded `running` before its
                 // backend is asked to start it: the Hub that stopped may
-                // never have asked. Nothing tells the two apart afterwards.
+                // never have asked. The backend's own record of the start
+                // (the helper's, or the `process` kind's state file) tells
+                // the two apart (C123(4)).
                 (RunStatus::Lost, _) if !fresh => {
                     tracing::warn!(
                         run = %run.id,
                         instance = %target.instance_id,
                         started_at = ?run.started_at,
                         time_limit = ?run.time_limit,
+                        asked_to_start = ?asked,
                         "a run this Hub took up at its start is gone and left no result"
                     );
-                    (
-                        Ending::failed(
-                            ErrorCode::RunLost,
-                            "the run's unit is gone and left no result: the Hub stopped before \
-                             the run's unit was started, or the host restarted. Run it again",
-                        ),
-                        None,
-                    )
+                    let message = match asked {
+                        Some(false) => {
+                            "the run left no result and its backend has no record of its \
+                             start: the Hub stopped before the run was started. Run it again"
+                        }
+                        Some(true) => {
+                            "the run was started and is gone, and left no result; the host may \
+                             have restarted. Run it again"
+                        }
+                        None => {
+                            "the run's unit is gone and left no result; the host may have \
+                             restarted. Run it again"
+                        }
+                    };
+                    (Ending::failed(ErrorCode::RunLost, message), None)
                 }
                 (_, finished) => {
                     let tree = finished.map(|f| f.output).unwrap_or(OutputTree::None);

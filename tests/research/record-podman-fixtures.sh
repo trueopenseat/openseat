@@ -9,7 +9,10 @@
 # instance and of a maintenance container at `created`, after
 # `POST /containers/{id}/init` (`initialized`) and once started; the same
 # for a maintenance container under the set-up's configuration file; and a
-# control with a default mount (`mounts.conf`). Not a test of the Hub: nothing of the Hub
+# control with a default mount (`mounts.conf`). For C127(6), an instance
+# and a maintenance container made from an image whose user database
+# gives the instance's id and root other homes: once initialised, `HOME`
+# must be the body's (checked, not recorded). Not a test of the Hub: nothing of the Hub
 # is built or run. The requests are made with curl, as the Hub's user,
 # over the runtime's socket set up as in Step 0b, and are exactly the
 # requests the client makes, so that its tests can compare them.
@@ -747,6 +750,49 @@ if [ -z "$DRY" ]; then
   rm -f "$UMOUNTS"
   rm -rf /var/lib/os-rec-default-mount
   restart_service plain
+fi
+
+# C127(6): every create body names HOME, and the answer must keep the
+# body's, never the image's user database. An image whose /etc/passwd
+# names the instance's id with another home, and gives root a home other
+# than /root: an instance and a maintenance container made from it,
+# initialised and inspected. Nothing is recorded; a HOME other than the
+# body's fails the recorder.
+echo "================ HOME against the image's user database ================"
+if [ -z "$DRY" ]; then
+  HUID=$(jq -r '.user | split(":")[0]' "$TEMPLATE")
+  mkdir -p "$WORK/home"
+  printf 'root:x:0:0:root:/elsewhere-root:/bin/sh\nother:x:%s:%s:other:/home/elsewhere:/bin/sh\n' \
+    "$HUID" "$HUID" > "$WORK/home/passwd"
+  printf 'FROM %s\nCOPY passwd /etc/passwd\n' "$IMAGE" > "$WORK/home/Containerfile"
+  chmod -R a+rX "$WORK/home"
+  homed=$(pm build -q --pull=never -f "$WORK/home/Containerfile" "$WORK/home" 2>/dev/null | tail -n 1)
+  homed=${homed#sha256:}
+  need home-image "the image with its own user database was made" "${#homed}" 64
+  home_case() { # home_case STEP TEMPLATE NAME: create, init, inspect; HOME must be the body's
+    local step=$1 template=$2 name=$3 status want got
+    body_for "$homed" "$template" | jq --arg n "$name" '.name = $n' > "$WORK/create-$step.json"
+    chmod 0644 "$WORK/create-$step.json"
+    want=$(jq -r '.env.HOME // "absent"' "$WORK/create-$step.json")
+    status=$(ashub curl -sS -o /dev/null -w '%{http_code}' -X POST --unix-socket "$SOCK" \
+      -H 'Content-Type: application/json' --data-binary "@$WORK/create-$step.json" "http://d$PREFIX/containers/create")
+    need "$step" "the create was accepted" "$status" 201
+    status=$(ashub curl -sS -o /dev/null -w '%{http_code}' -X POST --unix-socket "$SOCK" "http://d$PREFIX/containers/$name/init")
+    need "$step" "init answers 204" "$status" 204
+    ashub curl -sS -o "$WORK/raw/inspect-$step" --unix-socket "$SOCK" "http://d$PREFIX/containers/$name/json"
+    got=$(jq -r '[.Config.Env // [] | .[] | select(startswith("HOME=")) | sub("^HOME="; "")] | join(" ")' \
+      "$WORK/raw/inspect-$step" 2>/dev/null)
+    need "$step" "HOME once initialised is the body's" "$got" "$want"
+    ashub curl -sS -o /dev/null -X DELETE --unix-socket "$SOCK" "http://d$PREFIX/containers/$name?force=true"
+  }
+  if [ "${#homed}" = 64 ]; then
+    need home-instance "the body names HOME, the working directory" \
+      "$(body_for "$homed" | jq -r '.env.HOME == .work_dir')" true
+    need home-maint "the body names HOME, root's" "$(body_for "$homed" "$MTEMPLATE" | jq -r '.env.HOME')" /root
+    home_case home-instance "$TEMPLATE" openseat-rec-home-instance
+    home_case home-maint "$MTEMPLATE" openseat-rec-home-maint
+  fi
+  pm rmi -f "$homed" >/dev/null 2>&1
 fi
 
 ########################################################################

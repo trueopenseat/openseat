@@ -976,18 +976,25 @@ pub fn is_empty(dir: BorrowedFd<'_>) -> io::Result<bool> {
     Ok(true)
 }
 
-/// How far a removal may go before it gives up: at most `passes` passes
-/// over a directory's names (one pass reads at most 4096 names), and not
-/// after `deadline`. A removal that gives up fails with
+/// How far a removal may go before it gives up, counted for that removal
+/// alone (C122(6)): at most `passes` passes over **each** directory's
+/// names (one pass reads at most 4096 names), at most `dirs` directories
+/// entered, and not after `deadline`. A removal that gives up fails with
 /// [`io::ErrorKind::TimedOut`] and leaves what it did not remove.
 ///
-/// The Hub's own removals in a directory the runtime user can write to
-/// are bounded (C120(3)): a writer that keeps adding names would
+/// The passes are per directory, so a large tree of many small
+/// directories is removed within its count of directories, while one
+/// directory that something keeps filling is given up on after its own
+/// passes. The Hub's own removals in a directory the runtime user can
+/// write to are bounded (C120(3)): a writer that keeps adding names would
 /// otherwise keep the removal going for ever. Inside a maintenance
 /// container the container's own time limit bounds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bound {
+    /// Passes over one directory.
     pub passes: u64,
+    /// Directories the removal may still enter.
+    pub dirs: u64,
     pub deadline: Option<std::time::Instant>,
 }
 
@@ -995,30 +1002,51 @@ impl Bound {
     /// No bound but the one against a tree that stops getting smaller.
     pub const NONE: Bound = Bound {
         passes: u64::MAX,
+        dirs: u64::MAX,
         deadline: None,
     };
 
-    /// At most `passes` passes and `time` from now.
-    pub fn within(passes: u64, time: std::time::Duration) -> Bound {
+    /// At most `passes` passes over each directory, `dirs` directories,
+    /// and `time` from now.
+    pub fn within(passes: u64, dirs: u64, time: std::time::Duration) -> Bound {
         Bound {
             passes,
+            dirs,
             deadline: std::time::Instant::now().checked_add(time),
         }
     }
 
-    /// Takes one pass, or says why there is none left.
-    fn take(&mut self) -> io::Result<()> {
-        let late = self
-            .deadline
-            .is_some_and(|deadline| std::time::Instant::now() >= deadline);
-        if self.passes == 0 || late {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the removal was given up at its bound (passes or time): the tree is too large, \
-                 or something keeps adding to it",
-            ));
+    fn given_up(what: &str) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "the removal was given up at its bound ({what}): the tree is too large, or \
+                 something keeps adding to it"
+            ),
+        )
+    }
+
+    /// Enters one more directory, or says why it may not.
+    fn enter(&mut self) -> io::Result<()> {
+        if self.dirs == 0 {
+            return Err(Bound::given_up("directories"));
         }
-        self.passes -= 1;
+        self.dirs -= 1;
+        Ok(())
+    }
+
+    /// Takes one pass over a directory that has had `done` passes, or says
+    /// why there is none left.
+    fn take(&self, done: u64) -> io::Result<()> {
+        if done >= self.passes {
+            return Err(Bound::given_up("passes over one directory"));
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Err(Bound::given_up("time"));
+        }
         Ok(())
     }
 }
@@ -1067,10 +1095,15 @@ pub fn remove_within(parent: BorrowedFd<'_>, name: &OsStr, bound: Bound) -> io::
     }
     let mut moved = 0u64;
     let mut bound = bound;
-    empty(top.as_fd(), top.as_fd(), device, 0, &mut moved, &mut bound)?;
-    match rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR) {
-        Ok(()) | Err(Errno::NOENT) => Ok(()),
-        Err(e) => Err(failed("remove the directory", bytes, e)),
+    // Emptied, then removed; what was added meanwhile is emptied again,
+    // within the same bound (C122(6)).
+    loop {
+        empty(top.as_fd(), top.as_fd(), device, 0, &mut moved, &mut bound)?;
+        match rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => return Ok(()),
+            Err(Errno::NOTEMPTY | Errno::EXIST) => continue,
+            Err(e) => return Err(failed("remove the directory", bytes, e)),
+        }
     }
 }
 
@@ -1120,8 +1153,11 @@ fn empty(
     // Passes in a row that removed nothing: a tree that something keeps
     // filling is given up on.
     let mut stalled = 0;
+    let mut passes = 0u64;
+    bound.enter()?;
     loop {
-        bound.take()?;
+        bound.take(passes)?;
+        passes += 1;
         let names = batch(dir)?;
         if names.is_empty() {
             return Ok(());
@@ -1187,8 +1223,8 @@ fn empty(
         } else {
             stalled += 1;
             if stalled > 8 {
-                return Err(io::Error::other(
-                    "the tree does not get empty: something is still writing to it",
+                return Err(Bound::given_up(
+                    "passes that removed nothing: the tree does not get empty",
                 ));
             }
         }

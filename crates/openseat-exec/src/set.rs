@@ -1016,6 +1016,13 @@ impl Backends {
         self.of_run(run).await?.backend.stop_run(run, grace).await
     }
 
+    /// Whether the run's backend was asked to start it (see
+    /// [`crate::backend::Backend::run_was_started`]). Refused as the other
+    /// operations of a run are when no backend is known for it.
+    pub async fn run_was_started(&self, run: &RunRef) -> Result<Option<bool>> {
+        Ok(self.of_run(run).await?.backend.run_was_started(run).await)
+    }
+
     pub async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
         self.of_run(run)
             .await?
@@ -1233,8 +1240,7 @@ impl Backends {
             .await
     }
 
-    /// Removes an environment on the backend recorded for it, off the
-    /// runtime's threads. An environment with none recorded is removed
+    /// Removes an environment on the backend recorded for it. An environment with none recorded is removed
     /// nowhere.
     pub async fn remove_environment(&self, key: &str) -> Result<()> {
         let name = self.records.environment(key).await?;
@@ -1251,15 +1257,9 @@ impl Backends {
         };
         let backend = Arc::clone(&self.named(name)?.backend);
         backend.heal(key).await?;
-        let key = key.to_owned();
-        tokio::task::spawn_blocking(move || backend.remove(&key))
-            .await
-            .map_err(|e| {
-                Error::new(
-                    ErrorCode::DeployInterrupted,
-                    format!("removing an environment ended early: {e}"),
-                )
-            })?
+        // Under the key's lock, which puts right again what a build cut
+        // off meanwhile left.
+        backend.remove(key).await
     }
 
     /// Puts right, on every backend, what builds that were cut off left

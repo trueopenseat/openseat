@@ -17,12 +17,12 @@
       "Content-Type": "application/json",
       "Libpod-Api-Version": "4.9.3",
       "Server": "Libpod/4.9.3 (linux)",
-      "X-Reference-Id": "0xc0005af268",
+      "X-Reference-Id": "0xc0004193e0",
       "Transfer-Encoding": "chunked"
     },
     "body": {
-      "Id": "c0d1d786a619ccebed78335bc0ea585dd1c9b8fc9e73d1c55be9700290719a44",
-      "Created": "2026-12-05T17:12:25.094032721Z",
+      "Id": "5b0a2ed5b3aef3079a59cdfe05f8aefb257cb371d869d195b660dc7b5730e8f3",
+      "Created": "2026-12-05T18:02:10.075207128Z",
       "Path": "/usr/lib/openseat/shim",
       "Args": [
         "maint",
@@ -61,10 +61,10 @@
       "ResolvConfPath": "",
       "HostnamePath": "",
       "HostsPath": "",
-      "StaticDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay-containers/c0d1d786a619ccebed78335bc0ea585dd1c9b8fc9e73d1c55be9700290719a44/userdata",
+      "StaticDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay-containers/5b0a2ed5b3aef3079a59cdfe05f8aefb257cb371d869d195b660dc7b5730e8f3/userdata",
       "OCIRuntime": "crun",
-      "ConmonPidFile": "/run/user/997/containers/overlay-containers/c0d1d786a619ccebed78335bc0ea585dd1c9b8fc9e73d1c55be9700290719a44/userdata/conmon.pid",
-      "PidFile": "/run/user/997/containers/overlay-containers/c0d1d786a619ccebed78335bc0ea585dd1c9b8fc9e73d1c55be9700290719a44/userdata/pidfile",
+      "ConmonPidFile": "/run/user/997/containers/overlay-containers/5b0a2ed5b3aef3079a59cdfe05f8aefb257cb371d869d195b660dc7b5730e8f3/userdata/conmon.pid",
+      "PidFile": "/run/user/997/containers/overlay-containers/5b0a2ed5b3aef3079a59cdfe05f8aefb257cb371d869d195b660dc7b5730e8f3/userdata/pidfile",
       "Name": "openseat-maint-0123456789abcdef0123456789abcdef",
       "RestartCount": 0,
       "Driver": "overlay",
@@ -88,8 +88,8 @@
         "Name": "overlay",
         "Data": {
           "LowerDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/08bc4e534116aa76b16015484b82eac51f9a593416feae9296c8a2d4bb7aa4a2/diff",
-          "UpperDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/0608a3639789326bbda1e0026aa7f13eb0ffb9614c7638740f37adf775216551/diff",
-          "WorkDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/0608a3639789326bbda1e0026aa7f13eb0ffb9614c7638740f37adf775216551/work"
+          "UpperDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/3cfcc1c3f2f1f192bc3ea16a982fe10af482d38264e9db5cb10f53b36c75aa4d/diff",
+          "WorkDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/3cfcc1c3f2f1f192bc3ea16a982fe10af482d38264e9db5cb10f53b36c75aa4d/work"
         }
       },
       "Mounts": [
@@ -162,7 +162,7 @@
       "KubeExitCodePropagation": "invalid",
       "lockNumber": 0,
       "Config": {
-        "Hostname": "c0d1d786a619",
+        "Hostname": "5b0a2ed5b3ae",
         "Domainname": "",
         "User": "0:0",
         "AttachStdin": false,

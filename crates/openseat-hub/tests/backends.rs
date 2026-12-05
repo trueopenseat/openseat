@@ -71,8 +71,40 @@ impl Environments for Planner {
         Some(false)
     }
 
-    fn remove(&self, _key: &str) -> Result<()> {
-        Ok(())
+    fn plan_with_steps(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+    ) -> openseat_types::error::Result<EnvironmentSpec> {
+        openseat_exec::backend::plan_then_steps(self, plan, bundle_dir, space, steps, bundle)
+    }
+
+    fn plan_on_image(
+        &self,
+        _plan: &EnvironmentPlan,
+        _bundle_dir: &Path,
+        _space: SpaceId,
+        _steps: &[openseat_types::plan::PlanStep],
+        _bundle: &str,
+        _image: &openseat_exec::ImageUse,
+    ) -> openseat_types::error::Result<EnvironmentSpec> {
+        Err(openseat_exec::backend::no_images())
+    }
+
+    // It builds nothing, so nothing is cut off or removed.
+    fn remove(&self, _key: &str) -> BoxFuture<'_, openseat_types::error::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn heal(&self, _key: &str) -> BoxFuture<'_, openseat_types::error::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, openseat_types::error::Error)>> {
+        Box::pin(async { Vec::new() })
     }
 
     fn resolve(&self, _request: ResolveRequest, _log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
@@ -482,6 +514,46 @@ fn retention_removes_an_environment_on_its_own_backend_only() {
         let kept = hub.app.store.environment(on_none.id).await.unwrap();
         assert_eq!(kept.map(|e| e.key), Some(on_none.key.clone()));
     });
+    hub.stop();
+}
+
+/// [4.0-C] C124(4): an environment that has no backend recorded after
+/// the first start (a row of before the upgrade that was stored late) is
+/// given the default at the next start, so that what is asked of its
+/// backend is answered, and a build in place of it is checked.
+#[test]
+fn an_environment_with_no_backend_is_given_the_default_at_start() {
+    let dir = temp();
+    let fakes = Fakes::new();
+    let hub = Hub::start(dir.path(), &fakes, true, "");
+    let lost = Environment {
+        id: EnvironmentId::new(),
+        created_at: 0,
+        updated_at: 0,
+        revision: 1,
+        key: "d".repeat(64),
+        kind: EnvironmentKind::PythonUv,
+        private_space_id: None,
+        state: EnvironmentState::Ready,
+        size: None,
+        last_used_at: hub.app.now(),
+        backend: None,
+        image_id: None,
+    };
+    hub.on(hub.app.store.insert_environment(&lost)).unwrap();
+    assert_eq!(
+        hub.on(hub.app.store.environment_backend(&lost.key))
+            .unwrap(),
+        None
+    );
+    hub.stop();
+
+    let hub = Hub::start(dir.path(), &fakes, true, "");
+    assert_eq!(
+        hub.on(hub.app.store.environment_backend(&lost.key))
+            .unwrap(),
+        Some("a".to_owned())
+    );
     hub.stop();
 }
 

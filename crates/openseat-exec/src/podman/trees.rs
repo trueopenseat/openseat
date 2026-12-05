@@ -13,7 +13,7 @@
 //! | `data/bundles/<space>` | [`prepare_bundles`] | the runtime user, 0700 | [`remove_space`] |
 //! | `data/runs/<run>` | [`prepare_run`] | the runtime user, 0700 | [`remove_run`], [`remove_space`] |
 //! | `data/runs/<run>/work`, `output` | [`prepare_run`] | the space's id, 0700 | [`remove_run`], [`remove_space`] |
-//! | `transfer/op-…` | [`crate::podman::transfer::OpDir::make`] | the Hub's, 0770 | after its operation; [`start`], [`housekeeping`] |
+//! | `transfer/op-…` | [`crate::podman::transfer::OpDir::make`] | the Hub's, 0770 | after its operation; [`start`], [`housekeeping`] (by maintenance when the Hub cannot) |
 //! | `<RUN_ROOT>/i/<id>`'s entries | the shim and the workload | the space's id | the Hub; else [`empty_run_dir`], [`remove_space`] |
 
 use std::fmt;
@@ -26,7 +26,7 @@ use rustix::fs::FileType;
 use rustix::io::Errno;
 
 use crate::podman::maint::{
-    LeftOvers, Maint, MaintError, MaintOp, RUNTIME_ID, Tree, blocking, is_name,
+    LeftOvers, Maint, MaintError, MaintOp, RUNTIME_ID, Tree, blocking, is_name, status,
 };
 use crate::podman::spec::Category;
 use crate::podman::transfer::Cleaned;
@@ -209,9 +209,11 @@ pub fn check(trees: &Trees, socket_dir: &Path, ids: &Ids) -> Vec<TreeRefusal> {
 /// Makes the directory `name` in the mounted `tree`, owned by the
 /// container-side `uid` and `gid`, mode [`PRIVATE_MODE`], unless it is
 /// there as asked: one maintenance container to look (read-only), and,
-/// when it is not there, a second to make it. A directory that is there
-/// with another owner or mode is not taken as made (C120(6)): `mkdir` then
-/// fails on it, and so does this.
+/// when it is not there as asked, a second to make it. The space owns what
+/// is in its trees and may change a mode (C127(3)): a directory of that
+/// owner and group with another mode is taken and given [`PRIVATE_MODE`]
+/// again. Something else there (not a directory, a link, another owner or
+/// group) is [`MaintError::NotOwned`] and is not taken (C120(6)).
 async fn make_unless_there(
     maint: &Maint,
     tree: &Tree,
@@ -231,11 +233,25 @@ async fn make_unless_there(
             SHORT_LIMIT,
         )
         .await?;
-    if there.status == Some(0) {
-        return Ok(());
+    match there.status {
+        Some(status::AS_ASKED) => return Ok(()),
+        Some(status::NOTHING | status::OTHER_MODE) => {}
+        Some(status::SOMETHING_ELSE) => {
+            return Err(MaintError::NotOwned {
+                tree: tree.path().join(name),
+                uid,
+            });
+        }
+        status => {
+            return Err(MaintError::Failed {
+                op: "check-dir",
+                tree: tree.path(),
+                status: status.unwrap_or(-1),
+            });
+        }
     }
-    maint
-        .run_ok(
+    let made = maint
+        .run(
             &MaintOp::Mkdir {
                 name: name.to_owned(),
                 uid,
@@ -246,7 +262,20 @@ async fn make_unless_there(
             None,
             SHORT_LIMIT,
         )
-        .await
+        .await?;
+    match made.status {
+        Some(status::AS_ASKED) => Ok(()),
+        // Made in between by something else.
+        Some(status::SOMETHING_ELSE) => Err(MaintError::NotOwned {
+            tree: tree.path().join(name),
+            uid,
+        }),
+        status => Err(MaintError::Failed {
+            op: "mkdir",
+            tree: tree.path(),
+            status: status.unwrap_or(-1),
+        }),
+    }
 }
 
 /// Makes `data/spaces`, `data/bundles`, `data/envs` and `data/runs`, each
@@ -259,6 +288,7 @@ pub async fn prepare_categories(maint: &Maint) -> Result<(), MaintError> {
         let name = category.name().unwrap_or_default();
         make_unless_there(maint, &data, name, (RUNTIME_ID, RUNTIME_ID)).await?;
     }
+    maint.set_categories_ready();
     Ok(())
 }
 
@@ -336,63 +366,285 @@ pub async fn remove_run(maint: &Maint, run: &str, limit: Duration) -> Result<(),
         .await
 }
 
+/// What [`remove_space`] covered: every tree it was given or found, each
+/// removed or not there (C122(7)).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpaceRemoved {
+    /// The runs whose directory was removed or was not there.
+    pub runs: Vec<String>,
+    /// The runtime directories emptied.
+    pub run_dirs: Vec<String>,
+    /// `data/spaces/<space>` was removed or was not there.
+    pub data: bool,
+    /// `data/bundles/<space>` was removed or was not there.
+    pub bundles: bool,
+}
+
+/// Whether the directory `name` of `tree` is there with the container-side
+/// owner and group `owner`, whatever its mode, and each of `children` in
+/// it (a name and its owner, the group the same) either not there or that
+/// owner's directory (C127(3), C127(7)): one maintenance container for
+/// all, read-only, waiting at most `limit`. `Ok(true)` yes, `Ok(false)`
+/// nothing there, and [`MaintError::NotOwned`] when something else is
+/// there.
+async fn owned(
+    maint: &Maint,
+    tree: &Tree,
+    name: &str,
+    owner: u32,
+    children: &[(&str, u32)],
+    limit: Duration,
+) -> Result<bool, MaintError> {
+    let found = maint
+        .run(
+            &MaintOp::Owns {
+                name: name.to_owned(),
+                uid: owner,
+                gid: owner,
+                children: children
+                    .iter()
+                    .map(|&(child, uid)| (child.to_owned(), uid, uid))
+                    .collect(),
+            },
+            tree,
+            None,
+            limit,
+        )
+        .await?;
+    match found.status {
+        Some(status::AS_ASKED) => Ok(true),
+        Some(status::NOTHING) => Ok(false),
+        Some(status::SOMETHING_ELSE) => Err(MaintError::NotOwned {
+            tree: tree.path().join(name),
+            uid: owner,
+        }),
+        status => Err(MaintError::Failed {
+            op: "owns",
+            tree: tree.path(),
+            status: status.unwrap_or(-1),
+        }),
+    }
+}
+
+/// The end of a call with a time limit for the whole (C127(7)).
+struct Deadline {
+    end: tokio::time::Instant,
+    limit: Duration,
+}
+
+impl Deadline {
+    fn new(limit: Duration) -> Deadline {
+        Deadline {
+            end: tokio::time::Instant::now() + limit,
+            limit,
+        }
+    }
+
+    /// What is left of the whole, at most `most`; [`MaintError::OutOfTime`]
+    /// when nothing is.
+    fn left(&self, most: Duration) -> Result<Duration, MaintError> {
+        let left = self
+            .end
+            .saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            Err(MaintError::OutOfTime {
+                what: "removing the space",
+                limit: self.limit,
+            })
+        } else {
+            Ok(left.min(most))
+        }
+    }
+}
+
+/// Removes the run `run` of the space whose container-side id is `uid`
+/// (C122(7), C127(7)): only when its directory is the runtime user's and
+/// each of its `work` and `output` that is there is `uid`'s, all checked
+/// by one maintenance container; a run whose directory is not there is
+/// covered; anything else is [`MaintError::NotOwned`] and nothing of it is
+/// removed.
+async fn remove_spaces_run(
+    maint: &Maint,
+    run: &str,
+    uid: u32,
+    deadline: &Deadline,
+) -> Result<(), MaintError> {
+    let runs = Tree::Category(Category::Runs);
+    let children = [("work", uid), ("output", uid)];
+    let limit = deadline.left(SHORT_LIMIT)?;
+    if !owned(maint, &runs, run, RUNTIME_ID, &children, limit).await? {
+        return Ok(());
+    }
+    remove_run(maint, run, deadline.left(Duration::MAX)?).await
+}
+
 /// Removes everything of the space in the kind's trees, without following
-/// a link (the shim's removal), each with one maintenance container that
-/// mounts only the category or the directory, each waiting at most
-/// `limit` (C104 as amended by C120(4)):
+/// a link (the shim's removal), each step with one maintenance container
+/// that mounts only the category or the directory (C104 as amended by
+/// C120(4), C122(7) and C127(2), C127(7)). `uid` is the space's
+/// container-side id. `limit` bounds the whole call: each container waits
+/// at most what is left of it, and once nothing is left, what is not done
+/// stays and the call is [`MaintError::OutOfTime`].
 ///
-/// 1.  each of `runs`, the space's runs: `data/runs/<run>`, whose `work`
-///     and `output` are the space's id's ([`remove_run`]);
-/// 2.  each of `run_dirs`, the runtime directories `<RUN_ROOT>/i/<id>` of
-///     the space's instances and runs that are still there: what a
-///     workload left in them ([`empty_run_dir`]; the Hub removes each
-///     directory itself afterwards);
-/// 3.  `data/spaces/<space>` and `data/bundles/<space>`.
+/// 1.  `data/spaces/<space>` is checked first: when something else is
+///     there (another id's directory, a link, not a directory), the call
+///     ends with [`MaintError::NotOwned`] before anything is removed; when
+///     the check fails, with that failure. Not there lets the call go on.
+/// 2.  each of `runs`, the space's runs: `data/runs/<run>`, removed only
+///     when it is the runtime user's and its `work` and `output` are
+///     `uid`'s ([`remove_run`]);
+/// 3.  each of `run_dirs`, the runtime directories `<RUN_ROOT>/i/<id>` of
+///     the space's instances and runs that are still there: emptied only
+///     when it is empty already or every entry in it is `uid`'s, else
+///     [`MaintError::NotOwned`] and nothing of it is removed (the Hub
+///     removes each directory itself afterwards);
+/// 4.  `data/bundles/<space>` (the runtime user's);
+/// 5.  `data/spaces/<space>`, last.
 ///
-/// Every step is tried; the first failure is returned. A tree that is not
-/// there is not an error.
+/// The checks look at the owner, the group and the type, never the mode:
+/// the space owns its trees and may change their modes, and maintenance
+/// removes with its capabilities whatever the mode (C127(3)).
 ///
-/// Returns `Ok` only when all are gone. Only then may the caller free the
-/// space's container-side id (`spaces.container_uid`, C104): until then
-/// the id stays the space's, the row kept as deleted, so that no later
-/// space gets that host id over what is left. A run whose removal failed
-/// keeps the id. The caller holds the space, and none of its containers
-/// runs.
+/// `runs` and `run_dirs` are the caller's statement of what belongs to the
+/// space (its records). Each name's form is checked first: one that is not
+/// a name refuses the whole before anything runs. After the first step,
+/// every step is tried while time is left; the first failure is returned.
+/// A tree that is not there is not an error.
+///
+/// Returns `Ok` only when all are gone, saying what it covered
+/// ([`SpaceRemoved`]): a run the caller did not name is not in it. Only
+/// then may the caller free the space's container-side id
+/// (`spaces.container_uid`, C104): until then the id stays the space's,
+/// the row kept as deleted, so that no later space gets that host id over
+/// what is left. A run whose removal failed keeps the id. The caller holds
+/// the space, and none of its containers runs.
 pub async fn remove_space(
     maint: &Maint,
     space: SpaceId,
+    uid: u32,
     runs: &[String],
     run_dirs: &[String],
     limit: Duration,
-) -> Result<(), MaintError> {
+) -> Result<SpaceRemoved, MaintError> {
+    if uid == RUNTIME_ID {
+        return Err(MaintError::Plan(
+            "a space never has the container-side id 0".to_owned(),
+        ));
+    }
+    for (what, name) in runs
+        .iter()
+        .map(|r| ("run", r))
+        .chain(run_dirs.iter().map(|d| ("runtime directory", d)))
+    {
+        if !is_name(name) {
+            return Err(MaintError::Plan(format!(
+                "`{}` is not the id of a {what}; nothing of the space was removed",
+                name.escape_debug()
+            )));
+        }
+    }
+    let deadline = Deadline::new(limit);
+    let name = space.to_string();
+    let spaces = Tree::Category(Category::Spaces);
+    // The proof first: nothing is removed for a space whose data directory
+    // is another id's (C127(2)).
+    let data_there = owned(maint, &spaces, &name, uid, &[], deadline.left(SHORT_LIMIT)?).await?;
+    let mut covered = SpaceRemoved::default();
     let mut first: Option<MaintError> = None;
-    let mut note = |done: Result<(), MaintError>| {
-        if let Err(e) = done {
+    let mut note = |done: Result<(), MaintError>| match done {
+        Ok(()) => true,
+        Err(e) => {
             first.get_or_insert(e);
+            false
         }
     };
     for run in runs {
-        note(remove_run(maint, run, limit).await);
+        if note(remove_spaces_run(maint, run, uid, &deadline).await) {
+            covered.runs.push(run.clone());
+        }
     }
     for id in run_dirs {
-        note(clear_run_dir(maint, id, limit).await);
+        let done = match deadline.left(Duration::MAX) {
+            Ok(left) => clear_owned_run_dir(maint, id, uid, left).await,
+            Err(e) => Err(e),
+        };
+        if note(done) {
+            covered.run_dirs.push(id.clone());
+        }
     }
-    let name = space.to_string();
-    for category in [Category::Spaces, Category::Bundles] {
-        note(
+    let bundles = Tree::Category(Category::Bundles);
+    let done = async {
+        if owned(
+            maint,
+            &bundles,
+            &name,
+            RUNTIME_ID,
+            &[],
+            deadline.left(SHORT_LIMIT)?,
+        )
+        .await?
+        {
+            let limit = deadline.left(Duration::MAX)?;
             maint
                 .run_ok(
                     &MaintOp::Remove { name: name.clone() },
-                    &Tree::Category(category),
+                    &bundles,
                     None,
                     limit,
                 )
-                .await,
-        );
+                .await?;
+        }
+        Ok(())
     }
+    .await;
+    covered.bundles = note(done);
+    let done = async {
+        if data_there {
+            let limit = deadline.left(Duration::MAX)?;
+            maint
+                .run_ok(
+                    &MaintOp::Remove { name: name.clone() },
+                    &spaces,
+                    None,
+                    limit,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+    .await;
+    covered.data = note(done);
     match first {
-        None => Ok(()),
+        None => Ok(covered),
         Some(e) => Err(e),
+    }
+}
+
+/// Empties the runtime directory `<RUN_ROOT>/i/<id>` of a space being
+/// removed only when every entry in it is the container-side `uid`'s (or
+/// it is empty): else [`MaintError::NotOwned`], and nothing is removed
+/// (C127(2)).
+async fn clear_owned_run_dir(
+    maint: &Maint,
+    id: &str,
+    uid: u32,
+    limit: Duration,
+) -> Result<(), MaintError> {
+    let tree = Tree::RunDir(id.to_owned());
+    let ended = maint
+        .run(&MaintOp::ClearOwned { uid }, &tree, None, limit)
+        .await?;
+    match ended.status {
+        Some(status::AS_ASKED) => Ok(()),
+        Some(status::SOMETHING_ELSE) => Err(MaintError::NotOwned {
+            tree: tree.path(),
+            uid,
+        }),
+        status => Err(MaintError::Failed {
+            op: "clear",
+            tree: tree.path(),
+            status: status.unwrap_or(-1),
+        }),
     }
 }
 
@@ -424,9 +676,23 @@ async fn clear_run_dir(maint: &Maint, id: &str, limit: Duration) -> Result<(), M
 pub struct Started {
     /// Maintenance containers left, removed or not.
     pub containers: LeftOvers,
-    /// Operation directories left, removed or not; `None` when there was
-    /// nothing to clean ([`housekeeping`] with none kept).
+    /// Operation directories left, removed or not by the Hub; `None` when
+    /// there was nothing to clean ([`housekeeping`] with none kept).
     pub op_dirs: Option<Cleaned>,
+    /// Operation directories the Hub could not empty, handed to a
+    /// maintenance container (C122(6)): each name, with why when it is
+    /// still kept.
+    pub by_maintenance: Vec<(String, Option<String>)>,
+    /// Operation directories kept when an operation's future was dropped
+    /// since the last report (C122(5)), by name.
+    pub dropped: Vec<String>,
+    /// Why the category directories are not made yet: at [`start`], a
+    /// maintenance container left by a stopped Hub that may still run
+    /// keeps `data` busy ([`MaintError::Busy`], C127(5)). Housekeeping then
+    /// tries again until they are made, and says here why it could not.
+    /// `None` once they are made or found, and when this pass did not try.
+    /// Until they are made, the space operations fail on their own.
+    pub categories: Option<String>,
 }
 
 /// Cleans `transfer` on a thread for blocking work.
@@ -444,7 +710,9 @@ async fn clean(maint: &Maint) -> Result<Cleaned, MaintError> {
 /// the maintenance containers and the operation directories a stopped Hub
 /// left (C116(3): they count against the entry's cap), then makes the
 /// category directories that are not there. What could not be removed is
-/// listed in the answer, not an error.
+/// listed in the answer, not an error, and so is a category directory
+/// that a left-over container that may still run keeps busy
+/// ([`Started::categories`]; housekeeping makes it later).
 ///
 /// An error makes the kind's entry unavailable with its reason (C120(3)),
 /// and never stops the Hub or another entry: the runtime cannot be listed
@@ -456,26 +724,100 @@ async fn clean(maint: &Maint) -> Result<Cleaned, MaintError> {
 pub async fn start(maint: &Maint) -> Result<Started, MaintError> {
     let containers = maint.remove_left_over().await?;
     let op_dirs = clean(maint).await?;
-    prepare_categories(maint).await?;
+    let categories = if maint.categories_ready() {
+        None
+    } else {
+        match prepare_categories(maint).await {
+            Ok(()) => None,
+            Err(e) if e.is_busy() => {
+                maint.set_categories_owed();
+                Some(e.to_string())
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let by_maintenance = hand_over(maint, &op_dirs).await;
     Ok(Started {
         containers,
         op_dirs: Some(op_dirs),
+        by_maintenance,
+        dropped: maint.transfer().take_dropped(),
+        categories,
     })
 }
 
-/// In the kind's housekeeping (4.3-F, C120(2), C120(3)): removes the
-/// maintenance containers left by label, which ends a [`MaintError::Busy`],
-/// and, when [`crate::podman::transfer::Transfer::kept`] counts operation
-/// directories this Hub could not remove, cleans `transfer` again.
+/// The operation directories `cleaned` kept, each handed to a maintenance
+/// container that empties it (C122(6)): opened to the runtime's group, a
+/// `clear` with only that directory mounted, bounded by [`SHORT_LIMIT`]
+/// like every operation, then removed by the Hub. What still cannot be
+/// removed stays counted for the next housekeeping. At most
+/// [`crate::podman::transfer::KEPT_NAMES`] at a time.
+async fn hand_over(maint: &Maint, cleaned: &Cleaned) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for (name, _) in &cleaned.kept_names {
+        let done = async {
+            let transfer = maint
+                .transfer()
+                .try_clone()
+                .map_err(|e| MaintError::Transfer(e.into()))?;
+            let opened = name.clone();
+            blocking(move || transfer.open_for_maintenance(&opened))
+                .await?
+                .map_err(|e| MaintError::Transfer(e.into()))?;
+            maint
+                .run_ok(
+                    &MaintOp::Clear,
+                    &Tree::OpDir(name.clone()),
+                    None,
+                    SHORT_LIMIT,
+                )
+                .await?;
+            let transfer = maint
+                .transfer()
+                .try_clone()
+                .map_err(|e| MaintError::Transfer(e.into()))?;
+            let removed = name.clone();
+            blocking(move || transfer.remove_kept(&removed))
+                .await?
+                .map_err(|e| MaintError::Transfer(e.into()))
+        }
+        .await;
+        out.push((name.clone(), done.err().map(|e| e.to_string())));
+    }
+    out
+}
+
+/// In the kind's housekeeping (4.3-F, C120(2), C120(3), C122(5), C122(6)):
+/// removes the maintenance containers left by label, which ends a
+/// [`MaintError::Busy`] (what it cannot remove stays counted and, when it
+/// may run, keeps its trees busy); when
+/// [`crate::podman::transfer::Transfer::kept`] counts operation
+/// directories this Hub could not remove, cleans `transfer` again and
+/// hands what the Hub still cannot empty to maintenance; and reports the
+/// operation directories a dropped operation kept; and makes the category
+/// directories when [`start`] could not (C127(5)).
 pub async fn housekeeping(maint: &Maint) -> Result<Started, MaintError> {
     let containers = maint.remove_left_over().await?;
+    // What the start could not make; a failure is said, and tried again.
+    let categories = if maint.categories_owed() {
+        prepare_categories(maint).await.err().map(|e| e.to_string())
+    } else {
+        None
+    };
     let op_dirs = if maint.transfer().kept() > 0 {
         Some(clean(maint).await?)
     } else {
         None
     };
+    let by_maintenance = match &op_dirs {
+        Some(cleaned) => hand_over(maint, cleaned).await,
+        None => Vec::new(),
+    };
     Ok(Started {
         containers,
         op_dirs,
+        by_maintenance,
+        dropped: maint.transfer().take_dropped(),
+        categories,
     })
 }
