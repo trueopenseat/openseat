@@ -332,11 +332,26 @@ impl Backends {
 
     /// Records `name` as the space's backend, if it has none, before
     /// anything is prepared for the space there. Refuses a name that is
-    /// not configured, a stopped backend, and a space recorded on another.
+    /// not configured, a stopped backend, a `closed` one for a space that
+    /// is not on it yet (C59), and a space recorded on another. The state
+    /// is read under the backend's gate, so that a close written meanwhile
+    /// either comes first and refuses, or comes after the record.
     pub async fn choose_for(&self, space: SpaceId, name: &str) -> Result<&Named> {
         let named = self.named(name)?;
         let _starting = self.starting(named).await;
         self.check_starting(named).await?;
+        if self.records.space(space).await?.is_none()
+            && self.records.state(name).await? == Some(BackendState::Closed)
+        {
+            return Err(Error::new(
+                ErrorCode::BackendClosed,
+                format!(
+                    "the backend `{name}` is closed: it takes no new spaces. Ask an \
+                     administrator to open it"
+                ),
+            )
+            .with_detail(serde_json::json!({ "backend": name })));
+        }
         let recorded = self.records.record_space(space, name).await?;
         if recorded != name {
             return Err(BackendError::Mismatch {

@@ -649,6 +649,22 @@ impl BackendKind {
         }
     }
 
+    /// Whether an installation of stage 3, which had no `[[backends]]`
+    /// choice, ran its content on this kind: only then does the first
+    /// start after the upgrade give the rows of before to a default
+    /// backend of this kind (C60). Every other kind waits for
+    /// `openseat-hub backend assign`. The `test` kind stands in for
+    /// `systemd` here, so that a test can start an upgraded database on
+    /// its fakes.
+    pub const fn ran_earlier_stages(self) -> bool {
+        match self {
+            BackendKind::Systemd => true,
+            BackendKind::Process => false,
+            #[cfg(any(test, feature = "test-kind"))]
+            BackendKind::Test => true,
+        }
+    }
+
     /// Whether the helper runs the kind's content, in units of its own:
     /// only then is the Hub's run directory the system's.
     pub const fn uses_helper(self) -> bool {

@@ -505,6 +505,33 @@ async fn a_space_is_recorded_on_its_chosen_backend_once() {
     );
 }
 
+/// A closed backend takes no new space, also when the choice reaches the
+/// set after its checks; a space already on it is chosen again (C59).
+#[tokio::test]
+async fn a_closed_backend_is_chosen_only_by_its_own_spaces() {
+    let two = Two::new();
+    let set = two.set();
+    let on_b = SpaceId::new();
+    set.choose_for(on_b, "b").await.unwrap();
+    two.records.set_state("b", BackendState::Closed);
+    let new = SpaceId::new();
+    let refused = set.choose_for(new, "b").await.unwrap_err();
+    assert_eq!(
+        refused.code,
+        openseat_types::error::ErrorCode::BackendClosed
+    );
+    assert!(
+        refused.message.contains("`b` is closed"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(
+        refusal(set.of_space(new).await),
+        BackendError::Unassigned(format!("the space `{new}`"))
+    );
+    assert_eq!(set.choose_for(on_b, "b").await.unwrap().name, "b");
+}
+
 #[tokio::test]
 async fn establish_and_housekeeping_reach_every_backend() {
     let two = Two::new();

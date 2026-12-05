@@ -195,6 +195,10 @@ pub struct DeployConfig {
     /// TLS for custom domains, so a domain is reached at the port of the
     /// scheme, not at the port of the Hub's listener.
     pub domains_upstream: bool,
+    /// `[[backends]].publishers`: for each backend that has them, the Hub
+    /// groups whose members may deploy to it (C29). A backend not listed
+    /// admits everyone who may deploy.
+    pub publishers: BTreeMap<String, Vec<String>>,
 }
 
 /// The server's limits on runs of jobs, and the times the runner keeps.
@@ -371,6 +375,12 @@ impl DeployConfig {
             aliases_per_space: config.limits.aliases_per_space,
             domains_per_space: config.limits.domains_per_space,
             domains_upstream: config.content.tls_terminated_upstream,
+            publishers: config
+                .backends
+                .iter()
+                .filter(|b| !b.publishers.is_empty())
+                .map(|b| (b.name.clone(), b.publishers.clone()))
+                .collect(),
         }
     }
 }

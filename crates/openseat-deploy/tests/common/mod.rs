@@ -25,7 +25,7 @@ use openseat_secrets::Keys;
 use openseat_store::model::{
     Change, ChangeState, Deployment, DeploymentState, ServerRole, Space, User, Version,
 };
-use openseat_store::repo::{DeploymentRepo, SpaceRepo, UserRepo};
+use openseat_store::repo::{BackendRepo, DeploymentRepo, GroupRepo, SpaceRepo, UserRepo};
 use openseat_store::sqlite::SqliteStore;
 use openseat_types::api::deployments::DeploymentLogEvent;
 use openseat_types::error::{ErrorCode, Result};
@@ -366,6 +366,7 @@ pub fn config() -> DeployConfig {
         aliases_per_space: 5,
         domains_per_space: 3,
         domains_upstream: false,
+        publishers: Default::default(),
     }
 }
 
@@ -428,16 +429,30 @@ impl Hub {
     /// A Hub whose set has two backends, each over a fake of its own:
     /// `a`, the default, which is [`Hub::backend`], and `b`, returned.
     pub async fn with_backends_a_and_b() -> (Self, Scripted) {
+        Self::with_backends_a_and_b_and(config()).await
+    }
+
+    /// [`Hub::with_backends_a_and_b`] with this configuration, such as
+    /// `publishers` for `b`.
+    pub async fn with_backends_a_and_b_and(config: DeployConfig) -> (Self, Scripted) {
         let host = Self::host(Registry::builtin().unwrap()).await;
         let b = Scripted::new(FakeBackend::new());
         let hub = Self::on_set(
             host,
-            config(),
+            config,
             build_settings(),
             platform(),
             "a",
             vec![("b", b.clone())],
         );
+        // As a Hub's start records its backends.
+        hub.store
+            .sync_backends(
+                &[("a".into(), "test".into()), ("b".into(), "test".into())],
+                hub.now(),
+            )
+            .await
+            .unwrap();
         (hub, b)
     }
 
@@ -586,6 +601,60 @@ impl Hub {
 
     pub fn now(&self) -> i64 {
         self.clock.wall_ms()
+    }
+
+    /// A new publisher.
+    pub async fn user(&self, name: &str) -> UserId {
+        let user = User {
+            id: UserId::new(),
+            created_at: self.now(),
+            updated_at: self.now(),
+            revision: 1,
+            name: name.into(),
+            email: None,
+            role: ServerRole::Publisher,
+            password_hash: Some("x".into()),
+            must_change_password: false,
+            otp_expires_at: None,
+            disabled: false,
+            mail_off: false,
+            email_verified: true,
+        };
+        self.store.insert_user(&user).await.unwrap();
+        user.id
+    }
+
+    /// A local group of these members.
+    pub async fn group(&self, name: &str, members: &[UserId]) {
+        let group = openseat_store::model::Group {
+            id: openseat_types::id::GroupId::new(),
+            created_at: self.now(),
+            updated_at: self.now(),
+            revision: 1,
+            name: name.into(),
+            source: openseat_store::model::LOCAL_SOURCE.into(),
+        };
+        self.store.insert_group(&group).await.unwrap();
+        for member in members {
+            self.store
+                .add_group_member(group.id, *member, self.now())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Uploads the files and starts a deployment of them by `user`.
+    pub async fn begin_as(
+        &self,
+        space: SpaceId,
+        user: UserId,
+        files: &[(&str, &str)],
+    ) -> Deployment {
+        let bundle = self.upload(space, files).await;
+        self.deployer
+            .create_deployment(space, bundle, user, false)
+            .await
+            .unwrap()
     }
 
     /// Runs one statement on the database through a connection of its

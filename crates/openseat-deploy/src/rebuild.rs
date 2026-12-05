@@ -209,8 +209,9 @@ impl<S: Store + 'static> Deployer<S> {
     /// is started and again just before the space's turn, so that a space
     /// that changed meanwhile is skipped with the reason it has then.
     ///
-    /// This is the rebuild's skip rule: a later rule (a space on a
-    /// stopped or missing backend) is added here.
+    /// This is the rebuild's skip rule. A space on a stopped backend, or
+    /// on one that is no longer configured, is skipped with the reason
+    /// and the way out (C59, C32).
     pub(crate) async fn rebuild_skip_reason(
         &self,
         space: &Space,
@@ -218,6 +219,9 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<Option<String>> {
         if space.active_version_id.is_none() {
             return Ok(Some(NO_ACTIVE_VERSION.to_owned()));
+        }
+        if let Some(reason) = self.backend_skip_reason(space).await? {
+            return Ok(Some(reason));
         }
         if !include_owner_integrations
             && self

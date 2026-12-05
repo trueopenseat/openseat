@@ -25,6 +25,7 @@
 //! `adopt`, then [`Deployer::resume_rebuild`].
 
 pub mod approval;
+pub mod backends;
 pub mod bundle;
 pub mod change;
 pub mod config;

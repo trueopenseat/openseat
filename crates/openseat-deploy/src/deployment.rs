@@ -80,6 +80,9 @@ pub struct StartupSpecs {
     pub platform_changed: Vec<SpaceId>,
     /// Spaces whose spec could not be made, each with the reason.
     pub failed: Vec<(SpaceId, Error)>,
+    /// Spaces on a stopped backend (C59). They are not in `wanted`:
+    /// nothing of theirs runs until the backend is opened.
+    pub stopped: Vec<SpaceId>,
 }
 
 fn api_state(state: DeploymentState) -> ApiState {
@@ -160,6 +163,10 @@ struct Planned {
     /// The parameters the new version declares (stage 3d): the project
     /// file's, or for a foreign bundle the active version's (C20).
     params: ParamDecls,
+    /// The backend the deployment goes to, chosen and checked before the
+    /// plan (C28, C29); recorded for the space in the restore phase,
+    /// before anything is prepared there (C54).
+    backend: String,
 }
 
 impl Planned {
@@ -899,7 +906,7 @@ impl<S: Store + 'static> Deployer<S> {
                         ),
                     )
                 },
-                self.convert(&space, held, run.row.id, &run.log),
+                self.convert(&space, held, run.row.id, run.row.user_id, &run.log),
             )
             .await?;
             // The bundle is recorded before the archive goes: a restart
@@ -931,6 +938,14 @@ impl<S: Store + 'static> Deployer<S> {
                 run.row.keep_settings,
                 run.row.foreign_bundle_id.is_some(),
                 run.row.trigger == DeploymentTrigger::Rebuild,
+                // The backend admits the user who started the deployment,
+                // the follower for one that following started, and for a
+                // rebuild the space's owner (C29).
+                if run.row.trigger == DeploymentTrigger::Rebuild {
+                    space.owner_id
+                } else {
+                    run.row.user_id
+                },
             ),
         )
         .await?;
@@ -1034,8 +1049,10 @@ impl<S: Store + 'static> Deployer<S> {
         error
     }
 
-    /// The plan phase: the project file, the content type's plan, and the
-    /// settings checked against the operator's limits.
+    /// The plan phase: the project file, the space's backend, the content
+    /// type's plan, and the settings checked against the operator's
+    /// limits. `user` is who the backend must admit.
+    #[allow(clippy::too_many_arguments)]
     async fn plan(
         &self,
         space: &Space,
@@ -1044,6 +1061,7 @@ impl<S: Store + 'static> Deployer<S> {
         keep_settings: bool,
         from_foreign: bool,
         rebuild: bool,
+        user: UserId,
     ) -> Result<Planned> {
         let inner = &self.inner;
         let text = std::fs::read_to_string(bundle_dir.join(project::FILE_NAME)).map_err(|e| {
@@ -1054,6 +1072,15 @@ impl<S: Store + 'static> Deployer<S> {
         })?;
         let mut project = ProjectFile::parse(&text)?;
         check_project(space, &project)?;
+        // The backend is chosen before anything is planned for it, and
+        // nothing falls through to another (C28, C31).
+        let backend = self.choose_backend(space, &project, user).await?;
+        if let Some(image) = &project.backend.image {
+            log.hub(&format!(
+                "`[backend] image = \"{}\"` has no effect: the backend `{backend}` has no images",
+                image.escape_default()
+            ));
+        }
         // A space without a type takes the bundle's, and the kind of that
         // type as it is defined now.
         let typed;
@@ -1299,6 +1326,7 @@ impl<S: Store + 'static> Deployer<S> {
             kept,
             compat_of_bundle: from_foreign,
             params,
+            backend,
         })
     }
 
@@ -1407,14 +1435,13 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<Restored> {
         let inner = &self.inner;
         // The space's backend is recorded before anything is prepared for
-        // it there (C54): its data directory or a private environment. A
-        // space with none recorded is on the default backend until a later
-        // piece chooses by the project file.
-        let chosen = space
-            .backend
-            .clone()
-            .unwrap_or_else(|| inner.backends.default_name().to_owned());
-        let named = inner.backends.choose_for(space.id, &chosen).await?;
+        // it there (C54): its data directory or a private environment. It
+        // is the one the plan phase chose; a space recorded on another
+        // meanwhile is refused with `backend.mismatch`.
+        let named = inner
+            .backends
+            .choose_for(space.id, &planned.backend)
+            .await?;
         let backend = named.name.clone();
         let Some(env_plan) = planned.plan.environment().cloned() else {
             log.hub("this content needs no environment; nothing is restored");
@@ -2235,6 +2262,19 @@ impl<S: Store + 'static> Deployer<S> {
                     continue;
                 }
             }
+            // A space on a stopped backend runs nothing until the backend
+            // is opened again (C59).
+            match self.backend_stopped(space.id).await {
+                Ok(true) => {
+                    specs.stopped.push(space.id);
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    specs.failed.push((space.id, error));
+                    continue;
+                }
+            }
             match self.wanted_spec(space.id).await {
                 Ok(Some(spec)) => specs.wanted.push((space.id, spec)),
                 Ok(None) => {}
@@ -2246,13 +2286,18 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Whether the space's active version has an environment that was
     /// built for another platform than this host's: the space's state is
-    /// then `platform_changed` until it is deployed again.
+    /// then `platform_changed` until it is deployed again. So is a space
+    /// on a backend that is no longer configured (C32), with the detail
+    /// `backend_missing` ([`Deployer::backend_missing`]).
     pub async fn platform_changed(&self, space: SpaceId) -> Result<bool> {
         let inner = &self.inner;
         let space = self.space(space).await?;
         let Some(version_id) = space.active_version_id else {
             return Ok(false);
         };
+        if self.backend_missing(space.id).await? {
+            return Ok(true);
+        }
         let environment_id = inner
             .store
             .version(version_id)
