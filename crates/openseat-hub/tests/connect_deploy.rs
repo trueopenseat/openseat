@@ -221,7 +221,7 @@ impl World {
              [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
              [tools]\nuv = \"{1}\"\n\
              [[interpreters.python]]\nversion = \"{2}\"\npath = \"{PYTHON}\"\n\
-             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\
+             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n[safeguards]\nallow_unprotected = true\n\
              [extensions.connect]\nenabled = true\n{extra}",
             dir.path().display(),
             uv.display(),
