@@ -5,7 +5,7 @@
 
 use openseat_exec::backend::{
     Backend, BoxFuture, EnvKind, EnvironmentSpec, Established, InstanceRef, Interpreter, LogSink,
-    Protection, RunRef,
+    Protection, ReplaceCheck, RunRef,
 };
 use openseat_exec::conformance::{ready_check, test_spec};
 use openseat_exec::env::ResolveRequest;
@@ -127,6 +127,7 @@ fn env_spec(space: SpaceId) -> EnvironmentSpec {
         bundle: None,
         image: None,
         before_replacing: None,
+        taking_up: None,
     }
 }
 
@@ -347,9 +348,9 @@ async fn what_is_recorded_nowhere_is_removed_nowhere_and_a_missing_backend_refus
         refusal(set.remove_space(gone).await),
         BackendError::Missing("gone".into())
     );
-    set.remove_environment("no-record").await.unwrap();
+    set.remove_environment("no-record", None).await.unwrap();
     two.records.set_environment("on-b", "b");
-    set.remove_environment("on-b").await.unwrap();
+    set.remove_environment("on-b", None).await.unwrap();
     assert!(two.a.calls().is_empty());
     assert_eq!(
         two.b.calls(),
@@ -371,7 +372,7 @@ async fn cut_off_builds_are_put_right_before_a_removal_and_at_start() {
     let two = Two::new();
     let set = two.set();
     two.records.set_environment("on-b", "b");
-    set.remove_environment("on-b").await.unwrap();
+    set.remove_environment("on-b", None).await.unwrap();
     assert!(two.a.healed().is_empty());
     assert_eq!(
         two.b.healed(),
@@ -777,9 +778,9 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         },
         // `Environments`: checking and removal by the environment's
         // record; the rest by the space's backend.
-        "remove" => answer(set.remove_environment(route.key).await),
+        "remove" => answer(set.remove_environment(route.key, None).await),
         // Put right as the first step of a removal, by the record.
-        "heal" => answer(set.remove_environment(route.key).await),
+        "heal" => answer(set.remove_environment(route.key, None).await),
         "platform_changed" => answer(set.platform_changed(route.key).await),
         "plan" => answer(set.plan(route.space, &uv_plan(), Path::new("/b")).await),
         "plan_with_steps" => answer(
@@ -1952,4 +1953,162 @@ async fn memory_records_allocated_at_once_agree() {
     all.sort_unstable();
     all.dedup();
     assert_eq!(all.len(), others.len() + 1, "{given:?}");
+}
+
+/// The error a heal fails with while the earlier environment cannot be
+/// put back.
+fn heal_failure() -> Error {
+    Error::new(
+        ErrorCode::RestorePackageBuildFailed,
+        "the discard of the build was not answered",
+    )
+}
+
+/// A start of an instance from the environment `key`.
+fn instance_from(space: SpaceId, version: VersionId, key: &str) -> InstanceSpec {
+    let mut spec = instance_spec(space, version);
+    spec.env_path = Path::new("/fake/envs").join(key);
+    spec
+}
+
+/// The refusal of a start or a deployment of the held key `key`.
+fn held<T: std::fmt::Debug>(result: Result<T, Error>, key: &str) {
+    let e = result.unwrap_err();
+    assert_eq!(e.code, ErrorCode::RestorePackageBuildFailed, "{e}");
+    assert!(e.message.contains("is being put right"), "{e}");
+    assert!(e.message.contains("was not answered"), "{e}");
+    assert_eq!(
+        e.detail.as_ref().and_then(|d| d["environment"].as_str()),
+        Some(key)
+    );
+}
+
+/// C129(1), (5): when a build in place failed and the earlier environment
+/// cannot be put back, the key is held with no time limit: starts and
+/// deployments of it are refused, with why, for longer than any earlier
+/// bound (about seven seconds), through tries that fail again, and
+/// `held_environments` names it with its error and since when. Once it
+/// can be put right, the next pass of the housekeeping does, and the key
+/// is used again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_heal_that_keeps_failing_holds_the_key_until_a_pass_puts_it_right() {
+    let two = Two::new();
+    let set = two
+        .set()
+        .with_held_pauses(Duration::from_millis(100), Duration::from_millis(400));
+    let (space, version) = two.space_on("a");
+    let key = "cd".repeat(32);
+    two.a.fail_heals_of(&key, Some(heal_failure()));
+    two.a.set_prepare_error(Some(Error::new(
+        ErrorCode::RestorePackageBuildFailed,
+        "the build failed",
+    )));
+    let hold = set.hold_environment("a", &key).await.unwrap();
+    let mut spec = env_spec(space);
+    spec.key = key.clone();
+    spec.before_replacing = Some(ReplaceCheck::new(|| Box::pin(async { Ok(()) })).holding(hold));
+    assert_eq!(
+        set.prepare(spec, LogSink::discard())
+            .await
+            .unwrap_err()
+            .message,
+        "the build failed"
+    );
+    two.a.set_prepare_error(None);
+
+    let listed = set.held_environments();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, key);
+    assert_eq!(listed[0].1.backend.as_deref(), Some("a"));
+    assert_eq!(listed[0].1.error.code, ErrorCode::RestorePackageBuildFailed);
+    let since = listed[0].1.since;
+    assert!(since > 0);
+
+    let began = std::time::Instant::now();
+    while began.elapsed() < Duration::from_secs(8) {
+        held(set.start(instance_from(space, version, &key)).await, &key);
+        let mut spec = env_spec(space);
+        spec.key = key.clone();
+        held(set.prepare(spec, LogSink::discard()).await, &key);
+        held(set.hold_environment("a", &key).await, &key);
+        assert!(set.heal_held().await.is_empty());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let listed = set.held_environments();
+    assert_eq!(listed[0].1.since, since, "since its first failure");
+    assert!(listed[0].1.tries > 2, "tried again: {}", listed[0].1.tries);
+
+    two.a.fail_heals_of(&key, None);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(set.heal_held().await, std::slice::from_ref(&key));
+    assert!(set.held_environments().is_empty());
+    set.start(instance_from(space, version, &key))
+        .await
+        .unwrap();
+    drop(set.hold_environment("a", &key).await.unwrap());
+}
+
+/// C129(1): the failures of the heal at start hold their keys as a
+/// failure at use does, so that a restart leads to the same held state
+/// and not to a key that is believed. A use of the key once it can be put
+/// right tries again and goes on.
+#[tokio::test]
+async fn a_key_that_could_not_be_put_right_at_start_is_held_and_healed_at_use() {
+    let two = Two::new();
+    let set = two
+        .set()
+        .with_held_pauses(Duration::from_millis(50), Duration::from_millis(50));
+    let (space, version) = two.space_on("a");
+    let key = "ef".repeat(32);
+    two.a.fail_heals_of(&key, Some(heal_failure()));
+    let failed = set.heal_environments().await;
+    assert_eq!(failed[0].1.len(), 1);
+    assert_eq!(set.held_environments().len(), 1);
+    held(set.start(instance_from(space, version, &key)).await, &key);
+
+    two.a.fail_heals_of(&key, None);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    set.start(instance_from(space, version, &key))
+        .await
+        .unwrap();
+    assert!(set.held_environments().is_empty());
+}
+
+/// C129(3): a note no build owns holds its key, named with its own code,
+/// until an operator clears it; a removal of the key lets the hold go.
+#[tokio::test]
+async fn a_note_that_is_not_understood_holds_the_key_with_its_own_code() {
+    let two = Two::new();
+    let set = two.set();
+    let (space, _) = two.space_on("a");
+    let key = "01".repeat(32);
+    two.a.set_prepare_error(Some(Error::new(
+        ErrorCode::RestoreBuildNoteUnknown,
+        "the note is not understood",
+    )));
+    let mut spec = env_spec(space);
+    spec.key = key.clone();
+    let e = set
+        .prepare(spec.clone(), LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::RestoreBuildNoteUnknown);
+    let listed = set.held_environments();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].1.error.code, ErrorCode::RestoreBuildNoteUnknown);
+    two.a.set_prepare_error(None);
+    two.a.fail_heals_of(&key, Some(e));
+    let e = set
+        .prepare(spec.clone(), LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::RestoreBuildNoteUnknown);
+    assert!(e.message.contains("is being put right"), "{e}");
+
+    // The operator cleared it; the removal of the key ends the hold.
+    two.a.fail_heals_of(&key, None);
+    two.records.set_environment(&key, "a");
+    set.remove_environment(&key, None).await.unwrap();
+    assert!(set.held_environments().is_empty());
+    set.prepare(spec, LogSink::discard()).await.unwrap();
 }

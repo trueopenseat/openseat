@@ -3,6 +3,7 @@
 
 use crate::util::remove_tree;
 use crate::{Deployer, locked};
+use openseat_exec::ReplaceCheck;
 use openseat_store::model::{EnvironmentState, Millis, Remain, RemainKind, Space};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::error::{Error, ErrorCode, Result};
@@ -11,6 +12,8 @@ use openseat_types::id::{SpaceId, UserId};
 use serde_json::json;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// What a deletion did (C126(5)): the space is gone; `waiting` things of
@@ -334,15 +337,50 @@ impl<S: Store + 'static> Deployer<S> {
             };
             // On the backend recorded for it, and nowhere else. One whose
             // backend is not configured waits, marked, for it to be back.
-            if let Err(e) = inner.backends.remove_environment(&environment.key).await {
-                if matches!(
-                    openseat_exec::error::Error::of(&e),
-                    Some(openseat_exec::error::Error::Missing(_))
-                ) {
-                    tracing::warn!(environment = %environment.key, "not removed: {e}");
+            // Whether it is still unused is read under the key's lock, which
+            // a deployment that takes it up reads under too (C129(2)).
+            let taken_up = Arc::new(AtomicBool::new(false));
+            let still_unused = {
+                let (store, taken_up) = (Arc::clone(&inner.store), Arc::clone(&taken_up));
+                let (id, revision) = (marked.id, marked.revision);
+                ReplaceCheck::new(move || {
+                    let (store, taken_up) = (Arc::clone(&store), Arc::clone(&taken_up));
+                    Box::pin(async move {
+                        match store.environment(id).await? {
+                            Some(row)
+                                if row.revision == revision
+                                    && row.state == EnvironmentState::Deleting =>
+                            {
+                                Ok(())
+                            }
+                            _ => {
+                                taken_up.store(true, Ordering::SeqCst);
+                                Err(Error::new(
+                                    ErrorCode::ConflictRevision,
+                                    "a deployment took the environment up",
+                                ))
+                            }
+                        }
+                    })
+                })
+            };
+            if let Err(e) = inner
+                .backends
+                .remove_environment(&environment.key, Some(still_unused))
+                .await
+            {
+                if taken_up.load(Ordering::SeqCst) {
                     continue;
                 }
-                return Err(e);
+                // The others are pruned all the same (C129(3)); this one
+                // stays marked, and is tried again at the next clean-up.
+                tracing::warn!(
+                    environment = %environment.key,
+                    code = %e.code,
+                    "not removed: {}",
+                    e.message
+                );
+                continue;
             }
             match inner
                 .store

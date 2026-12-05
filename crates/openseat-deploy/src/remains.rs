@@ -360,7 +360,7 @@ impl<S: Store + 'static> Deployer<S> {
                 self.busy_again(|| {
                     inner
                         .backends
-                        .remove_environment_on(row.backend.as_deref(), key)
+                        .remove_environment_on(row.backend.as_deref(), key, None)
                 })
                 .await
             }

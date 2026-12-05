@@ -544,3 +544,120 @@ async fn a_starting_hub_is_told_what_every_deployed_space_runs() {
     assert!(!next.deployer.platform_changed(moved.id).await.unwrap());
     assert_eq!(next.deployer.wanted_specs().await.unwrap().wanted.len(), 2);
 }
+
+/// C129(3): a key whose removal fails (here: its note of a build is not
+/// understood) stays, marked, and is named among the held environments;
+/// the clean-up goes on with the other keys and reports no error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_that_cannot_be_removed_does_not_stop_the_pruning_of_the_others() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let project = project("sales", "[retention]\nversions_kept = 1\n");
+    let mut versions = Vec::new();
+    for n in 1..=3 {
+        let lock = lock(n);
+        hub.deploy(
+            space.id,
+            &[
+                ("openseat.toml", &project),
+                ("main.py", "# main\n"),
+                ("uv.lock", &lock),
+            ],
+        )
+        .await;
+        versions.push(hub.active_version(space.id).await);
+    }
+    let env_of = |n: usize| versions[n].environment_id.unwrap();
+    let (first, second) = (
+        hub.store.environment(env_of(0)).await.unwrap().unwrap(),
+        hub.store.environment(env_of(1)).await.unwrap().unwrap(),
+    );
+    // The oldest, pruned first: a tree no build finished, under a note
+    // that is not understood.
+    let first_dir = hub.layout.environment(&first.key);
+    std::fs::create_dir_all(first_dir.join("lib")).unwrap();
+    let note = first_dir.with_file_name(format!(".building-{}", first.key));
+    std::fs::write(&note, "not an id of this Hub").unwrap();
+    let second_dir = hub.layout.environment(&second.key);
+    std::fs::create_dir_all(second_dir.join("lib")).unwrap();
+
+    let report = hub.deployer.run_once(hub.now() + 31 * DAY).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.environments, 1, "the other key is pruned");
+    assert!(!second_dir.exists());
+    assert!(hub.store.environment(second.id).await.unwrap().is_none());
+    // The first stays, as it was, and is held with its own code.
+    assert!(first_dir.join("lib").is_dir() && note.exists());
+    assert!(hub.store.environment(first.id).await.unwrap().is_some());
+    let held = hub.backends.held_environments();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].0, first.key);
+    assert_eq!(
+        held[0].1.error.code,
+        openseat_types::error::ErrorCode::RestoreBuildNoteUnknown
+    );
+}
+
+/// C129(2): a deployment that takes up a key the clean-up removed
+/// meanwhile, between the deployment's first read of the row and its
+/// build, stores the row again and goes on: the key is built anew (here
+/// the fake stands for the build), and the row is not lost under the
+/// version that uses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_that_finds_its_key_removed_stores_it_again() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let project = project("sales", "[retention]\nversions_kept = 1\n");
+    let (one, two) = (lock(1), lock(2));
+    let files_one = [
+        ("openseat.toml", project.as_str()),
+        ("main.py", "# main\n"),
+        ("uv.lock", one.as_str()),
+    ];
+    let files_two = [
+        ("openseat.toml", project.as_str()),
+        ("main.py", "# main\n"),
+        ("uv.lock", two.as_str()),
+    ];
+    hub.deploy(space.id, &files_one).await;
+    let used = hub.active_version(space.id).await.environment_id.unwrap();
+    let key = hub.store.environment(used).await.unwrap().unwrap().key;
+    hub.deploy(space.id, &files_two).await;
+    let dir = hub.layout.environment(&key);
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+
+    // The deployment of the first lockfile again has read the row and
+    // waits in its build; the clean-up removes the key meanwhile.
+    hub.backend.hold_prepare(true);
+    let again = hub.begin(space.id, &files_one).await;
+    hub.until("the build to begin", || async {
+        hub.backend.prepares_begun() >= 3
+    })
+    .await;
+    let report = hub.deployer.run_once(hub.now() + 31 * DAY).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.environments, 1);
+    assert!(!dir.exists());
+    assert!(hub.store.environment(used).await.unwrap().is_none());
+
+    hub.backend.hold_prepare(false);
+    let ended = hub.finish(again.id).await;
+    assert_eq!(
+        ended.state,
+        openseat_store::model::DeploymentState::Succeeded,
+        "{:?}",
+        hub.deployer.deployment_error(&ended)
+    );
+    let row = hub
+        .store
+        .environment(used)
+        .await
+        .unwrap()
+        .expect("stored again");
+    assert_eq!(row.key, key);
+    assert_eq!(row.state, openseat_store::model::EnvironmentState::Ready);
+    assert_eq!(
+        hub.active_version(space.id).await.environment_id,
+        Some(used)
+    );
+}

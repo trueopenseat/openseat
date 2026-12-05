@@ -507,15 +507,33 @@ async fn the_key_of_the_first_start_lets_one_hub_assign() {
             start(store.clone()),
         )
         .await;
-        assert_eq!(x.unwrap(), AtStart::Recorded { assigned: Some(1) });
+        assert_eq!(
+            x.unwrap(),
+            AtStart::Recorded {
+                assigned: Some(1),
+                environments: 0
+            }
+        );
         if guarded {
             assert!(waited);
             // The second found a backend recorded: no assignment.
-            assert_eq!(y.unwrap(), AtStart::Recorded { assigned: None });
+            assert_eq!(
+                y.unwrap(),
+                AtStart::Recorded {
+                    assigned: None,
+                    environments: 0
+                }
+            );
         } else {
             // Both decided that nothing was recorded: two assignments, and
             // two events `backend.assigned`.
-            assert_eq!(y.unwrap(), AtStart::Recorded { assigned: Some(0) });
+            assert_eq!(
+                y.unwrap(),
+                AtStart::Recorded {
+                    assigned: Some(0),
+                    environments: 0
+                }
+            );
         }
     })
     .await;

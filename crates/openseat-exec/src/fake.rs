@@ -5,7 +5,7 @@ use crate::backend::unknown_instance;
 use crate::backend::{
     Backend, BoxFuture, Capabilities, Capacity, Check, EnvironmentRef, EnvironmentSpec,
     Environments, Established, ExitReason, HubSocketPlace, InstanceRef, ListedInstance, LogSink,
-    Output, ProbeResult, Protection, RunRef, Status,
+    Output, ProbeResult, Protection, ReplaceCheck, RunRef, Status,
 };
 use crate::env::{ResolveRequest, Resolved};
 use crate::error::unsupported;
@@ -16,7 +16,7 @@ use openseat_types::plan::EnvironmentPlan;
 use openseat_types::spec::{
     InstanceMetadata, InstanceSpec, OutputTree, RunEnd, RunFinished, RunSpec, RunStatus,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -245,6 +245,9 @@ struct Inner {
     /// order, interleaved with the removals of environments as
     /// `Some("removed <key>")`.
     healed: Vec<Option<String>>,
+    /// The keys whose putting right fails, and with what: at a `heal` of
+    /// the key and in `heal_all`.
+    failing_heals: HashMap<String, Error>,
     /// The operations a test can find no other trace of, by name, in
     /// order: `images` and `plan_on_image`.
     asked: Vec<&'static str>,
@@ -377,6 +380,7 @@ impl FakeBackend {
                 runs: BTreeMap::new(),
                 removed_runs: Vec::new(),
                 healed: Vec::new(),
+                failing_heals: HashMap::new(),
                 asked: Vec::new(),
                 failing_removals: 0,
                 stuck_removals: std::collections::HashSet::new(),
@@ -906,6 +910,17 @@ impl FakeBackend {
         self.lock().held_starts = hold;
     }
 
+    /// Putting the key right fails with `error` from now on, at a `heal`
+    /// of it and in `heal_all`, as when the earlier environment cannot be
+    /// put back; `None` ends it.
+    pub fn fail_heals_of(&self, key: &str, error: Option<Error>) {
+        let mut inner = self.lock();
+        match error {
+            Some(error) => inner.failing_heals.insert(key.to_owned(), error),
+            None => inner.failing_heals.remove(key),
+        };
+    }
+
     /// Holds every `prepare` before it does anything, until released: a
     /// build under way.
     pub fn hold_prepares(&self, hold: bool) {
@@ -1036,6 +1051,11 @@ impl Backend for FakeBackend {
         while self.lock().held_prepares {
             tokio::task::yield_now().await;
         }
+        // As the environment builder does, under the key's lock, before it
+        // reads whether the environment is there and whole.
+        if let Some(check) = &spec.taking_up {
+            check.run().await?;
+        }
         // As the environment builder does, right before a finished
         // environment built for another platform is built in its place.
         if let Some(check) = &spec.before_replacing
@@ -1051,9 +1071,27 @@ impl Backend for FakeBackend {
             key: spec.key.clone(),
         });
         let reused = inner.prepared.iter().any(|p| p.key == spec.key);
-        inner.prepared.push(spec.clone());
+        // Without the checks, which hold their caller's state (a
+        // deployer and its store) that a test's next Hub must not find
+        // still held.
+        inner.prepared.push(EnvironmentSpec {
+            taking_up: None,
+            before_replacing: None,
+            ..spec.clone()
+        });
         if let Some(error) = inner.prepare_error.clone() {
             log.line(&format!("fake build failed: {error}"));
+            // As the builder does when the earlier environment cannot be
+            // put back after a build in its place failed: the hold is
+            // kept (C129(1)).
+            if let (Some(heal), Some(hold)) = (
+                inner.failing_heals.get(&spec.key).cloned(),
+                spec.before_replacing
+                    .as_ref()
+                    .and_then(ReplaceCheck::take_hold),
+            ) {
+                hold.keep_failed(&heal);
+            }
             return Err(error);
         }
         log.line("fake build finished");
@@ -1708,7 +1746,7 @@ impl Environments for FakeBackend {
         self.environments()?.platform_changed(key)
     }
 
-    fn remove(&self, key: &str) -> BoxFuture<'_, Result<()>> {
+    fn remove(&self, key: &str, still_unused: Option<ReplaceCheck>) -> BoxFuture<'_, Result<()>> {
         let mut inner = self.lock();
         inner.calls.push(Call::RemoveEnvironment {
             key: key.to_owned(),
@@ -1718,8 +1756,11 @@ impl Environments for FakeBackend {
         let (environments, key) = (self.environments(), key.to_owned());
         Box::pin(async move {
             match environments {
-                Some(environments) => environments.remove(&key).await,
-                None => Ok(()),
+                Some(environments) => environments.remove(&key, still_unused).await,
+                None => match still_unused {
+                    Some(check) => check.run().await,
+                    None => Ok(()),
+                },
             }
         })
     }
@@ -1748,9 +1789,16 @@ impl Environments for FakeBackend {
     }
 
     fn heal(&self, key: &str) -> BoxFuture<'_, Result<()>> {
-        self.lock().healed.push(Some(key.to_owned()));
+        let failing = {
+            let mut inner = self.lock();
+            inner.healed.push(Some(key.to_owned()));
+            inner.failing_heals.get(key).cloned()
+        };
         let (environments, key) = (self.environments(), key.to_owned());
         Box::pin(async move {
+            if let Some(e) = failing {
+                return Err(e);
+            }
             match environments {
                 Some(environments) => environments.heal(&key).await,
                 None => Ok(()),
@@ -1759,13 +1807,25 @@ impl Environments for FakeBackend {
     }
 
     fn heal_all(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
-        self.lock().healed.push(None);
+        let failing: Vec<(String, Error)> = {
+            let mut inner = self.lock();
+            inner.healed.push(None);
+            let mut failing: Vec<_> = inner
+                .failing_heals
+                .iter()
+                .map(|(key, e)| (key.clone(), e.clone()))
+                .collect();
+            failing.sort_by(|a, b| a.0.cmp(&b.0));
+            failing
+        };
         let environments = self.environments();
         Box::pin(async move {
-            match environments {
+            let mut all = match environments {
                 Some(environments) => environments.heal_all().await,
                 None => Vec::new(),
-            }
+            };
+            all.extend(failing);
+            all
         })
     }
 }
@@ -1934,6 +1994,7 @@ mod tests {
             steps: Vec::new(),
             bundle: None,
             before_replacing: None,
+            taking_up: None,
             key: "ab".repeat(32),
             kind: EnvKind::PythonUvLock,
             lockfile: "/b/uv.lock".into(),
@@ -2077,7 +2138,7 @@ mod tests {
         let err = Environments::plan(&fake, &plan, Path::new("/b"), SpaceId::new()).unwrap_err();
         assert_eq!(err.code, ErrorCode::PlanToolUnavailable);
         assert_eq!(Environments::platform_changed(&fake, "k"), None);
-        Environments::remove(&fake, "k").await.unwrap();
+        Environments::remove(&fake, "k", None).await.unwrap();
         assert_eq!(fake.calls(), [Call::RemoveEnvironment { key: "k".into() }]);
     }
 

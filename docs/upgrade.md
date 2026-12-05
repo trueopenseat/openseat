@@ -280,6 +280,9 @@ What happens, and what the test checks:
     versions and environments, and each approval of a space's owner, to
     the default backend, which is named `default` when there is no
     `[[backends]]` table. The event `backend.assigned` records it once.
+    An environment stored later with no backend is given the default at
+    the next start; the Hub's log says how many, and an event
+    `backend.assigned` with `environments` records it.
     Nothing else changes until a second backend is configured: unit
     names, paths, plans and environment keys stay as they were, and the
     instances and runs that are running go on. The assignment, its
@@ -487,7 +490,10 @@ nothing. An environment built again in its place is
 kept beside it until the new one is finished, and put back if the build
 fails, is cancelled, or is cut off by a stop of the Hub. Meanwhile no
 instance or run starts from it on this server: such starts wait for the
-build. A space that follows a branch goes on
+build. If the earlier environment cannot be put back, the environment is
+held until it is: starts and deployments of it are refused, the Hub tries
+again without an end, and `openseat admin status` names it (see
+[troubleshooting.md](./troubleshooting.md#restorebuild_note_unknown)). A space that follows a branch goes on
 following it. A space with an integration attached as `owner` is skipped
 unless `--include-owner-integrations` is given, since its owner must
 approve it again afterwards. See `openseat admin rebuild` in

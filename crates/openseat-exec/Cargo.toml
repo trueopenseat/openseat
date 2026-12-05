@@ -30,6 +30,9 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process"] }
 toml.workspace = true
+# The log an operator reads: an environment that could not be put back
+# (C129(1)).
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

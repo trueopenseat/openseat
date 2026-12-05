@@ -5835,3 +5835,84 @@ Decision C130, points (3) to (6).
   test, so a fault fails the job instead of hanging it. The crossing of
   `a_crossing_whose_operation_directory_keeps_filling_ends_and_says_so`
   also has a limit of its own.
+
+### Stage 4, piece 4.0-C: changed after its sixth review
+
+Builds in place, as decision C129 (1) to (5) says.
+
+- An environment whose earlier copy could not be put back after a build
+  in its place failed or was cancelled is now held with no time limit
+  (C129(1)). Before, the clean-up let the hold go after five tries, a
+  few seconds in all (not the minutes the section above suggests), and
+  wrote the failure to a deployment log that was already closed, so
+  nobody saw it, and starts then ran from a half-removed tree. Now:
+  - no start of an instance or a run, and no deployment, uses the key;
+    each is refused with the code of the error the Hub met and a message
+    that says the environment "is being put right", and why;
+  - the Hub tries again at each start or deployment of the key, and in
+    its housekeeping, which looks at held keys every 15 seconds; the
+    pause before each try doubles from one second up to five minutes,
+    and the tries never end;
+  - the hold goes only when the earlier environment is back or the key
+    was removed;
+  - every failure, the first one too, is written to the Hub's log;
+  - `openseat admin status` names each held key, its backend, its error,
+    since when and how many tries failed (a `held:` line; the new field
+    `environments_held` of the status);
+  - a restart leads to the same state: what the heal at start could not
+    put right is held in the same way, not believed.
+  The clean-up after a failed or cancelled build no longer retries by
+  itself; it tries once and hands the hold over.
+- A removal of an environment by the clean-up and a deployment that takes
+  the same key up no longer both go ahead (C129(2)). The removal reads,
+  under the key's lock, whether the row is still the one it marked for
+  removal. A deployment reads, under the same lock and before the builder
+  looks at the files, whether the row is being removed or was removed: a
+  row marked for removal is `building` again, a row removed is stored
+  again, and the builder builds the key anew when its files are gone.
+  `Environments::remove` takes the clean-up's check
+  (`still_unused`), and `EnvironmentSpec` has the deployment's
+  (`taking_up`). The builder no longer looks at the files before it
+  takes the lock.
+- A note of a build that is not understood has its own code,
+  `restore.build_note_unknown` (the operator's fault), not
+  `instance.lost` (C129(3)). There are now 138 error codes. The key is
+  held and named in `admin status` until an operator clears it;
+  [troubleshooting.md](docs/troubleshooting.md#restorebuild_note_unknown)
+  says what to remove on each kind. The clean-up goes on with the other
+  keys when one cannot be removed; that key stays marked, is written to
+  the log, and is tried again at the next clean-up.
+- Smaller points (C129(4)):
+  - large trees (the unfinished tree, what an earlier removal left, the
+    earlier environment once the new one is finished) are removed off
+    the runtime's threads;
+  - a removal whose caller goes away keeps the key's lock until the
+    files are gone, and a removal finds a file already gone without
+    failing;
+  - the environments given the default backend at a start, because they
+    had none, are written to the log and stored as an event
+    `backend.assigned` with `environments`, in both stores; the pin of
+    SQLite's SQL follows;
+  - a run whose backend's state is not known is treated as stopped when
+    runs are taken up at start, as elsewhere.
+- Tests:
+  - `a_heal_that_keeps_failing_holds_the_key_until_a_pass_puts_it_right`,
+    `a_key_that_could_not_be_put_right_at_start_is_held_and_healed_at_use`
+    and `a_note_that_is_not_understood_holds_the_key_with_its_own_code`
+    (`crates/openseat-exec/tests/set.rs`);
+  - `a_key_is_taken_up_or_removed_and_never_both` (`env/mod.rs`), both
+    orders and both at once; `a_failed_heal_keeps_the_hold_until_the_earlier_one_is_back`
+    now holds longer than any earlier bound;
+    `a_note_that_is_not_understood_leaves_the_tree_and_is_reported` checks
+    the code;
+  - `a_key_that_cannot_be_removed_does_not_stop_the_pruning_of_the_others`
+    and `a_deployment_that_finds_its_key_removed_stores_it_again`
+    (`crates/openseat-deploy/tests/retention.rs`);
+  - `an_environment_with_no_backend_is_given_the_default_at_start` checks
+    the event; the status round trip has a held environment.
+- `a_removal_cut_off_half_way_is_never_believed_or_put_back` failed for a
+  user who is not root: it wrote its marker into a finished environment,
+  which is read-only. It now opens the directory's mode first and gives
+  it back after (`in_sealed`), also where it removes the marker and where
+  it marks an earlier environment set aside. The tests of `env` pass as
+  an unprivileged user.

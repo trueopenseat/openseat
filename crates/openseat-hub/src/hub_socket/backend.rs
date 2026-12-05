@@ -344,8 +344,12 @@ impl Environments for SocketBackend {
         self.inner.platform_changed(key)
     }
 
-    fn remove(&self, key: &str) -> BoxFuture<'_, Result<()>> {
-        self.inner.remove(key)
+    fn remove(
+        &self,
+        key: &str,
+        still_unused: Option<openseat_exec::ReplaceCheck>,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.inner.remove(key, still_unused)
     }
 
     fn heal(&self, key: &str) -> BoxFuture<'_, Result<()>> {
@@ -401,7 +405,7 @@ mod tests {
 
         assert!(backend.heal_all().await.is_empty());
         backend.heal(&key).await.unwrap();
-        Environments::remove(&backend, &key).await.unwrap();
+        Environments::remove(&backend, &key, None).await.unwrap();
         assert_eq!(
             fake.healed(),
             [None, Some(key.clone()), Some(format!("removed {key}"))]

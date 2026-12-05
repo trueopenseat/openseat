@@ -31,7 +31,7 @@
 use crate::backend::{
     BoxFuture, Capabilities, Capacity, Check, DynBackend, EnvironmentRef, EnvironmentSpec,
     Environments, FoundImage, HubSocketPlace, ImageUse, InstanceRef, ListedInstance, LogSink,
-    ProbeResult, Protection, RunRef, Status, unknown_instance,
+    ProbeResult, Protection, ReplaceCheck, RunRef, Status, unknown_instance,
 };
 use crate::env::{ResolveRequest, Resolved};
 use crate::error::Error as BackendError;
@@ -242,8 +242,18 @@ pub struct Backends {
     stops: HashMap<String, tokio::sync::watch::Sender<u64>>,
     /// One per environment key that has been built again in its place on
     /// this node: held for writing while it is, and for reading by every
-    /// start of an instance or a run from that environment.
-    environments: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
+    /// start of an instance or a run from that environment; and held with
+    /// no time limit while it could not be put right (C129(1)).
+    environments: Mutex<HashMap<String, Arc<KeyGate>>>,
+    /// The pauses before a held key is tried again: the first, and the
+    /// bound of their doubling.
+    held_pauses: (Duration, Duration),
+}
+
+/// One environment key on this node.
+struct KeyGate {
+    lock: Arc<tokio::sync::RwLock<()>>,
+    held: Arc<crate::backend::HeldKey>,
 }
 
 impl fmt::Debug for Backends {
@@ -288,31 +298,201 @@ impl Backends {
             gates,
             stops,
             environments: Mutex::new(HashMap::new()),
+            held_pauses: (
+                crate::backend::HELD_FIRST_PAUSE,
+                crate::backend::HELD_PAUSE_BOUND,
+            ),
         })
     }
 
-    fn environment_lock(&self, key: &str) -> Arc<tokio::sync::RwLock<()>> {
-        let mut locks = self.environments.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(locks.entry(key.to_owned()).or_default())
+    /// The same set, whose held keys are tried again after `first`, then
+    /// after pauses that double up to `bound`: for tests.
+    #[must_use]
+    pub fn with_held_pauses(mut self, first: Duration, bound: Duration) -> Self {
+        self.held_pauses = (first, bound);
+        self
+    }
+
+    fn gate_of(&self, key: &str) -> Arc<KeyGate> {
+        let mut gates = self.environments.lock().unwrap_or_else(|e| e.into_inner());
+        let (first, bound) = self.held_pauses;
+        Arc::clone(gates.entry(key.to_owned()).or_insert_with(|| {
+            Arc::new(KeyGate {
+                lock: Arc::default(),
+                held: Arc::new(crate::backend::HeldKey::with_pauses(first, bound)),
+            })
+        }))
     }
 
     /// Keeps every start of an instance or a run from the environment
     /// `key` on this node waiting until the guard is dropped: the
-    /// environment is built again in its place. Starts under way end
-    /// first, so that a check made once this returns sees them.
-    pub async fn hold_environment(&self, key: &str) -> crate::backend::EnvironmentHold {
-        crate::backend::EnvironmentHold::new(self.environment_lock(key).write_owned().await)
+    /// environment is built again in its place, on the backend `name`.
+    /// Starts under way end first, so that a check made once this returns
+    /// sees them. When the earlier environment cannot be put back, the
+    /// builder keeps the hold for the key ([`HeldKey`]). A key held so is
+    /// refused here, after one more try to put it right when its pause
+    /// has passed.
+    ///
+    /// [`HeldKey`]: crate::backend::HeldKey
+    pub async fn hold_environment(
+        &self,
+        name: &str,
+        key: &str,
+    ) -> Result<crate::backend::EnvironmentHold> {
+        let gate = self.gate_of(key);
+        loop {
+            self.check_held(Some(name), key).await?;
+            // A key held meanwhile is refused, not waited for.
+            match tokio::time::timeout(
+                Duration::from_millis(500),
+                Arc::clone(&gate.lock).write_owned(),
+            )
+            .await
+            {
+                Ok(guard) => {
+                    return Ok(crate::backend::EnvironmentHold::kept_by(
+                        guard,
+                        Arc::clone(&gate.held),
+                        Some(name.to_owned()),
+                    ));
+                }
+                Err(_) => continue,
+            }
+        }
     }
 
     /// Waits while the environment at `env_path` is held
     /// ([`Backends::hold_environment`]), then keeps it from being held
-    /// until the start has ended.
+    /// until the start has ended. A key held because it could not be put
+    /// right refuses the start (C129(1)), after one more try when its
+    /// pause has passed.
     async fn using_environment(
         &self,
+        name: &str,
         env_path: Option<&Path>,
-    ) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
-        let key = env_path?.file_name()?.to_str()?;
-        Some(self.environment_lock(key).read_owned().await)
+    ) -> Result<Option<tokio::sync::OwnedRwLockReadGuard<()>>> {
+        let Some(key) = env_path
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+        else {
+            return Ok(None);
+        };
+        let gate = self.gate_of(key);
+        loop {
+            self.check_held(Some(name), key).await?;
+            match tokio::time::timeout(
+                Duration::from_millis(500),
+                Arc::clone(&gate.lock).read_owned(),
+            )
+            .await
+            {
+                Ok(guard) => return Ok(Some(guard)),
+                Err(_) => continue,
+            }
+        }
+    }
+
+    /// `Ok` when the key is not held. A held key whose pause has passed is
+    /// tried again on the backend that puts it right (or `name`); the hold
+    /// goes when that succeeds. Otherwise the refusal, with why.
+    async fn check_held(&self, name: Option<&str>, key: &str) -> Result<()> {
+        let gate = self.gate_of(key);
+        let Some(failure) = gate.held.failure() else {
+            return Ok(());
+        };
+        if gate.held.due() {
+            let backend = failure.backend.as_deref().or(name);
+            if let Some(backend) = backend.and_then(|b| self.get(b)) {
+                match backend.backend.heal(key).await {
+                    Ok(()) => {
+                        self.put_right(key, &backend.name);
+                        return Ok(());
+                    }
+                    Err(e) => self.failed_again(&gate, key, &backend.name, e),
+                }
+            }
+        }
+        let failure = gate.held.failure().unwrap_or(failure);
+        Err(crate::backend::held_refusal(key, &failure))
+    }
+
+    fn put_right(&self, key: &str, backend: &str) {
+        let gate = self.gate_of(key);
+        if gate.held.failure().is_some() {
+            gate.held.release();
+            tracing::warn!(
+                environment = %key,
+                backend = %backend,
+                "the environment was put right; it is no longer held"
+            );
+        }
+    }
+
+    fn failed_again(&self, gate: &KeyGate, key: &str, backend: &str, e: Error) {
+        tracing::error!(
+            environment = %key,
+            backend = %backend,
+            code = %e.code,
+            "the environment could not be put right, again: {}; it stays held, and is tried \
+             again later",
+            e.message
+        );
+        gate.held.failed(None, Some(backend.to_owned()), e);
+    }
+
+    /// Holds a key that could not be put right (C129(1), (3)): at start,
+    /// or when a deployment met a note it does not understand. The failure
+    /// is logged for the operator.
+    fn hold_failed(&self, key: &str, backend: &str, e: Error) {
+        let gate = self.gate_of(key);
+        tracing::error!(
+            environment = %key,
+            backend = %backend,
+            code = %e.code,
+            "the environment could not be put right: {}; nothing starts from it until it is, \
+             and the Hub tries again at each use of it and in its housekeeping",
+            e.message
+        );
+        let guard = Arc::clone(&gate.lock).try_write_owned().ok();
+        gate.held.failed(guard, Some(backend.to_owned()), e);
+    }
+
+    /// The keys held because they could not be put right, each with why
+    /// and since when: for `admin status`.
+    pub fn held_environments(&self) -> Vec<(String, crate::backend::HeldFailure)> {
+        let gates = self.environments.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held: Vec<_> = gates
+            .iter()
+            .filter_map(|(key, gate)| Some((key.clone(), gate.held.failure()?)))
+            .collect();
+        held.sort_by(|a, b| a.0.cmp(&b.0));
+        held
+    }
+
+    /// Tries again every held key whose pause has passed: from the
+    /// housekeeping, without an end (C129(1)). The keys put right.
+    pub async fn heal_held(&self) -> Vec<String> {
+        let mut healed = Vec::new();
+        for (key, failure) in self.held_environments() {
+            let gate = self.gate_of(&key);
+            if !gate.held.due() {
+                continue;
+            }
+            let Some(name) = failure.backend.as_deref() else {
+                continue;
+            };
+            let Some(named) = self.get(name) else {
+                continue;
+            };
+            match named.backend.heal(&key).await {
+                Ok(()) => {
+                    self.put_right(&key, name);
+                    healed.push(key);
+                }
+                Err(e) => self.failed_again(&gate, &key, name, e),
+            }
+        }
+        healed
     }
 
     pub fn get(&self, name: &str) -> Option<&Named> {
@@ -639,9 +819,15 @@ impl Backends {
 
     async fn start_with(&self, named: &Named, spec: InstanceSpec) -> Result<InstanceRef> {
         // Before the backend's gate, which a change of its state waits for.
-        let _environment = self.using_environment(Some(&spec.env_path)).await;
-        let _starting = self.starting(named).await;
         let id = spec.instance_id.clone();
+        let _environment = match self
+            .using_environment(&named.name, Some(&spec.env_path))
+            .await
+        {
+            Ok(environment) => environment,
+            Err(e) => return Err(self.refused(&id, e)),
+        };
+        let _starting = self.starting(named).await;
         if let Err(e) = self.check_starting(named).await {
             return Err(self.refused(&id, e));
         }
@@ -708,7 +894,9 @@ impl Backends {
     }
 
     async fn start_run_with(&self, named: &Named, spec: RunSpec) -> Result<RunRef> {
-        let _environment = self.using_environment(spec.env_path.as_deref()).await;
+        let _environment = self
+            .using_environment(&named.name, spec.env_path.as_deref())
+            .await?;
         let _starting = self.starting(named).await;
         self.check_starting(named).await?;
         require(named)?;
@@ -760,16 +948,27 @@ impl Backends {
         spec: EnvironmentSpec,
         log: LogSink,
     ) -> Result<EnvironmentRef> {
+        // A key held because it could not be put right is refused, after
+        // one more try when its pause has passed (C129(1)).
+        self.check_held(Some(&named.name), &spec.key).await?;
+        let key = spec.key.clone();
         match self
             .build(named, || require(named), named.backend.prepare(spec, log))
             .await
         {
             Build::Done(environment) => Ok(environment),
-            Build::Refused(e) | Build::Cancelled(e) => Err(e),
+            Build::Refused(e) | Build::Cancelled(e) => {
+                // A note no build owns stays until an operator clears it:
+                // the key is held and named in `admin status` (C129(3)).
+                if e.code == ErrorCode::RestoreBuildNoteUnknown {
+                    self.hold_failed(&key, &named.name, e.clone());
+                }
+                Err(e)
+            }
             Build::StoppedAfter(environment, mut e) => {
                 if !environment.reused
                     && let Err(removed) = self
-                        .remove_environment_on(Some(&named.name), &environment.key)
+                        .remove_environment_on(Some(&named.name), &environment.key, None)
                         .await
                 {
                     e.message = format!(
@@ -1242,24 +1441,45 @@ impl Backends {
 
     /// Removes an environment on the backend recorded for it. An environment with none recorded is removed
     /// nowhere.
-    pub async fn remove_environment(&self, key: &str) -> Result<()> {
+    pub async fn remove_environment(
+        &self,
+        key: &str,
+        still_unused: Option<ReplaceCheck>,
+    ) -> Result<()> {
         let name = self.records.environment(key).await?;
-        self.remove_environment_on(name.as_deref(), key).await
+        self.remove_environment_on(name.as_deref(), key, still_unused)
+            .await
     }
 
     /// Removes an environment on the backend `name`, read before its
     /// record went. `None` removes nothing. What a build that was cut off
     /// left there is put right first, by its runner, which alone can
     /// remove what is still a build's.
-    pub async fn remove_environment_on(&self, name: Option<&str>, key: &str) -> Result<()> {
+    pub async fn remove_environment_on(
+        &self,
+        name: Option<&str>,
+        key: &str,
+        still_unused: Option<ReplaceCheck>,
+    ) -> Result<()> {
         let Some(name) = name else {
             return Ok(());
         };
         let backend = Arc::clone(&self.named(name)?.backend);
-        backend.heal(key).await?;
+        if let Err(e) = backend.heal(key).await {
+            // A note no build owns stays until an operator clears it: the
+            // key is held and named in `admin status` (C129(3)).
+            if e.code == ErrorCode::RestoreBuildNoteUnknown {
+                self.hold_failed(key, name, e.clone());
+            }
+            return Err(e);
+        }
         // Under the key's lock, which puts right again what a build cut
-        // off meanwhile left.
-        backend.remove(key).await
+        // off meanwhile left, and reads there whether the key is still
+        // unused (C129(2)).
+        backend.remove(key, still_unused).await?;
+        // A key that was held is held no longer once it is gone.
+        self.put_right(key, name);
+        Ok(())
     }
 
     /// Puts right, on every backend, what builds that were cut off left
@@ -1268,7 +1488,13 @@ impl Backends {
     pub async fn heal_environments(&self) -> Vec<(String, Vec<(String, Error)>)> {
         let mut all = Vec::new();
         for named in &self.named {
-            all.push((named.name.clone(), named.backend.heal_all().await));
+            let failed = named.backend.heal_all().await;
+            // Held as a failure at use is (C129(1)): a restart leads to
+            // the same held state, not to a key that is believed.
+            for (key, e) in &failed {
+                self.hold_failed(key, &named.name, e.clone());
+            }
+            all.push((named.name.clone(), failed));
         }
         all
     }

@@ -196,6 +196,32 @@ async fn assigned_event_in(
     Ok(())
 }
 
+/// Stores the event `backend.assigned` for environments given the default
+/// at a start, in the caller's transaction.
+async fn environments_assigned_event_in(
+    conn: &mut SqliteConnection,
+    name: &str,
+    environments: u64,
+    now: Millis,
+) -> StoreResult<()> {
+    let detail = serde_json::json!({ "backend": name, "environments": environments });
+    let event = Event::new("backend.assigned", now).detail(detail);
+    execute(
+        sqlx::query(
+            "INSERT INTO events (id, created_at, space_id, actor_id, kind, reason, detail,
+                source_addr)
+             VALUES (?, ?, NULL, NULL, ?, NULL, ?, NULL)",
+        )
+        .bind(event.id.to_string())
+        .bind(event.created_at)
+        .bind(&event.kind)
+        .bind(event.detail.to_string()),
+        &mut *conn,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Assigns and records the event, in the caller's transaction.
 async fn assign_with_event_in(
     conn: &mut SqliteConnection,
@@ -239,15 +265,21 @@ impl BackendRepo for SqliteStore {
         }
         // An environment that has no backend still is given the default
         // at every start, so that what is asked of its backend is never
-        // left unanswered (C124(4)).
-        execute(
+        // left unanswered (C124(4)), and the event says so (C129(4)).
+        let environments = execute(
             sqlx::query("UPDATE environments SET backend = ? WHERE backend IS NULL")
                 .bind(start.default.to_owned()),
             &mut *tx,
         )
         .await?;
+        if environments > 0 {
+            environments_assigned_event_in(&mut tx, start.default, environments, start.now).await?;
+        }
         tx.commit().await.map_err(map_error)?;
-        Ok(AtStart::Recorded { assigned })
+        Ok(AtStart::Recorded {
+            assigned,
+            environments,
+        })
     }
 
     async fn assign_before_first_start(

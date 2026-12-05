@@ -511,6 +511,12 @@ pub struct EnvironmentSpec {
     /// moved. Required for such a build: without it, the call is refused
     /// and nothing is moved.
     pub before_replacing: Option<ReplaceCheck>,
+    /// Made under the key's lock before anything else, by a deployment
+    /// that takes the key up (C129(2)): it records that the key is used
+    /// again, so that a removal that waits for the lock leaves it alone.
+    /// What lies at the key's place is read only after it: a removal that
+    /// came first leaves nothing, and the environment is built anew.
+    pub taking_up: Option<ReplaceCheck>,
 }
 
 /// A configured image as a kind with images found it (stage 4.3, C81):
@@ -587,15 +593,200 @@ impl ReplaceCheck {
 
 /// Keeps every start from an environment on this node waiting while it
 /// is held ([`crate::Backends::hold_environment`]).
-#[derive(Debug)]
 pub struct EnvironmentHold {
-    _guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    /// Where the hold is kept when the earlier environment cannot be put
+    /// back ([`EnvironmentHold::keep_failed`]), with the backend that
+    /// puts it right.
+    kept_by: Option<(Arc<HeldKey>, Option<String>)>,
 }
 
 impl EnvironmentHold {
+    /// A hold that nothing keeps after a failure: it goes when dropped.
+    #[cfg(test)]
     pub(crate) fn new(guard: tokio::sync::OwnedRwLockWriteGuard<()>) -> Self {
-        Self { _guard: guard }
+        Self {
+            guard,
+            kept_by: None,
+        }
     }
+
+    /// A hold that a failure to put the earlier environment back leaves in
+    /// `held`, for the backend `backend` to put right.
+    pub(crate) fn kept_by(
+        guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+        held: Arc<HeldKey>,
+        backend: Option<String>,
+    ) -> Self {
+        Self {
+            guard,
+            kept_by: Some((held, backend)),
+        }
+    }
+
+    /// The earlier environment could not be put back (C129(1)): the hold is
+    /// kept, with no time limit, in the key's [`HeldKey`], until the key is
+    /// put right or removed. Starts and deployments of the key are refused
+    /// meanwhile, with `error`. A hold made without a place to keep it goes.
+    pub fn keep_failed(self, error: &Error) {
+        if let Some((held, backend)) = self.kept_by {
+            held.keep(self.guard, backend, error.clone());
+        }
+    }
+}
+
+impl fmt::Debug for EnvironmentHold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EnvironmentHold")
+    }
+}
+
+/// The first pause before a key held after a failure is tried again, and
+/// the bound its doubling stops at (C129(1)).
+pub const HELD_FIRST_PAUSE: Duration = Duration::from_secs(1);
+pub const HELD_PAUSE_BOUND: Duration = Duration::from_secs(300);
+
+/// One environment key on this node whose earlier environment could not
+/// be put back after a cut-off or failed build in place, or whose note of
+/// a build is not understood (C129(1), (3)). Empty while the key is not
+/// held.
+pub struct HeldKey {
+    state: std::sync::Mutex<Option<Held>>,
+    first: Duration,
+    bound: Duration,
+}
+
+impl Default for HeldKey {
+    fn default() -> Self {
+        Self::with_pauses(HELD_FIRST_PAUSE, HELD_PAUSE_BOUND)
+    }
+}
+
+struct Held {
+    /// The hold itself, when a build in place had one: starts wait no
+    /// more for it, they are refused while it is here.
+    _guard: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    failure: HeldFailure,
+    next_try: std::time::Instant,
+    pause: Duration,
+}
+
+/// Why a key is held, since when and on which backend.
+#[derive(Clone, Debug)]
+pub struct HeldFailure {
+    /// The last error.
+    pub error: Error,
+    /// The first failure, in milliseconds since the epoch.
+    pub since: i64,
+    /// The backend that puts it right; `None` when it is not known.
+    pub backend: Option<String>,
+    /// How many times it failed.
+    pub tries: u64,
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+impl HeldKey {
+    /// A key that, once held, is tried again after `first`, then after
+    /// pauses that double up to `bound`.
+    pub fn with_pauses(first: Duration, bound: Duration) -> Self {
+        Self {
+            state: std::sync::Mutex::new(None),
+            first,
+            bound,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Held>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Holds the key after a failure: with the hold of the build in place
+    /// when there is one. A key already held keeps its first time.
+    pub fn keep(
+        &self,
+        guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+        backend: Option<String>,
+        error: Error,
+    ) {
+        self.failed(Some(guard), backend, error);
+    }
+
+    /// Records a failure to put the key right: the first holds the key,
+    /// a later one doubles the pause before the next try, up to the bound.
+    pub fn failed(
+        &self,
+        guard: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+        backend: Option<String>,
+        error: Error,
+    ) {
+        let (first, bound) = (self.first, self.bound);
+        let mut state = self.lock();
+        match state.as_mut() {
+            Some(held) => {
+                held.pause = (held.pause * 2).min(bound);
+                held.next_try = std::time::Instant::now() + held.pause;
+                held.failure.error = error;
+                held.failure.tries += 1;
+                if held.failure.backend.is_none() {
+                    held.failure.backend = backend;
+                }
+                if held._guard.is_none() {
+                    held._guard = guard;
+                }
+            }
+            None => {
+                *state = Some(Held {
+                    _guard: guard,
+                    failure: HeldFailure {
+                        error,
+                        since: now_millis(),
+                        backend,
+                        tries: 1,
+                    },
+                    next_try: std::time::Instant::now() + first,
+                    pause: first,
+                });
+            }
+        }
+    }
+
+    /// Why the key is held; `None` when it is not.
+    pub fn failure(&self) -> Option<HeldFailure> {
+        self.lock().as_ref().map(|held| held.failure.clone())
+    }
+
+    /// Whether the key is held and its pause has passed: it is to be
+    /// tried again.
+    pub fn due(&self) -> bool {
+        self.lock()
+            .as_ref()
+            .is_some_and(|held| std::time::Instant::now() >= held.next_try)
+    }
+
+    /// The key was put right or removed: the hold goes.
+    pub fn release(&self) {
+        self.lock().take();
+    }
+}
+
+/// The refusal of a start or a deployment of a held key (C129(1)).
+pub fn held_refusal(key: &str, failure: &HeldFailure) -> Error {
+    let mut error = Error::new(
+        failure.error.code,
+        format!(
+            "the environment `{key}` is being put right: putting back its earlier copy failed \
+             ({}), and the Hub tries again. Nothing starts from it until then; `openseat \
+             admin status` names it",
+            failure.error.message
+        ),
+    );
+    error.detail = Some(serde_json::json!({ "environment": key }));
+    error
 }
 
 impl fmt::Debug for ReplaceCheck {
@@ -1050,10 +1241,12 @@ pub trait Environments: Send + Sync + 'static {
     fn platform_changed(&self, key: &str) -> Option<bool>;
 
     /// Removes an environment's files. Succeeds when there are none.
-    /// Under the lock a build of the key holds: what a cut-off build left
-    /// is put right first ([`Environments::heal`]), and nothing that is
-    /// partly removed is ever believed finished or put back.
-    fn remove(&self, key: &str) -> BoxFuture<'_, Result<()>>;
+    /// Under the lock a build of the key holds: `still_unused`, when
+    /// given, is asked first and its error ends the call with nothing
+    /// removed (C129(2)); then what a cut-off build left is put right
+    /// ([`Environments::heal`]), and nothing that is partly removed is
+    /// ever believed finished or put back.
+    fn remove(&self, key: &str, still_unused: Option<ReplaceCheck>) -> BoxFuture<'_, Result<()>>;
 
     /// Puts right what a build of `key` that was cut off left: the
     /// runner discards what is still the build's, and an earlier
@@ -1160,9 +1353,11 @@ impl Environments for EnvBuilder {
         EnvBuilder::platform_changed(self, key)
     }
 
-    fn remove(&self, key: &str) -> BoxFuture<'_, Result<()>> {
+    fn remove(&self, key: &str, still_unused: Option<ReplaceCheck>) -> BoxFuture<'_, Result<()>> {
         let key = key.to_owned();
-        Box::pin(async move { EnvBuilder::remove(self, &key, &crate::env::LocalRunner).await })
+        Box::pin(async move {
+            EnvBuilder::remove(self, &key, still_unused, &crate::env::LocalRunner).await
+        })
     }
 
     fn heal(&self, key: &str) -> BoxFuture<'_, Result<()>> {
@@ -1220,9 +1415,12 @@ macro_rules! environments_of_backend {
             fn remove(
                 &self,
                 key: &str,
+                still_unused: Option<$crate::backend::ReplaceCheck>,
             ) -> $crate::backend::BoxFuture<'_, openseat_types::error::Result<()>> {
                 let key = key.to_owned();
-                Box::pin(async move { <$backend>::remove_environment(self, &key).await })
+                Box::pin(async move {
+                    <$backend>::remove_environment(self, &key, still_unused).await
+                })
             }
 
             fn heal(
