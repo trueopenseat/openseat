@@ -2265,3 +2265,33 @@ Changed after the review:
   there (`docs/platforms.md`); no package is built.
 - A 24-hour run, and a reading of the helper and the build proxy by a
   person other than their author.
+
+### Stage 4, piece 4.0-A
+
+The neutral acceptance suite (C46): the end-to-end tests that name no
+mechanism run on the backend `OPENSEAT_TEST_BACKEND` names. Tests,
+their harness, scripts and CI only; the Hub is unchanged.
+
+- `OPENSEAT_TEST_BACKEND` unset, or `process`: the `process` backend, as
+  before; the same tests run. `systemd`: the systemd backend of a host
+  that `scripts/host-tests.sh` set up, with the helper's data directory,
+  interpreters, tools and user range. Any other value fails the test and
+  names the variable; the `check` job shows that with `podman`.
+- The neutral files: `e2e_fastapi`, `e2e_sessions`, `e2e_per_user`,
+  `e2e_jobs`, `e2e_hub_socket`, `e2e_unstable_parts`, `e2e_variants`,
+  `e2e_scheduler`. A part that names a mechanism of the `process`
+  backend asks `common::mechanism_only`, which on `systemd` prints
+  `SKIPPED (names a mechanism)` and what it is: the `TESTING ONLY`
+  notices, the refusal of a public space, a process found by its command
+  line, a run that reads or links a file of the test's, a setuid file in
+  an output, and the test speaking on a Hub socket as the space's user.
+- On `systemd` each test empties the helper's data directory first and
+  deletes its spaces at its end (`common::delete_spaces`), also when it
+  fails: the tests of a run share the directory.
+- `scripts/host-tests.sh` builds the eight programs and runs them as the
+  Hub's user with `OPENSEAT_TEST_BACKEND=systemd`, after the host tests,
+  or alone with the name `neutral`. The `host`, `aarch64` and `userland`
+  jobs run them so.
+- The configuration of a Hub on the helper, `host_config` and
+  `missing_controllers` moved from `e2e_systemd.rs` to `tests/common`.
+- `docs/platforms.md` says what the neutral suite is and where it runs.

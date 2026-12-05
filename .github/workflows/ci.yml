@@ -190,6 +190,19 @@ jobs:
       # dependencies can be saved; run as root below.
       - name: Build the tests
         run: cargo test --workspace --locked --no-run
+      # The neutral suite (C46) fails on a backend it does not know, and
+      # names the variable. It fails before its Hub is set up.
+      - name: An unknown test backend fails the neutral suite
+        run: |
+          bin=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'e2e_sessions-*' | head -n 1)
+          [ -n "$bin" ] || { echo "the test program e2e_sessions was not built"; exit 1; }
+          if OPENSEAT_TEST_BACKEND=podman "$bin" > "$RUNNER_TEMP/unknown-backend.log" 2>&1; then
+            cat "$RUNNER_TEMP/unknown-backend.log"
+            echo "the neutral test passed on an unknown backend"
+            exit 1
+          fi
+          grep -q 'OPENSEAT_TEST_BACKEND is `podman`' "$RUNNER_TEMP/unknown-backend.log" \
+            || { cat "$RUNNER_TEMP/unknown-backend.log"; exit 1; }
       # The tests create files owned by other users and start processes in
       # their own groups, so they run as root. They build real Python and R
       # environments and need the network.

@@ -2,13 +2,26 @@
 //! with the testing-only `process` backend in a temporary directory, the
 //! real `openseat` CLI, and a small HTTP client that names its `Host`
 //! itself, so that no test depends on DNS.
+//!
+//! The neutral suite (C46): the end-to-end tests that name no mechanism
+//! run on the backend `OPENSEAT_TEST_BACKEND` names. Unset, or `process`,
+//! is the `process` backend, as above. `systemd` is the systemd backend
+//! of a host that `scripts/host-tests.sh` set up: the Hub then uses the
+//! helper's data directory, interpreters, tools and user range, from the
+//! configuration `OPENSEAT_HOST_CONFIG` names. Any other value fails the
+//! test. A part of a neutral test that names a mechanism of the `process`
+//! backend asks [`mechanism_only`] first, which says aloud that it is
+//! skipped elsewhere.
 
 #![allow(dead_code)]
 
 use futures_util::{SinkExt, StreamExt};
+use openseat_types::config::HubConfig;
+use openseat_types::paths::DEFAULT_CONFIG_FILE;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
@@ -75,12 +88,400 @@ pub fn find_uv() -> PathBuf {
         .expect("uv is on the PATH")
 }
 
+/// The version of the Python a test's Hub lists: `PYTHON`'s, or on
+/// `systemd` the helper's first.
 pub fn python_version() -> String {
+    if test_backend() == TestBackend::Systemd {
+        return host_config().interpreters.python[0].version.clone();
+    }
     let output = Command::new(PYTHON)
         .args(["-c", "import platform; print(platform.python_version())"])
         .output()
         .expect("python runs");
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+// ------------------------------------------------------------ backends
+
+/// The variable that chooses the backend of the neutral suite.
+pub const BACKEND_VARIABLE: &str = "OPENSEAT_TEST_BACKEND";
+
+/// The backend the content of a test's Hub runs on (C46).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestBackend {
+    /// The testing-only `process` backend, in the test's own directory.
+    Process,
+    /// The systemd backend, over the helper `scripts/host-tests.sh` runs.
+    Systemd,
+}
+
+impl TestBackend {
+    /// The backend a value of `OPENSEAT_TEST_BACKEND` names. No value is
+    /// `process`.
+    pub fn named(value: Option<&str>) -> Result<TestBackend, String> {
+        match value {
+            None | Some("process") => Ok(TestBackend::Process),
+            Some("systemd") => Ok(TestBackend::Systemd),
+            Some(other) => Err(format!(
+                "{BACKEND_VARIABLE} is `{other}`: the end-to-end tests run on `process` (the \
+                 default) or `systemd`"
+            )),
+        }
+    }
+}
+
+/// The backend of this run of the tests. Fails the test for a value it
+/// does not know.
+pub fn test_backend() -> TestBackend {
+    let value = std::env::var_os(BACKEND_VARIABLE).map(|v| v.to_string_lossy().into_owned());
+    TestBackend::named(value.as_deref()).unwrap_or_else(|why| panic!("{why}"))
+}
+
+/// Whether the part of a neutral test that follows is skipped because it
+/// names a mechanism of the `process` backend: its files, `/proc`, or
+/// content that runs as the test's own user. On `process` it runs. On
+/// any other backend this says so and returns true.
+pub fn mechanism_only(what: &str) -> bool {
+    match test_backend() {
+        TestBackend::Process => false,
+        TestBackend::Systemd => {
+            eprintln!("SKIPPED (names a mechanism): {what}");
+            true
+        }
+    }
+}
+
+/// The helper's configuration: a Hub on the systemd backend must use the
+/// same data directory, interpreters, tools and user range.
+pub fn host_config() -> HubConfig {
+    let path = std::env::var_os("OPENSEAT_HOST_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_FILE));
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "cannot read the helper's configuration {}: {e}. Set OPENSEAT_HOST_CONFIG",
+            path.display()
+        )
+    });
+    HubConfig::parse(&text).unwrap_or_else(|e| panic!("{}: {}", path.display(), e.message))
+}
+
+/// The control-group controllers limits need and this host lacks.
+pub fn missing_controllers() -> Vec<&'static str> {
+    let enabled = std::fs::read_to_string("/sys/fs/cgroup/system.slice/cgroup.controllers")
+        .or_else(|_| std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers"))
+        .unwrap_or_default();
+    ["memory", "pids", "cpu"]
+        .into_iter()
+        .filter(|needed| !enabled.split_whitespace().any(|have| have == *needed))
+        .collect()
+}
+
+/// The configuration of a Hub on the systemd backend: the helper's
+/// directories, and the protections `require` names.
+pub fn hub_config(host: &HubConfig, port: u16, require: Option<&[&str]>) -> String {
+    hub_config_with(
+        host,
+        port,
+        &format!("mode = \"subdomain\"\ndomain = \"{CONTENT_DOMAIN}\"\n"),
+        require,
+    )
+}
+
+/// As [`hub_config`], with another `[content]` table.
+pub fn hub_config_with(
+    host: &HubConfig,
+    port: u16,
+    content: &str,
+    require: Option<&[&str]>,
+) -> String {
+    let python = &host.interpreters.python[0];
+    let require = match require {
+        // The default: all six.
+        None => String::new(),
+        Some(names) => format!(
+            "require = [{}]\n",
+            names
+                .iter()
+                .map(|n| format!("\"{n}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    let mut r = String::new();
+    for interpreter in &host.interpreters.r {
+        r.push_str(&format!(
+            "\n[[interpreters.r]]\nversion = \"{}\"\npath = \"{}\"\n",
+            interpreter.version,
+            interpreter.path.display()
+        ));
+    }
+    // The tools the helper lets a run see are the ones the Hub names.
+    for tool in &host.tools.installed {
+        r.push_str(&format!(
+            "\n[[tools.installed]]\nname = \"{}\"\nversion = \"{}\"\npath = \"{}\"\n",
+            tool.name,
+            tool.version,
+            tool.path.display()
+        ));
+    }
+    let repositories = &host.repositories;
+    let repository = match &repositories.r {
+        Some(url) => format!("r = \"{url}\"\n"),
+        None => String::new(),
+    };
+    format!(
+        "[server]\nhub_host = \"{}\"\nlisten = \"127.0.0.1:{port}\"\n\
+         data_dir = \"{}\"\nkeys_dir = \"{}\"\nallow_insecure_cookies = true\n\n\
+         [content]\n{content}\n\
+         [isolation]\nuid_range = [{}, {}]\n{require}\n\
+         [tools]\nuv = \"{}\"\nrenv_version = \"{}\"\n\n\
+         [repositories]\n{repository}r_platform = \"{}\"\nallowed_hosts = [{}]\n\n\
+         [[interpreters.python]]\nversion = \"{}\"\npath = \"{}\"\n{r}\n\
+         [[backends]]\nname = \"systemd\"\nkind = \"systemd\"\ndefault = true\n",
+        HUB_HOST,
+        host.server.data_dir.display(),
+        host.server.keys_dir.display(),
+        host.isolation.uid_range[0],
+        host.isolation.uid_range[1],
+        host.tools.uv.display(),
+        host.tools.renv_version,
+        repositories.r_platform,
+        repositories
+            .allowed_hosts
+            .iter()
+            .map(|h| format!("\"{h}\""))
+            .collect::<Vec<_>>()
+            .join(", "),
+        python.version,
+        python.path.display(),
+    )
+}
+
+/// The directories of the helper's data directory that
+/// `scripts/host-tests.sh` makes. A fresh start empties them and keeps
+/// them.
+const HOST_DATA_DIRS: [&str; 10] = [
+    "bundles",
+    "envs",
+    "builds",
+    "spaces",
+    "runs",
+    "logs",
+    "logs/instances",
+    "logs/builds",
+    "logs/deployments",
+    "logs/runs",
+];
+
+/// Empties the helper's data directory as far as the Hub's user may, so
+/// that a neutral test starts as on a new installation: no database, no
+/// environment, bundle, output or log. The tests of a run share the
+/// directory, and each makes its first administrator. What belongs to a
+/// space's user, which an earlier test that failed may have left, stays.
+fn empty_host_data(data: &Path) {
+    fn clear(dir: &Path, below: &str) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = format!("{below}{}", entry.file_name().to_string_lossy());
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            if is_dir && HOST_DATA_DIRS.contains(&name.as_str()) {
+                clear(&path, &format!("{name}/"));
+            } else if is_dir {
+                // Environments and bundles are read-only.
+                let _ = Command::new("chmod")
+                    .arg("-R")
+                    .arg("u+w")
+                    .arg(&path)
+                    .status();
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    clear(data, "");
+}
+
+/// The helper's configuration for a neutral test on the systemd backend,
+/// after checking that this test runs as the Hub's user.
+fn neutral_host() -> HubConfig {
+    let host = host_config();
+    let owner = std::fs::metadata(&host.server.data_dir)
+        .unwrap_or_else(|e| {
+            panic!(
+                "the helper's data directory {}: {e}",
+                host.server.data_dir.display()
+            )
+        })
+        .uid();
+    let me = rustix::process::geteuid().as_raw();
+    assert_eq!(
+        me, owner,
+        "on {BACKEND_VARIABLE}=systemd a test runs as the Hub's user, the owner of the helper's \
+         data directory (user id {owner}); use `scripts/host-tests.sh neutral`"
+    );
+    host
+}
+
+/// Empties the helper's data directory and returns the configuration of
+/// a Hub on the systemd backend with this `[content]` table. It requires
+/// every protection, or all but resource limits where this host's control
+/// groups cannot enforce those, as `e2e_systemd.rs` does.
+pub fn fresh_systemd_config(port: u16, content: &str) -> String {
+    let host = neutral_host();
+    empty_host_data(&host.server.data_dir);
+    let controllers = missing_controllers();
+    let five = [
+        "fs_isolation",
+        "distinct_identity",
+        "survives_hub_restart",
+        "network_policy",
+        "peer_isolation",
+    ];
+    let require = if controllers.is_empty() {
+        None
+    } else {
+        eprintln!(
+            "NOT VERIFIED HERE: resource limits of the units: this host's control groups have \
+             no {} controller. The Hub requires the other five protections.",
+            controllers.join(", ")
+        );
+        Some(&five[..])
+    };
+    hub_config_with(&host, port, content, require)
+}
+
+/// One request that never fails the test: for the clean-up of a Hub that
+/// is being dropped, perhaps while a test fails. The status and the body,
+/// or `None`.
+fn try_request(
+    port: u16,
+    method: &str,
+    host: &str,
+    path: &str,
+    bearer: Option<&str>,
+) -> Option<(u16, Vec<u8>)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .ok()?;
+    let authorization = bearer.map_or(String::new(), |b| format!("Authorization: {b}\r\n"));
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{authorization}\
+         Content-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let mut parsed_headers = [httparse::EMPTY_HEADER; 64];
+    let mut response = httparse::Response::new(&mut parsed_headers);
+    let httparse::Status::Complete(head) = response.parse(&raw).ok()? else {
+        return None;
+    };
+    let chunked = response.headers.iter().any(|h| {
+        h.name.eq_ignore_ascii_case("transfer-encoding")
+            && String::from_utf8_lossy(h.value).contains("chunked")
+    });
+    let body = if chunked {
+        unchunk(&raw[head..]).0
+    } else {
+        raw[head..].to_vec()
+    };
+    Some((response.code?, body))
+}
+
+/// Deletes every space of the Hub on `port`, as the administrator whose
+/// token is given, and waits a while for the units of their instances and
+/// runs to stop. Never fails the test: what it could not do it says.
+pub fn delete_spaces_at(port: u16, host: &str, token: &str) {
+    let bearer = format!("Bearer {token}");
+    let names: Vec<String> =
+        match try_request(port, "GET", host, "/api/v1/spaces?limit=200", Some(&bearer)) {
+            Some((200, body)) => serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|list| {
+                    list["items"].as_array().map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|space| space["name"].as_str().map(str::to_owned))
+                            .collect()
+                    })
+                })
+                .unwrap_or_default(),
+            other => {
+                eprintln!(
+                    "NOTE: the spaces of this test could not be listed for deletion: {:?}",
+                    other.map(|(status, body)| (
+                        status,
+                        String::from_utf8_lossy(&body).into_owned()
+                    ))
+                );
+                return;
+            }
+        };
+    if names.is_empty() {
+        return;
+    }
+    for name in &names {
+        match try_request(
+            port,
+            "DELETE",
+            host,
+            &format!("/api/v1/spaces/{name}"),
+            Some(&bearer),
+        ) {
+            Some((204, _)) => {}
+            other => eprintln!(
+                "NOTE: the space {name} was not deleted: {:?}",
+                other.map(|(status, body)| (status, String::from_utf8_lossy(&body).into_owned()))
+            ),
+        }
+    }
+    // The units of instances and runs; the next test starts without them.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let listed = Command::new("systemctl")
+            .args([
+                "list-units",
+                "--plain",
+                "--no-legend",
+                "--state=active,activating,deactivating",
+                "openseat-i-*",
+                "openseat-r-*",
+            ])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default();
+        if listed.is_empty() {
+            return;
+        }
+        if Instant::now() > deadline {
+            eprintln!("NOTE: units still run after the spaces were deleted:\n{listed}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// The clean-up at the end of a neutral test on the systemd backend: the
+/// helper's data directory is shared by the tests of a run, so the spaces
+/// of this one are deleted, and with them their units and their users.
+/// The Hub is started again for it if the test had stopped it. Never
+/// fails the test.
+pub fn delete_spaces(hub: &mut Hub) {
+    let Some(token) = hub.stored_token("admin") else {
+        eprintln!("NOTE: no administrator signed in on the profile `admin`; spaces are left");
+        return;
+    };
+    if hub.child.is_none() && !hub.started_quietly() {
+        eprintln!("NOTE: the Hub did not start again; the spaces of this test are left");
+        return;
+    }
+    delete_spaces_at(hub.port, &hub.hub_host(), &token);
 }
 
 pub fn free_port() -> u16 {
@@ -463,6 +864,9 @@ pub struct Hub {
     pub dir: tempfile::TempDir,
     pub port: u16,
     child: Option<Child>,
+    /// The helper's data directory, for a Hub of the neutral suite on the
+    /// systemd backend; `None` for a Hub whose data is in `dir`.
+    host_data: Option<PathBuf>,
 }
 
 impl Hub {
@@ -473,8 +877,10 @@ impl Hub {
         ))
     }
 
-    /// The same Hub with another `[content]` table.
+    /// The same Hub with another `[content]` table. Its backend is the
+    /// one `OPENSEAT_TEST_BACKEND` names.
     pub fn with_content(content: &str) -> Hub {
+        let backend = test_backend();
         // A short path: instance sockets live below it, and a socket's
         // path has little room.
         let dir = tempfile::Builder::new()
@@ -483,22 +889,32 @@ impl Hub {
             .unwrap();
         let port = free_port();
         let root = dir.path().display();
-        let config = format!(
-            "[server]\nhub_host = \"{HUB_HOST}\"\nlisten = \"127.0.0.1:{port}\"\n\
-             data_dir = \"{root}/data\"\nkeys_dir = \"{root}/keys\"\n\
-             allow_insecure_cookies = true\n\n\
-             [content]\n{content}\n\
-             [tools]\nuv = \"{}\"\n\n\
-             [[interpreters.python]]\nversion = \"{}\"\npath = \"{PYTHON}\"\n\n\
-             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
-            find_uv().display(),
-            python_version(),
-        );
+        let (config, host_data) = match backend {
+            TestBackend::Process => (
+                format!(
+                    "[server]\nhub_host = \"{HUB_HOST}\"\nlisten = \"127.0.0.1:{port}\"\n\
+                     data_dir = \"{root}/data\"\nkeys_dir = \"{root}/keys\"\n\
+                     allow_insecure_cookies = true\n\n\
+                     [content]\n{content}\n\
+                     [tools]\nuv = \"{}\"\n\n\
+                     [[interpreters.python]]\nversion = \"{}\"\npath = \"{PYTHON}\"\n\n\
+                     [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
+                    find_uv().display(),
+                    python_version(),
+                ),
+                None,
+            ),
+            TestBackend::Systemd => (
+                fresh_systemd_config(port, content),
+                Some(host_config().server.data_dir),
+            ),
+        };
         std::fs::write(dir.path().join("hub.toml"), config).unwrap();
         Hub {
             dir,
             port,
             child: None,
+            host_data,
         }
     }
 
@@ -520,6 +936,7 @@ impl Hub {
             dir,
             port,
             child: None,
+            host_data: None,
         }
     }
 
@@ -528,7 +945,10 @@ impl Hub {
     }
 
     pub fn data_dir(&self) -> PathBuf {
-        self.dir.path().join("data")
+        match &self.host_data {
+            Some(data) => data.clone(),
+            None => self.dir.path().join("data"),
+        }
     }
 
     pub fn log_path(&self) -> PathBuf {
@@ -568,21 +988,7 @@ impl Hub {
     /// [`Hub::api`] cannot reach, such as one that serves TLS.
     pub fn start_until(&mut self, ready: impl Fn(&Hub) -> bool) {
         assert!(self.child.is_none(), "the Hub runs already");
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.log_path())
-            .unwrap();
-        let child = Command::new(hub_binary())
-            .arg("serve")
-            .arg("--config")
-            .arg(self.config_path())
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .expect("the Hub starts");
-        self.child = Some(child);
+        self.child = Some(self.spawn().expect("the Hub starts"));
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if TcpStream::connect(("127.0.0.1", self.port)).is_ok() && ready(self) {
@@ -598,6 +1004,47 @@ impl Hub {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// `openseat-hub serve` with this configuration, its output in the log.
+    fn spawn(&self) -> std::io::Result<Child> {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.log_path())?;
+        Command::new(hub_binary())
+            .arg("serve")
+            .arg("--config")
+            .arg(self.config_path())
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .spawn()
+    }
+
+    /// Starts the Hub for a clean-up: as [`Hub::start`], but whether it
+    /// answers within a minute is returned, and nothing fails the test.
+    fn started_quietly(&mut self) -> bool {
+        let Ok(child) = self.spawn() else {
+            return false;
+        };
+        self.child = Some(child);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            let meta = try_request(self.port, "GET", &self.hub_host(), "/api/v1/meta", None);
+            if meta.is_some_and(|(status, _)| status == 200) {
+                return true;
+            }
+            if self
+                .child
+                .as_mut()
+                .is_some_and(|child| !matches!(child.try_wait(), Ok(None)))
+            {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
     }
 
     /// Ends the Hub with `SIGKILL`: nothing is flushed, nothing is told.
@@ -675,11 +1122,22 @@ impl Hub {
             .join("cli")
             .join(profile)
             .join("config.toml");
-        let text = std::fs::read_to_string(&path).expect("the profile exists");
+        assert!(path.is_file(), "the profile exists");
+        self.stored_token(profile).expect("the profile has a token")
+    }
+
+    /// The token the CLI stored for a profile, if it did.
+    fn stored_token(&self, profile: &str) -> Option<String> {
+        let path = self
+            .dir
+            .path()
+            .join("cli")
+            .join(profile)
+            .join("config.toml");
+        let text = std::fs::read_to_string(&path).ok()?;
         text.lines()
             .find_map(|line| line.trim().strip_prefix("token = "))
             .map(|value| value.trim_matches('"').to_owned())
-            .expect("the profile has a token")
     }
 
     /// A request to the Hub host, with a bearer token if given.
@@ -910,6 +1368,11 @@ impl Hub {
 
 impl Drop for Hub {
     fn drop(&mut self) {
+        // On the systemd backend the tests share the helper's data
+        // directory and its units outlive the Hub: this test's spaces go.
+        if self.host_data.is_some() {
+            delete_spaces(self);
+        }
         self.kill();
         // Instances outlive the Hub by design. Theirs are the processes
         // whose command line names this directory.

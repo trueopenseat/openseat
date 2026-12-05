@@ -9,6 +9,9 @@
 //! The `process` backend has no sandbox. That a build step runs inside
 //! the build sandbox, and sees nothing else, is a host test on systemd
 //! (`e2e_systemd.rs`).
+//!
+//! Part of the neutral suite: with `OPENSEAT_TEST_BACKEND=systemd` it runs
+//! on the systemd backend (`scripts/host-tests.sh neutral`).
 
 mod common;
 

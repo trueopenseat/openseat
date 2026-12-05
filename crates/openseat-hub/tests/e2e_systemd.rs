@@ -22,10 +22,11 @@
 
 mod common;
 
-use common::{ADMIN_PASSWORD, Hub, computed_by_shiny, project};
+use common::{
+    ADMIN_PASSWORD, Hub, computed_by_shiny, host_config, hub_config, missing_controllers, project,
+};
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::HELPER_SOCKET;
-use openseat_types::paths::DEFAULT_CONFIG_FILE;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -62,99 +63,6 @@ fn host_tests_can_run(missing: Option<String>, skip: Option<&str>) -> Result<boo
              where a skipped security test is acceptable and visible, as in the ordinary CI job"
         )),
     }
-}
-
-/// The control-group controllers limits need and this host lacks.
-fn missing_controllers() -> Vec<&'static str> {
-    let enabled = std::fs::read_to_string("/sys/fs/cgroup/system.slice/cgroup.controllers")
-        .or_else(|_| std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers"))
-        .unwrap_or_default();
-    ["memory", "pids", "cpu"]
-        .into_iter()
-        .filter(|needed| !enabled.split_whitespace().any(|have| have == *needed))
-        .collect()
-}
-
-/// The helper's configuration: the Hub must use the same data directory,
-/// interpreter and user range.
-fn host_config() -> HubConfig {
-    let path = std::env::var_os("OPENSEAT_HOST_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_FILE));
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-        panic!(
-            "cannot read the helper's configuration {}: {e}. Set OPENSEAT_HOST_CONFIG",
-            path.display()
-        )
-    });
-    HubConfig::parse(&text).unwrap_or_else(|e| panic!("{}: {}", path.display(), e.message))
-}
-
-/// The Hub's configuration for this test: the helper's directories, and
-/// the protections `require` names.
-fn hub_config(host: &HubConfig, port: u16, require: Option<&[&str]>) -> String {
-    let python = &host.interpreters.python[0];
-    let require = match require {
-        // The default: all six.
-        None => String::new(),
-        Some(names) => format!(
-            "require = [{}]\n",
-            names
-                .iter()
-                .map(|n| format!("\"{n}\""))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    };
-    let mut r = String::new();
-    for interpreter in &host.interpreters.r {
-        r.push_str(&format!(
-            "\n[[interpreters.r]]\nversion = \"{}\"\npath = \"{}\"\n",
-            interpreter.version,
-            interpreter.path.display()
-        ));
-    }
-    // The tools the helper lets a run see are the ones the Hub names.
-    for tool in &host.tools.installed {
-        r.push_str(&format!(
-            "\n[[tools.installed]]\nname = \"{}\"\nversion = \"{}\"\npath = \"{}\"\n",
-            tool.name,
-            tool.version,
-            tool.path.display()
-        ));
-    }
-    let repositories = &host.repositories;
-    let repository = match &repositories.r {
-        Some(url) => format!("r = \"{url}\"\n"),
-        None => String::new(),
-    };
-    format!(
-        "[server]\nhub_host = \"{}\"\nlisten = \"127.0.0.1:{port}\"\n\
-         data_dir = \"{}\"\nkeys_dir = \"{}\"\nallow_insecure_cookies = true\n\n\
-         [content]\nmode = \"subdomain\"\ndomain = \"{}\"\n\n\
-         [isolation]\nuid_range = [{}, {}]\n{require}\n\
-         [tools]\nuv = \"{}\"\nrenv_version = \"{}\"\n\n\
-         [repositories]\n{repository}r_platform = \"{}\"\nallowed_hosts = [{}]\n\n\
-         [[interpreters.python]]\nversion = \"{}\"\npath = \"{}\"\n{r}\n\
-         [[backends]]\nname = \"systemd\"\nkind = \"systemd\"\ndefault = true\n",
-        common::HUB_HOST,
-        host.server.data_dir.display(),
-        host.server.keys_dir.display(),
-        common::CONTENT_DOMAIN,
-        host.isolation.uid_range[0],
-        host.isolation.uid_range[1],
-        host.tools.uv.display(),
-        host.tools.renv_version,
-        repositories.r_platform,
-        repositories
-            .allowed_hosts
-            .iter()
-            .map(|h| format!("\"{h}\""))
-            .collect::<Vec<_>>()
-            .join(", "),
-        python.version,
-        python.path.display(),
-    )
 }
 
 fn line_of<'a>(report: &'a str, protection: &str) -> &'a str {
