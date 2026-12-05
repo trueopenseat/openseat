@@ -4272,9 +4272,10 @@ to S8). `docs/platforms.md` ("The shim") says what holds where.
   runner to discard what is still the build's (`BuildRunner::discard`).
   Under `systemd` that stops the build's unit and sends the helper
   `remove_build` for the key. On `process` the Hub removes the tree
-  itself, as before. A cancelled build does this from a task that takes
-  the key's lock, at once; failing that, the next build of the key does
-  it. The Hub notes each build under way at `envs/.building-<key>`, with
+  itself, as before. A cancelled build does this as it is dropped, while
+  it still holds the key's lock, when its runner's discard has nothing to
+  wait for (`process`); otherwise from a task that takes the key's lock,
+  at once. Failing that, the next build of the key does it. The Hub notes each build under way at `envs/.building-<key>`, with
   the build's id, so that the right unit is stopped after a crash (C115
   (7)).
 - A record is believed only as the Hub left it. Nothing at a key's place

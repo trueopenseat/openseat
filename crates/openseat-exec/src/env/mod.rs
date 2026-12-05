@@ -1821,9 +1821,30 @@ impl Drop for CutOff {
         if self.done {
             return;
         }
+        // Without a runtime, the next call for the key puts it right.
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        // The build that is dropped still holds the key's lock: what can
+        // be done at once is done here, under it. A process build's
+        // discard has nothing to wait for, so the earlier environment is
+        // back when the drop returns.
+        let mut waker = std::task::Context::from_waker(std::task::Waker::noop());
+        if let Some(discard) = self.discard.as_mut()
+            && let std::task::Poll::Ready(result) = discard.as_mut().poll(&mut waker)
+        {
+            self.discard = None;
+            let mut heal =
+                std::pin::pin!(heal_at(
+                    &self.key,
+                    &self.env_dir,
+                    &self.aside,
+                    |_| Box::pin(std::future::ready(result))
+                ));
+            // Nothing else in it waits: it ends in this one poll.
+            let _ = heal.as_mut().poll(&mut waker);
+            return;
+        }
         let mut cut_off = CutOff {
             key: std::mem::take(&mut self.key),
             env_dir: std::mem::take(&mut self.env_dir),
