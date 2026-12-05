@@ -87,8 +87,21 @@ pub async fn create(
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
     // Nothing is built or started on a backend that lacks a protection
-    // the operator requires.
-    let (backend, missing) = app.missing_protections(&granted.space)?;
+    // the operator requires. Checked here for the backend the space is
+    // known to deploy to: the one it is on, or the only one. A space on
+    // none yet, of a Hub with several, chooses at its plan phase from its
+    // project file, and the set of backends checks the chosen one before
+    // anything is built; a space on a backend that is no longer configured
+    // fails there with `backend.unknown` (C32).
+    let known = match &granted.space.backend {
+        Some(name) => app.backends.get(name).is_some(),
+        None => app.backends.names().len() == 1,
+    };
+    let (backend, missing) = if known {
+        app.missing_protections(&granted.space)?
+    } else {
+        (String::new(), Vec::new())
+    };
     if !missing.is_empty() {
         let names: Vec<&str> = missing.iter().map(|p| p.as_str()).collect();
         return Err(Error::new(

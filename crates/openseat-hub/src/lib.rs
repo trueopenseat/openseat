@@ -8,6 +8,7 @@
 //! its own.
 
 pub mod api;
+pub mod backend_records;
 pub mod backup;
 pub mod certs;
 pub mod check;
