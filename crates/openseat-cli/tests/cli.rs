@@ -3576,3 +3576,137 @@ fn admin_rebuild_follows_the_rebuild_and_exits_1_when_a_space_failed() {
     assert!(ran.stdout.contains("cancelled"), "{ran:#?}");
     assert_eq!(mock.calls("POST", &format!("{path}/cancel")).len(), 1);
 }
+
+fn backend_info(
+    name: &str,
+    state: openseat_types::api::backends::BackendState,
+    default: bool,
+) -> openseat_types::api::backends::BackendInfo {
+    openseat_types::api::backends::BackendInfo {
+        name: name.into(),
+        kind: "systemd".into(),
+        state,
+        default,
+        testing_only: false,
+        unprotected: false,
+        warning: None,
+        protections: Vec::new(),
+        established_at: None,
+        spaces: 2,
+        instances: 1,
+        publishers: if default {
+            Vec::new()
+        } else {
+            vec!["team".into()]
+        },
+    }
+}
+
+/// `openseat admin backends` lists the backends; `open`, `close` and
+/// `stop` send the state, and a refusal is printed with its code.
+#[test]
+fn admin_backends_lists_and_changes_their_state() {
+    use openseat_types::api::backends::{BackendState as S, SetBackendState};
+    let mock = Mock::start(|r| {
+        if r.is("GET", "/api/v1/admin/backends") {
+            return json(
+                200,
+                &vec![
+                    backend_info("main", S::Open, true),
+                    backend_info("gpu", S::Closed, false),
+                    backend_info("old", S::Missing, false),
+                ],
+            );
+        }
+        if r.is("POST", "/api/v1/admin/backends/main/state") {
+            return error(
+                ErrorCode::BackendIsDefault,
+                "`main` is the default backend and cannot be closed",
+            );
+        }
+        if r.is("POST", "/api/v1/admin/backends/gpu/state") {
+            let sent: SetBackendState = r.json();
+            return json(200, &backend_info("gpu", sent.state, false));
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).args(["admin", "backends"]), "").expect(0);
+    for expected in ["main (default)", "closed", "missing", "team", "everyone"] {
+        assert!(ran.stdout.contains(expected), "{expected}: {ran:#?}");
+    }
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["admin", "backends", "stop", "gpu"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("`gpu` is stopped"), "{ran:#?}");
+    for (word, state) in [("open", S::Open), ("close", S::Closed)] {
+        run(
+            home.signed_in(&mock)
+                .args(["admin", "backends", word, "gpu"]),
+            "",
+        )
+        .expect(0);
+        let sent: SetBackendState = mock
+            .calls("POST", "/api/v1/admin/backends/gpu/state")
+            .last()
+            .unwrap()
+            .json();
+        assert_eq!(sent.state, state);
+    }
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["admin", "backends", "close", "main"]),
+        "",
+    )
+    .expect(1);
+    assert!(ran.stderr.contains("backend.is_default"), "{ran:#?}");
+}
+
+/// [4.1-C] `openseat status` shows the space's backend, and `openseat
+/// versions` marks a version built on another backend than the space's.
+#[test]
+fn status_and_versions_show_the_backend() {
+    let versions: Vec<Version> = [(2, "b"), (1, "a")]
+        .into_iter()
+        .map(|(number, backend)| Version {
+            id: VersionId::new(),
+            number,
+            bundle_id: BundleId::new(),
+            active: number == 2,
+            interpreter_version: None,
+            source: None,
+            trigger: Default::default(),
+            created_at: ts(),
+            backend: Some(backend.into()),
+        })
+        .collect();
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces/demo/versions") {
+            return json(200, &Page::last(versions.clone()));
+        }
+        if r.is("GET", "/api/v1/spaces/demo") {
+            let mut space = space(1, Some(2));
+            space.backend = Some("b".into());
+            return json(200, &space);
+        }
+        if r.is("GET", "/api/v1/spaces/demo/instances") {
+            return json(200, &Page::<()>::last(Vec::new()));
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).args(["versions", "-s", "demo"]), "").expect(0);
+    let marked: Vec<&str> = ran.stdout.lines().filter(|l| l.contains(" *")).collect();
+    assert_eq!(marked.len(), 1, "{ran:#?}");
+    assert!(marked[0].trim_start().starts_with('1'), "{ran:#?}");
+    assert!(
+        ran.stdout
+            .contains("built on another backend than the space's (b)"),
+        "{ran:#?}"
+    );
+    let ran = run(home.signed_in(&mock).args(["status", "-s", "demo"]), "").expect(0);
+    assert!(ran.stdout.contains("backend:  b"), "{ran:#?}");
+}

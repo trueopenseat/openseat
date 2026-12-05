@@ -275,12 +275,17 @@ What happens, and what the test checks:
     (rebuilds of spaces by an administrator), and the columns
     `spaces.backend`, `versions.backend`, `environments.backend` and
     `space_hub.approved_backend`. It only adds tables and empty columns,
-    and changes no row. At the first start after it, the Hub assigns
-    every deployed space, its versions and environments, and each
-    approval of a space's owner, to the default backend, which is named
-    `default` when there is no `[[backends]]` table. Nothing else
-    changes until a second backend is configured: unit names, paths,
-    plans and environment keys stay as they were. The store's tests
+    and changes no row. At the first start after it, before anything
+    reads a backend, the Hub assigns every space with a deployment, its
+    versions and environments, and each approval of a space's owner, to
+    the default backend, which is named `default` when there is no
+    `[[backends]]` table. The event `backend.assigned` records it once.
+    Nothing else changes until a second backend is configured: unit
+    names, paths, plans and environment keys stay as they were, and the
+    instances and runs that are running go on. When the default backend
+    is not of kind `systemd`, the start is refused instead: choose the
+    backend with `openseat-hub backend assign <name>` while the Hub is
+    stopped, then start it (see [cli.md](./cli.md)). The store's tests
     apply it to a database of stage 3d with spaces, versions,
     environments and an owner's approval
     (`a_database_of_stage_3d_takes_backends_and_changes_nothing_until_assigned`).
@@ -293,7 +298,18 @@ What happens, and what the test checks:
         since one helper serves the host. Keep the entry that has
         `default = true` and remove the other: in stage 3d no space named
         a backend, so every space ran on the default one, and the Hub
-        assigns them to its name.
+        assigns them to its name. If the other entry's `require` or
+        `publishers` mattered, move them onto the entry you keep.
+*   **Names of backends.** Keep the name of the entry your spaces ran on.
+    The first start records it with every space. Renaming it later is
+    removing a backend: its spaces become unavailable and its instances
+    are no longer served, until the old name is back. To remove a
+    backend, stop or delete its spaces first. See
+    [configuration.md](./configuration.md#removing-or-renaming-a-backend).
+*   **Followed branches.** After a space is moved to another backend, a
+    project file in its followed branch that still names the old backend
+    in `[backend] name` fails each push with `backend.mismatch`. Change
+    or remove that line in the branch.
     *   A backend `name` that is not a lower-case label: upper-case
         letters, a `-` at the start or the end, `--`, or a digit at the
         start. Rename the entry, for example `GPU` to `gpu`. Stage 3d

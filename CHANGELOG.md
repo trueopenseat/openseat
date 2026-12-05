@@ -2991,3 +2991,65 @@ Connecting to an instance without following links (C74).
 - CI: a `postgres` job runs the suite on PostgreSQL 15 and 19, the
   official Alpine images pinned by digest, with a certificate and a
   password made in the job.
+
+### Stage 4, piece 4.1-C: choosing a backend, and its state
+
+- A space chooses its backend at its first deployment, in the plan
+  phase, before anything is built: the one its project file names in
+  `[backend] name`, or the default one (C27, C28). The choice is
+  recorded and does not change afterwards. A later deployment that names
+  another backend fails with `backend.mismatch`; so does a rollback to a
+  version built on another backend. `Deployer::choose_backend(space,
+  project, user)` is the one place that decides.
+- A first deployment fails, and the space stays on no backend, on a name
+  that is not configured (`backend.unknown`), on a closed backend
+  (`backend.closed`), on a stopped one (`backend.stopped`), and when the
+  backend's `publishers` do not admit the user (`backend.not_allowed`).
+  `publishers` now takes effect; it is checked for later deployments,
+  rollbacks and followed deployments too, and for the owner of a space
+  that a rebuild deploys. Nothing falls through to another backend
+  (C53). The set of backends checks `closed` again where the space's
+  backend is recorded, so that a close between the plan and the record
+  cannot let a new space in.
+- Changed: a deployment of a space whose backend is no longer
+  configured now fails at its plan phase with `backend.unknown` (C32),
+  not later with `backend.missing`. A request to such a space and its
+  deletion are still `503` `backend.missing`.
+- `GET /api/v1/admin/backends` and `POST
+  /api/v1/admin/backends/{name}/state` replace the `501` answers.
+  `openseat admin backends [open|close|stop <name>]` uses them. Closing
+  the default is `409` `backend.is_default`. Stopping a backend writes
+  the state first, then removes its spaces from the dispatcher, cancels
+  its runs under way and stops what is left of its instances; its
+  spaces answer `503` `backend.stopped` on the error page. Opening it
+  starts them again. Each change is the event `backend.state_changed`,
+  with its actor.
+- At start, before anything reads a backend (F2 of the review of
+  4.1-B): a default backend that the database records as `closed` refuses
+  the start and names both ways out (C59). At the first start after
+  migration 17, the spaces with a deployment, the versions, the
+  environments and the owners' approvals are given to the default
+  backend when it is of kind `systemd`, once, as the event
+  `backend.assigned` (C60). With a default of another kind the start is
+  refused and names `openseat-hub backend assign <name>`. Spaces on a
+  backend that is no longer configured are logged, and a recorded name
+  beside a new name of the same kind is named as a possible rename.
+- `openseat-hub backend open <name>` and `openseat-hub backend assign
+  <name>` change the database while the Hub is stopped.
+- A space shows `backend` and, on a missing backend, `state_detail`
+  `backend_missing`; a version shows `backend`. `openseat status` prints
+  the backend, and `openseat versions` marks a version built on another
+  backend than the space's.
+- A rebuild skips a space on a stopped or missing backend with the
+  reason. A rebuild of all spaces checks the protections only of
+  backends that have spaces, and no longer refuses because of a backend
+  that is not configured (F10 of the review of 4.1-B).
+- The deployments route checks protections early only for a backend it
+  knows: the space's, or the Hub's only one. A new space on a Hub with
+  several backends is checked on the backend it chooses, before
+  anything is built.
+- Tests: `openseat-deploy` `tests/backends.rs`, `tests/rebuild.rs`,
+  `tests/follow.rs`; `openseat-exec` `tests/set.rs`; `openseat-hub`
+  `tests/backends.rs`, `tests/upgrade_backends.rs` (with `sqlx` as a
+  dev-dependency, to make a database look as stage 3d left it);
+  `openseat-cli` `tests/cli.rs`.
