@@ -88,7 +88,7 @@ pub async fn create(
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
     // Nothing is built or started on a backend that lacks a protection
     // the operator requires.
-    let missing = app.missing_protections();
+    let (backend, missing) = app.missing_protections(&granted.space)?;
     if !missing.is_empty() {
         let names: Vec<&str> = missing.iter().map(|p| p.as_str()).collect();
         return Err(Error::new(
@@ -99,7 +99,7 @@ pub async fn create(
                 names.join(", ")
             ),
         )
-        .with_detail(serde_json::json!({ "missing": names }))
+        .with_detail(serde_json::json!({ "missing": names, "backend": backend }))
         .into());
     }
     // A held foreign bundle is converted by the deployment (stage 3b).

@@ -6,16 +6,15 @@ use openseat_content::Registry;
 use openseat_deploy::spec_builder::effective_settings;
 use openseat_deploy::{AddressRule, DeployConfig, Deployer};
 use openseat_dispatch::{Dispatcher, Lease};
-use openseat_exec::process::ProcessBackend;
-use openseat_exec::systemd::SystemdBackend;
-use openseat_exec::{Capabilities, DynBackend, Established};
+use openseat_exec::set::Backends;
+use openseat_exec::{Capabilities, Established};
 use openseat_proxy::{BoxIo, Connector, Resolved, SpaceResolver, SpaceRoute};
 use openseat_store::model::Space;
 use openseat_store::repo::{AddressRepo, DeploymentRepo, SpaceRepo};
 use openseat_store::sqlite::{EventWriter, SqliteStore};
 use openseat_telemetry::Metrics;
 use openseat_types::api::addresses::AddressKind;
-use openseat_types::config::{BackendConfig, HubConfig, Protection};
+use openseat_types::config::{HubConfig, Protection};
 use openseat_types::id::SpaceId;
 use openseat_types::paths::Layout;
 use openseat_types::plan::SlotUnit;
@@ -33,29 +32,6 @@ pub fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// The backend of this Hub, by its kind where the kind matters.
-#[derive(Clone)]
-pub enum BackendHandle {
-    Process(ProcessBackend),
-    Systemd(Arc<SystemdBackend>),
-}
-
-impl BackendHandle {
-    pub fn dynamic(&self) -> Arc<dyn DynBackend> {
-        match self {
-            BackendHandle::Process(b) => Arc::new(b.clone()),
-            BackendHandle::Systemd(b) => Arc::clone(b) as Arc<dyn DynBackend>,
-        }
-    }
-
-    pub fn environments(&self) -> Arc<dyn openseat_deploy::Environments> {
-        match self {
-            BackendHandle::Process(b) => Arc::new(b.clone()),
-            BackendHandle::Systemd(b) => Arc::clone(b) as Arc<dyn openseat_deploy::Environments>,
-        }
-    }
-}
-
 /// Everything the handlers use. One per Hub, shared.
 pub struct App {
     pub config: HubConfig,
@@ -65,9 +41,9 @@ pub struct App {
     pub auth: Auth<SqliteStore>,
     pub deployer: Deployer<SqliteStore>,
     pub dispatcher: Dispatcher,
-    pub backend: Arc<dyn DynBackend>,
-    pub backend_handle: BackendHandle,
-    pub backend_config: BackendConfig,
+    /// The backends of the Hub. Every call goes to the backend the store
+    /// records for what it is about, and to no other.
+    pub backends: Arc<Backends>,
     pub registry: Arc<Registry>,
     pub resolver: Arc<StoreResolver>,
     pub metrics: Option<Metrics>,
@@ -92,9 +68,10 @@ pub struct App {
     /// Checks a submitted content type definition in a process of its
     /// own.
     pub checker: crate::eval_child::Checker,
-    /// The Hub sockets of the units, and the backend that makes them.
+    /// The Hub sockets of the units, and each backend as it makes them,
+    /// by the backend's name.
     pub hub_sockets: Arc<crate::hub_socket::HubSockets>,
-    pub socket_backend: Arc<crate::hub_socket::SocketBackend>,
+    pub socket_backends: Vec<(String, Arc<crate::hub_socket::SocketBackend>)>,
     /// Integrations with external services, and users' connections.
     pub integrations: Arc<openseat_integrations::Integrations<SqliteStore>>,
     /// The mail server, when `[email]` sets one that can be used.
@@ -106,12 +83,31 @@ impl App {
         now_ms()
     }
 
-    /// The protections the configuration requires of the backend.
-    pub fn required_protections(&self) -> Vec<Protection> {
-        self.config.required_protections(&self.backend_config)
+    /// The protections the backend `name` requires. None for a name that
+    /// is not configured.
+    pub fn required_protections(&self, name: &str) -> Vec<Protection> {
+        self.backends
+            .get(name)
+            .map(|named| config_protections(&named.required))
+            .unwrap_or_default()
     }
 
-    /// The required protections the backend lacks, by name.
+    /// The declarations of the backend `name`, if it is configured.
+    pub fn capabilities(&self, name: &str) -> Option<Capabilities> {
+        self.backends
+            .get(name)
+            .map(|named| named.backend.capabilities())
+    }
+
+    /// The backend a space is on: the one recorded for it, or for a space
+    /// on none yet the default, where its first deployment puts it.
+    pub fn backend_of(&self, space: &Space) -> String {
+        space
+            .backend
+            .clone()
+            .unwrap_or_else(|| self.backends.default_name().to_owned())
+    }
+
     /// How a protection is established, for an operator.
     pub fn established_text(state: &Established) -> String {
         match state {
@@ -123,20 +119,42 @@ impl App {
         }
     }
 
-    pub fn missing_protections(&self) -> Vec<Protection> {
-        missing_protections(&self.backend.capabilities(), &self.required_protections())
+    /// The required protections the backend of `space` lacks. A backend
+    /// that is not configured is refused with `backend.missing`: nothing
+    /// falls to another.
+    pub fn missing_protections(
+        &self,
+        space: &Space,
+    ) -> Result<(String, Vec<Protection>), openseat_types::Error> {
+        let name = self.backend_of(space);
+        let named = self
+            .backends
+            .get(&name)
+            .ok_or_else(|| openseat_exec::error::Error::Missing(name.clone()))?;
+        let missing = missing_protections(
+            &named.backend.capabilities(),
+            &config_protections(&named.required),
+        );
+        Ok((name, missing))
     }
 
-    /// Whether spaces of this Hub may be `public`. A backend that does not
-    /// separate content from the Hub is not shown to the world.
+    /// Whether spaces of this Hub may be `public`. A Hub with a backend
+    /// that does not separate content from the Hub shows nothing to the
+    /// world. Only such a backend declares itself testing only, and it is
+    /// never configured beside another.
     pub fn public_spaces_allowed(&self) -> bool {
-        !self.backend_config.kind.testing_only()
+        !self.all_capabilities().iter().any(|caps| caps.testing_only)
+    }
+
+    /// The declarations of every backend, the default first.
+    pub fn all_capabilities(&self) -> Vec<Capabilities> {
+        all_capabilities(&self.backends)
     }
 
     /// What an operator is warned about: the configuration's warnings,
-    /// with the backend's own standing warning first.
+    /// with the backends' own standing warnings first.
     pub fn warnings(&self) -> Vec<String> {
-        warnings(&self.config, &self.backend.capabilities())
+        warnings(&self.config, &self.all_capabilities())
     }
 
     /// Forgets what is cached about a space after it changed.
@@ -152,6 +170,28 @@ impl App {
         self.resolver.invalidate(value);
         self.space_changed(space);
     }
+}
+
+/// The protections of the configuration as the backends name them.
+pub fn exec_protections(list: &[Protection]) -> Vec<openseat_exec::Protection> {
+    list.iter()
+        .filter_map(|p| {
+            openseat_exec::Protection::ALL
+                .into_iter()
+                .find(|e| e.as_str() == p.as_str())
+        })
+        .collect()
+}
+
+/// The protections of a backend as the configuration names them.
+pub fn config_protections(list: &[openseat_exec::Protection]) -> Vec<Protection> {
+    list.iter()
+        .filter_map(|e| {
+            Protection::ALL
+                .into_iter()
+                .find(|p| p.as_str() == e.as_str())
+        })
+        .collect()
 }
 
 /// Whether a backend has a protection, by the name the configuration uses.
@@ -181,15 +221,32 @@ pub fn missing_protections(caps: &Capabilities, required: &[Protection]) -> Vec<
         .collect()
 }
 
+/// The declarations of every backend of the set, the default first.
+pub fn all_capabilities(backends: &Backends) -> Vec<Capabilities> {
+    let default = backends.default_name();
+    let mut names = backends.names();
+    names.sort_by_key(|name| *name != default);
+    names
+        .into_iter()
+        .filter_map(|name| backends.get(name))
+        .map(|named| named.backend.capabilities())
+        .collect()
+}
+
 /// The warnings shown at start, in `check` and in `admin status`. The
-/// standing warning of a testing-only backend is always the first line.
-pub fn warnings(config: &HubConfig, caps: &Capabilities) -> Vec<String> {
+/// standing warning of a testing-only backend is always the first line;
+/// each backend's warning and note come before the configuration's.
+pub fn warnings(config: &HubConfig, caps: &[Capabilities]) -> Vec<String> {
     let mut all = Vec::new();
-    if let Some(warning) = &caps.warning {
-        all.push(warning.clone());
+    for caps in caps {
+        if let Some(warning) = &caps.warning {
+            all.push(warning.clone());
+        }
     }
-    if let Some(note) = &caps.note {
-        all.push(note.clone());
+    for caps in caps {
+        if let Some(note) = &caps.note {
+            all.push(note.clone());
+        }
     }
     all.extend(config.warnings());
     all
@@ -476,8 +533,8 @@ impl SpaceResolver for StoreResolver {
     }
 }
 
-/// Opens connections to instances through the backend.
-pub struct BackendConnector(pub Arc<dyn DynBackend>);
+/// Opens connections to instances through the backend each runs on.
+pub struct BackendConnector(pub Arc<Backends>);
 
 impl Connector for BackendConnector {
     fn connect<'a>(&'a self, lease: &'a Lease) -> PortFuture<'a, io::Result<BoxIo>> {

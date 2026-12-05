@@ -50,7 +50,7 @@ async fn newest(app: &App, instance: &InstanceId, limit: usize) -> (Vec<String>,
         .await
         .unwrap_or(0);
     let Ok(stream) = app
-        .backend
+        .backends
         .logs(&InstanceRef::new(instance.clone()), start, false)
         .await
     else {
@@ -110,7 +110,7 @@ async fn follow_instance(
         offset = end;
     }
     let Ok(mut stream) = app
-        .backend
+        .backends
         .logs(&InstanceRef::new(instance.clone()), offset, true)
         .await
     else {

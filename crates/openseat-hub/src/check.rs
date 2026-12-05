@@ -3,12 +3,15 @@
 
 use crate::api::admin::tool_version;
 use crate::eval_child::Checker;
-use crate::state::{BackendHandle, established_text, has_protection, warnings};
+use crate::state::{established_text, has_protection, warnings};
 use crate::{config, listener, startup};
-use openseat_types::config::{HubConfig, Interpreter, Protection};
+use openseat_exec::Capabilities;
+use openseat_exec::set::KindBackend;
+use openseat_types::config::{BackendConfig, HubConfig, Interpreter, Protection};
 use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome};
 use std::fmt::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 /// What provides a protection, for the operator who must add it.
 fn provided_by(protection: Protection) -> &'static str {
@@ -384,8 +387,8 @@ pub fn outbound_proxy_warning(config: &HubConfig) -> Option<String> {
 }
 
 pub async fn report(config: &HubConfig) -> (String, bool) {
-    match startup::backend(config, &config::layout(config)) {
-        Ok(handle) => report_with(config, &handle).await,
+    match startup::make_backends(config, &config::layout(config), Vec::new()) {
+        Ok(made) => report_with(config, &made).await,
         Err(problem) => (format!("backend: INVALID\n  {problem}\n"), false),
     }
 }
@@ -495,19 +498,31 @@ pub async fn check_content_types(
     }
 }
 
-/// `report` for a backend that is already made.
-async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, bool) {
+/// `report` for backends that are already made.
+async fn report_with(
+    config: &HubConfig,
+    made: &[(BackendConfig, Arc<dyn KindBackend>)],
+) -> (String, bool) {
     let mut out = String::new();
     let mut problems = 0u32;
-    let backend_config = config.default_backend();
-    // On the systemd backend the helper now attempts each forbidden action
-    // in probe units; nothing is taken from a setting.
-    let probed = startup::establish(handle).await;
-    let backend = handle.dynamic();
-    let caps = backend.capabilities();
+    // Each backend establishes its protections as its kind does: on the
+    // systemd backend the helper now attempts each forbidden action in
+    // probe units; nothing is taken from a setting.
+    let mut established: Vec<(&BackendConfig, Capabilities, Probed)> = Vec::new();
+    for (entry, backend) in made {
+        let probed = match backend.establish().await {
+            Err(e) => Some(Err(e.message)),
+            Ok(_) => backend.attempts().map(Ok),
+        };
+        established.push((entry, backend.capabilities(), probed));
+    }
+    let all: Vec<Capabilities> = established
+        .iter()
+        .map(|(_, caps, _)| caps.clone())
+        .collect();
 
     // The standing warning of a testing-only backend is the first line.
-    for warning in warnings(config, &caps) {
+    for warning in warnings(config, &all) {
         let _ = writeln!(out, "warning: {warning}");
     }
     if let Some(warning) = outbound_proxy_warning(config) {
@@ -652,13 +667,56 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
         }
     }
 
-    let required = config.required_protections(backend_config);
+    for (entry, caps, probed) in &established {
+        protections_of(
+            &mut out,
+            entry,
+            &config.required_protections(entry),
+            caps,
+            probed.as_ref(),
+            &mut problems,
+        );
+    }
+
+    check_content_types(&mut out, config, &Checker::of_this_program(), &mut problems).await;
+
+    check_sign_in(&mut out, config, &mut problems).await;
+
+    check_mail(&mut out, config, &mut problems).await;
+
+    let ok = problems == 0;
+    let _ = writeln!(
+        out,
+        "{}",
+        if ok {
+            "result: ready".to_owned()
+        } else {
+            format!("result: {problems} problem(s) to fix")
+        }
+    );
+    (out, ok)
+}
+
+/// What a backend established, with the single attempts of a kind that
+/// probes its host: `Err` when it could not be probed.
+type Probed = Option<Result<Vec<ProbeCheck>, String>>;
+
+/// The six protections of one backend, and the attempts they were judged
+/// from.
+fn protections_of(
+    out: &mut String,
+    entry: &BackendConfig,
+    required: &[Protection],
+    caps: &Capabilities,
+    probed: Option<&Result<Vec<ProbeCheck>, String>>,
+    problems: &mut u32,
+) {
     let _ = writeln!(
         out,
         "backend `{}` ({:?}): the six protections",
-        backend_config.name, backend_config.kind
+        entry.name, entry.kind
     );
-    match &probed {
+    match probed {
         Some(Ok(checks)) => {
             let count = |outcome| checks.iter().filter(|c| c.outcome == outcome).count();
             let not_attempted = count(ProbeOutcome::NotAttempted);
@@ -671,7 +729,7 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
             );
             if not_attempted > 0 {
                 // Neither a protection nor a sign that one is absent.
-                problems += 1;
+                *problems += 1;
                 let _ = writeln!(
                     out,
                     "  PROBLEM: {not_attempted} more were NOT ATTEMPTED, so this check is \
@@ -690,7 +748,7 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
         let name = report.protection.as_str();
         let protection = Protection::ALL.into_iter().find(|p| p.as_str() == name);
         let is_required = protection.is_some_and(|p| required.contains(&p));
-        let present = protection.is_some_and(|p| has_protection(&caps, p));
+        let present = protection.is_some_and(|p| has_protection(caps, p));
         let _ = writeln!(
             out,
             "  {name}: instances {}; builds {}{}",
@@ -703,7 +761,7 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
         {
             let _ = writeln!(out, "      provided by {}", provided_by(protection));
             if is_required {
-                problems += 1;
+                *problems += 1;
                 let _ = writeln!(
                     out,
                     "      REQUIRED by isolation.require: every deployment is refused with \
@@ -717,7 +775,7 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
     // must look at, and what a protection above was judged from. Those
     // that were made and those that were not are different findings, and
     // are listed apart.
-    if let Some(Ok(checks)) = &probed {
+    if let Some(Ok(checks)) = probed {
         let made =
             |c: &&ProbeCheck| matches!(c.outcome, ProbeOutcome::Allowed | ProbeOutcome::Unknown);
         let not_made = |c: &&ProbeCheck| c.outcome == ProbeOutcome::NotAttempted;
@@ -755,24 +813,6 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
             }
         }
     }
-
-    check_content_types(&mut out, config, &Checker::of_this_program(), &mut problems).await;
-
-    check_sign_in(&mut out, config, &mut problems).await;
-
-    check_mail(&mut out, config, &mut problems).await;
-
-    let ok = problems == 0;
-    let _ = writeln!(
-        out,
-        "{}",
-        if ok {
-            "result: ready".to_owned()
-        } else {
-            format!("result: {problems} problem(s) to fix")
-        }
-    );
-    (out, ok)
 }
 
 /// Runs the check for a configuration file. The text goes to standard
@@ -874,7 +914,7 @@ mod tests {
     fn backend_with_probe_answer(
         dir: &Path,
         checks: Vec<ProbeCheck>,
-    ) -> (HubConfig, BackendHandle) {
+    ) -> (HubConfig, Vec<(BackendConfig, Arc<dyn KindBackend>)>) {
         use openseat_types::helper_protocol::{
             Outcome, Reply, Request, Response, read_frame, write_frame,
         };
@@ -908,7 +948,11 @@ mod tests {
             openseat_exec::systemd::helper_client::HelperClient::new(socket),
             config::build_settings(&config),
         );
-        (config, BackendHandle::Systemd(std::sync::Arc::new(backend)))
+        let entry = config.default_backend().clone();
+        (
+            config,
+            vec![(entry, Arc::new(backend) as Arc<dyn KindBackend>)],
+        )
     }
 
     /// A probe's answer in which every protection is refused for
@@ -1049,5 +1093,56 @@ mod tests {
         let warning = outbound_proxy_warning(&config).unwrap();
         assert!(warning.contains("server.outbound_proxy"), "{warning}");
         assert!(warning.contains("private address"), "{warning}");
+    }
+
+    /// The parts of a report that the probe decides: the warnings above
+    /// it, and each backend's section.
+    fn probed_parts(text: &str) -> String {
+        let mut out = String::new();
+        for line in text
+            .lines()
+            .take_while(|l| !l.starts_with("configuration:"))
+        {
+            if line.starts_with("warning:") {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        let mut within = false;
+        for line in text.lines() {
+            if line.starts_with("backend `") {
+                within = true;
+            } else if !line.starts_with(' ') {
+                within = false;
+            }
+            if within {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// [4.1-B] C48: on an installation of one `systemd` backend, `check`
+    /// says what it said before the set of backends, byte for byte. The
+    /// expected text was written by the Hub of stage 4.1-A, for each
+    /// outcome of the probe's `memory` attempt.
+    #[tokio::test]
+    async fn the_report_of_one_systemd_backend_is_as_before_the_set_of_backends() {
+        let mut got = String::new();
+        for outcome in [
+            ProbeOutcome::Refused,
+            ProbeOutcome::Allowed,
+            ProbeOutcome::Unknown,
+            ProbeOutcome::NotAttempted,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (config, made) = backend_with_probe_answer(dir.path(), probe_answer(outcome));
+            let (text, ok) = report_with(&config, &made).await;
+            got.push_str(&format!("=== {outcome:?} ok={ok}\n"));
+            got.push_str(&probed_parts(&text));
+        }
+        let expected = include_str!("../tests/fixtures/check-one-systemd-backend.txt");
+        assert_eq!(got, expected);
     }
 }
