@@ -174,6 +174,11 @@ impl World {
              {more}{email}",
             dir.path().display()
         );
+        // On Postgres when `OPENSEAT_TEST_POSTGRES` names a server (5.1-C2).
+        let text = format!(
+            "{text}{}",
+            openseat_store::testing_postgres::database_table_for(dir.path())
+        );
         let config = HubConfig::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         listener::install_crypto_provider();
         let clock = Arc::new(MovedClock {

@@ -958,28 +958,50 @@ output it served before. Run the job again once there is room.
 
 HTTP 503. Fault: operator.
 
-The Hub cannot read or write its database. The operator checks that
-`<data_dir>/hub.db` exists, that the Hub's user owns it, that the disk is
-not full or read-only, and that no second Hub uses the same data directory.
-While the database is away, spaces that are already serving keep serving to
-known viewers for up to `access.max_stale`.
+The Hub cannot read or write its database. The answer always carries the
+same message, "The Hub cannot reach its database at the moment. Try again
+shortly; if this lasts, the administrator finds the cause in the Hub's
+log.": the cause is written to the Hub's log only, as a warning, because
+a database's error can name a host, a role or a row's values.
 
-The next three codes belong to a Hub on PostgreSQL, which a later release
-adds. This release defines them and does not give them yet. Each stops the
-Hub at start; none is an answer to a request.
+On SQLite the operator checks that `<data_dir>/hub.db` exists, that the
+Hub's user owns it, that the disk is not full or read-only, and that no
+second Hub uses the same data directory. On PostgreSQL the operator checks
+that the server runs and can be reached from the Hub's host, and reads the
+log line for the server's own message. A Hub that cannot reach the server
+at start refuses to start with this code.
+
+While the database is away, spaces that are already serving keep serving
+to known viewers for up to `access.max_stale`. A write that was answered
+with this code may or may not have taken effect: the server can commit it
+and lose the answer. Sending it again is safe; one that adds a row is then
+refused as a duplicate if the first did take effect.
+
+The next codes belong to a Hub on PostgreSQL. Each stops a Hub or a
+command; none is an answer to a request.
 
 ### `storage.database_in_use`
 
 HTTP none. Fault: operator.
 
-Another Hub uses the same PostgreSQL database, and its claim on it is still
-valid. One Hub uses a database at a time. A starting Hub waits up to 35
-seconds for the claim to be given up or to run out, by the database's
-clock; this code means it was still held after that wait. The operator
-stops the other Hub, or points this one at a database of its own. A Hub
-that cannot renew its claim stops its work and exits within 30 seconds, so
-a claim left by a Hub that died runs out on its own: start again once it
-has.
+Another Hub uses the same PostgreSQL database, and its lease on it is
+still valid; the message names the holder (`hub pid … on …`) and how long
+it holds the lease still. One Hub uses a database at a time. A starting
+Hub waits up to 35 seconds for the lease to be given up or to run out, by
+the database's clock; this code means it was still held after that wait.
+The operator stops the other Hub, or points this one at a database of its
+own. A Hub stopped cleanly gives the lease up at once; one that was killed
+keeps it for up to 30 seconds.
+
+The same code ends a running Hub that could not renew its lease: after 20
+seconds without a renewal it starts no more work and `/.openseat-hub/ready`
+answers `503`; at 30 seconds it exits with this code in its log, before
+the lease can pass to another Hub. The operator looks for the reason the
+database could not be reached (the log's warnings say), and the service
+manager starts the Hub again.
+
+`init-admin`, `rotate-keys`, `backend open` and `backend assign` refuse
+with this code while a Hub runs on the database: stop the Hub first.
 
 ### `storage.database_moved`
 
@@ -987,9 +1009,26 @@ HTTP none. Fault: operator.
 
 The Hub is configured for SQLite, and the installation was moved to
 PostgreSQL: the file `<data_dir>/database_moved` exists. Starting on the old
-file would split the installation in two. The operator points the
-configuration at the PostgreSQL database. To go back to SQLite before
-anything was written to PostgreSQL, the operator removes the file.
+file would split the installation in two, so `serve`, `backup` and
+`rotate-keys` refuse. The operator points the configuration at the
+PostgreSQL database. To go back to SQLite before anything was written to
+PostgreSQL, the operator removes the file.
+
+### `storage.installation_mismatch`
+
+HTTP none. Fault: operator.
+
+The data directory belongs to another installation than the database: the
+file `<data_dir>/installation_id` holds an id, and the database holds
+another. Each database is given an id when it is made, and the Hub writes
+it into the data directory at its first start; the keys and files of the
+data directory go with the database they were made for. The message gives
+both ids. The usual causes are a configuration that points at another
+database (another schema or another server than before), or a data
+directory copied from another installation. The operator points the
+configuration back at the database this data directory belongs to, or
+uses the data directory that belongs to this database. A new database
+for an existing data directory is not supported in this release.
 
 ### `storage.database_unsupported`
 
@@ -1007,11 +1046,10 @@ without its value. The operator changes the server, the role or the
 environment as the message says: the Hub takes its connection only from
 the `[database]` table and the password file.
 
-In this release the Hub cannot use PostgreSQL yet. With
-`database.kind = "postgres"` it makes the checks of the environment and of
-the password file, then refuses to start with this code and the words
-"cannot use PostgreSQL yet". Remove the `[database]` table to keep the
-records in SQLite in `server.data_dir`.
+`backup` answers with this code on PostgreSQL in this release: back the
+database up with `pg_dump`, and the data directory and the keys as for
+SQLite. A build of the Hub made without the feature `postgres` refuses
+`database.kind = "postgres"` with this code as well.
 
 ## Integrations and Git sources
 

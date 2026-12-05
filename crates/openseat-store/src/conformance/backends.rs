@@ -899,3 +899,76 @@ pub async fn a_move_activates_and_changes_the_backend_at_once<S: Store>(store: &
         Some("b")
     );
 }
+
+/// What `check` reads for the safeguards (stage 5, piece 5.1-C2), through
+/// [`crate::HubStore::safeguard_facts`]: the same facts from either
+/// database. Returns them, for a store that can read them another way too.
+pub async fn the_facts_of_the_safeguards(store: &crate::HubStore) -> crate::sqlite::SafeguardFacts {
+    use crate::model::SecretChange;
+    use crate::repo::*;
+    let empty = store.safeguard_facts().await.unwrap();
+    assert_eq!(empty, crate::sqlite::SafeguardFacts::default());
+
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sales = deployed(store, "sales", &ada).await;
+    store.record_space_backend(sales.id, "gpu").await.unwrap();
+    let api = space("api-1", &ada);
+    store.insert_space(&api).await.unwrap();
+    let bare = space("bare", &ada);
+    store.insert_space(&bare).await.unwrap();
+    let set = |name: &str| SecretChange::Set {
+        name: name.to_owned(),
+        key_id: "key-1".to_owned(),
+        ciphertext: b"sealed".to_vec(),
+    };
+    store
+        .change_secret(sales.id, &set("DB_URL"), T0 + 1)
+        .await
+        .unwrap();
+    store
+        .change_secret(sales.id, &set("API_KEY"), T0 + 2)
+        .await
+        .unwrap();
+    store
+        .change_secret(api.id, &set("TOKEN"), T0 + 3)
+        .await
+        .unwrap();
+
+    store
+        .sync_backends(&configured(&[("default", "systemd"), ("gpu", "test")]), T0)
+        .await
+        .unwrap();
+    let check = ProtectionCheck {
+        backend: "default".to_owned(),
+        kind: "systemd".to_owned(),
+        checked_at: T0 + 4,
+        hub_version: "0.5.0".to_owned(),
+        kind_version: "3".to_owned(),
+        result: "{\"fs_isolation\":\"tested\"}".to_owned(),
+    };
+    store.record_protections(&check).await.unwrap();
+
+    let github = super::integrations::integration("github");
+    store.insert_integration(&github).await.unwrap();
+    store
+        .put_connection(&super::integrations::connection(&ada, &github))
+        .await
+        .unwrap();
+
+    let facts = store.safeguard_facts().await.unwrap();
+    assert_eq!(
+        facts,
+        crate::sqlite::SafeguardFacts {
+            integrations: 1,
+            connections: 1,
+            secrets: 3,
+            secret_spaces: vec![
+                ("api-1".to_owned(), None),
+                ("sales".to_owned(), Some("gpu".to_owned())),
+            ],
+            checks: vec![check],
+        }
+    );
+    facts
+}

@@ -516,6 +516,12 @@ impl<S: Store + 'static> Deployer<S> {
             };
             match taken {
                 Ok(()) => break inner.store.deployment(row.id).await?.unwrap_or(row),
+                // The outcome is unknown (C41): the lock is this
+                // deployment's if its row is stored.
+                Err(StoreError::Unavailable(why)) => match self.reread_deployment(row.id).await {
+                    Some(stored) => break stored,
+                    None => return Err(StoreError::Unavailable(why).into()),
+                },
                 Err(StoreError::InProgress) if wait && inner.clock.now() < deadline => {
                     self.wait_for_space(space_id).await;
                 }
@@ -2211,6 +2217,23 @@ impl<S: Store + 'static> Deployer<S> {
                     break;
                 }
                 Err(StoreError::Conflict) => {}
+                // The outcome is unknown (C41): activated if the space's
+                // active version is this one, and on its new backend for
+                // a move; else tried again.
+                Err(StoreError::Unavailable(why)) => match self.reread_space(space_id).await {
+                    Some(now)
+                        if now.active_version_id == Some(version.id)
+                            && planned
+                                .moving
+                                .as_ref()
+                                .is_none_or(|ends| now.backend.as_deref() == Some(&ends.to)) =>
+                    {
+                        switched = true;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => return Err(StoreError::Unavailable(why).into()),
+                },
                 // The store refuses a version that is not stored: it was
                 // deleted before it became active.
                 Err(StoreError::NotFound) if inner.store.version(version.id).await?.is_none() => {
@@ -2772,4 +2795,34 @@ fn check_project(space: &Space, project: &ProjectFile) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+impl<S: Store + 'static> Deployer<S> {
+    /// A deployment's row read again after `Unavailable`, waiting between
+    /// reads while the database is out, for up to a minute (C41).
+    async fn reread_deployment(&self, id: DeploymentId) -> Option<Deployment> {
+        for _ in 0..crate::util::REREADS {
+            tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
+            match self.inner.store.deployment(id).await {
+                Ok(found) => return found,
+                Err(StoreError::Unavailable(_)) => {}
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// A space read again after `Unavailable`, as
+    /// [`Deployer::reread_deployment`].
+    async fn reread_space(&self, id: SpaceId) -> Option<Space> {
+        for _ in 0..crate::util::REREADS {
+            tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
+            match self.inner.store.space(id).await {
+                Ok(found) => return found,
+                Err(StoreError::Unavailable(_)) => {}
+                Err(_) => return None,
+            }
+        }
+        None
+    }
 }

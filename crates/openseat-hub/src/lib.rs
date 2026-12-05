@@ -15,6 +15,7 @@ pub mod check;
 pub mod config;
 pub mod containers;
 pub mod content_dir;
+pub mod database;
 pub mod environment;
 pub mod eval_child;
 pub mod ext;

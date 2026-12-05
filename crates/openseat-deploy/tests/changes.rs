@@ -635,6 +635,9 @@ async fn a_rollback_restores_the_versions_settings_unless_they_are_kept() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rollback_to_a_version_deleted_meanwhile_answers_not_found() {
     let hub = Hub::new().await;
+    if hub.sqlite_only("a_rollback_to_a_version_deleted_meanwhile_answers_not_found") {
+        return;
+    }
     let (space, v1) = deployed(&hub, "").await;
     let project = project("sales", "");
     hub.deploy(space.id, &fastapi_files(&project, "# two\n"))

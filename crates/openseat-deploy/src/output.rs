@@ -283,7 +283,26 @@ impl<S: Store + 'static> Deployer<S> {
     /// the run used (C8). Returns whether it is current now.
     pub(crate) async fn publish(&self, output: &Output) -> Result<bool> {
         let inner = &self.inner;
-        let published = inner.store.publish_output(output.id, self.now()).await?;
+        let published = loop {
+            match inner.store.publish_output(output.id, self.now()).await {
+                Ok(published) => break published,
+                // The outcome is unknown (C41): published if the space
+                // now serves this output; else tried again.
+                Err(StoreError::Unavailable(_)) => {
+                    tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
+                    match inner
+                        .store
+                        .current_output(output.space_id, &output.variant)
+                        .await
+                    {
+                        Ok(Some(current)) if current.id == output.id => break true,
+                        Ok(_) | Err(StoreError::Unavailable(_)) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
         if published {
             self.refresh_output(output.space_id).await?;
             let mut detail = json!({

@@ -35,6 +35,61 @@ pub const PYTHON: &str = "/usr/local/bin/python3";
 pub const ADMIN_PASSWORD: &str = "correct horse battery staple";
 
 /// The directory with the fixtures' files.
+/// The `[database]` table of the Hub whose files are in `dir`: none, so
+/// that it is on SQLite, unless `OPENSEAT_TEST_POSTGRES` names a server;
+/// then a role and schema of its own, the same on each call (5.1-C2).
+pub fn test_database(dir: &Path) -> String {
+    openseat_store::testing_postgres::database_table_for(dir)
+}
+
+/// `config` with the table of [`test_database`], unless it has a
+/// `[database]` table of its own.
+fn with_test_database(config: String, dir: &Path) -> String {
+    if config.starts_with("[database]") || config.contains("\n[database]") {
+        return config;
+    }
+    format!("{config}{}", test_database(dir))
+}
+
+/// Whether the Hubs of this run are on Postgres.
+pub fn on_postgres() -> bool {
+    openseat_store::testing_postgres::server().is_some()
+}
+
+/// The store of a Hub, opened beside it as its configuration says: the
+/// SQLite file of its data directory, or its schema on Postgres. For
+/// reading what the Hub wrote.
+pub async fn store_of(config_path: &Path) -> openseat_store::HubStore {
+    let text = std::fs::read_to_string(config_path).unwrap();
+    let config = openseat_types::config::HubConfig::parse(&text).unwrap();
+    match config.database.kind {
+        openseat_types::config::DatabaseKind::Sqlite => {
+            let layout = openseat_types::paths::Layout::new(&config.server.data_dir, "/tmp");
+            openseat_store::sqlite::SqliteStore::open(&layout.database(), 0)
+                .await
+                .expect("the Hub's SQLite file opens")
+                .into()
+        }
+        #[cfg(feature = "postgres")]
+        openseat_types::config::DatabaseKind::Postgres => {
+            let uid = rustix::process::geteuid().as_raw();
+            let settings = openseat_hub::environment::pg_settings(&config.database, uid).unwrap();
+            openseat_store::postgres::PgStore::open_with(
+                &settings,
+                0,
+                openseat_store::postgres::Migrations::None,
+            )
+            .await
+            .expect("the Hub's schema opens")
+            .into()
+        }
+        #[cfg(not(feature = "postgres"))]
+        openseat_types::config::DatabaseKind::Postgres => {
+            panic!("this build of the tests has no PostgreSQL")
+        }
+    }
+}
+
 pub fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
@@ -149,6 +204,23 @@ pub fn mechanism_only(what: &str) -> bool {
             true
         }
     }
+}
+
+/// Whether a test of the safeguards of the `process` backend skips: on
+/// Postgres the configuration names `database.password_file`, a
+/// credential file that such a Hub refuses while its safeguards are in
+/// force (C50), so these tests run on SQLite only. Says so on the
+/// terminal, past the harness's capture.
+pub fn safeguards_need_sqlite(what: &str) -> bool {
+    if !on_postgres() {
+        return false;
+    }
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "SKIPPED on Postgres (the safeguards refuse its password file): {what}"
+    );
+    true
 }
 
 /// The helper's configuration: a Hub on the systemd backend must use the
@@ -935,6 +1007,7 @@ impl Hub {
                 Some(host_config().server.data_dir),
             ),
         };
+        let config = with_test_database(config, dir.path());
         std::fs::write(dir.path().join("hub.toml"), config).unwrap();
         Hub {
             dir,
@@ -972,6 +1045,7 @@ impl Hub {
                 &format!("mode = \"subdomain\"\ndomain = \"{CONTENT_DOMAIN}\"\n")
             )
         );
+        let config = with_test_database(config, dir.path());
         std::fs::write(dir.path().join("hub.toml"), config).unwrap();
         Hub {
             dir,
@@ -994,7 +1068,8 @@ impl Hub {
             .prefix("osh")
             .tempdir_in("/tmp")
             .unwrap();
-        std::fs::write(dir.path().join("hub.toml"), config(dir.path(), port)).unwrap();
+        let config = with_test_database(config(dir.path(), port), dir.path());
+        std::fs::write(dir.path().join("hub.toml"), config).unwrap();
         Hub {
             dir,
             port,
@@ -1065,6 +1140,30 @@ impl Hub {
                 "the Hub did not answer within a minute:\n{}",
                 self.log()
             );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Starts `openseat-hub serve` and returns at once: for a start that
+    /// waits, or is refused (5.1-C2).
+    pub fn launch(&mut self) {
+        assert!(self.child.is_none(), "the Hub runs already");
+        self.child = Some(self.spawn().expect("the Hub starts"));
+    }
+
+    /// Waits up to `within` for the Hub to end, and gives how it ended;
+    /// `None` while it runs.
+    pub fn ended_within(&mut self, within: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + within;
+        loop {
+            let child = self.child.as_mut()?;
+            if let Some(status) = child.try_wait().unwrap() {
+                self.child = None;
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
     }

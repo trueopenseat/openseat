@@ -145,7 +145,7 @@ impl PgStore {
 
     /// The lease's own connection, with the check every connection of
     /// the pools gets (C46): its `search_path` gives the schema alone.
-    async fn lease_connection(&self) -> StoreResult<PgConnection> {
+    pub(crate) async fn lease_connection(&self) -> StoreResult<PgConnection> {
         let timeout = self.inner.connect_timeout;
         let late = || {
             StoreError::Unavailable(format!(

@@ -17,11 +17,10 @@
 //! out. They open the database themselves, which a running Hub holds, so
 //! they run only while the Hub is stopped, as `init-admin` does.
 
-use crate::config;
 use crate::state::now_ms;
+use openseat_store::HubStore;
 use openseat_store::model::{AtStart, BackendRow, BackendsAtStart};
 use openseat_store::repo::{BackendRepo, EventRepo};
-use openseat_store::sqlite::SqliteStore;
 use openseat_types::api::backends::BackendState;
 use openseat_types::config::HubConfig;
 use openseat_types::event::Event;
@@ -39,7 +38,7 @@ const STOP_FIRST: &str = "Run it while the Hub service is stopped, then start th
 /// upgrade for rows of before when the default is of another kind than
 /// the one earlier stages ran on.
 pub async fn at_start(
-    store: &SqliteStore,
+    store: &HubStore,
     config: &HubConfig,
     configured: &[(String, String)],
     now: i64,
@@ -152,25 +151,25 @@ pub fn missing_notes(
     notes
 }
 
-/// Opens the database for an offline command. A running Hub holds it.
-async fn open_store(config: &HubConfig, command: &str) -> Result<SqliteStore, String> {
-    let layout = config::layout(config);
-    SqliteStore::open(&layout.database(), now_ms())
+/// Opens the database for an offline command. A running Hub holds it:
+/// the lock on the SQLite file, or the `hub` lease on PostgreSQL (C44).
+async fn open_store(config: &HubConfig, command: &str) -> Result<crate::database::Opened, String> {
+    crate::database::open_for_command(config, command)
         .await
-        .map_err(|e| format!("the database cannot be opened: {e}\n`{command}`: {STOP_FIRST}"))
+        .map_err(|e| format!("the database cannot be opened: {e}\n{STOP_FIRST}"))
 }
 
 /// `openseat-hub backend open <name>`: the way out of C59's refusal of a
 /// closed default. Returns what to print.
 pub async fn open_offline(config: &HubConfig, name: &str) -> Result<String, String> {
     let command = format!("openseat-hub backend open {name}");
-    let store = open_store(config, &command).await?;
-    let opened = open_in(&store, name).await;
-    store.close().await;
+    let held = open_store(config, &command).await?;
+    let opened = open_in(&held.store, name).await;
+    held.finish().await;
     opened
 }
 
-async fn open_in(store: &SqliteStore, name: &str) -> Result<String, String> {
+async fn open_in(store: &HubStore, name: &str) -> Result<String, String> {
     let row = store
         .backends()
         .await
@@ -221,13 +220,13 @@ pub async fn assign_offline(config: &HubConfig, name: &str) -> Result<String, St
         ));
     }
     let command = format!("openseat-hub backend assign {name}");
-    let store = open_store(config, &command).await?;
-    let assigned = assign_in(&store, name, &command).await;
-    store.close().await;
+    let held = open_store(config, &command).await?;
+    let assigned = assign_in(&held.store, name, &command).await;
+    held.finish().await;
     assigned
 }
 
-async fn assign_in(store: &SqliteStore, name: &str, command: &str) -> Result<String, String> {
+async fn assign_in(store: &HubStore, name: &str, command: &str) -> Result<String, String> {
     let assigned = store
         .assign_before_first_start(name, Some(command), now_ms())
         .await

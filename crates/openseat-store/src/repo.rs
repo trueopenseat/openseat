@@ -101,8 +101,18 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// The message of every answer with `storage.database_unavailable`, on
+/// both databases (P5): the cause, which can name a host or a table, goes
+/// to the log only.
+pub const UNAVAILABLE_MESSAGE: &str = "The Hub cannot reach its database at the moment. Try \
+    again shortly; if this lasts, the administrator finds the cause in the Hub's log.";
+
 impl From<StoreError> for Error {
     fn from(e: StoreError) -> Error {
+        if let StoreError::Unavailable(why) = &e {
+            tracing::warn!("the database is unavailable: {why}");
+            return Error::new(ErrorCode::StorageDatabaseUnavailable, UNAVAILABLE_MESSAGE);
+        }
         let code = match e {
             StoreError::Conflict | StoreError::InUse => ErrorCode::ConflictRevision,
             StoreError::NameTaken => ErrorCode::ConflictNameTaken,

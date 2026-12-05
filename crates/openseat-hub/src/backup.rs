@@ -88,6 +88,17 @@ fn copy_keys(from: &Path, to: &Path) -> Result<usize, String> {
 /// Writes the backup into `dir`, which must be empty or absent. Returns
 /// what was written, for the operator.
 pub async fn run(config: &HubConfig, dir: &Path) -> Result<String, String> {
+    if config.database.kind == openseat_types::config::DatabaseKind::Postgres {
+        return Err(format!(
+            "`backup` copies a SQLite database, and this Hub's database is PostgreSQL. Back it \
+             up with the server's own tools (pg_dump of the schema `{}`), and copy the keys in \
+             {} with ordinary file tools; keep them as secret as the originals ({})",
+            config.database.schema,
+            config.server.keys_dir.display(),
+            openseat_types::ErrorCode::StorageDatabaseUnsupported.as_str()
+        ));
+    }
+    crate::database::refuse_moved(config::layout(config).data_dir())?;
     let occupied = std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some());
     if occupied {
         return Err(format!(

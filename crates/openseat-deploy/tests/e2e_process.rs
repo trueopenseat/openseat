@@ -15,9 +15,10 @@ use openseat_exec::process::ProcessBackend;
 use openseat_exec::set::{Backends, Named};
 use openseat_exec::{Backend, InstanceRef};
 use openseat_secrets::Keys;
+use openseat_store::HubStore;
 use openseat_store::model::{DeploymentState, ServerRole, User};
 use openseat_store::repo::{DeploymentRepo, EnvironmentRepo, EventRepo, SpaceRepo, UserRepo};
-use openseat_store::sqlite::{EventWriter, SqliteStore};
+use openseat_store::sqlite::EventWriter;
 use openseat_types::api::Phase;
 use openseat_types::api::rebuilds::{RebuildRequest, RebuildSpaceState, RebuildState};
 use openseat_types::error::ErrorCode;
@@ -32,10 +33,10 @@ const UV_LOCK: &str = include_str!("fixtures/fastapi/uv.lock");
 
 struct Real {
     backend: ProcessBackend,
-    store: Arc<SqliteStore>,
+    store: Arc<HubStore>,
     events: EventWriter,
     dispatcher: Dispatcher,
-    deployer: Deployer<SqliteStore>,
+    deployer: Deployer<HubStore>,
     user: UserId,
     admin: UserId,
     layout: Layout,
@@ -339,7 +340,7 @@ async fn a_fastapi_bundle_is_deployed_served_and_replaced_by_real_processes() {
         .unwrap();
     let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
     std::fs::create_dir_all(layout.data_dir()).unwrap();
-    let store = Arc::new(SqliteStore::open(&layout.database(), 0).await.unwrap());
+    let store = Arc::new(openseat_store::testing_postgres::store_at(&layout.database(), 0).await);
     let user = User {
         id: UserId::new(),
         created_at: 0,

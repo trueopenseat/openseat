@@ -34,20 +34,30 @@ fn config(dir: &std::path::Path, extra: &str) -> HubConfig {
         Some((server, rest)) => (server, format!("[isolation]{rest}\n")),
         None => (extra, String::new()),
     };
-    let backends = if isolation.is_empty() {
-        "[[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n"
-    } else {
-        ""
+    // On Postgres the configuration names `database.password_file`, a
+    // credential file, which a Hub on the `process` backend refuses unless
+    // its safeguards are lifted (C50): lifted there, as `common` does for
+    // every Hub of the tests.
+    let database = openseat_store::testing_postgres::database_table_for(dir);
+    let backends = match (isolation.is_empty(), database.is_empty()) {
+        (true, true) => "[[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
+        (true, false) => {
+            "[[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n\
+             [safeguards]\nallow_unprotected = true\n"
+        }
+        (false, _) => "",
     };
     HubConfig::parse(&format!(
         "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8443\"\n\
          data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\n{1}\n\
          [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
          [limits]\nbundle_size = \"64KiB\"\n\
-         [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n{2}",
+         [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n{2}{3}",
         dir.display(),
         server,
         format_args!("{isolation}{backends}"),
+        // On Postgres when `OPENSEAT_TEST_POSTGRES` names a server (5.1-C2).
+        database,
     ))
     .unwrap()
 }
@@ -531,19 +541,23 @@ async fn roles_scopes_revisions_and_limits_are_enforced() {
             .unwrap()
             .contains("fastapi")
     );
-    // A public space is not offered where content is not isolated.
-    let public = json(
-        &fixture,
-        "POST",
-        "/api/v1/spaces",
-        &carol_token,
-        serde_json::json!({"name": "open", "type": "fastapi", "visibility": "public"}),
-    )
-    .await;
-    assert_eq!(
-        public.error.as_deref(),
-        Some("isolation.protection_missing")
-    );
+    // A public space is not offered where content is not isolated. On
+    // Postgres the safeguards are lifted (see `config`), so this is shown
+    // on SQLite only.
+    if openseat_store::testing_postgres::server().is_none() {
+        let public = json(
+            &fixture,
+            "POST",
+            "/api/v1/spaces",
+            &carol_token,
+            serde_json::json!({"name": "open", "type": "fastapi", "visibility": "public"}),
+        )
+        .await;
+        assert_eq!(
+            public.error.as_deref(),
+            Some("isolation.protection_missing")
+        );
+    }
     for path in ["/api/v1/users", "/api/v1/groups", "/api/v1/admin/status"] {
         let refused = send(
             &fixture,

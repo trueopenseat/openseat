@@ -279,7 +279,7 @@ jobs:
   # and say so.
   postgres:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -290,11 +290,29 @@ jobs:
             image: postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
     env:
       OPENSEAT_REQUIRE_POSTGRES: "1"
+      OPENSEAT_SKIP_HOST_TESTS: "1"
+      # The R suites stay on SQLite (5.1-C2): they test nothing of the
+      # database's kind.
+      OPENSEAT_SKIP_R_TESTS: "1"
+      # The Hub's Postgres subset (5.1-C2) runs on 19 for every pull
+      # request, and on 15 as well on pushes to `main`.
+      HUB_SUBSET: ${{ matrix.version == '19' || github.event_name == 'push' }}
     steps:
       - uses: actions/checkout@v4
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: postgres
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install Python 3.13
+        run: |
+          "$HOME/.local/bin/uv" python install 3.13
+          sudo ln -sf "$("$HOME/.local/bin/uv" python find 3.13)" /usr/local/bin/python3
+          /usr/local/bin/python3 --version
       # A CA and a certificate for `localhost` alone, so that the test of
       # another name (127.0.0.1) is refused. The key belongs to the image's
       # postgres user (uid 70), as the server requires.
@@ -338,7 +356,19 @@ jobs:
             -c max_connections=500
       # Built while the server starts.
       - name: Build the tests
-        run: cargo test -p openseat-store --test postgres_conformance --locked --no-run
+        run: |
+          cargo test -p openseat-store --test postgres_conformance --locked --no-run
+          if [ "$HUB_SUBSET" = "true" ]; then
+            cargo build --locked -p openseat-cli
+            cargo test --locked -p openseat-hub $HUB_TESTS --no-run
+            cargo test --locked -p openseat-deploy -p openseat-auth --no-run
+          fi
+        env:
+          HUB_TESTS: >-
+            --test in_process --test sign_in --test e2e_jobs --test e2e_scheduler
+            --test e2e_mail --test e2e_variants --test e2e_params --test e2e_addresses
+            --test e2e_sessions --test e2e_follow --test foreign_bundles --test integrations
+            --test e2e_integrations --test e2e_fastapi --test e2e_postgres
       # The image's first start runs a server on its socket alone; the
       # server is ready when it answers on TCP.
       - name: Wait for the server
@@ -351,6 +381,23 @@ jobs:
           exit 1
       - name: Test the Postgres store
         run: cargo test -p openseat-store --test postgres_conformance --locked
+      # The same programs as on SQLite, each Hub on a role and a schema of
+      # its own, one program at a time; then the lease, the outages and the
+      # health of a Hub on Postgres (`e2e_postgres.rs`). The deployer's and
+      # the sign-in's suites take test stores on Postgres the same way.
+      - name: Test the Hub on Postgres
+        if: env.HUB_SUBSET == 'true'
+        env:
+          HUB_TESTS: >-
+            --test in_process --test sign_in --test e2e_jobs --test e2e_scheduler
+            --test e2e_mail --test e2e_variants --test e2e_params --test e2e_addresses
+            --test e2e_sessions --test e2e_follow --test foreign_bundles --test integrations
+            --test e2e_integrations --test e2e_fastapi
+        run: |
+          cargo test --locked -p openseat-hub $HUB_TESTS
+          # Timed against the lease's 20 and 30 seconds: one test at a time.
+          cargo test --locked -p openseat-hub --test e2e_postgres -- --test-threads=1
+          cargo test --locked -p openseat-deploy -p openseat-auth
       - name: The server's log
         if: failure()
         run: docker logs pg

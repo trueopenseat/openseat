@@ -4,14 +4,14 @@ Stage 5 lets the Hub keep its records in PostgreSQL instead of SQLite.
 This page says what the server must be, how to prepare it, and what the
 Hub requires of the connection.
 
-**State in this release.** The Hub reads and checks the `[database]`
-table ([configuration.md](./configuration.md#database)) and the files it
-names, and refuses `PG*` variables. It does not run on PostgreSQL yet:
-with `database.kind = "postgres"` it refuses to start, after those checks,
-with `storage.database_unsupported`. It never uses SQLite in its place. A
-later part of stage 5 lets it run on PostgreSQL, and adds the way to move
-an installation from SQLite. Until then, leave `[database]` out, and the
-Hub uses SQLite in `server.data_dir` as before.
+**State in this release.** The Hub runs on PostgreSQL: with
+`database.kind = "postgres"` it keeps every record there, takes the `hub`
+lease (below), and never uses SQLite in its place. Moving an existing
+installation from SQLite, and `backup` on PostgreSQL, come in a later part
+of stage 5; until then `backup` refuses on PostgreSQL and names
+`pg_dump`, and a Hub moved by hand is refused by its data directory's
+installation id (see [troubleshooting.md](./troubleshooting.md#storageinstallation_mismatch)).
+Without `[database]`, the Hub uses SQLite in `server.data_dir` as before.
 
 ## What the server must be
 
@@ -96,6 +96,50 @@ tcp_keepalives_interval = 10
 tcp_keepalives_count = 6
 ```
 
+### Connections and the pool
+
+`database.pool_size` (16 by default, at least 3) is split: three quarters
+for requests, a fifth (at least one) for background work and the
+readiness ping, and one connection of its own for the `hub` lease. Every
+call ends at `database.statement_timeout` and 5 seconds at the latest; a
+write whose answer is lost then (the server committed, the answer did not
+arrive) is read again: a run's end every 5 seconds while the Hub runs, a
+run's output, a deployment's lock and its activation for up to a minute.
+Other writes give `503` `storage.database_unavailable`, and whether they
+took effect is not known: a request that adds a row (a user, a token, a
+space) can be found done when it is sent again, and is then refused as a
+duplicate.
+
+## Two Hubs on one database
+
+One Hub at a time uses a database. A Hub takes the `hub` lease when it
+starts, timed by the database's own clock so that the hosts' clocks do
+not matter, and renews it every 10 seconds for 30.
+
+*   **A second Hub** started while the first runs waits up to 35 seconds
+    for the lease and then refuses to start with
+    `storage.database_in_use`, naming the holder (`hub pid … on …`).
+*   **A Hub stopped cleanly** gives the lease up: the next one starts at
+    once.
+*   **A Hub killed** (`SIGKILL`, a crash, a host that went away) keeps the
+    lease until it runs out: a Hub started again within 30 seconds waits
+    for that.
+*   **A Hub cut off from its database** that cannot renew the lease for
+    20 seconds stops starting work (no new run, no new instance) and
+    answers `503` on `/.openseat-hub/ready`; at 30 seconds it exits, before
+    the lease can pass to another Hub. Runs and instances already going
+    are not stopped by it: the next Hub adopts them, and a job whose Hub
+    died can run again (stage 5.2 bounds this). The service manager
+    starts it again, and it waits for the lease like any second Hub.
+*   **Commands that write** take the lease too, and refuse with
+    `storage.database_in_use` while a Hub runs: `init-admin`,
+    `rotate-keys`, `backend open` and `backend assign`. Stop the Hub
+    first.
+*   **Migrations.** A new, empty schema is migrated when the first Hub
+    starts. A schema that has tables is migrated only by the Hub that
+    holds the lease: a newer release started beside a running Hub waits,
+    and never changes the schema under it.
+
 ## Managed services
 
 A managed PostgreSQL service is expected to work when it offers version 15
@@ -110,6 +154,12 @@ connection pooler must not be used in transaction mode.
     the configuration, a URL, the environment, `~/.pgpass` or the command
     line. `password = "…"` in `[database]` is refused, naming the key and
     not the value.
+*   **No setting from the environment, with one exception.** The
+    system's trusted CAs are read as the TLS library finds them, which
+    honours `SSL_CERT_FILE` and `SSL_CERT_DIR`: a Hub whose environment
+    sets them trusts those CAs for the database as for everything else
+    it connects to. They are documented, not refused; `database.tls_ca_file`
+    adds a CA without changing them.
 *   **No `PG*` variable.** A Hub configured for PostgreSQL refuses to
     start, and every command that opens the database refuses to run
     (`serve`, `check`, `init-admin`, `backup`, `rotate-keys`,

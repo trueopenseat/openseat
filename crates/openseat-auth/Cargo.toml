@@ -32,7 +32,7 @@ zeroize.workspace = true
 # responses of `tests/fixtures/saml/` answer it. Only for tests: no crate may
 # enable it in its normal dependencies (`cargo xtask check-deps`), and a
 # build without debug assertions refuses to compile with it.
-testing = []
+testing = ["openseat-store/testing"]
 
 [dev-dependencies]
 # The crate's own integration tests use the `testing` feature.

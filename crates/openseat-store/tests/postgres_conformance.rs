@@ -492,6 +492,13 @@ cases! {
     races_backends_recorded_at_once => conformance::races::backends_recorded_at_once,
 }
 
+/// What `check` reads for the safeguards, through `HubStore` (5.1-C2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backends_the_facts_of_the_safeguards() {
+    let Some(store) = fresh().await else { return };
+    conformance::backends::the_facts_of_the_safeguards(&store.into()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn types_a_text_with_nul() {
     let Some(store) = fresh().await else { return };
@@ -664,11 +671,14 @@ async fn two_stores_opened_at_once_migrate_once() {
     a.unwrap();
     b.unwrap();
     let mut conn = case.admin().await;
-    let applied: Vec<i64> = sqlx::query_scalar("SELECT number FROM schema_migrations")
-        .fetch_all(&mut conn)
-        .await
-        .unwrap();
-    assert_eq!(applied, [PgStore::SCHEMA_VERSION]);
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT number FROM schema_migrations ORDER BY number")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    // The baseline, 17, and each migration after it, once (5.1-C2 added
+    // the eighteenth).
+    assert_eq!(applied, (17..=PgStore::SCHEMA_VERSION).collect::<Vec<_>>());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

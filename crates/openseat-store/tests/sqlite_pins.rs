@@ -98,6 +98,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "fe6e91c6325b0dac26b90142e337f4d8d548e4308b8d372b2fceed23af3b825f",
     ),
     (
+        "migrations/sqlite/0018_installation.sql",
+        0,
+        "e6cd5d3d15dd0218ea1f5749651ccf96732614cb8bef326c2fb3206da4852581",
+    ),
+    (
         "src/sqlite/accounts.rs",
         57,
         "bd3f8099d03527a1f35a503b1636f84f8fca00a0548008f373a28e6ae3fcaa9e",
@@ -141,6 +146,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "src/sqlite/hub_socket.rs",
         26,
         "c30bc937b6ac29333ba86ef9f70152017fa7aac233d4a48dbdd384119a4e7afe",
+    ),
+    (
+        "src/sqlite/installation.rs",
+        1,
+        "124f1d91922eec9213d487ec29341d2755fd4eff034ed6804b88c736874d487c",
     ),
     (
         "src/sqlite/integrations.rs",

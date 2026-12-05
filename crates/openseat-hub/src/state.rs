@@ -11,9 +11,10 @@ use openseat_exec::{Capabilities, Established};
 use openseat_proxy::{
     BoxIo, Connector, DispatcherSlots, Grant, Resolved, Slots, SpaceResolver, SpaceRoute,
 };
+use openseat_store::HubStore;
 use openseat_store::model::Space;
 use openseat_store::repo::{AddressRepo, BackendRepo, DeploymentRepo, SpaceRepo};
-use openseat_store::sqlite::{EventWriter, SqliteStore};
+use openseat_store::sqlite::EventWriter;
 use openseat_telemetry::Metrics;
 use openseat_types::ErrorCode;
 use openseat_types::api::addresses::AddressKind;
@@ -40,10 +41,10 @@ pub fn now_ms() -> i64 {
 pub struct App {
     pub config: HubConfig,
     pub layout: Layout,
-    pub store: SqliteStore,
+    pub store: HubStore,
     pub events: EventWriter,
-    pub auth: Auth<SqliteStore>,
-    pub deployer: Deployer<SqliteStore>,
+    pub auth: Auth<HubStore>,
+    pub deployer: Deployer<HubStore>,
     pub dispatcher: Dispatcher,
     /// The backends of the Hub. Every call goes to the backend the store
     /// records for what it is about, and to no other.
@@ -77,11 +78,14 @@ pub struct App {
     pub hub_sockets: Arc<crate::hub_socket::HubSockets>,
     pub socket_backends: Vec<(String, Arc<crate::hub_socket::SocketBackend>)>,
     /// Integrations with external services, and users' connections.
-    pub integrations: Arc<openseat_integrations::Integrations<SqliteStore>>,
+    pub integrations: Arc<openseat_integrations::Integrations<HubStore>>,
     /// The mail server, when `[email]` sets one that can be used.
     pub mail: Option<Arc<openseat_mail::Smtp>>,
     /// The protections each backend's probes last decided (stage 4).
     pub safeguards: Arc<crate::safeguards::Decided>,
+    /// What makes the database this Hub's: the `hub` lease on PostgreSQL,
+    /// renewed in the background, or the lock on the SQLite file (C44).
+    pub holding: Arc<crate::database::Holding>,
 }
 
 impl App {
@@ -405,7 +409,7 @@ fn own_origins<'a>(
 /// for a few seconds, and for `access.max_stale` while the database cannot
 /// be reached, so that proxying survives a database outage.
 pub struct StoreResolver {
-    store: SqliteStore,
+    store: HubStore,
     deploy: DeployConfig,
     pub domains: ServableDomains,
     ttl: Duration,
@@ -419,7 +423,7 @@ impl StoreResolver {
     pub const TTL: Duration = Duration::from_secs(5);
 
     pub fn new(
-        store: SqliteStore,
+        store: HubStore,
         deploy: DeployConfig,
         max_stale: Duration,
         domains: ServableDomains,
@@ -570,7 +574,7 @@ impl Connector for BackendConnector {
 /// never delayed by the check.
 pub struct BackendSlots {
     pub slots: DispatcherSlots,
-    pub store: SqliteStore,
+    pub store: HubStore,
     pub backends: Arc<Backends>,
 }
 

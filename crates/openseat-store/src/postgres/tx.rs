@@ -340,7 +340,7 @@ impl<'c> Tx<'c> {
     /// order of their keys, one statement each (C36).
     pub(crate) async fn guard_keys(&mut self, scopes: &[(&str, &str)]) -> TxResult<()> {
         if !self.unguarded() {
-            let installation = self.store.inner.installation.as_str();
+            let installation = self.store.installation_key();
             let mut keys: Vec<i64> = scopes
                 .iter()
                 .map(|(kind, id)| advisory_key(installation, kind, id))

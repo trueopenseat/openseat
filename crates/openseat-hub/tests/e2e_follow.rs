@@ -237,6 +237,11 @@ fn start(place: Arc<Place>, follow: bool, first: Option<Carry>) -> World {
         place.si.hub_config(),
         place.email_config(),
     );
+    // On Postgres when `OPENSEAT_TEST_POSTGRES` names a server (5.1-C2).
+    let text = format!(
+        "{text}{}",
+        openseat_store::testing_postgres::database_table_for(place.dir.path())
+    );
     let config = HubConfig::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
     listener::install_crypto_provider();
     // Time never goes back across a restart.

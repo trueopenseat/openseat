@@ -336,10 +336,7 @@ fn g2_an_administrator_registers_integrations_and_users_connect() {
 fn events_of(w: &World) -> Vec<openseat_types::event::Event> {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let layout = openseat_types::paths::Layout::new(w.hub.data_dir(), "/tmp");
-        let store = openseat_store::sqlite::SqliteStore::open(&layout.database(), 0)
-            .await
-            .unwrap();
+        let store = common::store_of(&w.hub.config_path()).await;
         let events = store.list_events(None, None, 10_000).await.unwrap();
         store.close().await;
         events
@@ -1066,10 +1063,7 @@ fn g3_a_space_deploys_from_its_git_source() {
     let rotated = w.hub.operator(&["rotate-keys"]).ok();
     assert!(rotated.stdout.contains("Added key 2"), "{}", rotated.stdout);
     let keys: Vec<String> = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let layout = openseat_types::paths::Layout::new(w.hub.data_dir(), "/tmp");
-        let store = openseat_store::sqlite::SqliteStore::open(&layout.database(), 0)
-            .await
-            .unwrap();
+        let store = common::store_of(&w.hub.config_path()).await;
         let mut keys: Vec<String> = store
             .list_connections()
             .await

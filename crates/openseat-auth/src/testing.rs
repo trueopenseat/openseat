@@ -6,6 +6,7 @@ use crate::local::HashParams;
 use crate::session::{Authorized, SignIn};
 use crate::{Auth, AuthConfig, Clock, Principal, SpaceOrigins};
 use openseat_secrets::Keys;
+use openseat_store::HubStore;
 use openseat_store::model::{
     AccessRule, Address, ContentSession, Group, Millis, Principal as RulePrincipal, ServerRole,
     Session, Space, SpaceKind, SpaceRole, Token, User,
@@ -13,7 +14,6 @@ use openseat_store::model::{
 use openseat_store::repo::{
     AccessRepo, AddressRepo, GroupRepo, SpaceRepo, StoreError, StoreResult, UserRepo,
 };
-use openseat_store::sqlite::SqliteStore;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::meta::Addressing;
 use openseat_types::event::{Event, EventSink};
@@ -84,8 +84,9 @@ impl EventSink for Recorder {
 }
 
 pub struct Hub {
-    pub auth: Auth<SqliteStore>,
-    pub store: SqliteStore,
+    pub auth: Auth<HubStore>,
+    /// SQLite, or Postgres when `OPENSEAT_TEST_POSTGRES` names a server.
+    pub store: HubStore,
     pub clock: Arc<ManualClock>,
     pub events: Arc<Recorder>,
     pub signer: Arc<dyn Signer>,
@@ -123,9 +124,7 @@ pub async fn hub() -> Hub {
 
 pub async fn hub_with(config: AuthConfig) -> Hub {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteStore::open(&dir.path().join("hub.db"), T0)
-        .await
-        .unwrap();
+    let store = openseat_store::testing_postgres::store_at(&dir.path().join("hub.db"), T0).await;
     let keys = Keys::load_or_create(&dir.path().join("keys")).unwrap();
     let signer: Arc<dyn Signer> = Arc::new(keys.signer());
     let clock = Arc::new(ManualClock(AtomicI64::new(T0)));
@@ -355,14 +354,14 @@ impl Hub {
 /// A source in front of the store that fails while `down` is set, and
 /// counts what it is asked.
 pub struct Flaky {
-    pub inner: StoreSource<SqliteStore>,
+    pub inner: StoreSource<HubStore>,
     pub down: Arc<AtomicBool>,
     pub reads: Arc<AtomicUsize>,
     pub token_touches: Arc<AtomicUsize>,
 }
 
 impl Flaky {
-    pub fn new(store: &SqliteStore) -> Self {
+    pub fn new(store: &HubStore) -> Self {
         Self {
             inner: StoreSource(store.clone()),
             down: Arc::default(),

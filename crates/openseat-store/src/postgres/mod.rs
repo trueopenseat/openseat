@@ -25,6 +25,7 @@ mod events;
 mod foreign;
 mod host_accounts;
 mod hub_socket;
+mod installation;
 mod integrations;
 pub mod kinds;
 mod leases;
@@ -32,6 +33,7 @@ mod mail;
 mod migrate;
 mod providers;
 mod rebuilds;
+mod report;
 mod runs;
 mod saml;
 mod schedules;
@@ -41,6 +43,7 @@ mod spaces;
 mod variants;
 
 pub use leases::HubLease;
+pub use report::ServerReport;
 #[cfg(feature = "race-hooks")]
 pub use tx::{Fault, Pause, Point, Statement};
 
@@ -209,9 +212,9 @@ struct Inner {
     /// The limit on one call: the statement timeout and 5 s (C42).
     client_timeout: Duration,
     connect_timeout: Duration,
-    /// What advisory keys are computed from: the schema's name until the
-    /// installation id exists (5.1-C2).
-    installation: String,
+    /// What advisory keys are computed from (C36): the installation's id,
+    /// read once migration 18 has made it; the schema's name before.
+    installation: std::sync::OnceLock<String>,
     /// The schema, which every connection's `search_path` gives alone.
     schema: Arc<str>,
     #[cfg(feature = "race-hooks")]
@@ -427,6 +430,37 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// Which migrations [`PgStore::open_with`] applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Migrations {
+    /// Every pending one.
+    All,
+    /// Every one when the schema has no table, and none otherwise: what a
+    /// Hub does before it takes the `hub` lease (C44).
+    IfEmpty,
+    /// None: for `check`, which reads only.
+    None,
+}
+
+/// The migrations, under the client's limit on all of them (C42).
+async fn migrate_within_limit(
+    conn: &mut PgConnection,
+    schema: &str,
+    now: Millis,
+) -> StoreResult<()> {
+    tokio::time::timeout(
+        migrate::MIGRATION_LIMIT,
+        migrate::migrate(conn, schema, now),
+    )
+    .await
+    .map_err(|_| {
+        StoreError::Unavailable(format!(
+            "the migration did not end within {} minutes",
+            migrate::MIGRATION_LIMIT.as_secs() / 60
+        ))
+    })?
+}
+
 impl PgStore {
     /// The number of the newest migration this release knows; the same as
     /// SQLite's.
@@ -440,6 +474,18 @@ impl PgStore {
     /// when the server cannot be reached or was migrated by a newer
     /// release.
     pub async fn open(settings: &PgSettings, now: Millis) -> StoreResult<PgStore> {
+        Self::open_with(settings, now, Migrations::All).await
+    }
+
+    /// As [`PgStore::open`], applying the migrations `migrations` says:
+    /// a Hub opens with [`Migrations::IfEmpty`], takes the `hub` lease,
+    /// and then calls [`PgStore::migrate`] (C44), so that a newer release
+    /// started beside a running Hub never migrates under it.
+    pub async fn open_with(
+        settings: &PgSettings,
+        now: Millis,
+        migrations: Migrations,
+    ) -> StoreResult<PgStore> {
         let options = options(settings)?;
         let schema: Arc<str> = Arc::from(settings.schema.as_str());
         let mut conn = tokio::time::timeout(
@@ -466,21 +512,21 @@ impl PgStore {
                         client_timeout.as_secs()
                     ))
                 })??;
-            tokio::time::timeout(
-                migrate::MIGRATION_LIMIT,
-                migrate::migrate(&mut conn, &schema, now),
-            )
-            .await
-            .map_err(|_| {
-                StoreError::Unavailable(format!(
-                    "the migration did not end within {} minutes",
-                    migrate::MIGRATION_LIMIT.as_secs() / 60
-                ))
-            })?
+            let migrate_now = match migrations {
+                Migrations::All => true,
+                Migrations::IfEmpty => migrate::is_empty(&mut conn, &schema).await?,
+                Migrations::None => false,
+            };
+            if migrate_now {
+                migrate_within_limit(&mut conn, &schema, now).await?;
+            } else {
+                migrate::refuse_newer(&mut conn).await?;
+            }
+            migrate::installation_id(&mut conn).await
         }
         .await;
         let _ = conn.close().await;
-        checked?;
+        let installation = checked?;
         let pool = |size: u32| {
             let schema = Arc::clone(&schema);
             PgPoolOptions::new()
@@ -503,20 +549,63 @@ impl PgStore {
                 .connect_lazy_with(options.clone())
         };
         let (requests, background) = split_pool(settings.pool_size);
-        Ok(PgStore {
+        let store = PgStore {
             inner: Arc::new(Inner {
                 requests: pool(requests),
                 background: pool(background),
                 options,
                 client_timeout,
                 connect_timeout: settings.connect_timeout,
-                installation: settings.schema.clone(),
+                installation: std::sync::OnceLock::new(),
                 schema: Arc::clone(&schema),
                 #[cfg(feature = "race-hooks")]
                 hooks: tx::Hooks::default(),
             }),
             lane: Lane::Requests,
-        })
+        };
+        if let Some(id) = installation {
+            let _ = store.inner.installation.set(id);
+        }
+        Ok(store)
+    }
+
+    /// Applies the pending migrations, each in one transaction under the
+    /// migration lock, on a connection of its own. A Hub calls it once it
+    /// holds the `hub` lease (C44).
+    pub async fn migrate(&self, now: Millis) -> StoreResult<()> {
+        let mut conn = self.lease_connection().await?;
+        let done = async {
+            migrate_within_limit(&mut conn, &self.inner.schema, now).await?;
+            migrate::installation_id(&mut conn).await
+        }
+        .await;
+        let _ = conn.close().await;
+        if let Some(id) = done? {
+            let _ = self.inner.installation.set(id);
+        }
+        Ok(())
+    }
+
+    /// The number of the newest migration the schema has; `None` for a
+    /// schema with none.
+    pub async fn schema_version_in_database(&self) -> StoreResult<Option<i64>> {
+        let mut conn = self.connection().await?;
+        tokio::time::timeout(self.client_timeout(), migrate::applied(&mut conn))
+            .await
+            .map_err(|_| {
+                StoreError::Unavailable(format!(
+                    "the database did not answer within {} s",
+                    self.client_timeout().as_secs()
+                ))
+            })?
+    }
+
+    /// What advisory keys are computed from (C36).
+    pub(crate) fn installation_key(&self) -> &str {
+        self.inner
+            .installation
+            .get()
+            .map_or(&*self.inner.schema, String::as_str)
     }
 
     /// The same store on the pool kept for background work and readiness
@@ -679,6 +768,8 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("groups_name_key", UniqueMeans::NameTaken),
     ("identities_pkey", UniqueMeans::NameTaken),
     ("identities_provider_subject_key", UniqueMeans::NameTaken),
+    // One row, made by its migration; nothing inserts another.
+    ("installation_pkey", UniqueMeans::NameTaken),
     ("integrations_pkey", UniqueMeans::NameTaken),
     ("integrations_name_key", UniqueMeans::NameTaken),
     ("leases_pkey", UniqueMeans::NameTaken),
@@ -1036,5 +1127,28 @@ mod tests {
             StoreError::ExternalNameTaken
         );
         assert_eq!(unique_error(None), StoreError::NameTaken);
+    }
+
+    /// The futures a Hub may spawn are `Send`: opening the store with each
+    /// kind of migration, migrating it, taking the `hub` lease and reading the
+    /// server's report. A compile check: it fails to build otherwise.
+    #[allow(dead_code)]
+    fn open_is_send(store: PgStore) {
+        fn spawnable<F: std::future::Future + Send + 'static>(_: F) {}
+        for migrations in [Migrations::All, Migrations::IfEmpty, Migrations::None] {
+            let settings = PgSettings::new("localhost");
+            spawnable(async move {
+                PgStore::open_with(&settings, 0, migrations)
+                    .await
+                    .map(|_| ())
+            });
+        }
+        let settings = PgSettings::new("localhost");
+        spawnable(async move { PgStore::open(&settings, 0).await.map(|_| ()) });
+        let migrated = store.clone();
+        spawnable(async move { migrated.migrate(0).await });
+        let held = store.clone();
+        spawnable(async move { held.hold_hub("h", 1).await.map(|_| ()) });
+        spawnable(async move { store.server_report().await.map(|_| ()) });
     }
 }

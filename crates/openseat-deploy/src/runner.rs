@@ -47,6 +47,12 @@ use tokio::sync::{Notify, watch};
 /// How often a write that lost a race for a row is tried again.
 const CAS_ATTEMPTS: usize = 8;
 
+/// Whether `row` holds the end `sent`: the same state, reason and end
+/// time, which this process chose (C41).
+fn is_the_end_sent(row: &Run, sent: &Run) -> bool {
+    row.state == sent.state && row.reason == sent.reason && row.finished_at == sent.finished_at
+}
+
 /// What this process keeps about runs. All of it can be made again from
 /// the database.
 pub(crate) struct Jobs {
@@ -2049,11 +2055,26 @@ impl<S: Store + 'static> Deployer<S> {
         retries: Option<u32>,
     ) -> Result<Option<EndedRun>> {
         let inner = &self.inner;
-        for _ in 0..CAS_ATTEMPTS {
-            let Some(row) = inner.store.run(id).await? else {
-                return Ok(None);
+        // The end this process sent whose answer was lost (C41): if the
+        // row shows it, the run is over by this process's own write.
+        let mut sent: Option<Run> = None;
+        let mut conflicts = 0;
+        while conflicts < CAS_ATTEMPTS {
+            let row = match inner.store.run(id).await {
+                Ok(Some(row)) => row,
+                Ok(None) => return Ok(None),
+                Err(StoreError::Unavailable(_)) => {
+                    tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
             };
             if row.state.is_terminal() {
+                if let Some(sent) = &sent
+                    && is_the_end_sent(&row, sent)
+                {
+                    return Ok(Some(self.ended_by_own_write(row)));
+                }
                 return Ok(None);
             }
             let ending = if row.reason == Some(ErrorCode::RunCancelled)
@@ -2119,11 +2140,43 @@ impl<S: Store + 'static> Deployer<S> {
                     }
                     return Ok(Some(ended));
                 }
-                Err(StoreError::Conflict) => {}
+                Err(StoreError::Conflict) => conflicts += 1,
+                // The outcome is unknown: read the row again in a while,
+                // as long as this process runs (C41).
+                Err(StoreError::Unavailable(_)) => {
+                    sent = Some(last);
+                    tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
+                }
                 Err(e) => return Err(e.into()),
             }
         }
         Err(StoreError::Conflict.into())
+    }
+
+    /// A run whose end this process wrote, found ended after the answer
+    /// to the write was lost: reported, and its waiters woken, as if the
+    /// answer had come. A retry the same write queued is found by the
+    /// dispatcher; its mail rows are written or counted already.
+    fn ended_by_own_write(&self, stored: Run) -> EndedRun {
+        self.event(
+            &format!("run.{}", stored.state.as_str()),
+            stored.space_id,
+            None,
+            stored.reason,
+            json!({
+                "run": stored.id.to_string(),
+                "version": stored.version_number,
+                "attempt": stored.attempt,
+                "exit_code": stored.exit_code,
+                "message": stored.message,
+            }),
+        );
+        self.run_done(stored.id);
+        EndedRun {
+            run: stored,
+            retry: None,
+            unwritten: 0,
+        }
     }
 
     /// The run that tries `last` again: 30 seconds after its end, then

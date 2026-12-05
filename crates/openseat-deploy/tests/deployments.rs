@@ -177,6 +177,9 @@ async fn deployed(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_version_deleted_before_it_becomes_active_ends_the_deployment() {
     let hub = Hub::new().await;
+    if hub.sqlite_only("a_version_deleted_before_it_becomes_active_ends_the_deployment") {
+        return;
+    }
     let (space, first) = deployed(&hub, "sales").await;
     hub.on_the_database(
         "CREATE TRIGGER gone_at_once AFTER INSERT ON versions WHEN NEW.number = 2

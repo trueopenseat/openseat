@@ -194,6 +194,7 @@ codes! {
     StorageDatabaseInUse => "storage.database_in_use", None, Operator;
     StorageDatabaseMoved => "storage.database_moved", None, Operator;
     StorageDatabaseUnsupported => "storage.database_unsupported", None, Operator;
+    StorageInstallationMismatch => "storage.installation_mismatch", None, Operator;
     // Stage 4, backends.
     BackendUnknown => "backend.unknown", Some(400), Bundle;
     BackendClosed => "backend.closed", Some(409), Caller;
@@ -294,7 +295,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 130);
+        assert_eq!(seen.len(), 131);
     }
 
     #[test]
@@ -334,6 +335,7 @@ mod tests {
             StorageDatabaseInUse,
             StorageDatabaseMoved,
             StorageDatabaseUnsupported,
+            StorageInstallationMismatch,
         ] {
             assert_eq!(code.http_status(), None);
             assert_eq!(code.fault(), Fault::Operator);

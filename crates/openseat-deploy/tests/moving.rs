@@ -16,7 +16,6 @@ use openseat_store::model::{DeploymentState, Space, SpaceMail, User};
 use openseat_store::repo::{
     BackendRepo, DeploymentRepo, IntegrationRepo, MailRepo, RebuildRepo, RunRepo, UserRepo,
 };
-use openseat_store::sqlite::SqliteStore;
 use openseat_types::api::rebuilds::{Rebuild, RebuildRequest, RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::RunState;
 use openseat_types::error::{Error, ErrorCode};
@@ -967,6 +966,7 @@ fn stopped_at(stop: Stop) -> bool {
             dir,
             layout,
             store,
+            at,
             fake,
             backend,
             clock,
@@ -978,7 +978,7 @@ fn stopped_at(stop: Stop) -> bool {
         drop(store);
         let mut opened = None;
         for _ in 0..500 {
-            match SqliteStore::open(&layout.database(), clock.wall_ms()).await {
+            match at.open(clock.wall_ms()).await {
                 Ok(store) => {
                     opened = Some(store);
                     break;
@@ -989,7 +989,10 @@ fn stopped_at(stop: Stop) -> bool {
         let host = Host {
             dir,
             layout,
-            store: Arc::new(opened.expect("the stopped Hub lets go of its database")),
+            store: Arc::new(openseat_store::testing_faults::Faulty::new(
+                opened.expect("the stopped Hub lets go of its database"),
+            )),
+            at,
             fake,
             backend,
             clock,

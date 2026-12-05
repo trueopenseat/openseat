@@ -41,7 +41,7 @@ pub struct BackendStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatabaseStatus {
-    /// `sqlite` in stage 1.
+    /// `sqlite`, or `postgres` (stage 5).
     pub kind: String,
     pub available: bool,
     /// The number of the newest migration applied.

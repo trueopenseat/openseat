@@ -26,7 +26,8 @@ use openseat_store::model::{
     Change, ChangeState, Deployment, DeploymentState, ServerRole, Space, User, Version,
 };
 use openseat_store::repo::{BackendRepo, DeploymentRepo, GroupRepo, SpaceRepo, UserRepo};
-use openseat_store::sqlite::SqliteStore;
+use openseat_store::testing_faults::Faulty;
+use openseat_store::testing_postgres::StoreAt;
 use openseat_types::api::deployments::DeploymentLogEvent;
 use openseat_types::error::{ErrorCode, Result};
 use openseat_types::event::{Event, EventSink};
@@ -388,13 +389,21 @@ pub fn platform() -> Platform {
     }
 }
 
+/// The store of the tests: the Hub's store, SQLite or Postgres, behind a
+/// layer that a test can make answer `Unavailable` after a write commits
+/// (C41). Nothing is armed unless a test arms it.
+pub type TestStore = Faulty;
+
 /// What survives a Hub restart: the data directory, the database, the
 /// backend with its instances, the clock and the keys.
 #[derive(Clone)]
 pub struct Host {
     pub dir: Arc<tempfile::TempDir>,
     pub layout: Layout,
-    pub store: Arc<SqliteStore>,
+    pub store: Arc<TestStore>,
+    /// Where the store is: SQLite, or Postgres when
+    /// `OPENSEAT_TEST_POSTGRES` names a server.
+    pub at: Arc<StoreAt>,
     pub fake: FakeBackend,
     pub backend: Scripted,
     pub clock: FakeClock,
@@ -410,14 +419,14 @@ pub struct Host {
 pub struct Hub {
     pub host: Host,
     pub layout: Layout,
-    pub store: Arc<SqliteStore>,
+    pub store: Arc<TestStore>,
     pub fake: FakeBackend,
     pub backend: Scripted,
     pub clock: FakeClock,
     pub events: Arc<EventLog>,
     pub dispatcher: Dispatcher,
     pub envs: Arc<EnvBuilder>,
-    pub deployer: Deployer<SqliteStore>,
+    pub deployer: Deployer<TestStore>,
     /// The content types the deployer plans with.
     pub registry: Arc<Registry>,
     pub user: UserId,
@@ -488,11 +497,8 @@ impl Hub {
         let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
         std::fs::create_dir_all(layout.data_dir()).unwrap();
         let clock = FakeClock::new();
-        let store = Arc::new(
-            SqliteStore::open(&layout.database(), clock.wall_ms())
-                .await
-                .unwrap(),
-        );
+        let at = Arc::new(StoreAt::new(&layout.database()).await);
+        let store = Arc::new(Faulty::new(at.open(clock.wall_ms()).await.unwrap()));
         let user = User {
             id: UserId::new(),
             created_at: clock.wall_ms(),
@@ -515,6 +521,7 @@ impl Hub {
             dir: Arc::new(dir),
             layout,
             store,
+            at,
             backend: Scripted::new(fake.clone()),
             fake,
             clock,
@@ -714,15 +721,40 @@ impl Hub {
 
     /// Runs one statement on the database through a connection of its
     /// own, as another writer would: a trigger, for a test that needs a
-    /// write at a moment no call of the store gives.
+    /// write at a moment no call of the store gives. On Postgres through
+    /// the administrative role, on the test's schema.
     pub async fn on_the_database(&self, statement: &str) {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect(&format!("sqlite://{}", self.layout.database().display()))
-            .await
-            .unwrap();
-        sqlx::query(statement).execute(&pool).await.unwrap();
-        pool.close().await;
+        match &*self.host.at {
+            StoreAt::Sqlite(path) => {
+                let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .connect(&format!("sqlite://{}", path.display()))
+                    .await
+                    .unwrap();
+                sqlx::query(statement).execute(&pool).await.unwrap();
+                pool.close().await;
+            }
+            StoreAt::Postgres(db) => {
+                use sqlx::Connection;
+                let mut conn = db.admin().await;
+                sqlx::raw_sql(statement).execute(&mut conn).await.unwrap();
+                let _ = conn.close().await;
+            }
+        }
+    }
+
+    /// Whether a test that writes a trigger in SQLite's own syntax skips:
+    /// on Postgres it does, with a line on the terminal.
+    pub fn sqlite_only(&self, test: &str) -> bool {
+        if matches!(&*self.host.at, StoreAt::Sqlite(_)) {
+            return false;
+        }
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED on Postgres (a trigger in SQLite's syntax): {test}"
+        );
+        true
     }
 
     /// A new `fastapi` space owned by the test's user.

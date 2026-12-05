@@ -147,6 +147,18 @@ impl World {
                 common::fresh_systemd_config(port, "mode = \"subdomain\"\ndomain = \"apps.test\"\n")
             }
         };
+        // On Postgres when `OPENSEAT_TEST_POSTGRES` names a server (5.1-C2).
+        // Its `database.password_file` is a credential file, which a Hub on
+        // the `process` backend refuses unless the safeguards are lifted
+        // (C50): lifted there, as `common` does for every Hub of the tests.
+        let database = openseat_store::testing_postgres::database_table_for(dir.path());
+        let lifted =
+            if database.is_empty() || common::test_backend() == common::TestBackend::Systemd {
+                ""
+            } else {
+                "\n[safeguards]\nallow_unprotected = true\n"
+            };
+        let text = format!("{text}{lifted}{database}");
         let config = HubConfig::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         listener::install_crypto_provider();
         let clock = Arc::new(MovedClock::new());

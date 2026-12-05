@@ -3200,9 +3200,10 @@ impl HubConfig {
             _ => {}
         }
         ensure(
-            (2..=1000).contains(&d.pool_size),
+            (3..=1000).contains(&d.pool_size),
             "database.pool_size",
-            "must be from 2 to 1000",
+            "must be from 3 to 1000: one connection for the Hub's lease, one at least for \
+             background work, and one at least for requests",
         )?;
         for (key, value) in [
             ("database.connect_timeout", d.connect_timeout),
@@ -5830,7 +5831,8 @@ mod database_tests {
             (postgres("name = \"\""), "database.name", "1 to 63"),
             (postgres("user = \"a\\nb\""), "database.user", "control"),
             (postgres("port = 0"), "database.port", "1 to 65535"),
-            (postgres("pool_size = 1"), "database.pool_size", "from 2"),
+            (postgres("pool_size = 1"), "database.pool_size", "from 3"),
+            (postgres("pool_size = 2"), "database.pool_size", "from 3"),
             (
                 postgres("statement_timeout = \"0s\""),
                 "database.statement_timeout",

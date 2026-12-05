@@ -16,6 +16,8 @@ serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
 sqlx.workspace = true
 tokio.workspace = true
+# The text of `Unavailable` goes to the log only (P5).
+tracing.workspace = true
 uuid.workspace = true
 
 [features]
@@ -26,6 +28,9 @@ postgres = ["sqlx/postgres", "sqlx/tls-rustls-ring-native-roots", "dep:log", "de
 # For tests only: pauses a transaction of a named method at a point, takes
 # a guard out, and records the statements sent (stage 5, C37).
 race-hooks = ["postgres"]
+# For the tests of other crates: a role and a schema of their own on the
+# server `OPENSEAT_TEST_POSTGRES` names (stage 5, piece 5.1-C2).
+testing = ["postgres"]
 
 [dev-dependencies]
 # The store's own tests pause transactions and record statements.

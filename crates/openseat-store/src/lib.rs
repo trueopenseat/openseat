@@ -5,6 +5,7 @@
 //! [`postgres`] (stage 5) a second time. [`conformance`] is the test suite
 //! that defines the contract; every implementation runs it.
 
+pub mod any;
 pub mod conformance;
 pub mod events;
 pub mod ident;
@@ -13,5 +14,10 @@ pub mod model;
 pub mod postgres;
 pub mod repo;
 pub mod sqlite;
+#[cfg(feature = "testing")]
+pub mod testing_faults;
+#[cfg(feature = "testing")]
+pub mod testing_postgres;
 
+pub use any::{DatabaseKind, HubHold, HubStore};
 pub use repo::{StoreError, StoreResult};

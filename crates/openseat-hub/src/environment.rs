@@ -9,14 +9,34 @@
 //! the variable and never its value. A Hub on SQLite never reads them, and
 //! starts as before.
 //!
-//! This release reads and checks `[database]` but cannot use PostgreSQL
-//! yet: after the checks, [`before_opening`] refuses to start on it,
-//! rather than use SQLite in its place.
+//! After these checks the database is opened by [`crate::database::open`].
+//! A Hub built without the feature `postgres` refuses PostgreSQL there.
 
-use openseat_store::postgres::{ClientCertificate, PG_VARIABLES, Password, PgSettings, TlsMode};
-use openseat_types::config::{DatabaseConfig, DatabaseKind, DatabaseTls, HubConfig};
+#[cfg(feature = "postgres")]
+use openseat_store::postgres::{ClientCertificate, Password, PgSettings, TlsMode};
+#[cfg(feature = "postgres")]
+use openseat_types::config::{DatabaseConfig, DatabaseTls};
+use openseat_types::config::{DatabaseKind, HubConfig};
 use openseat_types::{Error, ErrorCode};
+#[cfg(feature = "postgres")]
 use std::time::Duration;
+
+/// The variables the PostgreSQL client reads (P1).
+pub const PG_VARIABLES: [&str; 13] = [
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPORT",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGPASSFILE",
+    "PGDATABASE",
+    "PGSSLMODE",
+    "PGSSLROOTCERT",
+    "PGSSLCERT",
+    "PGSSLKEY",
+    "PGAPPNAME",
+    "PGOPTIONS",
+];
 
 /// Refuses while any variable of [`PG_VARIABLES`] is set in this
 /// process's environment (`storage.database_unsupported`).
@@ -44,6 +64,7 @@ pub fn refuse_pg_variables_in(is_set: impl Fn(&str) -> bool) -> Result<(), Error
 /// read from `database.password_file` and the client key checked, as
 /// [`DatabaseConfig::read_password`] says. No other source of a password
 /// exists. The message of an error names the key, never a secret.
+#[cfg(feature = "postgres")]
 pub fn pg_settings(database: &DatabaseConfig, hub_uid: u32) -> Result<PgSettings, String> {
     let password = database
         .read_password(hub_uid)
@@ -80,8 +101,7 @@ pub fn pg_settings(database: &DatabaseConfig, hub_uid: u32) -> Result<PgSettings
 
 /// What every command that opens the database checks first. On SQLite,
 /// nothing. On PostgreSQL: no `PG*` variable is set, and the password
-/// file and the client key may be used. Then, since this release cannot
-/// use PostgreSQL yet, the start is refused.
+/// file and the client key may be used.
 pub fn before_opening(config: &HubConfig) -> Result<(), String> {
     before_opening_as(config, rustix::process::geteuid().as_raw())
 }
@@ -92,12 +112,11 @@ pub fn before_opening_as(config: &HubConfig, hub_uid: u32) -> Result<(), String>
         DatabaseKind::Sqlite => Ok(()),
         DatabaseKind::Postgres => {
             refuse_pg_variables().map_err(|e| refusal(&e.message))?;
+            #[cfg(feature = "postgres")]
             pg_settings(&config.database, hub_uid).map_err(|e| refusal(&e))?;
-            Err(refusal(
-                "database.kind is \"postgres\", and this release of the Hub reads and checks \
-                 [database] but cannot use PostgreSQL yet; a later release of stage 5 can. \
-                 Remove the [database] table to keep the records in SQLite, in server.data_dir",
-            ))
+            #[cfg(not(feature = "postgres"))]
+            let _ = hub_uid;
+            Ok(())
         }
     }
 }
@@ -113,7 +132,16 @@ fn refusal(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use openseat_types::config::DatabaseConfig;
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(feature = "postgres")]
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn the_store_refuses_the_same_variables() {
+        assert_eq!(PG_VARIABLES, openseat_store::postgres::PG_VARIABLES);
+    }
 
     #[test]
     fn each_variable_is_refused_alone_by_its_name() {
@@ -164,6 +192,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "postgres")]
     fn the_settings_hold_a_password_only_from_the_password_file() {
         let dir = tempfile::tempdir().unwrap();
         let uid = std::fs::metadata(dir.path()).unwrap().uid();
@@ -194,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_is_opened_as_before_and_postgres_is_refused_after_its_checks() {
+    fn sqlite_is_opened_as_before_and_postgres_after_its_checks() {
         let dir = tempfile::tempdir().unwrap();
         let uid = std::fs::metadata(dir.path()).unwrap().uid();
         let mut sqlite = postgres(dir.path(), None);
@@ -202,12 +231,7 @@ mod tests {
         before_opening_as(&sqlite, uid).unwrap();
         // Only when no PG* variable is set does the check reach the rest.
         if PG_VARIABLES.iter().all(|v| std::env::var_os(v).is_none()) {
-            let message = before_opening_as(&postgres(dir.path(), None), uid).unwrap_err();
-            assert!(
-                message.contains("cannot use PostgreSQL yet")
-                    && message.contains("storage.database_unsupported"),
-                "{message}"
-            );
+            before_opening_as(&postgres(dir.path(), None), uid).unwrap();
             let message =
                 before_opening_as(&postgres(dir.path(), Some("absent")), uid).unwrap_err();
             assert!(message.contains("database.password_file"), "{message}");

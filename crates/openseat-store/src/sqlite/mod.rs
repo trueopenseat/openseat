@@ -10,6 +10,7 @@ mod events;
 mod foreign;
 mod host_accounts;
 mod hub_socket;
+mod installation;
 mod integrations;
 mod leases;
 mod mail;
@@ -89,6 +90,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         17,
         include_str!("../../migrations/sqlite/0017_backends.sql"),
+    ),
+    (
+        18,
+        include_str!("../../migrations/sqlite/0018_installation.sql"),
     ),
 ];
 

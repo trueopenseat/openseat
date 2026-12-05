@@ -4,19 +4,26 @@
 //! from the schema's name, so that of two Hubs started at once one
 //! migrates and the other waits and then finds nothing to do.
 
+use super::installation::INSTALLATION_ID;
 use super::tx::{ADVISORY_LOCK, advisory_key};
 use super::{map_error, script, sql};
 use crate::model::Millis;
 use crate::repo::{StoreError, StoreResult};
-use sqlx::Connection;
 use sqlx::postgres::PgConnection;
+use sqlx::{Connection, Executor};
 
 /// The migrations, in order: the baseline holds every SQLite migration up
 /// to its number.
-pub(crate) const MIGRATIONS: &[(i64, &str)] = &[(
-    17,
-    include_str!("../../migrations/postgres/0017_baseline.sql"),
-)];
+pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        17,
+        include_str!("../../migrations/postgres/0017_baseline.sql"),
+    ),
+    (
+        18,
+        include_str!("../../migrations/postgres/0018_installation.sql"),
+    ),
+];
 
 /// The number of the newest migration.
 pub(crate) const SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
@@ -97,7 +104,9 @@ pub(crate) async fn migrate(conn: &mut PgConnection, schema: &str, now: Millis) 
             tx.rollback().await.map_err(map_error)?;
             return Ok(());
         };
-        script(text).execute(&mut *tx).await.map_err(map_error)?;
+        // Through `Executor` on the connection's own type: `RawSql::execute`,
+        // generic over its executor, makes the future not `Send`.
+        (&mut *tx).execute(script(text)).await.map_err(map_error)?;
         sql(RECORD)
             .bind(number)
             .bind(now)
@@ -106,6 +115,71 @@ pub(crate) async fn migrate(conn: &mut PgConnection, schema: &str, now: Millis) 
             .map_err(map_error)?;
         tx.commit().await.map_err(map_error)?;
     }
+}
+
+/// Whether the schema has no table yet: a new installation, which is
+/// migrated before the `hub` lease can exist (C44).
+pub(crate) async fn is_empty(conn: &mut PgConnection, schema: &str) -> StoreResult<bool> {
+    let tables: i64 = sqlx::query_scalar(TABLES_IN_SCHEMA)
+        .bind(schema)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    Ok(tables == 0)
+}
+
+const TABLES_IN_SCHEMA: &str = "SELECT count(*) FROM pg_tables WHERE schemaname = $1";
+
+/// Whether the schema has the record of migrations.
+const HAS_RECORD: &str = "SELECT to_regclass('schema_migrations') IS NOT NULL";
+
+const NEWEST: &str = "SELECT max(number) FROM schema_migrations";
+
+/// The newest migration the schema has; `None` for a schema without the
+/// record or with nothing in it.
+pub(crate) async fn applied(conn: &mut PgConnection) -> StoreResult<Option<i64>> {
+    let has: bool = sqlx::query_scalar(HAS_RECORD)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    if !has {
+        return Ok(None);
+    }
+    sqlx::query_scalar(NEWEST)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_error)
+}
+
+/// Refuses a schema that a newer release migrated.
+pub(crate) async fn refuse_newer(conn: &mut PgConnection) -> StoreResult<()> {
+    if let Some(applied) = applied(conn).await?
+        && applied > SCHEMA_VERSION
+    {
+        return Err(StoreError::Unavailable(format!(
+            "the database is at schema {applied}, and this release knows schema \
+             {SCHEMA_VERSION}: it was written by a newer release"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether the table of the installation's id exists.
+const HAS_INSTALLATION: &str = "SELECT to_regclass('installation') IS NOT NULL";
+
+/// The installation's id, once migration 18 has made it.
+pub(crate) async fn installation_id(conn: &mut PgConnection) -> StoreResult<Option<String>> {
+    let has: bool = sqlx::query_scalar(HAS_INSTALLATION)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    if !has {
+        return Ok(None);
+    }
+    sqlx::query_scalar(INSTALLATION_ID)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_error)
 }
 
 /// The next migration to apply to a schema that has `recorded`; `None`
@@ -148,7 +222,14 @@ mod tests {
     fn migrations_are_in_order_from_the_baseline() {
         assert!(MIGRATIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
         assert_eq!(next(&[]).unwrap().map(|(n, _)| n), Some(BASELINE));
-        assert_eq!(next(&[SCHEMA_VERSION]).unwrap().map(|(n, _)| n), None);
+        // Each migration after the baseline follows the one before it
+        // (5.1-C2 added the eighteenth), and none follows the last.
+        let mut applied = vec![BASELINE];
+        while let Some((n, _)) = next(&applied).unwrap() {
+            assert_eq!(n, applied.last().unwrap() + 1);
+            applied.push(n);
+        }
+        assert_eq!(applied.last(), Some(&SCHEMA_VERSION));
     }
 
     #[test]

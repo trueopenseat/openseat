@@ -536,6 +536,30 @@ sudo systemctl edit openseat-helper.service
 Environment=SSL_CERT_FILE=/etc/ssl/site-ca.crt UV_SYSTEM_CERTS=true
 ```
 
+### The records in PostgreSQL (optional)
+
+By default the Hub keeps its records in SQLite in `server.data_dir`. To
+keep them in PostgreSQL 15 or newer instead, prepare the server as
+[postgres.md](./postgres.md#preparing-the-server) says, write the password
+file, and add a `[database]` table to `/etc/openseat/hub.toml`:
+
+```toml
+[database]
+kind = "postgres"
+host = "db.example.com"
+password_file = "/etc/openseat/database.password"
+tls_ca_file = "/etc/openseat/database-ca.crt"
+```
+
+Do this on a new installation, before the first start: moving an existing
+installation from SQLite comes in a later release. `openseat-hub check`
+then reports on the server, the role, the schema and the lease; the first
+start makes the tables. One Hub at a time uses a database (see
+[postgres.md](./postgres.md#two-hubs-on-one-database)). On PostgreSQL,
+`openseat-hub backup` of step 7 refuses in this release: back the
+database up with `pg_dump`, and copy `server.data_dir` and
+`server.keys_dir`.
+
 ### A reverse proxy in front: Caddy
 
 This was run on one host (Ubuntu 26.04, below), and is not part of

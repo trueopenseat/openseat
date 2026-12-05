@@ -125,8 +125,7 @@ enum ContainersCommand {
 
 /// Reads the configuration of a command that opens the database, and
 /// makes the checks of [`environment::before_opening`] first: on
-/// PostgreSQL, no `PG*` variable and usable files, then the refusal of
-/// this release.
+/// PostgreSQL, no `PG*` variable and usable files.
 fn load_to_open(config: &ConfigArg) -> Result<openseat_types::config::HubConfig, String> {
     let config = config::load(&config.config)?;
     environment::before_opening(&config)?;
@@ -135,12 +134,14 @@ fn load_to_open(config: &ConfigArg) -> Result<openseat_types::config::HubConfig,
 
 async fn init_admin(config: ConfigArg, username: &str, email: Option<&str>) -> Result<(), String> {
     let config = load_to_open(&config)?;
-    // The database belongs to one process. A running Hub holds it.
-    let app = startup::build(config, None).await.map_err(|e| {
+    // The database belongs to one process. A running Hub holds it, and
+    // this refuses at once (C44).
+    let app = startup::build_for_command(config).await.map_err(|e| {
         format!("{e}\nRun `init-admin` while the Hub service is stopped, then start it.")
     })?;
     let made = app.auth.init_admin(username, email).await;
     app.events.flush().await;
+    app.holding.release().await;
     app.store.close().await;
     let made = made.map_err(|e| e.message)?;
     eprintln!(

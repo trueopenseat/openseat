@@ -12,9 +12,11 @@ mod types_dir;
 
 include!("common/safeguards_hub.rs");
 
-/// Undoes the seventeenth migration (stage 4): the database is as a Hub
-/// of stage 3 left it.
-const UNDO_17: [&str; 12] = [
+/// Undoes the seventeenth migration (stage 4), after the eighteenth
+/// (stage 5): the database is as a Hub of stage 3 left it.
+const UNDO_17: [&str; 14] = [
+    "DROP TABLE installation",
+    "DELETE FROM schema_migrations WHERE number = 18",
     "DROP INDEX rebuild_spaces_space_id",
     "DROP TABLE rebuild_spaces",
     "DROP INDEX rebuilds_running",
@@ -48,6 +50,9 @@ async fn at_migration_16(database: &Path) {
         .unwrap();
     assert_eq!(highest, 16);
     connection.close().await.unwrap();
+    // A Hub of stage 3 wrote no installation id into its data directory;
+    // the eighteenth migration makes a new one at the upgrade.
+    let _ = std::fs::remove_file(database.with_file_name("installation_id"));
 }
 
 /// What the host's probe finds: `fs_isolation` partial (a path the

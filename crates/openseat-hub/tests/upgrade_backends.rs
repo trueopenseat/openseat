@@ -12,6 +12,7 @@ use openseat_exec::{BoxFuture, EnvKind, EnvironmentSpec, Environments, Interpret
 use openseat_hub::backend_records;
 use openseat_hub::state::App;
 use openseat_hub::{listener, startup};
+use openseat_store::HubStore;
 use openseat_store::repo::{BackendRepo, EventRepo, RunRepo, SpaceRepo, UserRepo};
 use openseat_store::sqlite::SqliteStore;
 use openseat_types::config::HubConfig;
@@ -187,7 +188,7 @@ impl Hub {
     }
 }
 
-fn assigned_in(store: &SqliteStore, runtime: &tokio::runtime::Runtime) -> Vec<(String, u64)> {
+fn assigned_in(store: &HubStore, runtime: &tokio::runtime::Runtime) -> Vec<(String, u64)> {
     runtime
         .block_on(store.list_events(None, None, 500))
         .unwrap()
@@ -498,11 +499,13 @@ fn has_start(fake: &FakeBackend) -> bool {
     fake.calls().iter().any(|c| matches!(c, Call::Start { .. }))
 }
 
-/// Opens the store of `dir` as a start does, without a Hub.
-fn open(dir: &Path, runtime: &tokio::runtime::Runtime) -> SqliteStore {
+/// Opens the store of `dir` as a start does, without a Hub. A database of
+/// stage 3d is a SQLite file, so this program is SQLite-only on purpose.
+fn open(dir: &Path, runtime: &tokio::runtime::Runtime) -> HubStore {
     runtime
         .block_on(SqliteStore::open(&dir.join("data").join("hub.db"), 1))
         .unwrap()
+        .into()
 }
 
 /// [4.1-C] The same database under a configuration without
