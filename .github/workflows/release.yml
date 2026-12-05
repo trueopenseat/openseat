@@ -42,10 +42,19 @@ jobs:
       # tests the mechanism with a key of its own.
       - name: Build the package and the client archive
         run: scripts/build-release.sh --out dist
+      # The image to try the Hub, TESTING ONLY, from the binaries just
+      # built: an archive and its checksum beside the package. It is not
+      # pushed to a registry (Q62).
+      - name: Build and test the image to try the Hub
+        run: |
+          version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
+          scripts/build-image.sh --out dist
+          scripts/test-image.sh "openseat-hub-testing:$version"
       - name: Check the package
         run: |
           dpkg-deb --info dist/openseat-hub_*_amd64.deb
           dpkg-deb --contents dist/openseat-hub_*_amd64.deb
+          test -f dist/openseat-hub-testing_*_amd64.image.tar.gz
           (cd dist && sha256sum --check ./*.sha256 && sha256sum --check SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:

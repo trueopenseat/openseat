@@ -2295,3 +2295,36 @@ their harness, scripts and CI only; the Hub is unchanged.
 - The configuration of a Hub on the helper, `host_config` and
   `missing_controllers` moved from `e2e_systemd.rs` to `tests/common`.
 - `docs/platforms.md` says what the neutral suite is and where it runs.
+
+### Stage 4, piece 4.2-B
+
+- The image to try the Hub, **for testing only: content is not isolated**
+  (`packaging/container/`). Ubuntu 24.04 pinned by digest; `tini -g` as
+  its first process; the Hub as user `openseat`, 10001, with no process
+  as root and no file with a set-user-id or set-group-id bit; the
+  distribution's Python 3.12, the package's pinned uv, the Hub and the
+  client from the release build. Its configuration, owned by root and
+  read-only to the Hub's user, has one `process` backend, data and keys
+  on the volume `/var/lib/openseat`, the listener on every address of the
+  container at port 8080, `localhost` as the Hub's host and same-origin
+  mode, and no credential. It runs with a read-only root, no capability,
+  `no-new-privileges` and a memory-backed `/tmp`. Its labels, `check`, the
+  start log and its README say it is for testing only.
+- `scripts/build-image.sh` builds it from the release binaries, without
+  compiling in the image, and saves it as
+  `openseat-hub-testing_<version>_amd64.image.tar.gz` with its checksum.
+  `scripts/test-image.sh` checks the labels, the user, `tini`, the set-id
+  bits and the configuration, runs it as above, deploys the FastAPI
+  fixture with the client from outside, reads its page, checks that
+  `survives_hub_restart` is reported missing and that no process of the
+  fixture remains, zombie or not, after its instances are stopped, and
+  stops it.
+- CI: a job `image` builds and tests the image with the runner's Docker
+  and keeps the archive with the run. The release workflow adds the
+  archive and its checksum to the release's artefacts. Nothing is pushed
+  to a registry (Q62). x86_64 only.
+- `init-admin` runs in a container of its own on the volume before the
+  Hub starts, not with `docker exec` beside the running Hub: one process
+  holds the database at a time.
+- Documentation: `packaging/container/README.md`; "Trying the Hub in a
+  container" in `docs/install.md`; the image in `docs/platforms.md`.

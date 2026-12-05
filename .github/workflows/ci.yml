@@ -455,3 +455,38 @@ jobs:
       # this Hub: sign in, deploy, status, logs, delete.
       - name: The client of stage 1 against this Hub
         run: tests/e2e/stage1-client.sh
+
+  # The image to try the Hub (stage 4, piece 4.2-B): TESTING ONLY, content
+  # is not isolated. The Hub and the client are built as the package job
+  # builds them, with its cache of compiled dependencies, and copied into
+  # the image with the runner's Docker; nothing is compiled in the image.
+  # scripts/test-image.sh fails when the image runs as root, when the
+  # testing line is missing from its labels, `check` or the start log, or
+  # when the FastAPI fixture deployed in it does not answer. The archive is
+  # kept with the run. Nothing is pushed to a registry (Q62). x86_64 only,
+  # as the release binaries.
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: false
+      - name: Build the Hub and the client
+        run: cargo build --release --locked -p openseat-hub -p openseat-cli
+      - name: Build the image
+        run: scripts/build-image.sh --out dist-image
+      - name: Test the image
+        run: |
+          version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
+          scripts/test-image.sh "openseat-hub-testing:$version"
+      - name: Check the archive
+        run: cd dist-image && sha256sum --check ./*.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openseat-hub-testing-image
+          path: dist-image/
+          if-no-files-found: error
+          retention-days: 14

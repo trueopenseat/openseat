@@ -1,0 +1,55 @@
+# The image to try True Open Seat Hub. TESTING ONLY: content is not isolated.
+#
+# It runs the Hub with its `process` backend: every application runs as the
+# Hub's own user, can read the Hub's database and keys, and shares the
+# container's limits. See README.md beside this file.
+#
+# scripts/build-image.sh builds it from a directory that holds the Hub's
+# and the client's release binaries, the pinned uv and hub.toml. Nothing is
+# compiled here.
+
+# Ubuntu 24.04, the distribution of the package, pinned by digest (the
+# index of every architecture).
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+
+ARG VERSION=unknown
+
+LABEL org.opencontainers.image.title="True Open Seat Hub, for testing only" \
+      org.opencontainers.image.description="TESTING ONLY: content is not isolated. The Hub with its process backend: every application runs as the Hub's own user and can read its database and keys. Not for publishers who are not fully trusted, nor for any secret of value." \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.source="https://github.com/trueopenseat/openseat" \
+      org.opencontainers.image.base.name="docker.io/library/ubuntu:24.04" \
+      io.openseat.testing-only="TESTING ONLY: content is not isolated"
+
+# tini is the first process: it reaps every orphan and, with -g, passes a
+# signal to the Hub's whole process group. Python 3.12 is the
+# distribution's. No R.
+#
+# The user openseat, 10001, has no home of its own and no shell. The bits
+# set-user-id and set-group-id are removed from every file and directory,
+# and the build fails if one is left.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tini python3.12 ca-certificates \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/log/apt /var/log/dpkg.log \
+    && groupadd --system --gid 10001 openseat \
+    && useradd --system --uid 10001 --gid 10001 --no-create-home \
+        --home-dir /var/lib/openseat --shell /usr/sbin/nologin openseat \
+    && find / -xdev -perm /6000 -exec chmod ug-s {} + \
+    && test -z "$(find / -xdev -perm /6000 -print -quit)" \
+    && install -d -o 10001 -g 10001 -m 0700 /var/lib/openseat \
+    && install -d -m 0755 /etc/openseat /usr/lib/openseat
+
+COPY --chmod=0755 openseat-hub openseat /usr/bin/
+COPY --chmod=0755 uv /usr/lib/openseat/uv
+# Owned by root and read-only to the Hub's user.
+COPY --chmod=0644 hub.toml /etc/openseat/hub.toml
+
+USER 10001:10001
+WORKDIR /var/lib/openseat
+# The database, the keys, the environments and the applications' files.
+VOLUME /var/lib/openseat
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/bin/openseat-hub"]
+CMD ["serve"]
