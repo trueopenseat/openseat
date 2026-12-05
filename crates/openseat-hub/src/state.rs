@@ -178,6 +178,7 @@ impl App {
         let mut all = warnings(&self.config, &self.all_capabilities());
         all.extend(self.config_file_warning.get().cloned());
         all.extend(self.deployer.held_moves());
+        all.extend(self.deployer.uncancelled_runs());
         all
     }
 

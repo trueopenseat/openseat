@@ -3136,6 +3136,10 @@ fn the_status_of_a_run_has_four_answers() {
         .systemd
         .set_state(&run.unit(), UnitState::Failed, None);
     assert!(matches!(run.status(&world), RunStatus::SetupFailed { .. }));
+    // That answer is written as the run's result too (C128(2)); the next
+    // case starts without it.
+    assert!(run.run_dir.join("result/result").exists());
+    std::fs::remove_file(run.run_dir.join("result/result")).unwrap();
     // Both answers without a result are logged with what systemd said of
     // the unit, so that a run lost on a host can be explained.
     let noted: Vec<String> = world
@@ -3280,12 +3284,12 @@ fn a_run_that_left_no_result_is_answered_from_systemds_record_of_its_program() {
 
 /// Whether a run's time limit ended a program that left no result is read
 /// from systemd's own times of the unit: when it became active, when its
-/// program exited, and the run-time limit the helper set. An exit status
-/// of 0 or a signal at or after the limit is `timed_out`, an exit status
-/// of 0 before it `succeeded`; a non-zero
-/// status stays a failure with it. systemd's `Result` word decides
-/// nothing. Times systemd does not give make an exit 0 a failure with no
-/// status, and the log says which time is missing.
+/// program exited, and the run-time limit the helper set. An exit at or
+/// after the limit is `timed_out` whatever its status or signal, a status
+/// of systemd's set-up range included (C128(1)); before it, an exit status
+/// of 0 is `succeeded` and any other a failure with it. systemd's `Result`
+/// word decides nothing. Times systemd does not give make an exit 0 a
+/// failure with no status, and the log says which time is missing.
 #[test]
 fn the_time_limit_of_a_run_that_left_no_result_is_read_from_systemds_times() {
     let world = run_world();
@@ -3352,11 +3356,35 @@ fn the_time_limit_of_a_run_that_left_no_result_is_read_from_systemds_times() {
     );
     assert!(last_note().contains("before its time limit"));
     assert_eq!(ended(None, Some(15), "signal", 3_000_000, LIMIT), timed_out);
-    // A non-zero status stays a failure with it, also at the limit.
+    // Any status at the limit is the limit's: a program that turns the
+    // limit's SIGTERM into an exit with a status of its own, or one of
+    // systemd's set-up range (C128(1)). Before the limit, a non-zero status
+    // is a failure with it.
     assert_eq!(
         ended(Some(1), None, "exit-code", 3_000_000, LIMIT),
+        timed_out
+    );
+    assert!(
+        last_note().contains("time limit ended it (exit status 1 at the limit)"),
+        "{}",
+        last_note()
+    );
+    assert_eq!(
+        ended(Some(143), None, "exit-code", 3_500_000, LIMIT),
+        timed_out
+    );
+    assert_eq!(
+        ended(Some(203), None, "exit-code", 3_000_000, LIMIT),
+        timed_out
+    );
+    assert_eq!(
+        ended(Some(1), None, "exit-code", 2_999_999, LIMIT),
         failed(Some(1))
     );
+    assert!(matches!(
+        ended(Some(203), None, "exit-code", 2_999_999, LIMIT),
+        RunStatus::SetupFailed { .. }
+    ));
     // Times systemd did not give: an exit 0 is a failure with no status,
     // a signal a failure, and the note says which time is missing.
     assert_eq!(ended(Some(0), None, "success", 0, LIMIT), failed(None));
@@ -3462,9 +3490,12 @@ fn an_end_answered_without_a_result_is_the_same_after_the_unit_is_reset() {
 }
 
 /// A result that cannot be written does not keep the end from being
-/// answered; the log says that the answer will not survive a reset. A
-/// result directory that is not closed to everyone but root gets nothing
-/// written into it.
+/// answered, and it does not cost the record the answer came from: the
+/// unit is not reset, so the next look reads systemd's record again and
+/// answers the same (C128(3)). A result directory that is not closed to
+/// everyone but root gets nothing written into it. A file left at a name
+/// another call used is no obstacle: each call writes under a name of its
+/// own (C128(4)).
 #[test]
 fn an_end_whose_result_cannot_be_written_is_answered_all_the_same() {
     let world = run_world();
@@ -3484,20 +3515,173 @@ fn an_end_whose_result_cannot_be_written_is_answered_all_the_same() {
             .find(|message| message.contains("left no result"))
             .unwrap()
     };
-    // The helper's temporary name is taken by a directory.
+    // What an earlier helper left under the name every call once shared.
     let run = ended_without_a_result(&world, 1);
     std::fs::create_dir(run.run_dir.join("result/result.helper.tmp")).unwrap();
     assert_eq!(run.status(&world), answer);
-    let said = note(&run);
-    assert!(said.contains("will not survive a reset"), "{said}");
-    assert!(!run.run_dir.join("result/result").exists());
+    assert!(run.run_dir.join("result/result").exists());
+
     // A result directory open to others.
     let run = ended_without_a_result(&world, 1);
     chmod(&run.run_dir.join("result"), 0o755);
     assert_eq!(run.status(&world), answer);
     let said = note(&run);
     assert!(said.contains("not root's own"), "{said}");
+    assert!(said.contains("the unit is kept"), "{said}");
     assert!(!run.run_dir.join("result/result").exists());
+    // Finished: the same answer, and the unit stays.
+    let (first, tree) = run.finish(&world, false);
+    assert_eq!(first, answer);
+    assert_eq!(tree, OutputTree::None);
+    assert!(
+        world.systemd.status(&run.unit()).unwrap().is_some(),
+        "the unit is kept"
+    );
+    // A Hub that did not hear the answer asks again, and gets it again.
+    assert_eq!(run.status(&world), answer);
+    let (again, tree_again) = run.finish(&world, false);
+    assert_eq!(again, answer);
+    assert_eq!(tree_again, tree);
+    // Once the result can be written, it is, and the unit goes.
+    chmod(&run.run_dir.join("result"), 0o700);
+    let (last, _) = run.finish(&world, false);
+    assert_eq!(last, answer);
+    assert!(run.run_dir.join("result/result").exists());
+    assert!(world.systemd.status(&run.unit()).unwrap().is_none());
+    assert_eq!(run.status(&world), answer);
+    world.victim.assert_untouched();
+}
+
+/// "Not set up" is written as the run's result too, with the step
+/// systemd named, so it is the same answer after the unit is reset
+/// (C128(2)). So is "not set up" with no status at all.
+#[test]
+fn a_not_set_up_answer_is_the_same_after_the_unit_is_reset() {
+    let world = run_world();
+    for (status, step) in [
+        (Some(226), Some("making the filesystem view")),
+        (None, None),
+    ] {
+        let run = Run::new(&world);
+        world.done(run.start());
+        world
+            .systemd
+            .set_ended(&run.unit(), status, None, "exit-code", Some((2, 9)));
+        let (first, _) = run.finish(&world, false);
+        let RunStatus::SetupFailed { message } = &first else {
+            panic!("{first:?}")
+        };
+        if let (Some(status), Some(step)) = (status, step) {
+            assert!(message.contains(step), "{message}");
+            assert!(
+                message.contains(&format!("exit status {status}")),
+                "{message}"
+            );
+        }
+        assert!(
+            world.systemd.status(&run.unit()).unwrap().is_none(),
+            "reset"
+        );
+        assert_eq!(run.status(&world), first, "the next Hub's look");
+        let (again, _) = run.finish(&world, false);
+        assert_eq!(again, first);
+    }
+    world.victim.assert_untouched();
+}
+
+/// The result directory must be root's: one that is not is refused, and
+/// nothing is written into it, also when it is closed to everyone else.
+#[test]
+fn nothing_is_written_into_a_result_directory_that_is_not_roots() {
+    let world = run_world();
+    let run = ended_without_a_result(&world, 1);
+    let user = world.uid_of(&run.data_dir);
+    let dir = run.run_dir.join("result");
+    chown(
+        &dir,
+        Owner {
+            uid: user,
+            gid: user,
+        },
+    );
+    assert_eq!(owner_and_mode(&dir), (user, 0o700));
+    world.refused(
+        Operation::RunStatus {
+            run_id: run.id,
+            instance_id: run.instance.clone(),
+        },
+        HelperErrorCode::Refused,
+        "does not belong to root",
+    );
+    assert!(!dir.join("result").exists());
+    world.victim.assert_untouched();
+}
+
+/// The Hub's user owns the directory around a run's result directory, and
+/// can put another run's result directory in its place after the helper
+/// checked the run. The run's id is read again on the directory written
+/// into, so nothing is written for one run into another's.
+#[test]
+fn a_result_is_never_written_into_another_runs_directory() {
+    let world = run_world();
+    let run = ended_without_a_result(&world, 1);
+    let other = Run::new(&world);
+    world.done(other.start());
+    let (ours, theirs) = (run.run_dir.join("result"), other.run_dir.join("result"));
+    let swap = (ours.clone(), theirs.clone());
+    world.systemd.on_next_status(&run.unit(), move || {
+        let (ours, theirs) = swap;
+        std::fs::rename(&ours, ours.with_file_name("result.away")).unwrap();
+        std::fs::rename(&theirs, &ours).unwrap();
+    });
+    assert_eq!(
+        run.status(&world),
+        RunStatus::Ended {
+            end: RunEnd::Failed,
+            exit_code: Some(1)
+        }
+    );
+    // The other run's directory, now in this run's place, got nothing.
+    assert!(!ours.join("result").exists());
+    assert_eq!(
+        std::fs::read_to_string(ours.join("run")).unwrap(),
+        other.id.to_string()
+    );
+    let said = world
+        .records
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .map(|record| record.message.clone())
+        .find(|message| message.contains("left no result"))
+        .unwrap();
+    assert!(said.contains("not this run's"), "{said}");
+    world.victim.assert_untouched();
+}
+
+/// A stop of a run's unit that already failed, before the Hub read its
+/// end, keeps systemd's record of the end (C128(3)): the run is answered
+/// with its program's status, not as lost.
+#[test]
+fn a_stop_keeps_the_end_of_a_run_unit_that_failed() {
+    let world = run_world();
+    let run = ended_without_a_result(&world, 1);
+    world.done(Operation::Stop {
+        unit: run.unit(),
+        grace_ms: 0,
+    });
+    assert!(world.systemd.status(&run.unit()).unwrap().is_some());
+    assert_eq!(
+        run.status(&world),
+        RunStatus::Ended {
+            end: RunEnd::Failed,
+            exit_code: Some(1)
+        }
+    );
+    // Removing the run resets the unit.
+    world.done(run.remove());
+    assert!(world.systemd.status(&run.unit()).unwrap().is_none());
     world.victim.assert_untouched();
 }
 

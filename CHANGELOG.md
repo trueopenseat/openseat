@@ -5636,3 +5636,100 @@ Decision C130, points (3) to (6).
     (`tests/hostile.rs`); `a_start_waits_for_the_lock_on_the_accounts_and_then_answers_busy`
     now checks the new message;
   - the early unit's conditions in `tests/packaging.rs`.
+
+### Run states: changed after their second review (C128(1) to (7), (13))
+
+- **The limit first (C128(1)).** Where the helper answers a run from
+  systemd's record of its unit, an exit at or after the unit's time limit,
+  by systemd's own times, is `timed_out` whatever its status or signal, a
+  status from 200 to 243 included. Only then are the other answers
+  decided. Before, a non-zero status at the limit stayed `failed`, and a
+  `failed` run is tried again where a `timed_out` one is not: the same run
+  had two ends, depending on whether the step that writes its result was
+  cut off. Killed for memory, and no status at all, are as before. The
+  line of `the_time_limit_of_a_run_that_left_no_result_is_read_from_systemds_times`
+  that stated the opposite now states this, and the earlier entry's "a
+  non-zero status stays `failed` with it" holds only before the limit.
+- **"Not set up" is written too (C128(2)).** It is written as the run's
+  result under the word `setup-failed`, which systemd never uses, with the
+  exit status that names the step. It reads back as the same answer, with
+  the same message. The earlier entry's "'Not set up' ... write nothing"
+  no longer holds; `lost` still writes nothing.
+- **An answer that could not be written keeps its record (C128(3)).** The
+  helper still gives the answer, and `finish_run` then leaves the unit as
+  it is: the next look reads systemd's record again and gives the same
+  answer. The unit is reset once the result is written, or when the run is
+  removed. A stop no longer resets a run's unit at all, so a unit that
+  failed before its end was read keeps that end (before, a stop for a log
+  over its limit erased the exit status). The unit of an instance or a
+  build is reset by a stop as before.
+- **One writer at a time (C128(4)).** Each result the helper writes has a
+  temporary name of its own (`result.helper.<process>.<number>.tmp`).
+  Before, two looks at one run at the same moment shared one name, and one
+  could put the other's empty file in place. `run-ended` keeps its one
+  name.
+- **The end first, then the removal (C128(5)).** The runner stores a run's
+  end before it asks the backend to remove the run, on every path: an end
+  read from the backend, a start that failed, a run cancelled before its
+  start, a run given up, a run without its context, and the render of an
+  interrupted deployment. A Hub that stops between the two leaves a run
+  that is over, and the existing sweep of `runs/` (`sweep_runs`, at every
+  start and once an hour) removes what is left through the backend. When
+  the end cannot be stored, the traces are kept for the next look. Before,
+  the removal came first and deleted the helper's record of the start, so
+  the next Hub called a run that had run "stopped before the run was
+  started".
+- **What the lost message says (C128(6)).** With a record of the start:
+  "the backend was asked to start the run" (not "the run was started").
+  Without one: "no record of its start was found" (not "the Hub stopped
+  before the run was started"). The `process` kind writes its record (an
+  empty file `asked` in the run's runtime directory) before it starts the
+  program, and says that the record does not outlive a restart of the
+  host.
+- **The helper's wait for a stop (C128(7)).** The comment and
+  `docs/jobs.md` now say what systemd does with a unit's stop time: one
+  wait for each stage (SIGTERM, SIGKILL, the step after the stop, then
+  SIGTERM and SIGKILL again), at most five stop times for a run (50
+  seconds) and four for an instance or a build (8 seconds). The helper's
+  wait is that and 5 seconds (`stop_wait` in the protocol types), no longer
+  25 seconds for every unit. The Hub's client allows a stop its grace,
+  that wait and its usual 30 seconds, so the helper's wait always runs out
+  first. The instance path, where the helper cleans the runtime directory
+  and takes the network down after the wait, now has 30 seconds for that
+  instead of 5. The stop times themselves are unchanged.
+- **A run of a stopped backend whose cancel failed at a start.** The start
+  goes on, as before. The run is now cancelled again at each pass of the
+  scheduler, about once a second, until the store records it, and
+  `openseat admin status` lists it under `warnings` meanwhile (how often it
+  was tried, and why the last try failed). Before, a failed cancel was one
+  line in the log and the run went on on the stopped backend. The strays
+  do not do this: they record a unit that may still run after the Hub
+  stopped looking after it, not a run whose cancel is to be recorded.
+  `ResumeReport` has a new list `uncancelled`.
+- **A test that dropped a Hub too early.** `until_running` in
+  `tests/jobs.rs` now also waits until the Hub has asked how the run is
+  doing, which it does only once its start is over. Without that,
+  `a_run_that_was_lost_with_its_host_is_recorded_as_lost` failed about one
+  run in four here: the first Hub, still in the run's start when it was
+  dropped, found the run gone and recorded the end itself, as a fresh run.
+  `a_script_is_deployed_without_a_run_and_runs_when_asked` now waits for the
+  removal, which comes after the end.
+- New tests: in the helper,
+  `each_answer_from_systemds_record_is_written_as_itself`,
+  `two_writers_at_once_leave_one_whole_result` (`run.rs`),
+  `a_stop_does_not_reset_a_run_unit_that_failed`,
+  `the_wait_for_a_stop_covers_every_stage_of_it` (`systemd.rs`),
+  `a_not_set_up_answer_is_the_same_after_the_unit_is_reset`,
+  `nothing_is_written_into_a_result_directory_that_is_not_roots`,
+  `a_result_is_never_written_into_another_runs_directory`,
+  `a_stop_keeps_the_end_of_a_run_unit_that_failed` (`tests/hostile.rs`),
+  and `an_end_whose_result_cannot_be_written_is_answered_all_the_same`
+  extended to the unit that stays and the second look. In `openseat-exec`,
+  `a_stop_is_given_more_than_the_helpers_wait` and
+  `the_record_of_a_runs_start_comes_before_its_program`. In
+  `openseat-deploy`,
+  `a_hub_stopped_between_a_runs_end_and_its_removal_leaves_an_ended_run`
+  and `a_run_of_a_stopped_backend_whose_cancel_failed_is_cancelled_again`.
+  The owner check that `record_result` repeated on the descriptor
+  `result_dir` had checked already is gone; the one in `result_dir` has
+  its test.

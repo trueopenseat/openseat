@@ -7,6 +7,7 @@ use super::protocol::{
     encode_frame,
 };
 use openseat_types::error::{Error, ErrorCode};
+use openseat_types::helper_protocol::stop_wait;
 use openseat_types::id::{InstanceId, RunId, SpaceId};
 use openseat_types::spec::{RunFinished, RunStatus};
 use std::path::{Path, PathBuf};
@@ -278,15 +279,28 @@ impl HelperClient {
         self.done(operation).await
     }
 
+    /// The time a stop of `unit` is allowed. The helper answers once the
+    /// unit is gone: after the grace period, after up to its own wait for
+    /// systemd ([`stop_wait`], the longest systemd can take and a margin),
+    /// and after what it does then, such as cleaning an instance's runtime
+    /// directory and taking its network down. Those last get the time any
+    /// other request gets.
+    pub fn stop_limit(&self, unit: &str, grace: Duration) -> Duration {
+        grace
+            .saturating_add(stop_wait(unit))
+            .saturating_add(self.timeout)
+    }
+
     /// Stops a unit. The helper answers once the unit is gone, so the
-    /// grace period is added to the time allowed for the answer.
+    /// answer is given [`Self::stop_limit`].
     pub async fn stop(&self, unit: &str, grace: Duration) -> std::result::Result<(), HelperError> {
         let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        let limit = self.stop_limit(unit, grace);
         let operation = Operation::Stop {
             unit: unit.to_owned(),
             grace_ms,
         };
-        match self.call_within(operation, self.timeout + grace).await? {
+        match self.call_within(operation, limit).await? {
             Reply::Done => Ok(()),
             other => Err(unexpected("stop", &other)),
         }
@@ -562,6 +576,23 @@ mod tests {
                 grace_ms: 3000
             }
         );
+    }
+
+    /// A stop is given the grace, the helper's whole wait for systemd and
+    /// the time of any other request besides: the helper's wait always
+    /// runs out first, with room left for what it does after it, on the
+    /// path of an instance as on that of a run.
+    #[test]
+    fn a_stop_is_given_more_than_the_helpers_wait() {
+        let client = HelperClient::new("/nonexistent");
+        let run = openseat_types::paths::run_unit(&InstanceId::new());
+        for (unit, wait) in [(UNIT, 13), (run.as_str(), 55)] {
+            assert_eq!(stop_wait(unit), Duration::from_secs(wait));
+            for grace in [Duration::ZERO, Duration::from_secs(10)] {
+                let limit = client.stop_limit(unit, grace);
+                assert_eq!(limit, grace + stop_wait(unit) + Duration::from_secs(30));
+            }
+        }
     }
 
     #[tokio::test]

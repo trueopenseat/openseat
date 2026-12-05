@@ -48,7 +48,7 @@
 //! *   Temporary files: private, memory-backed, size-limited (E11).
 
 use crate::files::Owner;
-use openseat_types::helper_protocol::Procedure;
+use openseat_types::helper_protocol::{Procedure, RUN_STOP_TIME, UNIT_STOP_TIME};
 use openseat_types::id::{BuildId, InstanceId};
 use openseat_types::paths::{build_unit, instance_unit, run_unit};
 use openseat_types::settings::Network;
@@ -1000,7 +1000,7 @@ fn sandbox(
         // Ending: the whole control group, by force after a short wait.
         prop("KillMode", s("control-group")),
         prop("SendSIGKILL", Bool(true)),
-        prop("TimeoutStopUSec", U64(2_000_000)),
+        prop("TimeoutStopUSec", U64(UNIT_STOP_TIME_USEC)),
         prop("OOMPolicy", s("kill")),
         // The unit stays known after its program ended, so that the exit
         // code and an out-of-memory kill can be read. `stop` releases it.
@@ -1141,13 +1141,20 @@ pub struct RunParams<'a> {
     pub timeout: std::time::Duration,
 }
 
-/// The stop time of a run's unit, in microseconds. systemd uses it twice
-/// for a run: as the wait from SIGTERM to SIGKILL when the run is stopped
-/// or reaches its time limit, and as the time the `ExecStopPost` step
-/// that writes the run's result may take. With the two seconds of an
-/// instance a slow host could kill that step before it wrote the result,
-/// and a run that had ended would read as one that was never set up.
-pub const RUN_STOP_TIME_USEC: u64 = 10_000_000;
+/// The stop time of a run's unit, in microseconds
+/// ([`openseat_types::helper_protocol::RUN_STOP_TIME`]). systemd uses it
+/// once for each stage of a stop, the `ExecStopPost` step that writes the
+/// run's result among them ([`openseat_types::helper_protocol::stop_wait`]
+/// lists them). With the two seconds of an instance a slow host could end
+/// that step before it wrote the result.
+pub const RUN_STOP_TIME_USEC: u64 = micros(RUN_STOP_TIME);
+
+/// The stop time of every other unit, in microseconds.
+const UNIT_STOP_TIME_USEC: u64 = micros(UNIT_STOP_TIME);
+
+const fn micros(time: Duration) -> u64 {
+    time.as_secs() * 1_000_000 + time.subsec_micros() as u64
+}
 
 /// The unit of a run: the sandbox of an instance, with what experiment
 /// E13 of stage 2a found a run needs.
@@ -2302,9 +2309,10 @@ mod tests {
         }
     }
 
-    /// A run's unit has ten seconds of stop time, once: for the step that
-    /// writes its result and for the wait from SIGTERM to SIGKILL. An
-    /// instance keeps its two.
+    /// A run's unit has ten seconds of stop time, set once: for each stage
+    /// of a stop, the step that writes its result among them. An instance
+    /// keeps its two. The helper's wait for a stop counts with these
+    /// times: every stage of a stop at its unit's stop time, and a margin.
     #[test]
     fn a_run_has_ten_seconds_to_stop_and_an_instance_keeps_two() {
         let unit = run_unit_of(Network::Deny, false);
@@ -2319,6 +2327,16 @@ mod tests {
         assert_eq!(
             instance.get("TimeoutStopUSec"),
             Some(&Value::U64(2_000_000))
+        );
+        use openseat_types::helper_protocol::{STOP_WAIT_MARGIN, stop_wait};
+        let seconds = Duration::from_micros;
+        assert_eq!(
+            stop_wait(&unit.name),
+            seconds(10_000_000) * 5 + STOP_WAIT_MARGIN
+        );
+        assert_eq!(
+            stop_wait(&instance.name),
+            seconds(2_000_000) * 4 + STOP_WAIT_MARGIN
         );
     }
 

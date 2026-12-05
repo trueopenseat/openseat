@@ -8,9 +8,9 @@
 //! processes cannot write there, so a run cannot forge its result.
 //!
 //! `run_status` has four answers: the result file; no file and a unit
-//! that is there (running); no file and a failed unit (it never got to
-//! run the program); neither (lost, for example to a restart of the
-//! host).
+//! that is there (running); no file and a failed unit, answered from
+//! systemd's record of the unit and written as the result ([`from_record`]);
+//! neither (lost, for example to a restart of the host).
 
 use crate::files::{self, FileError, Modes, Owner};
 use crate::launch;
@@ -18,6 +18,7 @@ use crate::log::{Event, Record};
 use crate::mounted;
 use crate::output::{self, OutputError};
 use crate::request::{Done, Helper, Refusal};
+use crate::systemd::UnitRecord;
 use crate::unit::{self, Handles, RunParams};
 use openseat_types::helper_protocol::{
     ENV_FILE_NAME, HelperErrorCode, Operation, Reply, UnitState,
@@ -35,6 +36,7 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The command of the unit's `ExecStopPost` program.
@@ -104,6 +106,36 @@ pub fn result_text(service_result: &str, exit_code: &str, exit_status: &str) -> 
     )
 }
 
+/// The result word the helper writes for a run whose unit failed before
+/// its program ran. systemd has no such word, so `run-ended` never
+/// writes it.
+const SETUP_FAILED: &str = "setup-failed";
+
+/// "Not set up": the unit failed at one of systemd's own set-up steps,
+/// named by its exit status when there is one.
+fn setup_failed(status: Option<i32>) -> RunStatus {
+    let step =
+        status.and_then(|status| crate::systemd::setup_failure(status).map(|step| (step, status)));
+    RunStatus::SetupFailed {
+        message: match step {
+            Some((step, status)) => format!(
+                "the run's unit failed before it left a result, at {step} (exit status \
+                 {status}); see the run's log"
+            ),
+            None => "the run's unit failed before it left a result; see the run's log".to_owned(),
+        },
+    }
+}
+
+/// The result file of a run that was not set up: read back, it gives
+/// [`setup_failed`] of the same status.
+fn setup_result(status: Option<i32>) -> String {
+    match status {
+        Some(status) => result_text(SETUP_FAILED, "exited", &status.to_string()),
+        None => result_text(SETUP_FAILED, "", ""),
+    }
+}
+
 /// What a result file says.
 pub fn parse_result(text: &str) -> RunStatus {
     let value = |key: &str| {
@@ -121,6 +153,9 @@ pub fn parse_result(text: &str) -> RunStatus {
         .flatten();
     let ended = |end, exit_code| RunStatus::Ended { end, exit_code };
     match result {
+        // Written by the helper only, never by systemd: a unit that failed
+        // at one of systemd's own set-up steps, the step's status kept.
+        SETUP_FAILED => setup_failed(exited),
         "success" if exited == Some(0) => ended(RunEnd::Success, Some(0)),
         // A unit that was stopped ends with `success` and a killed
         // process: that is not a success of the run.
@@ -181,29 +216,65 @@ pub enum Written {
     WasThere,
 }
 
+/// Gives each result the helper writes a temporary name of its own.
+static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
 /// Writes the result under a temporary name and renames it, so that a
 /// reader sees the whole file or none. The temporary file is made new
 /// (no link is followed, nothing there is opened) in `dir` itself, root's
 /// and with mode 0600, and the rename stays in `dir`.
+///
+/// `run-ended` runs once for a unit and reuses its one name, so that a
+/// step cut off and run again leaves nothing behind. The helper can be
+/// asked about one run by two requests at once: each call writes under a
+/// name of its own (C128(4)), so neither can remove or fill the other's
+/// file, and the first rename wins.
 pub fn write_result(dir: impl AsFd, text: &str, writer: Writer) -> Result<Written, String> {
     let dir = dir.as_fd();
-    let temporary = match writer {
-        Writer::RunEnded => "result.tmp",
-        Writer::Helper => "result.helper.tmp",
+    let create = |name: &str| {
+        rustix::fs::openat(
+            dir,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
     };
-    let _ = rustix::fs::unlinkat(dir, temporary, rustix::fs::AtFlags::empty());
-    let file = rustix::fs::openat(
-        dir,
-        temporary,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_bits_truncate(0o600),
-    )
-    .map_err(|e| format!("cannot create the result file: {e}"))?;
+    let cannot_create = |e: Errno| format!("cannot create the result file: {e}");
+    let (temporary, file) = match writer {
+        Writer::RunEnded => {
+            let temporary = "result.tmp".to_owned();
+            let _ = rustix::fs::unlinkat(dir, temporary.as_str(), rustix::fs::AtFlags::empty());
+            let file = create(&temporary).map_err(cannot_create)?;
+            (temporary, file)
+        }
+        Writer::Helper => {
+            let mut tries = 0;
+            loop {
+                let temporary = format!(
+                    "result.helper.{}.{}.tmp",
+                    std::process::id(),
+                    NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
+                );
+                match create(&temporary) {
+                    Ok(file) => break (temporary, file),
+                    // Left by an earlier helper with the same process id.
+                    Err(Errno::EXIST) if tries < 16 => tries += 1,
+                    Err(e) => return Err(cannot_create(e)),
+                }
+            }
+        }
+    };
+    let temporary = temporary.as_str();
     let mut file = std::fs::File::from(file);
-    file.write_all(text.as_bytes())
+    let written = file
+        .write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
-        .map_err(|e| format!("cannot write the result file: {e}"))?;
+        .map_err(|e| format!("cannot write the result file: {e}"));
     drop(file);
+    if let Err(e) = written {
+        let _ = rustix::fs::unlinkat(dir, temporary, rustix::fs::AtFlags::empty());
+        return Err(e);
+    }
     let placed = match writer {
         Writer::RunEnded => rustix::fs::renameat(dir, temporary, dir, RUN_RESULT_FILE_NAME),
         Writer::Helper => rustix::fs::renameat_with(
@@ -246,6 +317,114 @@ fn result_of(status: &RunStatus) -> Option<String> {
 
 fn running(state: UnitState) -> bool {
     matches!(state, UnitState::Activating | UnitState::Active)
+}
+
+/// An answer about a run.
+struct Look {
+    status: RunStatus,
+    /// The answer is the same after the run's unit is reset: it was read
+    /// from or written as the run's result, or nothing is left to read.
+    lasting: bool,
+}
+
+/// An answer read from systemd's record of a run unit that failed and
+/// left no result.
+#[derive(Debug, PartialEq, Eq)]
+struct FromRecord {
+    status: RunStatus,
+    /// For the log: what was answered, and why.
+    what: String,
+    /// The result file that says `status`.
+    text: String,
+}
+
+/// How a run whose unit failed with no result ended, from systemd's own
+/// record of the unit (C123(2), C128(1)):
+///
+/// 1. killed for its memory: the result is written by a process in the
+///    unit's own control group, which a unit at its memory limit may not
+///    get to run;
+/// 2. no exit status and no signal: not set up;
+/// 3. an exit, whatever its status (a status of systemd's set-up range
+///    included), or a signal, at or after the unit's run-time limit by
+///    systemd's own times: the limit ended it, `timed_out`. A program may
+///    catch the limit's signal and exit with any status; `run-ended`
+///    would have written `timeout`, and the answer must not depend on
+///    whether that step was cut off;
+/// 4. before the limit, or when the times cannot tell: a status of
+///    systemd's set-up range (200 to 243) is a unit that was not set up,
+///    0 a success (only when the times say it came before the limit),
+///    any other status a failure with it, a signal a failure.
+///
+/// systemd's `Result` word decides nothing: `timeout` there is also what a
+/// stop-post step that ran out of time leaves.
+fn from_record(record: &UnitRecord) -> FromRecord {
+    let ended = |end, exit_code| RunStatus::Ended { end, exit_code };
+    let answer = |status: RunStatus, what: String, text: String| FromRecord { status, what, text };
+    let end = |status: RunStatus, what: String| {
+        let text = result_of(&status).unwrap_or_default();
+        FromRecord { status, what, text }
+    };
+    if record.info.oom_killed {
+        return end(
+            ended(RunEnd::OomKilled, None),
+            "that it was killed for its memory".to_owned(),
+        );
+    }
+    let at_limit = record.times.ended_at_limit();
+    match (record.info.exit_code, record.info.signal) {
+        (None, None) => answer(
+            setup_failed(None),
+            "that it was not set up (no exit status, no signal)".to_owned(),
+            setup_result(None),
+        ),
+        (Some(status), _) if at_limit == Ok(true) => end(
+            ended(RunEnd::TimedOut, None),
+            format!("that its time limit ended it (exit status {status} at the limit)"),
+        ),
+        (None, Some(signal)) if at_limit == Ok(true) => end(
+            ended(RunEnd::TimedOut, None),
+            format!("that its time limit ended it (signal {signal} at the limit)"),
+        ),
+        (Some(status), _) if crate::systemd::setup_failure(status).is_some() => answer(
+            setup_failed(Some(status)),
+            format!("that it was not set up (exit status {status})"),
+            setup_result(Some(status)),
+        ),
+        (Some(0), _) => match at_limit {
+            Err(why) => end(
+                ended(RunEnd::Failed, None),
+                format!(
+                    "that it failed, with no status: its program exited 0, and whether its \
+                     time limit ended it cannot be told: {why}"
+                ),
+            ),
+            Ok(_) => end(
+                ended(RunEnd::Success, Some(0)),
+                "that it succeeded (exit status 0 before its time limit)".to_owned(),
+            ),
+        },
+        (Some(status), _) => end(
+            ended(RunEnd::Failed, Some(status)),
+            match at_limit {
+                Err(why) => format!(
+                    "that it failed with exit status {status}; whether its time limit ended \
+                     it cannot be told: {why}"
+                ),
+                Ok(_) => format!("that it failed with exit status {status}"),
+            },
+        ),
+        (None, Some(signal)) => end(
+            ended(RunEnd::Failed, None),
+            match at_limit {
+                Err(why) => format!(
+                    "that it failed, ended by signal {signal}; whether its time limit ended \
+                     it cannot be told: {why}"
+                ),
+                Ok(_) => format!("that it failed, ended by signal {signal} before its time limit"),
+            },
+        ),
+    }
 }
 
 impl Helper {
@@ -439,22 +618,28 @@ impl Helper {
 
     pub(crate) fn run_status(&self, run: RunId, instance: &InstanceId) -> Done<RunStatus> {
         self.bound(run, instance)?;
-        self.status_of(run, instance)
+        Ok(self.look(run, instance)?.status)
     }
 
-    fn status_of(&self, run: RunId, instance: &InstanceId) -> Done<RunStatus> {
+    /// How the run is doing, and whether that answer holds after its unit
+    /// is reset.
+    fn look(&self, run: RunId, instance: &InstanceId) -> Done<Look> {
+        let lasting = |status| Look {
+            status,
+            lasting: true,
+        };
         if let Some(status) = self.read_result(instance)? {
-            return Ok(status);
+            return Ok(lasting(status));
         }
         let unit = run_unit(instance);
         let record = self.systemd.status(&unit)?;
         // The unit may have ended between the two looks.
         if let Some(status) = self.read_result(instance)? {
-            return Ok(status);
+            return Ok(lasting(status));
         }
         // A run that ended with no result is answered from systemd's own
-        // record of its unit (C123(2)). What systemd said of the unit is
-        // logged, so that the cause can be read afterwards.
+        // record of its unit (C123(2), C128). What systemd said of the
+        // unit is logged, so that the cause can be read afterwards.
         let note = |what: &str| {
             let said = match &record {
                 Some(record) => format!(
@@ -486,143 +671,83 @@ impl Helper {
                 )
             });
         };
-        let ended = |end, exit_code| RunStatus::Ended { end, exit_code };
-        let (status, what) = match record {
-            Some(ref record) if running(record.info.state) => return Ok(RunStatus::Running),
-            // The result is written by a process in the unit's own control
-            // group, which a unit at its memory limit may not get to run:
-            // systemd's own record of why the unit failed stands in.
-            Some(ref record)
-                if record.info.state == UnitState::Failed && record.info.oom_killed =>
-            {
-                (
-                    ended(RunEnd::OomKilled, None),
-                    "that it was killed for its memory".to_owned(),
-                )
+        let answer = match &record {
+            Some(record) if running(record.info.state) => {
+                return Ok(Look {
+                    status: RunStatus::Running,
+                    lasting: false,
+                });
             }
-            Some(ref record) if record.info.state == UnitState::Failed => {
-                match (record.info.exit_code, record.info.signal) {
-                    // The run's program ran and ended with this status
-                    // (`ExecMainStatus`, the main process's, never the
-                    // stop-post step's): the run failed with it, as its
-                    // result would have said. Only a status systemd gives
-                    // for one of its own set-up steps means the program
-                    // never ran.
-                    (Some(status), _) if crate::systemd::setup_failure(status).is_none() => {
-                        // A program may catch the signal of its time limit
-                        // and exit 0: an exit at or after the limit is the
-                        // limit's, read from systemd's own times, never from
-                        // its `Result` word (`timeout` there is also what a
-                        // stop-post step that ran out of time leaves).
-                        match (status, record.times.ended_at_limit()) {
-                            (0, Ok(true)) => (
-                                ended(RunEnd::TimedOut, None),
-                                "that its time limit ended it (exit status 0 at the limit)"
-                                    .to_owned(),
-                            ),
-                            (0, Ok(false)) => (
-                                ended(RunEnd::Success, Some(0)),
-                                "that it succeeded (exit status 0 before its time limit)"
-                                    .to_owned(),
-                            ),
-                            (0, Err(why)) => (
-                                ended(RunEnd::Failed, None),
-                                format!(
-                                    "that it failed, with no status: its program exited 0, and \
-                                     whether its time limit ended it cannot be told: {why}"
-                                ),
-                            ),
-                            _ => (
-                                ended(RunEnd::Failed, Some(status)),
-                                format!("that it failed with exit status {status}"),
-                            ),
-                        }
-                    }
-                    // A signal ended the program: its time limit's, when it
-                    // came at or after the limit.
-                    (None, Some(signal)) => match record.times.ended_at_limit() {
-                        Ok(true) => (
-                            ended(RunEnd::TimedOut, None),
-                            format!("that its time limit ended it (signal {signal} at the limit)"),
-                        ),
-                        Ok(false) => (
-                            ended(RunEnd::Failed, None),
-                            format!(
-                                "that it failed, ended by signal {signal} before its time limit"
-                            ),
-                        ),
-                        Err(why) => (
-                            ended(RunEnd::Failed, None),
-                            format!(
-                                "that it failed, ended by signal {signal}; whether its time \
-                                 limit ended it cannot be told: {why}"
-                            ),
-                        ),
-                    },
-                    (Some(status), _) => {
-                        let step = crate::systemd::setup_failure(status).unwrap_or_default();
-                        note("that it was not set up");
-                        return Ok(RunStatus::SetupFailed {
-                            message: format!(
-                                "the run's unit failed before it left a result, at {step} \
-                                 (exit status {status}); see the run's log"
-                            ),
-                        });
-                    }
-                    (None, None) => {
-                        note("that it was not set up");
-                        return Ok(RunStatus::SetupFailed {
-                            message:
-                                "the run's unit failed before it left a result; see the run's log"
-                                    .to_owned(),
-                        });
-                    }
-                }
-            }
+            Some(record) if record.info.state == UnitState::Failed => from_record(record),
+            // Nothing is left of the unit to read again.
             _ => {
                 note("lost");
-                return Ok(RunStatus::Lost);
+                return Ok(lasting(RunStatus::Lost));
             }
         };
         // The answer is written as the run's result before it is given,
         // so that it outlives the unit, which `finish_run` resets: a Hub
         // that asks again, after a restart or for an answer it did not
-        // hear, gets the same end. A result that is there wins.
-        match self.record_result(run, instance, &status) {
-            Ok(Written::Written) => note(&format!("{what}; recorded as the run's result")),
-            Ok(Written::WasThere) => {
-                if let Some(there) = self.read_result(instance)? {
+        // hear, gets the same end. A result that is there wins. An answer
+        // that could not be written is given all the same, and the unit is
+        // not reset (C128(3)): the next look reads systemd's record again.
+        let what = answer.what;
+        let recorded = if parse_result(&answer.text) == answer.status {
+            self.record_result(run, instance, &answer.text)
+        } else {
+            Err("the answer cannot be written as a result".to_owned())
+        };
+        match recorded {
+            Ok(Written::Written) => {
+                note(&format!("{what}; recorded as the run's result"));
+                Ok(lasting(answer.status))
+            }
+            Ok(Written::WasThere) => match self.read_result(instance)? {
+                Some(there) => {
                     note(&format!(
                         "{what}; a result appeared meanwhile and is the answer"
                     ));
-                    return Ok(there);
+                    Ok(lasting(there))
                 }
-                note(&what);
+                None => {
+                    note(&what);
+                    Ok(Look {
+                        status: answer.status,
+                        lasting: false,
+                    })
+                }
+            },
+            Err(why) => {
+                note(&format!(
+                    "{what}; the result could not be recorded, so the unit is kept for the \
+                     next look to read again: {why}"
+                ));
+                Ok(Look {
+                    status: answer.status,
+                    lasting: false,
+                })
             }
-            Err(why) => note(&format!(
-                "{what}; the result could not be recorded, so this answer will not survive a \
-                 reset of the unit: {why}"
-            )),
         }
-        Ok(status)
     }
 
-    /// Writes `status` as the result of `run`, whose unit left none, into
-    /// the run's result directory: root's own, closed to everyone else, and
-    /// holding this run's id, all checked on the directory written into.
+    /// Writes `text` as the result of `run`, whose unit left none, into
+    /// the run's result directory: root's own (checked by `result_dir` on
+    /// this very descriptor), closed to everyone else, and holding this
+    /// run's id. The id is read again here, on the directory written into:
+    /// the Hub's user owns the directory around it and can put another
+    /// run's result directory in its place after the run was checked.
     fn record_result(
         &self,
         run: RunId,
         instance: &InstanceId,
-        status: &RunStatus,
+        text: &str,
     ) -> Result<Written, String> {
-        let text = result_of(status).ok_or("the answer is not an end")?;
         let dir = self
             .result_dir(instance)
             .map_err(|refusal| refusal.message)?
             .ok_or("the run has no result directory")?;
         let stat = files::stat_fd(&dir).map_err(|e| e.to_string())?;
-        if stat.st_uid != 0 || stat.st_mode & 0o077 != 0 {
+        if stat.st_mode & 0o077 != 0 {
             return Err("the result directory is not root's own".to_owned());
         }
         let (_, id) = files::read_owned_file(&dir, OsStr::new(RUN_ID_FILE_NAME), 0, 64)
@@ -630,7 +755,7 @@ impl Helper {
         if String::from_utf8_lossy(&id).trim() != run.to_string() {
             return Err("the result directory is not this run's".to_owned());
         }
-        write_result(&dir, &text, Writer::Helper)
+        write_result(&dir, text, Writer::Helper)
     }
 
     pub(crate) fn start_run(&self, operation: &Operation) -> Done<Reply> {
@@ -907,8 +1032,14 @@ impl Helper {
         }
         let _busy = self.busy(run)?;
         let bound = self.bound(run, instance)?;
-        let status = self.status_of(run, instance)?;
-        let _ = self.systemd.reset_failed(&unit);
+        let look = self.look(run, instance)?;
+        let status = look.status;
+        // A unit whose end was not recorded keeps systemd's record of it,
+        // the only one there is, for the next look (C128(3)); `remove_run`
+        // resets it in any case.
+        if look.lasting {
+            let _ = self.systemd.reset_failed(&unit);
+        }
         self.release(&unit);
         if !self.is_known(&unit) {
             self.network_down(&unit);
@@ -1201,6 +1332,133 @@ mod tests {
         let again = std::fs::read_to_string(tmp.path().join(RUN_RESULT_FILE_NAME)).unwrap();
         assert_eq!(again, text);
         assert!(!tmp.path().join("result.helper.tmp").exists());
+    }
+
+    /// Two looks at one run that write its result at the same moment: each
+    /// writes under a name of its own, so neither takes the other's file
+    /// away or puts an empty one in place. One result is written, whole,
+    /// and the other call finds it there (C128(4)).
+    #[test]
+    fn two_writers_at_once_leave_one_whole_result() {
+        let texts = [
+            result_text("exit-code", "exited", "1"),
+            result_text("timeout", "", ""),
+            result_text("success", "exited", "0"),
+            result_text("oom-kill", "", ""),
+        ];
+        for round in 0..300 {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = files::open_root(tmp.path()).unwrap();
+            let start = std::sync::Barrier::new(texts.len());
+            let outcomes: Vec<(usize, Result<Written, String>)> = std::thread::scope(|scope| {
+                let writers: Vec<_> = texts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, text)| {
+                        let (dir, start) = (&dir, &start);
+                        scope.spawn(move || {
+                            start.wait();
+                            (i, write_result(dir, text, Writer::Helper))
+                        })
+                    })
+                    .collect();
+                writers.into_iter().map(|w| w.join().unwrap()).collect()
+            });
+            let written: Vec<usize> = outcomes
+                .iter()
+                .filter_map(|(i, outcome)| match outcome {
+                    Ok(Written::Written) => Some(*i),
+                    Ok(Written::WasThere) => None,
+                    Err(e) => panic!("round {round}: writer {i}: {e}"),
+                })
+                .collect();
+            assert_eq!(written.len(), 1, "round {round}: {outcomes:?}");
+            let there = std::fs::read_to_string(tmp.path().join(RUN_RESULT_FILE_NAME)).unwrap();
+            assert_eq!(there, texts[written[0]], "round {round}");
+            // Nothing is left under a temporary name.
+            let names: Vec<String> = std::fs::read_dir(tmp.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, [RUN_RESULT_FILE_NAME], "round {round}");
+        }
+    }
+
+    /// Every answer read from systemd's record, the limit decided first
+    /// (C128(1)), with the result written for it reading back as the same
+    /// answer: "not set up" included, with its step (C128(2)).
+    #[test]
+    fn each_answer_from_systemds_record_is_written_as_itself() {
+        use crate::systemd::UnitTimes;
+        use openseat_types::helper_protocol::UnitInfo;
+        const LIMIT: u64 = 2_000_000;
+        let record = |status: Option<i32>, signal: Option<i32>, main_exit: u64| UnitRecord {
+            info: UnitInfo {
+                unit: "openseat-r-abcdefghijkl.service".to_owned(),
+                state: UnitState::Failed,
+                exit_code: status,
+                signal,
+                oom_killed: false,
+            },
+            uid: None,
+            settling: false,
+            result: "exit-code".to_owned(),
+            stop_post: None,
+            times: UnitTimes {
+                active_enter: 1_000_000,
+                main_exit,
+                runtime_max: LIMIT,
+            },
+        };
+        let ended = |end, exit_code| RunStatus::Ended { end, exit_code };
+        let timed_out = ended(RunEnd::TimedOut, None);
+        let (before, at) = (2_999_999, 3_000_000);
+        let cases = [
+            // At the limit, whatever the status or signal.
+            (record(Some(0), None, at), timed_out.clone()),
+            (record(Some(1), None, at), timed_out.clone()),
+            (record(Some(143), None, at), timed_out.clone()),
+            (record(Some(203), None, at), timed_out.clone()),
+            (record(Some(226), None, at + 1), timed_out.clone()),
+            (record(None, Some(9), at), timed_out.clone()),
+            // Before it.
+            (
+                record(Some(0), None, before),
+                ended(RunEnd::Success, Some(0)),
+            ),
+            (
+                record(Some(1), None, before),
+                ended(RunEnd::Failed, Some(1)),
+            ),
+            (
+                record(Some(244), None, before),
+                ended(RunEnd::Failed, Some(244)),
+            ),
+            (record(None, Some(15), before), ended(RunEnd::Failed, None)),
+            (record(Some(226), None, before), setup_failed(Some(226))),
+            // Times that cannot tell.
+            (record(Some(0), None, 0), ended(RunEnd::Failed, None)),
+            (record(Some(1), None, 0), ended(RunEnd::Failed, Some(1))),
+            (record(Some(203), None, 0), setup_failed(Some(203))),
+            // No status and no signal, even at the limit.
+            (record(None, None, at), setup_failed(None)),
+        ];
+        for (record, expected) in cases {
+            let answer = from_record(&record);
+            assert_eq!(answer.status, expected, "{record:?}");
+            assert_eq!(parse_result(&answer.text), expected, "{record:?}");
+        }
+        let RunStatus::SetupFailed { message } = setup_failed(Some(226)) else {
+            panic!()
+        };
+        assert!(
+            message.contains("making the filesystem view") && message.contains("exit status 226"),
+            "{message}"
+        );
+        // Killed for its memory, also at the limit.
+        let mut killed = record(None, Some(9), at);
+        killed.info.oom_killed = true;
+        assert_eq!(from_record(&killed).status, ended(RunEnd::OomKilled, None));
     }
 
     /// Every end the helper answers from systemd's record is written as

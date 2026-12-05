@@ -381,16 +381,36 @@ logged.
 A Hub that is stopped at the moment it starts a run can leave a run that is
 recorded as `running` and has no unit. When the Hub is back, that run ends
 as `lost` (`run.lost`); with `retries` it is tried again. This was seen in
-a host test that stopped the Hub right after it asked for a run. Its
-message says that the Hub stopped before the run was started only when the
-backend has no record of being asked to start it (the helper's record of
-the start, or the `process` backend's own record of the process);
-otherwise it says that the run was started and is gone.
+a host test that stopped the Hub right after it asked for a run. The
+message says what the backend's own record says, and no more. With a
+record that the backend was asked to start the run (the helper's, or the
+`process` backend's, which it writes before it starts the program), it
+says "the backend was asked to start the run": asked, not started.
+Without one, it says that "no record of its start was found": the Hub may
+have stopped before it asked, or the host restarted. The `process`
+backend keeps its record in the runtime directory, which a restart of the
+host empties.
 
-On the `systemd` backend a run's unit has ten seconds to stop: when a run
-is stopped or reaches its time limit, its program gets SIGTERM and, ten
-seconds later, SIGKILL; the step that then writes the run's result has ten
-seconds of its own.
+The Hub stores a run's end before it asks the backend to remove what the
+run left. A Hub that is stopped between the two leaves a run that is over,
+with its real end; the next Hub's pass through `runs/` removes what is
+left.
+
+On the `systemd` backend a run's unit has ten seconds to stop. systemd
+uses that time once for each stage of a stop: SIGTERM to the run's
+processes and a wait; SIGKILL to what is left and a wait; the step that
+writes the run's result; and, for what is still left after that step,
+SIGTERM and SIGKILL again, each with a wait. Each stage ends as soon as
+nothing is left to wait for, so a stop takes at most 50 seconds, and
+normally far less. The helper waits that long and 5 seconds more for a
+unit to be gone; the Hub waits for the helper's answer the grace of the
+stop, that wait, and 30 seconds besides. An instance's or a build's unit
+has two seconds and no step after the stop, so at most 8 seconds.
+
+A unit that ended with a failure keeps systemd's record of how its program
+ended until the helper resets it. The helper resets a run's unit only once
+it has written the run's result, or when the run is removed: a stop does
+not reset it.
 
 The render of a deployment is different. A deployment does not survive a
 restart of the Hub, so a Hub that starts stops such a render and records it
