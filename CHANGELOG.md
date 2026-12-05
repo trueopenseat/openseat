@@ -4373,3 +4373,56 @@ Fixes of the root review of the helper's protocol 4 (C117).
   the stranger, and the helper gives the space one of the four ids of the
   test's range, 61186 among them; the entry was then the space's own and
   rightly given. It now names an id of the range that is not the space's.
+
+### Stage 4, piece 4.3-M: the `podman` kind's trees and file work
+
+The file work of the `podman` kind (C89, C90, C94, C104, C116), on its
+own. Nothing calls it yet: piece 4.3-F starts the kind and uses it.
+
+- `podman::maint`: maintenance containers. `Maint::run` makes a container
+  that runs `shim maint` as id 0 of the runtime's mapping with exactly the
+  four capabilities, no network, one tree (`maint::Tree`) and at most one
+  operation directory; it starts it, waits within a time limit and
+  deletes it. The exit status comes from Podman's `wait`; the shim's
+  `maint` mode writes no record. A container that cannot be deleted is
+  `MaintError::LeftOver`, and `Maint::remove_left_over` removes every
+  maintenance container of the Hub's at the next start. `cross_in` and
+  `cross_out` carry a tree into or out of the runtime's trees through an
+  operation directory, which is removed after the operation whatever its
+  outcome. `maint::claims` reads an exit record only through
+  `openseat_shim::exit::read_claims`, anything refused being no record;
+  `maint::describe_end` takes the status from Podman alone (C118(1)).
+- `podman::transfer`: `Transfer` holds one descriptor of `transfer`;
+  `OpDir` makes each operation's directory under a random name relative
+  to it, and the archive is read and written by the shim library's
+  archive rules (`to_hub`, `from_hub`). `Transfer::clean` removes what a
+  stopped Hub left.
+- `podman::trees`: `check` (with `check_paths` and `check_parents`)
+  compares the set-up's directories with `TREE_MODES`, refuses a link, an
+  ACL, and a parent that is not root's or that others may change (C106);
+  `prepare_categories`, `prepare_space`, `prepare_bundles`, `prepare_run`,
+  `remove_run`, `remove_space` (`Ok` only when both of the space's trees
+  are gone, so the caller frees the container id only then, C104),
+  `empty_run_dir`, and `start`.
+- `podman::spec` grows, in new items: `Category` and `category_of` (the
+  category directories, which `check` admits only for maintenance,
+  C116(2)); `ROOTS`, `ROOT_MASK_BYTES`, `root_mask` and `masks_roots`
+  (each root a fresh, empty, read-only memory file system before any
+  bind beneath it, C116(1); maintenance only for now). `create_body`
+  puts the masks right after the shim where `masks_roots` holds, and
+  `check_mounts` admits a category for maintenance. The bound of
+  `inspect` counts the two masks.
+- The shim's `maint` mode has a new operation, `clear <tree>`: it removes
+  every entry of the tree and leaves the tree, without following a link
+  (C94). `empty` still only answers whether the tree is empty.
+- `openseat-exec` depends on `openseat-shim` (the archive, the tree rules,
+  the exit record) and on `rustix`'s `rand`; `cargo xtask check-deps`
+  allows it.
+- Changed test: `podman_api.rs`'s `the_mounts_are_the_plans_with_the_shim_and_tmp`
+  now expects the roots' masks after the shim for maintenance.
+- `tests/research/podman-step0b.sh`, section F8, does its file work with
+  `shim maint` in containers made as the kind makes them, with both roots
+  masked. Every earlier marker keeps its name; F8-0 (which shim), F8-15
+  (the masks on a real Podman) and F8-16 (a runtime directory emptied)
+  are new, and F8-9 now also requires that the fifo in the output was
+  refused by name.

@@ -38,7 +38,8 @@
 //!     source equals the target; the source lies in one of the kind's
 //!     trees ([`DATA_ROOT`], [`RUN_ROOT`]) at a place the table names;
 //!     read-only where the table says read-only; no target on, over or
-//!     under another mount, the shim or `/tmp`. This check reads the
+//!     under another mount, the shim or `/tmp`; a category directory
+//!     ([`Category`]) only for maintenance (C116(2)). This check reads the
 //!     paths as text and opens nothing (see "The mount check is lexical"
 //!     below);
 //! *   labels under `openseat.`, with `openseat.hub`;
@@ -87,6 +88,12 @@
 //!     as written, so [`crate::podman::drift`] cannot see it either; see
 //!     `docs/security-review.md`, "The `podman` mount check is lexical",
 //!     for what would close it.
+//!
+//! A container of a role for which [`masks_roots`] holds (maintenance,
+//! since piece 4.3-M) has each root of [`ROOTS`] covered first by a fresh,
+//! empty, read-only memory file system ([`root_mask`], C116(1)): a link
+//! the image holds below a root is then hidden before any bind beneath it
+//! is made. A link at a root's own place or at one of its parents is not.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -194,7 +201,8 @@ pub const HUB_LABEL: &str = "openseat.hub";
 //     (C113(4); the image is refused when it is admitted, `api::check_image`);
 // *   the destinations of its mounts: the plan's mounts take at most 8 KiB
 //     for sources and targets together, and a target equals its source, so
-//     at most 4 KiB; the shim, `/tmp` and the commas add less than 200
+//     at most 4 KiB; the shim, `/tmp`, the two roots' masks of a
+//     maintenance container ([`ROOTS`]) and the commas add less than 200
 //     bytes;
 // *   the fields of fixed size or bounded by the runtime (the ids, the name
 //     of at most 253 bytes, the image's name, the state, the times): 560
@@ -260,7 +268,7 @@ const _: () = assert!(
         + MAX_ENV_BYTES
         + MAX_PATH
         + 2 * MAX_MOUNT_BYTES
-        + 2 * (MAX_MOUNTS + 2) * INSPECT_MOUNT_FIXED
+        + 2 * (MAX_MOUNTS + 2 + ROOTS.len()) * INSPECT_MOUNT_FIXED
         + 64 * 1024
         <= MAX_INSPECTED_BYTES
 );
@@ -723,6 +731,34 @@ fn check_mounts(plan: &ContainerPlan) -> Result<(), PlanError> {
                 ));
             }
         }
+        // A category directory: maintenance only (C116(2), piece 4.3-M).
+        if place_of(&source).is_none() && category_of(&source).is_some() {
+            if role != Role::Maint {
+                return Err(refuse(
+                    "mounts",
+                    format!(
+                        "{}: a category directory is mounted in maintenance containers only",
+                        shown(&source)
+                    ),
+                ));
+            }
+            trees += 1;
+            for other in &targets {
+                if within(&target, other) || within(other, &target) {
+                    return Err(refuse(
+                        "mounts",
+                        format!(
+                            "{} and {} are one inside the other (or the same); no mount lies \
+                             inside another",
+                            shown(&target),
+                            shown(other)
+                        ),
+                    ));
+                }
+            }
+            targets.push(target);
+            continue;
+        }
         let Some(place) = place_of(&source) else {
             return Err(refuse(
                 "mounts",
@@ -778,6 +814,112 @@ fn check_mounts(plan: &ContainerPlan) -> Result<(), PlanError> {
         ));
     }
     Ok(())
+}
+
+// ---- Maintenance: category directories and the roots' masks (4.3-M) ----
+
+/// A category directory under `data` (C116(2)): the parent of the
+/// per-space, per-key or per-run directories, and `data` itself, the
+/// parent of the four. Only a maintenance container mounts one, to make
+/// or remove an entry of it; it runs the shim's own operations and no
+/// content. [`place_of`] gives `None` for each: no other role may mount
+/// one, and nothing below a category but its entries' own places.
+///
+/// Every component of a category's path is a directory of the kind's
+/// trees: `data` is made by the set-up and the four by maintenance
+/// (`podman::trees::prepare_categories`), each the runtime user's, mode
+/// 0700. Content cannot change any of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Category {
+    /// `data`: maintenance mounts it only to make the four below.
+    Data,
+    /// `data/spaces`: the spaces' data directories.
+    Spaces,
+    /// `data/bundles`: the spaces' bundles, one directory per space.
+    Bundles,
+    /// `data/envs`: the environments, one directory per key.
+    Envs,
+    /// `data/runs`: the runs' directories, one per run.
+    Runs,
+}
+
+impl Category {
+    /// The four categories under `data`.
+    pub const UNDER_DATA: [Category; 4] = [
+        Category::Spaces,
+        Category::Bundles,
+        Category::Envs,
+        Category::Runs,
+    ];
+
+    /// The name of the directory under `data`; `None` for `data` itself.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Category::Data => None,
+            Category::Spaces => Some("spaces"),
+            Category::Bundles => Some("bundles"),
+            Category::Envs => Some("envs"),
+            Category::Runs => Some("runs"),
+        }
+    }
+
+    /// Its absolute path, the same inside a container as outside.
+    pub fn path(self) -> String {
+        match self.name() {
+            None => format!("{DATA_ROOT}/data"),
+            Some(name) => format!("{DATA_ROOT}/data/{name}"),
+        }
+    }
+}
+
+/// The category directory a clean, absolute path is, if it is one.
+pub fn category_of(path: &str) -> Option<Category> {
+    [Category::Data]
+        .into_iter()
+        .chain(Category::UNDER_DATA)
+        .find(|category| category.path() == path)
+}
+
+/// The two roots of the kind's trees, each masked in a container by a
+/// fresh, empty, read-only memory file system before any bind beneath it
+/// (C116(1)).
+pub const ROOTS: [&str; 2] = [DATA_ROOT, RUN_ROOT];
+
+/// The size of a root's mask, in bytes: it holds nothing, but the mount
+/// points of the binds beneath it.
+pub const ROOT_MASK_BYTES: u64 = 65_536;
+
+/// Whether a container of `role` has the roots masked (C116(1)). Only
+/// maintenance so far: piece 4.3-M is the rule's first user. Piece 4.3-F
+/// extends it to every role, with the instance's reference fixture and
+/// `drift`'s comparison of mounts, which today knows `/tmp` as the only
+/// memory file system.
+pub fn masks_roots(role: Role) -> bool {
+    role == Role::Maint
+}
+
+/// The mask of one root: a memory file system mounted read-only, with
+/// nothing of the image copied into it (`notmpcopyup`: Podman copies what
+/// the image holds at a memory file system's place unless told not to,
+/// and that could be a link), so that a link the image holds at or below
+/// the root's place is hidden before a bind is made beneath it. A link
+/// the image holds at a parent of the root (`/var`, `/var/lib`, `/run`)
+/// is not hidden by it: see "The mount check is lexical" above.
+pub fn root_mask(root: &str) -> Value {
+    json!({
+        "destination": root,
+        "type": "tmpfs",
+        "source": "tmpfs",
+        "options": [
+            "ro",
+            "nosuid",
+            "nodev",
+            "noexec",
+            "notmpcopyup",
+            "mode=0755",
+            format!("size={ROOT_MASK_BYTES}"),
+        ],
+    })
 }
 
 fn check_value(value: &str, field: &'static str, max: usize) -> Result<(), PlanError> {
@@ -1031,6 +1173,9 @@ pub fn create_body(plan: &ContainerPlan) -> Result<Value, PlanError> {
     labels.insert(ROLE_LABEL.into(), Value::String(plan.role.as_str().into()));
 
     let mut mounts = vec![bind(SHIM_PATH, SHIM_PATH, false)];
+    if masks_roots(plan.role) {
+        mounts.extend(ROOTS.iter().map(|root| root_mask(root)));
+    }
     for mount in &plan.mounts {
         // Checked as clean UTF-8 above.
         let source = mount.source.to_str().unwrap_or_default();

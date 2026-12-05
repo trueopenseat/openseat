@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! shim maint empty <tree>
+//! shim maint clear <tree>
 //! shim maint mkdir <path> <uid> <gid> <mode>
 //! shim maint remove <parent> <name>
 //! shim maint finish-build <tree>
@@ -18,6 +19,11 @@
 //! answers: 0 done (for `empty`: the tree has no entry), 1 refused or
 //! failed (for `empty`: the tree has an entry), 2 not understood. A
 //! refusal names the entry on standard error, one line.
+//!
+//! `empty` only answers whether the tree has an entry. `clear` removes
+//! every entry of the tree and leaves the tree: what a runtime directory
+//! needs that its owner could not remove (C94). Like `remove` it removes
+//! names only, follows no link and refuses a mount point.
 
 use openseat_shim::{Limits, archive, walk};
 use rustix::fs::{FileType, Gid, Mode, OFlags, Uid};
@@ -32,7 +38,8 @@ pub const DEFAULT: Limits = Limits {
     max_depth: 128,
 };
 
-const USAGE: &str = "`maint` takes `empty <tree>`, `mkdir <path> <uid> <gid> <mode>`, \
+const USAGE: &str = "`maint` takes `empty <tree>`, `clear <tree>`, \
+    `mkdir <path> <uid> <gid> <mode>`, \
     `remove <parent> <name>`, `finish-build <tree>`, `pack <tree> <archive>` or \
     `unpack <archive> <tree> <uid> <gid>`";
 
@@ -113,6 +120,8 @@ pub fn run(args: &[OsString]) -> u8 {
                 }
             };
         }
+        (Some("clear"), [tree]) => open_dir(Path::new(tree))
+            .and_then(|dir| walk::empty_dir(dir.as_fd()).map_err(|e| e.to_string())),
         (Some("mkdir"), [path, uid, gid, mode]) => mkdir(Path::new(path), uid, gid, mode),
         (Some("remove"), [parent, name]) => open_dir(Path::new(parent))
             .and_then(|dir| walk::remove(dir.as_fd(), name).map_err(|e| e.to_string())),

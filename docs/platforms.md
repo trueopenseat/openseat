@@ -235,6 +235,23 @@ rules that refuse links leading out, devices, set-id files, hard links and
 trees too deep or too large, naming the entry. `shim selftest` prints what
 an image is; `shim probe` makes the attempts of the protection probes.
 
+**Maintenance containers** (stage 4, piece 4.3-M). The Hub makes them in
+the `podman` kind's trees, where it cannot write itself: the categories
+under `data`, a space's data directory, a run's directory, a bundle
+unpacked from the Hub's archive, an environment made read-only, a
+runtime directory emptied (`shim maint clear`, which removes every entry
+and leaves the directory), and a tree removed. Each runs `shim maint` as
+its only process, as the runtime user (id 0 of its mapping) with the
+four capabilities `CHOWN`, `DAC_OVERRIDE`, `FOWNER` and `FSETID`, no
+network, and one tree mounted, with at most one of the Hub's operation
+directories. Both roots of the kind's trees are first covered by an
+empty, read-only memory file system of the container, so that a link
+the image holds there cannot send a mount elsewhere. The Hub learns how
+it ended only from the exit status (0 done, 1 refused or failed, 2 not
+understood): its log driver is `none`, so the shim's message is not
+kept. A container the Hub could not delete is removed at the Hub's next
+start, with any operation directory a stopped Hub left.
+
 It has to run in images whose C library is unknown, or that have none, so
 it is a static program for musl (`x86_64-unknown-linux-musl`;
 `aarch64-unknown-linux-musl` is built in CI too). It depends on `rustix`
