@@ -16,7 +16,7 @@ use openseat_types::podman::{
     DEFAULT_SOCKET, DENIED_RANGES, DNS_ADDRESS, HUB_GROUP, HUB_USER, MOUNTS_FILE, Party, RUN_ROOT,
     RUN_ROOT_INODES, RUN_ROOT_SIZE_MIB, RUN_ROOT_UNIT, RUN_ROOT_USER_INODES, RUN_ROOT_USER_MIB,
     RUNTIME_GROUP, RUNTIME_HOME, SETUP_FILE, SETUP_VERSION, SUBID_COUNT, SUBID_FLOOR,
-    TMPFILES_FILE, TREE_MODES,
+    TMPFILES_FILE, TREE_MODES, check_run_root_mount,
 };
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -278,6 +278,7 @@ fn common_vars(s: &Settings) -> Vec<(&'static str, String)> {
         ("RUN_ROOT", RUN_ROOT.to_owned()),
         ("TMPFILES_FILE", TMPFILES_FILE.to_owned()),
         ("SETUP_FILE", SETUP_FILE.to_owned()),
+        ("SETUP_STATE", SETUP_STATE.to_owned()),
         ("CONTAINERS_CONF", CONTAINERS_CONF.to_owned()),
         ("MOUNTS_FILE", MOUNTS_FILE.to_owned()),
         ("RUN_ROOT_UNIT", RUN_ROOT_UNIT.to_owned()),
@@ -317,6 +318,15 @@ fn run_root_quota() -> String {
     )
 }
 
+/// The quota options of the probe mount that tells whether the kernel's
+/// tmpfs has user quotas: limits no larger than the probe's size (E14).
+const RUN_ROOT_QUOTA_PROBE: &str =
+    "usrquota,usrquota_block_hardlimit=1m,usrquota_inode_hardlimit=64";
+
+/// The set-up's own state (E5): the deny files it made, after its mark.
+/// Read by the undo alone; 4.3-F reads [`SETUP_FILE`].
+pub const SETUP_STATE: &str = "/etc/openseat/podman-setup.state";
+
 /// Functions of every script.
 const COMMON: &str = r#"# Every message is printed as text alone: a value the runtime user
 # controls cannot send escape sequences to root's terminal.
@@ -340,14 +350,24 @@ runtime_uid() {
 # Runs a command as the runtime user, as a service of the system's
 # manager: without root's terminal and root's environment (C98). Standard
 # input is the caller's. Its output reaches root's terminal only through
-# pipes that pass printable text and line ends.
+# pipes that pass printable text and line ends. Podman reads what the API
+# service reads (E13): the set-up's containers.conf and its empty mounts
+# file, where they are.
 as_runtime() {
-  local uid
+  local uid extra=()
   uid=$(runtime_uid)
   [ -n "$uid" ] || die "there is no user $RUNTIME_USER"
+  if [ "$1" = /usr/bin/podman ]; then
+    if [ -f "$CONTAINERS_CONF" ]; then extra+=(-p "Environment=CONTAINERS_CONF=$CONTAINERS_CONF"); fi
+    if [ -f "$MOUNTS_FILE" ]; then
+      shift
+      set -- /usr/bin/podman "--default-mounts-file=$MOUNTS_FILE" "$@"
+    fi
+  fi
   systemd-run --quiet --wait --pipe --collect --uid="$RUNTIME_USER" \
     -p "Environment=XDG_RUNTIME_DIR=/run/user/$uid" \
     -p "Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" \
+    ${extra[@]+"${extra[@]}"} \
     -p WorkingDirectory=/ -- "$@" 2> >(tr -cd '[:print:]\n' >&2) | tr -cd '[:print:]\n'
   return "${PIPESTATUS[0]}"
 }
@@ -383,10 +403,21 @@ installed_socket_dir() {
   [ "$(head -n 1 -- "$TMPFILES_FILE")" = "$SETUP_MARK" ] || return 0
   dir=$(awk '$1 == "d" { print $2; exit }' "$TMPFILES_FILE")
   case $dir in
-    "$RUN_ROOT" | /run/openseat-*/* | *[!A-Za-z0-9._/-]*) ;;
+    "$RUN_ROOT" | /run/openseat-helper | /run/openseat-pam | /run/openseat-netns) ;;
+    /run/openseat-*/* | *[!A-Za-z0-9._/-]*) ;;
     /run/openseat-?*) printf '%s\n' "$dir"; return 0 ;;
   esac
   die "$TMPFILES_FILE names $dir as the socket's directory, which is not one the set-up makes"
+}
+
+# Where the set-up's units and drop-ins are.
+systemd_dir() {
+  printf '/etc/systemd/system\n'
+}
+
+# state_has LINE: the set-up's state file holds LINE (E5).
+state_has() {
+  [ -f "$SETUP_STATE" ] && ! [ -L "$SETUP_STATE" ] && grep -qxF -- "$1" "$SETUP_STATE"
 }
 "#;
 
@@ -438,7 +469,7 @@ EOF
   done
   systemctl daemon-reload
   for place in "user@$uid.service" "user-$uid.slice"; do
-    shown=$(systemctl show --property=IPAddressDeny --value "$place")
+    shown=$(systemctl show --property=IPAddressDeny --value -- "$place")
     for entry in $ADDRESS_DENY; do
       case " $shown " in
         *" $entry "*) ;;
@@ -446,7 +477,125 @@ EOF
       esac
     done
   done
+  check_allow_lists "$uid"
   say "step 5: the address rules deny link-local and metadata addresses and $ADDRESS_COUNT addresses of this host"
+}
+
+# check_allow_lists UID (E2): the allow lists on the way to the runtime
+# user's manager, which are its own (with every drop-in of user@.service)
+# and those of each slice above it up to -.slice, allow nothing the rules
+# deny. systemd lets through what any of them allows, whatever the deny
+# lists say (systemd.resource-control(5)). The DNS address is the set-up's
+# own.
+check_allow_lists() {
+  local unit units='' seen=' ' allowed found n=0
+  unit="user@$1.service"
+  while [ -n "$unit" ] && [ "$n" -lt 16 ]; do
+    units="$units $unit"
+    n=$((n + 1))
+    [ "$unit" != -.slice ] || break
+    unit=$(systemctl show --property=Slice --value -- "$unit")
+  done
+  for unit in $units "user-$1.slice" user.slice -.slice; do
+    case $seen in *" $unit "*) continue ;; esac
+    seen="$seen$unit "
+    allowed=$(systemctl show --property=IPAddressAllow --value -- "$unit")
+    # shellcheck disable=SC2086 # one entry a word
+    found=$(printf '%s\n' $allowed | allow_overlaps $ADDRESS_DENY | tr '\n' ' ')
+    [ -z "$found" ] ||
+      die "$unit allows ${found% }, which the address rules deny: systemd lets through what any allow list on the way allows, whatever the deny lists say. Remove that IPAddressAllow= (systemctl cat -- $unit shows where it is set), then run this again"
+  done
+}
+
+# allow_overlaps DENY...: of the entries of an allow list on standard
+# input, one a line, each that shares an address with an entry of DENY,
+# or that cannot be read; ADDRESS_ALLOW, the set-up's own, aside.
+allow_overlaps() {
+  awk -v deny="$*" -v own="$ADDRESS_ALLOW" '
+    function hex(s,   i, v, d) {
+      if (s == "" || length(s) > 4) return -1
+      v = 0
+      for (i = 1; i <= length(s); i++) {
+        d = index("0123456789abcdef", tolower(substr(s, i, 1))) - 1
+        if (d < 0) return -1
+        v = v * 16 + d
+      }
+      return v
+    }
+    # G[1..] the address as numbers of 16 bits; their count, 2 for IPv4
+    # and 8 for IPv6, or 0 for a form it cannot read.
+    function groups(a,   q, n, i, k, at, h, t, hp, tp, nh, nt, v4) {
+      split("", G)
+      if (index(a, ":") == 0) {
+        if (a !~ /^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$/) return 0
+        split(a, q, ".")
+        for (i = 1; i <= 4; i++) if (q[i] + 0 > 255) return 0
+        G[1] = q[1] * 256 + q[2]; G[2] = q[3] * 256 + q[4]
+        return 2
+      }
+      if (a ~ /[^0-9A-Fa-f:.]/) return 0
+      if (index(a, ".") > 0) {
+        n = split(a, q, ":"); v4 = q[n]
+        if (v4 !~ /^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$/) return 0
+        split(v4, q, ".")
+        for (i = 1; i <= 4; i++) if (q[i] + 0 > 255) return 0
+        a = substr(a, 1, length(a) - length(v4)) sprintf("%x:%x", q[1] * 256 + q[2], q[3] * 256 + q[4])
+      }
+      at = index(a, "::")
+      if (at > 0) {
+        h = substr(a, 1, at - 1); t = substr(a, at + 2)
+        if (index(t, "::") > 0) return 0
+        nh = (h == "") ? 0 : split(h, hp, ":")
+        nt = (t == "") ? 0 : split(t, tp, ":")
+        if (nh + nt > 7) return 0
+        k = 0
+        for (i = 1; i <= nh; i++) G[++k] = hex(hp[i])
+        for (i = 1; i <= 8 - nh - nt; i++) G[++k] = 0
+        for (i = 1; i <= nt; i++) G[++k] = hex(tp[i])
+      } else {
+        if (split(a, hp, ":") != 8) return 0
+        for (i = 1; i <= 8; i++) G[i] = hex(hp[i])
+      }
+      for (i = 1; i <= 8; i++) if (G[i] < 0) return 0
+      return 8
+    }
+    # load(ENTRY): G and P for ADDRESS/PREFIX; the count of G, or 0.
+    function load(e,   s, p, n) {
+      s = index(e, "/")
+      if (s > 0) {
+        p = substr(e, s + 1); e = substr(e, 1, s - 1)
+        if (p !~ /^[0-9]+$/) return 0
+      }
+      n = groups(e)
+      if (n == 0) return 0
+      if (s == 0) p = n * 16
+      if (p + 0 > n * 16) return 0
+      P = p + 0
+      return n
+    }
+    # 1 when the two share an address, 0 when not, -1 when one cannot
+    # be read.
+    function overlaps(x, y,   nx, px, ny, py, i, m, bits, d) {
+      nx = load(x); px = P
+      for (i = 1; i <= nx; i++) X[i] = G[i]
+      ny = load(y); py = P
+      if (nx == 0 || ny == 0) return -1
+      if (nx != ny) return 0
+      m = (px < py) ? px : py
+      for (i = 1; i <= nx; i++) {
+        bits = m - 16 * (i - 1)
+        if (bits <= 0) return 1
+        if (bits >= 16) { if (X[i] != G[i]) return 0; continue }
+        d = 2 ^ (16 - bits)
+        return int(X[i] / d) == int(G[i] / d)
+      }
+      return 1
+    }
+    BEGIN { nd = split(deny, D, " ") }
+    $0 == "" || $0 == own { next }
+    {
+      for (j = 1; j <= nd; j++) if (overlaps($0, D[j]) != 0) { print $0; next }
+    }'
 }
 "#;
 
@@ -538,46 +687,121 @@ deny_add() {
   mv -f -- "$new" "$1"
 }
 
+# state_add [LINE]: the set-up's state file, with LINE added once (E5).
+state_add() {
+  local now
+  if [ -f "$SETUP_STATE" ] && ! [ -L "$SETUP_STATE" ]; then now=$(cat -- "$SETUP_STATE"); else now=$SETUP_MARK; fi
+  if [ -n "${1-}" ] && ! printf '%s\n' "$now" | grep -qxF -- "$1"; then now=$(printf '%s\n%s' "$now" "$1"); fi
+  printf '%s\n' "$now" | write_file "$SETUP_STATE" 0644
+}
+
+# Where cron and at keep users' jobs: Debian's and Ubuntu's, and those of
+# the Rocky family.
+job_spools() {
+  printf '%s\n' /var/spool/cron/crontabs /var/spool/cron /var/spool/cron/atjobs /var/spool/at
+}
+
+# No job of the runtime user waits (E5): cron and at run a job that is
+# already there, whatever the deny files say now.
+check_job_spools() {
+  local dir found=
+  while read -r dir; do
+    if ! [ -d "$dir" ] || [ -L "$dir" ]; then continue; fi
+    found="$found$(find "$dir" -mindepth 1 -maxdepth 1 \( -name "$RUNTIME_USER" -o -user "$RUNTIME_USER" \) -print | tr '\n' ' ')"
+  done < <(job_spools)
+  [ -z "$found" ] ||
+    die "jobs of $RUNTIME_USER wait for cron or at, and would run without the address rules: $found. Remove them (crontab -r -u $RUNTIME_USER; atq and atrm, as root), then run this script again"
+}
+
+# job_package FILE: the package that installed FILE, by dpkg or rpm, or
+# nothing.
+job_package() {
+  local name=
+  if [ -x /usr/bin/dpkg-query ]; then
+    name=$(dpkg-query -S -- "$1" 2>/dev/null | awk -F': ' 'NR == 1 && $1 !~ / / { print $1 }') || name=
+  elif [ -x /usr/bin/rpm ]; then
+    name=$(rpm -qf --queryformat '%{NAME}\n' -- "$1" 2>/dev/null | head -n 1) || name=
+  fi
+  printf '%s\n' "$name"
+}
+
+# deny_job TOOL PROGRAM ALLOW DENY (E5): the runtime user may not use TOOL,
+# and nobody else's use of it changes. An allow file that does not name
+# the user refuses it already. An existing deny file gets its line. When
+# neither file exists, what that means depends on the program: Debian's
+# cron (the package cron) lets every user, so the deny file is made and
+# recorded; at (the package at, of Debian, Ubuntu and the Rocky family)
+# lets root alone, so nothing changes. For any other program the set-up
+# cannot tell, changes nothing, and says what to check.
+deny_job() {
+  local tool=$1 program=$2 allow=$3 deny=$4 package
+  if [ -L "$allow" ] || { [ -e "$allow" ] && ! [ -f "$allow" ]; }; then die "$allow is not a plain file"; fi
+  if [ -f "$allow" ]; then
+    if grep -qxF -- "$RUNTIME_USER" "$allow"; then
+      die "$allow names $RUNTIME_USER; remove it there: its jobs would run without the address rules"
+    fi
+    say "$tool: $allow does not name $RUNTIME_USER, which may therefore not use $tool"
+    return 0
+  fi
+  if [ -e "$deny" ] || [ -L "$deny" ]; then
+    deny_add "$deny"
+    say "$tool: $RUNTIME_USER is in $deny"
+    return 0
+  fi
+  if ! [ -e "$program" ]; then
+    say "WARNING: $tool is not installed ($program), and neither $allow nor $deny exists: nothing changed. If you install $tool, run this script again"
+    JOBS_UNSURE="${JOBS_UNSURE:-} $tool"
+    return 0
+  fi
+  package=$(job_package "$program")
+  case "$tool:$package" in
+    cron:cron)
+      state_add "created $deny"
+      deny_add "$deny"
+      say "$tool: made $deny with $RUNTIME_USER alone (Debian's cron lets every user use it when neither file exists)"
+      ;;
+    at:at)
+      say "$tool: neither $allow nor $deny exists, so root alone may use at (at(1)); nothing changed"
+      ;;
+    *)
+      say "WARNING: $program is of ${package:-no package this script knows}, and neither $allow nor $deny exists: nothing changed. Read its manual page for what that means; unless it refuses every user but root, add $RUNTIME_USER to $deny"
+      JOBS_UNSURE="${JOBS_UNSURE:-} $tool"
+      ;;
+  esac
+}
+
 # Step 11 (C115(5)): no cron or at job of the runtime user. Such a job
 # runs outside its manager and its slice, without the address rules.
 step_jobs() {
-  local file
-  for file in /etc/cron.allow /etc/at.allow; do
-    if [ -f "$file" ] && grep -qxF -- "$RUNTIME_USER" "$file"; then
-      die "$file names $RUNTIME_USER; remove it there: its jobs would run without the address rules"
-    fi
-  done
-  if [ -e "/var/spool/cron/crontabs/$RUNTIME_USER" ]; then
-    die "$RUNTIME_USER has a crontab; remove it (crontab -r -u $RUNTIME_USER), then run this script again"
+  JOBS_UNSURE=
+  state_add
+  check_job_spools
+  deny_job cron /usr/bin/crontab /etc/cron.allow /etc/cron.deny
+  deny_job at /usr/bin/at /etc/at.allow /etc/at.deny
+  if [ -n "$JOBS_UNSURE" ]; then
+    say "step 11: done, but check the WARNING for$JOBS_UNSURE above"
+  else
+    say "step 11: $RUNTIME_USER may use neither cron nor at"
   fi
-  deny_add /etc/cron.deny
-  deny_add /etc/at.deny
-  say "step 11: $RUNTIME_USER may use neither cron nor at (/etc/cron.deny, /etc/at.deny)"
 }
 
-# Whether this kernel's tmpfs takes user quotas: a small mount tried.
+# Whether this kernel's tmpfs takes user quotas, by a small mount with
+# limits no larger than its size: QUOTA is yes or no. A probe mount that
+# cannot be undone stops the script (E14).
 tmpfs_has_quota() {
-  local probe rc=0
+  local probe
   probe=$(mktemp -d)
-  mount -t tmpfs -o "size=1m,$RUN_ROOT_QUOTA" openseat-probe "$probe" 2>/dev/null || rc=$?
-  if [ "$rc" = 0 ]; then umount -- "$probe"; fi
+  QUOTA=no
+  if mount -t tmpfs -o "size=1m,$RUN_ROOT_QUOTA_PROBE" openseat-probe "$probe" 2>/dev/null; then
+    QUOTA=yes
+    umount -- "$probe" || die "could not unmount the probe mount at $probe; unmount it (umount $probe)"
+  fi
   rmdir -- "$probe"
-  return "$rc"
 }
 
-# Step 12 (C115(2)): a tmpfs of its own at the kind's runtime root, at
-# once and at every boot, before tmpfiles makes the directories in it:
-# what containers write there never fills the host's /run. It has a size
-# and an inode limit and, where the kernel's tmpfs has user quotas, a
-# default limit per user.
-step_run_root() {
-  local options quota=no got
-  options=$RUN_ROOT_OPTIONS
-  if tmpfs_has_quota; then
-    options="$options,$RUN_ROOT_QUOTA"
-    quota=yes
-  fi
-  write_file "/etc/systemd/system/$RUN_ROOT_UNIT" 0644 <<EOF
+# The unit of the runtime root, with the options RUN_ROOT_WANTED.
+run_root_unit() {
+  cat <<EOF
 $SETUP_MARK
 # The kind's runtime root (C115(2)): mounted before local-fs.target, and so
 # before systemd-tmpfiles-setup.service makes the directories in it.
@@ -591,22 +815,54 @@ Before=local-fs.target umount.target systemd-tmpfiles-setup.service
 What=tmpfs
 Where=$RUN_ROOT
 Type=tmpfs
-Options=$options
+Options=$RUN_ROOT_WANTED
 
 [Install]
 WantedBy=local-fs.target
 EOF
-  systemctl daemon-reload
-  if [ "$CHANGED" = 1 ] && mountpoint -q -- "$RUN_ROOT"; then
-    die "$RUN_ROOT is mounted, and its mount changed. Stop the Hub (no container of it may run), run systemctl restart '$RUN_ROOT_UNIT', then run this script again"
+}
+
+# Before anything is installed (C115(2), E4): the options this kernel
+# takes. A runtime root that is mounted otherwise than this run would
+# mount it is not changed under running containers. One that is no mount
+# point and holds anything but the empty directories tmpfiles makes would
+# be hidden by the mount, with what containers use there.
+check_run_root() {
+  local unit left
+  unit="$(systemd_dir)/$RUN_ROOT_UNIT"
+  tmpfs_has_quota
+  RUN_ROOT_WANTED=$RUN_ROOT_OPTIONS
+  if [ "$QUOTA" = yes ]; then RUN_ROOT_WANTED="$RUN_ROOT_WANTED,$RUN_ROOT_QUOTA"; fi
+  if mountpoint -q -- "$RUN_ROOT"; then
+    if ! [ -f "$unit" ] || [ -L "$unit" ] || ! run_root_unit | cmp -s -- - "$unit"; then
+      die "$RUN_ROOT is mounted, and this set-up would mount it otherwise ($RUN_ROOT_WANTED). Stop the Hub; then run systemctl stop '$RUN_ROOT_UNIT', which stops the manager of $RUNTIME_USER and every container of it; then run this script again"
+    fi
+  elif [ -e "$RUN_ROOT" ] || [ -L "$RUN_ROOT" ]; then
+    if [ -L "$RUN_ROOT" ] || ! [ -d "$RUN_ROOT" ]; then
+      die "$RUN_ROOT is not a directory; remove it, then run this script again"
+    fi
+    left=$(find "$RUN_ROOT" -mindepth 1 \! \( -type d -empty \( -path "$RUN_ROOT/i" -o -path "$RUN_ROOT/h" -o -path "$RUN_ROOT/b" \) \) -print -quit)
+    [ -z "$left" ] ||
+      die "$RUN_ROOT holds $left and is no mount point: the set-up's tmpfs would hide it. Stop the Hub and the manager of $RUNTIME_USER (systemctl stop user@UID.service), remove it (rm -rf --one-file-system $RUN_ROOT), then run this script again"
   fi
+}
+
+# Step 12 (C115(2)): a tmpfs of its own at the kind's runtime root, at
+# once and at every boot, before tmpfiles makes the directories in it:
+# what containers write there never fills the host's /run. It has a size
+# and an inode limit and, where the kernel's tmpfs has user quotas, a
+# default limit per user. check_run_root chose the options.
+step_run_root() {
+  local got
+  write_file "$(systemd_dir)/$RUN_ROOT_UNIT" 0644 < <(run_root_unit)
+  systemctl daemon-reload
   systemctl enable --now -- "$RUN_ROOT_UNIT"
   got=$(findmnt -n -o FSTYPE --mountpoint "$RUN_ROOT" | tail -n 1)
   [ "$got" = tmpfs ] || die "$RUN_ROOT is not the set-up's tmpfs after $RUN_ROOT_UNIT started: '$got'"
-  if [ "$quota" = no ]; then
+  if [ "$QUOTA" = no ]; then
     say "WARNING: this kernel's tmpfs has no user quotas (they came with Linux 6.6): only the total bound holds, and one space can use up the runtime root for the others (docs/podman.md)"
   fi
-  say "step 12: a tmpfs of its own at $RUN_ROOT ($options)"
+  say "step 12: a tmpfs of its own at $RUN_ROOT ($RUN_ROOT_WANTED)"
 }
 
 # The set-up's socket directory is new, or the one this set-up made
@@ -718,13 +974,19 @@ step_subids() {
 }
 
 # Step 4 (C70): the controllers the runtime user's containers are limited
-# by, delegated to its manager.
+# by, delegated to its manager; and no manager without the runtime root's
+# tmpfs (C115(2), E3): if it does not mount at boot, neither the API nor
+# any container starts, and nothing writes to the host's /run.
 step_delegate() {
   local dir
   dir=$(dropin_dir)
   make_dir "$dir" 0755
   write_file "$dir/openseat.conf" 0644 <<EOF
 $SETUP_MARK
+# Not without the runtime root's tmpfs (C115(2)).
+[Unit]
+RequiresMountsFor=$RUN_ROOT
+
 # The controllers the containers of the runtime user are limited by (C70).
 [Service]
 Delegate=cpu memory pids
@@ -981,6 +1243,7 @@ const SETUP_MAIN: &str = r#"
 main() {
   need_root
   check_host
+  check_run_root
   step_user
   step_jobs
   step_subids
@@ -1016,6 +1279,7 @@ pub fn setup_script(
         ("SUBID_COUNT", SUBID_COUNT.to_string()),
         ("RUN_ROOT_OPTIONS", run_root_options()),
         ("RUN_ROOT_QUOTA", run_root_quota()),
+        ("RUN_ROOT_QUOTA_PROBE", RUN_ROOT_QUOTA_PROBE.to_owned()),
         ("CONF_CANARY_KEY", CONF_CANARY_KEY.to_owned()),
         ("CONF_CANARY_VALUE", CONF_CANARY_VALUE.to_owned()),
         ("PODMAN_SERVICE", podman_service()),
@@ -1097,6 +1361,7 @@ remove_file() {
 remove_tree() {
   case $1 in
     "$DATA_ROOT" | "$RUN_ROOT") ;;
+    /run/openseat-helper | /run/openseat-pam | /run/openseat-netns) die "will not remove $1: it is a directory of the package" ;;
     /run/openseat-*/*) die "will not remove $1: it is not a directory of the set-up" ;;
     /run/openseat-?*) ;;
     *) die "will not remove $1: it is not a directory of the set-up" ;;
@@ -1206,6 +1471,44 @@ deny_remove() {
   say "removed $RUNTIME_USER from $1"
 }
 
+# deny_undo FILE: the set-up's lines out of FILE; FILE itself when the
+# set-up made it (its state says so) and nothing else is in it now (E5).
+deny_undo() {
+  deny_remove "$1"
+  if state_has "created $1" && [ -f "$1" ] && ! [ -L "$1" ]; then
+    if grep -q '[^[:space:]]' -- "$1"; then
+      say "left $1: the set-up made it, and it now holds lines of others"
+    else
+      remove_file "$1"
+    fi
+  fi
+}
+
+# The set-up's drop-ins for any user id, found by their first line (E8):
+# they go even when the user is gone, or the configuration names another.
+remove_marked_dropins() {
+  local base file dir id dirs=()
+  base=$(systemd_dir)
+  for file in "$base"/user@*.service.d/openseat.conf "$base"/user@*.service.d/openseat-network.conf \
+    "$base"/user-*.slice.d/openseat-network.conf; do
+    if ! [ -f "$file" ] || [ -L "$file" ]; then continue; fi
+    dir=${file%/*}
+    id=${dir##*/}
+    id=${id#user@}
+    id=${id#user-}
+    id=${id%.service.d}
+    id=${id%.slice.d}
+    case $id in '' | *[!0-9]*) continue ;; esac
+    if [ "$(head -n 1 -- "$file")" = "$SETUP_MARK" ]; then
+      remove_file "$file"
+    else
+      say "left $file: the set-up did not write it"
+    fi
+    case " ${dirs[*]-} " in *" $dir "*) ;; *) dirs+=("$dir") ;; esac
+  done
+  for dir in ${dirs[@]+"${dirs[@]}"}; do remove_empty_dir "$dir"; done
+}
+
 # The runtime root unmounted, and its unit off, before the tree goes.
 unmount_run_root() {
   if systemctl cat -- "$RUN_ROOT_UNIT" >/dev/null 2>&1; then
@@ -1217,7 +1520,7 @@ unmount_run_root() {
 }
 
 main() {
-  local uid dir ranges socket_dir
+  local uid ranges socket_dir
   need_root
   uid=$(runtime_uid)
   # Before its tmpfiles file goes: the directory this set-up made.
@@ -1240,8 +1543,8 @@ main() {
   else
     say "there is no user $RUNTIME_USER"
   fi
-  deny_remove /etc/cron.deny
-  deny_remove /etc/at.deny
+  deny_undo /etc/cron.deny
+  deny_undo /etc/at.deny
   unmount_run_root
   remove_tree "$DATA_ROOT"
   remove_tree "$RUN_ROOT"
@@ -1252,18 +1555,11 @@ main() {
   fi
   remove_file "$TMPFILES_FILE"
   remove_file "/etc/systemd/system/$RUN_ROOT_UNIT"
-  if [ -n "$uid" ]; then
-    dir=$(dropin_dir)
-    remove_file "$dir/openseat.conf"
-    remove_file "$dir/openseat-network.conf"
-    remove_empty_dir "$dir"
-    dir=$(slice_dropin_dir)
-    remove_file "$dir/openseat-network.conf"
-    remove_empty_dir "$dir"
-  fi
+  remove_marked_dropins
   remove_file "$CONTAINERS_CONF"
   remove_file "$MOUNTS_FILE"
   remove_file "$SETUP_FILE"
+  remove_file "$SETUP_STATE"
   systemctl daemon-reload
   if [ -n "$uid" ]; then
     ranges=$(awk -F: -v u="$RUNTIME_USER" -v i="$uid" '$1 == u || $1 == i { printf "%s %s-%.0f; ", FILENAME, $2, $2 + $3 - 1 }' \
@@ -1326,8 +1622,11 @@ main "$@"
 }
 
 /// What root runs after the runtime user's manager restarted and Podman
-/// asks for `system migrate` (C98), exactly: as the runtime user, under
-/// the service manager, with no terminal.
+/// asks for `system migrate` (C98): as the runtime user, under the
+/// service manager, with the API service's configuration (E13). Standard
+/// input is `/dev/null` and both outputs go through a pipe that passes
+/// printable text alone, so that no process of the runtime user holds a
+/// descriptor of root's terminal, or writes escape sequences to it.
 pub fn recover_script(runtime_user: &str, uid: u32) -> Result<String, String> {
     check_user_name(runtime_user)?;
     if uid == 0 {
@@ -1339,7 +1638,9 @@ pub fn recover_script(runtime_user: &str, uid: u32) -> Result<String, String> {
         "systemd-run --quiet --wait --pipe --uid={runtime_user} \
          -p Environment=XDG_RUNTIME_DIR=/run/user/{uid} \
          -p Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus \
-         -p WorkingDirectory=/ /usr/bin/podman system migrate </dev/null\n"
+         -p Environment=CONTAINERS_CONF={CONTAINERS_CONF} -p WorkingDirectory=/ \
+         /usr/bin/podman --default-mounts-file={MOUNTS_FILE} system migrate </dev/null 2>&1 \
+         | tr -cd '[:print:]\\n'\n"
     ))
 }
 
@@ -1562,6 +1863,27 @@ pub fn print_recover(config_path: &Path) -> Result<String, String> {
         )
     })?;
     recover_script(&settings.runtime_user, uid)
+}
+
+/// `openseat-hub containers check-run-root` (hidden): the runtime root as
+/// this host has it mounted, by [`check_run_root_mount`]. For the research
+/// run, which records what the kernel shows (E10), and for an operator.
+pub fn check_run_root_now() -> Result<String, String> {
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| format!("cannot read /proc/self/mountinfo: {e}"))?;
+    let meminfo = std::fs::read_to_string("/proc/meminfo")
+        .map_err(|e| format!("cannot read /proc/meminfo: {e}"))?;
+    let mount = check_run_root_mount(&mountinfo, &meminfo, Path::new(RUN_ROOT))?;
+    Ok(format!(
+        "{RUN_ROOT}: a tmpfs of its own, {} bytes, {} inodes, {}\n",
+        mount.size,
+        mount.inodes,
+        if mount.user_quota {
+            "with user quotas"
+        } else {
+            "WITHOUT user quotas: one space can fill it for the others"
+        }
+    ))
 }
 
 #[cfg(test)]
