@@ -63,10 +63,11 @@ use crate::podman::spec::{
     OCI_RUNTIME, OOM_SCORE_ADJ, ROLE_LABEL, ROOT_MASK_BYTES, ROOTS, Role, SHIM_PATH, SHM_BYTES,
 };
 
-/// The annotations of a container of the Hub's, exactly: Podman's own two
-/// (the stop signal is the body's, 15). Any other comes from
-/// `containers.conf` or a later Podman, and is reported. Podman 4.9 never
-/// copies an image's annotations.
+/// The annotations of a container of the Hub's that was started, exactly:
+/// Podman's own two (the stop signal is the body's, 15). A container that
+/// was only created has none yet. Any other comes from `containers.conf`
+/// or a later Podman, and is reported. Podman 4.9 never copies an image's
+/// annotations.
 pub const ANNOTATIONS: [(&str, &str); 2] = [
     ("io.container.manager", "libpod"),
     ("org.opencontainers.image.stopSignal", "15"),
@@ -358,7 +359,7 @@ fn caps(value: &Option<Value>) -> Option<BTreeSet<String>> {
 ///     `unconfined` where it is;
 /// *   the process label: none where SELinux is not enabled, of the type
 ///     [`SELINUX_TYPE`] where it is;
-/// *   the annotations: exactly [`ANNOTATIONS`];
+/// *   the annotations: exactly [`ANNOTATIONS`] once started, none before;
 /// *   the time zone: none; no sysctl.
 ///
 /// What the answer or `info` does not say is a difference, never taken
@@ -444,10 +445,23 @@ pub fn differences(
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
         .collect();
-    if config.annotations.as_ref() != Some(&wanted) {
+    // Podman adds its own two when it first starts a container: one that
+    // was only created, which is when the kind compares, has none
+    // (recorded: `inspect-maint.json`).
+    let created = container.state.status.as_deref() == Some("created");
+    let annotations_right = if created {
+        config.annotations.as_ref().is_none_or(BTreeMap::is_empty)
+    } else {
+        config.annotations.as_ref() == Some(&wanted)
+    };
+    if !annotations_right {
         differ(
             "the annotations",
-            shown(&wanted),
+            if created {
+                "none before the first start".to_owned()
+            } else {
+                shown(&wanted)
+            },
             found(&config.annotations),
         );
     }

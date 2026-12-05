@@ -4820,3 +4820,19 @@ These changes follow C119.
 - `docs/podman.md`: what a terminal descriptor would give the runtime
   user (not `TIOCSTI`); on Azure without a local resolver Podman's pulls
   fail too; an allow list on the manager's own unit opens nothing.
+
+### Stage 4: after the third research run on a real Podman
+
+- The libpod fixtures are recorded again from Podman 4.9.3, now with a
+  maintenance container: its create (accepted, no warning) and its
+  `inspect`. The masks are reported as `ro,nosuid,nodev,noexec,mode=0755,
+  size=65536,rprivate`, as the comparison assumed.
+- `drift`: a container that was only created has no annotations; Podman
+  adds its own two at the first start. The comparison, which the kind
+  makes between create and start, expects none there and exactly the two
+  once the container was started. The set-up's own annotation is not in
+  the comparison yet.
+- The research script: a session's connection to a denied address that
+  times out counts as denied (the kernel drops the packets), with the
+  control before it; the set-up's state file is one of the set-up's own
+  files in the comparison of the package's paths.

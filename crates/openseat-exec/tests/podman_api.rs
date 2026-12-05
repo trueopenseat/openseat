@@ -4109,6 +4109,34 @@ fn the_assumed_answer_of_the_instance_is_the_recorded_one() {
     assert_eq!(assumed, recorded);
 }
 
+/// Podman adds its own annotations at the first start: a container that
+/// was only created has none, and one that was started has exactly the
+/// two. Each state with the other's annotations differs.
+#[test]
+fn the_annotations_are_none_before_the_first_start_and_two_after() {
+    if !is_recorded("inspect-maint") {
+        return;
+    }
+    let (created, plan) = maint_answer();
+    assert_eq!(created["State"]["Status"], "created");
+    assert!(created["Config"]["Annotations"].is_null());
+    let info = recorded_info();
+    let own = json!({
+        "io.container.manager": "libpod",
+        "org.opencontainers.image.stopSignal": "15",
+    });
+
+    let mut early = created.clone();
+    early["Config"]["Annotations"] = own.clone();
+    assert_eq!(maint_differs(&early, &info, &plan), ["the annotations"]);
+
+    let mut started = created.clone();
+    started["State"]["Status"] = json!("running");
+    assert_eq!(maint_differs(&started, &info, &plan), ["the annotations"]);
+    started["Config"]["Annotations"] = own;
+    assert_eq!(maint_differs(&started, &info, &plan), Vec::<&str>::new());
+}
+
 /// A maintenance container as planned does not differ; with the recording
 /// it is the real answer, until then the assumed one (see [`maint_answer`]).
 #[test]
