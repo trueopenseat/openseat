@@ -60,9 +60,11 @@ SQLite file in `server.data_dir`, as before stage 5, and nothing changes.
 
 **This release reads and checks the table, but cannot use PostgreSQL
 yet.** With `kind = "postgres"` every command that opens the database
-(`serve`, `check`, `init-admin`, `backup`, `rotate-keys`) makes the checks
-below and then refuses to start, with `storage.database_unsupported`. It
-never falls back to SQLite. A later part of stage 5 lets the Hub run on
+(`serve`, `check`, `init-admin`, `backup`, `rotate-keys`, `backend open`,
+`backend assign`) makes the checks below and then refuses to start, with
+`storage.database_unsupported`. It never falls back to SQLite. `check`
+stops there too: it does not report on the rest of the configuration
+while `kind = "postgres"`. A later part of stage 5 lets the Hub run on
 PostgreSQL; [postgres.md](./postgres.md) says how to prepare a server.
 
 | Key | Type | Default | Meaning |
@@ -97,14 +99,15 @@ refused at start, naming `database.password_file`. The password is never
 written to a log line, an error, the output of `check` or the API. A new
 password takes a restart.
 
-**No `PG*` variables.** A Hub configured for PostgreSQL refuses to start
-while any of `PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
-`PGPASSFILE`, `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`,
-`PGSSLKEY`, `PGAPPNAME` or `PGOPTIONS` is set in its environment. The
-message names the variable, never its value. The PostgreSQL client would
-read these even with every setting written here, and `PGOPTIONS` would
-change the schema the Hub uses. `~/.pgpass` is never read. A Hub on SQLite
-ignores the variables.
+**No `PG*` variables.** A Hub configured for PostgreSQL refuses to start,
+and every command above refuses to run, while any of `PGHOST`,
+`PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGPASSFILE`, `PGDATABASE`,
+`PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`, `PGAPPNAME` or
+`PGOPTIONS` is set in its environment. The message names the variable,
+never its value. The PostgreSQL client would read these even with every
+setting written here, and `PGOPTIONS` would change the schema the Hub
+uses. `~/.pgpass` is never read. The variables are refused only with
+`kind = "postgres"`: a Hub on SQLite never reads them, and ignores them.
 
 An example, with a password file:
 

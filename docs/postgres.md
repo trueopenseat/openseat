@@ -111,12 +111,16 @@ connection pooler must not be used in transaction mode.
     line. `password = "…"` in `[database]` is refused, naming the key and
     not the value.
 *   **No `PG*` variable.** A Hub configured for PostgreSQL refuses to
-    start while any of `PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`,
-    `PGPASSWORD`, `PGPASSFILE`, `PGDATABASE`, `PGSSLMODE`,
-    `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`, `PGAPPNAME` or `PGOPTIONS` is
-    set, naming it and never its value. The client reads them even when
-    every setting is given, and `PGOPTIONS` changes the schema and the
-    timeouts of the session.
+    start, and every command that opens the database refuses to run
+    (`serve`, `check`, `init-admin`, `backup`, `rotate-keys`,
+    `backend open`, `backend assign`), while any of `PGHOST`,
+    `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGPASSFILE`,
+    `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`,
+    `PGAPPNAME` or `PGOPTIONS` is set, naming it and never its value. The
+    client reads them even when every setting is given, and `PGOPTIONS`
+    changes the schema and the timeouts of the session. The variables are
+    refused only with `kind = "postgres"`: a Hub on SQLite never reads
+    them, and starts as before when one is set.
 *   **Least privilege.** Not a superuser; the owner of one schema.
 *   **No SQL from outside.** Every value is a bound parameter; the schema
     is chosen by the role's `search_path`, never written into SQL.
@@ -127,9 +131,13 @@ connection pooler must not be used in transaction mode.
 *   **Text both databases store.** U+0000 (NUL) in a text, and a name of
     more than 1024 bytes, are refused when they come in, on both
     databases, with `request.invalid` (`400`), or with the sign-in
-    refusal of a provider for its values. PostgreSQL stores neither, and
-    SQLite now refuses them too, so that the Hub answers the same on both.
-    What an installation already holds is still read and served.
+    refusal of a provider for the subject and the email address it sends.
+    PostgreSQL stores neither, and SQLite now refuses them too, so that
+    the Hub answers the same on both. What a provider sends and the Hub
+    does not keep as it comes is not refused: a group is only compared
+    with `group_map`, and a long or odd one matches nothing; the user name
+    becomes an account name of at most 64 characters, as before. What an
+    installation already holds is still read and served.
 
 ## Content can read the password file on the `process` backend
 
