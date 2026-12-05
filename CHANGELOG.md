@@ -3871,3 +3871,58 @@ holds where.
   `tests/hostile.rs`.
 - The static shim is now 867,528 bytes (x86_64) and 871,728 (aarch64),
   about 8 % more than before.
+
+### Stage 4, piece 4.3-E: the host set-up
+
+The scripts that prepare a host for the `podman` backend, its constants,
+and its system-call filter (C70, C88, C89, C92, C98, C101, C105). No
+container is started yet, and a `podman` entry is still refused.
+
+- `openseat_types::podman`: the kind's constants (the socket, the runtime
+  user and group, the two trees `/var/lib/openseat-podman` and
+  `/run/openseat-ctr`, the set-up's file and version, the shim's and the
+  filter's paths, the default id ranges, the subordinate range, the keep
+  tag's prefix, the tested Podman version), `Trees`, and `TREE_MODES`:
+  the nine directories the set-up makes, with owner, group and mode.
+  `paths.rs` and `Layout` are unchanged.
+- `openseat-hub containers setup --print` prints the set-up as a bash
+  script for root: the user `openseat-runtime` in its own group, 65,536
+  subordinate ids, the drop-ins for its manager (`Delegate=`, and the
+  address rules of C92 for the host's addresses of the moment), lingering
+  with a check of the controllers and of swap accounting, the kind's
+  `tmpfiles.d` file, the user manager's environment cleared of another
+  user's variables, the one `containers.conf` Podman reads
+  (`/etc/openseat/podman-containers.conf`, root's, with
+  `base_hosts_file = "none"`) and a drop-in for the runtime user's
+  `podman.service` that sets `CONTAINERS_CONF` to it, with a check of
+  both (C113), the socket of Podman's API, and the set-up's version. `--undo` prints the undo; `--network-rules` prints the
+  address rules alone. `containers recover --print` prints C98's command
+  exactly. Without `--print` each command refuses: the Hub never changes
+  the host.
+- Each script stops at the first step that fails and can be run again.
+  Every value it takes is checked first (a user name, the socket's path,
+  the helper's range, a version) and written once, in quotes, at its top.
+  The subordinate range is the lowest free one at 1,000,000 plus a
+  multiple of 65,536; a range of the user's of another size, or one that
+  overlaps another user's, the helper's ids or an id of the user
+  database, is refused (C105).
+- `packaging/seccomp.json`, installed as `/usr/lib/openseat/seccomp.json`
+  (root's, 0644): Podman 4.9's filter with user namespaces refused (C101).
+  `scripts/seccomp.sh` makes it from the pinned Ubuntu 24.04 package
+  `golang-github-containers-common` 0.57.4+ds1-2ubuntu0.2; the `lint` job
+  checks the file is what it makes. `build-release.sh` installs it and
+  `verify-release.sh` checks it.
+- `scripts/host-tests.sh` applies the package's `tmpfiles.d` file as
+  `postinst` does and fails, naming the path, when a path of the package
+  or of the helper has another owner or mode than before this piece, or
+  when the package's files name anything of the `podman` kind (C88).
+- `tests/research/podman-step0b.sh` builds the Hub and runs its printed
+  set-up (twice), undo (twice), address rules and recovery in place of
+  its own lines. It also checks that the host's Podman filter is the
+  pinned one.
+- New: `docs/podman.md`. `install.md`, `upgrade.md`, `cli.md` and
+  `packaging/README.md` say that the set-up is a separate, optional step.
+- Not done here: the configuration of the kind (`[backends.podman]`,
+  piece 4.3-D; until then the scripts use the defaults), the client's
+  use of these constants in place of its own (4.3-F), and every check
+  the Hub makes of the set-up (4.3-F).

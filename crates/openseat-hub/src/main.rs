@@ -2,7 +2,8 @@
 
 use clap::{Parser, Subcommand};
 use openseat_hub::{
-    backend_records, backup, check, config, environment, interpreters, rotate_keys, startup,
+    backend_records, backup, check, config, containers, environment, interpreters, rotate_keys,
+    startup,
 };
 use openseat_types::api::Timestamp;
 use openseat_types::paths::DEFAULT_CONFIG_FILE;
@@ -58,6 +59,12 @@ enum Command {
         #[command(subcommand)]
         command: BackendCommand,
     },
+    /// Print the scripts that set a host up for the `podman` backend. The
+    /// Hub never runs them: root reads and runs them.
+    Containers {
+        #[command(subcommand)]
+        command: ContainersCommand,
+    },
     /// Evaluate one content type definition from standard input. The Hub
     /// runs this itself, as a child process, for a check.
     #[command(name = openseat_hub::eval_child::COMMAND, hide = true)]
@@ -86,6 +93,33 @@ enum BackendCommand {
         config: ConfigArg,
         /// The backend's name in `[[backends]]`.
         name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContainersCommand {
+    /// The set-up of the host for the `podman` backend, as a script for root.
+    Setup {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// Print the script. Required: the Hub does not change the host.
+        #[arg(long)]
+        print: bool,
+        /// The undo of the set-up instead.
+        #[arg(long, conflicts_with = "network_rules")]
+        undo: bool,
+        /// Only the address rules, for this host's addresses of the moment.
+        #[arg(long)]
+        network_rules: bool,
+    },
+    /// The command that repairs Podman's state after the runtime user's
+    /// manager restarted, for root to run.
+    Recover {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// Print the command. Required: the Hub does not run it.
+        #[arg(long)]
+        print: bool,
     },
 }
 
@@ -164,6 +198,35 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         } => {
             let config = load_to_open(&config)?;
             print!("{}", backend_records::assign_offline(&config, &name).await?);
+        }
+        Command::Containers {
+            command:
+                ContainersCommand::Setup {
+                    config,
+                    print,
+                    undo,
+                    network_rules,
+                },
+        } => {
+            if !print {
+                return Err(containers::NOT_RUN.to_owned());
+            }
+            let script = if undo {
+                containers::Script::Undo
+            } else if network_rules {
+                containers::Script::NetworkRules
+            } else {
+                containers::Script::Setup
+            };
+            print!("{}", containers::print_setup(&config.config, script)?);
+        }
+        Command::Containers {
+            command: ContainersCommand::Recover { config, print },
+        } => {
+            if !print {
+                return Err(containers::RECOVER_NOT_RUN.to_owned());
+            }
+            print!("{}", containers::print_recover(&config.config)?);
         }
         // Handled in `main`, before any thread is started.
         Command::EvalDefinition { probe } => return Ok(openseat_hub::eval_child::run(probe)),

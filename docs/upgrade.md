@@ -496,6 +496,17 @@ deployment. A client of stage 4 or later reads a trigger, a state or a
 protection it does not know and shows it as `unknown`, or leaves the
 protection out.
 
+## Containers
+
+An upgrade to a package with the `podman` kind changes nothing for an
+installation without a `podman` backend. The package gains two files,
+`/usr/lib/openseat/shim` and `/usr/lib/openseat/seccomp.json`, and no
+user, group, directory or mode. The host set-up of that backend is a
+separate step that root runs only when it wants the backend
+([podman.md](./podman.md)). When a new release changes the set-up, its
+version (`/etc/openseat/podman-setup`) changes: print the set-up again and
+run it; it keeps what is already right.
+
 ## If the upgrade fails
 
 The Hub refuses to start on a data directory written by a newer release: the

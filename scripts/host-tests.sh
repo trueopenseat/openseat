@@ -49,7 +49,11 @@
 #      socket present it refuses to start, so e2e_pam and the neutral suite
 #      run on the systemd backend with the helper's configuration;
 #   6. stops the helpers and the units they started, and removes what step 4
-#      made.
+#      made;
+#   7. applies packaging/openseat.tmpfiles as postinst does and checks that
+#      every path of the package and of the helper has the owner and mode
+#      it had before the `podman` kind (C88): the run fails, naming the path,
+#      when one differs.
 #
 # On a normally booted host (--on-host): use a test machine, not one in
 # service. The script uses the real /run/openseat, /run/openseat-helper,
@@ -115,7 +119,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --on-host) mode=host ;;
     --inner) inner=$2; shift ;;
-    -h|--help) sed -n '2,97p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,105p' "$0"; exit 0 ;;
     *) if [ -z "$filter" ]; then filter=$1; else test_filter=$1; fi ;;
   esac
   shift
@@ -125,6 +129,83 @@ say() { echo "host-tests: $*"; }
 die() { echo "host-tests: $*" >&2; exit 1; }
 
 [ "$(id -u)" = 0 ] || die "this script needs root: it starts the root helper and switches to the user openseat"
+
+# The package's paths and the helper's, with the owner, group and mode
+# each had before the `podman` kind (stage 4, piece 4.3-E). That kind's
+# set-up is a separate script and must change none of them (C88, Z1): an
+# installation without a `podman` backend sees no change. If a later piece
+# changes one of these paths on purpose, it changes this table and says why.
+PACKAGE_PATHS='/etc/openseat root:root 755
+/etc/openseat/keys openseat:openseat 700
+/etc/openseat/content-types root:root 755
+/var/lib/openseat openseat:openseat 700
+/var/lib/openseat/bundles openseat:openseat 700
+/var/lib/openseat/envs openseat:openseat 700
+/var/lib/openseat/builds openseat:openseat 700
+/var/lib/openseat/spaces openseat:openseat 700
+/var/lib/openseat/logs openseat:openseat 700
+/var/lib/openseat/logs/instances openseat:openseat 700
+/var/lib/openseat/logs/builds openseat:openseat 700
+/var/lib/openseat/logs/deployments openseat:openseat 700
+/var/lib/openseat/logs/runs openseat:openseat 700
+/var/lib/openseat/runs openseat:openseat 700
+/var/lib/openseat/outputs openseat:openseat 700
+/run/openseat-helper root:openseat 750
+/run/openseat-pam root:openseat 750
+/run/openseat-pam/u root:root 700
+/run/openseat openseat:openseat 711
+/run/openseat/i openseat:openseat 711
+/run/openseat/b openseat:openseat 711
+/run/openseat/r openseat:openseat 711
+/run/openseat-netns root:root 755
+/run/userdb root:root 755'
+# Made at run time on the systemd kind: the helper's probe directory, the
+# Hub socket's directories. Compared when a test made them.
+RUNTIME_PATHS='/run/openseat/p root:root 711
+/run/openseat/h openseat:openseat 700'
+
+# Applies the package's tmpfiles.d file as its postinst does, then compares
+# every path above. Fails naming each path that differs, and on a line of
+# the file that the table does not hold.
+check_package_paths() {
+  local bad=0 path owner mode got line
+  say "the package's paths: applying packaging/openseat.tmpfiles as postinst does"
+  systemd-tmpfiles --create "$repo/packaging/openseat.tmpfiles" || { say "FAILED: systemd-tmpfiles --create of the package's file"; return 1; }
+  while read -r path owner mode; do
+    got=$(stat -c '%U:%G %a' -- "$path" 2>/dev/null) || got=absent
+    if [ "$got" != "$owner $mode" ]; then
+      say "FAILED: $path is $got; before the podman kind it was $owner $mode (C88)"
+      bad=1
+    fi
+  done <<<"$PACKAGE_PATHS"
+  while read -r path owner mode; do
+    if [ -e "$path" ]; then
+      got=$(stat -c '%U:%G %a' -- "$path")
+      if [ "$got" != "$owner $mode" ]; then
+        say "FAILED: $path is $got; the helper and the Hub make it $owner $mode (C88)"
+        bad=1
+      fi
+    else
+      say "NOTE: $path was not made by this run; not compared"
+    fi
+  done <<<"$RUNTIME_PATHS"
+  # Every path of the file is in the table, with the owner and mode it has there.
+  while read -r line; do
+    set -- $line
+    case "$1" in d | D) ;; *) continue ;; esac
+    if ! grep -qx -- "$2 $4:$5 ${3#0}" <<<"$PACKAGE_PATHS"; then
+      say "FAILED: packaging/openseat.tmpfiles has \`$line\`, which is not in host-tests.sh's PACKAGE_PATHS: a path of the package was added or changed"
+      bad=1
+    fi
+  done < <(grep -v '^[[:space:]]*#' "$repo/packaging/openseat.tmpfiles" | grep -v '^[[:space:]]*$')
+  # The package makes nothing of the podman kind (C88).
+  if grep -nE 'openseat-runtime|openseat-podman|openseat-ctr' "$repo/packaging/openseat.tmpfiles" "$repo/packaging/openseat.sysusers"; then
+    say "FAILED: the package's tmpfiles.d or sysusers.d file names a path, user or group of the podman kind (C88)"
+    bad=1
+  fi
+  [ "$bad" = 0 ] && say "the package's paths are as they were before the podman kind"
+  return "$bad"
+}
 
 # ---------------------------------------------------------------------------
 # Inside: systemd is the service manager here.
@@ -425,6 +506,7 @@ TOML
     fi
   done < "$list"
   stop_all
+  check_package_paths || failed=$((failed + 1))
   say "$ran test programs run, $failed failed; state and logs are in $state"
   [ "$pam_left" = 0 ] || die "the test accounts ostest-* could not all be removed; remove them by hand"
   [ "$failed" = 0 ] && [ "$ran" -gt 0 ]

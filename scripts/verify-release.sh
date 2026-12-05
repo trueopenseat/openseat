@@ -18,8 +18,10 @@
 #      beside it says the same.
 #   4. In the package, the shim (/usr/lib/openseat/shim) is static: an ELF
 #      file with no program interpreter. On a machine of the package's
-#      architecture, `shim selftest` runs. This needs dpkg-deb and od; where
-#      dpkg-deb is missing it is said and skipped.
+#      architecture, `shim selftest` runs. Beside it, the system-call
+#      filter (/usr/lib/openseat/seccomp.json) is root's, mode 0644, and
+#      names a default action. This needs dpkg-deb and od; where dpkg-deb
+#      is missing it is said and skipped.
 # A file that SHA256SUMS lists and that is not there is named and skipped;
 # at least one must be there. A file SHA256SUMS does not list is not
 # checked and is not named.
@@ -117,6 +119,22 @@ check_shim() {
         ;;
     *) echo "$package: the shim is static; it was not run (the package is for $arch)" ;;
     esac
+    check_seccomp "$package"
+}
+
+# check_seccomp PACKAGE: the filter of the `podman` kind is in the package,
+# root's, mode 0644, and is a filter.
+check_seccomp() {
+    local package=$1 line
+    line=$(dpkg-deb -c "$package" </dev/null | awk '$NF == "./usr/lib/openseat/seccomp.json" { print $1, $2 }')
+    [ -n "$line" ] || die "$package has no /usr/lib/openseat/seccomp.json"
+    [ "$line" = "-rw-r--r-- root/root" ] ||
+        die "/usr/lib/openseat/seccomp.json in $package is $line, not root's with mode 0644"
+    dpkg-deb --fsys-tarfile "$package" </dev/null | tar -x -C "$scratch/deb" ./usr/lib/openseat/seccomp.json ||
+        die "cannot read /usr/lib/openseat/seccomp.json in $package"
+    grep -q '"defaultAction"' "$scratch/deb/usr/lib/openseat/seccomp.json" ||
+        die "/usr/lib/openseat/seccomp.json in $package is not a system-call filter"
+    echo "$package: the system-call filter is root's, mode 0644"
 }
 
 fingerprint=
