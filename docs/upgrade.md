@@ -391,6 +391,17 @@ What happens, and what the test checks:
     message says to upgrade `openseat-helper`). The package also adds
     `/var/lib/openseat/moving` (`openseat:openseat`, 0700), where a space's
     data waits while it moves between backends.
+*   **`hidepid` (stage 4, C124(12)).** From stage 4 the helper reads every
+    process of the host before it starts a unit of a space, as it already
+    did before a move, a new space or build, and a removal. On a host whose
+    `/proc` is mounted with `hidepid=` and `gid=<group>`, it cannot, and
+    after the upgrade every start of a space is refused (the message says
+    so) until the set-up's step is applied: before the upgrade, run
+    `sudo systemctl edit openseat-helper.service` and add
+    `[Service]` and `SupplementaryGroups=<group>`, the group of `gid=`.
+    With `hidepid=` and no `gid=`, nothing changes: the helper runs with
+    group 0, which may see every process. See
+    [platforms.md](platforms.md#differences-found-and-what-the-helper-does).
 *   **The Hub socket.** Instances that ran before the upgrade were started
     without a Hub socket directory, and get none while they run: they have
     no `OPENSEAT_HUB_SOCKET`. Redeploy a space, or restart its instances, to

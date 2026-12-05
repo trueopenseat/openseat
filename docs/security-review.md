@@ -407,9 +407,14 @@ space never run at once.
 
 The processes are read from `/proc`, and the helper must see those of
 every user. When pid 1 or the helper's own parent is not shown with its
-`Uid:` line (`/proc` mounted with `hidepid=` or `subset=pid`, or not the
-host's), every move, every choice of an id and every `remove_space`
-refuses and says what to change.
+`Uid:` line (`/proc` mounted with `hidepid=` and `gid=` of a group the
+helper is not in, or not the host's), every move, every choice of an id,
+every start and every `remove_space` refuses and says what to change.
+With `hidepid=` and no `gid=`, the group that sees every process is 0,
+the helper's own group, and nothing is hidden from it (C124(12); tried
+with a separate mount of `/proc`). The capability that would also decide
+it, `CAP_SYS_PTRACE`, is not in the helper's bounding set and is not
+added.
 
 ### Why the walk cannot be turned against root
 

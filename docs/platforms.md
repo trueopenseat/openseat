@@ -201,8 +201,17 @@ Not tried: aarch64, Podman, Kubernetes, a host directory as the volume.
     in `/run`, which a reboot empties: the package's unit
     `openseat-helper-accounts.service` writes them again early in the
     boot, before `sysinit.target`, so before any service with
-    `DynamicUser=` can start; the helper writes them again when it starts,
-    too. It does not choose an id that the name service resolves to an
+    `DynamicUser=` and the default dependencies can start; the helper
+    writes them again when it starts, too. Both hold one lock file,
+    `/run/userdb/.openseat-helper.lock`, while they write. The unit does
+    not cover a data directory that is not mounted by `local-fs.target`
+    (a network or `nofail` mount: keep `server.data_dir` on a local file
+    system), nor services without the default dependencies that use
+    dynamic users. It requires the mount of `/var/lib/openseat`, the
+    packaged default; an installation with another `server.data_dir` adds
+    a drop-in (`systemctl edit openseat-helper-accounts.service`) with
+    `RequiresMountsFor=` and `ReadWritePaths=` for that directory. Every
+    start of a unit of a space checks the space's id again in any case. It does not choose an id that the name service resolves to an
     account it did not make, that systemd gave to a dynamic user
     (`/run/systemd/dynamic-uid/`), or that a live process holds; it asks
     the name service through `getent`, with a time limit of 10 seconds and
@@ -210,9 +219,17 @@ Not tried: aarch64, Podman, Kubernetes, a host directory as the volume.
     refuses the choice. Before it starts a unit of a space it checks the
     space's id again: given to a dynamic user, or held by a process outside
     the space's own units, the start is refused with the id and what holds
-    it. It needs to see the processes of every user: with `/proc` mounted
-    with `hidepid=` or `subset=pid`, moves, new spaces and builds, starts
-    and removals of spaces are refused with what to change.
+    it. It needs to see the processes of every user. With `/proc` mounted
+    with `hidepid=` alone it does: the group that may see every process
+    is then 0 (`gid=` unset), and the helper runs as root with group 0.
+    With `hidepid=` and `gid=<group>` it does not (it has no
+    `CAP_SYS_PTRACE`, and is not given it: that would let it trace any
+    process), and moves, new spaces and builds, starts and removals of
+    spaces are refused with what to change: give the helper's unit that
+    group, with `SupplementaryGroups=<group>` in a drop-in for
+    `openseat-helper.service` (`systemctl edit openseat-helper.service`).
+    `subset=pid` hides no process. Tried on Linux 6.18 with a separate
+    mount of `/proc` and the capabilities of the helper's unit.
     **What the helper does not see.** The helper's unit has no network
     (`IPAddressDeny=any`). A name service that `/etc/nsswitch.conf` names
     and that asks a server itself, such as `ldap` (`libnss-ldap`) or `nis`,

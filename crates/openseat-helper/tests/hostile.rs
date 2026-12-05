@@ -4841,7 +4841,19 @@ fn plant_process(world: &World, pid: u32, uid: u32) -> PathBuf {
         format!("Name:\tpython\nUid:\t0\t{uid}\t0\t0\nGid:\t0\t0\t0\t0\n"),
     )
     .unwrap();
+    set_state(&dir, 'S');
     dir
+}
+
+/// The state of a planted process (`S` sleeping, `Z` a zombie), in its
+/// `/proc/<pid>/stat`, with the same start time.
+fn set_state(process: &Path, state: char) {
+    let pid = process.file_name().unwrap().to_str().unwrap();
+    std::fs::write(
+        process.join("stat"),
+        format!("{pid} (python) {state} 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 0 0\n"),
+    )
+    .unwrap();
 }
 
 /// Puts a planted process into `unit`'s control group, as
@@ -5809,6 +5821,79 @@ fn a_start_is_refused_while_the_space_s_id_is_held_elsewhere() {
     known_unit(&world, &own, UnitState::Active, uid);
     in_unit(&process, &own);
     world.done(instance.start());
+}
+
+/// The early unit's `restore-accounts` and the serving helper write
+/// accounts one after the other: each waits for the lock file the other
+/// holds (C124(9)).
+#[test]
+fn restoring_the_accounts_waits_for_the_helper_and_the_helper_for_it() {
+    let world = World::new();
+    world.prepare_space(SpaceId::new());
+    let policy = world.helper.policy();
+    let wait = |what: &dyn Fn()| {
+        let held = openseat_helper::users::lock_accounts(&policy.userdb).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(400));
+                drop(held);
+            });
+            // Only the call is timed: the scope itself waits for the
+            // thread that lets go of the lock.
+            let started = std::time::Instant::now();
+            what();
+            started.elapsed()
+        })
+    };
+    let took = wait(&|| {
+        assert_eq!(
+            openseat_helper::request::restore_accounts(policy),
+            Vec::<String>::new()
+        );
+    });
+    assert!(took >= Duration::from_millis(350), "{took:?}");
+    let took = wait(&|| {
+        world.prepare_space(SpaceId::new());
+    });
+    assert!(took >= Duration::from_millis(350), "{took:?}");
+}
+
+/// A zombie of the space's id runs nothing: it neither refuses a start nor
+/// turns a stopping unit's "busy" into a refusal, whatever its control
+/// group shows (C124(7)).
+#[test]
+fn a_zombie_of_the_space_s_id_holds_nothing() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let uid = world.uid_of(&instance.data_dir);
+    let process = plant_process(&world, 4242, uid);
+    world.refused(
+        instance.start(),
+        HelperErrorCode::Refused,
+        "process 4242 (in no unit)",
+    );
+    set_state(&process, 'Z');
+    world.done(instance.start());
+
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    let uid = world.uid_of(&data);
+    let unit = run_unit(&InstanceId::new());
+    known_unit(&world, &unit, UnitState::Active, uid);
+    world.systemd.set_active_state(&unit, "deactivating", true);
+    let zombie = plant_process(&world, 4343, uid);
+    in_unit(&zombie, "elsewhere.service");
+    world.refused(
+        Operation::HandOverSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "process 4343",
+    );
+    set_state(&zombie, 'Z');
+    world.refused(
+        Operation::HandOverSpace { space_id: space },
+        HelperErrorCode::Busy,
+        "held by the unit",
+    );
 }
 
 /// A space whose id systemd gave to a dynamic user before the accounts
