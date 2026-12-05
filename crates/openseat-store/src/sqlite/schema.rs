@@ -2,10 +2,13 @@
 //! database's (see [`crate::conformance::schema`]).
 
 use super::{SqliteStore, map_error};
-use crate::conformance::schema::{Column, EXPRESSION, ForeignKey, Index, Kind, Schema, Table};
+use crate::conformance::schema::{
+    Column, EXPRESSION, ForeignKey, Index, Kind, Schema, Table, normal,
+};
+use crate::model::FLAG_COLUMNS;
 use crate::repo::StoreResult;
 use sqlx::SqlitePool;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The kind of a column by SQLite's rules for the affinity of a declared
 /// type.
@@ -25,9 +28,56 @@ fn kind(declared: &str) -> Kind {
     }
 }
 
+/// `sql` with its comments (`-- …` to the end of the line, and `/* … */`)
+/// made spaces, outside quotes. An apostrophe in a comment then opens no
+/// quote, and a word in one is not read.
+fn without_comments(sql: &str) -> String {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::with_capacity(sql.len());
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+                out.push(c);
+                i += 1;
+            }
+            None if c == '-' && next == Some('-') => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                out.push(' ');
+            }
+            None if c == '/' && next == Some('*') => {
+                i += 2;
+                while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                    i += 1;
+                }
+                i += 2;
+                out.push(' ');
+            }
+            None => {
+                if matches!(c, '\'' | '"' | '`') {
+                    quote = Some(c);
+                }
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// The texts in parentheses that follow the word `CHECK` in a table's
-/// definition, outside quotes.
+/// definition, outside quotes and comments.
 fn checks(sql: &str) -> Vec<String> {
+    let sql = without_comments(sql);
+    let sql = sql.as_str();
     let bytes = sql.as_bytes();
     let mut found = Vec::new();
     let mut quote: Option<u8> = None;
@@ -89,8 +139,10 @@ fn checks(sql: &str) -> Vec<String> {
 }
 
 /// The condition of a partial index: what follows `WHERE` after the
-/// parenthesis that closes its key.
+/// parenthesis that closes its key, without comments.
 fn predicate(sql: &str) -> Option<String> {
+    let sql = without_comments(sql);
+    let sql = sql.as_str();
     let open = sql.find('(')?;
     let mut depth = 0usize;
     for (at, c) in sql[open..].char_indices() {
@@ -113,25 +165,38 @@ fn predicate(sql: &str) -> Option<String> {
 }
 
 async fn table(pool: &SqlitePool, name: &str) -> StoreResult<Table> {
-    let rows: Vec<(String, String, i64, i64)> =
-        sqlx::query_as("SELECT name, type, \"notnull\", pk FROM pragma_table_info(?) ORDER BY cid")
-            .bind(name)
-            .fetch_all(pool)
-            .await
-            .map_err(map_error)?;
+    let rows: Vec<(String, String, i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT name, type, \"notnull\", pk, dflt_value FROM pragma_table_info(?) ORDER BY cid",
+    )
+    .bind(name)
+    .fetch_all(pool)
+    .await
+    .map_err(map_error)?;
     let mut key: Vec<(i64, String)> = rows
         .iter()
-        .filter(|(_, _, _, pk)| *pk > 0)
-        .map(|(column, _, _, pk)| (*pk, column.clone()))
+        .filter(|(_, _, _, pk, _)| *pk > 0)
+        .map(|(column, _, _, pk, _)| (*pk, column.clone()))
         .collect();
     key.sort();
+    let flags: BTreeSet<String> = FLAG_COLUMNS
+        .iter()
+        .filter(|(table, _)| *table == name)
+        .map(|(_, column)| (*column).to_owned())
+        .collect();
     let mut table = Table {
         columns: rows
             .iter()
-            .map(|(column, declared, not_null, _)| Column {
+            .map(|(column, declared, not_null, _, default)| Column {
                 name: column.clone(),
-                kind: kind(declared),
+                // A flag is the store's to say: SQLite keeps it in an
+                // integer.
+                kind: if flags.contains(column) {
+                    Kind::Flag
+                } else {
+                    kind(declared)
+                },
                 not_null: *not_null != 0,
+                default: default.clone(),
             })
             .collect(),
         primary_key: key.into_iter().map(|(_, column)| column).collect(),
@@ -217,7 +282,15 @@ async fn table(pool: &SqlitePool, name: &str) -> StoreResult<Table> {
             .await
             .map_err(map_error)?
             .flatten();
-    table.checks = sql.as_deref().map(checks).unwrap_or_default();
+    // A flag's rule that it holds 0 or 1 is part of its kind.
+    let own_rules: BTreeSet<String> = flags.iter().map(|f| format!("{f} in (0, 1)")).collect();
+    table.checks = sql
+        .as_deref()
+        .map(checks)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|check| !own_rules.contains(&normal(check, &flags)))
+        .collect();
     Ok(table)
 }
 
@@ -277,5 +350,24 @@ mod tests {
             Some("a IS NOT NULL".to_owned())
         );
         assert_eq!(predicate("CREATE INDEX i ON t (a)"), None);
+    }
+
+    #[test]
+    fn comments_are_not_read() {
+        assert_eq!(
+            checks(
+                "CREATE TABLE t (
+                    -- the run's unit, check (not this)
+                    a INTEGER, /* the space's owner: check (nor this) */
+                    b TEXT DEFAULT '-- kept' CHECK (b <> '/* kept */')
+                 ) STRICT;
+                 ALTER TABLE t ADD COLUMN c INTEGER CHECK (c IN (0, 1))"
+            ),
+            ["b <> '/* kept */'", "c IN (0, 1)"]
+        );
+        assert_eq!(
+            predicate("CREATE INDEX i ON t (a) -- it's partial\n WHERE a = 1 /* ' */"),
+            Some("a = 1".to_owned())
+        );
     }
 }

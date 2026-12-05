@@ -952,9 +952,13 @@ Hub at start; none is an answer to a request.
 HTTP none. Fault: operator.
 
 Another Hub uses the same PostgreSQL database, and its claim on it is still
-valid. One Hub uses a database at a time. The operator stops the other Hub,
-or points this one at a database of its own. A Hub that stopped without
-giving up its claim loses it after 30 seconds; start again after that.
+valid. One Hub uses a database at a time. A starting Hub waits up to 35
+seconds for the claim to be given up or to run out, by the database's
+clock; this code means it was still held after that wait. The operator
+stops the other Hub, or points this one at a database of its own. A Hub
+that cannot renew its claim stops its work and exits within 30 seconds, so
+a claim left by a Hub that died runs out on its own: start again once it
+has.
 
 ### `storage.database_moved`
 
@@ -970,11 +974,17 @@ anything was written to PostgreSQL, the operator removes the file.
 
 HTTP none. Fault: operator.
 
-The PostgreSQL server or the Hub's role is not one the Hub uses, and the
-message names why: a server older than version 15, a role that is a
-superuser, a `search_path` whose first schema is not `database.schema`, a
-schema the role does not own, or a connection whose TLS settings are
-refused. The operator changes the server or the role as the message says.
+The PostgreSQL server, the Hub's role or the Hub's environment is not one
+the Hub uses, and the message names why: a server older than version 15; a
+role that is a superuser; a connection whose schemas in use
+(`current_schemas(false)`) are not exactly `database.schema`; a schema the
+role does not own; a connection whose TLS settings are refused; or one of
+the variables `PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
+`PGPASSFILE`, `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`,
+`PGSSLKEY`, `PGAPPNAME` or `PGOPTIONS` set in the Hub's environment, named
+without its value. The operator changes the server, the role or the
+environment as the message says: the Hub takes its connection only from
+the `[database]` table and the password file.
 
 ## Integrations and Git sources
 

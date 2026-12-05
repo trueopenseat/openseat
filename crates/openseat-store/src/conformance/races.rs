@@ -230,10 +230,14 @@ pub async fn saml_sign_ins_from_many_networks_stay_within_every_cap<S: Store + C
             by_prefix.values().all(|n| *n <= 3),
             "round {round}: a prefix has more than its share waiting: {by_prefix:?}"
         );
-        assert!(
-            (1..=5).contains(&waiting.len()),
-            "round {round}: {} wait in all",
-            waiting.len()
+        // Each start makes room for itself, and the room it makes is
+        // never more than one: the oldest of its network is of its prefix
+        // too, so after that eviction neither the prefix nor the total is
+        // at its cap. So the total climbs to the cap and stays there.
+        assert_eq!(
+            waiting.len(),
+            5,
+            "round {round}: the sign-ins waiting in all are the cap"
         );
     }
 }
@@ -665,5 +669,550 @@ pub async fn a_grant_and_a_detach_or_a_disconnect_at_once<S: Store + Clone + 'st
             "round {round}: a grant outlived its {}",
             if detach { "attachment" } else { "connection" }
         );
+    }
+}
+
+// The races below run within the shorter time of `Rounds::short`.
+
+/// Two answers of a race in which one writer must win: the removal, and
+/// an insert that refers to what it removes, which may be refused.
+fn refused_for_a_parent<T: std::fmt::Debug>(
+    round: usize,
+    what: &str,
+    answer: &Result<T, StoreError>,
+) {
+    assert!(
+        matches!(
+            answer,
+            Ok(_) | Err(StoreError::InUse | StoreError::NotFound)
+        ),
+        "round {round}: {what}: {answer:?}"
+    );
+}
+
+/// Round after round, an account is deleted while a token is made for it,
+/// and a group while a member is added to it. The delete always succeeds,
+/// and nothing that refers to the account or the group is left.
+pub async fn a_delete_and_an_insert_that_refers_to_it<S: Store + Clone + 'static>(store: &S) {
+    use super::{group, token};
+    let member = user("member");
+    store.insert_user(&member).await.unwrap();
+    for round in Rounds::short() {
+        if round % 2 == 0 {
+            let gone = user(&format!("gone-{round}"));
+            store.insert_user(&gone).await.unwrap();
+            let revision = store.user(gone.id).await.unwrap().unwrap().revision;
+            let made = token(&gone, &format!("token-{round}"));
+            let answers = at_once(2, |n| {
+                let store = store.clone();
+                let made = made.clone();
+                async move {
+                    if n == 0 {
+                        store.delete_user(gone.id, revision).await
+                    } else {
+                        store.insert_token(&made).await
+                    }
+                }
+            })
+            .await;
+            answers[0]
+                .as_ref()
+                .unwrap_or_else(|e| panic!("round {round}: the account is not deleted: {e}"));
+            refused_for_a_parent(round, "the token", &answers[1]);
+            assert_eq!(store.user(gone.id).await.unwrap(), None, "round {round}");
+            assert_eq!(
+                store.token(made.id).await.unwrap(),
+                None,
+                "round {round}: a token outlived its account"
+            );
+        } else {
+            let gone = group(&format!("gone-{round}"));
+            store.insert_group(&gone).await.unwrap();
+            let revision = store.group(gone.id).await.unwrap().unwrap().revision;
+            let answers = at_once(2, |n| {
+                let store = store.clone();
+                async move {
+                    if n == 0 {
+                        store.delete_group(gone.id, revision).await
+                    } else {
+                        store.add_group_member(gone.id, member.id, T0).await
+                    }
+                }
+            })
+            .await;
+            answers[0]
+                .as_ref()
+                .unwrap_or_else(|e| panic!("round {round}: the group is not deleted: {e}"));
+            refused_for_a_parent(round, "the member", &answers[1]);
+            assert_eq!(store.group(gone.id).await.unwrap(), None, "round {round}");
+            assert!(
+                !store
+                    .list_groups_of_user(member.id)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|g| g.id == gone.id),
+                "round {round}: a membership outlived its group"
+            );
+        }
+    }
+}
+
+/// The `n`th of four pairs of eight, which do not meet, turned by `round`.
+fn pair<T: Copy>(all: &[T], n: usize, round: usize) -> Vec<T> {
+    let at = (n * 2 + round) % 8;
+    vec![all[at], all[(at + 1) % 8]]
+}
+
+/// Round after round, the members of one group are replaced by several
+/// writers at once, and the groups of one user from one source by several
+/// sign-ins at once. What is stored is exactly what one of them wrote.
+pub async fn replacements_of_members_at_once<S: Store + Clone + 'static>(store: &S) {
+    use super::group;
+    use openseat_types::id::{GroupId, UserId};
+    use std::collections::BTreeSet;
+    let mut people = Vec::new();
+    for n in 0..8 {
+        let u = user(&format!("person-{n}"));
+        store.insert_user(&u).await.unwrap();
+        people.push(u.id);
+    }
+    let team = group("team");
+    store.insert_group(&team).await.unwrap();
+    let mut from_corp = Vec::new();
+    for n in 0..8 {
+        let mut g = group(&format!("corp-{n}"));
+        g.source = "corp".to_owned();
+        store.insert_group(&g).await.unwrap();
+        from_corp.push(g.id);
+    }
+    let signed_in = people[0];
+    for round in Rounds::short() {
+        // Writer `n` writes the pair it is given; the pairs do not meet.
+        let members: Vec<Vec<UserId>> = (0..4).map(|n| pair(&people, n, round)).collect();
+        let groups: Vec<Vec<GroupId>> = (0..4).map(|n| pair(&from_corp, n, round)).collect();
+        let answers = at_once(8, |n| {
+            let store = store.clone();
+            let (members, groups) = (members.clone(), groups.clone());
+            async move {
+                if n < 4 {
+                    store.set_group_members(team.id, &members[n], T0).await
+                } else {
+                    store
+                        .set_groups_of_user_from(signed_in, "corp", &groups[n - 4], T0)
+                        .await
+                }
+            }
+        })
+        .await;
+        for answer in &answers {
+            assert_eq!(answer, &Ok(()), "round {round}");
+        }
+        let stored: BTreeSet<UserId> = store
+            .list_group_members(team.id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|u| u.id)
+            .collect();
+        assert!(
+            members
+                .iter()
+                .any(|m| m.iter().copied().collect::<BTreeSet<_>>() == stored),
+            "round {round}: the members are no one writer's: {stored:?}"
+        );
+        let stored: BTreeSet<GroupId> = store
+            .list_groups_of_user(signed_in)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|g| g.source == "corp")
+            .map(|g| g.id)
+            .collect();
+        assert!(
+            groups
+                .iter()
+                .any(|g| g.iter().copied().collect::<BTreeSet<_>>() == stored),
+            "round {round}: the groups are no one sign-in's: {stored:?}"
+        );
+    }
+}
+
+/// Round after round, an alias is removed while a content session is
+/// made at it, and a user signs out while a content session is made from
+/// the session. The removal always succeeds, and no content session is
+/// left at an address or of a session that is gone.
+pub async fn a_removal_and_a_content_session_at_once<S: Store + Clone + 'static>(store: &S) {
+    use super::{alias, session};
+    use crate::model::{ContentSession, ContentSessionId, SessionAddress};
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sales = space("sales", &ada);
+    store.insert_space(&sales).await.unwrap();
+    for round in Rounds::short() {
+        let from = session(&ada, &format!("session-{round}"));
+        store.insert_session(&from).await.unwrap();
+        let by_alias = round % 2 == 0;
+        let at = alias(&sales, &format!("alias-{round}"));
+        if by_alias {
+            store.insert_address(&at, 1000).await.unwrap();
+        }
+        let made = ContentSession {
+            id: ContentSessionId::new(),
+            created_at: T0,
+            updated_at: T0,
+            revision: 1,
+            session_id: from.id,
+            at: by_alias.then_some(SessionAddress {
+                space_id: sales.id,
+                address_id: at.id,
+            }),
+            value_hash: format!("content-{round}"),
+            expires_at: T0 + 1000,
+        };
+        let answers = at_once(2, |n| {
+            let store = store.clone();
+            let (made, value) = (made.clone(), at.value.clone());
+            async move {
+                if n == 1 {
+                    store.insert_content_session(&made).await
+                } else if by_alias {
+                    match store.delete_address(sales.id, &value, T0).await {
+                        Ok(Some(_)) => Ok(()),
+                        Ok(None) => panic!("round {round}: the alias is not found"),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    store
+                        .delete_sessions_of_user(ada.id, None)
+                        .await
+                        .map(|_| ())
+                }
+            }
+        })
+        .await;
+        answers[0]
+            .as_ref()
+            .unwrap_or_else(|e| panic!("round {round}: the removal failed: {e}"));
+        refused_for_a_parent(round, "the content session", &answers[1]);
+        assert_eq!(
+            store.content_session(made.id).await.unwrap(),
+            None,
+            "round {round}: a content session outlived its {}",
+            if by_alias { "address" } else { "session" }
+        );
+    }
+}
+
+/// Round after round, a space's old runs are pruned while a retry of the
+/// oldest is stored. The pruning always succeeds, and a retry stored
+/// refers to no run that is gone.
+pub async fn a_pruning_and_a_retry_at_once<S: Store + Clone + 'static>(store: &S) {
+    let (ada, report) = job_space(store).await;
+    let files = bundle(&report, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    let mut made = version(&files);
+    made.plan = job_plan();
+    let made = store.insert_version(&made).await.unwrap();
+    for round in Rounds::short() {
+        let at = T0 + 1 + round as i64;
+        let mut finished = Vec::new();
+        for _ in 0..2 {
+            let mut ran = run(&made, &ada);
+            ran.created_at = at;
+            store.insert_run(&ran).await.unwrap();
+            ran.state = RunState::Failed;
+            ran.started_at = Some(at);
+            ran.finished_at = Some(at);
+            finished.push(store.update_run(&ran, RunState::Queued).await.unwrap());
+        }
+        let mut retry = run(&made, &ada);
+        retry.retry_of = Some(finished[0].id);
+        retry.attempt = 2;
+        retry.created_at = at;
+        let answers = at_once(2, |n| {
+            let store = store.clone();
+            let retry = retry.clone();
+            async move {
+                if n == 0 {
+                    store.prune_runs(report.id, 1, at).await.map(|_| ())
+                } else {
+                    store.insert_run(&retry).await
+                }
+            }
+        })
+        .await;
+        answers[0]
+            .as_ref()
+            .unwrap_or_else(|e| panic!("round {round}: the pruning failed: {e}"));
+        refused_for_a_parent(round, "the retry", &answers[1]);
+        if let Some(stored) = store.run(retry.id).await.unwrap()
+            && let Some(of) = stored.retry_of
+        {
+            assert!(
+                store.run(of).await.unwrap().is_some(),
+                "round {round}: a retry refers to a run that is gone"
+            );
+        }
+        // The next round starts from no queued retry.
+        if answers[1].is_ok() {
+            let mut over = store.run(retry.id).await.unwrap().unwrap();
+            over.state = RunState::Failed;
+            over.finished_at = Some(at);
+            store.update_run(&over, RunState::Queued).await.unwrap();
+        }
+    }
+}
+
+/// Round after round, a space is deleted while a deployment to it starts.
+/// The delete always succeeds, and no deployment is left of a space that
+/// is gone.
+pub async fn a_delete_and_a_deployment_at_once<S: Store + Clone + 'static>(store: &S) {
+    let owner = user("owner");
+    store.insert_user(&owner).await.unwrap();
+    for round in Rounds::short() {
+        let gone = space(&format!("gone-{round}"), &owner);
+        store.insert_space(&gone).await.unwrap();
+        let files = bundle(&gone, "sha256:aaaa");
+        store.insert_bundle(&files).await.unwrap();
+        let revision = store.space(gone.id).await.unwrap().unwrap().revision;
+        let started = deployment(&files, &owner);
+        let answers = at_once(2, |n| {
+            let store = store.clone();
+            let started = started.clone();
+            async move {
+                if n == 0 {
+                    store.delete_space_cascade(gone.id, revision).await
+                } else {
+                    store.lock_space(&started).await
+                }
+            }
+        })
+        .await;
+        answers[0]
+            .as_ref()
+            .unwrap_or_else(|e| panic!("round {round}: the space is not deleted: {e}"));
+        refused_for_a_parent(round, "the deployment", &answers[1]);
+        assert_eq!(store.space(gone.id).await.unwrap(), None, "round {round}");
+        assert_eq!(
+            store.deployment(started.id).await.unwrap(),
+            None,
+            "round {round}: a deployment outlived its space"
+        );
+    }
+}
+
+/// Round after round, several writers store a space's mail settings from
+/// the same revision. Exactly one wins, and its settings are stored.
+pub async fn mail_settings_written_at_once<S: Store + Clone + 'static>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sales = space("sales", &ada);
+    store.insert_space(&sales).await.unwrap();
+    let mut read = 0;
+    for round in Rounds::short() {
+        let answers = at_once(4, |n| {
+            let store = store.clone();
+            let mine = super::mail::settings(
+                sales.id,
+                ada.id,
+                &[&format!("w{n}-{round}@example.com")],
+                &["owner"],
+            );
+            async move { store.put_mail_settings(&mine, read).await }
+        })
+        .await;
+        let mut won = Vec::new();
+        for answer in answers {
+            match answer {
+                Ok(Some(row)) => won.push(row),
+                Err(StoreError::Conflict) => {}
+                other => panic!("round {round}: neither stored nor refused: {other:?}"),
+            }
+        }
+        assert_eq!(won.len(), 1, "round {round}: exactly one writer wins");
+        assert_eq!(
+            store.mail_settings(sales.id).await.unwrap().as_ref(),
+            Some(&won[0]),
+            "round {round}"
+        );
+        read = won[0].revision;
+    }
+}
+
+/// Round after round, output of the active version is published while
+/// another version is made active. The space never serves output of a
+/// version that is not its active one.
+pub async fn an_activation_and_a_publication_at_once<S: Store + Clone + 'static>(store: &S) {
+    let (ada, report) = job_space(store).await;
+    let files = bundle(&report, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    let mut first = version(&files);
+    first.plan = job_plan();
+    let first = store.insert_version(&first).await.unwrap();
+    let mut active = store.space(report.id).await.unwrap().unwrap();
+    active.active_version_id = Some(first.id);
+    store.activate_job_version(&active, None).await.unwrap();
+    for round in Rounds::short() {
+        let at = T0 + 1 + round as i64;
+        let current = store.space(report.id).await.unwrap().unwrap();
+        let serving = current.active_version_id.expect("an active version");
+        let serving = store.version(serving).await.unwrap().unwrap();
+        let mut ended = run(&serving, &ada);
+        ended.created_at = at;
+        store.insert_run(&ended).await.unwrap();
+        ended.state = RunState::Succeeded;
+        ended.started_at = Some(at);
+        ended.finished_at = Some(at);
+        let ended = store.update_run(&ended, RunState::Queued).await.unwrap();
+        let made = output(&ended);
+        store.insert_output(&made).await.unwrap();
+        let mut next = version(&files);
+        next.plan = job_plan();
+        let next = store.insert_version(&next).await.unwrap();
+        let mut activated = current.clone();
+        activated.active_version_id = Some(next.id);
+        activated.updated_at = at;
+        let answers = at_once(2, |n| {
+            let store = store.clone();
+            let activated = activated.clone();
+            async move {
+                if n == 0 {
+                    store.publish_output(made.id, at).await.map(|_| ())
+                } else {
+                    store
+                        .activate_job_version(&activated, None)
+                        .await
+                        .map(|_| ())
+                }
+            }
+        })
+        .await;
+        answers[0]
+            .as_ref()
+            .unwrap_or_else(|e| panic!("round {round}: the publication failed: {e}"));
+        assert!(
+            matches!(answers[1], Ok(()) | Err(StoreError::Conflict)),
+            "round {round}: {:?}",
+            answers[1]
+        );
+        let stored = store.space(report.id).await.unwrap().unwrap();
+        if let Some(now) = store.current_output(report.id, "").await.unwrap() {
+            assert_eq!(
+                Some(now.version_id),
+                stored.active_version_id,
+                "round {round}: the space serves output of a version that is not active"
+            );
+        }
+    }
+}
+
+/// Round after round, several rebuilds are started at once. Exactly one
+/// is stored, and it is the one running.
+pub async fn one_rebuild_of_many_started_at_once<S: Store + Clone + 'static>(store: &S) {
+    use super::backends::{rebuild, rebuild_space};
+    use openseat_types::api::rebuilds::RebuildState;
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sales = space("sales", &ada);
+    store.insert_space(&sales).await.unwrap();
+    for round in Rounds::short() {
+        let rows: Vec<_> = (0..8).map(|_| rebuild(&ada)).collect();
+        let answers = at_once(8, |n| {
+            let store = store.clone();
+            let row = rows[n].clone();
+            let spaces = vec![rebuild_space(&row, sales.id, 0)];
+            async move { store.insert_rebuild(&row, &spaces).await }
+        })
+        .await;
+        let started: Vec<_> = rows
+            .iter()
+            .zip(&answers)
+            .filter_map(|(row, answer)| match answer {
+                Ok(true) => Some(row.id),
+                Ok(false) => None,
+                Err(e) => panic!("round {round}: neither stored nor refused: {e}"),
+            })
+            .collect();
+        assert_eq!(started.len(), 1, "round {round}: exactly one rebuild runs");
+        let (running, _) = store.running_rebuild().await.unwrap().unwrap();
+        assert_eq!(running.id, started[0], "round {round}");
+        for row in &rows {
+            if row.id != started[0] {
+                assert_eq!(store.rebuild(row.id).await.unwrap(), None, "round {round}");
+            }
+        }
+        store
+            .finish_rebuild(started[0], RebuildState::Finished, T0 + 1)
+            .await
+            .unwrap();
+    }
+}
+
+/// Round after round, several callers record a space's backend at once,
+/// each its own name, and several record the configured backends at
+/// once, each with a kind of its own for one name. One name, and one
+/// kind, is recorded; every caller is told which.
+pub async fn backends_recorded_at_once<S: Store + Clone + 'static>(store: &S) {
+    use crate::model::KindClash;
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    for round in Rounds::short() {
+        let fresh = space(&format!("fresh-{round}"), &ada);
+        store.insert_space(&fresh).await.unwrap();
+        let recorded = at_once(4, |n| {
+            let store = store.clone();
+            async move {
+                store
+                    .record_space_backend(fresh.id, &format!("b{n}"))
+                    .await
+                    .unwrap()
+            }
+        })
+        .await;
+        assert!(
+            recorded.iter().all(|r| r == &recorded[0]),
+            "round {round}: callers were told of different backends: {recorded:?}"
+        );
+        assert_eq!(
+            store.space_backend(fresh.id).await.unwrap().as_ref(),
+            Some(&recorded[0]),
+            "round {round}"
+        );
+
+        let name = format!("r{round}");
+        let kind = |n: usize| {
+            if n.is_multiple_of(2) {
+                "local"
+            } else {
+                "testing"
+            }
+        };
+        let clashes = at_once(4, |n| {
+            let store = store.clone();
+            let configured = vec![(name.clone(), kind(n).to_owned())];
+            async move { store.sync_backends(&configured, T0).await.unwrap() }
+        })
+        .await;
+        let rows: Vec<_> = store
+            .backends()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|b| b.name == name)
+            .collect();
+        assert_eq!(rows.len(), 1, "round {round}: one row for the name");
+        for (n, clash) in clashes.iter().enumerate() {
+            let expected = if kind(n) == rows[0].kind {
+                vec![]
+            } else {
+                vec![KindClash {
+                    name: name.clone(),
+                    recorded: rows[0].kind.clone(),
+                    configured: kind(n).to_owned(),
+                }]
+            };
+            assert_eq!(clash, &expected, "round {round}: caller {n}");
+        }
     }
 }

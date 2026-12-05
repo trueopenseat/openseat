@@ -13,7 +13,12 @@ use openseat_types::id::{SpaceId, UserId};
 
 const HOUR: i64 = 3_600_000;
 
-fn settings(space: SpaceId, by: UserId, success: &[&str], failure: &[&str]) -> SpaceMail {
+pub(crate) fn settings(
+    space: SpaceId,
+    by: UserId,
+    success: &[&str],
+    failure: &[&str],
+) -> SpaceMail {
     SpaceMail {
         space_id: space,
         variant: String::new(),

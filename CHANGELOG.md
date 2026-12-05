@@ -2342,12 +2342,14 @@ their harness, scripts and CI only; the Hub is unchanged.
   - Names are listed in the order of their bytes (`B Z _x a b é`, with
     `e` and a combining accent before `é`) and are equal only when their
     bytes are.
-  - A text that holds U+0000, and a text of 8 KiB in an indexed column
-    (a user's or a group's name, an identity's subject, an external name,
-    a SAML assertion's id), is either kept or refused with the new
-    `StoreError::Invalid` and nothing written. The implementation says
-    which, in `conformance::Expectations`, and the suite holds it to
-    that. SQLite keeps both, as before.
+  - A text that holds U+0000, and a text above the cap of 1024 bytes in
+    an indexed column that outside input fills, is either kept or refused
+    with the new `StoreError::Invalid` and nothing written. The
+    implementation says which, in `conformance::Expectations`, and the
+    suite holds it to that. SQLite keeps both, as before. The long texts
+    do not compress, so that a database that compresses an index entry
+    before it measures it cannot pass by that; a text at the cap is kept
+    by every store.
   - Races, round after round, up to 200 rounds or 1.5 seconds each: the
     Hub's own hourly mail count and a space's; sign-in attempts counted
     for one name and for the Hub in one step; a space's foreign bundles
@@ -2357,6 +2359,15 @@ their harness, scripts and CI only; the Hub is unchanged.
     change of settings; output published while it is deleted; a variant
     purged while it comes back; following against an `owner`
     attachment; a grant against a detach or a disconnect.
+  - Shorter races, up to 0.5 seconds each and at least 50 rounds: a
+    delete of an account or a group against an insert that refers to it;
+    the members of one group, and the groups of one user from one source,
+    replaced by several writers; an alias removed, and a sign-out, against
+    a content session made there; old runs pruned against a retry of one;
+    a space deleted against a deployment's start; mail settings written
+    from one revision; an activation against a publication; rebuilds
+    started at once; a space's backend, and the configured backends,
+    recorded at once.
   - Two methods that read, decide and write without a guard, kept in the
     SQLite test file, fail the mail count and the foreign bundle races.
 - A race of a version made active while it is deleted, and a case that
@@ -2364,10 +2375,14 @@ their harness, scripts and CI only; the Hub is unchanged.
   for every store.
 - A case that changes a space's settings and then activates a version
   with the space read before: it is refused and writes nothing.
-- A description of a schema (tables, columns, indexes with their
-  conditions, uniqueness rules, references with their actions, CHECK
-  constraints) and a comparison of two, with `SqliteStore::schema`
-  reading SQLite's.
+- A description of a schema (tables, columns with their defaults,
+  indexes with their conditions, uniqueness rules, references with their
+  actions, CHECK constraints) and a comparison of two, with
+  `SqliteStore::schema` reading SQLite's. Conditions and defaults are
+  compared in a normal form, so that two databases' spellings of one rule
+  are equal and two rules are not. A flag is a kind of its own: on SQLite
+  the columns of `model::FLAG_COLUMNS`, whose rule that they hold 0 or 1
+  belongs to that kind.
 - `StoreError::Invalid` answers `400` `request.invalid`. No SQLite method
   returns it.
 - New error codes, given by nothing yet: `storage.database_in_use`,
@@ -2382,8 +2397,26 @@ their harness, scripts and CI only; the Hub is unchanged.
   active version now checks it in the same transaction. A deployment
   then ends with `deploy.interrupted` and asks to deploy again; a
   rollback answers `request.not_found`.
-- An activation with a stale space now checks how many rows it changed
-  and writes nothing when the space has moved on.
+- A space is no longer inserted with an active version: no version of
+  it can exist yet, so the store refuses one with `NotFound`.
+
+#### Changed after the review
+
+- An activation checks how many rows its compare-and-set changed, and
+  when none did it is refused as a conflict and writes nothing. This is a
+  guard for a store with several writers. On SQLite, with one writer, the
+  revision read earlier in the same transaction already refuses a stale
+  space, so no installation met it; a test with a trigger that makes the
+  update change no row shows the guard alone.
+- The CHECK reader of the SQLite schema skips SQL comments: an apostrophe
+  in one no longer opens a quote.
+- Every race gives up after 60 seconds with a failure, so that a store
+  that deadlocks fails instead of waiting for ever. The SAML race holds
+  the total of waiting sign-ins to the cap exactly.
+- The entries of `storage.database_in_use` and
+  `storage.database_unsupported` in `docs/troubleshooting.md` follow the
+  plan: the wait of a starting Hub, the schemas in use, and the `PG*`
+  variables.
 
 ### Stage 4, piece 4.1-A: the interface of several backends
 
