@@ -1606,7 +1606,10 @@ pub trait VariantRepo: Send + Sync {
     /// record. A variant with output or mail settings, not in the
     /// settings and with no record, which a Hub before the seven days
     /// left, is recorded as gone at `now`. Returns what was deleted; the
-    /// files of the outputs are the caller's to remove.
+    /// files of the outputs are the caller's to remove. A store that
+    /// purges one space at a time returns what it purged even when a
+    /// later space fails, and gives the error only when nothing was
+    /// purged; the space that failed is purged at a later call.
     fn purge_gone_variants(
         &self,
         now: Millis,

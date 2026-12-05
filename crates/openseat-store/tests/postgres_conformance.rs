@@ -37,7 +37,7 @@ use openseat_store::postgres::tx::ADVISORY_LOCK;
 use openseat_store::postgres::{Fault, Password, PgSettings, PgStore, Point, TlsMode, UNIQUE_KEYS};
 use openseat_store::repo::{
     EnvironmentRepo, EventRepo, GroupRepo, HostAccountRepo, LeaseRepo, ProviderRepo, SamlRepo,
-    SessionRepo, StoreError, TokenRepo, UserRepo,
+    SessionRepo, SpaceRepo, StoreError, TokenRepo, UserRepo, VariantRepo,
 };
 use openseat_store::sqlite::SqliteStore;
 use openseat_types::api::tokens::TokenForm;
@@ -490,6 +490,75 @@ cases! {
     races_one_rebuild_of_many_started_at_once =>
         conformance::races::one_rebuild_of_many_started_at_once,
     races_backends_recorded_at_once => conformance::races::backends_recorded_at_once,
+}
+
+/// A trigger that refuses to delete the record of a gone variant of the
+/// spaces listed in `fail_spaces`: a space whose purge fails.
+const FAIL_SPACES: &str = "CREATE TABLE fail_spaces (space_id text PRIMARY KEY);
+    CREATE FUNCTION fail_purge() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+    BEGIN
+        IF EXISTS (SELECT 1 FROM fail_spaces WHERE space_id = OLD.space_id) THEN
+            RAISE EXCEPTION 'refused by the test';
+        END IF;
+        RETURN OLD;
+    END $$;
+    CREATE TRIGGER fail_purge BEFORE DELETE ON variants_gone
+        FOR EACH ROW EXECUTE FUNCTION fail_purge();";
+
+/// B2-1 of the review of 5.1-B2: the purge commits space by space; a
+/// space that fails after another was purged does not lose what that one
+/// purged, whose files the caller must still remove.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_purge_returns_what_it_purged_when_a_later_space_fails() {
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let ada = conformance::user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let first = conformance::space("first", &ada);
+    store.insert_space(&first).await.unwrap();
+    let later = conformance::space("later", &ada);
+    store.insert_space(&later).await.unwrap();
+    assert!(first.id.to_string() < later.id.to_string());
+    let mut admin = case.admin().await;
+    sqlx::raw_sql(FAIL_SPACES)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    for space in [first.id, later.id] {
+        sqlx::query(
+            "INSERT INTO variants_gone (space_id, variant, params, gone_at)
+             VALUES ($1, 'east', '{}', 0)",
+        )
+        .bind(space.to_string())
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    }
+    sqlx::query("INSERT INTO fail_spaces (space_id) VALUES ($1)")
+        .bind(later.id.to_string())
+        .execute(&mut admin)
+        .await
+        .unwrap();
+
+    let due = NOW + openseat_store::model::VARIANT_KEPT_MS;
+    let purged = store.purge_gone_variants(due).await.unwrap();
+    let spaces: Vec<_> = purged
+        .iter()
+        .map(|p| (p.space_id, p.variant.as_str()))
+        .collect();
+    assert_eq!(spaces, [(first.id, "east")]);
+
+    // The space that failed is purged at the next call.
+    sqlx::query("DELETE FROM fail_spaces")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let purged = store.purge_gone_variants(due).await.unwrap();
+    let spaces: Vec<_> = purged
+        .iter()
+        .map(|p| (p.space_id, p.variant.as_str()))
+        .collect();
+    assert_eq!(spaces, [(later.id, "east")]);
 }
 
 /// What `check` reads for the safeguards, through `HubStore` (5.1-C2).
