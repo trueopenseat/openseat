@@ -680,7 +680,15 @@ whatever socket it is given.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `allow_unprotected` | true or false | `false` | For a test on this machine only. A Hub with an unprotected backend (see [`safeguards.backend_unprotected`](troubleshooting.md#safeguardsbackend_unprotected)) withholds external tokens and refuses to store secrets, integrations and connections; this key lifts that, so that every publisher gets every external token. It is accepted only with a loopback `server.listen` and `server.hub_host = "localhost"` or another loopback name. Read and checked; what it lifts comes with a later part of stage 4. |
+| `allow_unprotected` | true or false | `false` | For a test on this machine only. A Hub with an unprotected backend (see [`safeguards.backend_unprotected`](troubleshooting.md#safeguardsbackend_unprotected)) withholds external tokens and refuses to store secrets, integrations and connections; this key lifts that, so that every publisher gets every external token. It is accepted only with a loopback `server.listen` and `server.hub_host = "localhost"` or another loopback name. It also lifts the refusal to start over stored secrets, integrations and connections and over credential files. Every start logs a warning while it is set. |
+
+A backend is *unprotected* when its probe or its declarations establish,
+for instances or for builds, `distinct_identity` missing or partial, or
+`fs_isolation` missing. What `require` says plays no part, and a
+protection still pending (a `systemd` host not probed yet) makes nothing
+unprotected. The `process` backend is always unprotected. With
+`allow_unprotected` set, every publisher gets every external token: any
+content can read the database and reach every unit's Hub socket.
 
 ## Environment variables of the Hub process
 
