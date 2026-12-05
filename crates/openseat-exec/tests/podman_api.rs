@@ -72,8 +72,9 @@ const ANSWERS: [&str; 18] = [
 
 /// The fixtures that were recorded from a real Podman 4.9.3 by
 /// `tests/research/record-podman-fixtures.sh`, on x86_64, all in one run
-/// with the body of 4.3-C's second review (`oom_score_adj`, `r_limits`).
-/// The manifest says the same, file by file.
+/// with the body of 4.3-C's second review (`oom_score_adj`, `r_limits`);
+/// the last two are a maintenance container's create and inspect, made
+/// from `maint-body.json`. The manifest says the same, file by file.
 const RECORDED: &[&str] = &[
     "ping",
     "info",
@@ -93,6 +94,8 @@ const RECORDED: &[&str] = &[
     "create-absent-image",
     "create-network",
     "inspect-network",
+    "create-maint",
+    "inspect-maint",
 ];
 
 fn is_recorded(name: &str) -> bool {

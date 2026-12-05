@@ -17,12 +17,12 @@
       "Content-Type": "application/json",
       "Libpod-Api-Version": "4.9.3",
       "Server": "Libpod/4.9.3 (linux)",
-      "X-Reference-Id": "0xc000376050",
+      "X-Reference-Id": "0xc000292238",
       "Transfer-Encoding": "chunked"
     },
     "body": {
-      "Id": "9f1b470fe49bd4b100cf0226b97a0513d24e39c7c4c3683972a8eb103cdb59ee",
-      "Created": "2026-12-05T15:35:54.951409618Z",
+      "Id": "9a9243e70d4d7ca9b797304a059698d79c3f2483de0f0a7678a1a485899ee5ba",
+      "Created": "2026-12-05T17:12:11.384497499Z",
       "Path": "/usr/lib/openseat/shim",
       "Args": [
         "exec",
@@ -45,18 +45,18 @@
         "Restarting": false,
         "OOMKilled": false,
         "Dead": false,
-        "Pid": 3708,
-        "ConmonPid": 3706,
+        "Pid": 3467,
+        "ConmonPid": 3465,
         "ExitCode": 0,
         "Error": "",
-        "StartedAt": "2026-12-05T15:35:55.048425838Z",
+        "StartedAt": "2026-12-05T17:12:11.467854408Z",
         "FinishedAt": "0001-01-01T00:00:00Z",
         "Health": {
           "Status": "",
           "FailingStreak": 0,
           "Log": null
         },
-        "CgroupPath": "/user.slice/user-997.slice/user@997.service/user.slice/libpod-9f1b470fe49bd4b100cf0226b97a0513d24e39c7c4c3683972a8eb103cdb59ee.scope",
+        "CgroupPath": "/user.slice/user-997.slice/user@997.service/user.slice/libpod-9a9243e70d4d7ca9b797304a059698d79c3f2483de0f0a7678a1a485899ee5ba.scope",
         "CheckpointedAt": "0001-01-01T00:00:00Z",
         "RestoredAt": "0001-01-01T00:00:00Z"
       },
@@ -65,14 +65,14 @@
       "ImageName": "docker.io/library/alpine:3.20",
       "Rootfs": "",
       "Pod": "",
-      "ResolvConfPath": "/run/user/997/containers/overlay-containers/9f1b470fe49bd4b100cf0226b97a0513d24e39c7c4c3683972a8eb103cdb59ee/userdata/resolv.conf",
-      "HostnamePath": "/run/user/997/containers/overlay-containers/9f1b470fe49bd4b100cf0226b97a0513d24e39c7c4c3683972a8eb103cdb59ee/userdata/hostname",
-      "HostsPath": "/run/user/997/containers/overlay-containers/9f1b470fe49bd4b100cf0226b97a0513d24e39c7c4c3683972a8eb103cdb59ee/userdata/hosts",
-      "StaticDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay-containers/9f1b470fe49bd4b100cf0226b97a0513d24e39c7c4c3683972a8eb103cdb59ee/userdata",
-      "OCIConfigPath": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay-containers/9f1b470fe49bd4b100cf0226b97a0513d24e39c7c4c3683972a8eb103cdb59ee/userdata/config.json",
+      "ResolvConfPath": "/run/user/997/containers/overlay-containers/9a9243e70d4d7ca9b797304a059698d79c3f2483de0f0a7678a1a485899ee5ba/userdata/resolv.conf",
+      "HostnamePath": "/run/user/997/containers/overlay-containers/9a9243e70d4d7ca9b797304a059698d79c3f2483de0f0a7678a1a485899ee5ba/userdata/hostname",
+      "HostsPath": "/run/user/997/containers/overlay-containers/9a9243e70d4d7ca9b797304a059698d79c3f2483de0f0a7678a1a485899ee5ba/userdata/hosts",
+      "StaticDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay-containers/9a9243e70d4d7ca9b797304a059698d79c3f2483de0f0a7678a1a485899ee5ba/userdata",
+      "OCIConfigPath": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay-containers/9a9243e70d4d7ca9b797304a059698d79c3f2483de0f0a7678a1a485899ee5ba/userdata/config.json",
       "OCIRuntime": "crun",
-      "ConmonPidFile": "/run/user/997/containers/overlay-containers/9f1b470fe49bd4b100cf0226b97a0513d24e39c7c4c3683972a8eb103cdb59ee/userdata/conmon.pid",
-      "PidFile": "/run/user/997/containers/overlay-containers/9f1b470fe49bd4b100cf0226b97a0513d24e39c7c4c3683972a8eb103cdb59ee/userdata/pidfile",
+      "ConmonPidFile": "/run/user/997/containers/overlay-containers/9a9243e70d4d7ca9b797304a059698d79c3f2483de0f0a7678a1a485899ee5ba/userdata/conmon.pid",
+      "PidFile": "/run/user/997/containers/overlay-containers/9a9243e70d4d7ca9b797304a059698d79c3f2483de0f0a7678a1a485899ee5ba/userdata/pidfile",
       "Name": "openseat-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
       "RestartCount": 0,
       "Driver": "overlay",
@@ -86,9 +86,9 @@
         "Name": "overlay",
         "Data": {
           "LowerDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/08bc4e534116aa76b16015484b82eac51f9a593416feae9296c8a2d4bb7aa4a2/diff",
-          "MergedDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/901334392f1a8ae1b33cb4e4cabbd19adfc690a1a97e82a025ae1e6bb02663cb/merged",
-          "UpperDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/901334392f1a8ae1b33cb4e4cabbd19adfc690a1a97e82a025ae1e6bb02663cb/diff",
-          "WorkDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/901334392f1a8ae1b33cb4e4cabbd19adfc690a1a97e82a025ae1e6bb02663cb/work"
+          "MergedDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/ea0743e2fe96ef199959f72469bfe25a7cd32b9903e67d595327c41be0c499ba/merged",
+          "UpperDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/ea0743e2fe96ef199959f72469bfe25a7cd32b9903e67d595327c41be0c499ba/diff",
+          "WorkDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/ea0743e2fe96ef199959f72469bfe25a7cd32b9903e67d595327c41be0c499ba/work"
         }
       },
       "Mounts": [
@@ -207,7 +207,7 @@
         "LinkLocalIPv6Address": "",
         "LinkLocalIPv6PrefixLen": 0,
         "Ports": {},
-        "SandboxKey": "/run/user/997/netns/netns-e3615bf1-e6af-aa83-79cd-977d5d2a917a"
+        "SandboxKey": "/run/user/997/netns/netns-32696400-e643-7a3d-1094-7d9ef59ac589"
       },
       "Namespace": "",
       "IsInfra": false,
@@ -215,7 +215,7 @@
       "KubeExitCodePropagation": "invalid",
       "lockNumber": 0,
       "Config": {
-        "Hostname": "9f1b470fe49b",
+        "Hostname": "9a9243e70d4d",
         "Domainname": "",
         "User": "10001:10001",
         "AttachStdin": false,
@@ -228,7 +228,7 @@
           "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
           "LANG=C.UTF-8",
           "HOME=/var/lib/openseat-podman/data/bundles/7c9e6679-7425-40de-944b-e07fc1f90ae7/9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
-          "HOSTNAME=9f1b470fe49b"
+          "HOSTNAME=9a9243e70d4d"
         ],
         "Cmd": [
           "exec",

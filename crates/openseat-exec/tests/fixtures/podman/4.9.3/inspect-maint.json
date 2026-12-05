@@ -1,0 +1,326 @@
+{
+  "source": "recorded",
+  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
+  "call": "inspect",
+  "args": {
+    "id": "openseat-maint-0123456789abcdef0123456789abcdef"
+  },
+  "request": {
+    "method": "GET",
+    "target": "/v4.0.0/libpod/containers/openseat-maint-0123456789abcdef0123456789abcdef/json",
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Api-Version": "1.41",
+      "Content-Type": "application/json",
+      "Libpod-Api-Version": "4.9.3",
+      "Server": "Libpod/4.9.3 (linux)",
+      "X-Reference-Id": "0xc0005af268",
+      "Transfer-Encoding": "chunked"
+    },
+    "body": {
+      "Id": "c0d1d786a619ccebed78335bc0ea585dd1c9b8fc9e73d1c55be9700290719a44",
+      "Created": "2026-12-05T17:12:25.094032721Z",
+      "Path": "/usr/lib/openseat/shim",
+      "Args": [
+        "maint",
+        "mkdir",
+        "/var/lib/openseat-podman/data/spaces/7c9e6679-7425-40de-944b-e07fc1f90ae7",
+        "10001",
+        "10001",
+        "0700"
+      ],
+      "State": {
+        "OciVersion": "1.1.0",
+        "Status": "created",
+        "Running": false,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 0,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "0001-01-01T00:00:00Z",
+        "FinishedAt": "0001-01-01T00:00:00Z",
+        "Health": {
+          "Status": "",
+          "FailingStreak": 0,
+          "Log": null
+        },
+        "CheckpointedAt": "0001-01-01T00:00:00Z",
+        "RestoredAt": "0001-01-01T00:00:00Z"
+      },
+      "Image": "bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731",
+      "ImageDigest": "sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc",
+      "ImageName": "docker.io/library/alpine:3.20",
+      "Rootfs": "",
+      "Pod": "",
+      "ResolvConfPath": "",
+      "HostnamePath": "",
+      "HostsPath": "",
+      "StaticDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay-containers/c0d1d786a619ccebed78335bc0ea585dd1c9b8fc9e73d1c55be9700290719a44/userdata",
+      "OCIRuntime": "crun",
+      "ConmonPidFile": "/run/user/997/containers/overlay-containers/c0d1d786a619ccebed78335bc0ea585dd1c9b8fc9e73d1c55be9700290719a44/userdata/conmon.pid",
+      "PidFile": "/run/user/997/containers/overlay-containers/c0d1d786a619ccebed78335bc0ea585dd1c9b8fc9e73d1c55be9700290719a44/userdata/pidfile",
+      "Name": "openseat-maint-0123456789abcdef0123456789abcdef",
+      "RestartCount": 0,
+      "Driver": "overlay",
+      "MountLabel": "",
+      "ProcessLabel": "",
+      "AppArmorProfile": "",
+      "EffectiveCaps": [
+        "CAP_CHOWN",
+        "CAP_DAC_OVERRIDE",
+        "CAP_FOWNER",
+        "CAP_FSETID"
+      ],
+      "BoundingCaps": [
+        "CAP_CHOWN",
+        "CAP_DAC_OVERRIDE",
+        "CAP_FOWNER",
+        "CAP_FSETID"
+      ],
+      "ExecIDs": [],
+      "GraphDriver": {
+        "Name": "overlay",
+        "Data": {
+          "LowerDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/08bc4e534116aa76b16015484b82eac51f9a593416feae9296c8a2d4bb7aa4a2/diff",
+          "UpperDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/0608a3639789326bbda1e0026aa7f13eb0ffb9614c7638740f37adf775216551/diff",
+          "WorkDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/0608a3639789326bbda1e0026aa7f13eb0ffb9614c7638740f37adf775216551/work"
+        }
+      },
+      "Mounts": [
+        {
+          "Type": "bind",
+          "Source": "/usr/lib/openseat/shim",
+          "Destination": "/usr/lib/openseat/shim",
+          "Driver": "",
+          "Mode": "",
+          "Options": [
+            "nosuid",
+            "nodev",
+            "rbind"
+          ],
+          "RW": false,
+          "Propagation": "rprivate"
+        },
+        {
+          "Type": "bind",
+          "Source": "/var/lib/openseat-podman/data/spaces",
+          "Destination": "/var/lib/openseat-podman/data/spaces",
+          "Driver": "",
+          "Mode": "",
+          "Options": [
+            "nosuid",
+            "nodev",
+            "rbind"
+          ],
+          "RW": true,
+          "Propagation": "rprivate"
+        }
+      ],
+      "Dependencies": [],
+      "NetworkSettings": {
+        "EndpointID": "",
+        "Gateway": "",
+        "IPAddress": "",
+        "IPPrefixLen": 0,
+        "IPv6Gateway": "",
+        "GlobalIPv6Address": "",
+        "GlobalIPv6PrefixLen": 0,
+        "MacAddress": "",
+        "Bridge": "",
+        "SandboxID": "",
+        "HairpinMode": false,
+        "LinkLocalIPv6Address": "",
+        "LinkLocalIPv6PrefixLen": 0,
+        "Ports": {},
+        "SandboxKey": "",
+        "Networks": {
+          "none": {
+            "EndpointID": "",
+            "Gateway": "",
+            "IPAddress": "",
+            "IPPrefixLen": 0,
+            "IPv6Gateway": "",
+            "GlobalIPv6Address": "",
+            "GlobalIPv6PrefixLen": 0,
+            "MacAddress": "",
+            "NetworkID": "none",
+            "DriverOpts": null,
+            "IPAMConfig": null,
+            "Links": null
+          }
+        }
+      },
+      "Namespace": "",
+      "IsInfra": false,
+      "IsService": false,
+      "KubeExitCodePropagation": "invalid",
+      "lockNumber": 0,
+      "Config": {
+        "Hostname": "c0d1d786a619",
+        "Domainname": "",
+        "User": "0:0",
+        "AttachStdin": false,
+        "AttachStdout": false,
+        "AttachStderr": false,
+        "Tty": false,
+        "OpenStdin": false,
+        "StdinOnce": false,
+        "Env": [
+          "LANG=C.UTF-8",
+          "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        ],
+        "Cmd": [
+          "maint",
+          "mkdir",
+          "/var/lib/openseat-podman/data/spaces/7c9e6679-7425-40de-944b-e07fc1f90ae7",
+          "10001",
+          "10001",
+          "0700"
+        ],
+        "Image": "docker.io/library/alpine:3.20",
+        "Volumes": null,
+        "WorkingDir": "/",
+        "Entrypoint": "/usr/lib/openseat/shim",
+        "OnBuild": null,
+        "Labels": {
+          "openseat.hub": "fixture-hub",
+          "openseat.maint": "mkdir",
+          "openseat.role": "maint"
+        },
+        "Annotations": null,
+        "StopSignal": 15,
+        "Healthcheck": {
+          "Test": [
+            "NONE"
+          ]
+        },
+        "HealthcheckOnFailureAction": "none",
+        "Umask": "0077",
+        "Timeout": 0,
+        "StopTimeout": 5,
+        "Passwd": true
+      },
+      "HostConfig": {
+        "Binds": [
+          "/usr/lib/openseat/shim:/usr/lib/openseat/shim:ro,nosuid,nodev,rprivate,rbind",
+          "/var/lib/openseat-podman/data/spaces:/var/lib/openseat-podman/data/spaces:rw,nosuid,nodev,rprivate,rbind"
+        ],
+        "CgroupManager": "systemd",
+        "CgroupMode": "private",
+        "ContainerIDFile": "",
+        "LogConfig": {
+          "Type": "none",
+          "Config": null,
+          "Path": "",
+          "Tag": "",
+          "Size": "0B"
+        },
+        "NetworkMode": "none",
+        "PortBindings": {},
+        "RestartPolicy": {
+          "Name": "no",
+          "MaximumRetryCount": 0
+        },
+        "AutoRemove": false,
+        "VolumeDriver": "",
+        "VolumesFrom": null,
+        "CapAdd": [],
+        "CapDrop": [
+          "CAP_KILL",
+          "CAP_NET_BIND_SERVICE",
+          "CAP_SETFCAP",
+          "CAP_SETGID",
+          "CAP_SETPCAP",
+          "CAP_SETUID",
+          "CAP_SYS_CHROOT"
+        ],
+        "Dns": [],
+        "DnsOptions": [],
+        "DnsSearch": [
+          "."
+        ],
+        "ExtraHosts": [],
+        "GroupAdd": [],
+        "IpcMode": "shareable",
+        "Cgroup": "",
+        "Cgroups": "default",
+        "Links": null,
+        "OomScoreAdj": 500,
+        "PidMode": "private",
+        "Privileged": false,
+        "PublishAllPorts": false,
+        "ReadonlyRootfs": true,
+        "SecurityOpt": [
+          "no-new-privileges"
+        ],
+        "Tmpfs": {
+          "/run/openseat-ctr": "ro,nosuid,nodev,noexec,mode=0755,size=65536,rprivate",
+          "/tmp": "rw,nosuid,nodev,size=1048576,rprivate,tmpcopyup",
+          "/var/lib/openseat-podman": "ro,nosuid,nodev,noexec,mode=0755,size=65536,rprivate"
+        },
+        "UTSMode": "private",
+        "UsernsMode": "",
+        "ShmSize": 65536000,
+        "Runtime": "oci",
+        "ConsoleSize": [
+          0,
+          0
+        ],
+        "Isolation": "",
+        "CpuShares": 0,
+        "Memory": 268435456,
+        "NanoCpus": 1000000000,
+        "CgroupParent": "user.slice",
+        "BlkioWeight": 0,
+        "BlkioWeightDevice": null,
+        "BlkioDeviceReadBps": null,
+        "BlkioDeviceWriteBps": null,
+        "BlkioDeviceReadIOps": null,
+        "BlkioDeviceWriteIOps": null,
+        "CpuPeriod": 100000,
+        "CpuQuota": 100000,
+        "CpuRealtimePeriod": 0,
+        "CpuRealtimeRuntime": 0,
+        "CpusetCpus": "",
+        "CpusetMems": "",
+        "Devices": [],
+        "DiskQuota": 0,
+        "KernelMemory": 0,
+        "MemoryReservation": 0,
+        "MemorySwap": 268435456,
+        "MemorySwappiness": -1,
+        "OomKillDisable": false,
+        "PidsLimit": 16,
+        "Ulimits": [
+          {
+            "Name": "RLIMIT_NOFILE",
+            "Soft": 65536,
+            "Hard": 65536
+          },
+          {
+            "Name": "RLIMIT_NPROC",
+            "Soft": 58121,
+            "Hard": 58121
+          }
+        ],
+        "CpuCount": 0,
+        "CpuPercent": 0,
+        "IOMaximumIOps": 0,
+        "IOMaximumBandwidth": 0,
+        "CgroupConf": null
+      }
+    }
+  },
+  "observed": {
+    "service_limits": {
+      "open_files": 65536,
+      "processes": 58121
+    }
+  }
+}
