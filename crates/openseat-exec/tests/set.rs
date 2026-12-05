@@ -1334,42 +1334,81 @@ async fn a_run_found_stopped_after_its_start_is_removed_or_left_to_the_caller() 
     }
 }
 
-/// [4.1-B] C59: a build holds its backend's gate as a start does. A stop
-/// of the backend waits for a build under way, and a build after it is
+/// Writes `state` for `name` through `change_state`, as an administrator's
+/// change does, and answers how long it took. A change that waits more
+/// than two seconds fails the test.
+async fn change(
+    set: &Backends,
+    records: &MemoryRecords,
+    name: &str,
+    state: BackendState,
+) -> Duration {
+    let began = std::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        set.change_state(name, async {
+            records.set_state(name, state);
+            Ok(())
+        }),
+    )
+    .await
+    .expect("the change of state waits for nothing")
+    .unwrap();
+    began.elapsed()
+}
+
+/// A prepare of `space`'s environment, held by the fake until released.
+fn held_build(
+    set: &Arc<Backends>,
+    space: SpaceId,
+) -> tokio::task::JoinHandle<Result<openseat_exec::EnvironmentRef, Error>> {
+    let set = Arc::clone(set);
+    tokio::spawn(async move { set.prepare(env_spec(space), LogSink::discard()).await })
+}
+
+/// Waits until a held build has passed its check and is building.
+async fn building(fake: &FakeBackend) {
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Prepare { .. })),
+        "the build is held"
+    );
+}
+
+/// [4.1-B] C3 of the review of the fixes: a stop of a backend does not
+/// wait for a build under way there. It returns at once, the build ends
+/// as refused with `Stopped`, having made nothing, and later builds are
 /// refused.
 #[tokio::test]
-async fn a_stop_of_a_backend_waits_for_the_build_under_way() {
+async fn a_stop_of_a_backend_cancels_the_build_under_way_and_does_not_wait_for_it() {
     let two = Two::new();
     let set = Arc::new(two.set());
     let (space, _) = two.space_on("b");
     two.b.hold_prepares(true);
-    let building = {
-        let set = Arc::clone(&set);
-        tokio::spawn(async move { set.prepare(env_spec(space), LogSink::discard()).await })
-    };
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stopping = {
-        let set = Arc::clone(&set);
-        let records = two.records.clone();
-        let written = Arc::clone(&written);
-        tokio::spawn(async move {
-            set.change_state("b", async {
-                records.set_state("b", BackendState::Stopped);
-                written.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok(())
-            })
-            .await
-        })
-    };
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
-        !written.load(std::sync::atomic::Ordering::SeqCst),
-        "the stop waits for the build under way"
-    );
+    let build = held_build(&set, space);
+    building(&two.b).await;
+    let took = change(&set, &two.records, "b", BackendState::Stopped).await;
+    assert!(took < Duration::from_secs(1), "the stop took {took:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(1), build)
+        .await
+        .expect("the build ends at the stop")
+        .unwrap();
+    assert_eq!(refusal(ended), BackendError::Stopped("b".into()));
+    // The build never got as far as making anything.
     two.b.hold_prepares(false);
-    building.await.unwrap().unwrap();
-    stopping.await.unwrap().unwrap();
+    assert!(
+        !two.b
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Prepare { .. })),
+        "{:?}",
+        two.b.calls()
+    );
     assert_eq!(
         refusal(set.prepare(env_spec(space), LogSink::discard()).await),
         BackendError::Stopped("b".into())
@@ -1380,6 +1419,94 @@ async fn a_stop_of_a_backend_waits_for_the_build_under_way() {
                 .await
         ),
         BackendError::Stopped("b".into())
+    );
+}
+
+/// [4.1-B] C3: a build does not hold the backend's gate while it builds. A
+/// start on the same backend goes on beside it, and once the backend is
+/// stopped a start is refused at once.
+#[tokio::test]
+async fn a_start_beside_a_build_is_not_blocked_and_is_refused_promptly_after_a_stop() {
+    let two = Two::new();
+    let set = Arc::new(two.set());
+    let (space, version) = two.space_on("b");
+    two.b.hold_prepares(true);
+    let build = held_build(&set, space);
+    building(&two.b).await;
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        set.start(instance_spec(space, version)),
+    )
+    .await
+    .expect("a start is not blocked by a build")
+    .unwrap();
+    let took = change(&set, &two.records, "b", BackendState::Stopped).await;
+    assert!(took < Duration::from_secs(1), "the stop took {took:?}");
+    let refused = tokio::time::timeout(
+        Duration::from_secs(1),
+        set.start(instance_spec(space, version)),
+    )
+    .await
+    .expect("a start after the stop is answered at once");
+    assert_eq!(refusal(refused), BackendError::Stopped("b".into()));
+    two.b.hold_prepares(false);
+    assert_eq!(
+        refusal(build.await.unwrap()),
+        BackendError::Stopped("b".into())
+    );
+}
+
+/// [4.1-B] C3: a close of the backend during a build does not cancel it
+/// (C59: a closed backend takes no new space, and its spaces go on).
+#[tokio::test]
+async fn a_close_of_a_backend_does_not_cancel_its_build() {
+    let two = Two::new();
+    let set = Arc::new(two.set());
+    let (space, _) = two.space_on("b");
+    two.b.hold_prepares(true);
+    let build = held_build(&set, space);
+    building(&two.b).await;
+    let took = change(&set, &two.records, "b", BackendState::Closed).await;
+    assert!(took < Duration::from_secs(1), "the close took {took:?}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!build.is_finished(), "the build goes on");
+    two.b.hold_prepares(false);
+    let built = build.await.unwrap().unwrap();
+    assert!(!built.reused);
+    assert!(
+        !two.b
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::RemoveEnvironment { .. }))
+    );
+}
+
+/// [4.1-B] C3: a build that ends after its backend was stopped elsewhere
+/// (by another node, or written while the build ran) reads the state
+/// again: what it built is removed and the build answers `Stopped`, so
+/// nothing is recorded as ready.
+#[tokio::test]
+async fn a_build_that_ends_on_a_stopped_backend_removes_what_it_built() {
+    let two = Two::new();
+    let set = Arc::new(two.set());
+    let (space, _) = two.space_on("b");
+    two.b.hold_prepares(true);
+    let build = held_build(&set, space);
+    building(&two.b).await;
+    two.records.set_state("b", BackendState::Stopped);
+    two.b.hold_prepares(false);
+    assert_eq!(
+        refusal(build.await.unwrap()),
+        BackendError::Stopped("b".into())
+    );
+    let key = env_spec(space).key;
+    assert!(
+        two.b
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::RemoveEnvironment { key: k } if *k == key)),
+        "{:?}",
+        two.b.calls()
     );
 }
 
@@ -1443,4 +1570,18 @@ async fn the_log_of_an_unknown_instance_is_read_only_where_there_is_no_other_bac
             fake.calls()
         );
     }
+}
+
+/// [4.1-B] F11 residue: a Hub socket directory is made for a unit about to
+/// start, so a stopped backend refuses it as it refuses the start, and
+/// nothing is made there.
+#[tokio::test]
+async fn a_stopped_backend_makes_no_hub_socket_directory() {
+    let two = Two::new();
+    let set = two.set();
+    let (space, version) = two.space_on("b");
+    two.records.set_state("b", BackendState::Stopped);
+    let refused = set.hub_socket_dir(version, space, &InstanceId::new()).await;
+    assert_eq!(refusal(refused), BackendError::Stopped("b".into()));
+    assert!(Backend::hub_socket_dirs(&two.b).await.unwrap().is_empty());
 }

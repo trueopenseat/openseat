@@ -172,8 +172,13 @@ pub struct Backends {
     node: Mutex<Node>,
     /// One per backend: held for reading by an operation that starts
     /// something, from its check of the state to its end, and for writing
-    /// while the state is written (`change_state`).
+    /// while the state is written (`change_state`). A build holds it only
+    /// for its check and its registration in `stops`, never while it
+    /// builds.
     gates: HashMap<String, tokio::sync::RwLock<()>>,
+    /// One per backend: how many times it was stopped on this node. A
+    /// build under way watches it, and ends as refused when it changes.
+    stops: HashMap<String, tokio::sync::watch::Sender<u64>>,
 }
 
 impl fmt::Debug for Backends {
@@ -206,12 +211,17 @@ impl Backends {
             .iter()
             .map(|n| (n.name.clone(), tokio::sync::RwLock::new(())))
             .collect();
+        let stops = named
+            .iter()
+            .map(|n| (n.name.clone(), tokio::sync::watch::channel(0).0))
+            .collect();
         Ok(Self {
             named,
             default: default.to_owned(),
             records,
             node: Mutex::new(Node::default()),
             gates,
+            stops,
         })
     }
 
@@ -277,18 +287,86 @@ impl Backends {
     /// check before is left running behind it on this node. A name that is
     /// not configured is written at once.
     ///
+    /// Builds do not hold the gate while they build, so a change never
+    /// waits for one. Once the state written is `stopped`, the builds under
+    /// way on the backend are cancelled ([`Backends::cancel_builds`]): a
+    /// backend believed compromised builds nothing more. A build on a
+    /// backend that was only closed goes on (C59).
+    ///
     /// Several nodes (stage 5) still need the second read of the state
-    /// that `start` and `start_run` make after the start.
+    /// that `start` and `start_run` make after the start, and that a build
+    /// makes after it ends.
     pub async fn change_state<T>(
         &self,
         name: &str,
         write: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        let _held = match self.gates.get(name) {
-            Some(gate) => Some(gate.write().await),
-            None => None,
+        let written = {
+            let _held = match self.gates.get(name) {
+                Some(gate) => Some(gate.write().await),
+                None => None,
+            };
+            write.await
         };
-        write.await
+        if written.is_ok()
+            && matches!(
+                self.records.state(name).await,
+                Ok(Some(BackendState::Stopped | BackendState::Unknown))
+            )
+        {
+            self.cancel_builds(name);
+        }
+        written
+    }
+
+    /// Ends every build under way on the backend on this node, as refused:
+    /// each discards what it made and records nothing. Called by
+    /// [`Backends::change_state`] once `stopped` is written.
+    pub fn cancel_builds(&self, name: &str) {
+        if let Some(stops) = self.stops.get(name) {
+            stops.send_modify(|count| *count += 1);
+        }
+    }
+
+    /// Runs a build (`work`) on `named`. The gate is held only to check the
+    /// state, run `check`, and register the build; the build itself runs
+    /// without it. A stop of the backend on this node meanwhile cancels it.
+    /// The state is read again after it ends, before anything is recorded
+    /// as ready, for a stop written while it ran (also by another node).
+    async fn build<T>(
+        &self,
+        named: &Named,
+        check: impl FnOnce() -> Result<()>,
+        work: impl Future<Output = Result<T>>,
+    ) -> Build<T> {
+        let mut stopped = {
+            let _starting = self.starting(named).await;
+            if let Err(e) = self.check_starting(named).await.and_then(|()| check()) {
+                return Build::Refused(e);
+            }
+            match self.stops.get(&named.name) {
+                Some(stops) => stops.subscribe(),
+                // Every configured backend has its counter.
+                None => tokio::sync::watch::channel(0).1,
+            }
+        };
+        let built = tokio::select! {
+            built = work => built,
+            _ = stopped.changed() => {
+                return Build::Cancelled(BackendError::Stopped(named.name.clone()).into());
+            }
+        };
+        let built = match built {
+            Ok(built) => built,
+            Err(e) => return Build::Refused(e),
+        };
+        if stopped.has_changed().unwrap_or(false) {
+            return Build::StoppedAfter(built, BackendError::Stopped(named.name.clone()).into());
+        }
+        match self.check_starting(named).await {
+            Ok(()) => Build::Done(built),
+            Err(e) => Build::StoppedAfter(built, e),
+        }
     }
 
     /// A backend's state: as recorded, open when nothing is recorded, and
@@ -545,14 +623,32 @@ impl Backends {
 
     /// Builds an environment on the backend of the space it is for.
     /// Refused on a stopped backend and while a required protection is not
-    /// present. The build holds the backend's gate as a start does: a stop
-    /// of the backend waits until it ends, and none begins after.
+    /// present. A stop of the backend does not wait for the build: it
+    /// cancels it, and a build that ended meanwhile has what it built
+    /// removed and answers `Stopped`, so nothing it made is recorded as
+    /// ready. An environment that existed before (`reused`) is not removed.
     pub async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
         let named = self.of_space(spec.space_id).await?;
-        let _starting = self.starting(named).await;
-        self.check_starting(named).await?;
-        require(named)?;
-        named.backend.prepare(spec, log).await
+        match self
+            .build(named, || require(named), named.backend.prepare(spec, log))
+            .await
+        {
+            Build::Done(environment) => Ok(environment),
+            Build::Refused(e) | Build::Cancelled(e) => Err(e),
+            Build::StoppedAfter(environment, mut e) => {
+                if !environment.reused
+                    && let Err(removed) = self
+                        .remove_environment_on(Some(&named.name), &environment.key)
+                        .await
+                {
+                    e.message = format!(
+                        "{}; what the build made could not be removed: {}",
+                        e.message, removed.message
+                    );
+                }
+                Err(e)
+            }
+        }
     }
 
     pub async fn prepare_space(&self, space: SpaceId) -> Result<PathBuf> {
@@ -593,7 +689,15 @@ impl Backends {
     }
 
     /// Makes the directory of a unit's Hub socket on the backend the unit
-    /// will run on: its version's, as `start` and `start_run` choose.
+    /// will run on: its version's, as `start` and `start_run` choose. It
+    /// makes something for a unit about to start, so it is refused as a
+    /// start is on a stopped backend.
+    ///
+    /// The Hub does not call it: its units get their directory inside the
+    /// start, from the wrapper of each backend (`openseat-hub`'s
+    /// `SocketBackend`), under the start's own check. It is kept so that
+    /// every operation of the interface has its route here, and a later
+    /// caller finds the check in place.
     pub async fn hub_socket_dir(
         &self,
         version: VersionId,
@@ -601,6 +705,8 @@ impl Backends {
         instance: &InstanceId,
     ) -> Result<HubSocketPlace> {
         let named = self.of_version(version).await?;
+        let _starting = self.starting(named).await;
+        self.check_starting(named).await?;
         self.node()
             .dirs
             .entry(instance.clone())
@@ -869,9 +975,25 @@ impl Backends {
         log: LogSink,
     ) -> Result<Resolved> {
         let named = self.of_space(space).await?;
-        let _starting = self.starting(named).await;
-        self.check_starting(named).await?;
-        named.backend.resolve(request, log).await
+        let id = request.id;
+        match self
+            .build(named, || Ok(()), named.backend.resolve(request, log))
+            .await
+        {
+            Build::Done(resolved) => Ok(resolved),
+            Build::Refused(e) => Err(e),
+            // What the resolution made is discarded: nothing of a stopped
+            // backend's work is used.
+            Build::Cancelled(mut e) | Build::StoppedAfter(_, mut e) => {
+                if let Err(discarded) = named.backend.discard_resolution(id).await {
+                    e.message = format!(
+                        "{}; what the resolution made could not be discarded: {}",
+                        e.message, discarded.message
+                    );
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Removes what a resolution for the space left on its backend.
@@ -943,6 +1065,19 @@ fn require(named: &Named) -> Result<()> {
     } else {
         Err(protection_missing(named, &missing))
     }
+}
+
+/// How a build ([`Backends::build`]) ended.
+enum Build<T> {
+    /// Built, and the backend is not stopped.
+    Done(T),
+    /// Refused before it began, or failed by itself.
+    Refused(Error),
+    /// Cancelled by a stop of the backend while it ran.
+    Cancelled(Error),
+    /// Built, but the backend was stopped meanwhile: what it made is not
+    /// to be used.
+    StoppedAfter(T, Error),
 }
 
 /// The refusal of a start because `named` lacks a protection it requires.
