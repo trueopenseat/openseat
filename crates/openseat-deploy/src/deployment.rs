@@ -13,7 +13,7 @@ use crate::util::{internal, remove_tree, tree_size};
 use crate::{Counters, Deployer, Running, locked};
 use openseat_content::SpaceInfo;
 use openseat_dispatch::{Gate, WantedSpec};
-use openseat_exec::{EnvKind, EnvironmentSpec, LogSink};
+use openseat_exec::{EnvKind, EnvironmentSpec, LogSink, ReplaceCheck};
 use openseat_store::model::{
     ChangeState, Deployment, DeploymentState, Environment, EnvironmentKind, EnvironmentState,
     Space, SpaceKind, Version,
@@ -1763,9 +1763,20 @@ impl<S: Store + 'static> Deployer<S> {
         }
 
         // An environment built for another platform is built again in its
-        // place, which takes it from whatever still runs from it.
+        // place, which takes it from whatever still runs from it. Nothing
+        // starts from it on this node until the build has ended (starts
+        // wait), and nothing may use it: checked now, and again under the
+        // key's lock right before it is moved aside.
+        let mut spec = spec;
+        let mut _replacing = None;
         if inner.backends.platform_changed(&spec.key).await? == Some(true) {
+            _replacing = Some(inner.backends.hold_environment(&spec.key).await);
             self.refuse_while_used(row.id, &spec.key).await?;
+            let (deployer, environment, key) = (self.clone(), row.id, spec.key.clone());
+            spec.before_replacing = Some(ReplaceCheck::new(move || {
+                let (deployer, key) = (deployer.clone(), key.clone());
+                Box::pin(async move { deployer.refuse_while_used(environment, &key).await })
+            }));
         }
 
         let sink = {
@@ -1782,6 +1793,7 @@ impl<S: Store + 'static> Deployer<S> {
             }
             None => inner.backends.prepare(spec.clone(), sink).await,
         };
+        drop(_replacing);
         let took = Duration::from_millis(inner.clock.now().saturating_sub(began));
         let environment = match built {
             Ok(environment) => environment,

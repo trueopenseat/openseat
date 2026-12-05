@@ -397,6 +397,8 @@ cases! {
         conformance::backends::a_rebuild_locks_a_space_as_a_request_does,
     backends_ending_a_rebuild_with_its_waiting_spaces =>
         conformance::backends::ending_a_rebuild_with_its_waiting_spaces,
+    backends_the_next_rebuild_by_creation_time_and_id =>
+        conformance::backends::the_next_rebuild_by_creation_time_and_id,
     crud_user_numbers_token_forms_and_sign_in_times =>
         conformance::crud::user_numbers_token_forms_and_sign_in_times,
     host_accounts_several_counts_in_one_step =>

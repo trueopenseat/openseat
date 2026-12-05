@@ -884,6 +884,16 @@ impl Backend for FakeBackend {
         while self.lock().held_prepares {
             tokio::task::yield_now().await;
         }
+        // As the environment builder does, right before a finished
+        // environment built for another platform is built in its place.
+        if let Some(check) = &spec.before_replacing
+            && self
+                .environments()
+                .and_then(|environments| environments.platform_changed(&spec.key))
+                == Some(true)
+        {
+            check.run().await?;
+        }
         let mut inner = self.lock();
         inner.calls.push(Call::Prepare {
             key: spec.key.clone(),
@@ -1608,6 +1618,7 @@ mod tests {
         let env = EnvironmentSpec {
             steps: Vec::new(),
             bundle: None,
+            before_replacing: None,
             key: "ab".repeat(32),
             kind: EnvKind::PythonUvLock,
             lockfile: "/b/uv.lock".into(),

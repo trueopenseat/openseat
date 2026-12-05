@@ -1471,3 +1471,260 @@ async fn an_environment_still_in_use_is_not_built_again_in_its_place() {
     );
     assert_eq!(next.backend.prepares_begun(), builds + 1);
 }
+
+/// A space whose deployment could not be stored with its rebuild is
+/// given that rebuild's deployment, found by its time: not the one a
+/// later rebuild made of the same space, and none when the rebuild made
+/// none before the next one was made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_found_by_its_time_is_the_one_of_its_own_rebuild() {
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    let a = deployed(&hub, "a").await;
+    let before = hub.now();
+    hub.clock.advance(Duration::from_secs(1));
+    let first = hub
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    let first = ended(&hub, first.id).await;
+    let own = first.spaces[0].deployment_id.unwrap();
+    hub.clock.advance(Duration::from_secs(1));
+    let second = hub
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    let second = ended(&hub, second.id).await;
+    let later = second.spaces[0].deployment_id.unwrap();
+    assert_ne!(own, later);
+
+    // The first rebuild's space as both writes failing leave it, and a
+    // rebuild made before both that never made its deployment.
+    hub.on_the_database(&format!(
+        "UPDATE rebuild_spaces SET state = 'deploying', deployment_id = NULL
+         WHERE rebuild_id = '{}'",
+        first.id
+    ))
+    .await;
+    let none = RebuildRow {
+        id: RebuildId::new(),
+        created_at: before,
+        updated_at: before,
+        revision: 1,
+        requested_by: Some(admin),
+        state: RebuildState::Finished,
+        to_backend: None,
+        allow_weaker: false,
+        include_owner_integrations: false,
+    };
+    let row = RebuildSpaceRow {
+        rebuild_id: none.id,
+        space_id: a.id,
+        space_name: a.name.clone(),
+        position: 0,
+        state: RebuildSpaceState::Deploying,
+        phase: None,
+        deployment_id: None,
+        reason: None,
+    };
+    assert!(hub.store.insert_rebuild(&none, &[row]).await.unwrap());
+
+    hub.deployer.resume_rebuild().await.unwrap();
+    let settled = |id: RebuildId| {
+        let hub = &hub;
+        async move {
+            let rebuild = hub.deployer.rebuild(id).await.unwrap().unwrap();
+            (rebuild.spaces[0].state != RebuildSpaceState::Deploying).then_some(rebuild)
+        }
+    };
+    hub.until("both to be settled", || async {
+        settled(first.id).await.is_some() && settled(none.id).await.is_some()
+    })
+    .await;
+    let first = settled(first.id).await.unwrap();
+    assert_eq!(first.spaces[0].deployment_id, Some(own), "{first:?}");
+    assert_eq!(first.spaces[0].state, RebuildSpaceState::Succeeded);
+    let none = settled(none.id).await.unwrap();
+    assert_eq!(none.spaces[0].deployment_id, None, "{none:?}");
+    assert_eq!(none.spaces[0].state, RebuildSpaceState::Failed);
+}
+
+/// An environment of another platform with its record, as a Hub of the
+/// host before an upgrade left it, and the next Hub, which runs none of
+/// the spaces that use it.
+async fn built_before_and_started(hub: &Hub, space: SpaceId) -> Hub {
+    use openseat_exec::env::{EnvRecord, RECORD_FILE};
+    use openseat_store::repo::EnvironmentRepo;
+    use openseat_types::api::instances::InstanceState;
+    let environment_id = hub.active_version(space).await.environment_id.unwrap();
+    let key = hub
+        .store
+        .environment(environment_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .key;
+    let mut before = platform();
+    before.os_version = "0".into();
+    let record = EnvRecord {
+        key: key.clone(),
+        kind: openseat_exec::EnvKind::PythonUvLock,
+        platform: before,
+        interpreter: openseat_exec::Interpreter {
+            version: "3.12.0".into(),
+            path: "/usr/bin/python3".into(),
+        },
+        private_space_id: None,
+        built_at: 0,
+    };
+    let dir = hub.layout.environment(&key);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(RECORD_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
+    let next = Hub::on(hub.host.clone(), config());
+    next.deployer.recover().await.unwrap();
+    let specs = next.deployer.wanted_specs().await.unwrap();
+    next.dispatcher.adopt(specs.wanted).await.unwrap();
+    next.until("no instance", || async {
+        next.instances(space, InstanceState::Ready).is_empty()
+    })
+    .await;
+    next
+}
+
+/// While an environment is built again in its place, an instance of a
+/// space that shares it does not start on this node: its start waits.
+/// The check made again under the key's lock, right before the
+/// environment would be moved aside, sees it under way, and the rebuild
+/// is refused rather than built under it; the instance then starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sharer_that_starts_during_a_build_in_place_waits_and_is_seen_under_the_lock() {
+    use openseat_dispatch::Gate;
+    use openseat_types::api::instances::InstanceState;
+
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    let a = deployed(&hub, "a").await;
+    let b = deployed(&hub, "b").await;
+    let b_spec = hub
+        .deployer
+        .wanted_specs()
+        .await
+        .unwrap()
+        .wanted
+        .into_iter()
+        .find(|(space, _)| *space == b.id)
+        .unwrap()
+        .1;
+    let next = built_before_and_started(&hub, a.id).await;
+    assert!(next.instances(b.id, InstanceState::Ready).is_empty());
+
+    let builds = next.backend.prepares_begun();
+    next.backend.hold_prepare(true);
+    let rebuild = next
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    next.until("the build to begin", || async {
+        next.backend.prepares_begun() > builds
+    })
+    .await;
+    // `b` is wanted again during the build: its start waits.
+    let starts = |hub: &Hub| {
+        hub.fake
+            .calls()
+            .into_iter()
+            .filter(|call| matches!(call, Call::Start { .. }))
+            .count()
+    };
+    let started = starts(&next);
+    let _ = next.dispatcher.set_spec(b.id, b_spec, Gate::Deploy);
+    for _ in 0..100 {
+        next.breathe().await;
+    }
+    assert_eq!(starts(&next), started, "b started during the build");
+    assert!(next.instances(b.id, InstanceState::Ready).is_empty());
+
+    next.backend.hold_prepare(false);
+    let rebuild = ended(&next, rebuild.id).await;
+    assert_eq!(
+        state_of(&rebuild, "a"),
+        RebuildSpaceState::Failed,
+        "{rebuild:?}"
+    );
+    let reason = rebuild.spaces[0].reason.clone().unwrap();
+    assert!(reason.contains("by b:"), "{reason}");
+    next.until("b to start once the build ended", || async {
+        next.instances(b.id, InstanceState::Ready).len() == 1
+    })
+    .await;
+}
+
+/// The check that nothing uses the environment is made again under the
+/// key's lock, right before it would be moved aside: a run that began to
+/// use it while the build waited for its turn has the rebuild refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_that_appears_before_the_build_in_place_is_seen_again_under_the_lock() {
+    use openseat_store::model::Run;
+    use openseat_store::repo::RunRepo;
+    use openseat_types::api::runs::{RunState, RunTrigger};
+
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    let a = deployed(&hub, "a").await;
+    let version = hub.active_version(a.id).await;
+    let next = built_before_and_started(&hub, a.id).await;
+
+    let builds = next.backend.prepares_begun();
+    next.backend.hold_prepare(true);
+    let rebuild = next
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    next.until("the build to wait", || async {
+        next.backend.prepares_begun() > builds
+    })
+    .await;
+    let now = next.now();
+    let run = Run {
+        id: openseat_types::id::RunId::new(),
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        space_id: a.id,
+        version_id: version.id,
+        version_number: version.number,
+        trigger: RunTrigger::Api,
+        retry_of: None,
+        attempt: 1,
+        requested_by: None,
+        state: RunState::Running,
+        not_before: None,
+        exit_code: None,
+        reason: None,
+        message: None,
+        started_at: Some(now),
+        finished_at: None,
+        instance_id: None,
+        time_limit: None,
+        node_id: String::new(),
+        scheduled_for: None,
+        params: None,
+        params_given: false,
+        variant: String::new(),
+    };
+    next.store.insert_run(&run).await.unwrap();
+    next.backend.hold_prepare(false);
+    let rebuild = ended(&next, rebuild.id).await;
+    assert_eq!(
+        state_of(&rebuild, "a"),
+        RebuildSpaceState::Failed,
+        "{rebuild:?}"
+    );
+    let reason = rebuild.spaces[0].reason.clone().unwrap();
+    assert!(reason.contains("by a:"), "{reason}");
+    assert!(reason.contains("openseat runs cancel"), "{reason}");
+}
