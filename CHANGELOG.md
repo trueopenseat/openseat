@@ -3317,3 +3317,65 @@ Connecting to an instance without following links (C74).
   piece 4.1-C. `admin backends` can reuse `api::admin::backend_infos`.
 - A SAML key among the credential files: the configuration has no SAML
   key to name.
+
+### Stage 4, piece 4.1-C: changed after its review
+
+- The first start after the upgrade to stage 4 does its work in one step
+  of the store: the check that the default is not `closed`, the
+  assignment of the rows of before the upgrade, the event
+  `backend.assigned`, and the recording of the configured backends. A
+  first start that fails, or that is stopped part-way, keeps none of it,
+  and the next start does it again. Before, the backends were recorded
+  first: a start that failed after that never assigned the rows, and
+  `openseat-hub backend assign` refused because the backends were
+  recorded.
+- What waits for a backend is judged on the rows themselves: spaces with a
+  deployment, versions and environments that have no backend. Versions
+  and environments are assigned at the first start also when no space
+  waits (the shared environment of a deleted space, for example), and
+  also when the default is of another kind than the earlier stages ran
+  on; only spaces make such a default refuse the start.
+- `openseat-hub backend assign` works until a start has recorded the
+  backends, also after a first start that failed. It writes the event
+  `backend.assigned` in the same step, and assigns versions and
+  environments too.
+- A stop and an open of the same backend no longer overlap: each change
+  of a backend's state holds a lock of its own backend, from reading the
+  state of before to the end of the stop or of the placing of the spaces.
+  It is not the gate that starts take: starts do not wait for it. The stop lists the instances to stop only while the backend
+  is still stopped, so it never stops instances of a later open.
+- After the state is written, a stop or an open goes on past a space that
+  fails, and reports the failures at the end, with the code of the first
+  and a note to give the same command again. Before, the first failure
+  ended the change.
+- Deleting a space that was deployed before the upgrade and has no
+  backend yet is refused with `backend.missing` (503), which names
+  `openseat-hub backend assign`. Before, it was refused with
+  `instance.lost`.
+- The documentation says that the name of a space's backend is shown to
+  everyone who may see the space.
+- Store: `BackendRepo::record_backends_at_start` (the first start's step,
+  answering with `AtStart`) and `BackendRepo::assign_before_first_start`
+  (the step of `openseat-hub backend assign`), with the model types
+  `BackendsAtStart` and `AtStart`. The PostgreSQL store does not have them
+  yet. The SQLite pins are taken again for `src/sqlite/backends.rs`.
+- Tests: in `crates/openseat-hub/tests/upgrade_backends.rs`, a first start
+  that fails at each of its steps, a first start cut off while it writes
+  the event, versions and environments assigned when no space waits, and
+  a job with a schedule and a published output kept across the upgrade;
+  the upgraded database keeps each service's spec hash, each version's
+  plan and settings, and the owner's approval, which moves onto the
+  space's backend. In `crates/openseat-deploy/tests/backends.rs`, a stop
+  and an open that overlap, in both orders.
+- Changed test: `crates/openseat-deploy/tests/backends.rs` now expects
+  `backend.missing` and the name of `openseat-hub backend assign` for the
+  deletion of a space on no backend.
+
+#### Not in this piece
+
+- A start that the build of a space holds up on a stopped backend
+  (finding C3 of the review): another piece changes the set of backends.
+- What hosted CI still has to show: a Hub start with one `systemd` entry
+  named `main`, an owner integration's token released through the Hub
+  socket after the upgrade, and the lines of `openseat-hub check` on a
+  `systemd` host.
