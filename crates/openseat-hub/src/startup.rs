@@ -123,35 +123,138 @@ pub fn present(path: &Path) -> bool {
     )
 }
 
-/// The user id that [`refuse_testing_backend`] judges the Hub by: 0 when
-/// either the real or the effective user id is root, since a process with
-/// either can become root again.
-pub fn hub_uid() -> u32 {
-    let real = rustix::process::getuid();
-    let effective = rustix::process::geteuid();
-    if real.is_root() || effective.is_root() {
-        0
-    } else {
-        effective.as_raw()
-    }
+/// What a process may do beyond its user: its four user ids and its
+/// capability sets, as `/proc/self/status` gives them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Privileges {
+    /// Real, effective, saved and file-system user id.
+    pub uids: [u32; 4],
+    /// The inheritable, permitted, effective and ambient capability sets.
+    /// The bounding set is not here: it only limits what may be gained.
+    pub inheritable: u64,
+    pub permitted: u64,
+    pub effective: u64,
+    pub ambient: u64,
+}
+
+/// The names of the capabilities, by bit.
+const CAPABILITY_NAMES: [&str; 41] = [
+    "CAP_CHOWN",
+    "CAP_DAC_OVERRIDE",
+    "CAP_DAC_READ_SEARCH",
+    "CAP_FOWNER",
+    "CAP_FSETID",
+    "CAP_KILL",
+    "CAP_SETGID",
+    "CAP_SETUID",
+    "CAP_SETPCAP",
+    "CAP_LINUX_IMMUTABLE",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_NET_BROADCAST",
+    "CAP_NET_ADMIN",
+    "CAP_NET_RAW",
+    "CAP_IPC_LOCK",
+    "CAP_IPC_OWNER",
+    "CAP_SYS_MODULE",
+    "CAP_SYS_RAWIO",
+    "CAP_SYS_CHROOT",
+    "CAP_SYS_PTRACE",
+    "CAP_SYS_PACCT",
+    "CAP_SYS_ADMIN",
+    "CAP_SYS_BOOT",
+    "CAP_SYS_NICE",
+    "CAP_SYS_RESOURCE",
+    "CAP_SYS_TIME",
+    "CAP_SYS_TTY_CONFIG",
+    "CAP_MKNOD",
+    "CAP_LEASE",
+    "CAP_AUDIT_WRITE",
+    "CAP_AUDIT_CONTROL",
+    "CAP_SETFCAP",
+    "CAP_MAC_OVERRIDE",
+    "CAP_MAC_ADMIN",
+    "CAP_SYSLOG",
+    "CAP_WAKE_ALARM",
+    "CAP_BLOCK_SUSPEND",
+    "CAP_AUDIT_READ",
+    "CAP_PERFMON",
+    "CAP_BPF",
+    "CAP_CHECKPOINT_RESTORE",
+];
+
+/// The names of the capabilities in `set`, or the bit for one unnamed.
+pub fn capability_names(set: u64) -> Vec<String> {
+    (0..64u32)
+        .filter(|bit| set & (1u64 << bit) != 0)
+        .map(|bit| {
+            CAPABILITY_NAMES
+                .get(bit as usize)
+                .map_or_else(|| format!("capability {bit}"), |name| (*name).to_owned())
+        })
+        .collect()
+}
+
+/// Reads the `Uid:` line and the capability sets from the text of a
+/// `/proc/<pid>/status` file. A line that is missing or cannot be read is
+/// an error: the refusal then fails closed.
+pub fn parse_privileges(status: &str) -> Result<Privileges, String> {
+    let line = |key: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
+            .map(str::trim)
+            .ok_or_else(|| format!("the line `{key}:` is missing"))
+    };
+    let mask = |key: &str| {
+        let text = line(key)?;
+        u64::from_str_radix(text, 16).map_err(|_| format!("`{key}: {text}` is not a mask"))
+    };
+    let uid_text = line("Uid")?;
+    let uids: Vec<u32> = uid_text
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .map_err(|_| format!("`Uid: {uid_text}` is not four user ids"))?;
+    let uids: [u32; 4] = uids
+        .try_into()
+        .map_err(|_| format!("`Uid: {uid_text}` is not four user ids"))?;
+    Ok(Privileges {
+        uids,
+        inheritable: mask("CapInh")?,
+        permitted: mask("CapPrm")?,
+        effective: mask("CapEff")?,
+        ambient: mask("CapAmb")?,
+    })
+}
+
+/// This process's privileges, from `/proc/self/status`; an error when the
+/// file cannot be read or parsed.
+pub fn privileges() -> Result<Privileges, String> {
+    let status = std::fs::read_to_string("/proc/self/status")
+        .map_err(|e| format!("/proc/self/status cannot be read ({e})"))?;
+    parse_privileges(&status).map_err(|e| format!("/proc/self/status: {e}"))
 }
 
 /// Refuses a Hub with a `process` backend, the testing backend, where its
-/// content could act with more than the Hub's own rights: content there
-/// runs as the Hub's user, with no sandbox. As user id 0 it would be root.
-/// The helper and `openseat-pam` trust the Hub's user, so on a host where
-/// either is set up, content could start units as any space, or try the
-/// host's passwords past the Hub's throttles. Their presence is asked of
+/// content could act with more than an unprivileged user's rights: content
+/// there runs as the Hub's user, with no sandbox. The Hub must hold no
+/// user id 0 (real, effective, saved or file-system) and no capability in
+/// its inheritable, permitted, effective or ambient set, as `privileges`
+/// says; when they could not be read, it is refused. The helper and
+/// `openseat-pam` trust the Hub's user, so on a host where either is set
+/// up, content could start units as any space, or try the host's
+/// passwords past the Hub's throttles. Their presence is asked of
 /// `present` (see [`present`]): the directories of both sockets, the
 /// sockets themselves, and the socket of every configured `pam` provider.
 ///
 /// Nothing lifts these refusals. A `process` entry beside another backend
 /// is refused when the configuration is read (`[[backends]]`), so that
-/// refusal is not repeated here. Every `build*` calls this first: `serve`,
-/// `init-admin` and the in-process tests; `check` reports it.
+/// refusal is not repeated here. [`build_with_clocks`], through which
+/// every `build*` goes, calls this first; `serve` also calls it before it
+/// sets up telemetry, and `check` reports it.
 pub fn refuse_testing_backend(
     config: &HubConfig,
-    uid: u32,
+    privileges: Result<Privileges, String>,
     present: impl Fn(&Path) -> bool,
 ) -> Result<(), String> {
     let Some(testing) = config.backends.iter().find(|b| b.kind.testing_only()) else {
@@ -162,11 +265,40 @@ pub fn refuse_testing_backend(
          Hub's own user with no sandbox",
         testing.name
     );
-    if uid == 0 {
+    let privileges = privileges.map_err(|why| {
+        format!(
+            "{start}, and whether the Hub holds root's user id or a capability cannot be told: \
+             {why}. Run the Hub where /proc is mounted, or use a backend of kind `systemd`."
+        )
+    })?;
+    if privileges.uids.contains(&0) {
+        let [real, effective, saved, fs] = privileges.uids;
         return Err(format!(
-            "{start}, and the Hub runs as root (user id 0), so that content would run as root. \
+            "{start}, and the Hub runs with user id 0 (real {real}, effective {effective}, saved \
+             {saved}, file system {fs}), so that content would run as root or could become root. \
              Run the Hub as an unprivileged user that owns its data directory, or use a backend \
              of kind `systemd`."
+        ));
+    }
+    let sets = [
+        ("ambient", privileges.ambient),
+        ("effective", privileges.effective),
+        ("permitted", privileges.permitted),
+        ("inheritable", privileges.inheritable),
+    ];
+    let held: Vec<String> = sets
+        .iter()
+        .filter(|(_, set)| *set != 0)
+        .map(|(name, set)| format!("{name}: {}", capability_names(*set).join(", ")))
+        .collect();
+    if !held.is_empty() {
+        return Err(format!(
+            "{start}, and the Hub holds capabilities ({}): content inherits the ambient ones, and \
+             the Hub's own process could use the others for it. Start the Hub with no \
+             capability at all: drop them (`AmbientCapabilities=` and `CapabilityBoundingSet=` \
+             of its unit, `--cap-drop=ALL` of a container). The testing backend needs none, not \
+             even CAP_NET_BIND_SERVICE: listen on a port above 1023.",
+            held.join("; ")
         ));
     }
     let mut paths: Vec<(PathBuf, String)> = vec![
@@ -449,7 +581,7 @@ pub async fn build_with_clocks(
     checker: crate::eval_child::Checker,
     clock: Arc<dyn Clock>,
 ) -> Result<Arc<App>, String> {
-    refuse_testing_backend(&config, hub_uid(), present)?;
+    refuse_testing_backend(&config, privileges(), present)?;
     if let Some(problem) = config::extension_problem(&config) {
         return Err(problem);
     }
@@ -991,6 +1123,8 @@ fn announce(app: &App) {
 /// Runs the server until it is asked to stop.
 pub async fn serve(config_path: &Path) -> Result<(), String> {
     let config = config::load(config_path)?;
+    // Before telemetry is set up; `build` makes the same refusal.
+    refuse_testing_backend(&config, privileges(), present)?;
     // Before anything makes an HTTP client: telemetry does.
     listener::install_crypto_provider();
     let telemetry = openseat_telemetry::init(&config::telemetry_config(&config))
