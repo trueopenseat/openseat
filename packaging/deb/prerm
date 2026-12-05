@@ -12,6 +12,8 @@ case "$1" in
 remove | deconfigure)
     if [ -d /run/systemd/system ]; then
         systemctl disable --now openseat-hub.service openseat-helper.socket || true
+        # The unit that writes the accounts early in the boot.
+        systemctl disable openseat-helper-accounts.service || true
         # openseat-pam: its socket, and any check still running.
         systemctl disable --now openseat-pam.socket || true
         systemctl stop 'openseat-pam@*.service' || true

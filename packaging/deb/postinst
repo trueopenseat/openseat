@@ -37,7 +37,7 @@ configure)
 
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
-        systemctl enable openseat-helper.socket openseat-hub.service
+        systemctl enable openseat-helper-accounts.service openseat-helper.socket openseat-hub.service
         systemctl start openseat-helper.socket
         if [ -n "$2" ]; then
             # An upgrade. Instances are units of their own and keep running.

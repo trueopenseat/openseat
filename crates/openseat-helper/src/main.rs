@@ -6,7 +6,12 @@
 //! openseat-helper [mounted DIRECTORY... --] launch -- COMMAND [ARGUMENT]...
 //! openseat-helper [mounted DIRECTORY... --] relay PORT SOCKET -- COMMAND [ARGUMENT]...
 //! openseat-helper [mounted DIRECTORY... --] probe-inside ROLE [KEY=VALUE]...
+//! openseat-helper restore-accounts [--config FILE] [--hub-user NAME] [--run-dir DIR]
 //! ```
+//!
+//! `restore-accounts` writes the account of every id the helper's data
+//! holds and exits; `openseat-helper-accounts.service` runs it early in the
+//! boot, before any service with a dynamic user (C121(1)).
 //!
 //! The first form serves the Hub's requests. The socket comes from
 //! `openseat-helper.socket` (socket activation); `--socket` binds a path
@@ -88,7 +93,8 @@ const USAGE: &str = "usage: openseat-helper [--config FILE] [--socket PATH] [--h
      [--run-dir DIR]\n       openseat-helper [mounted DIRECTORY... --] launch -- COMMAND \
      [ARGUMENT]...\n       openseat-helper [mounted DIRECTORY... --] relay PORT SOCKET -- \
      COMMAND [ARGUMENT]...\n       openseat-helper [mounted DIRECTORY... --] probe-inside ROLE \
-     [KEY=VALUE]...";
+     [KEY=VALUE]...\n       openseat-helper restore-accounts [--config FILE] [--hub-user NAME] \
+     [--run-dir DIR]";
 
 struct Options {
     config: PathBuf,
@@ -171,10 +177,9 @@ fn netns_dir(run_dir: &std::path::Path) -> PathBuf {
     run_dir.with_file_name(name)
 }
 
-fn serve(options: &Options, log: &Log) -> Result<(), String> {
-    if !rustix::process::getuid().is_root() {
-        return Err("the helper must run as root; start it through its systemd unit".to_owned());
-    }
+/// The policy of the configuration, as the helper serves it: the same
+/// checks, the same accounts.
+fn policy(options: &Options, addresses: Vec<openseat_helper::unit::Net>) -> Result<Policy, String> {
     let text = std::fs::read_to_string(&options.config)
         .map_err(|e| format!("cannot read `{}`: {e}", options.config.display()))?;
     let config = HubConfig::parse(&text)
@@ -183,11 +188,9 @@ fn serve(options: &Options, log: &Log) -> Result<(), String> {
     openseat_helper::request::refuse_testing_backend(&config)
         .map_err(|e| format!("`{}`: {e}", options.config.display()))?;
     let accounts = Accounts::read().map_err(|e| format!("cannot read the host's accounts: {e}"))?;
-    let addresses =
-        host::addresses().map_err(|e| format!("cannot read the host's addresses: {e}"))?;
     let launcher =
         std::env::current_exe().map_err(|e| format!("cannot find the helper's own path: {e}"))?;
-    let policy = Policy::from_config(
+    Policy::from_config(
         &config,
         &options.run_dir,
         &accounts,
@@ -199,7 +202,31 @@ fn serve(options: &Options, log: &Log) -> Result<(), String> {
             netns_dir: netns_dir(&options.run_dir),
             pasta: openseat_helper::unit::PASTA.into(),
         },
-    )?;
+    )
+}
+
+/// `restore-accounts`: the accounts of the ids the helper's data holds,
+/// early in the boot. Neither the bus nor the network is needed. A
+/// collision with a dynamic user is reported and holds the space back; it
+/// does not fail the boot.
+fn restore_accounts(options: &Options, log: &Log) -> Result<(), String> {
+    if !rustix::process::getuid().is_root() {
+        return Err("restoring the accounts needs root".to_owned());
+    }
+    let policy = policy(options, Vec::new())?;
+    for problem in openseat_helper::request::restore_accounts(&policy) {
+        log.write(&Record::new(Event::Startup, format!("WARNING: {problem}")));
+    }
+    Ok(())
+}
+
+fn serve(options: &Options, log: &Log) -> Result<(), String> {
+    if !rustix::process::getuid().is_root() {
+        return Err("the helper must run as root; start it through its systemd unit".to_owned());
+    }
+    let addresses =
+        host::addresses().map_err(|e| format!("cannot read the host's addresses: {e}"))?;
+    let policy = policy(options, addresses)?;
     // Before anything is served: instances with network access need the
     // directory and the resolver file.
     network::prepare_dir(&policy.host.netns_dir)?;
@@ -333,6 +360,25 @@ fn main() -> ExitCode {
             ));
         }
         return ExitCode::from(openseat_helper::probe::run_inside(&arguments));
+    }
+    if args.peek().is_some_and(|a| a == "restore-accounts") {
+        args.next();
+        let log = Log::stderr();
+        return match options(args).and_then(|options| {
+            if options.socket.is_some() {
+                return Err(format!("`restore-accounts` serves no socket\n{USAGE}"));
+            }
+            restore_accounts(&options, &log)
+        }) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(why) => {
+                log.write(&Record::new(
+                    Event::Startup,
+                    format!("accounts not restored: {why}"),
+                ));
+                ExitCode::FAILURE
+            }
+        };
     }
     eprintln!("{NOTICE}");
     let log = Log::stderr();

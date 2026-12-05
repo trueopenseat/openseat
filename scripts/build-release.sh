@@ -232,6 +232,7 @@ strip --strip-unneeded "$pkg/usr/bin/openseat-hub" "$pkg/usr/bin/openseat" \
 put 0644 packaging/openseat-hub.service usr/lib/systemd/system/openseat-hub.service
 put 0644 packaging/openseat-helper.service usr/lib/systemd/system/openseat-helper.service
 put 0644 packaging/openseat-helper.socket usr/lib/systemd/system/openseat-helper.socket
+put 0644 packaging/openseat-helper-accounts.service usr/lib/systemd/system/openseat-helper-accounts.service
 # Not enabled by postinst: host-account sign-in is optional.
 put 0644 packaging/openseat-pam.socket usr/lib/systemd/system/openseat-pam.socket
 put 0644 packaging/openseat-pam@.service usr/lib/systemd/system/openseat-pam@.service

@@ -32,11 +32,17 @@ pub const GETENT: &str = "/usr/bin/getent";
 /// How long the name service is given for one question.
 const GETENT_WAIT: Duration = Duration::from_secs(10);
 
+/// The most of an answer of the name service that is read: far more than
+/// 64 entries of `passwd` or `group` take.
+const GETENT_MAX_OUTPUT: usize = 1 << 20;
+
 /// The processes of the host, by the ids they hold.
 #[derive(Debug, Default)]
 pub struct Processes {
-    /// For each user or group id, one process that holds it.
-    by_id: HashMap<u32, u32>,
+    /// For each user or group id, every process that holds it.
+    by_id: HashMap<u32, Vec<u32>>,
+    /// Where they were read, for [`Processes::unit_of`].
+    proc_dir: std::path::PathBuf,
 }
 
 impl Processes {
@@ -84,22 +90,54 @@ impl Processes {
                     continue;
                 };
                 for id in ids.split_whitespace().filter_map(|id| id.parse().ok()) {
-                    by_id.entry(id).or_insert(pid);
+                    let pids: &mut Vec<u32> = by_id.entry(id).or_default();
+                    if !pids.contains(&pid) {
+                        pids.push(pid);
+                    }
                 }
             }
         }
-        Ok(Processes { by_id })
+        Ok(Processes {
+            by_id,
+            proc_dir: proc_dir.to_path_buf(),
+        })
     }
 
     /// A process that runs as `id` (user or group), if one does.
     pub fn of(&self, id: u32) -> Option<u32> {
-        self.by_id.get(&id).copied()
+        self.all_of(id).first().copied()
+    }
+
+    /// Every process that runs as `id` (user or group).
+    pub fn all_of(&self, id: u32) -> &[u32] {
+        self.by_id.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// The systemd unit whose control group holds process `pid`: the last
+    /// part of its line of the unified hierarchy in `/proc/<pid>/cgroup`
+    /// that names a service. `None` for a process in no service (a
+    /// session, a scope) or one that ended.
+    pub fn unit_of(&self, pid: u32) -> Option<String> {
+        let text =
+            std::fs::read_to_string(self.proc_dir.join(pid.to_string()).join("cgroup")).ok()?;
+        unit_of_cgroup(&text)
     }
 
     /// Every id some process holds.
     pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.by_id.keys().copied()
     }
+}
+
+/// The service named by the unified hierarchy's line (`0::/...`) of a
+/// `/proc/<pid>/cgroup` text: the last part of the path that ends in
+/// `.service`.
+pub fn unit_of_cgroup(text: &str) -> Option<String> {
+    let path = text.lines().find_map(|line| line.strip_prefix("0::"))?;
+    path.split('/')
+        .rev()
+        .find(|part| part.ends_with(".service"))
+        .map(str::to_owned)
 }
 
 /// The ids systemd has given to dynamic users: the names of `dir` that are
@@ -150,7 +188,7 @@ pub fn foreign_accounts(getent: &Path, ids: &[u32]) -> Result<BTreeSet<u32>, Str
         return Ok(foreign);
     }
     for database in ["passwd", "group"] {
-        let output = ask(getent, database, ids)?;
+        let output = ask(getent, database, ids, GETENT_WAIT)?;
         for line in output.lines() {
             let mut fields = line.split(':');
             let (Some(name), Some(_), Some(id)) = (fields.next(), fields.next(), fields.next())
@@ -169,7 +207,16 @@ pub fn foreign_accounts(getent: &Path, ids: &[u32]) -> Result<BTreeSet<u32>, Str
 }
 
 /// Runs `getent <database> <ids>...` and returns what it printed.
-fn ask(getent: &Path, database: &str, ids: &[u32]) -> Result<String, String> {
+///
+/// The program runs in a process group of its own. Its answer is read
+/// while it runs, at most [`GETENT_MAX_OUTPUT`] bytes, and only until
+/// `wait` has passed: then the whole group is killed and the pipe closed,
+/// so a child of `getent` that keeps the pipe open cannot hold the helper.
+/// Only exit status 0 (every key found) and 2 (some not found) are an
+/// answer; anything else refuses the choice of an id (C121(4)).
+fn ask(getent: &Path, database: &str, ids: &[u32], wait: Duration) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
     let failed = |why: String| {
         format!(
             "the name service cannot be asked whether an id is taken (`{} {database}`): {why}",
@@ -183,6 +230,7 @@ fn ask(getent: &Path, database: &str, ids: &[u32]) -> Result<String, String> {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
+            .process_group(0)
             .spawn()
     };
     // "Text file busy": the program is being written (replaced by an
@@ -201,34 +249,67 @@ fn ask(getent: &Path, database: &str, ids: &[u32]) -> Result<String, String> {
             other => break other.map_err(|e| failed(e.to_string()))?,
         }
     };
-    // The answer is read while the program runs, so that a long one
-    // cannot block it on a full pipe.
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| failed("no output".into()))?;
-    let reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = std::io::Read::read_to_string(&mut stdout, &mut text);
-        text
-    });
-    let deadline = Instant::now() + GETENT_WAIT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(failed(format!("no answer within {GETENT_WAIT:?}")));
+    let group = rustix::process::Pid::from_child(&child);
+    let end = |child: &mut std::process::Child| {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        end(&mut child);
+        return Err(failed("no output".into()));
+    };
+    if let Err(e) = rustix::io::ioctl_fionbio(&stdout, true) {
+        end(&mut child);
+        return Err(failed(e.to_string()));
+    }
+    let deadline = Instant::now() + wait;
+    let mut text = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut closed = false;
+    let mut status = None;
+    loop {
+        // Everything there is to read now.
+        while !closed {
+            match stdout.read(&mut chunk) {
+                Ok(0) => closed = true,
+                Ok(n) => {
+                    text.extend_from_slice(&chunk[..n]);
+                    if text.len() > GETENT_MAX_OUTPUT {
+                        end(&mut child);
+                        return Err(failed(format!(
+                            "its answer is longer than {GETENT_MAX_OUTPUT} bytes"
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    end(&mut child);
+                    return Err(failed(e.to_string()));
+                }
             }
         }
-    };
-    let text = reader.join().unwrap_or_default();
-    // 0: every key found; 2: some not found.
-    match status.code() {
-        Some(0) | Some(2) => Ok(text),
-        other => Err(failed(format!("it ended with {other:?}"))),
+        if status.is_none() {
+            status = child.try_wait().map_err(|e| failed(e.to_string()))?;
+        }
+        if let (true, Some(status)) = (closed, status) {
+            // 0: every key found; 2: some not found.
+            return match status.code() {
+                Some(0) | Some(2) => Ok(String::from_utf8_lossy(&text).into_owned()),
+                other => Err(failed(format!(
+                    "it ended with {other:?}, which is neither \"found\" nor \"not found\""
+                ))),
+            };
+        }
+        if Instant::now() >= deadline {
+            // The group goes, and the pipe is closed when `stdout` drops.
+            end(&mut child);
+            return Err(failed(format!(
+                "no complete answer within {wait:?}; it and its children were killed"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -330,5 +411,83 @@ mod tests {
         let foreign = foreign_accounts(Path::new(GETENT), &[0, 4_000_000_000]).unwrap();
         assert_eq!(foreign, [0].into());
         assert!(foreign_accounts(Path::new("/nonexistent/getent"), &[0]).is_err());
+    }
+
+    /// A fake `getent` in a directory of its own.
+    fn script(dir: &Path, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("getent");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// A child of `getent` that keeps the pipe open cannot hold the
+    /// helper: at the time limit the whole group is killed (C121(4)).
+    #[test]
+    fn a_child_that_keeps_the_answer_open_is_killed_at_the_time_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child");
+        let getent = script(
+            dir.path(),
+            &format!(
+                "sleep 60 &\necho $! > '{}'\necho 'x:x:61184:61184::/:/bin/sh'\nexit 0",
+                pid_file.display()
+            ),
+        );
+        let started = Instant::now();
+        let error = ask(&getent, "passwd", &[61184], Duration::from_secs(1)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5), "{error}");
+        assert!(error.contains("no complete answer"), "{error}");
+        let child = std::fs::read_to_string(&pid_file).unwrap();
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::read_to_string(format!("/proc/{}/stat", child.trim()))
+                .map_or(true, |stat| stat.contains(") Z "))
+        });
+        assert!(gone, "the child {child} of getent still runs");
+    }
+
+    /// An answer is read only up to a bound, and a status that is neither
+    /// "found" nor "not found" refuses (C121(4)).
+    #[test]
+    fn a_long_answer_or_an_unknown_status_refuses_the_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let getent = script(dir.path(), "exec yes 'x:x:61184:61184::/:/bin/sh'");
+        let error = ask(&getent, "passwd", &[61184], Duration::from_secs(10)).unwrap_err();
+        assert!(error.contains("longer than"), "{error}");
+        for status in [1, 3, 127] {
+            let dir = tempfile::tempdir().unwrap();
+            let getent = script(dir.path(), &format!("exit {status}"));
+            let error = foreign_accounts(&getent, &[61184]).unwrap_err();
+            assert!(error.contains("neither"), "{status}: {error}");
+        }
+        for status in [0, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let getent = script(dir.path(), &format!("exit {status}"));
+            assert_eq!(
+                foreign_accounts(&getent, &[61184]).unwrap(),
+                BTreeSet::new()
+            );
+        }
+    }
+
+    #[test]
+    fn the_unit_of_a_process_is_read_from_its_control_group() {
+        let unified = "0::/system.slice/openseat-i-abc.service\n";
+        assert_eq!(
+            unit_of_cgroup(unified).as_deref(),
+            Some("openseat-i-abc.service")
+        );
+        let nested = "0::/system.slice/openseat-r-x.service/payload\n";
+        assert_eq!(
+            unit_of_cgroup(nested).as_deref(),
+            Some("openseat-r-x.service")
+        );
+        // A user's manager is a service too; the unit is the innermost.
+        let managed = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/web.service\n";
+        assert_eq!(unit_of_cgroup(managed).as_deref(), Some("web.service"));
+        assert_eq!(unit_of_cgroup("0::/user.slice/session-3.scope\n"), None);
+        assert_eq!(unit_of_cgroup("12:pids:/x.service\n"), None);
     }
 }

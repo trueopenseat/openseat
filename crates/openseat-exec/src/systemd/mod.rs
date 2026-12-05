@@ -53,6 +53,58 @@ pub const UNVERIFIED: &str = "The systemd backend was verified on Ubuntu 24.04 w
      distributions, a reading of \
      the helper and the build proxy by a second person, and a 24-hour run.";
 
+/// The sources of `passwd` and `group` the helper's `getent` sees: files,
+/// systemd's records, and modules that ask a local daemon over a Unix
+/// socket (sssd) or read a local file.
+const SEEN_SOURCES: [&str; 8] = [
+    "files",
+    "systemd",
+    "sss",
+    "compat",
+    "db",
+    "altfiles",
+    "mymachines",
+    "myhostname",
+];
+
+/// The sources that `/etc/nsswitch.conf`
+/// names for `passwd` or `group` and that the helper may not see. The
+/// helper asks the name service, through `getent`, whether an id it is
+/// about to give a space has an account it did not make (C121(4)); its unit
+/// can reach no other host (`IPAddressDeny=any`), so a module that asks a
+/// directory over the network itself (`ldap`, `nis`, ...)
+/// answers "not found" there, and an account it holds is not seen.
+pub fn name_service_warning(nsswitch_conf: &str) -> Option<String> {
+    let mut unseen = Vec::new();
+    for line in nsswitch_conf.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        let Some((database, sources)) = line.split_once(':') else {
+            continue;
+        };
+        let database = database.trim();
+        if database != "passwd" && database != "group" {
+            continue;
+        }
+        for source in sources.split_whitespace() {
+            // `[NOTFOUND=return]` and the like are actions, not sources.
+            if source.starts_with('[') || SEEN_SOURCES.contains(&source) {
+                continue;
+            }
+            unseen.push(format!("`{source}` for `{database}`"));
+        }
+    }
+    if unseen.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "/etc/nsswitch.conf names {}: the helper's unit cannot reach another host, so the \
+         helper does not see accounts that such a source holds, and may give a space the id \
+         of one of them. Serve those accounts through a local daemon (sssd), or choose an \
+         `isolation.uid_range` that none of them uses (see docs/platforms.md)",
+        unseen.join(", ")
+    ))
+}
+
 /// The standing warning, from what the probe established on this host.
 /// `None` when every protection was established by test here: then the
 /// backend is not called unfit, and only `UNVERIFIED` is said.
@@ -121,6 +173,9 @@ pub struct SystemdBackend {
     socket_owners: std::sync::Mutex<std::collections::HashMap<InstanceId, u32>>,
     /// The attempts of the last probe that answered.
     attempts: RwLock<Option<Vec<ProbeCheck>>>,
+    /// What the helper cannot see of the host's name service, read from
+    /// `/etc/nsswitch.conf` once (C121(4)).
+    name_service: Option<String>,
 }
 
 impl SystemdBackend {
@@ -154,6 +209,9 @@ impl SystemdBackend {
             owner_policy: OwnerPolicy::Strict,
             socket_owners: std::sync::Mutex::default(),
             attempts: RwLock::new(None),
+            name_service: std::fs::read_to_string("/etc/nsswitch.conf")
+                .ok()
+                .and_then(|text| name_service_warning(&text)),
         }
     }
 
@@ -377,7 +435,12 @@ impl Backend for SystemdBackend {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         caps.warning = standing_warning(&caps.protections);
-        caps.note = Some(UNVERIFIED.to_owned());
+        // Said wherever the note is: at start, by `check` and in the
+        // status of the backends.
+        caps.note = Some(match &self.name_service {
+            Some(unseen) => format!("{UNVERIFIED} {unseen}"),
+            None => UNVERIFIED.to_owned(),
+        });
         caps.location = Location::Node;
         caps.listen_modes = vec![ListenMode::Unix];
         caps.storage = Storage::Path;
@@ -583,11 +646,7 @@ impl Backend for SystemdBackend {
     }
 
     async fn remove_space(&self, space: SpaceId) -> Result<()> {
-        match self
-            .client
-            .perform(Operation::RemoveSpace { space_id: space })
-            .await
-        {
+        match self.client.remove_space(space).await {
             Err(e) if !e.is_not_found() => Err(e.into()),
             _ => Ok(()),
         }
@@ -1744,13 +1803,16 @@ mod tests {
                 ("space_data_empty", 4),
             ]
         );
-        // Every other operation still names the version that has it.
-        assert!(
-            requests
-                .iter()
-                .filter(|r| !r.operation.is_move())
-                .all(|r| r.version == 2)
-        );
+        // `prepare_space` and `remove_space` go in version 4 too, where
+        // the helper can say "busy" (C121 (5)); every other operation still
+        // names the version that has it.
+        for request in requests.iter().filter(|r| !r.operation.is_move()) {
+            let expected = match request.operation {
+                Operation::PrepareSpace { .. } | Operation::RemoveSpace { .. } => 4,
+                _ => 2,
+            };
+            assert_eq!(request.version, expected, "{}", request.operation.name());
+        }
     }
 
     #[tokio::test]
@@ -2103,6 +2165,22 @@ mod tests {
         assert!(standing_warning(&[]).is_some());
     }
 
+    #[test]
+    fn a_name_service_the_helper_cannot_reach_is_warned_about() {
+        let local = "passwd: files systemd sss # ldap, once it is set up\n\
+                     group: compat [NOTFOUND=return] systemd\n\
+                     hosts: files dns ldap\n# passwd: ldap\n";
+        assert_eq!(name_service_warning(local), None);
+        let remote = "passwd: files ldap systemd\ngroup: files nis\nshadow: files ldap\n";
+        let warning = name_service_warning(remote).unwrap();
+        assert!(
+            warning.contains("`ldap` for `passwd`, `nis` for `group`"),
+            "{warning}"
+        );
+        assert!(!warning.contains("shadow"), "{warning}");
+        assert!(warning.contains("uid_range"), "{warning}");
+    }
+
     #[tokio::test]
     async fn starting_writes_the_runtime_directory_and_sends_no_secret_to_the_helper() {
         let f = fixture(UnitState::Exited);
@@ -2319,6 +2397,17 @@ mod tests {
         );
         f.backend.remove_space(space).await.unwrap();
         assert_eq!(f.helper.operations(), ["prepare_space", "remove_space"]);
+        // Both in protocol version 4, where the helper can say "busy"
+        // (C121 (5)).
+        let versions: Vec<u32> = f
+            .helper
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.version)
+            .collect();
+        assert_eq!(versions, [4, 4]);
     }
 
     fn job(layout: &Layout) -> BuildJob {

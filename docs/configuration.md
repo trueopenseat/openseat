@@ -194,7 +194,7 @@ What the Hub does in this mode:
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `uid_range` | two integers | `[61184, 65519]` | The first and the last user id the helper may give to spaces and builds. The first must be lower than the last and at least 1000. The range must not include 65534, 65535 or 4294967295. The default is also systemd's range for `DynamicUser=` services: the helper never chooses an id that systemd gave out, that has an account it did not make, or that a process holds. |
+| `uid_range` | two integers | `[61184, 65519]` | The first and the last user id the helper may give to spaces and builds. The first must be lower than the last and at least 1000. The range must not include 65534, 65535 or 4294967295. The default is also systemd's range for `DynamicUser=` services: the helper never chooses an id that systemd gave out, that has an account it did not make, or that a process holds, and writes its accounts early in the boot so that systemd sees them. For a new installation, choose a range outside systemd's and outside every account, for example `[200000, 299999]`, so that no dynamic user can ever be given a space's id; why, and what the helper does not see (a name service that asks a server itself), is in [platforms.md](platforms.md#differences-found-and-what-the-helper-does). An existing installation keeps its range. |
 | `require` | list of protections | all six | The protections the backend must report. If one is missing, the Hub starts, serves its API, and refuses every deployment with `isolation.protection_missing`. No name may appear twice. |
 
 The six protections are `fs_isolation`, `distinct_identity`,

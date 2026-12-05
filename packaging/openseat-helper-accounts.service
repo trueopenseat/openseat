@@ -1,0 +1,55 @@
+# Writes the account of every user id that the data of True Open Seat holds
+# (spaces, builds, environments, trees of a move), early in the boot.
+#
+# The accounts are records in /run/userdb, which a reboot empties. Until
+# they are written again, systemd may give one of these ids to a service
+# with `DynamicUser=` (the helper's default range is also systemd's range
+# for dynamic users). This unit runs before sysinit.target, so before any
+# such service can start, and does not wait for the Hub's first request.
+# An id that systemd gave out all the same is reported in the journal, and
+# nothing of the space that holds it starts until an operator has acted
+# (docs/troubleshooting.md, "A space's id is a dynamic user's").
+#
+# It needs no bus and no network: it reads the configuration, the host's
+# own accounts and the data directory, and writes /run/userdb and the
+# root-owned marks under /var/lib/openseat/spaces.
+
+[Unit]
+Description=True Open Seat: accounts of the helper's user ids
+Documentation=https://github.com/trueopenseat/openseat
+DefaultDependencies=no
+After=local-fs.target systemd-sysusers.service systemd-tmpfiles-setup.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/etc/openseat/hub.toml
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/lib/openseat/openseat-helper restore-accounts --config /etc/openseat/hub.toml
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ProtectSystem=strict
+# Either may be missing on a host where the Hub has not run yet.
+ReadWritePaths=-/var/lib/openseat -/run/userdb
+ProtectHome=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=sysinit.target

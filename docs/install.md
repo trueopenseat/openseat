@@ -483,7 +483,11 @@ units. It creates the system user `openseat` and these paths:
 | `/etc/apparmor.d/openseat-pasta` | `root`; 0644. The AppArmor profile of `pasta` in the network units; a configuration file of the package, loaded at installation where AppArmor is enabled. |
 
 It enables `openseat-helper.socket` and `openseat-hub.service` and starts
-the socket. It does not start the Hub: the configuration comes first.
+the socket. It does not start the Hub: the configuration comes first. It
+also enables `openseat-helper-accounts.service`, which writes the accounts
+of the spaces' user ids early in every boot, before any service with a
+dynamic user of systemd can be given one of them; it does nothing until
+`/etc/openseat/hub.toml` exists.
 
 ### 2. Write the configuration
 
@@ -630,9 +634,11 @@ for 24 hours.
 
 ```bash
 sudo systemctl enable --now openseat-helper.socket openseat-hub.service
+sudo systemctl enable openseat-helper-accounts.service
 ```
 
-The helper starts when the Hub first asks it for something. Look at both
+The second line is what the package does: the accounts of the spaces'
+user ids are written early in every boot. The helper starts when the Hub first asks it for something. Look at both
 with:
 
 ```bash

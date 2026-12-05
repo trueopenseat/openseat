@@ -378,10 +378,13 @@ pub enum HelperErrorCode {
     /// that says it is not the run asked about; every other refusal of a
     /// question about a run means the helper could not find out.
     OtherRun,
-    /// Another request works on the same space right now (version 4,
-    /// answered only to the operations of a move): the same request asked
-    /// again later can succeed. Every other refusal of a move is final
-    /// until something changes on the host (C117).
+    /// Another request works on the same space right now, or a unit of
+    /// the space's user is stopping or was stopped a moment ago (answered
+    /// only to requests of version 4; the Hub sends `prepare_space` and
+    /// `remove_space` in it too): the same request asked again later can
+    /// succeed. Every other refusal of a move is final until something
+    /// changes on the host (C117, C121(5)). A hand-over or a take that has
+    /// renamed the data answers `Failed`, never `Refused` (C121(6)).
     Busy,
 }
 
