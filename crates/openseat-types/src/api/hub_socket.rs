@@ -182,8 +182,9 @@ pub struct Grant {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerApproval {
     pub approved: bool,
-    /// A digest of the approved state: the active version, the settings
-    /// and the secrets. Absent if nothing was approved yet.
+    /// A digest of the approved state: the active version, the settings,
+    /// the secrets and, from stage 4, the backend. Absent if nothing was
+    /// approved yet.
     #[serde(default)]
     pub approved_state: Option<String>,
     /// A digest of the current state, in the same form.
@@ -192,10 +193,12 @@ pub struct OwnerApproval {
     /// with who changed each last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed: Vec<StateChange>,
-    /// The backend the owner approved (stage 4).
+    /// The backend the space runs on, which approving approves (stage 4);
+    /// absent while the space has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
-    /// Whether the space's backend is unprotected (stage 4).
+    /// Whether the space's backend is unprotected (stage 4). Shown only:
+    /// an unprotected backend gets no external token, approved or not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub backend_unprotected: bool,
 }
@@ -203,7 +206,7 @@ pub struct OwnerApproval {
 /// A part of a space's state that differs from what its owner approved.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateChange {
-    /// `version`, `settings` or `secrets`.
+    /// `version`, `settings`, `secrets` or, from stage 4, `backend`.
     pub part: String,
     /// Who changed it last, if the event log still says.
     #[serde(default)]
@@ -218,6 +221,10 @@ pub struct StateChange {
     /// never their values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
+    /// For `backend`: the backend the owner approved, absent if none was;
+    /// the space's backend now is the approval's `backend`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_backend: Option<String>,
 }
 
 /// The body of `POST /spaces/{name}/owner-approval`: the state the owner
@@ -329,9 +336,41 @@ mod tests {
         assert_eq!(value["backend"], "default");
         assert_eq!(value["backend_unprotected"], true);
         assert_eq!(
-            serde_json::from_value::<OwnerApproval>(value).unwrap(),
+            serde_json::from_value::<OwnerApproval>(value.clone()).unwrap(),
             approval
         );
+        // An older client, which knows none of the new fields, reads it.
+        #[derive(Deserialize)]
+        struct Older {
+            approved: bool,
+            current_state: String,
+        }
+        let older: Older = serde_json::from_value(value).unwrap();
+        assert!(older.approved);
+        assert_eq!(older.current_state, "sha256:a");
+    }
+
+    #[test]
+    fn a_changed_backend_serialises_as_before_without_it() {
+        let before =
+            serde_json::json!({ "part": "version", "by": "bob", "at": null, "version": 2 });
+        let change: StateChange = serde_json::from_value(before.clone()).unwrap();
+        assert_eq!(change.approved_backend, None);
+        assert_eq!(serde_json::to_value(&change).unwrap(), before);
+        let moved = StateChange {
+            part: "backend".into(),
+            by: None,
+            at: None,
+            version: None,
+            names: Vec::new(),
+            approved_backend: Some("a".into()),
+        };
+        let value = serde_json::to_value(&moved).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({ "part": "backend", "by": null, "at": null, "approved_backend": "a" })
+        );
+        assert_eq!(serde_json::from_value::<StateChange>(value).unwrap(), moved);
     }
 
     #[test]

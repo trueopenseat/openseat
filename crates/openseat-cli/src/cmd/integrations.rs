@@ -529,8 +529,13 @@ pub fn run(ctx: &Ctx, args: IntegrationsArgs) -> Result<()> {
                 None,
             )?;
             ctx.out.emit(&approval, || {
+                let on = approval
+                    .backend
+                    .as_deref()
+                    .map(|b| format!(" on backend `{}`", output::clean(b)))
+                    .unwrap_or_default();
                 println!(
-                    "Approved the current state of space `{space}` ({}).",
+                    "Approved the current state of space `{space}`{on} ({}).",
                     approval.current_state
                 );
             });
@@ -571,15 +576,40 @@ fn owner_state(client: &Client, space: &str) -> Result<OwnerApproval> {
 /// Shows the space's state and what differs from what the owner approved,
 /// with who changed it, on standard error.
 fn show_state(space: &str, seen: &OwnerApproval) {
-    eprintln!(
-        "The state of space `{space}` (its version, settings and secrets) is {}.",
-        seen.current_state
-    );
-    if seen.changed.is_empty() {
-        eprintln!("It is the one you approved.");
-        return;
+    for line in state_lines(space, seen) {
+        eprintln!("{line}");
     }
-    eprintln!("It differs from what you approved:");
+}
+
+fn state_lines(space: &str, seen: &OwnerApproval) -> Vec<String> {
+    let mut lines = Vec::new();
+    match &seen.backend {
+        Some(backend) => {
+            lines.push(format!(
+                "The state of space `{space}` (its version, settings, secrets and backend) is {}.",
+                seen.current_state
+            ));
+            let mut on = format!("It runs on backend `{}`", output::clean(backend));
+            if seen.backend_unprotected {
+                on.push_str(
+                    ", which is unprotected: no external token is given to content there, \
+                     approved or not",
+                );
+            }
+            on.push('.');
+            lines.push(on);
+        }
+        // A Hub before stage 4, or a space that has no backend yet.
+        None => lines.push(format!(
+            "The state of space `{space}` (its version, settings and secrets) is {}.",
+            seen.current_state
+        )),
+    }
+    if seen.changed.is_empty() {
+        lines.push("It is the one you approved.".to_owned());
+        return lines;
+    }
+    lines.push("It differs from what you approved:".to_owned());
     for c in &seen.changed {
         let by =
             c.by.as_deref()
@@ -591,10 +621,24 @@ fn show_state(space: &str, seen: &OwnerApproval) {
                 let names: Vec<String> = c.names.iter().map(|n| output::clean(n)).collect();
                 format!(": {}", names.join(", "))
             }
+            (None, true) if c.part == "backend" => {
+                let now = seen
+                    .backend
+                    .as_deref()
+                    .map_or_else(|| "none".to_owned(), |b| format!("`{}`", output::clean(b)));
+                match &c.approved_backend {
+                    Some(approved) => format!(
+                        "; you approved backend `{}`, it is on {now}",
+                        output::clean(approved)
+                    ),
+                    None => format!("; you approved no backend, it is on {now}"),
+                }
+            }
             (None, true) => String::new(),
         };
-        eprintln!("  {}: changed by {by}{at}{what}", c.part);
+        lines.push(format!("  {}: changed by {by}{at}{what}", c.part));
     }
+    lines
 }
 
 /// A Hub older than this CLI has no route for a space's source: say so,
@@ -754,5 +798,59 @@ mod tests {
             "There is no space `x`, or you may not see it.",
         ));
         assert!(matches!(older_hub(&client, missing), Failure::Api(_)));
+    }
+
+    fn approval(backend: Option<&str>) -> OwnerApproval {
+        OwnerApproval {
+            approved: true,
+            approved_state: Some("s1".into()),
+            current_state: "s1".into(),
+            changed: Vec::new(),
+            backend: backend.map(str::to_owned),
+            backend_unprotected: false,
+        }
+    }
+
+    #[test]
+    fn the_state_shown_names_the_backend_to_be_approved() {
+        // A Hub before stage 4 names no backend: shown as before.
+        assert_eq!(
+            state_lines("nightly", &approval(None)),
+            [
+                "The state of space `nightly` (its version, settings and secrets) is s1.",
+                "It is the one you approved.",
+            ]
+        );
+        let mut moved = approval(Some("b"));
+        moved.approved = false;
+        moved.backend_unprotected = true;
+        moved
+            .changed
+            .push(openseat_types::api::hub_socket::StateChange {
+                part: "backend".into(),
+                by: Some("admin".into()),
+                at: None,
+                version: None,
+                names: Vec::new(),
+                approved_backend: Some("a".into()),
+            });
+        let lines = state_lines("nightly", &moved);
+        assert_eq!(
+            lines[0],
+            "The state of space `nightly` (its version, settings, secrets and backend) is s1."
+        );
+        assert!(
+            lines[1].starts_with("It runs on backend `b`, which is unprotected"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[3],
+            "  backend: changed by admin; you approved backend `a`, it is on `b`"
+        );
+        moved.changed[0].approved_backend = None;
+        assert_eq!(
+            state_lines("nightly", &moved)[3],
+            "  backend: changed by admin; you approved no backend, it is on `b`"
+        );
     }
 }

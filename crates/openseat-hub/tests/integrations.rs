@@ -1302,7 +1302,7 @@ async fn the_owners_token_needs_every_unit_of_the_space_made_from_the_approved_s
             id: openseat_types::id::BundleId::new(),
             created_at: now(),
             space_id: space.id,
-            content_hash: "sha256:aaaa".to_owned(),
+            content_hash: "sha256:bbbb".to_owned(),
             size: 1,
             file_count: 1,
         };
@@ -1840,4 +1840,172 @@ async fn a_variant_added_by_a_collaborator_needs_the_owners_approval() {
         .unwrap();
     assert_eq!(ask(socket).await.0, 200);
     f.app.hub_sockets.release(&unit);
+}
+
+/// Calls the Hub's API in process as the administrator, who owns the
+/// spaces of these tests.
+async fn as_admin(
+    f: &Fixture,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let client: IpAddr = [127, 0, 0, 1].into();
+    let token = f
+        .app
+        .auth
+        .exchange_password(
+            &TokenRequest {
+                username: "admin".to_owned(),
+                password: PASSWORD.to_owned(),
+                label: "test".to_owned(),
+                admin: true,
+                provider: None,
+            },
+            client,
+        )
+        .await
+        .unwrap()
+        .token;
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            body.map(|b| b.to_string()).unwrap_or_default(),
+        ))
+        .unwrap();
+    request.extensions_mut().insert(openseat_hub::api::Ctx {
+        request_id: "test-request".to_owned(),
+        client,
+        https: false,
+    });
+    let response = openseat_hub::api::router(Arc::clone(&f.app))
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+/// C56: an approval given on backend `a` does not count once the space is
+/// on `b`. The owner's token is withheld, the API names the backend part
+/// and the backend to be approved, approving it again releases the token,
+/// and a unit still made from the state on `a` does not get it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_on_one_backend_does_not_release_the_owners_token_on_another() {
+    use openseat_deploy::approval;
+    use openseat_store::repo::{BackendRepo, SpaceRepo};
+    let f = fixture().await;
+    connect(&f, &f.app.integrations, f.admin, "s1").await;
+    let (space, _, _) = owner_job(&f, 0).await;
+    // The space on `a`, approved there, with a run's unit made there.
+    f.app
+        .store
+        .record_space_backend(space.id, "a")
+        .await
+        .unwrap();
+    let on_a = f.app.store.space(space.id).await.unwrap().unwrap();
+    f.app
+        .store
+        .set_approved(
+            space.id,
+            &approval::everything(&on_a, f.admin, now()),
+            now(),
+        )
+        .await
+        .unwrap();
+    let version = on_a.active_version_id.unwrap();
+    let dir = f.dir.path().join("moved-units");
+    std::fs::create_dir_all(&dir).unwrap();
+    let place = openseat_exec::HubSocketPlace {
+        peer_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap()),
+        dir,
+    };
+    let bind = |space: &model::Space| {
+        let unit = openseat_types::id::InstanceId::new();
+        let socket = f
+            .app
+            .hub_sockets
+            .bind(
+                &place,
+                &unit,
+                space.id,
+                version,
+                Some(approval::unit_digest(space, version)),
+            )
+            .unwrap();
+        (unit, socket)
+    };
+    let ask = |socket: std::path::PathBuf| async move {
+        let (status, body) = on_socket(&socket, "/v1/integrations/o2/token", "{}").await;
+        (status, body["code"].as_str().map(str::to_owned))
+    };
+    let needed = (409, Some("integration.owner_approval_needed".to_owned()));
+    let (unit_a, socket_a) = bind(&on_a);
+    assert_eq!(ask(socket_a.clone()).await.0, 200);
+    let (status, shown) = as_admin(&f, "GET", "/api/v1/spaces/nightly", None).await;
+    assert_eq!(status, 200, "{shown}");
+    assert_eq!(shown["owner_approval"]["approved"], true, "{shown}");
+    assert_eq!(shown["owner_approval"]["backend"], "a", "{shown}");
+
+    // Moved to `b`: the version, settings and secrets are as approved.
+    f.app
+        .store
+        .set_space_backend(space.id, "a", "b")
+        .await
+        .unwrap();
+    assert_eq!(ask(socket_a.clone()).await, needed);
+    let (status, shown) = as_admin(&f, "GET", "/api/v1/spaces/nightly", None).await;
+    assert_eq!(status, 200, "{shown}");
+    let seen = &shown["owner_approval"];
+    assert_eq!(seen["approved"], false, "{seen}");
+    assert_eq!(seen["backend"], "b", "{seen}");
+    assert_eq!(seen["changed"].as_array().unwrap().len(), 1, "{seen}");
+    assert_eq!(seen["changed"][0]["part"], "backend", "{seen}");
+    assert_eq!(seen["changed"][0]["approved_backend"], "a", "{seen}");
+    assert_ne!(seen["current_state"], seen["approved_state"], "{seen}");
+    let on_b = f.app.store.space(space.id).await.unwrap().unwrap();
+    let (unit_b, socket_b) = bind(&on_b);
+    assert_eq!(ask(socket_b.clone()).await, needed);
+
+    // The owner approves the state seen on `b`.
+    let (status, approved) = as_admin(
+        &f,
+        "POST",
+        "/api/v1/spaces/nightly/owner-approval",
+        Some(serde_json::json!({ "state": seen["current_state"] })),
+    )
+    .await;
+    assert_eq!(status, 200, "{approved}");
+    assert_eq!(approved["approved"], true, "{approved}");
+    assert_eq!(approved["backend"], "b", "{approved}");
+    let stored = f.app.store.space_hub(space.id).await.unwrap().approved;
+    assert_eq!(stored.backend.as_deref(), Some("b"));
+    // The unit made on `a` still runs: no unit of the space gets the
+    // token while it does.
+    assert_eq!(ask(socket_b.clone()).await, needed);
+    f.app.hub_sockets.release(&unit_a);
+    assert_eq!(ask(socket_b).await.0, 200);
+    f.app.hub_sockets.release(&unit_b);
+
+    // A state seen on `b` is not approved once the space is back on `a`.
+    f.app
+        .store
+        .set_space_backend(space.id, "b", "a")
+        .await
+        .unwrap();
+    let (status, refused) = as_admin(
+        &f,
+        "POST",
+        "/api/v1/spaces/nightly/owner-approval",
+        Some(serde_json::json!({ "state": approved["current_state"] })),
+    )
+    .await;
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["code"], "conflict.revision", "{refused}");
 }

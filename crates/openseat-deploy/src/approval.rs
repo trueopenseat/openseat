@@ -10,7 +10,12 @@
 //!     with the version, since a deployment and a rollback set them; not
 //!     by one that keeps the space's settings (`keep_settings`, stage 3b),
 //!     since those may be a collaborator's that the owner never saw;
-//! *   the secrets, by their revision, approved when the owner changes one.
+//! *   the secrets, by their revision, approved when the owner changes one;
+//! *   the backend the space runs on (stage 4, C56), approved by `approve`
+//!     and by the owner's first deployment of the space, whose backend the
+//!     owner chose; never by a later deployment, so that a space moved to
+//!     another backend gets the owner's token there only once the owner
+//!     approved that backend.
 //!
 //! A change by anyone else leaves the approved parts as they were, so the
 //! state no longer matches until the owner approves it
@@ -18,11 +23,18 @@
 //! part it changed: a part the owner never approved stays unapproved, since
 //! its value may be a collaborator's that the owner never saw. The whole
 //! state is approved only by `approve`, or by attaching an integration as
-//! the owner's, both with the state the owner was shown.
+//! the owner's, both with the state the owner was shown; attaching keeps
+//! the backend the owner approved before, if any.
+//!
+//! Whether a backend is unprotected (C50) is not part of the approval: a
+//! backend found unprotected later withholds every external token by the
+//! safeguards' own rule, approved or not, and releases them again once it
+//! is protected, without the owner doing anything.
 
 use openseat_store::model::{Approved, Millis, Space};
 use openseat_store::repo::{IntegrationRepo, StoreResult};
 use openseat_types::api::hub_socket::OwnerApproval;
+use openseat_types::config::DEFAULT_BACKEND_NAME;
 use openseat_types::id::{UserId, VersionId};
 use openseat_types::settings::SpaceSettings;
 use sha2::{Digest, Sha256};
@@ -37,6 +49,8 @@ pub enum Part {
     VersionAlone,
     Settings,
     Secrets,
+    /// The backend the space runs on (stage 4, C56).
+    Backend,
 }
 
 impl Part {
@@ -45,6 +59,7 @@ impl Part {
             Part::Version | Part::VersionAlone => "version",
             Part::Settings => "settings",
             Part::Secrets => "secrets",
+            Part::Backend => "backend",
         }
     }
 }
@@ -63,6 +78,11 @@ pub fn differing(approved: &Approved, space: &Space) -> Vec<Part> {
     }
     if !by_owner || approved.secrets_revision != Some(space.secrets_revision) {
         parts.push(Part::Secrets);
+    }
+    // Compared as they are: a backend missing on one side is not the same
+    // as one named on the other.
+    if !by_owner || approved.backend != space.backend {
+        parts.push(Part::Backend);
     }
     parts
 }
@@ -126,12 +146,35 @@ pub fn changed_settings(old: &SpaceSettings, new: &SpaceSettings) -> Vec<String>
     out
 }
 
-/// A digest of a whole state, for display.
-pub fn state_digest(version: Option<VersionId>, settings: &str, secrets_revision: i64) -> String {
-    let text = format!(
+/// A digest of a whole state: shown, and given to each unit made from it.
+///
+/// The backend is part of it, so that a unit made on one backend never
+/// matches an approval given on another. A state with no backend, or on
+/// the backend of an installation without `[[backends]]`, has the digest
+/// it had before stage 4 (C48): an approval and the state shown for it
+/// stay what they were at the upgrade. Those two share a digest; whether
+/// the backend is the approved one is decided by [`is_approved`], which
+/// compares the names themselves.
+pub fn state_digest(
+    version: Option<VersionId>,
+    settings: &str,
+    secrets_revision: i64,
+    backend: Option<&str>,
+) -> String {
+    let mut text = format!(
         "{}\n{settings}\n{secrets_revision}",
         version.map(|v| v.to_string()).unwrap_or_default()
     );
+    match backend {
+        None => {}
+        Some(name) if name == DEFAULT_BACKEND_NAME => {}
+        // After the secrets' revision, a number: no other state's text
+        // can end the same way.
+        Some(name) => {
+            text.push_str("\nbackend ");
+            text.push_str(name);
+        }
+    }
     hex(&Sha256::digest(text.as_bytes()))
 }
 
@@ -145,15 +188,19 @@ pub fn is_approved(approved: &Approved, space: &Space, version: Option<VersionId
         && approved.version_id == version
         && approved.settings.as_deref() == Some(settings_digest(&space.settings).as_str())
         && approved.secrets_revision == Some(space.secrets_revision)
+        && approved.backend == space.backend
 }
 
 /// The digest of the approved state, in the form of [`state_digest`];
 /// `None` while a part was never approved.
 pub fn approved_digest(approved: &Approved) -> Option<String> {
     match (&approved.settings, approved.secrets_revision) {
-        (Some(settings), Some(secrets)) if approved.version_id.is_some() => {
-            Some(state_digest(approved.version_id, settings, secrets))
-        }
+        (Some(settings), Some(secrets)) if approved.version_id.is_some() => Some(state_digest(
+            approved.version_id,
+            settings,
+            secrets,
+            approved.backend.as_deref(),
+        )),
         _ => None,
     }
 }
@@ -206,21 +253,32 @@ pub fn owner_token_allowed<'a>(
     Ok(())
 }
 
-/// The digest of the state a unit is made from, for [`owner_token_allowed`].
+/// The digest of the state a unit is made from, for [`owner_token_allowed`],
+/// on the space's backend.
 pub fn unit_digest(space: &Space, version: VersionId) -> String {
+    unit_digest_on(space, version, space.backend.as_deref())
+}
+
+/// The digest of the state a unit of `version` is made from on `backend`,
+/// the backend that runs it: its version's.
+pub fn unit_digest_on(space: &Space, version: VersionId, backend: Option<&str>) -> String {
     state_digest(
         Some(version),
         &settings_digest(&space.settings),
         space.secrets_revision,
+        backend,
     )
 }
 
-/// The approval as the API shows it.
-pub fn view(approved: &Approved, space: &Space) -> OwnerApproval {
+/// The approval as the API shows it. `backend` is the space's backend,
+/// the one `approve` approves, and `backend_unprotected` whether the Hub
+/// finds it unprotected (C50), which is shown and approves nothing.
+pub fn view(approved: &Approved, space: &Space, backend_unprotected: bool) -> OwnerApproval {
     let current = state_digest(
         space.active_version_id,
         &settings_digest(&space.settings),
         space.secrets_revision,
+        space.backend.as_deref(),
     );
     let approved_state = approved_digest(approved);
     OwnerApproval {
@@ -228,15 +286,15 @@ pub fn view(approved: &Approved, space: &Space) -> OwnerApproval {
         approved_state,
         current_state: current,
         changed: Vec::new(),
-        // Shown from stage 4's approval of the backend on.
-        backend: None,
-        backend_unprotected: false,
+        backend: space.backend.clone(),
+        backend_unprotected,
     }
 }
 
 /// The approval after `actor` changed `part` of `space`, which is the
 /// space as it is after the change. `None` when nothing changes: the
-/// actor is not the owner.
+/// actor is not the owner. The backend is never approved here, also not
+/// by the owner's deployment: see [`after_first_deployment`].
 pub fn after_change(
     approved: &Approved,
     space: &Space,
@@ -274,12 +332,34 @@ pub fn after_change(
             next.secrets_revision = Some(space.secrets_revision);
             next.secrets_at = Some(now);
         }
+        // Only `approve` and the owner's first deployment approve it.
+        Part::Backend => return None,
     }
     next.by = Some(actor);
     Some(next)
 }
 
-/// The whole current state, approved by `by`.
+/// The approval after the owner's first deployment of `space`: what
+/// [`after_change`] gives for `part`, with the space's backend approved
+/// while this owner had approved none, since the owner chose it. The
+/// caller decides that the deployment is the first: every deployment of
+/// the space so far was the owner's own.
+pub fn after_first_deployment(
+    approved: &Approved,
+    space: &Space,
+    actor: UserId,
+    part: Part,
+    now: Millis,
+) -> Option<Approved> {
+    let mut next = after_change(approved, space, actor, part, now)?;
+    if next.backend.is_none() {
+        next.backend = space.backend.clone();
+    }
+    Some(next)
+}
+
+/// The whole current state, backend included, approved by `by`: what
+/// `openseat integrations approve` stores.
 pub fn everything(space: &Space, by: UserId, now: Millis) -> Approved {
     Approved {
         version_id: space.active_version_id,
@@ -289,13 +369,33 @@ pub fn everything(space: &Space, by: UserId, now: Millis) -> Approved {
         version_at: Some(now),
         settings_at: Some(now),
         secrets_at: Some(now),
-        // The backend is approved by stage 4's own rule, not here yet.
-        backend: None,
+        backend: space.backend.clone(),
+    }
+}
+
+/// The current state approved by `by` when an integration is attached as
+/// theirs: everything but the backend, which stays the one `by` approved
+/// in `previous`, if any (C56: only `approve` approves a backend).
+pub fn everything_but_the_backend(
+    previous: &Approved,
+    space: &Space,
+    by: UserId,
+    now: Millis,
+) -> Approved {
+    Approved {
+        backend: if previous.by == Some(by) {
+            previous.backend.clone()
+        } else {
+            None
+        },
+        ..everything(space, by, now)
     }
 }
 
 /// When the owner last approved `part`; `None` while this owner never
-/// approved it, so that every change to it is shown.
+/// approved it, so that every change to it is shown. Also `None` for the
+/// backend, whose approval keeps no time: while it differs, the last move
+/// of the space is shown, whenever it was.
 pub fn approved_at(approved: &Approved, space: &Space, part: Part) -> Option<Millis> {
     if approved.by != Some(space.owner_id) {
         return None;
@@ -304,6 +404,7 @@ pub fn approved_at(approved: &Approved, space: &Space, part: Part) -> Option<Mil
         Part::Version | Part::VersionAlone => approved.version_at,
         Part::Settings => approved.settings_at,
         Part::Secrets => approved.secrets_at,
+        Part::Backend => None,
     }
 }
 
@@ -321,6 +422,25 @@ pub async fn record<S: IntegrationRepo>(
     }
     let hub = store.space_hub(space.id).await?;
     if let Some(next) = after_change(&hub.approved, space, actor, part, now) {
+        store.set_approved(space.id, &next, now).await?;
+    }
+    Ok(())
+}
+
+/// Records what the owner's first deployment of the space approved: as
+/// [`record`], and the backend by [`after_first_deployment`].
+pub async fn record_first_deployment<S: IntegrationRepo>(
+    store: &S,
+    space: &Space,
+    actor: UserId,
+    part: Part,
+    now: Millis,
+) -> StoreResult<()> {
+    if actor != space.owner_id {
+        return Ok(());
+    }
+    let hub = store.space_hub(space.id).await?;
+    if let Some(next) = after_first_deployment(&hub.approved, space, actor, part, now) {
         store.set_approved(space.id, &next, now).await?;
     }
     Ok(())
@@ -363,6 +483,235 @@ mod tests {
         assert_ne!(settings_digest(&plain), settings_digest(&more));
     }
 
+    /// The digests of a state, computed before stage 4: an approval of a
+    /// space on the backend of an installation without `[[backends]]`,
+    /// and the state shown for it, keep them byte for byte (C48).
+    const VERSION: &str = "0192f3a0-0000-7000-8000-000000000001";
+    const STATE_BEFORE: &str = "282b4e5a71eb17967583d37b992b1ff2a78a82d1a5bc77d93316b0b105d628fa";
+
+    #[test]
+    fn a_state_on_the_default_backend_keeps_its_digest() {
+        let owner = UserId::new();
+        let mut space = space(owner);
+        space.active_version_id = Some(VERSION.parse().unwrap());
+        space.secrets_revision = 3;
+        space.settings.job.retries = Some(2);
+        // An approval given before stage 4: no backend on either side.
+        let before = everything(&space, owner, 1);
+        assert_eq!(before.backend, None);
+        assert_eq!(approved_digest(&before).as_deref(), Some(STATE_BEFORE));
+        assert_eq!(view(&before, &space, false).current_state, STATE_BEFORE);
+        // The upgrade gives the space and the owner's approval the
+        // default backend (C60): it is still approved, with the same
+        // digests, and a unit made afterwards matches it.
+        let mut assigned = before.clone();
+        assigned.backend = Some(DEFAULT_BACKEND_NAME.into());
+        space.backend = Some(DEFAULT_BACKEND_NAME.into());
+        assert!(differing(&assigned, &space).is_empty());
+        assert!(is_approved(&assigned, &space, space.active_version_id));
+        assert_eq!(approved_digest(&assigned).as_deref(), Some(STATE_BEFORE));
+        let shown = view(&assigned, &space, false);
+        assert!(shown.approved);
+        assert_eq!(shown.current_state, STATE_BEFORE);
+        assert_eq!(shown.backend.as_deref(), Some(DEFAULT_BACKEND_NAME));
+        let unit = unit_digest(&space, space.active_version_id.unwrap());
+        assert_eq!(unit, STATE_BEFORE);
+        assert_eq!(
+            owner_token_allowed(&assigned, &space, false, [Some(unit.as_str())]),
+            Ok(())
+        );
+    }
+
+    fn on(owner: UserId, backend: &str) -> Space {
+        Space {
+            backend: Some(backend.into()),
+            ..space(owner)
+        }
+    }
+
+    #[test]
+    fn an_approval_on_one_backend_does_not_count_on_another() {
+        let owner = UserId::new();
+        let on_a = on(owner, "a");
+        let approved = everything(&on_a, owner, 1);
+        assert_eq!(approved.backend.as_deref(), Some("a"));
+        assert!(is_approved(&approved, &on_a, on_a.active_version_id));
+        let unit_a = unit_digest(&on_a, on_a.active_version_id.unwrap());
+        assert_eq!(
+            owner_token_allowed(&approved, &on_a, false, [Some(unit_a.as_str())]),
+            Ok(())
+        );
+
+        // Moved to `b`: everything else is as approved.
+        let on_b = Space {
+            backend: Some("b".into()),
+            ..on_a.clone()
+        };
+        assert_eq!(differing(&approved, &on_b), [Part::Backend]);
+        assert!(!is_approved(&approved, &on_b, on_b.active_version_id));
+        assert!(!view(&approved, &on_b, false).approved);
+        assert_eq!(view(&approved, &on_b, false).backend.as_deref(), Some("b"));
+        let unit_b = unit_digest(&on_b, on_b.active_version_id.unwrap());
+        assert_eq!(
+            owner_token_allowed(&approved, &on_b, false, [Some(unit_b.as_str())]),
+            Err(Withheld::StateNotApproved)
+        );
+        // The state shown differs, so that an approval of what was seen
+        // on `a` is refused as stale on `b`.
+        assert_ne!(
+            view(&approved, &on_b, false).current_state,
+            view(&approved, &on_a, false).current_state
+        );
+
+        // The owner's own changes approve their part, never the backend.
+        for part in [
+            Part::Version,
+            Part::VersionAlone,
+            Part::Settings,
+            Part::Secrets,
+        ] {
+            let after = after_change(&approved, &on_b, owner, part, 2).unwrap();
+            assert_eq!(after.backend.as_deref(), Some("a"), "{part:?}");
+            assert_eq!(differing(&after, &on_b), [Part::Backend], "{part:?}");
+        }
+        assert_eq!(
+            after_change(&approved, &on_b, owner, Part::Backend, 2),
+            None
+        );
+        // Nor does the owner's first deployment change an approved backend.
+        let first = after_first_deployment(&approved, &on_b, owner, Part::Version, 2).unwrap();
+        assert_eq!(first.backend.as_deref(), Some("a"));
+        // Nor attaching an integration as the owner's.
+        let attached = everything_but_the_backend(&approved, &on_b, owner, 2);
+        assert_eq!(attached.backend.as_deref(), Some("a"));
+        assert!(!is_approved(&attached, &on_b, on_b.active_version_id));
+
+        // Approving again restores it, on `b`.
+        let again = everything(&on_b, owner, 3);
+        assert!(differing(&again, &on_b).is_empty());
+        assert_eq!(
+            owner_token_allowed(&again, &on_b, false, [Some(unit_b.as_str())]),
+            Ok(())
+        );
+        // A unit still running from the state on `a` does not match it.
+        assert_eq!(
+            owner_token_allowed(&again, &on_b, false, [Some(unit_a.as_str())]),
+            Err(Withheld::OtherUnit)
+        );
+        assert_ne!(approved_digest(&again), approved_digest(&approved));
+    }
+
+    #[test]
+    fn the_digest_covers_the_backend() {
+        let owner = UserId::new();
+        let on_a = on(owner, "a");
+        let version = on_a.active_version_id.unwrap();
+        let none = Space {
+            backend: None,
+            ..on_a.clone()
+        };
+        let digests = [
+            unit_digest(&none, version),
+            unit_digest(&on_a, version),
+            unit_digest(&on(owner, "b"), version),
+            unit_digest_on(&on_a, version, Some("b")),
+        ];
+        assert_ne!(digests[0], digests[1]);
+        assert_ne!(digests[1], digests[2]);
+        assert_eq!(digests[2], digests[3]);
+        // A stored approval on `a` cannot be given as one on `b`: its
+        // digest is that of `a`.
+        let approved = everything(&on_a, owner, 1);
+        assert_eq!(approved_digest(&approved).as_ref(), Some(&digests[1]));
+        let replayed = Approved {
+            backend: Some("b".into()),
+            ..approved.clone()
+        };
+        assert_ne!(approved_digest(&replayed), approved_digest(&approved));
+    }
+
+    #[test]
+    fn a_missing_backend_is_not_another_one() {
+        let owner = UserId::new();
+        // An approval with no backend recorded does not count for a space
+        // that has one, nor one with a backend for a space that has none.
+        let on_a = on(owner, "a");
+        let none = Space {
+            backend: None,
+            ..on_a.clone()
+        };
+        let unrecorded = everything(&none, owner, 1);
+        assert_eq!(differing(&unrecorded, &on_a), [Part::Backend]);
+        assert!(!is_approved(&unrecorded, &on_a, on_a.active_version_id));
+        let recorded = everything(&on_a, owner, 1);
+        assert_eq!(differing(&recorded, &none), [Part::Backend]);
+        assert!(!is_approved(&recorded, &none, none.active_version_id));
+        // Nor does the name of the default backend stand for none.
+        let default = Space {
+            backend: Some(DEFAULT_BACKEND_NAME.into()),
+            ..none.clone()
+        };
+        assert_eq!(differing(&unrecorded, &default), [Part::Backend]);
+        // A space with no backend yet, approved as it is: nothing differs.
+        assert!(differing(&unrecorded, &none).is_empty());
+        assert!(is_approved(&unrecorded, &none, none.active_version_id));
+        // An approval by anyone but the owner differs in every part.
+        let mut other = none.clone();
+        other.owner_id = UserId::new();
+        assert_eq!(
+            differing(&unrecorded, &other),
+            [Part::Version, Part::Settings, Part::Secrets, Part::Backend]
+        );
+    }
+
+    #[test]
+    fn the_owners_first_deployment_approves_the_backend_it_chose() {
+        let owner = UserId::new();
+        let collaborator = UserId::new();
+        let on_a = on(owner, "a");
+        // Nothing approved yet; the owner's first deployment.
+        let first =
+            after_first_deployment(&Approved::default(), &on_a, owner, Part::Version, 1).unwrap();
+        assert_eq!(first.backend.as_deref(), Some("a"));
+        assert_eq!(differing(&first, &on_a), [Part::Secrets]);
+        // Any other deployment of the owner's does not.
+        let later = after_change(&Approved::default(), &on_a, owner, Part::Version, 1).unwrap();
+        assert_eq!(later.backend, None);
+        assert_eq!(differing(&later, &on_a), [Part::Secrets, Part::Backend]);
+        // Nor anyone else's deployment, first or not.
+        assert_eq!(
+            after_first_deployment(&Approved::default(), &on_a, collaborator, Part::Version, 1),
+            None
+        );
+        // A previous owner's approved backend is not the new owner's.
+        let previous = everything(&on_a, collaborator, 1);
+        let first = after_first_deployment(&previous, &on_a, owner, Part::Version, 2).unwrap();
+        assert_eq!(first.backend.as_deref(), Some("a"));
+        assert_eq!(first.by, Some(owner));
+        let attached = everything_but_the_backend(&previous, &on_a, owner, 2);
+        assert_eq!(attached.backend, None);
+        assert_eq!(differing(&attached, &on_a), [Part::Backend]);
+    }
+
+    #[test]
+    fn a_backend_found_unprotected_keeps_its_approval() {
+        // C50: whether the backend is unprotected is the safeguards' to
+        // judge, for every token; the approval is of the backend's name,
+        // and does not change when the backend is found unprotected.
+        let owner = UserId::new();
+        let on_a = on(owner, "a");
+        let approved = everything(&on_a, owner, 1);
+        let protected = view(&approved, &on_a, false);
+        let unprotected = view(&approved, &on_a, true);
+        assert!(unprotected.backend_unprotected);
+        assert!(unprotected.approved);
+        assert!(unprotected.changed.is_empty());
+        assert_eq!(unprotected.current_state, protected.current_state);
+        assert_eq!(unprotected.approved_state, protected.approved_state);
+        assert!(differing(&approved, &on_a).is_empty());
+        assert_eq!(approved_at(&approved, &on_a, Part::Backend), None);
+    }
+
     fn space(owner: UserId) -> Space {
         Space {
             id: SpaceId::new(),
@@ -395,10 +744,10 @@ mod tests {
         ));
         let all = everything(&space, owner, 5);
         assert!(is_approved(&all, &space, space.active_version_id));
-        assert!(view(&all, &space).approved);
+        assert!(view(&all, &space, false).approved);
         assert_eq!(
-            view(&all, &space).approved_state.as_deref(),
-            Some(view(&all, &space).current_state.as_str())
+            view(&all, &space, false).approved_state.as_deref(),
+            Some(view(&all, &space, false).current_state.as_str())
         );
     }
 
@@ -467,7 +816,7 @@ mod tests {
         // The space got another owner: the previous owner's approval lapses.
         space.owner_id = UserId::new();
         assert!(!is_approved(&approved, &space, space.active_version_id));
-        assert!(!view(&approved, &space).approved);
+        assert!(!view(&approved, &space, false).approved);
         assert_eq!(
             owner_token_allowed(&approved, &space, false, []),
             Err(Withheld::StateNotApproved)
