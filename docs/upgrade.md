@@ -329,6 +329,27 @@ they do.
 If a deployment was in progress when the Hub stopped, it is marked failed
 with `deploy.interrupted`. Deploy again.
 
+**An upgrade of the host's system.** An environment is built for the
+platform it was built on: the distribution, its version and the
+architecture. After an upgrade of the host's system, a space whose
+environment was built for the platform before is in the state
+`platform_changed`, and none of its instances is started, until it is
+deployed again. An administrator deploys them all again, with their
+settings, with one command:
+
+```bash
+openseat admin rebuild --all
+```
+
+The spaces are taken one after another; each is a deployment of its
+active version by the administrator, with the trigger `rebuild`. A space
+whose build fails keeps what it had and is listed as `failed`; the cause
+is in its deployment's log. A space that follows a branch goes on
+following it. A space with an integration attached as `owner` is skipped
+unless `--include-owner-integrations` is given, since its owner must
+approve it again afterwards. See `openseat admin rebuild` in
+[cli.md](./cli.md#openseat-admin).
+
 People may keep the `openseat` client of stage 1 after the Hub is upgraded.
 It works without the new commands: it signs in with a password, deploys,
 and shows the status and the logs of a space, and deletes it.

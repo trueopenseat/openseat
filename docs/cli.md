@@ -600,9 +600,48 @@ Administration. Needs the admin role and a token from `openseat login
 | `admin integrations update <NAME> [--display-name <TEXT>] [--client-secret-file <FILE>] [--scope <SCOPE>]... [--no-scopes]` | Change what may be changed. New scopes make every user connect again. |
 | `admin integrations delete <NAME> [--yes]` | Remove an integration with its connections and sources; the service is asked to revoke each token. |
 | `admin integrations disconnect <USER> <INTEGRATION>` | Remove a user's connection. |
+| `admin rebuild <SPACE>... \| --all [--include-owner-integrations] [--no-wait]` | Rebuild spaces against the platform the server has now, such as after an upgrade of its host. Below. |
+| `admin rebuilds <ID> [--cancel]` | Show a rebuild, or cancel it after the deployment under way. |
 
 ```bash
 openseat admin users create alice --role publisher
+```
+
+**Rebuilding.** `openseat admin rebuild` deploys the active version of
+each named space again, or with `--all` of every space that has one, one
+space after another. Each is an ordinary deployment of the active
+version's bundle that keeps the space's settings: its environment is
+built again where the platform changed, the new version starts, becomes
+ready and takes over, and the old one drains. Requests are served
+throughout. The deployment is by you, with the trigger `rebuild`.
+
+*   A space whose deployment fails keeps the version it ran, and the
+    rebuild goes on with the next. The command prints each space as it
+    ends, and ends with exit code 1 when one failed or the rebuild was
+    cancelled.
+*   A space that follows a branch goes on following it: the rebuild
+    deploys the commit that was active, and the next push deploys as
+    before. A push during the rebuild is deployed after it.
+*   A space with an integration attached as `owner` is skipped and listed
+    first with the reason, unless `--include-owner-integrations` is given.
+    A rebuilt space needs its owner's approval again (`openseat
+    integrations approve`) before the owner's account is used, as after
+    any deployment by someone else.
+*   A space with no active version is skipped. A space with a deployment
+    in progress is rebuilt after that deployment, from what it made
+    active.
+*   One rebuild runs at a time (`rebuild.in_progress`). It is stored: a
+    Hub that stops during it goes on with the next space when it starts
+    again, and the space whose deployment was cut off is reported
+    `failed`. `--no-wait` starts it and returns; `openseat admin rebuilds
+    <id>` shows it, and `--cancel` stops it once the deployment under way
+    has ended.
+*   A rebuild sends no mail, and like any deployment adds a version; the
+    oldest versions beyond those kept go as after any deployment.
+
+```bash
+openseat admin rebuild --all
+openseat admin rebuild sales-report forecasts --no-wait
 ```
 
 ## `openseat-hub`
