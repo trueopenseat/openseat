@@ -13,7 +13,11 @@
 //! ```
 //!
 //! Each mode is described in its module. Status 2 means the command line
-//! was not understood. The binary is static (musl) and built with
+//! was not understood. Every mode first closes the descriptors above 2 it
+//! inherited; the modes that run a command (`exec`, `relay`, `selftest`)
+//! then block the signals they pass on to it (`signals`). They start the
+//! command through the internal mode `shim start -- <command...>`, which
+//! unblocks the signals and then becomes the command. The binary is static (musl) and built with
 //! `panic = "abort"`; it is written not to panic on anything it reads.
 
 use std::ffi::OsString;
@@ -23,6 +27,7 @@ mod exec;
 mod maint;
 mod probe;
 mod selftest;
+mod signals;
 
 /// JSON text for the modes that print an object.
 mod json {
@@ -67,12 +72,21 @@ fn main() -> ExitCode {
         eprintln!("openseat-shim: {USAGE}");
         return ExitCode::from(2);
     };
+    signals::close_inherited();
+    if matches!(mode.to_str(), Some("exec" | "relay" | "selftest"))
+        && let Err(e) = signals::block()
+    {
+        eprintln!("openseat-shim: cannot block the signals it passes on: {e}");
+        return ExitCode::from(126);
+    }
     let status = match mode.to_str() {
         Some("exec") => exec::exec(rest),
         Some("relay") => exec::relay(rest),
         Some("maint") => maint::run(rest),
         Some("probe") => probe::run(rest),
         Some("selftest") => selftest::run(rest),
+        // Internal: how `exec`, `relay` and `selftest` start a command.
+        Some("start") => signals::start(rest),
         _ => {
             eprintln!(
                 "openseat-shim: `{}` is not a mode; {USAGE}",

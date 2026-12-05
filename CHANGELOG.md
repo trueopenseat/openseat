@@ -3504,3 +3504,45 @@ later piece.
   named `main`, an owner integration's token released through the Hub
   socket after the upgrade, and the lines of `openseat-hub check` on a
   `systemd` host.
+
+### Stage 4, piece 4.3-B: signals and descriptors
+
+This replaces the "Not done" item of the section above: both are done.
+
+- The shim passes signals on (C82). In `exec`, `relay` and `selftest` it
+  blocks `TERM`, `INT`, `HUP`, `QUIT`, `USR1` and `USR2` first thing, in
+  every thread; one thread waits for them and sends each to the command's
+  process group. This works when the shim is the first process of a
+  container, where a signal without a handler is dropped. A signal that
+  comes before the command starts stays pending and is passed on once it
+  has started. Each signal is passed on as it comes; a second `TERM` is a
+  second `TERM`, and the shim never turns a signal into `KILL`. The
+  deadline keeps its own `TERM` and, 5 s later, `KILL`. Once the
+  command's first process has ended (and before it is reaped, so that its
+  group id cannot be another's), nothing is passed on any more.
+- The command starts with no signal blocked. The standard library does
+  not empty the signal mask of a process it starts, so the shim starts the
+  command through its internal mode `shim start -- <command...>`, which
+  empties the mask and then becomes the command by `exec` (same process,
+  same group). A command that cannot be run still ends with 127 or 126.
+- Every mode first closes the descriptors above 2 it inherited, by the
+  numbers in `/proc/self/fd`. The command gets only standard input,
+  output and error.
+- The shim now depends on `nix` 0.32 too, with the feature `signal` only
+  and without default features; `cargo xtask check-deps` checks the
+  features (`SOLE_DEPENDENCIES` names, per crate, the dependencies and
+  their allowed features). The workspace's `nix` entry has no features
+  any more: `openseat-pam` names `user` itself, so that neither crate gets
+  the other's features in a build of that crate alone.
+- Tests (`crates/openseat-shim/tests/exec.rs`):
+  `term_reaches_the_whole_group` (no longer ignored),
+  `a_term_to_the_shim_ends_the_command_and_the_record_says_so`,
+  `a_command_that_ignores_term_is_ended_by_the_deadline_as_before`,
+  `a_signal_that_comes_before_the_command_starts_is_not_lost`,
+  `signals_after_the_command_ended_do_nothing_wrong`,
+  `the_command_starts_with_no_signal_blocked` (for `exec`, `relay` and
+  `selftest`), `the_command_gets_no_descriptor_the_shim_inherited` and,
+  as root, `as_the_first_process_of_a_pid_namespace_term_reaches_the_command`.
+  `OPENSEAT_TEST_SHIM` runs these tests against another build of the
+  shim, such as the static one.
+- The static shim grew by about 32 KB (4 %) on both architectures.

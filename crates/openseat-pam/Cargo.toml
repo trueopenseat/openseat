@@ -14,7 +14,7 @@ publish.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 openseat-types.workspace = true
 nonstick.workspace = true
-nix.workspace = true
+nix = { workspace = true, features = ["user"] }
 rustix = { workspace = true, features = ["net"] }
 serde.workspace = true
 serde_json.workspace = true

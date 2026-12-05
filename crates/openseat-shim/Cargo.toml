@@ -11,8 +11,8 @@ publish.workspace = true
 # The library: the environment file, the archive, the tree rules, the exit
 # record and the build's relay. The binary: `shim`, installed as
 # /usr/lib/openseat/shim and built static for musl with the profile `shim`
-# (scripts/build-release.sh). It depends on rustix only (C82); `cargo
-# xtask check-deps` keeps it so.
+# (scripts/build-release.sh). It depends on rustix and on nix with the
+# feature `signal` only (C82); `cargo xtask check-deps` keeps it so.
 [lib]
 name = "openseat_shim"
 path = "src/lib.rs"
@@ -23,6 +23,9 @@ path = "src/main.rs"
 
 [dependencies]
 rustix.workspace = true
+# Signals blocked, waited for and passed on, `waitid`, and `close` of
+# inherited descriptors by number: safe functions here, `unsafe` in rustix.
+nix = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
 tempfile.workspace = true

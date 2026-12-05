@@ -237,21 +237,46 @@ an image is; `shim probe` makes the attempts of the protection probes.
 
 It has to run in images whose C library is unknown, or that have none, so
 it is a static program for musl (`x86_64-unknown-linux-musl`;
-`aarch64-unknown-linux-musl` is built in CI too). It depends on `rustix`
-alone and is built with `panic = "abort"`. The package build and
+`aarch64-unknown-linux-musl` is built in CI too). It depends on `rustix`,
+and on `nix` with the feature `signal` only, and is built with
+`panic = "abort"`. The package build and
 `scripts/verify-release.sh` refuse a shim with a program interpreter.
 
-**Signals sent to the shim are not passed on to the command.** Doing so
-needs a signal handler or a blocked signal mask, which the workspace's
-rules (no `unsafe`, the shim on `rustix` alone) do not allow. A container
-that is stopped is therefore ended by the runtime's kill after its grace
-period, not by a `TERM` to the command; the deadline the shim keeps does
-send `TERM` to the whole group, and `KILL` 5 s later.
+**Signals.** The kernel drops a signal sent to the first process of a
+container when that process has no handler. So the shim blocks `TERM`,
+`INT`, `HUP`, `QUIT`, `USR1` and `USR2` as soon as it starts; a blocked
+signal stays pending, and one thread of the shim takes each and sends it
+to the command's process group. `podman stop` therefore reaches the
+command, and an app can shut down cleanly.
+
+*   A signal that arrives before the command has started is passed on
+    once it has started.
+*   Each signal is passed on as it comes. A second `TERM` is passed on as
+    a second `TERM`. The shim never sends `KILL` because of a signal; the
+    runtime sends `KILL` itself when its grace period is over.
+*   The shim's own deadline is kept as before: `TERM` to the group at the
+    deadline and `KILL` 5 s later, whatever signals were passed on.
+*   After the command's first process has ended, signals are taken and
+    dropped.
+*   The command starts with no signal blocked. The shim starts it through
+    its internal mode `shim start`, which empties the signal mask and then
+    becomes the command. The standard library of Rust does not empty the
+    mask of a process it starts, and doing it there needs `unsafe`.
+*   The modes that run a command do this: `exec`, `relay` and `selftest`.
+
+**Descriptors.** Before anything else, the shim closes every descriptor
+above 2 it inherited, by the numbers in `/proc/self/fd` (without `/proc`,
+every number up to the limit of open files, at most 65,536). Everything
+it opens afterwards is closed on `exec`. The command gets standard input,
+output and error and nothing else.
 
 What was run: the shim's tests on Ubuntu 24.04, x86_64, as root and as
-another user, and the static build for both architectures. The aarch64
-shim was built and checked for static linking, not run. Not run: the shim
-as PID 1 of a real container.
+another user, against the debug build and against the static build. As
+root, a test runs the shim as the first process of a new pid namespace
+(`unshare --pid --fork --mount-proc`) and sends it `TERM` from outside:
+the command and its child get it. The aarch64 shim was built and checked
+for static linking, not run. Not run: the shim in a real container under
+podman.
 
 ## Not run anywhere
 

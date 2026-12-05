@@ -24,27 +24,26 @@
 //! 6.  The command starts in a process group of its own, with standard
 //!     input from `/dev/null`.
 //!
+//! Before all of these, as the first thing the program does, it closes
+//! every descriptor above 2 it inherited and blocks the signals it passes
+//! on (see `signals`). The command gets standard input, output and error
+//! and nothing else, and starts with no signal blocked.
+//!
 //! Then the shim waits, reaping every child that ends: as the first
 //! process of a container every orphan of it is its child; run anywhere
-//! else, it makes itself the reaper of its descendants. At the deadline
-//! it sends `TERM` to the workload's process group and, [`GRACE`] later,
-//! `KILL`. When the workload's first process has ended, the rest of its
-//! group is killed and, as the first process, every other process of the
-//! container; all of them are reaped. Then `oom_kill` is read again, the
+//! else, it makes itself the reaper of its descendants. `TERM`, `INT`,
+//! `HUP`, `QUIT`, `USR1` and `USR2` sent to the shim are passed on to the
+//! workload's process group, each as it comes. At the deadline it sends
+//! `TERM` to the group and, [`GRACE`] later, `KILL`. When the workload's
+//! first process has ended, the rest of its group is killed and, as the
+//! first process, every other process of the container; all of them are
+//! reaped. Then `oom_kill` is read again, the
 //! exit record is written (C94), and the shim exits with the workload's
 //! status: its exit status, or 128 plus the signal that ended it. A
 //! command that cannot be run ends the shim with 127 (not found) or 126.
 //!
-//! **Signals are not passed on.** The shim should pass `TERM`, `INT`,
-//! `HUP`, `QUIT`, `USR1` and `USR2` to the workload's group (C82). That
-//! needs a signal handler, or signals blocked and waited for (`sigaction`,
-//! `sigprocmask` with `sigwait` or `signalfd`), and `rustix` offers those
-//! only as `unsafe` functions (`rustix::runtime`), which this workspace
-//! forbids. Until an exception is decided, a signal sent to the shim as
-//! the first process of a container is dropped by the kernel (it has no
-//! handler), and one sent to it elsewhere ends it with the default
-//! action, leaving the workload to its group.
-
+use crate::signals::{self, Group};
+use nix::sys::wait::{Id, WaitPidFlag, WaitStatus};
 use openseat_shim::exit::ExitRecord;
 use openseat_shim::{envfile, relay};
 use rustix::fs::{Mode, OFlags};
@@ -56,7 +55,7 @@ use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -267,11 +266,10 @@ fn reap_ended() -> bool {
     }
 }
 
-/// Ends what is left of the workload once its first process has ended:
-/// its group, and as the first process of a container every other
-/// process; reaps them all.
-fn end_the_rest(group: Pid, init: bool) {
-    let _ = rustix::process::kill_process_group(group, Signal::KILL);
+/// Ends what is left of the workload once its first process has been
+/// reaped (its group was killed before): as the first process of a
+/// container every other process; reaps them all.
+fn end_the_rest(init: bool) {
     for _ in 0..500 {
         if init {
             for pid in others() {
@@ -282,6 +280,42 @@ fn end_the_rest(group: Pid, init: bool) {
             return;
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Reaps every child until the workload's first process has ended, and
+/// returns how it ended. When it has ended, and before it is reaped (its
+/// id, and so its group's, is not given to another process while it is a
+/// zombie), no signal is passed on any more and the rest of its group is
+/// killed.
+fn wait_for(leader: Pid, group: &Group) -> Option<rustix::process::WaitStatus> {
+    let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT;
+    loop {
+        let pid = match nix::sys::wait::waitid(Id::All, flags) {
+            Ok(
+                WaitStatus::Exited(pid, _)
+                | WaitStatus::Signaled(pid, _, _)
+                | WaitStatus::Stopped(pid, _)
+                | WaitStatus::PtraceEvent(pid, _, _)
+                | WaitStatus::PtraceSyscall(pid)
+                | WaitStatus::Continued(pid),
+            ) => pid.as_raw(),
+            Ok(WaitStatus::StillAlive) | Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => return None,
+        };
+        let Some(pid) = Pid::from_raw(pid) else {
+            continue;
+        };
+        if pid == leader {
+            group.clear();
+            let _ = rustix::process::kill_process_group(leader, Signal::KILL);
+        }
+        match rustix::process::waitpid(Some(pid), WaitOptions::empty()) {
+            Ok(Some((_, status))) if pid == leader => return Some(status),
+            Ok(_) | Err(Errno::INTR) => {}
+            Err(_) if pid == leader => return None,
+            Err(_) => {}
+        }
     }
 }
 
@@ -382,7 +416,8 @@ pub fn run(options: &Options) -> u8 {
     let Some((program, rest)) = options.command.split_first() else {
         return 2;
     };
-    let mut command = Command::new(program);
+    // Started with no signal blocked (`signals::unblocked`).
+    let mut command = signals::unblocked(program);
     command.args(rest).env_clear();
     for kept in ["PATH", "LANG"] {
         if let Some(value) = std::env::var_os(kept) {
@@ -421,36 +456,34 @@ pub fn run(options: &Options) -> u8 {
         say.line("the command has no process id");
         return 126;
     };
+    let group = Arc::new(Group::default());
+    group.set(leader.as_raw_nonzero().get());
+    // Signals that came before the command started are pending, and are
+    // passed on now.
+    if signals::pass_on(Arc::clone(&group)).is_err() {
+        say.line("cannot pass signals on: the command is ended");
+        group.send(nix::sys::signal::Signal::SIGKILL);
+    }
     let deadline_hit = Arc::new(AtomicBool::new(false));
     if let Some(deadline) = options.deadline {
         let hit = Arc::clone(&deadline_hit);
+        let to = Arc::clone(&group);
         let started = std::thread::Builder::new()
             .name("deadline".to_owned())
             .spawn(move || {
                 std::thread::sleep(deadline);
                 hit.store(true, Ordering::SeqCst);
-                let _ = rustix::process::kill_process_group(leader, Signal::TERM);
+                to.send(nix::sys::signal::Signal::SIGTERM);
                 std::thread::sleep(GRACE);
-                let _ = rustix::process::kill_process_group(leader, Signal::KILL);
+                to.send(nix::sys::signal::Signal::SIGKILL);
             });
         if started.is_err() {
             say.line("cannot keep the deadline: the command is ended");
-            let _ = rustix::process::kill_process_group(leader, Signal::KILL);
+            group.send(nix::sys::signal::Signal::SIGKILL);
         }
     }
-    // Reap every child until the workload's first process has ended.
-    let mut ended = None;
-    loop {
-        match rustix::process::wait(WaitOptions::empty()) {
-            Ok(Some((pid, status))) if pid == leader => {
-                ended = Some(status);
-                break;
-            }
-            Ok(_) | Err(Errno::INTR) => {}
-            Err(_) => break,
-        }
-    }
-    end_the_rest(leader, init);
+    let ended = wait_for(leader, &group);
+    end_the_rest(init);
     let oom_after = oom_kills();
     let mut record = ExitRecord {
         deadline: deadline_hit.load(Ordering::SeqCst),

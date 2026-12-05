@@ -25,7 +25,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("openseat-exec", &["openseat-types", "openseat-telemetry"]),
     ("openseat-helper", &["openseat-types", "openseat-shim"]),
     // The first process of every container (stage 4, C82): no workspace
-    // crate, and only `rustix` outside (`SOLE_DEPENDENCIES`).
+    // crate, and only `rustix` and `nix` outside (`SOLE_DEPENDENCIES`).
     ("openseat-shim", &[]),
     // The root program of host-account sign-in (S3C-11).
     ("openseat-pam", &["openseat-types"]),
@@ -112,9 +112,16 @@ const RESTRICTED: &[(&str, &[&str])] = &[
 ];
 
 /// Workspace crates whose normal and build dependencies may be only the
-/// crates listed. The shim is the first process of every container and is
-/// built static: it depends on `rustix` only (C82).
-const SOLE_DEPENDENCIES: &[(&str, &[&str])] = &[("openseat-shim", &["rustix"])];
+/// crates listed, each with the features listed: `None` means any
+/// features; `Some` means only those, and without the crate's default
+/// features. The shim is the first process of every container and is
+/// built static: it depends on `rustix`, and on `nix` for the signals it
+/// passes on and the descriptors it closes, safe there (C82).
+type Allowed = &'static [(&'static str, Option<&'static [&'static str]>)];
+const SOLE_DEPENDENCIES: &[(&str, Allowed)] = &[(
+    "openseat-shim",
+    &[("rustix", None), ("nix", Some(&["signal"]))],
+)];
 
 /// Features that are for tests only: (crate, feature). A dev-dependency may
 /// turn them on; a normal or build dependency may not.
@@ -182,6 +189,8 @@ struct Dep {
     /// `None` for a normal dependency, else `dev` or `build`.
     kind: Option<String>,
     features: BTreeSet<String>,
+    /// Whether the crate's default features are on.
+    default_features: bool,
 }
 
 fn main() -> ExitCode {
@@ -565,6 +574,7 @@ fn check_deps() -> Result<(), Vec<String>> {
                     .filter_map(|f| f.as_str())
                     .map(str::to_owned)
                     .collect(),
+                default_features: d["uses_default_features"].as_bool().unwrap_or(true),
             })
             .collect();
         deps.insert(name.clone(), list.iter().map(|d| d.name.clone()).collect());
@@ -642,11 +652,33 @@ fn sole_violations(deps: &BTreeMap<String, Vec<Dep>>) -> Vec<String> {
             continue;
         };
         for dep in on {
-            if dep.kind.as_deref() != Some("dev") && !allowed.contains(&dep.name.as_str()) {
+            if dep.kind.as_deref() == Some("dev") {
+                continue;
+            }
+            let Some((_, features)) = allowed.iter().find(|(name, _)| *name == dep.name) else {
+                let names: Vec<&str> = allowed.iter().map(|(name, _)| *name).collect();
                 problems.push(format!(
-                    "crate `{krate}` may depend only on {allowed:?}, not on `{}`",
+                    "crate `{krate}` may depend only on {names:?}, not on `{}`",
                     dep.name
                 ));
+                continue;
+            };
+            let Some(features) = features else {
+                continue;
+            };
+            if dep.default_features {
+                problems.push(format!(
+                    "crate `{krate}` may use `{}` only without its default features",
+                    dep.name
+                ));
+            }
+            for feature in &dep.features {
+                if !features.contains(&feature.as_str()) {
+                    problems.push(format!(
+                        "crate `{krate}` may use `{}` only with the features {features:?}, not `{feature}`",
+                        dep.name
+                    ));
+                }
             }
         }
     }
@@ -723,6 +755,7 @@ mod tests {
             name: name.to_owned(),
             kind: kind.map(str::to_owned),
             features: features.iter().map(|f| (*f).to_owned()).collect(),
+            default_features: false,
         }
     }
 
@@ -751,20 +784,38 @@ mod tests {
     }
 
     #[test]
-    fn the_shim_depends_on_rustix_only() {
+    fn the_shim_depends_on_rustix_and_nix_with_signal_only() {
         let mut g = BTreeMap::new();
-        g.insert(
-            "openseat-shim".to_owned(),
-            vec![dep("rustix", None, &[]), dep("tempfile", Some("dev"), &[])],
-        );
+        let shim = |list: Vec<Dep>| ("openseat-shim".to_owned(), list);
+        let (k, v) = shim(vec![
+            dep("rustix", None, &["fs", "process"]),
+            dep("nix", None, &["signal"]),
+            dep("tempfile", Some("dev"), &[]),
+        ]);
+        g.insert(k, v);
         assert!(sole_violations(&g).is_empty());
-        g.insert(
-            "openseat-shim".to_owned(),
-            vec![dep("rustix", None, &[]), dep("libc", Some("build"), &[])],
-        );
+        let (k, v) = shim(vec![
+            dep("rustix", None, &[]),
+            dep("libc", Some("build"), &[]),
+        ]);
+        g.insert(k, v);
         assert_eq!(
             sole_violations(&g),
-            ["crate `openseat-shim` may depend only on [\"rustix\"], not on `libc`"]
+            ["crate `openseat-shim` may depend only on [\"rustix\", \"nix\"], not on `libc`"]
+        );
+        let (k, v) = shim(vec![dep("nix", None, &["signal", "user"])]);
+        g.insert(k, v);
+        assert_eq!(
+            sole_violations(&g),
+            ["crate `openseat-shim` may use `nix` only with the features [\"signal\"], not `user`"]
+        );
+        let mut with_defaults = dep("nix", None, &["signal"]);
+        with_defaults.default_features = true;
+        let (k, v) = shim(vec![with_defaults]);
+        g.insert(k, v);
+        assert_eq!(
+            sole_violations(&g),
+            ["crate `openseat-shim` may use `nix` only without its default features"]
         );
         g.clear();
         assert_eq!(sole_violations(&g).len(), 1);

@@ -2912,6 +2912,7 @@ dependencies = [
 name = "openseat-shim"
 version = "0.1.0"
 dependencies = [
+ "nix 0.32.0",
  "rustix",
  "tempfile",
 ]
