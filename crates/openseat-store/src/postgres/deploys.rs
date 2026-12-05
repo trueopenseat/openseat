@@ -233,36 +233,50 @@ impl DeploymentRepo for PgStore {
                     return Err(StoreError::Conflict.into());
                 }
             }
-            tx.execute(
-                sql(
-                    "INSERT INTO deployments (id, created_at, updated_at, revision, space_id,
+            let inserted = tx
+                .execute(
+                    sql(
+                        "INSERT INTO deployments (id, created_at, updated_at, revision, space_id,
                         bundle_id, user_id, state, error_code, fault, version_id, finished_at,
                         node_id, source_repository, source_ref, source_commit, trigger,
                         foreign_bundle_id, keep_settings)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-                        $16, $17, $18, $19)",
+                        $16, $17, $18, $19)
+                     ON CONFLICT (id) DO NOTHING",
+                    )
+                    .bind(deployment.id.to_string())
+                    .bind(deployment.created_at)
+                    .bind(deployment.updated_at)
+                    .bind(deployment.revision)
+                    .bind(&space)
+                    .bind(deployment.bundle_id.map(|b| b.to_string()))
+                    .bind(deployment.user_id.to_string())
+                    .bind(deployment.state.as_str())
+                    .bind(deployment.error_code.map(|c| c.as_str()))
+                    .bind(deployment.fault.map(fault_text))
+                    .bind(deployment.version_id.map(|v| v.to_string()))
+                    .bind(deployment.finished_at)
+                    .bind(&deployment.node_id)
+                    .bind(deployment.source.as_ref().map(|s| s.repository.clone()))
+                    .bind(deployment.source.as_ref().map(|s| s.git_ref.clone()))
+                    .bind(deployment.source.as_ref().map(|s| s.commit.clone()))
+                    .bind(deployment.trigger.as_str())
+                    .bind(deployment.foreign_bundle_id.map(|b| b.to_string()))
+                    .bind(deployment.keep_settings),
                 )
-                .bind(deployment.id.to_string())
-                .bind(deployment.created_at)
-                .bind(deployment.updated_at)
-                .bind(deployment.revision)
-                .bind(&space)
-                .bind(deployment.bundle_id.map(|b| b.to_string()))
-                .bind(deployment.user_id.to_string())
-                .bind(deployment.state.as_str())
-                .bind(deployment.error_code.map(|c| c.as_str()))
-                .bind(deployment.fault.map(fault_text))
-                .bind(deployment.version_id.map(|v| v.to_string()))
-                .bind(deployment.finished_at)
-                .bind(&deployment.node_id)
-                .bind(deployment.source.as_ref().map(|s| s.repository.clone()))
-                .bind(deployment.source.as_ref().map(|s| s.git_ref.clone()))
-                .bind(deployment.source.as_ref().map(|s| s.commit.clone()))
-                .bind(deployment.trigger.as_str())
-                .bind(deployment.foreign_bundle_id.map(|b| b.to_string()))
-                .bind(deployment.keep_settings),
-            )
-            .await?;
+                .await?;
+            if inserted == 0 {
+                // The same id stored meanwhile under another space's guard
+                // (B2-4 of the review of 5.1-B2): read back, as SQLite does,
+                // rather than answer a refused key.
+                let stored = tx
+                    .optional(
+                        sql(DEPLOYMENT).bind(deployment.id.to_string()),
+                        deployment_from,
+                    )
+                    .await?;
+                return Ok(End::Rollback(repeated_insert(stored, deployment)));
+            }
             Ok(End::Commit(Ok(())))
         })?
     }
