@@ -206,6 +206,7 @@ mod tests {
         EnvironmentSpec {
             steps: Vec::new(),
             bundle: None,
+            before_replacing: None,
             key: "a".repeat(64),
             kind,
             lockfile: "/bundle/uv.lock".into(),

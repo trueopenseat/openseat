@@ -338,6 +338,20 @@ impl RebuildRepo for PgStore {
         })
     }
 
+    async fn next_rebuild(&self, rebuild: &RebuildRow) -> StoreResult<Option<RebuildRow>> {
+        // `id` is `COLLATE "C"`: the same order as on SQLite.
+        self.fetch_opt(
+            sql("SELECT * FROM rebuilds
+                 WHERE created_at > $1 OR (created_at = $1 AND id > $2)
+                 ORDER BY created_at, id
+                 LIMIT 1")
+            .bind(rebuild.created_at)
+            .bind(rebuild.id.to_string()),
+            rebuild_from,
+        )
+        .await
+    }
+
     async fn unsettled_rebuilds(&self) -> StoreResult<Vec<WithSpaces>> {
         let rows = self
             .fetch_list(

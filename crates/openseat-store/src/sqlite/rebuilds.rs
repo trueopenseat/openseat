@@ -332,6 +332,22 @@ impl RebuildRepo for SqliteStore {
         }
         Ok(found)
     }
+
+    async fn next_rebuild(&self, rebuild: &RebuildRow) -> StoreResult<Option<RebuildRow>> {
+        fetch_opt(
+            sqlx::query(
+                "SELECT * FROM rebuilds
+                 WHERE created_at > ? OR (created_at = ? AND id > ?)
+                 ORDER BY created_at, id LIMIT 1",
+            )
+            .bind(rebuild.created_at)
+            .bind(rebuild.created_at)
+            .bind(rebuild.id.to_string()),
+            &self.readers,
+            rebuild_from,
+        )
+        .await
+    }
 }
 
 fn insert_space(space: &RebuildSpaceRow) -> super::Query<'static> {

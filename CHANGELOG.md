@@ -4425,3 +4425,50 @@ new recording.
 - Changed tests: `statuses_are_mapped_as_libpod_documents_them` accepts
   `LeftOver` for an undocumented status of create, where the fake server
   answers the delete that follows the same way.
+
+### Stage 4, piece 4.0-C: changed after its third review
+
+- On `systemd`, a build in place that is cancelled (a backend stop) or
+  cut off by a stop of the Hub no longer leaves the key unusable. The
+  half-built tree belongs to the build's user, and the Hub cannot remove
+  it. Before an earlier environment is put back, the builder now asks its
+  runner to discard what is still the build's (`BuildRunner::discard`).
+  Under `systemd` that stops the build's unit and sends the helper
+  `remove_build` for the key. On `process` the Hub removes the tree
+  itself, as before. A cancelled build does this as it is dropped, while
+  it still holds the key's lock, when its runner's discard has nothing to
+  wait for (`process`); otherwise from a task that takes the key's lock,
+  at once. Failing that, the next build of the key does it. The Hub notes each build under way at `envs/.building-<key>`, with
+  the build's id, so that the right unit is stopped after a crash (C115
+  (7)).
+- A record is believed only as the Hub left it. Nothing at a key's place
+  counts as finished while the Hub's note of a build of the key is
+  there. A record also counts only in a tree, and as a file, that the
+  Hub's user owns and that others may not write. So a record that a build
+  planted in its own tree, read after a cancel or a crash, no longer
+  makes `recover` mark the environment ready, nor makes the next build
+  remove the earlier environment.
+- While an environment is built again in its place, nothing starts from
+  it on this node. The deployment holds the key (`Backends::hold_environment`),
+  and every start of an instance or a run from that environment waits
+  until the build has ended; starts under way end before the hold is
+  taken. The check that nothing uses the environment is made once the
+  hold is taken, and again under the key's lock right before the
+  environment is moved aside (`EnvironmentSpec::before_replacing`). An
+  instance whose start waits is under way in its space, so that check
+  refuses the deployment; the instance starts once the build has ended.
+- The deployment of a space whose id could not be stored with its rebuild
+  is now found among that rebuild's own. It is the first deployment of
+  the space with the trigger `rebuild` made since the rebuild began and
+  before the next rebuild was made (`RebuildRepo::next_rebuild`, on
+  SQLite and PostgreSQL). Before, it was the newest one, which could be
+  a later rebuild's.
+- Tests: `a_build_in_place_cut_off_is_discarded_by_its_runner_before_the_earlier_one_is_back`
+  and `a_record_the_hub_did_not_leave_is_not_believed` (`env/mod.rs`),
+  `a_cancelled_build_is_stopped_and_discarded_through_the_helper`
+  (`systemd/mod.rs`),
+  `a_sharer_that_starts_during_a_build_in_place_waits_and_is_seen_under_the_lock`,
+  `a_user_that_appears_before_the_build_in_place_is_seen_again_under_the_lock`
+  and `a_deployment_found_by_its_time_is_the_one_of_its_own_rebuild`
+  (`crates/openseat-deploy/tests/rebuild.rs`), and the store's
+  conformance case `the_next_rebuild_by_creation_time_and_id`.

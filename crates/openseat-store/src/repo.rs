@@ -1828,6 +1828,12 @@ pub trait RebuildRepo: Send + Sync {
     fn unsettled_rebuilds(
         &self,
     ) -> impl Future<Output = StoreResult<Vec<(RebuildRow, Vec<RebuildSpaceRow>)>>> + Send;
+    /// The rebuild made next after `rebuild`: the oldest by creation time
+    /// and then by id, without its spaces. `None` when there is none.
+    fn next_rebuild(
+        &self,
+        rebuild: &RebuildRow,
+    ) -> impl Future<Output = StoreResult<Option<RebuildRow>>> + Send;
 }
 
 /// Everything a database implementation provides.

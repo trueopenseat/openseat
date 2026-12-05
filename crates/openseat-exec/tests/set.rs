@@ -124,6 +124,7 @@ fn env_spec(space: SpaceId) -> EnvironmentSpec {
         private_space_id: None,
         steps: Vec::new(),
         bundle: None,
+        before_replacing: None,
     }
 }
 
