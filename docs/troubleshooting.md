@@ -1613,7 +1613,9 @@ accepted only for a Hub reached on this machine.
 HTTP 409. Fault: caller.
 
 A rebuild is already running; there is one at a time. Wait for it to
-end, or cancel it with `openseat admin rebuilds <id> --cancel`.
+end, or cancel it with `openseat admin rebuilds <id> --cancel`. The
+answer's `detail.rebuild` is its id. A rebuild that a stopped Hub left
+running goes on when the Hub starts again.
 
 ## Problems without a code
 

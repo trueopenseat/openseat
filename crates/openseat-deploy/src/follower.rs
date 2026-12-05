@@ -595,10 +595,15 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// After a deployment from a source ended without success.
+    /// A rebuild names the source of the version it rebuilds; its failure
+    /// says nothing of the commit, which is already active.
     pub(crate) async fn source_deployment_failed(&self, row: &Deployment, error: &Error) {
         let Some(fetched) = &row.source else {
             return;
         };
+        if row.trigger == DeploymentTrigger::Rebuild {
+            return;
+        }
         let by_follow = row.trigger == DeploymentTrigger::Follow;
         if let Err(e) = self
             .followed_try_failed(

@@ -26,8 +26,8 @@ and deployments of FastAPI, Shiny for Python and Streamlit through the Hub
 
 The neutral suite (stage 4, C46) is the end-to-end tests of the Hub that
 name no mechanism: `e2e_fastapi`, `e2e_sessions`, `e2e_per_user`,
-`e2e_jobs`, `e2e_hub_socket`, `e2e_unstable_parts`, `e2e_variants` and
-`e2e_scheduler`. They take their backend from `OPENSEAT_TEST_BACKEND`:
+`e2e_jobs`, `e2e_hub_socket`, `e2e_unstable_parts`, `e2e_variants`,
+`e2e_scheduler` and `e2e_rebuild`. They take their backend from `OPENSEAT_TEST_BACKEND`:
 unset, `process`; `systemd` on a host that `scripts/host-tests.sh` set
 up; any other value fails them and names the variable. Locally and in
 the `check` job of `ci.yml` they run on `process`, as before.

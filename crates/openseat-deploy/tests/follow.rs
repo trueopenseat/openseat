@@ -1102,3 +1102,111 @@ fn with_fake_mail(hub: &Hub) -> Arc<Mutex<Vec<String>>> {
     });
     sent
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_keeps_following_and_a_push_during_it_is_deployed_once_after_it() {
+    use openseat_store::model::{ServerRole, User};
+    use openseat_store::repo::UserRepo;
+    use openseat_types::api::rebuilds::{RebuildRequest, RebuildSpaceState, RebuildState};
+    let f = following().await;
+    f.git.point_at(COMMIT_A, good("sales", MAIN_PY));
+    f.deployed(&f.next_poll().await).await;
+    let now = f.hub.now();
+    let admin = User {
+        id: openseat_types::id::UserId::new(),
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        name: "operator".into(),
+        email: None,
+        role: ServerRole::Admin,
+        password_hash: Some("x".into()),
+        must_change_password: false,
+        otp_expires_at: None,
+        disabled: false,
+        mail_off: false,
+        email_verified: true,
+    };
+    f.hub.store.insert_user(&admin).await.unwrap();
+
+    // The next poll is due before the rebuild starts: moving the clock
+    // while its instance waits to become ready would run out its time.
+    f.hub.clock.advance(INTERVAL);
+    *f.git.now.lock().unwrap() = f.hub.now();
+    // The rebuild's new instance does not become ready until let go.
+    f.hub.fake.hold_probes_of("/openapi.json", true);
+    let rebuild = f
+        .hub
+        .deployer
+        .start_rebuild(
+            admin.id,
+            RebuildRequest {
+                spaces: vec!["sales".parse().unwrap()],
+                ..RebuildRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let rebuilt = || async {
+        f.hub
+            .deployer
+            .rebuild(rebuild.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .spaces[0]
+            .deployment_id
+    };
+    f.hub
+        .until("the rebuild's deployment to start", || async {
+            match rebuilt().await {
+                Some(id) => f.hub.deployment(id).await.state == DeploymentState::Starting,
+                None => false,
+            }
+        })
+        .await;
+    let deployment = rebuilt().await.unwrap();
+    f.git
+        .point_at(COMMIT_B, good("sales", &format!("{MAIN_PY}\n# b\n")));
+    // A push during the rebuild waits for it: the source is not even
+    // asked while a deployment is under way.
+    let during = f.look().await;
+    assert_eq!(during.polled, 0, "{during:?}");
+    assert!(during.deployed.is_empty(), "{during:?}");
+    f.hub.fake.hold_probes_of("/openapi.json", false);
+    assert_eq!(
+        f.hub.finish(deployment).await.state,
+        DeploymentState::Succeeded
+    );
+    f.hub
+        .until("the rebuild to end", || async {
+            f.hub
+                .deployer
+                .rebuild(rebuild.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+                == RebuildState::Finished
+        })
+        .await;
+    let ended = f.hub.deployer.rebuild(rebuild.id).await.unwrap().unwrap();
+    assert_eq!(ended.spaces[0].state, RebuildSpaceState::Succeeded);
+    // The rebuilt version is the commit that was active, and following
+    // goes on (C58).
+    let row = f.hub.deployment(deployment).await;
+    assert_eq!(row.trigger, DeploymentTrigger::Rebuild);
+    assert_eq!(row.source.as_ref().unwrap().commit, COMMIT_A);
+    assert_eq!(f.hub.active_version(f.space.id).await.number, 2);
+    let source = f.source().await;
+    assert!(source.follow);
+    assert_eq!(source.stopped_reason, None);
+    assert!(f.hub.events.kinds("source.follow").is_empty());
+
+    // The push is deployed by the next poll, once.
+    let id = f.deployed(&f.next_poll().await).await;
+    assert_eq!(f.hub.deployment(id).await.source.unwrap().commit, COMMIT_B);
+    assert_eq!(f.hub.active_version(f.space.id).await.number, 3);
+    assert!(f.next_poll().await.deployed.is_empty());
+    assert_eq!(f.git.fetched(), [COMMIT_A, COMMIT_B]);
+}

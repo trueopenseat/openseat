@@ -407,8 +407,15 @@ impl<S: Store + 'static> Deployer<S> {
         .await
     }
 
+    /// The deployment of every path: what it deploys, by whom, whether
+    /// it waits for one in progress, the source it came from, what
+    /// started it and whether it keeps the space's settings.
+    ///
+    /// A deployment with the trigger `rebuild` (stage 4) does not stop
+    /// following, whether or not it names a source (C58), records no
+    /// approval of the owner, and leaves the source's tried commit alone.
     #[allow(clippy::too_many_arguments)]
-    async fn create_deployment_full(
+    pub(crate) async fn create_deployment_full(
         &self,
         space_id: SpaceId,
         from: DeployFrom,
@@ -520,7 +527,8 @@ impl<S: Store + 'static> Deployer<S> {
         {
             tracing::warn!(space = %space.name, "the commit tried could not be noted: {e}");
         }
-        let superseded = if row.source.is_none() {
+        // A rebuild deploys what is active again: following goes on (C58).
+        let superseded = if row.source.is_none() && trigger != DeploymentTrigger::Rebuild {
             self.follow_superseded(space_id, user)
                 .await
                 .unwrap_or_else(|e| {
@@ -542,6 +550,9 @@ impl<S: Store + 'static> Deployer<S> {
                 return Err(error);
             }
         };
+        if trigger == DeploymentTrigger::Rebuild {
+            log.hub(&self.rebuild_line(&space, user).await);
+        }
         if superseded {
             log.hub(&format!(
                 "notice: space `{}` no longer follows its Git source, so the next push does not \
@@ -603,7 +614,7 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Waits until the deployment of the space that this process runs has
     /// ended, or a moment if another process holds the lock.
-    async fn wait_for_space(&self, space: SpaceId) {
+    pub(crate) async fn wait_for_space(&self, space: SpaceId) {
         let done = locked(&self.inner.running)
             .values()
             .find(|running| running.space == space)
@@ -916,6 +927,7 @@ impl<S: Store + 'static> Deployer<S> {
                 &run.log,
                 run.row.keep_settings,
                 run.row.foreign_bundle_id.is_some(),
+                run.row.trigger == DeploymentTrigger::Rebuild,
             ),
         )
         .await?;
@@ -959,6 +971,13 @@ impl<S: Store + 'static> Deployer<S> {
         // longer deploy.
         if run.row.trigger == DeploymentTrigger::Follow
             && let Some(error) = self.followed_may_not_go_on(&run.row).await?
+        {
+            return Err(error);
+        }
+        // So does any change of the active version since a rebuild began:
+        // the rebuild does not put back what it replaced.
+        if run.row.trigger == DeploymentTrigger::Rebuild
+            && let Some(error) = self.rebuilt_may_not_go_on(&run.row).await?
         {
             return Err(error);
         }
@@ -1020,6 +1039,7 @@ impl<S: Store + 'static> Deployer<S> {
         log: &DeployLog,
         keep_settings: bool,
         from_foreign: bool,
+        rebuild: bool,
     ) -> Result<Planned> {
         let inner = &self.inner;
         let text = std::fs::read_to_string(bundle_dir.join(project::FILE_NAME)).map_err(|e| {
@@ -1087,8 +1107,10 @@ impl<S: Store + 'static> Deployer<S> {
         }
 
         // A converted project file has no `[params]`: a foreign bundle
-        // takes the declarations of the active version (C20).
-        let params = if from_foreign {
+        // takes the declarations of the active version (C20). So does a
+        // rebuild, which deploys the active version's bundle again, also
+        // when that bundle was converted.
+        let params = if from_foreign || rebuild {
             match space.active_version_id {
                 Some(id) => inner
                     .store
@@ -1713,9 +1735,16 @@ impl<S: Store + 'static> Deployer<S> {
     /// A deployment that kept the space's settings approves the version
     /// alone: the settings may be a collaborator's that the owner never
     /// saw (stage 3b).
+    ///
+    /// A rebuild never counts either: an administrator started it, and
+    /// the owner approves again as after any deployment by someone else
+    /// (stage 4, §5).
     async fn record_approval(&self, row: &Deployment, kept: bool) {
         let inner = &self.inner;
-        if row.trigger == DeploymentTrigger::Follow {
+        if matches!(
+            row.trigger,
+            DeploymentTrigger::Follow | DeploymentTrigger::Rebuild
+        ) {
             return;
         }
         let Ok(space) = self.space(row.space_id).await else {

@@ -451,3 +451,40 @@ pub async fn deleting_what_a_rebuild_names<S: Store>(store: &S) {
     let (_, spaces) = store.rebuild(first.id).await.unwrap().unwrap();
     assert!(spaces.is_empty());
 }
+
+/// A rebuild's deployment takes a space's lock as a person's does, also
+/// when it names the source of the version it rebuilds, which following
+/// does not have as its tried commit (stage 4, C58).
+pub async fn a_rebuild_locks_a_space_as_a_request_does<S: Store>(store: &S) {
+    use crate::model::{DeploymentSource, DeploymentState};
+    use openseat_types::api::deployments::DeploymentTrigger;
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sp = space("sales", &ada);
+    store.insert_space(&sp).await.unwrap();
+    let b = bundle(&sp, "sha256:sales");
+    store.insert_bundle(&b).await.unwrap();
+    let mut rebuilt = deployment(&b, &ada);
+    rebuilt.trigger = DeploymentTrigger::Rebuild;
+    rebuilt.keep_settings = true;
+    rebuilt.source = Some(DeploymentSource {
+        repository: "acme/sales".to_owned(),
+        git_ref: "main".to_owned(),
+        commit: "c1".to_owned(),
+    });
+    store.lock_space(&rebuilt).await.unwrap();
+    let read = store.deployment(rebuilt.id).await.unwrap().unwrap();
+    assert_eq!(read.trigger, DeploymentTrigger::Rebuild);
+    assert_eq!(read.source, rebuilt.source);
+    // The lock is held as for any deployment.
+    let mut other = deployment(&b, &ada);
+    other.trigger = DeploymentTrigger::Rebuild;
+    assert_eq!(store.lock_space(&other).await, Err(StoreError::InProgress));
+    let mut ended = read.clone();
+    ended.state = DeploymentState::Succeeded;
+    store
+        .update_deployment(&ended, DeploymentState::Queued)
+        .await
+        .unwrap();
+    store.lock_space(&other).await.unwrap();
+}
