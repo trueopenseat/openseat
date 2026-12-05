@@ -605,6 +605,15 @@ impl Hub {
 
     /// A new publisher.
     pub async fn user(&self, name: &str) -> UserId {
+        self.user_with_role(name, ServerRole::Publisher).await
+    }
+
+    /// An administrator: who a rebuild or a backend's state change is by.
+    pub async fn administrator(&self, name: &str) -> UserId {
+        self.user_with_role(name, ServerRole::Admin).await
+    }
+
+    async fn user_with_role(&self, name: &str, role: ServerRole) -> UserId {
         let user = User {
             id: UserId::new(),
             created_at: self.now(),
@@ -612,7 +621,7 @@ impl Hub {
             revision: 1,
             name: name.into(),
             email: None,
-            role: ServerRole::Publisher,
+            role,
             password_hash: Some("x".into()),
             must_change_password: false,
             otp_expires_at: None,

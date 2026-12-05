@@ -22,9 +22,16 @@
 //! ([`Deployer::resume_rebuild`]): the space whose deployment was cut off
 //! is `failed`, the spaces before it keep their outcome, and the rebuild
 //! goes on with the next one. No space is deployed twice.
+//!
+//! One task of this process drives the stored rebuilds: the running one,
+//! and the spaces of a rebuild that is over whose end was not recorded.
+//! A start, a cancel, a look at a rebuild that is not settled, and the
+//! Hub's start wake it. When the store fails, the task tries again after
+//! a pause; after the last try it ends the rebuild with the reason, and
+//! the next wake takes up what is left.
 
 use crate::{Deployer, deployment::DeployFrom, locked};
-use openseat_store::model::{DeploymentState, RebuildRow, RebuildSpaceRow, Space};
+use openseat_store::model::{DeploymentState, RebuildRow, RebuildSpaceRow, ServerRole, Space};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::Timestamp;
 use openseat_types::api::deployments::DeploymentTrigger;
@@ -38,6 +45,8 @@ use openseat_types::id::{RebuildId, UserId};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// What this process knows of rebuilds.
 #[derive(Default)]
@@ -46,9 +55,37 @@ pub(crate) struct Rebuilds {
     /// deployment of its next space, and by a cancel: a cancel either
     /// comes before that look, or after the deployment began.
     step: tokio::sync::Mutex<()>,
-    /// The rebuild a task of this process drives.
-    driven: Mutex<Option<RebuildId>>,
+    /// Whether the task that drives rebuilds runs, and whether it was
+    /// woken since it last looked at the store.
+    driver: Mutex<Driver>,
+    /// Whether the rebuild whose deployment is under way includes spaces
+    /// with an integration attached as `owner`. One rebuild deployment
+    /// at most is under way in this process.
+    including: AtomicBool,
 }
+
+#[derive(Default)]
+struct Driver {
+    driving: bool,
+    woken: bool,
+}
+
+/// How often the task tries again after the store failed, and the pause
+/// before each try.
+const PAUSES: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+];
+
+/// Why a space still waiting when a rebuild is cancelled is skipped.
+pub const CANCELLED: &str = "the rebuild was cancelled";
+
+/// Why a space is skipped once the administrator who started the rebuild
+/// may no longer deploy as one.
+pub const NO_LONGER_ADMIN: &str = "the administrator who started the rebuild was deleted, \
+     disabled or is no longer an administrator";
 
 /// Why a space with an integration attached as `owner` is skipped.
 pub const OWNER_INTEGRATION: &str = "an integration is attached as `owner`: after a rebuild \
@@ -56,6 +93,12 @@ pub const OWNER_INTEGRATION: &str = "an integration is attached as `owner`: afte
 
 /// Why a space with no active version is skipped.
 pub const NO_ACTIVE_VERSION: &str = "the space has no active version";
+
+/// Why a rebuild's deployment does not change what a space runs once an
+/// integration was attached to it as `owner` during the deployment.
+pub const OWNER_ATTACHED_MEANWHILE: &str = "an integration was attached as `owner` while the \
+     space was rebuilt; the rebuild leaves the space as it is. Rebuild it with \
+     --include-owner-integrations";
 
 fn not_found(what: String) -> Error {
     Error::new(ErrorCode::RequestNotFound, what)
@@ -112,6 +155,8 @@ impl<S: Store + 'static> Deployer<S> {
             ));
         }
         if let Some((running, _)) = store.running_rebuild().await? {
+            // A rebuild left without a driver is taken up again.
+            self.drive_rebuild();
             return Err(in_progress(&running));
         }
         let spaces = if request.all {
@@ -186,6 +231,7 @@ impl<S: Store + 'static> Deployer<S> {
         };
         if !store.insert_rebuild(&row, &rows).await? {
             // Another rebuild began meanwhile.
+            self.drive_rebuild();
             return match store.running_rebuild().await? {
                 Some((running, _)) => Err(in_progress(&running)),
                 None => Err(Error::new(
@@ -201,7 +247,7 @@ impl<S: Store + 'static> Deployer<S> {
         // Read before the first space's turn begins: the answer shows the
         // rebuild as it was started.
         let started = self.rebuild(id).await;
-        self.drive_rebuild(id);
+        self.drive_rebuild();
         started?.ok_or_else(|| not_found(format!("there is no rebuild `{id}`")))
     }
 
@@ -248,6 +294,17 @@ impl<S: Store + 'static> Deployer<S> {
             Some(user) => store.user(user).await?.map(|u| u.name),
             None => None,
         };
+        // One that is not settled is taken up, should no task drive it.
+        if row.state == RebuildState::Running
+            || rows.iter().any(|s| {
+                matches!(
+                    s.state,
+                    RebuildSpaceState::Waiting | RebuildSpaceState::Deploying
+                )
+            })
+        {
+            self.drive_rebuild();
+        }
         let mut spaces = Vec::with_capacity(rows.len());
         for space in rows {
             // A deleted space keeps its row, under the name it had.
@@ -284,22 +341,21 @@ impl<S: Store + 'static> Deployer<S> {
         let missing = || not_found(format!("there is no rebuild `{id}`"));
         {
             let _step = self.inner.rebuilds.step.lock().await;
-            let (row, rows) = store.rebuild(id).await?.ok_or_else(missing)?;
+            let (row, _) = store.rebuild(id).await?.ok_or_else(missing)?;
             if row.state == RebuildState::Running {
+                // The rebuild ends and its waiting spaces with it, in one
+                // step: a Hub that stops meanwhile leaves neither half.
                 match store
-                    .finish_rebuild(id, RebuildState::Cancelled, self.now())
+                    .end_rebuild(
+                        id,
+                        RebuildState::Cancelled,
+                        RebuildSpaceState::Skipped,
+                        CANCELLED,
+                        self.now(),
+                    )
                     .await
                 {
-                    Ok(_) => {
-                        let mut rows = rows;
-                        for space in rows
-                            .iter_mut()
-                            .filter(|s| s.state == RebuildSpaceState::Waiting)
-                        {
-                            space.state = RebuildSpaceState::Skipped;
-                            space.reason = Some("the rebuild was cancelled".to_owned());
-                            self.store_rebuild_space(space).await?;
-                        }
+                    Ok((_, rows)) => {
                         let mut detail = counts(&rows);
                         detail["rebuild"] = json!(id.to_string());
                         self.rebuild_event("rebuild.cancelled", Some(by), detail);
@@ -310,73 +366,230 @@ impl<S: Store + 'static> Deployer<S> {
                 }
             }
         }
+        // The task records the end of the deployment under way, if any,
+        // and takes up a rebuild started next.
+        self.drive_rebuild();
         self.rebuild(id).await?.ok_or_else(missing)
     }
 
-    /// Takes up the rebuild a stopped Hub left running. Call it once at
-    /// start, after [`Deployer::recover`] and adoption: the space whose
+    /// Takes up what a stopped Hub left of rebuilds. Call it once at
+    /// start, after [`Deployer::recover`] and adoption: a space whose
     /// deployment was under way takes that deployment's outcome, which
-    /// `recover` made `failed` if it was cut off, and the rebuild goes on
-    /// with the next space.
+    /// `recover` made `failed` if it was cut off; a space of a rebuild that
+    /// is over takes its end; and the running rebuild goes on with the
+    /// next space.
     pub async fn resume_rebuild(&self) -> Result<()> {
-        let store = &self.inner.store;
-        let Some((row, rows)) = store.running_rebuild().await? else {
+        let settled = self.settle_rebuilds().await;
+        // Driven in any case: the task tries again what failed here.
+        self.drive_rebuild();
+        settled
+    }
+
+    /// Wakes the task that drives the stored rebuilds, and starts it
+    /// unless it runs. A task that is woken while it works looks at the
+    /// store again before it ends, so a rebuild stored before this call
+    /// is always taken up.
+    fn drive_rebuild(&self) {
+        {
+            let mut driver = locked(&self.inner.rebuilds.driver);
+            driver.woken = true;
+            if driver.driving {
+                return;
+            }
+            driver.driving = true;
+        }
+        let deployer = self.clone();
+        tokio::spawn(async move {
+            let mut running = Running {
+                deployer: &deployer,
+                armed: true,
+            };
+            deployer.drive_rebuilds().await;
+            running.armed = false;
+        });
+    }
+
+    async fn drive_rebuilds(&self) {
+        let mut failures = 0;
+        loop {
+            locked(&self.inner.rebuilds.driver).woken = false;
+            match self.drive_rebuilds_once().await {
+                Ok(()) => failures = 0,
+                Err((id, e)) => {
+                    tracing::warn!(rebuild = ?id, "the rebuild could not go on: {}", e.message);
+                    if let Some(pause) = PAUSES.get(failures) {
+                        failures += 1;
+                        self.inner.clock.sleep(*pause).await;
+                        continue;
+                    }
+                    failures = 0;
+                    if let Some(id) = id {
+                        self.give_up_rebuild(id, &e).await;
+                    }
+                }
+            }
+            let mut driver = locked(&self.inner.rebuilds.driver);
+            if driver.woken {
+                continue;
+            }
+            driver.driving = false;
+            return;
+        }
+    }
+
+    /// One look at the store: the spaces whose end was not recorded, then
+    /// the running rebuild, to its end. The error names the rebuild it
+    /// stopped, if one.
+    async fn drive_rebuilds_once(&self) -> std::result::Result<(), (Option<RebuildId>, Error)> {
+        self.settle_ended().await.map_err(|e| (None, e))?;
+        let running = self
+            .inner
+            .store
+            .running_rebuild()
+            .await
+            .map_err(|e| (None, e.into()))?;
+        if let Some((row, _)) = running {
+            let id = row.id;
+            async {
+                self.settle_running(id).await?;
+                self.run_rebuild(id).await
+            }
+            .await
+            .map_err(|e| (Some(id), e))?;
+        }
+        Ok(())
+    }
+
+    /// Ends a rebuild the store kept failing for: the spaces still waiting
+    /// fail with the reason. If even that fails, the rebuild stays
+    /// running, and the next wake of the task takes it up.
+    async fn give_up_rebuild(&self, id: RebuildId, error: &Error) {
+        let reason = format!(
+            "the Hub could not go on with the rebuild: {}",
+            error.message
+        );
+        match self
+            .inner
+            .store
+            .end_rebuild(
+                id,
+                RebuildState::Finished,
+                RebuildSpaceState::Failed,
+                &reason,
+                self.now(),
+            )
+            .await
+        {
+            Ok((row, rows)) => {
+                let mut detail = counts(&rows);
+                detail["rebuild"] = json!(id.to_string());
+                detail["error"] = json!(reason);
+                self.rebuild_event("rebuild.finished", row.requested_by, detail);
+            }
+            Err(StoreError::Conflict) => {}
+            Err(e) => {
+                tracing::warn!(rebuild = %id, "the rebuild could not be ended: {e}");
+            }
+        }
+    }
+
+    /// Gives their end to the spaces of rebuilds that are over and still
+    /// `waiting` or `deploying`, and records the outcome of a deployment
+    /// of the running rebuild that no task waits for.
+    async fn settle_rebuilds(&self) -> Result<()> {
+        self.settle_ended().await?;
+        if let Some((row, _)) = self.inner.store.running_rebuild().await? {
+            self.settle_running(row.id).await?;
+        }
+        Ok(())
+    }
+
+    /// Gives their end to the spaces of rebuilds that are over and still
+    /// `waiting` or `deploying`.
+    async fn settle_ended(&self) -> Result<()> {
+        for (row, rows) in self.inner.store.unsettled_rebuilds().await? {
+            for mut space in rows {
+                if matches!(
+                    space.state,
+                    RebuildSpaceState::Waiting | RebuildSpaceState::Deploying
+                ) {
+                    self.settle_space(&mut space, Some(row.state)).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the outcome of each deployment of a running rebuild that no
+    /// turn waits for: the space's turn ended without recording it.
+    async fn settle_running(&self, id: RebuildId) -> Result<()> {
+        let Some((row, rows)) = self.inner.store.rebuild(id).await? else {
             return Ok(());
         };
+        if row.state != RebuildState::Running {
+            return Ok(());
+        }
         for mut space in rows
             .into_iter()
             .filter(|s| s.state == RebuildSpaceState::Deploying)
         {
-            // A deployment this process drives is the task's to record.
-            if space
-                .deployment_id
-                .is_some_and(|d| locked(&self.inner.running).contains_key(&d))
-            {
-                continue;
-            }
-            let ended = match space.deployment_id {
-                Some(id) => store.deployment(id).await?,
-                None => None,
-            };
-            match ended {
-                Some(deployment) if deployment.state == DeploymentState::Succeeded => {
-                    space.state = RebuildSpaceState::Succeeded;
-                }
-                Some(deployment) if deployment.state.is_terminal() => {
-                    space.state = RebuildSpaceState::Failed;
-                    space.reason = self.deployment_error(&deployment).map(|e| e.message);
-                }
-                _ => {
-                    space.state = RebuildSpaceState::Failed;
-                    space.reason = Some(
-                        "the Hub stopped while the space was rebuilt; nothing was activated"
-                            .to_owned(),
-                    );
-                }
-            }
-            self.store_rebuild_space(&space).await?;
+            self.settle_space(&mut space, None).await?;
         }
-        self.drive_rebuild(row.id);
         Ok(())
     }
 
-    /// Starts the task that takes the rebuild's spaces one at a time,
-    /// unless one of this process drives it already.
-    fn drive_rebuild(&self, id: RebuildId) {
-        {
-            let mut driven = locked(&self.inner.rebuilds.driven);
-            if driven.is_some() {
-                return;
+    /// Records the end of a space no turn is under way for: one
+    /// `deploying` takes its deployment's outcome, waited for if this
+    /// process runs it; one `waiting` in a rebuild that is over (`over`)
+    /// is skipped.
+    async fn settle_space(
+        &self,
+        space: &mut RebuildSpaceRow,
+        over: Option<RebuildState>,
+    ) -> Result<()> {
+        let store = &self.inner.store;
+        if space.state == RebuildSpaceState::Waiting {
+            if over.is_none() {
+                return Ok(());
             }
-            *driven = Some(id);
+            space.state = RebuildSpaceState::Skipped;
+            space.reason = Some(match over {
+                Some(RebuildState::Cancelled) => CANCELLED.to_owned(),
+                _ => "the rebuild ended before the space's turn".to_owned(),
+            });
+            return self.store_rebuild_space(space).await;
         }
-        let deployer = self.clone();
-        tokio::spawn(async move {
-            if let Err(e) = deployer.run_rebuild(id).await {
-                tracing::warn!(rebuild = %id, "the rebuild stopped: {}", e.message);
+        let ended = match space.deployment_id {
+            Some(id) if locked(&self.inner.running).contains_key(&id) => {
+                match self.wait_deployment(id).await {
+                    Ok(ended) => Some(ended),
+                    Err(_) => store.deployment(id).await?,
+                }
             }
-            *locked(&deployer.inner.rebuilds.driven) = None;
-        });
+            Some(id) => store.deployment(id).await?,
+            None => None,
+        };
+        match ended {
+            Some(deployment) if deployment.state == DeploymentState::Succeeded => {
+                space.state = RebuildSpaceState::Succeeded;
+            }
+            Some(deployment) if deployment.state.is_terminal() => {
+                space.state = RebuildSpaceState::Failed;
+                space.reason = self.deployment_error(&deployment).map(|e| e.message);
+            }
+            // None began, and the rebuild was cancelled before.
+            None if space.deployment_id.is_none() && over == Some(RebuildState::Cancelled) => {
+                space.state = RebuildSpaceState::Skipped;
+                space.reason = Some(CANCELLED.to_owned());
+            }
+            _ => {
+                space.state = RebuildSpaceState::Failed;
+                space.reason = Some(
+                    "the Hub stopped while the space was rebuilt; nothing was activated".to_owned(),
+                );
+            }
+        }
+        self.store_rebuild_space(space).await
     }
 
     async fn run_rebuild(&self, id: RebuildId) -> Result<()> {
@@ -394,46 +607,56 @@ impl<S: Store + 'static> Deployer<S> {
                 .find(|s| s.state == RebuildSpaceState::Waiting)
                 .cloned()
             else {
-                let mut finished = rows;
-                // A space marked but never begun, if any, did not happen.
-                for space in finished
-                    .iter_mut()
-                    .filter(|s| s.state == RebuildSpaceState::Deploying)
-                {
-                    space.state = RebuildSpaceState::Failed;
-                    space
-                        .reason
-                        .get_or_insert_with(|| "it did not begin".to_owned());
-                    self.store_rebuild_space(space).await?;
-                }
-                match store
+                // A space still `deploying` here has no turn under way.
+                drop(step);
+                self.settle_running(id).await?;
+                let _step = self.inner.rebuilds.step.lock().await;
+                let finished = match store
                     .finish_rebuild(id, RebuildState::Finished, self.now())
                     .await
                 {
-                    Ok(_) | Err(StoreError::Conflict) => {}
+                    Ok(_) => store.rebuild(id).await?.map(|(_, rows)| rows),
+                    // Cancelled meanwhile.
+                    Err(StoreError::Conflict) => None,
                     Err(e) => return Err(e.into()),
+                };
+                if let Some(finished) = finished {
+                    let mut detail = counts(&finished);
+                    detail["rebuild"] = json!(id.to_string());
+                    self.rebuild_event("rebuild.finished", row.requested_by, detail);
                 }
-                let mut detail = counts(&finished);
-                detail["rebuild"] = json!(id.to_string());
-                self.rebuild_event("rebuild.finished", row.requested_by, detail);
                 return Ok(());
             };
-            // The account that asked for it may have been deleted since.
+            // The account that asked for it must still be an enabled
+            // administrator's.
             let by = match row.requested_by {
-                Some(user) if store.user(user).await?.is_some() => user,
-                _ => {
-                    for space in rows
-                        .iter()
-                        .filter(|s| s.state == RebuildSpaceState::Waiting)
-                    {
-                        let mut space = space.clone();
-                        space.state = RebuildSpaceState::Skipped;
-                        space.reason =
-                            Some("the administrator who started the rebuild was deleted".into());
-                        self.store_rebuild_space(&space).await?;
+                Some(user) => store
+                    .user(user)
+                    .await?
+                    .filter(|u| u.role == ServerRole::Admin && !u.disabled)
+                    .map(|u| u.id),
+                None => None,
+            };
+            let Some(by) = by else {
+                match store
+                    .end_rebuild(
+                        id,
+                        RebuildState::Finished,
+                        RebuildSpaceState::Skipped,
+                        NO_LONGER_ADMIN,
+                        self.now(),
+                    )
+                    .await
+                {
+                    Ok((_, rows)) => {
+                        let mut detail = counts(&rows);
+                        detail["rebuild"] = json!(id.to_string());
+                        self.rebuild_event("rebuild.finished", row.requested_by, detail);
                     }
-                    continue;
+                    Err(StoreError::Conflict) => {}
+                    Err(e) => return Err(e.into()),
                 }
+                return Ok(());
             };
             drop(step);
             self.rebuild_space(&row, &mut next, by).await?;
@@ -455,10 +678,18 @@ impl<S: Store + 'static> Deployer<S> {
         let mut marked = false;
         let made = loop {
             let step = inner.rebuilds.step.lock().await;
-            // Cancelled meanwhile: nothing more starts.
+            // Cancelled meanwhile: nothing more starts. A space marked
+            // while it waited for another deployment has none.
             match inner.store.rebuild(rebuild.id).await? {
                 Some((row, _)) if row.state == RebuildState::Running => {}
-                _ => return Ok(()),
+                _ => {
+                    if marked {
+                        next.state = RebuildSpaceState::Skipped;
+                        next.reason = Some(CANCELLED.to_owned());
+                        return self.store_rebuild_space(next).await;
+                    }
+                    return Ok(());
+                }
             }
             let Some(space) = inner.store.space(next.space_id).await? else {
                 // Deleted: the deletion marked its row.
@@ -490,6 +721,10 @@ impl<S: Store + 'static> Deployer<S> {
             // The source the active version came from, so that following
             // sees the commit it deployed (C58).
             let source = inner.store.version_source(active.id).await?;
+            inner
+                .rebuilds
+                .including
+                .store(rebuild.include_owner_integrations, Ordering::SeqCst);
             let created = self
                 .create_deployment_full(
                     space.id,
@@ -504,7 +739,11 @@ impl<S: Store + 'static> Deployer<S> {
             match created {
                 Ok(deployment) => {
                     next.deployment_id = Some(deployment.id);
-                    self.store_rebuild_space(next).await?;
+                    // Recorded again with its end: a failure here does not
+                    // leave the deployment unwatched.
+                    if let Err(e) = self.store_rebuild_space(next).await {
+                        tracing::warn!(rebuild = %rebuild.id, "a rebuild's deployment could not be recorded: {}", e.message);
+                    }
                     break Ok(deployment);
                 }
                 // Another deployment of the space is under way: its end
@@ -588,7 +827,9 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Why a rebuild's deployment may no longer change what the space
     /// runs, if it may not: the space's active version is no longer the
-    /// one whose bundle it deploys. Asked once it holds the space's gate.
+    /// one whose bundle it deploys, or an integration was attached to it
+    /// as `owner` meanwhile and the rebuild does not include such spaces.
+    /// Asked once it holds the space's gate.
     pub(crate) async fn rebuilt_may_not_go_on(
         &self,
         row: &openseat_store::model::Deployment,
@@ -598,13 +839,44 @@ impl<S: Store + 'static> Deployer<S> {
             Some(id) => self.inner.store.version(id).await?,
             None => None,
         };
-        if active.is_some_and(|v| Some(v.bundle_id) == row.bundle_id) {
-            return Ok(None);
+        if !active.is_some_and(|v| Some(v.bundle_id) == row.bundle_id) {
+            return Ok(Some(Error::new(
+                ErrorCode::DeployCancelled,
+                "the space's active version changed while it was rebuilt; the rebuild leaves it \
+                 as it is",
+            )));
         }
-        Ok(Some(Error::new(
-            ErrorCode::DeployCancelled,
-            "the space's active version changed while it was rebuilt; the rebuild leaves it as \
-             it is",
-        )))
+        // Checked again here: an owner who attached an integration during
+        // the build would lose the approval the rebuild was meant to keep.
+        if !self.inner.rebuilds.including.load(Ordering::SeqCst)
+            && self
+                .inner
+                .store
+                .attachments(space.id)
+                .await?
+                .iter()
+                .any(|a| a.attached_as == AttachedAs::Owner)
+        {
+            return Ok(Some(Error::new(
+                ErrorCode::DeployCancelled,
+                OWNER_ATTACHED_MEANWHILE,
+            )));
+        }
+        Ok(None)
+    }
+}
+
+/// Marks the task that drives rebuilds as ended when it ends without
+/// returning (a panic), so that the next wake starts another.
+struct Running<'a, S: Store + 'static> {
+    deployer: &'a Deployer<S>,
+    armed: bool,
+}
+
+impl<S: Store + 'static> Drop for Running<'_, S> {
+    fn drop(&mut self) {
+        if self.armed {
+            locked(&self.deployer.inner.rebuilds.driver).driving = false;
+        }
     }
 }

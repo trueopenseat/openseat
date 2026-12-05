@@ -643,7 +643,17 @@ throughout. The deployment is by you, with the trigger `rebuild`.
     again, and the space whose deployment was cut off is reported
     `failed`. `--no-wait` starts it and returns; `openseat admin rebuilds
     <id>` shows it, and `--cancel` stops it once the deployment under way
+    has ended. The spaces still waiting are skipped. A new rebuild may be
+    started at once; its first deployment begins when the one under way
     has ended.
+*   An integration attached as `owner` while a space is rebuilt, without
+    `--include-owner-integrations`, keeps the space as it was: that space
+    is `failed` with the reason.
+*   If you are no longer an enabled administrator, the spaces not yet
+    begun are skipped with the reason.
+*   If the Hub cannot record the rebuild (its database fails), it tries
+    again after a pause. After about a minute and a half it ends the
+    rebuild, and the spaces not yet begun are `failed` with the reason.
 *   A rebuild sends no mail, and like any deployment adds a version; the
     oldest versions beyond those kept go as after any deployment.
 

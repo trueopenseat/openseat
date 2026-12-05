@@ -391,7 +391,7 @@ async fn a_rollback_to_a_version_of_another_backend_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closed_backend_takes_no_new_space_and_its_spaces_go_on() {
     let (hub, b) = Hub::with_backends_a_and_b().await;
-    let admin = hub.user("operator").await;
+    let admin = hub.administrator("operator").await;
     let refused = hub
         .deployer
         .set_backend_state("a", BackendState::Closed, admin)
@@ -482,7 +482,7 @@ async fn a_closed_backend_takes_no_new_space_and_its_spaces_go_on() {
 async fn a_stopped_backend_runs_nothing_until_it_is_opened() {
     let (hub, b) = Hub::with_backends_a_and_b().await;
     hub.deployer.start_runner();
-    let admin = hub.user("operator").await;
+    let admin = hub.administrator("operator").await;
     let service = hub.space("svc").await;
     hub.deploy(
         service.id,

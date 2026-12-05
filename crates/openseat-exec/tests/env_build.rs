@@ -245,6 +245,42 @@ async fn an_environment_is_built_from_uv_lock_reused_and_imported_by_an_instance
     );
     assert_eq!(restarted.env_builder().builds_run(), 0);
 
+    // Its record names another platform, as a host upgrade leaves it
+    // when the key stays the same: it is not used, but built again in its
+    // place for this host's platform.
+    let record = built.path.join(RECORD_FILE);
+    let open = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let (dir_mode, file_mode) = (
+        std::fs::metadata(&built.path).unwrap().permissions().mode(),
+        std::fs::metadata(&record).unwrap().permissions().mode(),
+    );
+    open(&built.path, dir_mode | 0o200);
+    open(&record, file_mode | 0o200);
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    value["platform"]["os_version"] = "0-before-the-upgrade".into();
+    std::fs::write(&record, serde_json::to_vec(&value).unwrap()).unwrap();
+    open(&record, file_mode);
+    open(&built.path, dir_mode);
+    assert_eq!(
+        restarted.env_builder().platform_changed(&spec.key),
+        Some(true)
+    );
+    let respec = restarted
+        .env_builder()
+        .plan(&uv_plan(), &fixture.bundle, space)
+        .unwrap();
+    let rebuilt = restarted.prepare(respec, LogSink::discard()).await.unwrap();
+    assert!(!rebuilt.reused);
+    assert_eq!(rebuilt.path, built.path);
+    assert_eq!(restarted.env_builder().builds_run(), 1);
+    assert_eq!(
+        restarted.env_builder().platform_changed(&spec.key),
+        Some(false)
+    );
+
     // An instance runs with the environment's interpreter and imports the
     // package.
     let harness = Harness::new(&fixture.layout, built.path.join("bin/python")).unwrap();

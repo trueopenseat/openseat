@@ -150,6 +150,10 @@ where
         &open().await,
     ))
     .await;
+    Box::pin(backends::ending_a_rebuild_with_its_waiting_spaces(
+        &open().await,
+    ))
+    .await;
     Box::pin(crud::user_numbers_token_forms_and_sign_in_times(
         &open().await,
     ))
