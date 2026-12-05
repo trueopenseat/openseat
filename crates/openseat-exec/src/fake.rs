@@ -285,6 +285,18 @@ struct Inner {
     cut: std::collections::BTreeSet<SpaceId>,
     /// Hand-overs refused at their last check, after the walk (C119).
     refused_at_the_end: std::collections::BTreeSet<SpaceId>,
+    /// The spaces whose next take is cut off after its rename, once.
+    cut_takes: std::collections::BTreeSet<SpaceId>,
+    /// The spaces taken part-way here: the tree is the space's data
+    /// directory, its top the space's user's, and the mark `taking` is
+    /// there (C121), until a take finishes or a hand-over gives it back.
+    taking: std::collections::BTreeSet<SpaceId>,
+    /// How many more calls of an operation of a move answer `busy`, by
+    /// operation and space: as the helper while a unit of the space's user
+    /// stopped a moment ago is still known to systemd (C117).
+    busy: BTreeMap<(&'static str, SpaceId), u32>,
+    /// What removing a space's directory fails with, while set.
+    remove_space_error: Option<Error>,
     /// What plans environments, when a test gave one.
     environments: Option<Arc<dyn Environments>>,
 }
@@ -381,6 +393,10 @@ impl FakeBackend {
                 moving: Arc::new(Mutex::new(Neutral::default())),
                 cut: std::collections::BTreeSet::new(),
                 refused_at_the_end: std::collections::BTreeSet::new(),
+                cut_takes: std::collections::BTreeSet::new(),
+                taking: std::collections::BTreeSet::new(),
+                busy: BTreeMap::new(),
+                remove_space_error: None,
                 environments: None,
                 establish_error: None,
                 flip: None,
@@ -532,13 +548,47 @@ impl FakeBackend {
         self.lock().cut.insert(space);
     }
 
-    /// The next hand-over of the space that finds its tree in the neutral
-    /// place with its top still the space's user's is refused and leaves it
-    /// so, as the helper's check that nothing of the user runs, made again
-    /// before the account goes: a refusal after a change. A later
-    /// hand-over finishes it.
+    /// The next hand-over of the space is refused at its last check, after
+    /// its walk, as the helper's check that nothing of the user runs, made
+    /// again before the account goes: a refusal after a change. A first
+    /// hand-over (one not cut off) leaves the tree in the neutral place with
+    /// its top still the space's user's; one that finds such a tree leaves
+    /// it so. A later hand-over finishes it; a take refuses it until then.
     pub fn refuse_hand_over_at_the_end(&self, space: SpaceId) {
         self.lock().refused_at_the_end.insert(space);
+    }
+
+    /// Cuts the next take of the space here off after its rename, as a
+    /// helper whose walk was stopped (C121): the tree is the space's data
+    /// directory, its top still the space's user's, the mark `taking` is
+    /// there, and the call fails with an error that says nothing about
+    /// what changed. A second take finishes it; a hand-over gives it back
+    /// to the Hub's user. A call cut off waits at `take_space_cut` while
+    /// that is paused.
+    pub fn cut_take(&self, space: SpaceId) {
+        self.lock().cut_takes.insert(space);
+    }
+
+    /// Whether a take of the space here was cut off and not finished or
+    /// given back yet.
+    pub fn half_taken(&self, space: SpaceId) -> bool {
+        self.lock().taking.contains(&space)
+    }
+
+    /// Makes the next `times` calls of one operation of a move
+    /// (`space_data_empty`, `hand_over_space` or `take_space`), or of
+    /// `remove_space`, for `space`
+    /// answer `busy` before they change anything, as the helper does while
+    /// systemd still knows a unit of the space's user that was stopped a
+    /// moment ago.
+    pub fn busy_times(&self, operation: &'static str, space: SpaceId, times: u32) {
+        self.lock().busy.insert((operation, space), times);
+    }
+
+    /// Makes removing a space's directory here fail with this error, as a
+    /// helper that does not answer, until cleared with `None`.
+    pub fn set_remove_space_error(&self, error: Option<Error>) {
+        self.lock().remove_space_error = error;
     }
 
     /// What the Hub's user holds of a handed-over space.
@@ -615,9 +665,22 @@ impl FakeBackend {
                     inner.spaces.push(space);
                 }
                 inner.space_files.insert(space, files);
+                // Cut off after the rename: the tree is here, not finished.
+                if inner.cut_takes.remove(&space) {
+                    inner.taking.insert(space);
+                    return Err(Error::new(
+                        ErrorCode::InstanceLost,
+                        "the connection to the helper was lost while it took the space's data",
+                    ));
+                }
                 Ok(fake_space_data(space))
             }
-            (false, true) => Ok(fake_space_data(space)),
+            // Taken before, or cut off after the rename: finished, or
+            // confirmed.
+            (false, true) => {
+                inner.taking.remove(&space);
+                Ok(fake_space_data(space))
+            }
             (false, false) => Err(crate::error::not_found(
                 "`take_space`",
                 "nothing of the space is handed over to take",
@@ -661,6 +724,16 @@ impl FakeBackend {
             .or_else(|| inner.move_error.clone())
         {
             return Some(error);
+        }
+        if let Some(space) = space
+            && let Some(left) = inner.busy.get_mut(&(operation, space))
+            && *left > 0
+        {
+            *left -= 1;
+            return Some(crate::error::busy(
+                "the space's data",
+                format!("`{operation}`: a unit of the space's user is still stopping"),
+            ));
         }
         let runs =
             space.is_some_and(|space| {
@@ -1174,6 +1247,13 @@ impl Backend for FakeBackend {
         {
             let mut inner = self.lock();
             inner.calls.push(Call::PrepareSpace { space });
+            // As the helper (C121): not while a take is not finished.
+            if inner.taking.contains(&space) {
+                return Err(crate::error::refused(
+                    "`prepare_space`",
+                    "a move of this space is not finished",
+                ));
+            }
             if !inner.spaces.contains(&space) {
                 inner.spaces.push(space);
             }
@@ -1187,6 +1267,19 @@ impl Backend for FakeBackend {
     async fn remove_space(&self, space: SpaceId) -> Result<()> {
         let mut inner = self.lock();
         inner.calls.push(Call::RemoveSpace { space });
+        if let Some(error) = inner.remove_space_error.clone() {
+            return Err(error);
+        }
+        if let Some(left) = inner.busy.get_mut(&("remove_space", space))
+            && *left > 0
+        {
+            *left -= 1;
+            return Err(crate::error::busy(
+                "the space's data",
+                "`remove_space`: a unit of the space's user is still stopping",
+            ));
+        }
+        inner.taking.remove(&space);
         inner.spaces.retain(|s| *s != space);
         inner.space_files.remove(&space);
         Ok(())
@@ -1393,7 +1486,7 @@ impl Backend for FakeBackend {
             .unwrap_or_else(|e| e.into_inner())
             .files
             .contains_key(&space);
-        if neutral {
+        if neutral || self.half_taken(space) {
             return Err(crate::error::refused(
                 "`space_data_empty`",
                 "a move of this space is not finished",
@@ -1424,11 +1517,21 @@ impl Backend for FakeBackend {
                 (true, false) => {
                     let files = inner.space_files.remove(&space).unwrap_or_default();
                     inner.spaces.retain(|s| *s != space);
+                    // A half-taken space is given back whole.
+                    inner.taking.remove(&space);
                     moving.files.insert(space, files);
                     // Cut off part-way: the walk did not reach the top.
                     if inner.cut.remove(&space) {
                         moving.half.insert(space);
                         true
+                    } else if inner.refused_at_the_end.remove(&space) {
+                        // Refused after the walk: the top is still the
+                        // user's.
+                        moving.half.insert(space);
+                        return Err(crate::error::refused(
+                            "`hand_over_space`",
+                            "a process of the space's user runs",
+                        ));
                     } else {
                         false
                     }
@@ -1479,6 +1582,8 @@ impl Backend for FakeBackend {
         let taken = self.take_space_now(space);
         if taken.is_ok() {
             self.pause_point("take_space_done", space).await;
+        } else if self.half_taken(space) {
+            self.pause_point("take_space_cut", space).await;
         }
         taken
     }

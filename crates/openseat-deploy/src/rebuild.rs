@@ -601,6 +601,16 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<()> {
         let store = &self.inner.store;
         let over = (rebuild.state != RebuildState::Running).then_some(rebuild.state);
+        // A deleted space whose data is left: the housekeeping tries again
+        // (C122), and `admin status` names it.
+        if space
+            .phase
+            .as_deref()
+            .is_some_and(|p| p.starts_with(crate::moving::LEFT))
+        {
+            self.note_left_row(space);
+            return Ok(());
+        }
         // A move a stopped Hub left, or one whose data could not be given
         // back: it finishes or is undone by its phase (C57).
         if space.state == RebuildSpaceState::Deploying

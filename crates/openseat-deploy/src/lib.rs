@@ -128,6 +128,9 @@ pub(crate) struct Running {
     pub space: SpaceId,
     pub cancel: watch::Sender<bool>,
     pub done: watch::Receiver<bool>,
+    /// The deployment of a move: a deletion does not cancel it before it
+    /// holds the space's gate (C122).
+    pub moving: bool,
 }
 
 /// A change this process knows: whether it has ended, and its error.

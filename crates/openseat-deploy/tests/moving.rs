@@ -903,17 +903,26 @@ async fn deleting_a_space_whose_move_cannot_be_undone_yet_ends_the_hold() {
         hub.breathe().await;
     }
     assert!(hub.fake.handed_over(space.id));
-    tokio::time::timeout(
+    // `a` still refuses to take: what may lie there is said (C122).
+    let said = tokio::time::timeout(
         Duration::from_secs(10),
         hub.deployer.delete_space(space.id, Some(admin)),
     )
     .await
     .expect("the deletion does not wait for the move")
-    .unwrap();
+    .unwrap_err();
+    assert!(
+        said.message.contains("on `a`: the fake says no"),
+        "{said:?}"
+    );
     assert!(hub.store.space(space.id).await.unwrap().is_none());
     assert!(!hub.fake.handed_over(space.id), "left in the neutral form");
     assert_eq!(hub.fake.space_files(space.id), None);
     assert_eq!(b.fake.space_files(space.id), None);
+    hub.fake.set_move_error_of("take_space", None);
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert_eq!(report.deleted_data, 1, "{report:?}");
+    assert!(hub.deployer.left_data().is_empty());
 }
 
 /// C114(6): a protection still undecided on the source counts as present:
@@ -1315,8 +1324,398 @@ async fn a_hand_over_cut_off_part_way_is_finished_before_the_undo() {
     assert_eq!(row.state, RebuildSpaceState::Failed, "{row:?}");
     assert_eq!(row.phase, None);
     assert!(!hub.fake.half_handed_over(space.id));
-    assert_eq!(hand_overs(&hub.fake, space.id), 2, "asked again once");
+    // C122 (E5): the repeat comes first, then the take; the take-back's
+    // second hand-over is not what finished it.
+    assert_eq!(
+        data_calls(&hub.fake, space.id),
+        ["empty", "hand_over", "hand_over", "take"],
+        "asked again once, then taken back"
+    );
     assert_back(&hub, &b, space.id, &["notes.txt"]).await;
+}
+
+/// C122 (E5): a first hand-over refused at its last check, after its
+/// walk (the helper's one refusal after a change): the undo asks for the
+/// hand-over again, which finishes it, and only then does the source take
+/// the data back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_hand_over_refused_after_its_walk_is_finished_before_the_undo() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    hub.fake.refuse_hand_over_at_the_end(space.id);
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    let done = ended(&hub, rebuild.id).await;
+    let row = &done.spaces[0];
+    assert_eq!(row.state, RebuildSpaceState::Failed, "{row:?}");
+    assert_eq!(row.phase, None);
+    assert!(!hub.fake.half_handed_over(space.id));
+    assert_eq!(
+        data_calls(&hub.fake, space.id),
+        ["empty", "hand_over", "hand_over", "take"]
+    );
+    assert_back(&hub, &b, space.id, &["notes.txt"]).await;
+}
+
+/// C122 (E5): a take cut off after its rename, its tree in the target's
+/// data directory with the mark `taking`: the undo asks for the take
+/// again, which finishes it, and only then has the target hand the data
+/// back; the source takes it: whole, on the source only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_cut_off_after_its_rename_is_finished_before_the_undo() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    b.fake.cut_take(space.id);
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    let done = ended(&hub, rebuild.id).await;
+    let row = &done.spaces[0];
+    assert_eq!(row.state, RebuildSpaceState::Failed, "{row:?}");
+    assert_eq!(row.phase, None);
+    assert!(!b.fake.half_taken(space.id));
+    assert_eq!(
+        data_calls(&b.fake, space.id),
+        ["take", "take", "hand_over"],
+        "the take asked again, then given back"
+    );
+    assert_back(&hub, &b, space.id, &["notes.txt"]).await;
+}
+
+/// C122(3): `busy` after the drain, from the check that the directory is
+/// empty, the hand-over and the take, is asked again with a rebuild's
+/// pauses; the move goes on and ends on the target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_on_the_way_forward_is_asked_again_and_the_move_ends_on_the_target() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    hub.fake.busy_times("space_data_empty", space.id, 2);
+    hub.fake.busy_times("hand_over_space", space.id, 1);
+    b.fake.busy_times("take_space", space.id, 1);
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    let done = ended_in_time(&hub, rebuild.id).await;
+    let row = &done.spaces[0];
+    assert_eq!(row.state, RebuildSpaceState::Succeeded, "{row:?}");
+    assert_eq!(
+        data_calls(&hub.fake, space.id),
+        ["empty", "empty", "empty", "hand_over", "hand_over"]
+    );
+    assert_moved(&hub, &b, space.id, Some(&["notes.txt"])).await;
+}
+
+/// C122(2), C122(4): a move under way holds its space, and `admin status`
+/// names it from that moment, with since when. A deletion that does not
+/// get the space's gate in time changes nothing: the move's deployment is
+/// not cancelled, and the move ends on the target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deletion_that_gives_up_leaves_the_moves_deployment_going() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    hub.fake
+        .pause_move_operation("hand_over_space", space.id, true);
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    hub.until("the hand-over to wait", || async {
+        hub.fake.waits_in("hand_over_space", space.id)
+    })
+    .await;
+    let held = hub.deployer.held_moves();
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(
+        held[0].contains("`sales`")
+            && held[0].contains("from `a` to `b`")
+            && held[0].contains("stopped since ")
+            && held[0].contains("its step is under way"),
+        "{held:?}"
+    );
+    let deleting = {
+        let deployer = hub.deployer.clone();
+        let id = space.id;
+        tokio::spawn(async move { deployer.delete_space(id, Some(admin)).await })
+    };
+    for _ in 0..20 {
+        hub.breathe().await;
+    }
+    hub.until("the deletion to give up", || async {
+        hub.clock.advance(Duration::from_secs(61));
+        deleting.is_finished()
+    })
+    .await;
+    let refused = deleting.await.unwrap().unwrap_err();
+    assert_eq!(refused.code, ErrorCode::DeployInProgress, "{refused:?}");
+    assert!(hub.store.space(space.id).await.unwrap().is_some());
+    hub.fake
+        .pause_move_operation("hand_over_space", space.id, false);
+    let done = ended(&hub, rebuild.id).await;
+    let row = &done.spaces[0];
+    assert_eq!(row.state, RebuildSpaceState::Succeeded, "{row:?}");
+    assert_moved(&hub, &b, space.id, Some(&["notes.txt"])).await;
+    assert!(hub.deployer.held_moves().is_empty());
+}
+
+/// C122(2): a deletion while the move's deployment still builds on the
+/// target, before anything stopped, takes the space's gate, and only then
+/// cancels the deployment; the space is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deletion_while_a_move_builds_takes_the_gate_and_then_cancels_it() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    b.hold_prepare(true);
+    let begun = b.prepares_begun();
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    hub.until("the target to build", || async {
+        b.prepares_begun() > begun
+    })
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        hub.deployer.delete_space(space.id, Some(admin)),
+    )
+    .await
+    .expect("the deletion waits for no build")
+    .unwrap();
+    b.hold_prepare(false);
+    assert!(hub.store.space(space.id).await.unwrap().is_none());
+    assert_eq!(hub.fake.space_files(space.id), None);
+    assert!(!hub.fake.handed_over(space.id));
+    let _ = ended(&hub, rebuild.id).await;
+}
+
+/// C122(1): a deletion that cannot remove the space's data directory on
+/// its backend leaves the space, and says so; asked again once the
+/// backend answers, it deletes the space and its data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deletion_that_cannot_remove_the_data_directory_leaves_the_space() {
+    let Moving {
+        hub, admin, space, ..
+    } = moving().await;
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    hub.fake.set_remove_space_error(Some(Error::new(
+        ErrorCode::InstanceLost,
+        "openseat-helper does not answer",
+    )));
+    let refused = hub
+        .deployer
+        .delete_space(space.id, Some(admin))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.message.contains("openseat-helper does not answer"),
+        "{refused:?}"
+    );
+    assert!(hub.store.space(space.id).await.unwrap().is_some());
+    assert!(hub.fake.space_files(space.id).is_some());
+    hub.fake.set_remove_space_error(None);
+    hub.deployer
+        .delete_space(space.id, Some(admin))
+        .await
+        .unwrap();
+    assert!(hub.store.space(space.id).await.unwrap().is_none());
+    assert_eq!(hub.fake.space_files(space.id), None);
+}
+
+/// Deletes the space while time passes for the pauses of its tries.
+async fn delete_as_time_passes(
+    hub: &Hub,
+    space: SpaceId,
+    by: UserId,
+) -> openseat_types::error::Result<()> {
+    let deleting = {
+        let deployer = hub.deployer.clone();
+        tokio::spawn(async move { deployer.delete_space(space, Some(by)).await })
+    };
+    hub.until("the deletion to end", || async {
+        hub.clock.advance(Duration::from_secs(2));
+        deleting.is_finished()
+    })
+    .await;
+    deleting.await.unwrap()
+}
+
+fn removals(fake: &FakeBackend, space: SpaceId) -> usize {
+    fake.calls()
+        .iter()
+        .filter(|c| matches!(c, Call::RemoveSpace { space: s } if *s == space))
+        .count()
+}
+
+/// C124(8): a deletion whose removal of the data directory answers
+/// `busy` (a unit of the space still settling after its stop) asks again,
+/// and the space and its data go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deletion_asks_again_while_the_backend_is_busy() {
+    let Moving {
+        hub, admin, space, ..
+    } = moving().await;
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    hub.fake.busy_times("remove_space", space.id, 1);
+    delete_as_time_passes(&hub, space.id, admin).await.unwrap();
+    assert_eq!(removals(&hub.fake, space.id), 2);
+    assert!(hub.store.space(space.id).await.unwrap().is_none());
+    assert_eq!(hub.fake.space_files(space.id), None);
+}
+
+/// C124(8): a removal that stays `busy` is not lost: the space's records
+/// stay with its data, the deletion says why, and a later deletion,
+/// once the backend answers, removes both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deletion_whose_backend_stays_busy_leaves_the_space_and_says_so() {
+    let Moving {
+        hub, admin, space, ..
+    } = moving().await;
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    hub.fake.busy_times("remove_space", space.id, 1000);
+    let refused = delete_as_time_passes(&hub, space.id, admin)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::DeployInProgress, "{refused:?}");
+    assert!(
+        refused
+            .message
+            .contains("data directory could not be removed")
+            && refused.message.contains("still stopping"),
+        "{refused:?}"
+    );
+    assert!(removals(&hub.fake, space.id) > 2, "asked again");
+    assert!(hub.store.space(space.id).await.unwrap().is_some());
+    assert!(hub.fake.space_files(space.id).is_some());
+    hub.fake.busy_times("remove_space", space.id, 0);
+    delete_as_time_passes(&hub, space.id, admin).await.unwrap();
+    assert!(hub.store.space(space.id).await.unwrap().is_none());
+    assert_eq!(hub.fake.space_files(space.id), None);
+}
+
+/// C122(1): a deleted space's data that a deletion could not remove, with
+/// the Hub's user and on a stopped backend, is recorded with where it is:
+/// the deletion says so, `admin status` names it, a second deletion says
+/// what is still left, and the housekeeping tries again until it is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_spaces_data_that_cannot_be_removed_yet_is_said_and_tried_again() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    b.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
+    hub.fake.set_move_error_of(
+        "take_space",
+        Some(Error::new(ErrorCode::InstanceLost, "the fake says no")),
+    );
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    hub.until("the move's deployment to end, its undo stuck", || async {
+        let (_, rows) = hub.store.rebuild(rebuild.id).await.unwrap().unwrap();
+        rows[0].phase.as_deref() == Some(GIVEN_BACK)
+            && match rows[0].deployment_id {
+                Some(id) => hub.deployment(id).await.state.is_terminal(),
+                None => false,
+            }
+    })
+    .await;
+    // The source is stopped, and the target's helper does not answer.
+    hub.fake.set_move_error_of("take_space", None);
+    hub.deployer
+        .set_backend_state("a", openseat_exec::set::BackendState::Stopped, admin)
+        .await
+        .unwrap();
+    let down = || Error::new(ErrorCode::InstanceLost, "the helper of `b` does not answer");
+    b.fake.set_move_error_of("take_space", Some(down()));
+
+    let said = hub
+        .deployer
+        .delete_space(space.id, Some(admin))
+        .await
+        .unwrap_err();
+    assert!(
+        said.message.contains("on `a`") && said.message.contains("on `b`"),
+        "{said:?}"
+    );
+    assert!(hub.store.space(space.id).await.unwrap().is_none());
+    assert!(hub.fake.handed_over(space.id), "still with the Hub's user");
+    let left = hub.deployer.left_data();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(
+        left[0].contains("`sales`") && left[0].contains("on `a`"),
+        "{left:?}"
+    );
+    assert!(
+        phase_of(&hub, rebuild.id)
+            .await
+            .is_some_and(|p| p.starts_with("left:"))
+    );
+    // A second deletion says what is still left.
+    let again = hub
+        .deployer
+        .delete_space(space.id, Some(admin))
+        .await
+        .unwrap_err();
+    assert!(again.message.contains("on `a`"), "{again:?}");
+    // The housekeeping tries again; the target answers now, and takes it.
+    b.fake.set_move_error_of("take_space", None);
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert_eq!(report.deleted_data, 0, "{report:?}");
+    assert!(!hub.fake.handed_over(space.id));
+    assert_eq!(b.fake.space_files(space.id), None);
+    // The source is opened again: nothing of the space is left there.
+    hub.deployer
+        .set_backend_state("a", openseat_exec::set::BackendState::Open, admin)
+        .await
+        .unwrap();
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert_eq!(report.deleted_data, 1, "{report:?}");
+    assert!(hub.deployer.left_data().is_empty());
+    assert_eq!(phase_of(&hub, rebuild.id).await, None);
+    hub.deployer
+        .delete_space(space.id, Some(admin))
+        .await
+        .unwrap();
+    assert_eq!(hub.fake.space_files(space.id), None);
 }
 
 /// C119, with the helper's second fix round (4.3-J): a hand-over refused
@@ -1430,7 +1829,9 @@ async fn a_deletion_that_waits_too_long_for_a_moves_step_leaves_the_move_as_it_w
     assert!(hub.fake.handed_over(space.id));
     assert!(hub.instances(space.id, InstanceState::Ready).is_empty());
 
-    // A later deletion removes everything.
+    // A later deletion removes everything, once `a` takes again (what a
+    // refusing backend may still hold is said: C122).
+    hub.fake.set_move_error_of("take_space", None);
     hub.deployer
         .delete_space(space.id, Some(admin))
         .await
@@ -1666,6 +2067,19 @@ async fn ended_in_time(hub: &Hub, id: RebuildId) -> Rebuild {
     );
 }
 
+/// The operations on a space's data that a fake was asked for, in order.
+fn data_calls(fake: &FakeBackend, space: SpaceId) -> Vec<&'static str> {
+    fake.calls()
+        .iter()
+        .filter_map(|c| match c {
+            Call::SpaceDataEmpty { space: s } if *s == space => Some("empty"),
+            Call::HandOverSpace { space: s } if *s == space => Some("hand_over"),
+            Call::TakeSpace { space: s } if *s == space => Some("take"),
+            _ => None,
+        })
+        .collect()
+}
+
 fn hand_overs(fake: &FakeBackend, space: SpaceId) -> usize {
     fake.calls()
         .iter()
@@ -1889,6 +2303,20 @@ fn stopped_at_with(stop: Stop, restart: Restart) -> bool {
                 let held = hub.deployer.held_moves();
                 assert!(held[0].contains("`sales`"), "{held:?}");
                 assert!(hub.instances(space, InstanceState::Ready).is_empty());
+                // C122 (E5): an owner's deployment reaches the space's gate
+                // and waits there: it does not start the space while the
+                // move is not ended.
+                let waiting = hub
+                    .begin(space, &fastapi_files(&project("sales", ""), MAIN_PY))
+                    .await;
+                hub.until_state(waiting.id, DeploymentState::Starting).await;
+                for _ in 0..100 {
+                    hub.breathe().await;
+                }
+                let still = hub.deployment(waiting.id).await;
+                assert_eq!(still.state, DeploymentState::Starting, "{still:?}");
+                assert!(hub.instances(space, InstanceState::Ready).is_empty());
+                hub.deployer.cancel_deployment(waiting.id).await.unwrap();
                 hub.on_the_database("ALTER TABLE versions_away RENAME TO versions")
                     .await;
             }
@@ -1897,6 +2325,16 @@ fn stopped_at_with(stop: Stop, restart: Restart) -> bool {
                     hub.fake.waits_in("hand_over_space", space)
                 })
                 .await;
+                // C122(4): named from the moment it is held, before any try
+                // failed.
+                let held = hub.deployer.held_moves();
+                assert_eq!(held.len(), 1, "{held:?}");
+                assert!(
+                    held[0].contains("`sales`")
+                        && held[0].contains("stopped since ")
+                        && held[0].contains("its step is under way"),
+                    "{held:?}"
+                );
                 hub.fake
                     .pause_move_operation("hand_over_space", space, false);
             }
