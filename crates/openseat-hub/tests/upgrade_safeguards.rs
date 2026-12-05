@@ -1,0 +1,166 @@
+//! The upgrade to stage 4 of a Hub whose `require` leaves out protections
+//! (C48, and C50's exception to it): what the probe finds after the
+//! upgrade, not `require`, decides whether integrations survive.
+
+// The helpers are shared with `safeguards.rs`; not all are used here.
+#![allow(dead_code, unused_imports)]
+
+#[path = "common/standin.rs"]
+mod standin;
+#[path = "common/types_dir.rs"]
+mod types_dir;
+
+include!("common/safeguards_hub.rs");
+
+/// Undoes the seventeenth migration (stage 4): the database is as a Hub
+/// of stage 3 left it.
+const UNDO_17: [&str; 12] = [
+    "DROP INDEX rebuild_spaces_space_id",
+    "DROP TABLE rebuild_spaces",
+    "DROP INDEX rebuilds_running",
+    "DROP TABLE rebuilds",
+    "DROP TABLE protection_checks",
+    "ALTER TABLE space_hub DROP COLUMN approved_backend",
+    "ALTER TABLE environments DROP COLUMN backend",
+    "ALTER TABLE versions DROP COLUMN backend",
+    "DROP INDEX spaces_backend",
+    "ALTER TABLE spaces DROP COLUMN backend",
+    "DROP TABLE backends",
+    "DELETE FROM schema_migrations WHERE number = 17",
+];
+
+async fn at_migration_16(database: &Path) {
+    use sqlx::{ConnectOptions, Connection};
+    let mut connection = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(database)
+        .connect()
+        .await
+        .unwrap();
+    for sql in UNDO_17 {
+        sqlx::query(sql)
+            .execute(&mut connection)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let highest: i64 = sqlx::query_scalar("SELECT MAX(number) FROM schema_migrations")
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(highest, 16);
+    connection.close().await.unwrap();
+}
+
+/// What the host's probe finds: `fs_isolation` partial (a path the
+/// sandbox could not hide), and `distinct_identity` tested or, with
+/// `identity_partial`, partial too.
+fn probed(fake: &FakeBackend, identity_partial: bool) {
+    fake.set_protection(
+        Protection::FsIsolation,
+        Established::Partial {
+            limit: "one path of the host stays readable".to_owned(),
+        },
+        Established::Partial {
+            limit: "one path of the host stays readable".to_owned(),
+        },
+    );
+    let identity = if identity_partial {
+        Established::Partial {
+            limit: "builds run as one shared user".to_owned(),
+        }
+    } else {
+        Established::Tested
+    };
+    fake.set_protection(Protection::DistinctIdentity, identity.clone(), identity);
+}
+
+/// The `require` of the installation: `fs_isolation` and
+/// `resource_limits` left out.
+const REQUIRE: &str = "require = [\"distinct_identity\", \"peer_isolation\", \
+                       \"network_policy\", \"survives_hub_restart\"]\n";
+
+/// [4.1-D] The upgrade of a database at migration 16 with an approved
+/// owner integration, under a configuration whose `require` leaves out
+/// `fs_isolation` and `resource_limits`, with a probe that finds
+/// `fs_isolation` `Partial` and `distinct_identity` tested: the owner's
+/// token is still released and integrations can be created (C48). With
+/// `distinct_identity` `Partial` instead, they are refused, as
+/// `docs/upgrade.md` says.
+///
+/// The backend is a fake of the `test` kind declaring what the
+/// `systemd` kind declares before and after its probe: every protection
+/// pending at the start, then what the probe found. No host is needed.
+#[test]
+fn an_upgrade_keeps_integrations_unless_the_probe_finds_identity_shared() {
+    let dir = temp();
+    let si = standin::StandIn::start(dir.path());
+    // Before the upgrade: an owner's integration, connected, attached to
+    // a job and approved.
+    let fake = FakeBackend::new();
+    for protection in Protection::ALL {
+        fake.set_protection(
+            protection,
+            Established::pending("not probed yet"),
+            Established::pending("not probed yet"),
+        );
+    }
+    let on = On::Fake(fake.clone(), REQUIRE);
+    let space = phase(async {
+        let f = start(dir.path(), &on, false, &si.hub_config())
+            .await
+            .unwrap();
+        let made = f
+            .api(
+                "POST",
+                "/api/v1/integrations",
+                Some(o2_body(&si, "o2", "user")),
+            )
+            .await;
+        assert!(made.status.is_success(), "{}", made.body);
+        let o2 = integration(&f, "o2").await;
+        connect(&f, &si, &o2).await;
+        let space = f.space("nightly").await;
+        f.socket(&space, Some(&o2), AttachedAs::Owner).await;
+        f.stop().await;
+        space
+    });
+    phase(at_migration_16(&dir.path().join("data/hub.db")));
+    // The upgrade: the Hub starts, as a `systemd` Hub does, before its
+    // probe has run.
+    phase(async {
+        let f = start(dir.path(), &on, false, &si.hub_config())
+            .await
+            .unwrap();
+        let space = f.app.store.space(space.id).await.unwrap().unwrap();
+        let socket = f.bind_unit(&space).await;
+        // The probe finds `fs_isolation` partial: C48 holds.
+        probed(&fake, false);
+        assert!(!f.app.safeguards_apply());
+        let (status, answer) = on_socket(&socket, "/v1/integrations/o2/token", "").await;
+        assert_eq!(status, 200, "{answer}");
+        let made = f
+            .api(
+                "POST",
+                "/api/v1/integrations",
+                Some(o2_body(&si, "o3", "user")),
+            )
+            .await;
+        assert!(made.status.is_success(), "{}", made.body);
+        // The probe finds `distinct_identity` partial: C50's exception.
+        probed(&fake, true);
+        assert!(f.app.safeguards_apply());
+        let (status, answer) = on_socket(&socket, "/v1/integrations/o2/token", "").await;
+        assert_eq!(
+            (status, code_of(&answer)),
+            (409, REFUSED.to_owned()),
+            "{answer}"
+        );
+        f.api(
+            "POST",
+            "/api/v1/integrations",
+            Some(o2_body(&si, "o4", "user")),
+        )
+        .await
+        .refused("default", "creating an integration");
+        f.stop().await;
+    });
+}

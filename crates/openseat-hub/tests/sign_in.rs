@@ -75,7 +75,7 @@ fn hub_toml(dir: &Path, port: u16, auth: &str) -> String {
          data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
          [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
-         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\
+         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n[safeguards]\nallow_unprotected = true\n\
          {auth}",
         dir.display()
     )

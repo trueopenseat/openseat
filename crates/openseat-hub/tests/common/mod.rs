@@ -859,6 +859,14 @@ pub fn run(command: Command, stdin: Option<&str>) -> Ran {
     run_with_stdin(command, stdin)
 }
 
+/// What `common` writes into the configuration of a Hub on the `process`
+/// backend (stage 4, C64): the safeguards of an unprotected backend lifted,
+/// since the tests set secrets, use integrations and restart the Hub,
+/// which a testing installation refuses otherwise (C50, C67). A test of
+/// the safeguards themselves asks for a Hub without it
+/// ([`Hub::with_safeguards`]). On `systemd` nothing is written.
+pub const SAFEGUARDS_FOR_TESTS: &str = "[safeguards]\nallow_unprotected = true\n\n";
+
 /// A Hub in a temporary directory.
 pub struct Hub {
     pub dir: tempfile::TempDir,
@@ -895,6 +903,7 @@ impl Hub {
                     "[server]\nhub_host = \"{HUB_HOST}\"\nlisten = \"127.0.0.1:{port}\"\n\
                      data_dir = \"{root}/data\"\nkeys_dir = \"{root}/keys\"\n\
                      allow_insecure_cookies = true\n\n\
+                     {SAFEGUARDS_FOR_TESTS}\
                      [content]\n{content}\n\
                      [tools]\nuv = \"{}\"\n\n\
                      [[interpreters.python]]\nversion = \"{}\"\npath = \"{PYTHON}\"\n\n\
@@ -916,6 +925,16 @@ impl Hub {
             child: None,
             host_data,
         }
+    }
+
+    /// The same Hub with the safeguards of an unprotected backend in force:
+    /// what `common` writes to lift them is taken out again. Nothing runs
+    /// yet.
+    pub fn with_safeguards(self) -> Hub {
+        let path = self.config_path();
+        let config = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, config.replace(SAFEGUARDS_FOR_TESTS, "")).unwrap();
+        self
     }
 
     /// A Hub on the systemd backend of a host that `scripts/host-tests.sh`

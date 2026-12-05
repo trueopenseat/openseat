@@ -180,7 +180,7 @@ fn hub_toml(dir: &Path, port: u16, issuer: &str, secret: &Path) -> String {
          data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
          [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
-         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\
+         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n[safeguards]\nallow_unprotected = true\n\
          [auth]\n\
          [[auth.providers]]\nid = \"dex\"\nname = \"dex\"\ntype = \"oidc\"\n\
          issuer = \"{issuer}\"\nclient_id = \"{CLIENT_ID}\"\nclient_secret_file = \"{1}\"\n\

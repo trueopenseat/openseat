@@ -383,7 +383,7 @@ fn hub_toml(dir: &Path, port: u16, create_accounts: &str) -> String {
          tls_cert = \"{root}/tls.pem\"\ntls_key = \"{root}/tls.key\"\n\
          [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
-         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\
+         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n[safeguards]\nallow_unprotected = true\n\
          [extensions.connect]\nenabled = true\n\
          [[auth.providers]]\nid = \"{PROVIDER}\"\nname = \"{PROVIDER_NAME}\"\ntype = \"saml\"\n\
          idp_metadata_file = \"{root}/idp.xml\"\nsubject = \"name_id\"\n\

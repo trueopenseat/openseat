@@ -63,7 +63,7 @@ impl TlsHub {
                  tls_cert = \"{root}/tls.pem\"\ntls_key = \"{root}/tls.key\"\n\n\
                  [tools]\nuv = \"{}\"\n\n\
                  [[interpreters.python]]\nversion = \"{}\"\npath = \"{PYTHON}\"\n\n\
-                 [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
+                 [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n[safeguards]\nallow_unprotected = true\n",
                 find_uv().display(),
                 python_version(),
             )

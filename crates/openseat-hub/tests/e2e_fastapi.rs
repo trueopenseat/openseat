@@ -557,20 +557,25 @@ fn a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart() {
     );
     assert_eq!(refused.status, 403);
     assert_eq!(refused.json()["code"], "auth.forbidden");
-    // The testing backend is not shown to the world.
-    if !common::mechanism_only("the testing backend refuses a public space") {
+    // The testing backend is not shown to the world while its safeguards
+    // apply: `tests/safeguards.rs` shows the refusal. This Hub has them
+    // lifted, as `common` writes for `process` (C64), and then a space may
+    // be made public; it is made `all_users` again.
+    if !common::mechanism_only("the testing backend lifts its refusal of a public space") {
         let public = hub.cli(
             "alice",
             None,
             &["access", "visibility", "public", "--space", SPACE],
             None,
         );
-        assert_ne!(public.code, 0);
-        assert!(
-            public.stderr.contains("isolation.protection_missing"),
-            "{}",
-            public.stderr
-        );
+        assert_eq!(public.code, 0, "{}", public.stderr);
+        hub.cli(
+            "alice",
+            None,
+            &["access", "visibility", "all_users", "--space", SPACE],
+            None,
+        )
+        .ok();
     }
 
     // --- the origin rule of the Hub host ---
