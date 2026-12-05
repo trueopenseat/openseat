@@ -1617,3 +1617,185 @@ async fn a_run_request_that_names_a_parameter_twice_is_refused() {
     .await;
     assert_ne!(answer.error.as_deref(), Some("params.invalid"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebuilds_are_for_administrators_with_the_admin_scope_and_one_runs_at_a_time() {
+    use openseat_store::model::RebuildRow;
+    use openseat_store::repo::RebuildRepo;
+    use openseat_types::api::rebuilds::RebuildState;
+    use openseat_types::id::RebuildId;
+    let fixture = fixture().await;
+    let admin = fixture.admin.as_str();
+    make_space(&fixture, "fresh").await;
+    let some_id = RebuildId::new().to_string();
+
+    // A publisher, and the administrator's token without `admin`, are
+    // refused on the three routes.
+    let made = json(
+        &fixture,
+        "POST",
+        "/api/v1/users",
+        admin,
+        serde_json::json!({"name": "pat", "role": "publisher"}),
+    )
+    .await;
+    let otp = made.json()["one_time_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let publisher = token_for(&fixture.app, "pat", &otp, false).await;
+    let (without_admin, _) = second_token(&fixture).await;
+    for token in [publisher.as_str(), without_admin.as_str()] {
+        for (method, path) in [
+            ("POST", "/api/v1/admin/rebuilds".to_owned()),
+            ("GET", format!("/api/v1/admin/rebuilds/{some_id}")),
+            ("POST", format!("/api/v1/admin/rebuilds/{some_id}/cancel")),
+        ] {
+            let answer = json(
+                &fixture,
+                method,
+                &path,
+                token,
+                serde_json::json!({"spaces": ["fresh"]}),
+            )
+            .await;
+            assert_eq!(answer.status, StatusCode::FORBIDDEN, "{method} {path}");
+            assert_eq!(answer.error.as_deref(), Some("auth.forbidden"));
+        }
+    }
+    assert!(fixture.app.store.running_rebuild().await.unwrap().is_none());
+
+    // What is not a rebuild in place is refused.
+    for (body, status, code) in [
+        (
+            serde_json::json!({}),
+            StatusCode::BAD_REQUEST,
+            "request.invalid",
+        ),
+        (
+            serde_json::json!({"spaces": ["fresh"], "to_backend": "other"}),
+            StatusCode::BAD_REQUEST,
+            "request.invalid",
+        ),
+        (
+            serde_json::json!({"spaces": ["fresh"], "allow_weaker": true}),
+            StatusCode::BAD_REQUEST,
+            "request.invalid",
+        ),
+        (
+            serde_json::json!({"spaces": ["nowhere"]}),
+            StatusCode::NOT_FOUND,
+            "request.not_found",
+        ),
+        (
+            serde_json::json!({"spaces": ["fresh"], "image": "default"}),
+            StatusCode::BAD_REQUEST,
+            "request.invalid",
+        ),
+    ] {
+        let answer = json(
+            &fixture,
+            "POST",
+            "/api/v1/admin/rebuilds",
+            admin,
+            body.clone(),
+        )
+        .await;
+        assert_eq!(answer.status, status, "{body}: {:?}", answer.json());
+        assert_eq!(answer.error.as_deref(), Some(code), "{body}");
+    }
+    let unknown = send(
+        &fixture,
+        "GET",
+        &format!("/api/v1/admin/rebuilds/{some_id}"),
+        Some(admin),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+
+    // A space never deployed is listed as skipped, and the rebuild ends.
+    let started = json(
+        &fixture,
+        "POST",
+        "/api/v1/admin/rebuilds",
+        admin,
+        serde_json::json!({"spaces": ["fresh"]}),
+    )
+    .await;
+    assert_eq!(started.status, StatusCode::ACCEPTED, "{:?}", started.json());
+    let started = started.json();
+    assert_eq!(started["requested_by"], "admin");
+    assert_eq!(started["spaces"][0]["space"], "fresh");
+    assert_eq!(started["spaces"][0]["state"], "skipped");
+    assert_eq!(
+        started["spaces"][0]["reason"],
+        "the space has no active version"
+    );
+    let path = format!("/api/v1/admin/rebuilds/{}", started["id"].as_str().unwrap());
+    let mut state = String::new();
+    for _ in 0..200 {
+        let now = send(&fixture, "GET", &path, Some(admin), &[], Body::empty()).await;
+        assert_eq!(now.status, StatusCode::OK);
+        state = now.json()["state"].as_str().unwrap().to_owned();
+        if state != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(state, "finished");
+
+    // While one runs, another is refused; a cancel ends it.
+    let now = fixture.app.now();
+    let running = RebuildRow {
+        id: RebuildId::new(),
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        requested_by: None,
+        state: RebuildState::Running,
+        to_backend: None,
+        allow_weaker: false,
+        include_owner_integrations: false,
+    };
+    assert!(
+        fixture
+            .app
+            .store
+            .insert_rebuild(&running, &[])
+            .await
+            .unwrap()
+    );
+    let refused = json(
+        &fixture,
+        "POST",
+        "/api/v1/admin/rebuilds",
+        admin,
+        serde_json::json!({"all": true}),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT);
+    assert_eq!(refused.error.as_deref(), Some("rebuild.in_progress"));
+    assert_eq!(refused.json()["detail"]["rebuild"], running.id.to_string());
+    let cancelled = send(
+        &fixture,
+        "POST",
+        &format!("/api/v1/admin/rebuilds/{}/cancel", running.id),
+        Some(admin),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(cancelled.status, StatusCode::OK);
+    assert_eq!(cancelled.json()["state"], "cancelled");
+    let all = json(
+        &fixture,
+        "POST",
+        "/api/v1/admin/rebuilds",
+        admin,
+        serde_json::json!({"all": true}),
+    )
+    .await;
+    assert_eq!(all.status, StatusCode::ACCEPTED, "{:?}", all.json());
+}

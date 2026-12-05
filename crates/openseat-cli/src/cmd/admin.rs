@@ -1,5 +1,6 @@
-//! `admin users`, `admin groups`, `admin tokens`, `admin status`, and
-//! `tokens` for a user's own tokens.
+//! `admin users`, `admin groups`, `admin tokens`, `admin status`,
+//! `admin rebuild` and `admin rebuilds`, and `tokens` for a user's own
+//! tokens.
 
 use super::{Ctx, parse_word};
 use crate::client::{Auth, Client, Payload};
@@ -7,13 +8,16 @@ use crate::output::{self, Failure, Result, opt, table, word};
 use openseat_types::api::admin::{self, AdminStatus};
 use openseat_types::api::groups::{self, Group, GroupBody, group_path};
 use openseat_types::api::identities::{Identity, LinkIdentity, identities_path, identity_path};
+use openseat_types::api::rebuilds::{
+    self, Rebuild, RebuildRequest, RebuildSpaceState, RebuildState, cancel_path, rebuild_path,
+};
 use openseat_types::api::tokens::{
     self, CreateToken, Token, TokenForm, TokenListQuery, TokenScope, token_path,
 };
 use openseat_types::api::users::{self, CreateUser, UpdateUser, User, UserListQuery, user_path};
 use openseat_types::api::{Method, Page, PageQuery, ServerRole, Timestamp};
 use openseat_types::error::ErrorCode;
-use openseat_types::id::TokenId;
+use openseat_types::id::{RebuildId, SpaceName, TokenId};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -51,6 +55,37 @@ enum AdminCommand {
     Mail {
         #[command(subcommand)]
         command: super::mail::AdminMailCommand,
+    },
+    /// Rebuild spaces against the platform the server has now, such as
+    /// after an upgrade of its host: each active version is deployed again
+    /// with the space's settings, one space after another. A space that
+    /// fails keeps what it ran; a space that follows a branch goes on
+    /// following it.
+    Rebuild {
+        /// The spaces to rebuild.
+        #[arg(
+            value_name = "SPACE",
+            required_unless_present = "all",
+            conflicts_with = "all"
+        )]
+        spaces: Vec<SpaceName>,
+        /// Every space with an active version.
+        #[arg(long)]
+        all: bool,
+        /// Rebuild spaces with an integration attached as `owner` too.
+        /// Their owners must approve them again before the owner's
+        /// account is used.
+        #[arg(long)]
+        include_owner_integrations: bool,
+        /// Start the rebuild and return; follow it with `admin rebuilds`.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Show a rebuild, or cancel it after the deployment under way.
+    Rebuilds {
+        id: RebuildId,
+        #[arg(long)]
+        cancel: bool,
     },
 }
 
@@ -748,6 +783,164 @@ fn status(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// The line of one space of a rebuild.
+fn rebuild_rows(rebuild: &Rebuild) -> Vec<Vec<String>> {
+    rebuild
+        .spaces
+        .iter()
+        .map(|s| {
+            vec![
+                s.space.to_string(),
+                s.state.to_string(),
+                opt(s.deployment_id.as_ref()),
+                opt(s.reason.as_ref()),
+            ]
+        })
+        .collect()
+}
+
+fn print_rebuild(rebuild: &Rebuild) {
+    println!(
+        "rebuild {}: {}, by {}",
+        rebuild.id,
+        rebuild.state,
+        output::clean(&opt(rebuild.requested_by.as_ref()))
+    );
+    table(
+        &["SPACE", "STATE", "DEPLOYMENT", "REASON"],
+        &rebuild_rows(rebuild),
+    );
+}
+
+/// How a rebuild ended, in a line; a failure, for the exit code, when a
+/// space failed or the rebuild was cancelled.
+fn rebuild_outcome(rebuild: &Rebuild) -> Result<String> {
+    let count =
+        |state: RebuildSpaceState| rebuild.spaces.iter().filter(|s| s.state == state).count();
+    let line = format!(
+        "Rebuild {} {}: {} succeeded, {} failed, {} skipped.",
+        rebuild.id,
+        rebuild.state,
+        count(RebuildSpaceState::Succeeded),
+        count(RebuildSpaceState::Failed),
+        count(RebuildSpaceState::Skipped),
+    );
+    if count(RebuildSpaceState::Failed) > 0 || rebuild.state == RebuildState::Cancelled {
+        return Err(Failure::RunEnded {
+            code: 1,
+            message: format!(
+                "{line} A space that failed keeps what it ran; `openseat deploy --follow \
+                 <deployment>` shows why."
+            ),
+        });
+    }
+    Ok(line)
+}
+
+/// `admin rebuild`: starts a rebuild and follows it to its end, printing
+/// each space as it ends.
+fn rebuild(ctx: &Ctx, request: RebuildRequest, no_wait: bool) -> Result<()> {
+    let client = ctx.client()?;
+    let started: Rebuild = client.call(Method::Post, rebuilds::CREATE.path, &request, None)?;
+    if no_wait {
+        ctx.out.emit(&started, || {
+            print_rebuild(&started);
+            println!(
+                "Rebuild {} goes on on the server. Follow it with `openseat admin rebuilds {}`.",
+                started.id, started.id
+            );
+        });
+        return Ok(());
+    }
+    for skipped in started
+        .spaces
+        .iter()
+        .filter(|s| s.state == RebuildSpaceState::Skipped)
+    {
+        ctx.out.progress(&format!(
+            "skipped {}: {}",
+            skipped.space,
+            output::clean(&opt(skipped.reason.as_ref()))
+        ));
+    }
+    let mut shown: Vec<(SpaceName, RebuildSpaceState)> = started
+        .spaces
+        .iter()
+        .map(|s| (s.space.clone(), s.state))
+        .collect();
+    let mut failed_reads = 0;
+    let rebuild = loop {
+        let now: Rebuild = match client.get(&rebuild_path(&started.id)) {
+            Ok(now) => {
+                failed_reads = 0;
+                now
+            }
+            // The server may restart during a rebuild, which goes on.
+            Err(Failure::Unreachable(why)) if failed_reads < 30 => {
+                failed_reads += 1;
+                ctx.out
+                    .progress(&format!("the server did not answer ({why}); asking again"));
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                continue;
+            }
+            Err(other) => return Err(other),
+        };
+        for space in &now.spaces {
+            let before = shown.iter_mut().find(|(name, _)| *name == space.space);
+            let changed = before
+                .as_ref()
+                .is_none_or(|(_, state)| *state != space.state);
+            if changed {
+                let line = match space.state {
+                    RebuildSpaceState::Deploying => format!("{}: deploying", space.space),
+                    RebuildSpaceState::Succeeded => format!("{}: succeeded", space.space),
+                    RebuildSpaceState::Failed | RebuildSpaceState::Skipped => format!(
+                        "{}: {}: {}",
+                        space.space,
+                        space.state,
+                        output::clean(&opt(space.reason.as_ref()))
+                    ),
+                    RebuildSpaceState::Waiting => continue,
+                };
+                ctx.out.progress(&line);
+                match before {
+                    Some(entry) => entry.1 = space.state,
+                    None => shown.push((space.space.clone(), space.state)),
+                }
+            }
+        }
+        if now.state != RebuildState::Running {
+            break now;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    };
+    // With `--json` the rebuild is the result; without, its spaces were
+    // printed as they ended.
+    ctx.out.emit(&rebuild, || {});
+    let line = rebuild_outcome(&rebuild)?;
+    if !ctx.out.json {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// `admin rebuilds <id> [--cancel]`.
+fn show_rebuild(ctx: &Ctx, id: RebuildId, cancel: bool) -> Result<()> {
+    let client = ctx.client()?;
+    let rebuild: Rebuild = if cancel {
+        client.call_empty(Method::Post, &cancel_path(&id))?
+    } else {
+        client.get(&rebuild_path(&id))?
+    };
+    ctx.out.emit(&rebuild, || {
+        print_rebuild(&rebuild);
+        if cancel && rebuild.state == RebuildState::Cancelled {
+            println!("No other space is rebuilt; a deployment under way ends as it would have.");
+        }
+    });
+    Ok(())
+}
+
 pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
     match args.command {
         AdminCommand::Users { command } => users(ctx, command),
@@ -755,6 +948,22 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
         AdminCommand::Status => status(ctx),
         AdminCommand::Integrations { command } => super::integrations::admin(ctx, *command),
         AdminCommand::Mail { command } => super::mail::admin(ctx, command),
+        AdminCommand::Rebuild {
+            spaces,
+            all,
+            include_owner_integrations,
+            no_wait,
+        } => rebuild(
+            ctx,
+            RebuildRequest {
+                spaces,
+                all,
+                include_owner_integrations,
+                ..RebuildRequest::default()
+            },
+            no_wait,
+        ),
+        AdminCommand::Rebuilds { id, cancel } => show_rebuild(ctx, id, cancel),
         AdminCommand::Tokens { command } => {
             let client = ctx.client()?;
             match command {

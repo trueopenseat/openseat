@@ -2701,3 +2701,56 @@ Connecting to an instance without following links (C74).
   `probe.rs`, the `systemd` backend on a fake runtime directory, and the
   conformance case `never_connects_through_a_link`, which `process` runs
   here and `systemd` runs on a host.
+
+### Stage 4, piece 4.0-C: rebuilding
+
+- `POST /admin/rebuilds`, `GET /admin/rebuilds/{id}` and
+  `POST /admin/rebuilds/{id}/cancel` are built (administrators, with
+  the `admin` scope). A rebuild deploys the active version of each
+  named space, or of every space with one, again: one space after
+  another, with the space's settings kept, by the administrator, with
+  the trigger `rebuild`. A space whose deployment fails keeps what it
+  ran and the rebuild goes on. One runs at a time
+  (`rebuild.in_progress`, whose detail names it). A cancel lets the
+  deployment under way end and starts no other. The rebuild is stored:
+  a Hub that stops during it goes on with the next space at its start,
+  and the space that was cut off is `failed`; no space is deployed
+  twice. A space deleted during it leaves it; one with a deployment in
+  progress is rebuilt after it, from what that deployment made active.
+  `to_backend` and `allow_weaker` are refused with `request.invalid`.
+  Events `rebuild.started`, `rebuild.finished` and `rebuild.cancelled`
+  carry the counts.
+- A space with an integration attached as `owner` is skipped, and listed
+  first with the reason, unless `include_owner_integrations` is given; a
+  rebuild records no approval of the owner, as following does not, so
+  the owner approves the space again. A space with no active version is
+  skipped.
+- A rebuild keeps following (C58): its deployment names the source of
+  the version it rebuilds, does not stop following, and its failure does
+  not count as a failed try of the commit. A push during a rebuild is
+  deployed after it, once.
+- A rebuild of a version from a foreign bundle keeps the version's
+  parameters, which the converted project file does not declare.
+- The store: a deployment with the trigger `rebuild` takes a space's
+  lock as a person's does (the lock took every trigger but `request` for
+  following's). Conformance case
+  `a_rebuild_locks_a_space_as_a_request_does`.
+- The CLI: `openseat admin rebuild <space>... | --all
+  [--include-owner-integrations] [--no-wait]` follows the rebuild,
+  printing each space as it ends, and ends with exit code 1 when a space
+  failed or the rebuild was cancelled; `openseat admin rebuilds <id>
+  [--cancel]`.
+- At start the Hub takes up a rebuild the last Hub left running, after
+  adoption.
+- Documentation: rebuilding in `docs/cli.md`; after an upgrade of the
+  host's system in `docs/upgrade.md`; `rebuild.in_progress` in
+  `docs/troubleshooting.md`.
+- Tests: `crates/openseat-deploy/tests/rebuild.rs` (order, one at a
+  time, a failure, the skip rule, refusals, cancel, a restart, a
+  deployment under way, a deleted space), `follow.rs` (following goes
+  on), `crates/openseat-cli/tests/cli.rs`, the Hub's `in_process.rs`
+  (the routes' refusals and `409`), `e2e_rebuild.rs` (two spaces rebuilt
+  while a client asks each every 100 ms; in the neutral suite, so
+  `scripts/host-tests.sh` builds fifteen programs) and `e2e_systemd.rs`
+  (a space made `platform_changed` serves a new version after a
+  rebuild).

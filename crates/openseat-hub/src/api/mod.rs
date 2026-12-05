@@ -23,6 +23,7 @@ pub mod logs;
 pub mod mail;
 pub mod meta;
 pub mod operator_types;
+pub mod rebuilds;
 pub mod runs;
 pub mod schedules;
 pub mod secrets;
@@ -758,9 +759,9 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_admin::STATUS, admin::status)
         .mount(&types::backends::LIST, not_built)
         .mount(&types::backends::SET_STATE, not_built)
-        .mount(&types::rebuilds::CREATE, not_built)
-        .mount(&types::rebuilds::GET, not_built)
-        .mount(&types::rebuilds::CANCEL, not_built)
+        .mount(&types::rebuilds::CREATE, rebuilds::create)
+        .mount(&types::rebuilds::GET, rebuilds::get)
+        .mount(&types::rebuilds::CANCEL, rebuilds::cancel)
         .mount(&t_mail::GET, mail::get)
         .mount(&t_mail::PUT, mail::put)
         .mount(&t_mail::ME, mail::me)

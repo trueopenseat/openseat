@@ -26,6 +26,8 @@
   "read_only_tmpfs": false,
   "no_new_privileges": true,
   "cap_drop": ["ALL"],
+  "seccomp_policy": "default",
+  "seccomp_profile_path": "@SECCOMP@",
   "umask": "0077",
   "netns": {"nsmode": "none"},
   "mounts": [

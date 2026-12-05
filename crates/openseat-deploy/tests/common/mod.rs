@@ -408,6 +408,17 @@ impl Hub {
     /// [`Hub::on`] with the build settings given, such as a stand-in
     /// for uv.
     pub fn on_with_settings(host: Host, config: DeployConfig, settings: BuildSettings) -> Self {
+        Self::on_platform(host, config, settings, platform())
+    }
+
+    /// [`Hub::on_with_settings`] on a host whose platform is `platform`,
+    /// such as the same host after an upgrade of its system.
+    pub fn on_platform(
+        host: Host,
+        config: DeployConfig,
+        settings: BuildSettings,
+        platform: Platform,
+    ) -> Self {
         let events = Arc::new(EventLog::default());
         let dispatcher = Dispatcher::new(
             Arc::new(host.backend.clone()),
@@ -420,7 +431,7 @@ impl Hub {
         let envs = Arc::new(EnvBuilder::with_platform(
             host.layout.clone(),
             settings,
-            platform(),
+            platform,
         ));
         let registry = host.registry.clone();
         let deployer = Deployer::new(Parts {

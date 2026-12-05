@@ -18,10 +18,11 @@
 //! * [`outbox`]: mail about runs, and a space's mail settings.
 //! * [`follower`]: following a branch of a space's Git source.
 //! * [`retention`]: the hourly clean-up, and deleting a space.
+//! * [`rebuild`]: rebuilding spaces against the present platform (stage 4).
 //!
 //! At start the Hub calls [`Deployer::recover`], then
 //! [`Deployer::wanted_specs`] and hands the result to the dispatcher's
-//! `adopt`.
+//! `adopt`, then [`Deployer::resume_rebuild`].
 
 pub mod approval;
 pub mod bundle;
@@ -33,6 +34,7 @@ pub mod follower;
 pub mod foreign;
 pub mod outbox;
 pub mod output;
+pub mod rebuild;
 pub mod retention;
 pub mod runner;
 pub mod scheduler;
@@ -175,6 +177,9 @@ pub(crate) struct Inner<S> {
     pub(crate) claimed: foreign::Counts<openseat_types::id::ForeignBundleId>,
     /// The uploads of foreign bundles in progress, per space (stage 3b).
     pub(crate) held_uploads: foreign::Counts<SpaceId>,
+    /// The rebuild this process drives, and the lock of its steps
+    /// (stage 4).
+    pub(crate) rebuilds: rebuild::Rebuilds,
 }
 
 /// Deployments, changes and retention for one Hub. Cheap to clone.
@@ -246,6 +251,7 @@ impl<S: Store + 'static> Deployer<S> {
                 holding: tokio::sync::Mutex::new(()),
                 claimed: foreign::Counts::default(),
                 held_uploads: foreign::Counts::default(),
+                rebuilds: rebuild::Rebuilds::default(),
             }),
         }
     }

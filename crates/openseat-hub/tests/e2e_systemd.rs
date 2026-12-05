@@ -612,6 +612,106 @@ fn a_fastapi_space_is_deployed_and_served_from_a_unit_of_the_systemd_backend() {
     // asked to stop them. The runner ends them after the tests.
 }
 
+const REBUILT: &str = "rebuilt-on-systemd";
+
+/// Rewrites the platform an environment's record says it was built for,
+/// as a host upgrade leaves it. A finished environment is read-only: its
+/// directory and its record are opened for the write and closed again.
+fn record_another_platform(env: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let record = env.join(".openseat-env.json");
+    let mode = |path: &Path| path.metadata().unwrap().permissions().mode();
+    let (dir_mode, file_mode) = (mode(env), mode(&record));
+    let set = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set(env, dir_mode | 0o200);
+    set(&record, file_mode | 0o200);
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    value["platform"]["os_version"] = "0-before-the-upgrade".into();
+    std::fs::write(&record, serde_json::to_vec(&value).unwrap()).unwrap();
+    set(&record, file_mode);
+    set(env, dir_mode);
+}
+
+#[test]
+fn a_space_whose_platform_changed_serves_from_a_new_version_after_a_rebuild() {
+    let Some(host) = host_or_skip() else { return };
+    let mut hub = serving_hub(&host);
+    let dir = init(&hub, "fastapi", REBUILT);
+    let deployed = deploy(&hub, &dir);
+    // The deployment's log names its environment by the start of its key.
+    let prefix = deployed
+        .all()
+        .lines()
+        .find_map(|line| {
+            let rest = &line[line.find("environment ")? + "environment ".len()..];
+            let word = rest.split_whitespace().next()?;
+            (word.len() == 12 && word.chars().all(|c| c.is_ascii_hexdigit()))
+                .then(|| word.to_owned())
+        })
+        .unwrap_or_else(|| panic!("no environment in the log:\n{}", deployed.all()));
+    let env = std::fs::read_dir(host.server.data_dir.join("envs"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&prefix)
+        })
+        .expect("the environment's directory");
+    let token = hub.token("admin");
+    let state = |hub: &Hub| {
+        hub.api(
+            "GET",
+            &format!("/api/v1/spaces/{REBUILT}"),
+            Some(&token),
+            None,
+        )
+        .json()["state"]
+            .clone()
+    };
+
+    // The host "was upgraded": the Hub finds the space's environment built
+    // for another platform at its start.
+    hub.stop();
+    record_another_platform(&env);
+    hub.start();
+    assert_eq!(state(&hub), "platform_changed");
+
+    let rebuilt = hub.cli("admin", None, &["admin", "rebuild", REBUILT], None);
+    assert_eq!(
+        rebuilt.code,
+        0,
+        "{}\n--- the Hub's log ---\n{}",
+        rebuilt.all(),
+        hub.log()
+    );
+    assert!(
+        rebuilt.stdout.contains(&format!("{REBUILT}: succeeded")),
+        "{}",
+        rebuilt.all()
+    );
+    assert_ne!(state(&hub), "platform_changed");
+    let bearer = format!("Bearer {token}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let page = loop {
+        let reply = hub.space(REBUILT, "GET", "/", &[("Authorization", &bearer)]);
+        if reply.status == 200 || Instant::now() > deadline {
+            break reply;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    assert_eq!(page.status, 200, "{}", page.text());
+    assert_eq!(page.json()["version"], "2");
+    let instance = ready_instance(&hub, REBUILT);
+    assert_sandboxed_unit(&host, &instance);
+    delete_space(&hub, REBUILT, &instance);
+}
+
 const SHINY_PYTHON: &str = "shiny-on-systemd";
 const STREAMLIT: &str = "streamlit-on-systemd";
 const SHINY_R: &str = "shiny-r-on-systemd";
