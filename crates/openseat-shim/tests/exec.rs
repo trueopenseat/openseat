@@ -1,0 +1,931 @@
+//! The shim's binary run as a child (stage 4, piece 4.3-B): `exec`,
+//! `relay`, `maint`, `probe` and `selftest`, and the exit record read as
+//! claims.
+//!
+//! Run here, the shim is not the first process of a pid namespace: it
+//! makes itself the reaper of its descendants instead, which is how the
+//! tests see that every child is reaped.
+
+use openseat_shim::{envfile, exit};
+use rustix::fs::{FileType, Mode, OFlags};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+/// The shim tested: the one Cargo built for these tests, or the one
+/// `OPENSEAT_TEST_SHIM` names (the static build, for instance).
+static SHIM: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    std::env::var("OPENSEAT_TEST_SHIM").unwrap_or_else(|_| env!("CARGO_BIN_EXE_shim").to_owned())
+});
+
+/// A runtime directory with an environment file, and a log file.
+struct Run {
+    _dir: tempfile::TempDir,
+    run: PathBuf,
+    log: PathBuf,
+    out: PathBuf,
+}
+
+fn dir_fd(path: &Path) -> OwnedFd {
+    rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap()
+}
+
+impl Run {
+    fn new(vars: &[(&str, &str)]) -> Run {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        let log = dir.path().join("log");
+        std::fs::write(&log, b"").unwrap();
+        let out = dir.path().join("out");
+        let mut all: BTreeMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        all.insert("OUT".to_owned(), out.display().to_string());
+        all.insert("ENVFILE".to_owned(), run.join("env").display().to_string());
+        envfile::write(dir_fd(&run).as_fd(), "env", &all, 0o600).unwrap();
+        Run {
+            _dir: dir,
+            run,
+            log,
+            out,
+        }
+    }
+
+    fn command(&self, extra: &[&str], command: &[&str]) -> Command {
+        let mut c = Command::new(&*SHIM);
+        c.arg("exec")
+            .arg("--env")
+            .arg(self.run.join("env"))
+            .arg("--log")
+            .arg(&self.log)
+            .arg("--exit")
+            .arg(self.run.join("exit"))
+            .args(extra)
+            .arg("--")
+            .args(command)
+            // Not passed on: only PATH and LANG of the shim's own are.
+            .env("SHIM_TEST_NOT_PASSED", "leak")
+            .env("PATH", "/usr/bin:/bin");
+        c
+    }
+
+    fn sh(&self, script: &str) -> Output {
+        self.command(&[], &["/bin/sh", "-c", script])
+            .output()
+            .unwrap()
+    }
+
+    fn out(&self) -> String {
+        std::fs::read_to_string(&self.out).unwrap_or_default()
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap()
+    }
+
+    fn record(&self) -> exit::ExitRecord {
+        exit::read_claims(
+            dir_fd(&self.run).as_fd(),
+            "exit",
+            rustix::process::geteuid().as_raw(),
+        )
+        .unwrap()
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    // A zombie is not alive: its state is `Z`.
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map(|stat| {
+            let state = stat.rsplit(')').next().unwrap_or("").trim_start();
+            !state.starts_with('Z')
+        })
+        .unwrap_or(false)
+}
+
+#[test]
+fn the_variables_reach_the_command_and_the_file_is_gone_before_it_starts() {
+    let b = Run::new(&[("SECRET", "s3cret value\nwith a line")]);
+    let output = b.sh(
+        r#"printf '%s' "$SECRET" > "$OUT"; if [ -e "$ENVFILE" ]; then echo ' present' >> "$OUT"; fi; env | cut -d= -f1 | sort > "$OUT.names""#,
+    );
+    assert!(output.status.success(), "{output:?} {}", b.log());
+    assert_eq!(b.out(), "s3cret value\nwith a line");
+    assert!(!b.run.join("env").exists());
+    let names = std::fs::read_to_string(format!("{}.names", b.out.display())).unwrap();
+    assert!(!names.contains("SHIM_TEST_NOT_PASSED"), "{names}");
+    assert!(names.lines().any(|n| n == "PATH"), "{names}");
+    // The shim's own messages hold none of them.
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("s3cret"));
+    assert!(!b.log().contains("s3cret"));
+}
+
+#[test]
+fn the_workload_has_the_mask_0007() {
+    let b = Run::new(&[]);
+    let output = b.sh(r#"umask > "$OUT"; : > "$OUT.made""#);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(b.out().trim(), "0007");
+    let made = std::fs::metadata(format!("{}.made", b.out.display())).unwrap();
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&made.permissions()) & 0o777,
+        0o660
+    );
+}
+
+#[test]
+fn the_status_is_passed_on_and_written_in_the_exit_record() {
+    let b = Run::new(&[]);
+    let output = b.sh("echo to the log; echo error too >&2; exit 3");
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(b.log(), "to the log\nerror too\n");
+    let record = b.record();
+    assert_eq!(
+        (record.status, record.signal, record.deadline),
+        (Some(3), None, false)
+    );
+
+    let b = Run::new(&[]);
+    let output = b.sh("kill -9 $$");
+    assert_eq!(output.status.code(), Some(128 + 9));
+    let record = b.record();
+    assert_eq!((record.status, record.signal), (None, Some(9)));
+
+    let b = Run::new(&[]);
+    let output = b.command(&[], &["/no/such/program"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(127));
+    assert_eq!(b.record().status, Some(127));
+}
+
+#[test]
+fn the_deadline_ends_the_workload_with_deadline_true() {
+    let b = Run::new(&[]);
+    let started = Instant::now();
+    let output = b
+        .command(&["--deadline", "1"], &["sleep", "60"])
+        .output()
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(output.status.code(), Some(128 + 15));
+    let record = b.record();
+    assert!(record.deadline);
+    assert_eq!(record.signal, Some(15));
+    assert!(b.log().contains("deadline"), "{}", b.log());
+}
+
+#[test]
+fn the_deadlines_term_reaches_a_grandchild() {
+    // The variables reach the command only through the file.
+    let inner = r#"trap 'echo term > "$OUT"; exit 0' TERM; while :; do sleep 0.1; done"#;
+    let b = Run::new(&[("INNER", inner)]);
+    // The leader waits for the grandchild after the TERM, since the rest of
+    // the group is killed once the leader ends.
+    let leader = r#"/bin/sh -c "$INNER" & child=$!; trap 'wait $child; exit 3' TERM; wait $child"#;
+    let output = b
+        .command(&["--deadline", "1"], &["/bin/sh", "-c", leader])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(b.out().trim(), "term", "{}", b.log());
+    assert!(b.record().deadline);
+}
+
+#[test]
+fn the_rest_of_the_group_is_ended_and_reaped_when_the_workload_ends() {
+    let b = Run::new(&[]);
+    let started = Instant::now();
+    let output = b.sh(r#"sleep 60 & echo $! > "$OUT"; sleep 60 & exit 0"#);
+    assert!(output.status.success(), "{output:?}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+    let pid: i32 = b.out().trim().parse().unwrap();
+    assert!(!alive(pid), "a process of the workload's group outlived it");
+    // Reaped by the shim: not even a zombie is left under its parent.
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+}
+
+/// Waits until `path` holds a line, for at most 10 s.
+fn wait_for_line(path: &Path) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if text.ends_with('\n') || Instant::now() > deadline {
+            return text;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The signals blocked of process `pid`, from `/proc/<pid>/status`.
+fn blocked(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|line| line.strip_prefix("SigBlk:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .unwrap_or(0)
+}
+
+/// Whether TERM (15) is in a mask of `/proc/<pid>/status`.
+fn has_term(mask: u64) -> bool {
+    mask & (1 << (15 - 1)) != 0
+}
+
+fn term(pid: u32) {
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap(),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+}
+
+/// A grandchild that writes `term` to `$OUT` when TERM reaches it; its
+/// parent, the command, waits for it and then ends with 3. The command
+/// writes the grandchild's pid to `$READY` once both have their traps.
+const TRAPPED: &str =
+    r#"trap 'echo term > "$OUT"; exit 0' TERM; echo $$ > "$READY"; while :; do sleep 0.1; done"#;
+const LEADER: &str =
+    r#"trap 'wait $child; exit 3' TERM; /bin/sh -c "$TRAPPED" & child=$!; wait $child"#;
+
+#[test]
+fn term_reaches_the_whole_group() {
+    let ready = tempfile::NamedTempFile::new().unwrap();
+    let ready_path = ready.path().display().to_string();
+    let b = Run::new(&[("TRAPPED", TRAPPED), ("READY", &ready_path)]);
+    let mut child = b.command(&[], &["/bin/sh", "-c", LEADER]).spawn().unwrap();
+    let grandchild: i32 = wait_for_line(ready.path()).trim().parse().unwrap();
+    term(child.id());
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(3), "{}", b.log());
+    assert_eq!(b.out().trim(), "term", "{}", b.log());
+    assert!(!alive(grandchild));
+    let record = b.record();
+    assert_eq!((record.status, record.signal), (Some(3), None));
+    assert!(!record.deadline);
+}
+
+#[test]
+fn a_term_to_the_shim_ends_the_command_and_the_record_says_so() {
+    let b = Run::new(&[]);
+    let mut child = b
+        .command(
+            &[],
+            &["/bin/sh", "-c", r#"echo $$ > "$OUT"; exec sleep 60"#],
+        )
+        .spawn()
+        .unwrap();
+    wait_for_line(&b.out);
+    let started = Instant::now();
+    term(child.id());
+    let status = child.wait().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(status.code(), Some(128 + 15), "{}", b.log());
+    let record = b.record();
+    assert_eq!((record.status, record.signal), (None, Some(15)));
+    assert!(!record.deadline);
+}
+
+#[test]
+fn a_command_that_ignores_term_is_ended_by_the_deadline_as_before() {
+    let b = Run::new(&[]);
+    let started = Instant::now();
+    let mut child = b
+        .command(
+            &["--deadline", "1"],
+            &[
+                "/bin/sh",
+                "-c",
+                r#"trap '' TERM; echo ready > "$OUT"; while :; do sleep 0.1; done"#,
+            ],
+        )
+        .spawn()
+        .unwrap();
+    wait_for_line(&b.out);
+    // Passed on and ignored.
+    term(child.id());
+    let status = child.wait().unwrap();
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(5), "{took:?}");
+    assert!(took < Duration::from_secs(30), "{took:?}");
+    assert_eq!(status.code(), Some(128 + 9), "{}", b.log());
+    let record = b.record();
+    assert_eq!(record.signal, Some(9));
+    assert!(record.deadline);
+}
+
+#[test]
+fn a_signal_that_comes_before_the_command_starts_is_not_lost() {
+    // The shim is stopped as soon as it has blocked TERM; while it is
+    // stopped and has no child, TERM is sent. Tried until that moment is
+    // caught before the command has started.
+    for _ in 0..50 {
+        let b = Run::new(&[]);
+        let mut child = b.command(&[], &["sleep", "60"]).spawn().unwrap();
+        let pid = child.id();
+        let raw = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        while !has_term(blocked(pid)) {
+            std::hint::spin_loop();
+        }
+        rustix::process::kill_process(raw, rustix::process::Signal::STOP).unwrap();
+        // Stopped once its state says so.
+        while !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .unwrap_or_default()
+            .rsplit(')')
+            .next()
+            .unwrap_or("")
+            .trim_start()
+            .starts_with('T')
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let children: String = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|t| std::fs::read_to_string(t.path().join("children")).unwrap_or_default())
+            .collect();
+        let before = children.trim().is_empty();
+        let started = Instant::now();
+        term(pid);
+        rustix::process::kill_process(raw, rustix::process::Signal::CONT).unwrap();
+        let status = child.wait().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the TERM was lost"
+        );
+        assert_eq!(status.code(), Some(128 + 15), "{}", b.log());
+        assert_eq!(b.record().signal, Some(15));
+        if before {
+            return;
+        }
+    }
+    panic!("the command had always started before the shim could be stopped");
+}
+
+#[test]
+fn signals_after_the_command_ended_do_nothing_wrong() {
+    // The command ignores TERM and ends with 7 by itself; TERM is sent to
+    // the shim again and again until the shim has ended.
+    let b = Run::new(&[]);
+    let mut child = b
+        .command(
+            &[],
+            &[
+                "/bin/sh",
+                "-c",
+                r#"trap '' TERM; echo ready > "$OUT"; sleep 0.3; exit 7"#,
+            ],
+        )
+        .spawn()
+        .unwrap();
+    wait_for_line(&b.out);
+    let pid = rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(status.code(), Some(7), "{}", b.log());
+    let record = b.record();
+    assert_eq!((record.status, record.signal), (Some(7), None));
+}
+
+/// The line `SigBlk:` of a log, as a mask.
+fn sig_blk(text: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("SigBlk:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+}
+
+#[test]
+fn the_command_starts_with_no_signal_blocked() {
+    // `grep` itself, not a shell: `dash` empties its mask when it starts,
+    // and would hide a mask the shim left blocked.
+    let grep = ["grep", "^SigBlk:", "/proc/self/status"];
+    let b = Run::new(&[]);
+    let output = b.command(&[], &grep).output().unwrap();
+    assert!(output.status.success(), "exec: {output:?} {}", b.log());
+    assert_eq!(sig_blk(&b.log()), Some(0), "exec: {}", b.log());
+
+    let b = Run::new(&[]);
+    let socket = b.run.join("proxy.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let output = Command::new(&*SHIM)
+        .args(["relay", "--socket"])
+        .arg(&socket)
+        .args(["--port", &port.to_string(), "--log"])
+        .arg(&b.log)
+        .arg("--env")
+        .arg(b.run.join("env"))
+        .arg("--")
+        .args(grep)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "relay: {output:?} {}", b.log());
+    assert_eq!(sig_blk(&b.log()), Some(0), "relay: {}", b.log());
+
+    // `selftest` runs `<tool> --version`: here a Perl script (perl-base is
+    // part of every Debian and Ubuntu installation) that writes its mask.
+    let perl = Path::new("/usr/bin/perl");
+    if !perl.exists() {
+        eprintln!(
+            "skipped: the part of the_command_starts_with_no_signal_blocked for `selftest` needs /usr/bin/perl"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("mask");
+    let tool = dir.path().join("tool");
+    std::fs::write(
+        &tool,
+        format!(
+            "#!/usr/bin/perl\nopen(my $in, '<', '/proc/self/status') or die;\n\
+             open(my $out, '>', '{}') or die;\nprint $out grep {{ /^SigBlk:/ }} <$in>;\n",
+            out.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let output = Command::new(&*SHIM)
+        .args(["selftest", "--tool"])
+        .arg(&tool)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "selftest: {output:?}");
+    let written = std::fs::read_to_string(&out).unwrap_or_default();
+    assert_eq!(
+        sig_blk(&written),
+        Some(0),
+        "selftest: {written:?} {output:?}"
+    );
+}
+
+#[test]
+fn the_command_gets_no_descriptor_the_shim_inherited() {
+    // Descriptor 50, not close-on-exec, is open in the shim's parent.
+    let file = tempfile::tempfile().unwrap();
+    let high = rustix::io::fcntl_dupfd_cloexec(&file, 50).unwrap();
+    rustix::io::fcntl_setfd(&high, rustix::io::FdFlags::empty()).unwrap();
+    let number = std::os::fd::AsRawFd::as_raw_fd(&high);
+    // `ls` lists its own descriptor of the directory too: the lowest free
+    // number, 3.
+    let list = r#"ls /proc/self/fd > "$OUT""#;
+    // Without the shim, the command would get it.
+    let direct = Command::new("/bin/sh")
+        .args(["-c", &list.replace("\"$OUT\"", "/dev/stdout")])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&direct.stdout)
+            .split_whitespace()
+            .any(|n| n == number.to_string()),
+        "{direct:?}"
+    );
+    let b = Run::new(&[]);
+    let output = b.sh(list);
+    assert!(output.status.success(), "{output:?}");
+    let seen: Vec<String> = b.out().split_whitespace().map(str::to_owned).collect();
+    assert_eq!(seen, ["0", "1", "2", "3"], "{}", b.log());
+    drop(high);
+}
+
+/// The shim as the first process of a new pid namespace, as in a
+/// container: a TERM from outside reaches the command. Needs root and
+/// `unshare`; skipped by name where the namespace cannot be made, unless
+/// `OPENSEAT_TEST_AS_ROOT` is set.
+#[test]
+fn as_the_first_process_of_a_pid_namespace_term_reaches_the_command() {
+    let can = rustix::process::geteuid().is_root()
+        && Command::new("unshare")
+            .args(["--pid", "--fork", "--mount-proc", "true"])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+    if !can {
+        assert!(
+            std::env::var_os("OPENSEAT_TEST_AS_ROOT").is_none(),
+            "a pid namespace cannot be made here and OPENSEAT_TEST_AS_ROOT is set"
+        );
+        eprintln!(
+            "skipped: as_the_first_process_of_a_pid_namespace_term_reaches_the_command \
+             needs root and `unshare --pid`"
+        );
+        return;
+    }
+    let ready = tempfile::NamedTempFile::new().unwrap();
+    let ready_path = ready.path().display().to_string();
+    let b = Run::new(&[("TRAPPED", TRAPPED), ("READY", &ready_path)]);
+    let shim = b.command(&[], &["/bin/sh", "-c", LEADER]);
+    let mut outer = Command::new("unshare");
+    outer
+        .args(["--pid", "--fork", "--mount-proc", "--"])
+        .arg(shim.get_program())
+        .args(shim.get_args())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin");
+    let mut unshare = outer.spawn().unwrap();
+    wait_for_line(ready.path());
+    // The shim, seen from here: the child of `unshare`.
+    let children =
+        std::fs::read_to_string(format!("/proc/{0}/task/{0}/children", unshare.id())).unwrap();
+    let shim_pid: u32 = children.split_whitespace().next().unwrap().parse().unwrap();
+    let ns_pid = std::fs::read_to_string(format!("/proc/{shim_pid}/status"))
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("NSpid:").map(str::to_owned))
+        .unwrap();
+    assert_eq!(ns_pid.split_whitespace().last(), Some("1"), "{ns_pid}");
+    let started = Instant::now();
+    term(shim_pid);
+    let status = unshare.wait().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(status.code(), Some(3), "{}", b.log());
+    assert_eq!(b.out().trim(), "term", "{}", b.log());
+    assert_eq!(b.record().status, Some(3));
+}
+
+#[test]
+fn a_planted_environment_file_or_exit_record_is_not_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let canary = dir.path().join("canary");
+    std::fs::write(&canary, b"SECRET=from the canary\0").unwrap();
+    let b = Run::new(&[]);
+    // The environment file is a link: refused, and the target kept.
+    std::fs::remove_file(b.run.join("env")).unwrap();
+    std::os::unix::fs::symlink(&canary, b.run.join("env")).unwrap();
+    let output = b.sh(r#"echo ran > "$OUT""#);
+    assert_eq!(output.status.code(), Some(126));
+    assert_eq!(b.out(), "");
+    assert!(b.log().contains("is a link"), "{}", b.log());
+    assert_eq!(std::fs::read(&canary).unwrap(), b"SECRET=from the canary\0");
+
+    // A link left at the exit record's name is replaced, not followed.
+    let b = Run::new(&[]);
+    std::os::unix::fs::symlink(&canary, b.run.join("exit")).unwrap();
+    let output = b.sh("exit 4");
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(std::fs::read(&canary).unwrap(), b"SECRET=from the canary\0");
+    assert!(
+        std::fs::symlink_metadata(b.run.join("exit"))
+            .unwrap()
+            .is_file()
+    );
+    assert_eq!(b.record().status, Some(4));
+
+    // So is one the workload makes while it runs.
+    let b = Run::new(&[]);
+    let script = format!(
+        r#"rm -f "$ENVFILE.x"; ln -s {} "$(dirname "$ENVFILE")/exit"; exit 5"#,
+        canary.display()
+    );
+    let output = b.sh(&script);
+    assert_eq!(output.status.code(), Some(5));
+    assert_eq!(std::fs::read(&canary).unwrap(), b"SECRET=from the canary\0");
+    assert_eq!(b.record().status, Some(5));
+}
+
+#[test]
+fn a_missing_log_or_bad_arguments_end_the_shim_before_anything_runs() {
+    let b = Run::new(&[]);
+    std::fs::remove_file(&b.log).unwrap();
+    let output = b.sh(r#"echo ran > "$OUT""#);
+    assert_eq!(output.status.code(), Some(126));
+    assert_eq!(b.out(), "");
+    for args in [
+        &[][..],
+        &["exec"],
+        &["exec", "--log", "/x", "--", "true"],
+        &["bogus"],
+        &["maint"],
+        &["maint", "mkdir", "/x"],
+        &["probe"],
+        &["probe", "alloc", "-1"],
+        &["selftest", "--interpreter"],
+        &["relay", "--port", "3128", "--", "true"],
+    ] {
+        let output = Command::new(&*SHIM).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("panicked"),
+            "{args:?}"
+        );
+    }
+}
+
+// --------------------------------------------------------- read_claims (C94)
+
+#[test]
+fn read_claims_refuses_a_link_a_fifo_another_owner_and_a_large_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let fd = dir_fd(dir.path());
+    let me = rustix::process::geteuid().as_raw();
+    std::fs::write(
+        dir.path().join("good"),
+        "status=0\noom_kills=1\ndeadline=false\n",
+    )
+    .unwrap();
+    let good = exit::read_claims(fd.as_fd(), "good", me).unwrap();
+    assert_eq!((good.status, good.oom_kills), (Some(0), 1));
+
+    std::os::unix::fs::symlink("good", dir.path().join("link")).unwrap();
+    let e = exit::read_claims(fd.as_fd(), "link", me).unwrap_err();
+    assert!(e.to_string().contains("link"), "{e}");
+
+    rustix::fs::mknodat(
+        &fd,
+        "fifo",
+        FileType::Fifo,
+        Mode::from_bits_truncate(0o644),
+        0,
+    )
+    .unwrap();
+    let started = Instant::now();
+    let e = exit::read_claims(fd.as_fd(), "fifo", me).unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "it waited on the pipe"
+    );
+    assert!(e.to_string().contains("not a regular file"), "{e}");
+
+    let e = exit::read_claims(fd.as_fd(), "good", me.wrapping_add(1)).unwrap_err();
+    assert!(e.to_string().contains("belongs to user"), "{e}");
+
+    std::fs::write(dir.path().join("large"), "deadline=false\n".repeat(300)).unwrap();
+    let e = exit::read_claims(fd.as_fd(), "large", me).unwrap_err();
+    assert!(e.to_string().contains("larger than 4096"), "{e}");
+
+    std::fs::create_dir(dir.path().join("dir")).unwrap();
+    assert!(exit::read_claims(fd.as_fd(), "dir", me).is_err());
+    assert!(exit::read_claims(fd.as_fd(), "../good", me).is_err());
+}
+
+// ------------------------------------------------------------------- relay
+
+#[test]
+fn relay_carries_the_workloads_connections_to_the_proxy_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("proxy");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    // The proxy says when a connection reached it; the workload waits for
+    // that, so that the relay is not ended with it before it carried one.
+    let reached = dir.path().join("reached");
+    let served = {
+        let reached = reached.clone();
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.write_all(b"hello from the proxy").unwrap();
+            std::fs::write(&reached, b"").unwrap();
+        })
+    };
+    let log = dir.path().join("log");
+    std::fs::write(&log, b"").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let address = format!("127.0.0.1:{port}");
+    let output = Command::new(&*SHIM)
+        .args(["relay", "--socket"])
+        .arg(&socket)
+        .args(["--port", &port.to_string(), "--log"])
+        .arg(&log)
+        .args(["--", "/bin/sh", "-c"])
+        .arg(format!(
+            "{} probe net {address}; n=0; while [ ! -e {} ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done; test -e {}",
+            *SHIM,
+            reached.display(),
+            reached.display()
+        ))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    served.join().unwrap();
+    let printed = std::fs::read_to_string(&log).unwrap();
+    assert!(printed.contains(r#""ok":true"#), "{printed}");
+
+    // A command that ends with a status of the steps' range does not pass
+    // for a failed step (`openseat_shim::relay::ended_with`).
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let output = Command::new(&*SHIM)
+        .args(["relay", "--socket"])
+        .arg(&socket)
+        .args(["--port", &port.to_string(), "--log"])
+        .arg(&log)
+        .args(["--", "/bin/sh", "-c", "exit 91"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+}
+
+// ------------------------------------------------------------------- maint
+
+fn maint(args: &[&Path]) -> Output {
+    Command::new(&*SHIM)
+        .arg("maint")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn s(text: &str) -> &Path {
+    Path::new(text)
+}
+
+#[test]
+fn maint_packs_unpacks_empties_makes_and_removes() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("a")).unwrap();
+    std::fs::write(tree.join("a/f"), b"content").unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", tree.join("a/l")).unwrap();
+    assert_eq!(maint(&[s("empty"), &tree]).status.code(), Some(1));
+    let archive = dir.path().join("archive");
+    let packed = maint(&[s("pack"), &tree, &archive]);
+    assert!(packed.status.success(), "{packed:?}");
+    let into = dir.path().join("into");
+    std::fs::create_dir(&into).unwrap();
+    assert_eq!(maint(&[s("empty"), &into]).status.code(), Some(0));
+    let me = rustix::process::geteuid().as_raw().to_string();
+    let gid = rustix::process::getegid().as_raw().to_string();
+    let unpacked = maint(&[s("unpack"), &archive, &into, s(&me), s(&gid)]);
+    assert!(unpacked.status.success(), "{unpacked:?}");
+    assert_eq!(std::fs::read(into.join("a/f")).unwrap(), b"content");
+    assert_eq!(
+        std::fs::read_link(into.join("a/l")).unwrap(),
+        Path::new("/etc/passwd")
+    );
+    // Unpacking again into a tree that has those names is refused.
+    let again = maint(&[s("unpack"), &archive, &into, s(&me), s(&gid)]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&again.stderr).contains("`a/`"),
+        "{again:?}"
+    );
+    // Limits are passed on.
+    let small = dir.path().join("small");
+    let refused = Command::new(&*SHIM)
+        .args(["maint", "pack"])
+        .args([&tree, &small])
+        .args(["--max-entries", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(!small.exists(), "a refused archive is removed");
+
+    let made = dir.path().join("made");
+    let mkdir = maint(&[s("mkdir"), &made, s(&me), s(&gid), s("0750")]);
+    assert!(mkdir.status.success(), "{mkdir:?}");
+    let mode =
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&made).unwrap().permissions());
+    assert_eq!(mode & 0o7777, 0o750);
+    assert_eq!(
+        maint(&[
+            s("mkdir"),
+            &dir.path().join("x"),
+            s(&me),
+            s(&gid),
+            s("4755")
+        ])
+        .status
+        .code(),
+        Some(1)
+    );
+
+    let removed = maint(&[s("remove"), dir.path(), s("tree")]);
+    assert!(removed.status.success(), "{removed:?}");
+    assert!(!tree.exists());
+    assert!(Path::new("/etc/passwd").exists());
+}
+
+#[test]
+fn maint_finish_build_makes_an_environment_read_only_or_removes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = dir.path().join("env");
+    std::fs::create_dir_all(env.join("bin")).unwrap();
+    std::fs::write(env.join("bin/python"), b"x").unwrap();
+    std::fs::set_permissions(
+        env.join("bin/python"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let finished = maint(&[s("finish-build"), &env]);
+    assert!(finished.status.success(), "{finished:?}");
+    let mode = |p: &Path| {
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(p).unwrap().permissions())
+            & 0o7777
+    };
+    assert_eq!(mode(&env), 0o555);
+    assert_eq!(mode(&env.join("bin")), 0o555);
+
+    let bad = dir.path().join("bad");
+    std::fs::create_dir(&bad).unwrap();
+    std::fs::write(bad.join("su"), b"x").unwrap();
+    std::fs::set_permissions(
+        bad.join("su"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o4755),
+    )
+    .unwrap();
+    let refused = maint(&[s("finish-build"), &bad]);
+    assert_eq!(refused.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains("`su`") && said.contains("removed"), "{said}");
+    assert!(!bad.exists());
+    for p in [env.join("bin"), env.clone()] {
+        std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+}
+
+// ------------------------------------------------------- probe and selftest
+
+#[test]
+fn probe_and_selftest_print_one_json_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(&*SHIM)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} {output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            text.starts_with('{') && text.trim_end().ends_with('}') && text.lines().count() == 1,
+            "{text}"
+        );
+        text
+    };
+    let me = rustix::process::geteuid().as_raw();
+    let ids = run(&["probe", "ids", dir.path().to_str().unwrap()]);
+    assert!(ids.contains(&format!("\"uid\":{me}")), "{ids}");
+    let opened = run(&["probe", "open", "/etc/hostname", "/no/such/file"]);
+    assert!(
+        opened.contains(r#""ok":true"#) && opened.contains(r#""ok":false"#),
+        "{opened}"
+    );
+    let target = dir.path().join("w");
+    let written = run(&["probe", "write", target.to_str().unwrap()]);
+    assert!(written.contains(r#""ok":true"#), "{written}");
+    assert!(!target.exists(), "the probe leaves nothing");
+    let forked = run(&["probe", "fork", "3"]);
+    assert!(forked.contains(r#""started":3"#), "{forked}");
+    let alloc = run(&["probe", "alloc", "8"]);
+    assert!(alloc.contains(r#""reached_mib":8"#), "{alloc}");
+    run(&["probe", "cpu"]);
+    run(&["probe", "links"]);
+    run(&[
+        "probe",
+        "connect",
+        dir.path().join("none").to_str().unwrap(),
+    ]);
+
+    let selftest = run(&[
+        "selftest",
+        "--interpreter",
+        "/bin/sh",
+        "--tool",
+        "/no/such/tool",
+    ]);
+    assert!(
+        selftest.contains(&format!("\"arch\":\"{}\"", std::env::consts::ARCH)),
+        "{selftest}"
+    );
+    assert!(
+        selftest.contains(r#""path":"/bin/sh","ran":true"#),
+        "{selftest}"
+    );
+    assert!(
+        selftest.contains(r#""path":"/no/such/tool","ran":false"#),
+        "{selftest}"
+    );
+    let mut release = String::new();
+    if std::fs::File::open("/etc/os-release")
+        .and_then(|mut f| f.read_to_string(&mut release))
+        .is_ok()
+    {
+        assert!(selftest.contains("\"ID\":"), "{selftest}");
+    }
+}

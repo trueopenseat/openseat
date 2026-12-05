@@ -5,7 +5,8 @@
 #       The Debian package for Ubuntu 24.04, x86_64: the Hub, the helper,
 #       the client, openseat-pam (host-account sign-in), the units, the
 #       sysusers and tmpfiles entries, the PAM service file, the example
-#       configurations, and a pinned uv binary.
+#       configurations, a pinned uv binary, and the shim of the `podman`
+#       kind (/usr/lib/openseat/shim, static, for musl).
 #   openseat-<version>-x86_64-unknown-linux-gnu.tar.gz
 #       The client alone.
 #
@@ -32,8 +33,10 @@
 #                 release has the version of its tag.
 #
 # Run it on Ubuntu 24.04, x86_64: the binaries link the C library of the
-# machine that builds them. Needs cargo, dpkg-deb, curl, sha256sum, tar,
-# gzip and strip, and libpam's development files (`libpam0g-dev`), which
+# machine that builds them, but for the shim, which is static. Needs cargo,
+# the Rust target x86_64-unknown-linux-musl (`rustup target add
+# x86_64-unknown-linux-musl`), dpkg-deb, curl, sha256sum, tar, gzip, strip
+# and readelf, and libpam's development files (`libpam0g-dev`), which
 # openseat-pam links; with --sign also gpg and gpgv.
 set -euo pipefail
 
@@ -47,6 +50,10 @@ UV_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${UV_ARC
 
 TARGET="x86_64-unknown-linux-gnu"
 DEB_ARCH="amd64"
+# The shim (stage 4, C82) is the first process of every container of the
+# `podman` kind, whatever C library the container's image has: it is built
+# static, for musl, with the profile `shim` of Cargo.toml.
+SHIM_TARGET="x86_64-unknown-linux-musl"
 
 die() {
     echo "build-release: $*" >&2
@@ -92,7 +99,7 @@ fi
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
-for tool in cargo dpkg-deb curl sha256sum tar gzip strip; do
+for tool in cargo dpkg-deb curl sha256sum tar gzip strip readelf; do
     command -v "$tool" >/dev/null || die "'$tool' is needed and was not found"
 done
 [ "$(uname -m)" = "x86_64" ] || die "this script builds for x86_64 only; this machine is $(uname -m)"
@@ -128,7 +135,25 @@ epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || date +%s)}"
 # --- 1. binaries -----------------------------------------------------------
 if [ "$skip_build" -eq 0 ]; then
     cargo build --release --locked -p openseat-hub -p openseat-helper -p openseat-cli -p openseat-pam
+    if command -v rustup >/dev/null; then
+        rustup target list --installed | grep -qx "$SHIM_TARGET" ||
+            die "the Rust target $SHIM_TARGET is not installed; run: rustup target add $SHIM_TARGET"
+    fi
+    # Static: musl's C library linked in, no program interpreter.
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
+        cargo build --locked --profile shim --target "$SHIM_TARGET" -p openseat-shim --bin shim
 fi
+shim="$root/target/$SHIM_TARGET/shim/shim"
+[ -x "$shim" ] || die "$shim is missing; build without --skip-build"
+# A program interpreter or a shared library would tie the shim to the C
+# library of an image; it must have neither.
+if readelf -lW "$shim" | grep -q 'program interpreter'; then
+    die "$shim has a program interpreter: it is not static"
+fi
+if readelf -dW "$shim" | grep -q '(NEEDED)'; then
+    die "$shim needs a shared library: it is not static"
+fi
+"$shim" selftest >/dev/null || die "$shim selftest does not run on this machine"
 bin="$root/target/release"
 for name in openseat-hub openseat-helper openseat openseat-pam; do
     [ -x "$bin/$name" ] || die "$bin/$name is missing; build without --skip-build"
@@ -142,9 +167,9 @@ reported="$("$bin/openseat-hub" --version | awk '{print $NF}')"
 # Test-only hooks (openseat-auth's `testing` feature, which fixes SAML
 # request ids) compile in this marker. A release build refuses the feature;
 # this is the check that it did.
-for name in openseat-hub openseat-helper openseat openseat-pam; do
-    if grep -qa 'OPENSEAT-TESTING-HOOKS-PRESENT' "$bin/$name"; then
-        die "$bin/$name contains test-only hooks (the marker OPENSEAT-TESTING-HOOKS-PRESENT)"
+for path in "$bin/openseat-hub" "$bin/openseat-helper" "$bin/openseat" "$bin/openseat-pam" "$shim"; do
+    if grep -qa 'OPENSEAT-TESTING-HOOKS-PRESENT' "$path"; then
+        die "$path contains test-only hooks (the marker OPENSEAT-TESTING-HOOKS-PRESENT)"
     fi
 done
 
@@ -190,8 +215,11 @@ put 0755 "$bin/openseat-helper" usr/lib/openseat/openseat-helper
 put 0755 "$work/uv/uv" usr/lib/openseat/uv
 # The program that checks host-account passwords; its unit names it here.
 put 0755 "$bin/openseat-pam" usr/lib/openseat/openseat-pam
+# The shim of the `podman` kind, mounted read-only into its containers.
+put 0755 "$shim" usr/lib/openseat/shim
 strip --strip-unneeded "$pkg/usr/bin/openseat-hub" "$pkg/usr/bin/openseat" \
-    "$pkg/usr/lib/openseat/openseat-helper" "$pkg/usr/lib/openseat/openseat-pam"
+    "$pkg/usr/lib/openseat/openseat-helper" "$pkg/usr/lib/openseat/openseat-pam" \
+    "$pkg/usr/lib/openseat/shim"
 put 0644 packaging/openseat-hub.service usr/lib/systemd/system/openseat-hub.service
 put 0644 packaging/openseat-helper.service usr/lib/systemd/system/openseat-helper.service
 put 0644 packaging/openseat-helper.socket usr/lib/systemd/system/openseat-helper.socket

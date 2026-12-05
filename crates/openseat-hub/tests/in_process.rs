@@ -1182,6 +1182,9 @@ async fn the_listener_picks_the_certificate_by_server_name_and_routes_by_host() 
     let mut config = config(dir.path(), &extra);
     config.content.tls_cert = Some(certs.path().join("content.pem"));
     config.content.tls_key = Some(certs.path().join("content.key"));
+    // A TLS key on the `process` backend refuses the start unless the
+    // safeguards are lifted (C50).
+    config.safeguards.allow_unprotected = true;
     config.validate().unwrap();
     let tls = listener::tls_config(&config, &Default::default())
         .unwrap()

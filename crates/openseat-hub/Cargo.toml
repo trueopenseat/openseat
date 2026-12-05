@@ -69,7 +69,8 @@ rcgen.workspace = true
 reqwest.workspace = true
 # For the stand-in mail server of the tests.
 rustls.workspace = true
-# To make a database look as stage 3d left it (`tests/upgrade_backends.rs`).
+# For a database taken back to an older migration, as an upgrade finds it
+# (`tests/upgrade_backends.rs`, `tests/upgrade_safeguards.rs`).
 sqlx.workspace = true
 tar.workspace = true
 tempfile.workspace = true

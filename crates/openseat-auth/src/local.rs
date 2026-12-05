@@ -225,7 +225,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
         password: &str,
         client_addr: IpAddr,
     ) -> Result<User> {
-        if username.is_empty() || username.len() > MAX_NAME_BYTES {
+        // A name with U+0000 is stored by neither database, as the name of
+        // the attempt (C39): refused as every other wrong name is.
+        if username.is_empty() || username.len() > MAX_NAME_BYTES || username.contains('\0') {
             return Err(invalid_credentials());
         }
         let store = &self.inner.store;

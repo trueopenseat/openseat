@@ -28,6 +28,7 @@ pub mod names {
     pub const SAML_REFUSALS: &str = "openseat.saml.refusals";
     pub const PAM_WAIT_DURATION: &str = "openseat.pam.wait.duration";
     pub const SIGN_IN_BUDGET_EXCEEDED: &str = "openseat.sign_in.budget_exceeded";
+    pub const BACKEND_UNPROTECTED: &str = "openseat.backend.unprotected";
 
     /// Every metric name.
     pub const ALL: &[&str] = &[
@@ -49,6 +50,7 @@ pub mod names {
         SAML_REFUSALS,
         PAM_WAIT_DURATION,
         SIGN_IN_BUDGET_EXCEEDED,
+        BACKEND_UNPROTECTED,
     ];
 }
 
@@ -73,6 +75,7 @@ pub mod attr {
     pub const STATUS: &str = "status";
     pub const PROVIDER: &str = "openseat.provider";
     pub const OUTCOME: &str = "outcome";
+    pub const BACKEND: &str = "backend";
 }
 
 /// The span names.
@@ -153,6 +156,7 @@ pub struct Metrics {
     pub saml_refusals: Counter<u64>,
     pub pam_wait_duration: Histogram<f64>,
     pub sign_in_budget_exceeded: Counter<u64>,
+    pub backend_unprotected: Gauge<i64>,
     /// `openseat.telemetry.dropped` is observed from these counts.
     pub telemetry_dropped: Arc<DropCounts>,
 }
@@ -266,6 +270,10 @@ impl Metrics {
                 names::SIGN_IN_BUDGET_EXCEEDED,
                 "Hours in which a provider's failed sign-ins passed its failure budget.",
             ),
+            backend_unprotected: gauge(
+                names::BACKEND_UNPROTECTED,
+                "Protections a backend was established to lack, wholly or in part.",
+            ),
             telemetry_dropped: dropped,
         }
     }
@@ -292,6 +300,15 @@ impl Metrics {
                 KeyValue::new(attr::SPACE, space.to_owned()),
                 KeyValue::new(attr::STATE, state.to_owned()),
             ],
+        );
+    }
+
+    /// How many of its protections a backend was established to lack,
+    /// wholly or in part (stage 4, C43).
+    pub fn set_backend_unprotected(&self, backend: &str, count: u64) {
+        self.backend_unprotected.record(
+            clamp(count),
+            &[KeyValue::new(attr::BACKEND, backend.to_owned())],
         );
     }
 
@@ -565,6 +582,8 @@ mod tests {
             "",
             &["openseat.provider"],
         ),
+        // Stage 4, backends.
+        ("openseat.backend.unprotected", "gauge", "", &["backend"]),
     ];
 
     struct Seen {
@@ -591,6 +610,7 @@ mod tests {
         m.saml_refusal("corp", "signature");
         m.pam_wait(Duration::from_millis(3));
         m.budget_exceeded("host");
+        m.set_backend_unprotected("testing", 6);
     }
 
     fn collect(exporter: &InMemoryMetricExporter) -> BTreeMap<String, Seen> {

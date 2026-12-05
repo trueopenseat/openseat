@@ -23,7 +23,9 @@ use crate::model::{
     StrayUnit, Token, User, Version,
 };
 use crate::model::{Activated, GoneVariant, PurgedVariant};
-use crate::model::{BackendRow, KindClash, ProtectionCheck, RebuildRow, RebuildSpaceRow};
+use crate::model::{
+    AtStart, BackendRow, BackendsAtStart, KindClash, ProtectionCheck, RebuildRow, RebuildSpaceRow,
+};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
@@ -1613,6 +1615,37 @@ pub trait BackendRepo: Send + Sync {
         configured: &[(String, String)],
         now: Millis,
     ) -> impl Future<Output = StoreResult<Vec<KindClash>>> + Send;
+    /// What a start records of the backends, in one transaction, before
+    /// anything reads a backend (C59, C60):
+    ///
+    /// 1. A default recorded as `closed` refuses (`DefaultClosed`).
+    /// 2. When no backend is recorded yet and rows of before the upgrade
+    ///    have none (spaces that have a deployment, versions,
+    ///    environments), they are all given to the default, with each
+    ///    approval by a space's owner, and the event `backend.assigned`
+    ///    (`backend`, `spaces`) is stored. When spaces wait and the default
+    ///    may not take them, it refuses (`SpacesWait`).
+    /// 3. The configured backends the store does not know are recorded,
+    ///    `open`; a name recorded with another kind refuses (`Clash`).
+    ///
+    /// A refusal, an error or a stop at any point changes nothing, so the
+    /// next start decides again.
+    fn record_backends_at_start(
+        &self,
+        start: BackendsAtStart<'_>,
+    ) -> impl Future<Output = StoreResult<AtStart>> + Send;
+    /// `openseat-hub backend assign`: in one transaction, gives the rows of
+    /// before the upgrade to `name`, as step 2 of
+    /// [`BackendRepo::record_backends_at_start`] does, and stores the event
+    /// `backend.assigned` with `by`. `None`, and nothing changed, once any
+    /// backend is recorded: a start has made the assignment then.
+    /// `Some(spaces)` otherwise; no event when nothing was assigned.
+    fn assign_before_first_start(
+        &self,
+        name: &str,
+        by: Option<&str>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Option<u64>>> + Send;
     /// Every recorded backend, by name.
     fn backends(&self) -> impl Future<Output = StoreResult<Vec<BackendRow>>> + Send;
     /// The recorded state of a backend; `None` when it is not recorded.

@@ -5,12 +5,13 @@
 use super::{NOW, StoreError, both_ways, content_session, race, random_hex, session, user};
 use openseat_store::conformance::{self as fx, integrations, mail, runs};
 use openseat_store::model::{
-    AddressAdded, ContentSession, ForeignBundle, SessionAddress, Space, User,
+    AddressAdded, AtStart, BackendsAtStart, ContentSession, ForeignBundle, SessionAddress, Space,
+    User,
 };
 use openseat_store::postgres::{PgStore, Point};
 use openseat_store::repo::{
-    AddressRepo, DeploymentRepo, ForeignBundleRepo, IntegrationRepo, MailRepo, RunRepo,
-    SessionRepo, SpaceRepo, UserRepo,
+    AddressRepo, BackendRepo, DeploymentRepo, ForeignBundleRepo, IntegrationRepo, MailRepo,
+    RunRepo, SessionRepo, SpaceRepo, UserRepo,
 };
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::id::ForeignBundleId;
@@ -437,7 +438,7 @@ async fn the_owner_guards_the_external_names_of_its_spaces() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_runs_pruned_are_locked_before_they_go() {
+async fn the_runs_pruned_are_locked_and_listed_again() {
     both_ways(|store, guarded| async move {
         let (owner, space) = owner_and_space(&store).await;
         let files = fx::bundle(&space, &format!("sha256:{}", random_hex()));
@@ -451,32 +452,70 @@ async fn the_runs_pruned_are_locked_before_they_go() {
         if !guarded {
             store.without_guard("prune_runs");
         }
-        let retry = openseat_store::model::Run {
-            retry_of: Some(old.id),
-            ..runs::run(&version, &owner)
-        };
-        let (a, b) = (store.clone(), store.clone());
+        // Held once the runs are listed, before they are locked: an output
+        // comes for the listed run meanwhile.
+        let mut listed = store.pause("prune_runs", Point::AfterStatement(1));
+        let a = store.clone();
         let id = space.id;
-        // Held once the retries of the run are cleared, before it is
-        // deleted: statement 4 (the list, the list again among the locked
-        // runs, the deployments and the retries), or 3 without the guard,
-        // which lists once.
-        let (pruned, inserted, waited) = race(
+        let pruning = tokio::spawn(async move { a.prune_runs(id, 0, NOW).await });
+        listed.reached().await;
+        store.insert_output(&runs::output(&old)).await.unwrap();
+        listed.release();
+        let pruned = pruning.await.unwrap();
+        if guarded {
+            // Listed again among the locked runs: the run has an output now
+            // and stays.
+            assert_eq!(pruned.unwrap(), []);
+        } else {
+            assert_eq!(pruned.map(|_| ()), Err(StoreError::InUse));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_key_of_the_first_start_lets_one_hub_assign() {
+    both_ways(|store, guarded| async move {
+        // A space deployed before the upgrade: it has a deployment and no
+        // backend.
+        let (owner, space) = owner_and_space(&store).await;
+        let files = fx::bundle(&space, &format!("sha256:{}", random_hex()));
+        store.insert_bundle(&files).await.unwrap();
+        store
+            .lock_space(&fx::deployment(&files, &owner))
+            .await
+            .unwrap();
+        if !guarded {
+            store.without_guard("record_backends_at_start");
+        }
+        let start = |store: PgStore| async move {
+            let configured = vec![("local".to_owned(), "process".to_owned())];
+            store
+                .record_backends_at_start(BackendsAtStart {
+                    configured: &configured,
+                    default: "local",
+                    default_takes_spaces: true,
+                    now: NOW,
+                })
+                .await
+        };
+        let (x, y, waited) = race(
             &store,
-            "prune_runs",
-            Point::AfterStatement(if guarded { 4 } else { 3 }),
-            async move { a.prune_runs(id, 0, NOW).await },
-            async move { b.insert_run(&retry).await },
+            "record_backends_at_start",
+            Point::BeforeCommit,
+            start(store.clone()),
+            start(store.clone()),
         )
         .await;
+        assert_eq!(x.unwrap(), AtStart::Recorded { assigned: Some(1) });
         if guarded {
             assert!(waited);
-            assert_eq!(pruned.unwrap(), [old.id]);
-            // The retry waited, and then referred to a run that is gone.
-            assert_eq!(inserted, Err(StoreError::InUse));
+            // The second found a backend recorded: no assignment.
+            assert_eq!(y.unwrap(), AtStart::Recorded { assigned: None });
         } else {
-            inserted.unwrap();
-            assert_eq!(pruned.map(|_| ()), Err(StoreError::InUse));
+            // Both decided that nothing was recorded: two assignments, and
+            // two events `backend.assigned`.
+            assert_eq!(y.unwrap(), AtStart::Recorded { assigned: Some(0) });
         }
     })
     .await;

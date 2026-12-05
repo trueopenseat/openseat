@@ -3201,6 +3201,383 @@ Connecting to an instance without following links (C74).
 - The test `a_typeless_space_with_an_upload_under_way_is_kept` waits for
   the upload's writer to end instead of assuming it has.
 
+### Stage 5, piece 5.1-C1: configuration, environment and text, on both databases
+
+- A new table `[database]` in `hub.toml` (`openseat_types::config::DatabaseConfig`).
+  Without it, or with `kind = "sqlite"` alone, the Hub uses SQLite in
+  `server.data_dir` exactly as before. With SQLite any other key of the
+  table is refused at load, naming it. With `kind = "postgres"`, `host` is
+  required; `tls = "disable"` is accepted only for a Unix socket directory;
+  a client certificate needs its key; the schema is lower-case letters,
+  digits and `_`. A `password` key is refused, naming the key and not the
+  value. See `docs/configuration.md` and the new `docs/postgres.md`.
+- This release reads and checks the table, but cannot use PostgreSQL yet:
+  with `kind = "postgres"` every command that opens the database
+  (`serve`, `check`, `init-admin`, `backup`, `rotate-keys`,
+  `backend open`, `backend assign`) makes its checks and then refuses to
+  start with `storage.database_unsupported`. It never uses SQLite in its
+  place. `check` stops there and reports nothing else. A later piece (5.1-C2) lets the Hub run
+  on PostgreSQL.
+- Those checks: no `PG*` variable of the thirteen the PostgreSQL client
+  reads is set, named and never shown with its value
+  (`openseat_hub::environment`); the password file and the client key
+  belong to the Hub's user or root and nobody else may read or write them
+  (a symbolic link is followed and the file it names checked; a named
+  pipe or anything else that is not a regular file is refused before it
+  is opened, so the start never waits on it); the password loses one trailing `\n` or `\r\n` and nothing else. A Hub on
+  SQLite ignores `PG*` variables. Both files are listed by
+  `credential_files`, which the refusals of the testing backend count.
+- Text that PostgreSQL would refuse is now refused where it comes in, on
+  both databases (C39), with `request.invalid` (`400`), or with the sign-in
+  refusal of the provider: U+0000 in any JSON body of the API and of the
+  Connect layer, and in the project file; U+0000 in a local sign-in name,
+  which then fails as a wrong name; U+0000 in the subject or the email
+  address an OpenID Connect, OAuth or SAML provider sends; a SAML
+  assertion id over 1024 bytes; a secret name over 1024 bytes. A
+  provider's groups and user name are not refused, whatever their length:
+  a group is only compared with `group_map`, so a long one matches
+  nothing and the others are still mapped, and the user name becomes an
+  account name of at most 64 characters, as before. The other names that land in an indexed column were already
+  limited to far less. What a database already holds is read and served
+  as before. A secret name with U+0000 in the address of the request is
+  now `request.invalid`, no longer `settings.invalid`.
+- `/.openseat-hub/live` and `/.openseat-hub/ready`, on any host, before
+  the Hub routes by host: `live` answers while the process runs, `ready`
+  while the database answered the background check (every 10 seconds)
+  within `access.max_stale`. No sign-in, no log line, no database statement
+  per request, a short fixed text. On a space's host name these two
+  addresses are now the Hub's. See `docs/install.md`.
+
+### Stage 4, piece 4.1-D: warnings and safeguards
+
+- A backend is *unprotected* when, for instances or for builds,
+  `distinct_identity` is established missing or partial, or
+  `fs_isolation` missing (C50). `require` plays no part, and a protection
+  still pending makes nothing unprotected (C51). The `process` backend is
+  always unprotected. The answer is read from each backend's
+  declarations when it is asked, so a probe that finds a protection
+  missing on a running Hub counts at once.
+- While a backend is unprotected and `[safeguards] allow_unprotected` is
+  not set, the Hub refuses with `409` `safeguards.backend_unprotected`:
+  setting a secret (one, or several in one change), creating an
+  integration or replacing its client secret, each step of connecting an
+  account, and every token request at a Hub socket (a viewer's, a
+  service's, an owner's, a variant's run's). Nothing is stored or
+  released; deleting stays allowed. The message names the backend and
+  says why. The rule is the Hub's, not the space's; the message names
+  the space's own backend first. A space recorded on a backend that the
+  configuration does not name counts as on an unprotected backend, even
+  when the Hub's own backends are protected, and its record lists all six
+  protections as lacking. A space is
+  made `public` only while the safeguards do not apply.
+- A Hub with a `process` backend does not start while its database holds
+  a secret, an integration or a connection, or while its configuration
+  names a credential file, unless `allow_unprotected` is set. The message
+  names each cause, says the data came from a restored or copied
+  database or from a time when `allow_unprotected` was on, and gives the
+  two ways out. A `systemd` backend never refuses the start: until its
+  probe has run, it withholds nothing.
+- The testing line: every deployment's plan phase begins with the
+  backend's testing line and then a line for each protection it lacks;
+  the deployment's `warnings` are the same lines. The `process` backend
+  no longer writes its own line when it prepares an environment. Every
+  page, the sign-in and consent pages among them, adds "This is a test
+  installation; do not enter real credentials." when a backend declares
+  `testing_only`, and never because of a warning alone (C38).
+- What is recorded: after each establishment the Hub records what each
+  backend established (`protection_checks`), sets the gauge
+  `openseat.backend.unprotected` (attribute `backend`: the count of
+  protections lacked, 6 for `process`), and writes the event
+  `backend.unprotected` at each start for each unprotected backend, and
+  when a probe newly finds one (with an error in the log).
+- The start log has a line for each unprotected backend; with
+  `allow_unprotected` set the configuration's warnings say that every
+  publisher gets every external token. `openseat-hub check` has a
+  `safeguards:` section: each backend, unprotected, pending or not, when
+  its protections were last established, and the start refusal as a
+  problem. `GET /admin/status` fills `backends`; the space's record fills
+  `unprotected`; the owner's approval fills `backend_unprotected`.
+- The CLI: `openseat admin status` lists each backend; `openseat status
+  <space>` shows what the space's backend lacks and the newest
+  deployment's warnings; `openseat deploy` prints the deployment's
+  warnings; `openseat integrations approve` says the backend is
+  unprotected for a space on no backend yet too.
+- Tests: `crates/openseat-hub/tests/safeguards.rs` and
+  `crates/openseat-hub/tests/upgrade_safeguards.rs` (a database at
+  migration 16), with helpers in `tests/common/safeguards_hub.rs`.
+  `tests/common` writes `allow_unprotected = true` for a `process` Hub
+  (C64); a test asks for the safeguards with `Hub::with_safeguards`. The
+  test files that write their own `process` configuration and use
+  secrets, integrations or credential files set it too.
+- Changed tests: `openseat-exec`'s `env_build.rs` now asserts that a
+  build writes no testing line; `e2e_fastapi.rs` makes the space public
+  with `allow_unprotected` set (the refusal is in `safeguards.rs`).
+
+#### Not in this piece
+
+- A fixture on `process` that reads another space's secret file, as a
+  documented limitation (left to this piece by 4.2-A): it needs content
+  run end to end, which this piece did not add.
+- `openseat admin backends` and the backend's line of `openseat status`:
+  piece 4.1-C. `admin backends` can reuse `api::admin::backend_infos`.
+- A SAML key among the credential files: the configuration has no SAML
+  key to name.
+
+### Stage 4, piece 4.3-C: the libpod client
+
+The client of the container runtime's API and the body that makes a
+container (C72, C93). No backend uses them yet; the `podman` kind is a
+later piece.
+
+- `openseat_exec::podman::api`: a client of libpod's HTTP API under
+  `/v4.0.0/libpod`, over the runtime's Unix socket, with a fresh
+  HTTP/1.1 connection for every call. It knows fifteen calls, listed in
+  `CALLS`, and no other path. An argument that goes into a path or a
+  query is percent-encoded as one segment or value, so it cannot reach
+  another path. The real connector, `socket_connector`, connects through
+  `connect::connect`: the socket is opened without following a link, and
+  its owner and its listener are checked (C74).
+- Every call has a time limit: `api_timeout`, 30 s for create, a stop's
+  grace plus `api_timeout`, and the caller's limit for a wait. The limit
+  covers connecting, sending and reading the whole answer.
+- An answer longer than 4 MiB is refused. One that says so is refused
+  before its body is read; one that does not is refused after 4 MiB.
+- Each call accepts the statuses libpod 4.9 documents for it. A
+  documented refusal is `ApiError::Status`; any other status, an answer
+  that is not JSON, one cut short and an id that is not an id are
+  `ApiError::Decode`. An argument the client cannot place, and a refused
+  container plan, are `ApiError::Argument`, and nothing is sent. Every
+  error names the call. An error holds at most 300 characters of
+  libpod's own message, escaped, and never the rest of an answer.
+- A refused create names the image.
+- Values that the runtime's checks and liveness read (`rootless`,
+  `selinuxEnabled`, a container's status, its process ids and exit code)
+  are `None` when missing, never a default that looks safe.
+- `openseat_exec::podman::spec`: `ContainerPlan`, `create_body` and
+  `FIELDS`. The body sets every field of §3's table for every role, and
+  `FIELDS` lists them; a body holds exactly those. `userns` and
+  `idmappings` are left out, as the table says. A plan is checked first:
+  the name, the image id (64 hexadecimal digits, never a name), clean
+  absolute paths, labels under `openseat.`, no mount on or over the shim,
+  `/tmp`, `/proc`, `/sys` or `/dev`, the user and the capabilities of the
+  role, and no network for builds, maintenance and the self-test. Values
+  are placed as JSON values; none is formatted into JSON or into an
+  option string.
+- The fixtures in `crates/openseat-exec/tests/fixtures/podman/4.9.3`
+  are written from Podman's documentation, not recorded: no Podman could
+  be run where the piece was built. `manifest.json` and the test's
+  `RECORDED` list say which are recorded, today none.
+  `tests/research/record-podman-fixtures.sh` records them on a runner,
+  and `--extract` takes them from the job's log. `tests/research/run.sh`
+  runs it while it is needed.
+- `create-instance.json` is the reference body of
+  `tests/research/fixtures/podman-create.json` as an instance has it. A
+  test lists each difference with its reason: an instance's command,
+  `LANG`, the Hub's `openseat.` labels, working directory and mounts; the
+  fields the reference left at the default (`cap_add`, `network_options`,
+  `dns_server`, `portmappings`, `expose`, `resource_limits`); and
+  `annotations`, which §3's table does not list.
+- For later pieces: `podman::api::{Client, Connector, socket_connector,
+  Call, CALLS, ApiError, CREATE_TIMEOUT, MAX_BODY}`, the answer types, and
+  `podman::spec::{ContainerPlan, Role, Mount, ImageEnv, Limits, Net,
+  create_body, check, FIELDS, SHIM_PATH, SECCOMP_PATH, PASTA_OPTIONS,
+  MAINT_CAPABILITIES}`.
+
+### Stage 4, piece 4.3-C: the answers are recorded
+
+- The sixteen answers in `crates/openseat-exec/tests/fixtures/podman/4.9.3`
+  are now recorded from Podman 4.9.3 on x86_64 by
+  `tests/research/record-podman-fixtures.sh`, on a hosted runner. None is
+  written from the documentation any more; the manifest and the test's
+  `RECORDED` list say so.
+- What the recording showed: Podman accepts the whole create body, with
+  every field the client sets, and answers `201`. A create that names an
+  absent image answers `404` with "image not known". `kill` takes the
+  signal as a number. The client reads every recorded answer as it is.
+- Podman sends `info` and `inspect` in chunks. The stand-in server of the
+  tests now sends an answer in chunks when its fixture says it was
+  chunked; before, it sent the header of a chunked answer with a body
+  that was not.
+
+### Stage 4, piece 4.3-B: the shim
+
+- New crate `openseat-shim`: a library and the program `shim`, installed
+  as `/usr/lib/openseat/shim` (0755, root) and built static for musl with
+  the profile `shim` (`panic = "abort"`, LTO, `opt-level = "s"`). It
+  depends on `rustix` alone; `cargo xtask check-deps` now also requires
+  that (`SOLE_DEPENDENCIES`). See [platforms.md](docs/platforms.md#the-shim).
+- The library: `walk` (checks a tree through open directories, never
+  following a link; refuses links leading in, mount points, devices,
+  pipes, sockets, set-id files, hard links, control characters in names,
+  entries that change while read, and trees beyond `Limits`, naming the
+  entry; `make_read_only`, `give_to`, `is_empty`, `remove`), `archive`
+  (`pack`/`unpack`/`unpack_as` of a POSIX ustar subset: directories,
+  regular files, symbolic links; everything else refused, nothing written
+  outside the tree), `envfile` (the variables file the shim reads and
+  removes before the workload starts), `exit` (the exit record and
+  `read_claims`, which refuses a link, a pipe without blocking, a file of
+  another owner and one larger than 4 KiB) and `relay` (C107).
+- The relay of builds moved from the helper into `openseat_shim::relay`,
+  unchanged but for a seam: `trait Checks { program, before, after }`.
+  The helper's `relay::run` passes `HelperChecks`, which makes the check
+  of the user it made before; its protocol, messages and tests are as
+  they were (`the_relay_says_what_the_helper_protocol_says` checks that
+  the constants stayed the same).
+- `shim exec` and `shim relay` (C80, C94, C95): variables only from the
+  file, which is gone before the command starts; umask 0007; the command
+  in a process group of its own, standard output and error to the log;
+  `--deadline` sends `TERM` to the group and `KILL` 5 s later; the rest
+  of the group is ended and reaped; the record (`status`, `signal`,
+  `oom_kills`, `deadline`) is written to a fresh file and renamed into
+  place; the shim ends with the command's status, or 128 + its signal.
+  `shim maint` does the file work of maintenance containers, `shim probe`
+  the attempts of the protection probes, `shim selftest` prints what an
+  image is.
+- Not done: signals sent to the shim are not passed on to the command;
+  that needs `unsafe` or a dependency other than `rustix` (platforms.md
+  says so). Inherited file descriptors that are not close-on-exec are not
+  closed, for the same reason.
+- `scripts/build-release.sh` builds the shim for
+  `x86_64-unknown-linux-musl` and refuses one with a program interpreter
+  or a shared library, or whose `shim selftest` does not run;
+  `scripts/verify-release.sh` checks the shim in a package. CI builds it
+  static for both architectures and runs its tests as root.
+
+### Stage 4, piece 4.1-C: changed after its review
+
+- The first start after the upgrade to stage 4 does its work in one step
+  of the store: the check that the default is not `closed`, the
+  assignment of the rows of before the upgrade, the event
+  `backend.assigned`, and the recording of the configured backends. A
+  first start that fails, or that is stopped part-way, keeps none of it,
+  and the next start does it again. Before, the backends were recorded
+  first: a start that failed after that never assigned the rows, and
+  `openseat-hub backend assign` refused because the backends were
+  recorded.
+- What waits for a backend is judged on the rows themselves: spaces with a
+  deployment, versions and environments that have no backend. Versions
+  and environments are assigned at the first start also when no space
+  waits (the shared environment of a deleted space, for example), and
+  also when the default is of another kind than the earlier stages ran
+  on; only spaces make such a default refuse the start.
+- `openseat-hub backend assign` works until a start has recorded the
+  backends, also after a first start that failed. It writes the event
+  `backend.assigned` in the same step, and assigns versions and
+  environments too.
+- A stop and an open of the same backend no longer overlap: each change
+  of a backend's state holds a lock of its own backend, from reading the
+  state of before to the end of the stop or of the placing of the spaces.
+  It is not the gate that starts take: starts do not wait for it. The stop lists the instances to stop only while the backend
+  is still stopped, so it never stops instances of a later open.
+- After the state is written, a stop or an open goes on past a space that
+  fails, and reports the failures at the end, with the code of the first
+  and a note to give the same command again. Before, the first failure
+  ended the change.
+- Deleting a space that was deployed before the upgrade and has no
+  backend yet is refused with `backend.missing` (503), which names
+  `openseat-hub backend assign`. Before, it was refused with
+  `instance.lost`.
+- The documentation says that the name of a space's backend is shown to
+  everyone who may see the space.
+- Store: `BackendRepo::record_backends_at_start` (the first start's step,
+  answering with `AtStart`) and `BackendRepo::assign_before_first_start`
+  (the step of `openseat-hub backend assign`), with the model types
+  `BackendsAtStart` and `AtStart`. The PostgreSQL store does not have them
+  yet. The SQLite pins are taken again for `src/sqlite/backends.rs`.
+- Tests: in `crates/openseat-hub/tests/upgrade_backends.rs`, a first start
+  that fails at each of its steps, a first start cut off while it writes
+  the event, versions and environments assigned when no space waits, and
+  a job with a schedule and a published output kept across the upgrade;
+  the upgraded database keeps each service's spec hash, each version's
+  plan and settings, and the owner's approval, which moves onto the
+  space's backend. In `crates/openseat-deploy/tests/backends.rs`, a stop
+  and an open that overlap, in both orders.
+- Changed test: `crates/openseat-deploy/tests/backends.rs` now expects
+  `backend.missing` and the name of `openseat-hub backend assign` for the
+  deletion of a space on no backend.
+
+#### Not in this piece
+
+- A start that the build of a space holds up on a stopped backend
+  (finding C3 of the review): another piece changes the set of backends.
+- What hosted CI still has to show: a Hub start with one `systemd` entry
+  named `main`, an owner integration's token released through the Hub
+  socket after the upgrade, and the lines of `openseat-hub check` on a
+  `systemd` host.
+
+### Stage 4, piece 4.3-B: signals and descriptors
+
+This replaces the "Not done" item of the section above: both are done.
+
+- The shim passes signals on (C82). In `exec`, `relay` and `selftest` it
+  blocks `TERM`, `INT`, `HUP`, `QUIT`, `USR1` and `USR2` first thing, in
+  every thread; one thread waits for them and sends each to the command's
+  process group. This works when the shim is the first process of a
+  container, where a signal without a handler is dropped. A signal that
+  comes before the command starts stays pending and is passed on once it
+  has started. Each signal is passed on as it comes; a second `TERM` is a
+  second `TERM`, and the shim never turns a signal into `KILL`. The
+  deadline keeps its own `TERM` and, 5 s later, `KILL`. Once the
+  command's first process has ended (and before it is reaped, so that its
+  group id cannot be another's), nothing is passed on any more.
+- The command starts with no signal blocked. The standard library does
+  not empty the signal mask of a process it starts, so the shim starts the
+  command through its internal mode `shim start -- <command...>`, which
+  empties the mask and then becomes the command by `exec` (same process,
+  same group). A command that cannot be run still ends with 127 or 126.
+- Every mode first closes the descriptors above 2 it inherited, by the
+  numbers in `/proc/self/fd`. The command gets only standard input,
+  output and error.
+- The shim now depends on `nix` 0.32 too, with the feature `signal` only
+  and without default features; `cargo xtask check-deps` checks the
+  features (`SOLE_DEPENDENCIES` names, per crate, the dependencies and
+  their allowed features). The workspace's `nix` entry has no features
+  any more: `openseat-pam` names `user` itself, so that neither crate gets
+  the other's features in a build of that crate alone.
+- Tests (`crates/openseat-shim/tests/exec.rs`):
+  `term_reaches_the_whole_group` (no longer ignored),
+  `a_term_to_the_shim_ends_the_command_and_the_record_says_so`,
+  `a_command_that_ignores_term_is_ended_by_the_deadline_as_before`,
+  `a_signal_that_comes_before_the_command_starts_is_not_lost`,
+  `signals_after_the_command_ended_do_nothing_wrong`,
+  `the_command_starts_with_no_signal_blocked` (for `exec`, `relay` and
+  `selftest`), `the_command_gets_no_descriptor_the_shim_inherited` and,
+  as root, `as_the_first_process_of_a_pid_namespace_term_reaches_the_command`.
+  `OPENSEAT_TEST_SHIM` runs these tests against another build of the
+  shim, such as the static one.
+- The static shim grew by about 32 KB (4 %) on both architectures.
+
+### Stage 4, piece 4.1-B: changed after the review of its fixes
+
+- A change of a backend's state no longer waits for a build. `prepare`
+  and `resolve` hold the backend's gate only to check its state and to
+  register the build, not while they build; the earlier fix held it for
+  the whole build, so `admin backends stop` waited for the longest build,
+  and every start on that backend queued behind the waiting stop (C3 of
+  the review). Now `change_state` writes the state and, when it is
+  `stopped`, cancels the builds under way on that backend on this node
+  (`Backends::cancel_builds`). A cancelled build ends as refused with
+  `backend.stopped`: the deployment fails in its Restore phase and its
+  environment is not recorded as ready; a resolution's files are
+  discarded. A build reads the state again when it ends, for a stop
+  written meanwhile by another node: what it built is removed (unless the
+  environment existed before) and it answers `backend.stopped`. A build
+  on a backend that is only closed goes on (C59). Starts still hold the
+  gate for their short check and start.
+- `Backends::hub_socket_dir` is refused on a stopped backend, as a
+  start is. The Hub does not call it: a unit gets its directory inside
+  its start, from the wrapper of its backend.
+- A run found running at a start of the Hub on a stopped backend is
+  cancelled, as the stop would have cancelled it (the Hub was down at the
+  stop, or the stop's cancel failed), as instances of that backend are
+  stopped at adoption. `ResumeReport::stopped` lists them.
+- `cargo xtask check-kinds` reads a rename or a `type` alias of
+  `BackendKind` across line breaks, refuses an `impl … for BackendKind`
+  outside the kinds' code, and lists `.ran_earlier_stages(` as a method
+  that tells kinds apart. Its one use, in the assignment of piece 4.1-C
+  (C60), is a named exception; the lint's messages give each exception's
+  reason.
+
 ### Stage 5, piece 5.1-B2: the second half of the Postgres store
 
 - `PgStore` now implements every method of `Store`: spaces, addresses,
@@ -3218,10 +3595,15 @@ Connecting to an instance without following links (C74).
 - Tests: `tests/postgres_conformance.rs` runs every case of the
   conformance suite on Postgres; the list `LEFT_OUT` is gone. The kinds
   test calls every write method of the store, and fails for one the
-  table leaves out. Twelve more races, one for each guard of this half
+  table leaves out. Thirteen more races, for the guards of this half
   where a second writer can show the anomaly. A test asks the server to
   prepare every statement of `src/postgres`, with no type given for its
   parameters.
+- `record_backends_at_start` and `assign_before_first_start` on Postgres
+  take an advisory key first, so that of two Hubs that start at once, or
+  a start and `openseat-hub backend assign`, exactly one gives the spaces
+  of before the upgrade to the default backend; a race test shows the
+  second finds the assignment made.
 - `prune_runs` locks the runs it deletes after it lists them, and lists
   them again among the locked ones, so that an output made in between
   keeps its run.

@@ -282,7 +282,10 @@ What happens, and what the test checks:
     `[[backends]]` table. The event `backend.assigned` records it once.
     Nothing else changes until a second backend is configured: unit
     names, paths, plans and environment keys stay as they were, and the
-    instances and runs that are running go on. When the default backend
+    instances and runs that are running go on. The assignment, its
+    event and the recording of the backends are one step: a first start
+    that fails or is stopped part-way keeps none of it, and the next start
+    does it again. When the default backend
     is not of kind `systemd`, the start is refused instead: choose the
     backend with `openseat-hub backend assign <name>` while the Hub is
     stopped, then start it (see [cli.md](./cli.md)). The store's tests
@@ -347,6 +350,25 @@ What happens, and what the test checks:
         record one: their instances and runs are left alone, their
         unused environments are kept, and deleting such a space is
         refused with `instance.lost` until then.
+*   **Integrations after the probe (stage 4).** An installation without
+    `[[backends]]` keeps its integrations, its owners' tokens and its
+    secrets, with one exception. Stage 4 withholds external tokens and
+    refuses new secrets, integrations and connections while a backend is
+    *unprotected*: its probe finds `distinct_identity` missing or partial,
+    or `fs_isolation` missing, for instances or for builds. This follows
+    what the probe finds, not `isolation.require`. So a Hub whose
+    `require` leaves out `distinct_identity` or `fs_isolation`, on a host
+    where the probe finds one of them so, loses its integrations at the
+    upgrade: the owner's token is refused with
+    `safeguards.backend_unprotected` from the first probe on. A host where
+    `fs_isolation` is only partial and `distinct_identity` is present
+    keeps them. Run `openseat-hub check` with the new program before the
+    upgrade: its `safeguards:` section names each backend that would be
+    unprotected. Until the probe has run (the helper is not running yet)
+    nothing is withheld, and the Hub starts in every case. Deleting
+    secrets, integrations and connections stays allowed. A test of the
+    upgrade shows both cases on a database of migration 16
+    (`an_upgrade_keeps_integrations_unless_the_probe_finds_identity_shared`).
 *   **The helper's protocol.** The Hub of stage 2b, milestone 3, speaks
     version 2 of the helper's protocol, which names each unit's Hub socket
     directory. The new helper answers a request of version 1 in version 1,

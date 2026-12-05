@@ -1,0 +1,590 @@
+//! `shim exec` and `shim relay`: the shim as the first process of a
+//! container (C82, C94, C95).
+//!
+//! ```text
+//! shim exec --env <dir>/env --log <file> [--deadline <secs>] [--exit <dir>/exit] -- <command...>
+//! shim relay --socket <proxy socket> --port <port> --log <file> [--env <dir>/env]
+//!            [--deadline <secs>] [--exit <dir>/exit] -- <build command...>
+//! ```
+//!
+//! In this order, before the workload starts:
+//!
+//! 1.  The log file, which the Hub made and mounted (C69, C96), is opened
+//!     with `O_WRONLY | O_APPEND | O_NOFOLLOW` and must be a regular file.
+//!     It becomes the workload's standard output and error, and the
+//!     shim's own messages go there too.
+//! 2.  `oom_kill` of the container's cgroup is read from `memory.events`
+//!     (OOM1).
+//! 3.  The environment file is read and removed (S8-7). Its variables go
+//!     to the workload's environment only, beside `PATH` and `LANG` as the
+//!     container was given them (C93) when the file does not set them;
+//!     nothing else of the shim's environment is passed on.
+//! 4.  The mask becomes 0007 (C95).
+//! 5.  For `relay`: the relay listens on `127.0.0.1:<port>` (C8).
+//! 6.  The command starts in a process group of its own, with standard
+//!     input from `/dev/null`.
+//!
+//! Before all of these, as the first thing the program does, it closes
+//! every descriptor above 2 it inherited and blocks the signals it passes
+//! on (see `signals`). The command gets standard input, output and error
+//! and nothing else, and starts with no signal blocked.
+//!
+//! Then the shim waits, reaping every child that ends: as the first
+//! process of a container every orphan of it is its child; run anywhere
+//! else, it makes itself the reaper of its descendants. `TERM`, `INT`,
+//! `HUP`, `QUIT`, `USR1` and `USR2` sent to the shim are passed on to the
+//! workload's process group, each as it comes. At the deadline it sends
+//! `TERM` to the group and, [`GRACE`] later, `KILL`. When the workload's
+//! first process has ended, the rest of its group is killed and, as the
+//! first process, every other process of the container; all of them are
+//! reaped. Then `oom_kill` is read again, the
+//! exit record is written (C94), and the shim exits with the workload's
+//! status: its exit status, or 128 plus the signal that ended it. A
+//! command that cannot be run ends the shim with 127 (not found) or 126.
+//!
+use crate::signals::{self, Group};
+use nix::sys::wait::{Id, WaitPidFlag, WaitStatus};
+use openseat_shim::exit::ExitRecord;
+use openseat_shim::{envfile, relay};
+use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, WaitOptions};
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// How long the workload has between `TERM` and `KILL` at its deadline.
+pub const GRACE: Duration = Duration::from_secs(5);
+
+/// The mask the workload starts with (C95).
+pub const WORKLOAD_MASK: u32 = 0o007;
+
+/// The longest deadline: ten years.
+const MAX_DEADLINE: u64 = 10 * 365 * 24 * 3600;
+
+/// What `exec` or `relay` was asked to do.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    pub env: Option<PathBuf>,
+    pub log: PathBuf,
+    pub deadline: Option<Duration>,
+    pub exit: Option<PathBuf>,
+    /// For `relay`: the proxy's socket and the port to listen on.
+    pub relay: Option<(PathBuf, u16)>,
+    pub command: Vec<OsString>,
+}
+
+/// Reads the options of `exec` (`relay == false`) or `relay`.
+pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
+    let mode = if relaying { "relay" } else { "exec" };
+    let usage = if relaying {
+        "`relay` takes --socket <path> --port <port> --log <file> [--env <file>] \
+         [--deadline <secs>] [--exit <file>] -- <command>"
+    } else {
+        "`exec` takes --env <file> --log <file> [--deadline <secs>] [--exit <file>] -- <command>"
+    };
+    let Some(dashes) = args.iter().position(|a| a == "--") else {
+        return Err(usage.to_owned());
+    };
+    let (flags, command) = (
+        args.get(..dashes).unwrap_or(&[]),
+        args.get(dashes + 1..).unwrap_or(&[]),
+    );
+    if command.is_empty() {
+        return Err(usage.to_owned());
+    }
+    let mut found: Vec<(&str, &OsString)> = Vec::new();
+    let mut it = flags.iter();
+    while let Some(flag) = it.next() {
+        let name = match flag.to_str() {
+            Some(name @ ("--env" | "--log" | "--deadline" | "--exit")) => name,
+            Some(name @ ("--socket" | "--port")) if relaying => name,
+            _ => {
+                return Err(format!(
+                    "`{mode}` does not take `{}`; {usage}",
+                    flag.to_string_lossy()
+                ));
+            }
+        };
+        let Some(value) = it.next() else {
+            return Err(format!("`{name}` needs a value; {usage}"));
+        };
+        if found.iter().any(|(seen, _)| *seen == name) {
+            return Err(format!("`{name}` is given twice"));
+        }
+        found.push((name, value));
+    }
+    let get = |name: &str| {
+        found
+            .iter()
+            .find(|(seen, _)| *seen == name)
+            .map(|(_, v)| *v)
+    };
+    let path = |name: &str| -> Result<Option<PathBuf>, String> {
+        match get(name) {
+            None => Ok(None),
+            Some(v) if Path::new(v).is_absolute() => Ok(Some(PathBuf::from(v))),
+            Some(_) => Err(format!("`{name}` is not an absolute path")),
+        }
+    };
+    let env = path("--env")?;
+    if env.is_none() && !relaying {
+        return Err(format!("`--env` is missing; {usage}"));
+    }
+    let Some(log) = path("--log")? else {
+        return Err(format!("`--log` is missing; {usage}"));
+    };
+    let deadline = match get("--deadline") {
+        None => None,
+        Some(v) => Some(
+            v.to_str()
+                .and_then(|t| t.parse::<u64>().ok())
+                .filter(|s| (1..=MAX_DEADLINE).contains(s))
+                .map(Duration::from_secs)
+                .ok_or("`--deadline` is not a number of seconds from 1 to ten years")?,
+        ),
+    };
+    let relay = if relaying {
+        let Some(socket) = path("--socket")? else {
+            return Err(format!("`--socket` is missing; {usage}"));
+        };
+        let port = get("--port")
+            .and_then(|v| v.to_str())
+            .and_then(|t| t.parse::<u16>().ok())
+            .filter(|p| *p >= 1024)
+            .ok_or("`--port` is not an unprivileged port")?;
+        Some((socket, port))
+    } else {
+        None
+    };
+    Ok(Options {
+        env,
+        log,
+        deadline,
+        exit: path("--exit")?,
+        relay,
+        command: command.to_vec(),
+    })
+}
+
+/// The directory and the name of a path given to the shim.
+fn split(path: &Path) -> Option<(&Path, &OsStr)> {
+    Some((path.parent()?, path.file_name()?))
+}
+
+fn open_dir(path: &Path) -> rustix::io::Result<OwnedFd> {
+    rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// The shim's messages: into the log when it is open, and to standard
+/// error.
+struct Say {
+    log: Option<File>,
+}
+
+impl Say {
+    fn line(&mut self, message: &str) {
+        eprintln!("openseat-shim: {message}");
+        if let Some(log) = &mut self.log {
+            let _ = writeln!(log, "openseat-shim: {message}");
+        }
+    }
+}
+
+/// Opens the log file the Hub made: for appending, without following a
+/// link, and only a regular file. It is never created here.
+fn open_log(path: &Path) -> Result<File, String> {
+    let flags = OFlags::WRONLY
+        | OFlags::APPEND
+        | OFlags::NOFOLLOW
+        | OFlags::NOCTTY
+        | OFlags::NONBLOCK
+        | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(path, flags, Mode::empty())
+        .map_err(|e| format!("cannot open the log file {}: {e}", path.display()))?;
+    let stat = rustix::fs::fstat(&fd).map_err(|e| format!("cannot look at the log file: {e}"))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+        return Err(format!(
+            "the log file {} is not a regular file",
+            path.display()
+        ));
+    }
+    Ok(File::from(fd))
+}
+
+/// `oom_kill` of this process's cgroup, from `memory.events`; `None`
+/// where it cannot be read (no cgroup v2, no memory controller).
+pub fn oom_kills() -> Option<u64> {
+    let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    // cgroup v2: the one line `0::<path>`.
+    let path = cgroups.lines().find_map(|line| line.strip_prefix("0::"))?;
+    if !path.starts_with('/') || path.split('/').any(|part| part == "..") {
+        return None;
+    }
+    let file = format!("/sys/fs/cgroup{}/memory.events", path.trim_end_matches('/'));
+    let events = std::fs::read_to_string(file).ok()?;
+    events
+        .lines()
+        .find_map(|line| line.strip_prefix("oom_kill "))
+        .and_then(|n| n.trim().parse().ok())
+}
+
+/// Every process of this pid namespace but this one, from `/proc`.
+fn others() -> Vec<Pid> {
+    let me = rustix::process::getpid();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+        .filter_map(Pid::from_raw)
+        .filter(|pid| *pid != me)
+        .collect()
+}
+
+/// Reaps every child that has ended, without waiting. Returns whether
+/// any child is left.
+fn reap_ended() -> bool {
+    loop {
+        match rustix::process::wait(WaitOptions::NOHANG) {
+            Ok(Some(_)) => {}
+            Ok(None) => return true,
+            Err(Errno::INTR) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Ends what is left of the workload once its first process has been
+/// reaped (its group was killed before): as the first process of a
+/// container every other process; reaps them all.
+fn end_the_rest(init: bool) {
+    for _ in 0..500 {
+        if init {
+            for pid in others() {
+                let _ = rustix::process::kill_process(pid, Signal::KILL);
+            }
+        }
+        if !reap_ended() && (!init || others().is_empty()) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Reaps every child until the workload's first process has ended, and
+/// returns how it ended. When it has ended, and before it is reaped (its
+/// id, and so its group's, is not given to another process while it is a
+/// zombie), no signal is passed on any more and the rest of its group is
+/// killed.
+fn wait_for(leader: Pid, group: &Group) -> Option<rustix::process::WaitStatus> {
+    let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT;
+    loop {
+        let pid = match nix::sys::wait::waitid(Id::All, flags) {
+            Ok(
+                WaitStatus::Exited(pid, _)
+                | WaitStatus::Signaled(pid, _, _)
+                | WaitStatus::Stopped(pid, _)
+                | WaitStatus::PtraceEvent(pid, _, _)
+                | WaitStatus::PtraceSyscall(pid)
+                | WaitStatus::Continued(pid),
+            ) => pid.as_raw(),
+            Ok(WaitStatus::StillAlive) | Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => return None,
+        };
+        let Some(pid) = Pid::from_raw(pid) else {
+            continue;
+        };
+        if pid == leader {
+            group.clear();
+            let _ = rustix::process::kill_process_group(leader, Signal::KILL);
+        }
+        match rustix::process::waitpid(Some(pid), WaitOptions::empty()) {
+            Ok(Some((_, status))) if pid == leader => return Some(status),
+            Ok(_) | Err(Errno::INTR) => {}
+            Err(_) if pid == leader => return None,
+            Err(_) => {}
+        }
+    }
+}
+
+/// Runs `exec`.
+pub fn exec(args: &[OsString]) -> u8 {
+    match options(args, false) {
+        Ok(options) => run(&options),
+        Err(why) => {
+            eprintln!("openseat-shim: {why}");
+            2
+        }
+    }
+}
+
+/// Runs `relay`: the relay beside the command, which ends as the helper's
+/// relay ends (`openseat_shim::relay::ended_with`).
+pub fn relay(args: &[OsString]) -> u8 {
+    match options(args, true) {
+        Ok(options) => relay::ended_with(run(&options), None),
+        Err(why) => {
+            eprintln!("openseat-shim: {why}");
+            2
+        }
+    }
+}
+
+/// The steps before the command starts. On failure the message, already
+/// said, and the status to end with.
+fn prepare(options: &Options, say: &mut Say) -> Result<(File, Vec<(OsString, OsString)>), u8> {
+    let log = match open_log(&options.log) {
+        Ok(log) => log,
+        Err(why) => {
+            say.line(&why);
+            return Err(126);
+        }
+    };
+    say.log = log.try_clone().ok();
+    let mut vars = Vec::new();
+    if let Some(env) = &options.env {
+        let read = split(env)
+            .ok_or_else(|| "the environment file's path has no name".to_owned())
+            .and_then(|(dir, name)| {
+                let dir =
+                    open_dir(dir).map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
+                let name = name
+                    .to_str()
+                    .ok_or("the environment file's name is not text")?;
+                envfile::read_and_remove(dir.as_fd(), name).map_err(|e| e.to_string())
+            });
+        match read {
+            Ok(read) => vars = read,
+            Err(why) => {
+                say.line(&format!("the environment file cannot be used: {why}"));
+                return Err(126);
+            }
+        }
+    }
+    Ok((log, vars))
+}
+
+fn write_record(options: &Options, record: &ExitRecord, say: &mut Say) {
+    let Some(path) = &options.exit else {
+        return;
+    };
+    let written = split(path)
+        .ok_or_else(|| "the exit record's path has no name".to_owned())
+        .and_then(|(dir, name)| {
+            let dir = open_dir(dir).map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
+            let name = name.to_str().ok_or("the exit record's name is not text")?;
+            record.write(dir.as_fd(), name).map_err(|e| e.to_string())
+        });
+    if let Err(why) = written {
+        say.line(&format!("the exit record cannot be written: {why}"));
+    }
+}
+
+/// Runs the workload as given and returns the status to end with.
+pub fn run(options: &Options) -> u8 {
+    let mut say = Say { log: None };
+    let init = rustix::process::getpid().as_raw_nonzero().get() == 1;
+    if !init {
+        // Orphans of the workload become this process's children, so
+        // that it reaps them as the first process of a container would.
+        let _ = rustix::process::set_child_subreaper(Some(rustix::process::getpid()));
+    }
+    let oom_before = oom_kills();
+    let (log, vars) = match prepare(options, &mut say) {
+        Ok(prepared) => prepared,
+        Err(status) => return status,
+    };
+    rustix::process::umask(Mode::from_bits_truncate(WORKLOAD_MASK));
+    if let Some((socket, port)) = &options.relay
+        && let Err(e) = relay::listen(*port, socket.clone())
+    {
+        say.line(&format!("the relay cannot listen on 127.0.0.1:{port}: {e}"));
+        return 126;
+    }
+    let Some((program, rest)) = options.command.split_first() else {
+        return 2;
+    };
+    // Started with no signal blocked (`signals::unblocked`).
+    let mut command = signals::unblocked(program);
+    command.args(rest).env_clear();
+    for kept in ["PATH", "LANG"] {
+        if let Some(value) = std::env::var_os(kept) {
+            command.env(kept, value);
+        }
+    }
+    command.envs(vars);
+    let (Ok(out), Ok(err)) = (log.try_clone(), log.try_clone()) else {
+        say.line("cannot give the log file to the command");
+        return 126;
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::from(err))
+        .process_group(0);
+    drop(log);
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            say.line(&format!("cannot run `{}`: {e}", program.to_string_lossy()));
+            let status = if e.kind() == std::io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            };
+            let record = ExitRecord {
+                status: Some(status),
+                ..ExitRecord::default()
+            };
+            write_record(options, &record, &mut say);
+            return u8::try_from(status).unwrap_or(126);
+        }
+    };
+    let Some(leader) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
+        say.line("the command has no process id");
+        return 126;
+    };
+    let group = Arc::new(Group::default());
+    group.set(leader.as_raw_nonzero().get());
+    // Signals that came before the command started are pending, and are
+    // passed on now.
+    if signals::pass_on(Arc::clone(&group)).is_err() {
+        say.line("cannot pass signals on: the command is ended");
+        group.send(nix::sys::signal::Signal::SIGKILL);
+    }
+    let deadline_hit = Arc::new(AtomicBool::new(false));
+    if let Some(deadline) = options.deadline {
+        let hit = Arc::clone(&deadline_hit);
+        let to = Arc::clone(&group);
+        let started = std::thread::Builder::new()
+            .name("deadline".to_owned())
+            .spawn(move || {
+                std::thread::sleep(deadline);
+                hit.store(true, Ordering::SeqCst);
+                to.send(nix::sys::signal::Signal::SIGTERM);
+                std::thread::sleep(GRACE);
+                to.send(nix::sys::signal::Signal::SIGKILL);
+            });
+        if started.is_err() {
+            say.line("cannot keep the deadline: the command is ended");
+            group.send(nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+    let ended = wait_for(leader, &group);
+    end_the_rest(init);
+    let oom_after = oom_kills();
+    let mut record = ExitRecord {
+        deadline: deadline_hit.load(Ordering::SeqCst),
+        oom_kills: match (oom_before, oom_after) {
+            (Some(before), Some(after)) => after.saturating_sub(before),
+            _ => 0,
+        },
+        ..ExitRecord::default()
+    };
+    let status = match ended {
+        Some(status) => {
+            record.status = status.exit_status();
+            record.signal = status.terminating_signal();
+            match (record.status, record.signal) {
+                (Some(code), _) => u8::try_from(code).unwrap_or(1),
+                (None, Some(signal)) => u8::try_from(128 + signal).unwrap_or(255),
+                (None, None) => 1,
+            }
+        }
+        None => {
+            say.line("the command's end was not seen");
+            1
+        }
+    };
+    if record.deadline {
+        say.line("the command was ended at its deadline");
+    }
+    write_record(options, &record, &mut say);
+    status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn exec_takes_its_files_a_deadline_and_a_command() {
+        let read = options(
+            &args(&[
+                "--env",
+                "/r/env",
+                "--log",
+                "/l",
+                "--deadline",
+                "60",
+                "--exit",
+                "/r/exit",
+                "--",
+                "app",
+                "--",
+                "x",
+            ]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(read.env.as_deref(), Some(Path::new("/r/env")));
+        assert_eq!(read.log, Path::new("/l"));
+        assert_eq!(read.deadline, Some(Duration::from_secs(60)));
+        assert_eq!(read.exit.as_deref(), Some(Path::new("/r/exit")));
+        assert_eq!(read.command, args(&["app", "--", "x"]));
+        assert_eq!(read.relay, None);
+        for bad in [
+            &["--log", "/l", "--", "app"][..],
+            &["--env", "/e", "--", "app"],
+            &["--env", "/e", "--log", "/l", "--"],
+            &["--env", "/e", "--log", "/l", "app"],
+            &["--env", "e", "--log", "/l", "--", "app"],
+            &["--env", "/e", "--log", "/l", "--deadline", "0", "--", "app"],
+            &["--env", "/e", "--log", "/l", "--deadline", "x", "--", "app"],
+            &["--env", "/e", "--env", "/e", "--log", "/l", "--", "app"],
+            &["--env", "/e", "--log", "/l", "--socket", "/s", "--", "app"],
+            &["--env", "/e", "--log", "--", "app"],
+            &["--env", "/e", "--log", "/l", "--bogus", "1", "--", "app"],
+            &[],
+        ] {
+            assert!(options(&args(bad), false).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn relay_takes_its_socket_and_port() {
+        let read = options(
+            &args(&[
+                "--socket", "/b/p", "--port", "3128", "--log", "/l", "--", "uv", "sync",
+            ]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(read.relay, Some((PathBuf::from("/b/p"), 3128)));
+        assert_eq!(read.env, None);
+        for bad in [
+            &["--port", "3128", "--log", "/l", "--", "uv"][..],
+            &["--socket", "/s", "--log", "/l", "--", "uv"],
+            &["--socket", "/s", "--port", "80", "--log", "/l", "--", "uv"],
+            &["--socket", "s", "--port", "3128", "--log", "/l", "--", "uv"],
+        ] {
+            assert!(options(&args(bad), true).is_err(), "{bad:?}");
+        }
+    }
+}

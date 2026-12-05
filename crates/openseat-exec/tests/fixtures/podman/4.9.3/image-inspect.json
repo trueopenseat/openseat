@@ -1,0 +1,94 @@
+{
+  "source": "recorded",
+  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
+  "call": "image_inspect",
+  "args": {
+    "name": "docker.io/library/alpine:3.20"
+  },
+  "request": {
+    "method": "GET",
+    "target": "/v4.0.0/libpod/images/docker.io%2Flibrary%2Falpine%3A3.20/json",
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Api-Version": "1.41",
+      "Content-Type": "application/json",
+      "Libpod-Api-Version": "4.9.3",
+      "Server": "Libpod/4.9.3 (linux)",
+      "X-Reference-Id": "0xc000532540",
+      "Transfer-Encoding": "chunked"
+    },
+    "body": {
+      "Id": "bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731",
+      "Digest": "sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc",
+      "RepoTags": [
+        "docker.io/library/alpine:3.20"
+      ],
+      "RepoDigests": [
+        "docker.io/library/alpine@sha256:c64c687cbea9300178b30c95835354e34c4e4febc4badfe27102879de0483b5e",
+        "docker.io/library/alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
+      ],
+      "Parent": "",
+      "Comment": "buildkit.dockerfile.v0",
+      "Created": "2026-04-16T23:53:26.803599608Z",
+      "Config": {
+        "Env": [
+          "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        ],
+        "Cmd": [
+          "/bin/sh"
+        ],
+        "WorkingDir": "/"
+      },
+      "Version": "",
+      "Author": "",
+      "Architecture": "amd64",
+      "Os": "linux",
+      "Size": 8104044,
+      "VirtualSize": 8104044,
+      "GraphDriver": {
+        "Name": "overlay",
+        "Data": {
+          "UpperDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/08bc4e534116aa76b16015484b82eac51f9a593416feae9296c8a2d4bb7aa4a2/diff",
+          "WorkDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/08bc4e534116aa76b16015484b82eac51f9a593416feae9296c8a2d4bb7aa4a2/work"
+        }
+      },
+      "RootFS": {
+        "Type": "layers",
+        "Layers": [
+          "sha256:08bc4e534116aa76b16015484b82eac51f9a593416feae9296c8a2d4bb7aa4a2"
+        ]
+      },
+      "Labels": null,
+      "Annotations": {
+        "com.docker.official-images.bashbrew.arch": "amd64",
+        "org.opencontainers.image.base.name": "scratch",
+        "org.opencontainers.image.created": "2026-04-16T23:53:23Z",
+        "org.opencontainers.image.revision": "0db70ae354ee747109ce0b9a0cfbcd3c907bc822",
+        "org.opencontainers.image.source": "https://github.com/alpinelinux/docker-alpine.git#0db70ae354ee747109ce0b9a0cfbcd3c907bc822:x86_64",
+        "org.opencontainers.image.url": "https://hub.docker.com/_/alpine",
+        "org.opencontainers.image.version": "3.20.10"
+      },
+      "ManifestType": "application/vnd.oci.image.manifest.v1+json",
+      "User": "",
+      "History": [
+        {
+          "created": "2026-04-16T23:53:26.803599608Z",
+          "created_by": "ADD alpine-minirootfs-3.20.10-x86_64.tar.gz / # buildkit",
+          "comment": "buildkit.dockerfile.v0"
+        },
+        {
+          "created": "2026-04-16T23:53:26.803599608Z",
+          "created_by": "CMD [\"/bin/sh\"]",
+          "comment": "buildkit.dockerfile.v0",
+          "empty_layer": true
+        }
+      ],
+      "NamesHistory": [
+        "docker.io/library/alpine:3.20"
+      ]
+    }
+  }
+}

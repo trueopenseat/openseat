@@ -2464,3 +2464,46 @@ async fn a_script_on_a_backend_without_a_required_protection_fails_in_restore() 
         hub.fake.calls()
     );
 }
+
+/// [4.1-B] F11 residue: a run found going at a start on a backend that is
+/// stopped (the Hub was down at the stop, or the stop's cancel failed) is
+/// stopped and ended as cancelled, as the stop would have ended it, and as
+/// the instances of that backend are stopped at adoption (C59).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_found_going_on_a_stopped_backend_at_a_start_is_stopped() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    hub.store
+        .sync_backends(
+            &[(common::DEFAULT.to_owned(), "process".to_owned())],
+            hub.now(),
+        )
+        .await
+        .unwrap();
+
+    // The backend is stopped while no Hub runs.
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    host.store
+        .set_backend_state(common::DEFAULT, BackendState::Stopped, None, 0)
+        .await
+        .unwrap();
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    let report = hub.deployer.resume_runs().await.unwrap();
+    assert_eq!(report.stopped, vec![going.id]);
+    hub.deployer.start_runner();
+    hub.until("the run to be stopped", || async {
+        hub.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::StopRun { run } if *run == going.id))
+    })
+    .await;
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Cancelled, "{run:?}");
+}

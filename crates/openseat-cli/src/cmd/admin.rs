@@ -796,11 +796,44 @@ fn status(ctx: &Ctx) -> Result<()> {
                 .map_or_else(|| "unchecked".to_owned(), |m| m.to_string()),
         );
         println!("content:  {}", word(&s.content_mode));
+        print_status_backends(&s.backends);
         for warning in &s.warnings {
             println!("warning:  {}", output::clean(warning));
         }
     });
     Ok(())
+}
+
+/// Each backend of `admin status` (stage 4): its state, whether it is for
+/// testing only or unprotected, its standing warning, and when its
+/// protections were last established.
+fn print_status_backends(backends: &[BackendInfo]) {
+    for b in backends {
+        let mut marks = Vec::new();
+        if b.default {
+            marks.push("default".to_owned());
+        }
+        marks.push(word(&b.state));
+        if b.testing_only {
+            marks.push("TESTING ONLY".to_owned());
+        }
+        if b.unprotected {
+            marks.push("UNPROTECTED".to_owned());
+        }
+        println!(
+            "backends: {} ({}), {}; {} spaces, {} instances; protections established {}",
+            output::clean(&b.name),
+            output::clean(&b.kind),
+            marks.join(", "),
+            b.spaces,
+            b.instances,
+            b.established_at
+                .map_or_else(|| "not yet".to_owned(), |at| at.to_string()),
+        );
+        if let Some(warning) = &b.warning {
+            println!("  {}", output::clean(warning));
+        }
+    }
 }
 
 /// The line of one space of a rebuild.
@@ -1017,6 +1050,12 @@ fn print_backends(list: &[BackendInfo]) {
     for b in list {
         if b.testing_only {
             println!("{}: for testing only.", output::clean(&b.name));
+        }
+        if b.unprotected {
+            println!(
+                "{}: UNPROTECTED; `openseat-hub check` says what it lacks.",
+                output::clean(&b.name)
+            );
         }
         if let Some(warning) = &b.warning {
             println!("{}: {}", output::clean(&b.name), output::clean(warning));

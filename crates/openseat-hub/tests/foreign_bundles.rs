@@ -230,7 +230,7 @@ impl World {
              [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
              [limits]\nbundle_size = \"64KiB\"\n\
              [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
-             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
+             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n[safeguards]\nallow_unprotected = true\n",
             dir.path().display()
         );
         let config = HubConfig::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));

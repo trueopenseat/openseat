@@ -539,11 +539,10 @@ impl<S: Store + 'static> Deployer<S> {
                 .iter()
                 .any(|v| v.backend.is_none())
         {
-            return Err(openseat_exec::error::Error::Unassigned(format!(
-                "the space `{}`, deployed before backends were recorded,",
+            return Err(unassigned_refusal(&format!(
+                "the space `{}` was deployed before backends were recorded",
                 space.name
-            ))
-            .into());
+            )));
         }
         let mut private_keys = Vec::new();
         for state in [
@@ -556,11 +555,11 @@ impl<S: Store + 'static> Deployer<S> {
                 if environment.private_space_id == Some(space_id) {
                     inner.backends.configured(environment.backend.as_deref())?;
                     if environment.backend.is_none() {
-                        return Err(openseat_exec::error::Error::Unassigned(format!(
-                            "the private environment `{}` of the space `{}`",
+                        return Err(unassigned_refusal(&format!(
+                            "the private environment `{}` of the space `{}` was made before \
+                             backends were recorded",
                             environment.key, space.name
-                        ))
-                        .into());
+                        )));
                     }
                     private_keys.push((environment.key, environment.backend));
                 }
@@ -658,4 +657,18 @@ impl<S: Store + 'static> Deployer<S> {
         );
         Ok(())
     }
+}
+
+/// The refusal to delete what has no backend recorded: `503`
+/// `backend.missing`, as for a space whose backend is not configured, with
+/// the way out: the upgrade's assignment.
+fn unassigned_refusal(what: &str) -> openseat_types::Error {
+    openseat_types::Error::new(
+        openseat_types::ErrorCode::BackendMissing,
+        format!(
+            "{what}, and is on no backend yet, so its data cannot be found to be removed. Stop \
+             the Hub, give the rows of before the upgrade their backend with `openseat-hub \
+             backend assign <name>`, start the Hub, and delete it again"
+        ),
+    )
 }

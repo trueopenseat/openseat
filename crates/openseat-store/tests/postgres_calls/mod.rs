@@ -4,9 +4,9 @@
 
 use openseat_store::conformance::{self as fx, backends, integrations, mail, runs};
 use openseat_store::model::{
-    AccessRule, Approved, ChangeKind, DeploymentSource, EndWrites, Firing, ForeignBundle,
-    MailCount, Principal, ProtectionCheck, RebuildSpaceRow, SecretChange, Source, Space, SpaceRole,
-    StrayUnit, User,
+    AccessRule, Approved, BackendsAtStart, ChangeKind, DeploymentSource, EndWrites, Firing,
+    ForeignBundle, MailCount, Principal, ProtectionCheck, RebuildSpaceRow, SecretChange, Source,
+    Space, SpaceRole, StrayUnit, User,
 };
 use openseat_store::postgres::PgStore;
 use openseat_store::repo::{
@@ -483,6 +483,26 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                     .unwrap(),
             );
         }
+        "record_backends_at_start" => {
+            let configured = backends::configured(&[("local", "process")]);
+            ignore(
+                store
+                    .record_backends_at_start(BackendsAtStart {
+                        configured: &configured,
+                        default: "local",
+                        default_takes_spaces: true,
+                        now: NOW,
+                    })
+                    .await
+                    .unwrap(),
+            );
+        }
+        "assign_before_first_start" => ignore(
+            store
+                .assign_before_first_start("local", None, NOW)
+                .await
+                .unwrap(),
+        ),
         "assign_unassigned" => ignore(store.assign_unassigned("local", NOW).await.unwrap()),
         "record_space_backend" => ignore(store.record_space_backend(sp.id, "local").await.unwrap()),
         "set_space_backend" => {

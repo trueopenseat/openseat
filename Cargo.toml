@@ -18,6 +18,7 @@ openseat-telemetry = { path = "crates/openseat-telemetry" }
 openseat-content = { path = "crates/openseat-content" }
 openseat-exec = { path = "crates/openseat-exec" }
 openseat-helper = { path = "crates/openseat-helper" }
+openseat-shim = { path = "crates/openseat-shim" }
 openseat-dispatch = { path = "crates/openseat-dispatch" }
 openseat-auth = { path = "crates/openseat-auth" }
 openseat-proxy = { path = "crates/openseat-proxy" }
@@ -101,7 +102,20 @@ rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"]
 # development files (`libpam0g-dev`, `pam-devel` on Rocky). Only
 # `openseat-pam` may depend on it (xtask).
 nonstick = { version = "=0.1.2", default-features = false, features = ["link"] }
-nix = { version = "0.32", default-features = false, features = ["user"] }
+# No features here: each crate names its own, so that one crate's
+# features do not reach another (openseat-pam: `user`; the shim: `signal`).
+nix = { version = "0.32", default-features = false }
+
+# The shim (`openseat-shim`'s binary `shim`, stage 4, C82): small, and
+# built static for musl by scripts/build-release.sh. It is the first
+# process of a container, so a panic ends the container at once rather
+# than leaving a process that no longer reaps; its code is written not to
+# panic.
+[profile.shim]
+inherits = "release"
+panic = "abort"
+lto = true
+opt-level = "s"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

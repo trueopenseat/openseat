@@ -16,6 +16,10 @@
 #   2. Each release file that is there has a signature by the key.
 #   3. Each has the SHA-256 that SHA256SUMS lists, and a <file>.sha256
 #      beside it says the same.
+#   4. In the package, the shim (/usr/lib/openseat/shim) is static: an ELF
+#      file with no program interpreter. On a machine of the package's
+#      architecture, `shim selftest` runs. This needs dpkg-deb and od; where
+#      dpkg-deb is missing it is said and skipped.
 # A file that SHA256SUMS lists and that is not there is named and skipped;
 # at least one must be there. A file SHA256SUMS does not list is not
 # checked and is not named.
@@ -44,7 +48,7 @@ while [ $# -gt 0 ]; do
         shift
         ;;
     -h | --help)
-        sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     -*) die "unknown option '$1'; see --help" ;;
@@ -72,6 +76,48 @@ else
     cp "$key" "$keyring"
 fi
 [ -s "$keyring" ] || die "$key holds no key"
+
+# no_interpreter FILE: FILE is a 64-bit little-endian ELF file with no
+# program header of type PT_INTERP (3), so the kernel loads it without a
+# dynamic loader. Read with od alone.
+no_interpreter() {
+    local file=$1 magic phoff phentsize phnum i type
+    magic=$(od -An -tx1 -N6 "$file" | tr -d ' \n')
+    [ "$magic" = "7f454c460201" ] || return 1
+    phoff=$(od -An -tu8 --endian=little -j32 -N8 "$file" | tr -d ' ')
+    phentsize=$(od -An -tu2 --endian=little -j54 -N2 "$file" | tr -d ' ')
+    phnum=$(od -An -tu2 --endian=little -j56 -N2 "$file" | tr -d ' ')
+    [ -n "$phoff" ] && [ -n "$phentsize" ] && [ -n "$phnum" ] || return 1
+    for ((i = 0; i < phnum; i++)); do
+        type=$(od -An -tu4 --endian=little -j$((phoff + i * phentsize)) -N4 "$file" | tr -d ' ')
+        [ "$type" != 3 ] || return 1
+    done
+}
+
+# check_shim PACKAGE: the shim in the package is static and, on a machine
+# of the package's architecture, `shim selftest` runs.
+check_shim() {
+    local package=$1 arch
+    if ! command -v dpkg-deb >/dev/null; then
+        echo "$package: the shim is not checked: dpkg-deb is not on this machine"
+        return
+    fi
+    rm -rf "$scratch/deb"
+    mkdir -p "$scratch/deb"
+    dpkg-deb --fsys-tarfile "$package" </dev/null | tar -x -C "$scratch/deb" ./usr/lib/openseat/shim 2>/dev/null ||
+        die "$package has no /usr/lib/openseat/shim"
+    no_interpreter "$scratch/deb/usr/lib/openseat/shim" ||
+        die "the shim in $package is not a static 64-bit program: it has a program interpreter, or is no ELF file"
+    arch=$(dpkg-deb -f "$package" Architecture)
+    case "$arch:$(uname -m)" in
+    amd64:x86_64 | arm64:aarch64)
+        "$scratch/deb/usr/lib/openseat/shim" selftest </dev/null >/dev/null ||
+            die "the shim in $package does not run: \`shim selftest\` failed"
+        echo "$package: the shim is static and runs"
+        ;;
+    *) echo "$package: the shim is static; it was not run (the package is for $arch)" ;;
+    esac
+}
 
 fingerprint=
 # signed_by_key FILE: FILE.asc is a good signature of FILE by the key.
@@ -109,6 +155,7 @@ while read -r sum name; do
         [ "$beside" = "$sum" ] || die "$name.sha256 does not say what the signed SHA256SUMS says; it was changed"
     fi
     echo "$name: signed by the key, checksum as listed"
+    case "$name" in *.deb) check_shim "$name" ;; esac
     checked=$((checked + 1))
 done <SHA256SUMS
 [ "$checked" -gt 0 ] || die "none of the files SHA256SUMS lists is in $dir"

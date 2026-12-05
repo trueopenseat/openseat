@@ -1,0 +1,66 @@
+{
+  "source": "recorded",
+  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
+  "call": "version",
+  "args": {},
+  "request": {
+    "method": "GET",
+    "target": "/v4.0.0/libpod/version",
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Api-Version": "1.41",
+      "Content-Type": "application/json",
+      "Libpod-Api-Version": "4.9.3",
+      "Server": "Libpod/4.9.3 (linux)",
+      "X-Reference-Id": "0xc000076638"
+    },
+    "body": {
+      "Platform": {
+        "Name": "linux/amd64/ubuntu-24.04"
+      },
+      "Components": [
+        {
+          "Name": "Podman Engine",
+          "Version": "4.9.3",
+          "Details": {
+            "APIVersion": "4.9.3",
+            "Arch": "amd64",
+            "BuildTime": "1970-01-01T00:00:00Z",
+            "Experimental": "false",
+            "GitCommit": "",
+            "GoVersion": "go1.22.2",
+            "KernelVersion": "7.0.0-1018-aws",
+            "MinAPIVersion": "4.0.0",
+            "Os": "linux"
+          }
+        },
+        {
+          "Name": "Conmon",
+          "Version": "conmon version 2.1.10, commit: unknown",
+          "Details": {
+            "Package": "conmon_2.1.10+ds1-1build2_amd64"
+          }
+        },
+        {
+          "Name": "OCI Runtime (crun)",
+          "Version": "crun version 1.14.1\ncommit: de537a7965bfbe9992e2cfae0baeb56a08128171\nrundir: /run/user/997/crun\nspec: 1.0.0\n+SYSTEMD +SELINUX +APPARMOR +CAP +SECCOMP +EBPF +WASM:wasmedge +YAJL",
+          "Details": {
+            "Package": "crun_1.14.1-1_amd64"
+          }
+        }
+      ],
+      "Version": "4.9.3",
+      "ApiVersion": "1.41",
+      "MinAPIVersion": "1.24",
+      "GitCommit": "",
+      "GoVersion": "go1.22.2",
+      "Os": "linux",
+      "Arch": "amd64",
+      "KernelVersion": "7.0.0-1018-aws",
+      "BuildTime": "1970-01-01T00:00:00Z"
+    }
+  }
+}

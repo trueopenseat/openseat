@@ -15,6 +15,7 @@ use openseat_store::repo::{Store, StoreResult};
 use openseat_types::config::{ProviderConfig, ProviderKind};
 use openseat_types::id::UserId;
 use openseat_types::ports::PortFuture;
+use openseat_types::text;
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::{Map, Value};
 use std::net::IpAddr;
@@ -574,7 +575,7 @@ impl External {
                 )));
             }
         };
-        Ok(ExternalIdentity {
+        let identity = ExternalIdentity {
             provider: config.id.clone(),
             subject,
             display_name: text("name"),
@@ -588,7 +589,36 @@ impl External {
                     || matches!(claims.get("email_verified"), Some(Value::String(t)) if t == "true")),
             groups,
             auth_time,
-        })
+        };
+        if let Some(why) = identity.text_problem() {
+            return Err(self.refused(why));
+        }
+        Ok(identity)
+    }
+}
+
+impl ExternalIdentity {
+    /// Why the values of this identity cannot be taken, or `None` (C39):
+    /// U+0000 in a value the Hub stores or looks up as it comes, the
+    /// subject and the email address, which neither database stores.
+    /// Names what is wrong, never the value.
+    ///
+    /// The other values are not refused. The user name is only a
+    /// suggestion for a new account's name, which is made of letters,
+    /// digits and `._-` and cut to 64 characters. The display name is
+    /// not kept. Groups are only matched against the names of
+    /// `group_map`, so a long one, or one with U+0000, matches none.
+    pub fn text_problem(&self) -> Option<String> {
+        let values = [
+            ("the subject", Some(self.subject.as_str())),
+            ("the email address", self.email.as_deref()),
+        ];
+        for (what, value) in values {
+            if let Some(why) = value.and_then(text::nul_problem) {
+                return Some(format!("{what} {why}"));
+            }
+        }
+        None
     }
 }
 
@@ -629,4 +659,83 @@ pub(crate) fn url_pairs(pairs: &[(&str, &str)]) -> String {
         .map(|(name, value)| format!("{}={}", url_encode(name), url_encode(value)))
         .collect::<Vec<_>>()
         .join("&")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn corp() -> Arc<External> {
+        let config = serde_json::from_value(json!({
+            "id": "corp", "name": "Example Corp", "type": "oidc",
+            "issuer": "https://idp.example.test", "client_id": "hub",
+            "client_secret_file": "/nonexistent",
+        }))
+        .unwrap();
+        External::build(
+            vec![ProviderSetup {
+                config,
+                client_secret: Ok("secret".to_owned()),
+                metadata: None,
+            }],
+            "https://hub.example.test",
+            0,
+        )
+        .pop()
+        .unwrap()
+    }
+
+    fn claims(value: Value) -> Map<String, Value> {
+        let Value::Object(map) = value else {
+            panic!("an object");
+        };
+        map
+    }
+
+    /// Stage 5 (C39): U+0000 in the subject or the email address, which
+    /// are stored, is the provider's sign-in refusal.
+    #[test]
+    fn claims_neither_database_stores_are_the_providers_refusal() {
+        let corp = corp();
+        for claims_of in [
+            json!({ "sub": "s\u{0}1" }),
+            json!({ "sub": "s-1", "email": "a\u{0}@example.org" }),
+        ] {
+            let e = corp
+                .identity_from(&claims(claims_of.clone()), None)
+                .unwrap_err();
+            assert_eq!(e.code, ErrorCode::AuthProviderError, "{claims_of}");
+            assert!(e.message.contains("Example Corp"), "{}", e.message);
+        }
+    }
+
+    /// A value that is not stored as it comes is taken, however long and
+    /// whatever it holds: a long group or one with U+0000 matches no name
+    /// of `group_map`, and the user name gives the account's name as
+    /// before stage 5.
+    #[test]
+    fn long_groups_and_names_that_are_not_stored_are_taken() {
+        let corp = corp();
+        let identity = corp
+            .identity_from(
+                &claims(json!({
+                    "sub": "s-1", "preferred_username": "a".repeat(2000),
+                    "email": "ada@example.org", "name": format!("A\u{0}{}", "x".repeat(2000)),
+                    "groups": ["staff", "g".repeat(2000), "st\u{0}aff"],
+                })),
+                None,
+            )
+            .unwrap();
+        assert_eq!(identity.groups.as_ref().unwrap().len(), 3);
+        assert_eq!(identity.text_problem(), None);
+        assert_eq!(
+            crate::accounts::account_name(identity.username.as_deref().unwrap()),
+            Some("a".repeat(64))
+        );
+        assert_eq!(
+            crate::accounts::account_name("a\u{0}da").as_deref(),
+            Some("a-da")
+        );
+    }
 }

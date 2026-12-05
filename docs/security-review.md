@@ -48,6 +48,42 @@ or to the two programs remains for content of a running testing Hub. The
 Hub's tests run as an unprivileged user, so that the in-process tests pass
 through the same refusal.
 
+**Not read by either reading:** the safeguards of an unprotected backend
+(stage 4, piece 4.1-D, C50 and C67). While a backend of the Hub is
+unprotected (its declarations or its probe establish `distinct_identity`
+missing or partial, or `fs_isolation` missing) and `[safeguards]
+allow_unprotected` is not set, the Hub stores no space secret, no
+integration or client secret and no connection, and releases no external
+token at a Hub socket; deleting stays allowed. The check is
+`App::refuse_unprotected` in `src/safeguards.rs`, decided from each
+backend's declarations at the moment of the request, so a probe that
+finds a protection missing on a running Hub counts at once. It is called
+by `PUT /spaces/{name}/secrets/{secret}` and by the batch `PUT
+/spaces/{name}/secrets` (when it sets anything) before anything is
+sealed; by `POST /integrations` and by `PATCH /integrations/{name}` with
+a client secret, before the secret is sealed; by the account page's
+`connect`, `callback` (before the code is exchanged) and `confirm`
+(before `put_connection`; the waiting tokens are discarded and revoked);
+and at the Hub socket by every token request, right after the space is
+read and before the integration is looked up, again for a service's token
+just before it is fetched, and again in `hand_out` just before a user's
+token leaves the Hub. The places were found by searching every writer of
+the tables `secrets`, `integrations` and `connections` (`set_secret`,
+`change_secrets`, `insert_integration`, `update_integration`,
+`put_connection`, `seal_client_secret`) and every place a token is read
+for release (`access_token`, `service_token`, `TokenAnswer`).
+`rotate_keys` only reseals what is stored, `replace_connection_tokens`
+renews an existing connection, and the Hub's own Git fetches use a token
+without releasing it to content; these are left alone. The rule is the
+Hub's, not the space's, since content on the unprotected backend can
+reach any unit's Hub socket. A space recorded on a backend that the
+configuration does not name is refused as if on an unprotected backend. A
+`process` Hub also refuses to start while the store holds any of them or
+the configuration names a credential file. A reader should look for a
+writer or a release that the search missed, and at whether a pending
+protection (C51, which never makes a backend unprotected) leaves a window
+on a host whose probe cannot run.
+
 **Not read by either reading:** connecting to an instance without
 following links (stage 4, piece 4.3-A, C74). Found while designing the
 `podman` backend, from the code, not from an exploit. Every kind reaches
@@ -241,3 +277,40 @@ container entrypoint or a supervisor that leaks descriptors. The test
 `a_child_of_a_running_hub_inherits_nothing_but_its_three_pipes` leaves
 such descriptors out and names them; it was found on a CI runner that
 leaves pipes open to the programs it starts.
+
+## Not read: the `[database]` table and C39's refusals (stage 5, piece 5.1-C1, 2026-12-05)
+
+**Not read by either reading.** Piece 5.1-C1 adds what a Hub checks before
+it opens the database, and refusals of text at the request boundary. A
+reader should look at these points.
+
+*   **The password file** (`database.password_file`, and the same checks
+    for `database.tls_client_key`). The file is opened, following a
+    symbolic link, and the opened file is checked: a regular file, owned by
+    the Hub's user or root, with no permission for group or others, at
+    most 4096 bytes. One trailing `\n` or `\r\n` is removed. The password
+    is held in a type whose `Debug` shows no character of it, and no
+    message names more than the key and the path. A test writes a known
+    password and reads the output of `serve` and `check` for it.
+*   **`PG*` variables.** A Hub configured for PostgreSQL refuses to start
+    while one of thirteen variables is set, naming it, never its value. A
+    Hub on SQLite ignores them: it never starts the PostgreSQL client.
+*   **The `process` backend.** Content there runs as the Hub's user and
+    can read the password file and the client key, as it can read
+    `hub.db` today. `credential_files` lists both, so the refusals of the
+    testing backend count them.
+*   **Text refused at the boundary (C39).** U+0000 is refused in every
+    JSON body of the API and of the Connect layer, in the project file,
+    in a local sign-in name, and in the subject and the email address a
+    provider sends; names that land in an indexed column are refused over
+    1024 bytes. A provider's groups and user name are not refused: groups
+    are only compared with `group_map`, and the user name is turned into
+    an account name of at most 64 characters, as before.
+    The scan of a JSON body for the escape `\u0000` skips every escape
+    whole, and a test compares it with the parser. What the database
+    already holds is not checked on reading.
+*   **The health addresses** `/.openseat-hub/live` and `/ready` are
+    answered before host routing and before the check of the TLS server
+    name, on any host, without sign-in, with a fixed short text and no
+    log line. They reveal whether the Hub runs and whether its database
+    answered recently, nothing else.

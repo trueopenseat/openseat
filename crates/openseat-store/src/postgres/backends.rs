@@ -1,11 +1,12 @@
 //! `backends`, `protection_checks`, and the backend of spaces, versions
 //! and environments (stage 4).
 
-use super::tx::End;
+use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, parsed, parsed_opt, sql, word};
-use crate::model::{BackendRow, KindClash, Millis, ProtectionCheck};
+use crate::model::{AtStart, BackendRow, BackendsAtStart, KindClash, Millis, ProtectionCheck};
 use crate::repo::{BackendRepo, StoreError, StoreResult};
 use openseat_types::api::backends::BackendState;
+use openseat_types::event::Event;
 use openseat_types::id::{RunId, SpaceId, UserId, VersionId};
 use sqlx::postgres::PgRow;
 use std::collections::BTreeMap;
@@ -62,31 +63,202 @@ impl PgStore {
     }
 }
 
+/// The scope of the advisory guard of the first start (kind K): no row
+/// owns "no backend is recorded yet", so two Hubs that start at once, or
+/// a start and `backend assign`, take this key first, and one of them
+/// makes the assignment.
+pub(crate) const FIRST_START: (&str, &str) = ("backends", "first start");
+
+fn number_from(row: &PgRow) -> StoreResult<i64> {
+    get(row, "n")
+}
+
+/// Records the configured backends the store does not know, `open`, in
+/// the caller's transaction. Returns the names recorded with another
+/// kind; the caller then rolls back.
+async fn sync_in(
+    tx: &mut Tx<'_>,
+    configured: &[(String, String)],
+    now: Millis,
+) -> TxResult<Vec<KindClash>> {
+    let mut clashes = Vec::new();
+    for (name, kind) in configured {
+        tx.execute(sql(ADD_BACKEND).bind(name).bind(kind).bind(now))
+            .await?;
+        let recorded = tx
+            .one(
+                sql("SELECT kind FROM backends WHERE name = $1").bind(name),
+                text_from,
+            )
+            .await?;
+        if recorded != *kind {
+            clashes.push(KindClash {
+                name: name.clone(),
+                recorded,
+                configured: kind.clone(),
+            });
+        }
+    }
+    Ok(clashes)
+}
+
+/// What waits for a backend after the upgrade: (spaces that have a
+/// deployment and no backend, versions and environments with none).
+async fn waiting_in(tx: &mut Tx<'_>) -> TxResult<(u64, u64)> {
+    let spaces = tx
+        .one(
+            sql("SELECT COUNT(*) AS n FROM spaces
+                 WHERE backend IS NULL
+                   AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)"),
+            number_from,
+        )
+        .await?;
+    let others = tx
+        .one(
+            sql(
+                "SELECT (SELECT COUNT(*) FROM versions WHERE backend IS NULL)
+                      + (SELECT COUNT(*) FROM environments WHERE backend IS NULL) AS n",
+            ),
+            number_from,
+        )
+        .await?;
+    Ok((
+        u64::try_from(spaces).unwrap_or(0),
+        u64::try_from(others).unwrap_or(0),
+    ))
+}
+
+/// Whether any backend is recorded.
+async fn any_backend_in(tx: &mut Tx<'_>) -> TxResult<bool> {
+    Ok(tx
+        .optional(sql("SELECT 1 AS n FROM backends LIMIT 1"), |_| Ok(()))
+        .await?
+        .is_some())
+}
+
+/// Gives the rows of before the upgrade to `name`, in the caller's
+/// transaction, as SQLite does. Returns how many spaces it assigned.
+async fn assign_in(tx: &mut Tx<'_>, name: &str) -> TxResult<u64> {
+    let spaces = tx
+        .execute(
+            sql("UPDATE spaces SET backend = $1
+                 WHERE backend IS NULL
+                   AND EXISTS (SELECT 1 FROM deployments
+                               WHERE deployments.space_id = spaces.id)")
+            .bind(name),
+        )
+        .await?;
+    for statement in [
+        "UPDATE versions SET backend = $1 WHERE backend IS NULL",
+        "UPDATE environments SET backend = $1 WHERE backend IS NULL",
+    ] {
+        tx.execute(sql(statement).bind(name)).await?;
+    }
+    // The owner's approval takes the backend the space is now on, so that
+    // nothing differs after the upgrade.
+    tx.execute(
+        sql("UPDATE space_hub SET approved_backend = $1
+             WHERE approved_backend IS NULL
+               AND approved_by IS NOT NULL
+               AND EXISTS (SELECT 1 FROM spaces
+                           WHERE spaces.id = space_hub.space_id
+                             AND spaces.owner_id = space_hub.approved_by
+                             AND spaces.backend = $1)")
+        .bind(name),
+    )
+    .await?;
+    Ok(spaces)
+}
+
+/// Assigns, and stores the event `backend.assigned`, in the caller's
+/// transaction.
+async fn assign_with_event_in(
+    tx: &mut Tx<'_>,
+    name: &str,
+    by: Option<&str>,
+    now: Millis,
+) -> TxResult<u64> {
+    let spaces = assign_in(tx, name).await?;
+    let mut detail = serde_json::json!({ "backend": name, "spaces": spaces });
+    if let Some(by) = by {
+        detail["by"] = serde_json::json!(by);
+    }
+    let event = Event::new("backend.assigned", now).detail(detail);
+    tx.execute(
+        sql(
+            "INSERT INTO events (id, created_at, space_id, actor_id, kind, reason, detail,
+                source_addr)
+             VALUES ($1, $2, NULL, NULL, $3, NULL, $4, NULL)",
+        )
+        .bind(event.id.to_string())
+        .bind(event.created_at)
+        .bind(event.kind.clone())
+        .bind(event.detail.to_string()),
+    )
+    .await?;
+    Ok(spaces)
+}
+
 impl BackendRepo for PgStore {
+    async fn record_backends_at_start(&self, start: BackendsAtStart<'_>) -> StoreResult<AtStart> {
+        with_retry!(self, "record_backends_at_start", |tx| {
+            tx.guard_keys(&[FIRST_START]).await?;
+            // A refusal rolls back: nothing is changed.
+            let state = tx
+                .optional(
+                    sql("SELECT state FROM backends WHERE name = $1").bind(start.default),
+                    text_from,
+                )
+                .await?;
+            if state.as_deref() == Some(BackendState::Closed.as_str()) {
+                return Ok(End::Rollback(AtStart::DefaultClosed));
+            }
+            let mut assigned = None;
+            if !any_backend_in(tx).await? {
+                let (spaces, others) = waiting_in(tx).await?;
+                if spaces > 0 && !start.default_takes_spaces {
+                    return Ok(End::Rollback(AtStart::SpacesWait(spaces)));
+                }
+                if spaces > 0 || others > 0 {
+                    assigned =
+                        Some(assign_with_event_in(tx, start.default, None, start.now).await?);
+                }
+            }
+            let clashes = sync_in(tx, start.configured, start.now).await?;
+            if let Some(clash) = clashes.into_iter().next() {
+                return Ok(End::Rollback(AtStart::Clash(clash)));
+            }
+            Ok(End::Commit(AtStart::Recorded { assigned }))
+        })
+    }
+
+    async fn assign_before_first_start(
+        &self,
+        name: &str,
+        by: Option<&str>,
+        now: Millis,
+    ) -> StoreResult<Option<u64>> {
+        with_retry!(self, "assign_before_first_start", |tx| {
+            tx.guard_keys(&[FIRST_START]).await?;
+            if any_backend_in(tx).await? {
+                return Ok(End::Rollback(None));
+            }
+            let (spaces, others) = waiting_in(tx).await?;
+            if spaces == 0 && others == 0 {
+                return Ok(End::Rollback(Some(0)));
+            }
+            let spaces = assign_with_event_in(tx, name, by, now).await?;
+            Ok(End::Commit(Some(spaces)))
+        })
+    }
+
     async fn sync_backends(
         &self,
         configured: &[(String, String)],
         now: Millis,
     ) -> StoreResult<Vec<KindClash>> {
         with_retry!(self, "sync_backends", |tx| {
-            let mut clashes = Vec::new();
-            for (name, kind) in configured {
-                tx.execute(sql(ADD_BACKEND).bind(name).bind(kind).bind(now))
-                    .await?;
-                let recorded = tx
-                    .one(
-                        sql("SELECT kind FROM backends WHERE name = $1").bind(name),
-                        text_from,
-                    )
-                    .await?;
-                if recorded != *kind {
-                    clashes.push(KindClash {
-                        name: name.clone(),
-                        recorded,
-                        configured: kind.clone(),
-                    });
-                }
-            }
+            let clashes = sync_in(tx, configured, now).await?;
             // A clash changes nothing: the caller refuses to start.
             Ok(if clashes.is_empty() {
                 End::Commit(clashes)

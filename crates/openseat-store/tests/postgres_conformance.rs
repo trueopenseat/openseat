@@ -1137,6 +1137,8 @@ const WRITE_METHODS: &[&str] = &[
     "sync_backends",
     "set_backend_state",
     "assign_unassigned",
+    "record_backends_at_start",
+    "assign_before_first_start",
     "record_space_backend",
     "set_space_backend",
     "record_protections",

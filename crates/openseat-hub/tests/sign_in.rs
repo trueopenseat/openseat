@@ -75,7 +75,7 @@ fn hub_toml(dir: &Path, port: u16, auth: &str) -> String {
          data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
          [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
-         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\
+         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n[safeguards]\nallow_unprotected = true\n\
          {auth}",
         dir.display()
     )
@@ -527,6 +527,29 @@ fn a_user_in_an_allowed_group_gets_an_account_with_the_default_role_and_the_mapp
         world.idp.asked("scope").as_deref(),
         Some("openid profile email")
     );
+}
+
+/// Stage 5 (C39): a group of 2000 bytes is not stored, only matched, so
+/// it does not refuse the sign-in: it matches nothing, and the other
+/// groups are mapped. A claimed name of 2000 bytes gives the account's
+/// name as before: cut to 64 characters.
+#[test]
+fn a_group_of_2000_bytes_matches_nothing_and_a_long_name_is_cut_as_before() {
+    let world = World::start();
+    let long_group = "g".repeat(2000);
+    let long_name = "a".repeat(2000);
+    world.idp.person(Person::new(
+        "sub-long",
+        1002,
+        &long_name,
+        &["data-team", &long_group, "traders-eu"],
+    ));
+    let mut browser = world.browser();
+    let reply = browser.sign_in("corp", "sub-long");
+    assert_eq!(reply.status, 303, "{}", reply.text());
+    let name = "a".repeat(64);
+    assert_eq!(browser.signed_in_as().as_deref(), Some(name.as_str()));
+    assert_eq!(world.groups_of(&name), ["analysts", "traders"]);
 }
 
 #[test]

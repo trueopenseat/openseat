@@ -9,6 +9,7 @@
 
 use super::{Note, SIGNIN_PATH, add_cookie, escape, page_with_targets, redirect, status_of};
 use crate::api::{Ctx, cookie_value, session_cookie};
+use crate::safeguards::Asked;
 use crate::state::App;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -266,6 +267,10 @@ pub async fn connect(
     let Some(p) = signed_in(&app, &ctx, &headers).await else {
         return to_sign_in();
     };
+    // C67: no connection is started that could not be stored.
+    if let Err(e) = app.refuse_unprotected(None, Asked::Connection) {
+        return error_page(&app, &ctx, &e);
+    }
     let i = match integration(&app, &name).await {
         Ok(i) => i,
         Err(e) => return error_page(&app, &ctx, &e),
@@ -318,6 +323,12 @@ pub async fn callback(
         return to_sign_in();
     };
     let clear_flow = app.auth.cookies().clear(CookieKind::Connect, ctx.https);
+    // C67: the code is not exchanged for tokens that could not be stored.
+    if let Err(e) = app.refuse_unprotected(None, Asked::Connection) {
+        let mut response = error_page(&app, &ctx, &e);
+        add_cookie(&mut response, clear_flow);
+        return response;
+    }
     let i = match integration(&app, &name).await {
         Ok(i) => i,
         Err(e) => return error_page(&app, &ctx, &e),
@@ -439,6 +450,23 @@ async fn finish(
         .to_owned();
     let now = app.now();
     let session = session_of(&p);
+    // C67: checked again before the connection is stored. The tokens
+    // waiting for confirmation are discarded and revoked, as a decline
+    // does.
+    let refused = if confirm {
+        app.refuse_unprotected(None, Asked::Connection).err()
+    } else {
+        None
+    };
+    if let Some(e) = refused {
+        let _ = app
+            .integrations
+            .decline(&reference, p.user.id, &session, &i, now)
+            .await;
+        let mut response = error_page(&app, &ctx, &e);
+        add_cookie(&mut response, clear);
+        return response;
+    }
     let result = if confirm {
         app.integrations
             .confirm(&reference, p.user.id, &session, &i, now)

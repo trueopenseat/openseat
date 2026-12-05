@@ -118,8 +118,11 @@ pub async fn status_of(app: &App) -> AdminStatus {
         },
         content_mode: app.config.content.mode,
         warnings: app.warnings(),
-        // Filled from the configured backends in a later part of stage 4.
-        backends: Vec::new(),
+        // What the store cannot say is left at nothing: the status is shown
+        // also while the database is not reachable.
+        backends: super::backends::backend_infos(app)
+            .await
+            .unwrap_or_default(),
     }
 }
 

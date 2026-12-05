@@ -33,6 +33,7 @@ pub mod requirements;
 pub mod schedule;
 pub mod settings;
 pub mod spec;
+pub mod text;
 pub mod units;
 
 pub use error::{Error, ErrorCode, Fault, Result};

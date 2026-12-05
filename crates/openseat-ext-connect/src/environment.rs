@@ -34,6 +34,7 @@ type Wanted = BTreeMap<String, Option<String>>;
 /// variable. The last mention of a name wins. Names are checked as the
 /// Hub checks secret names. Nothing of a value is ever put in an error.
 fn parse(body: &[u8]) -> Result<Wanted, ConnectError> {
+    crate::content::refuse_nul(body)?;
     let Ok(Value::Array(entries)) = serde_json::from_slice::<Value>(body) else {
         return Err(invalid(
             "The body must be a JSON list of {\"name\": …, \"value\": …}.",

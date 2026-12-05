@@ -53,6 +53,72 @@ How the Hub decides its public address:
 | no | `false` | `https://<host>` without a port: a reverse proxy on port 443 is assumed |
 | no | `true` | `http://<host>`, with the port if it is not 80 |
 
+## `[database]`
+
+Where the Hub keeps its records. Without this table the Hub uses one
+SQLite file in `server.data_dir`, as before stage 5, and nothing changes.
+
+**This release reads and checks the table, but cannot use PostgreSQL
+yet.** With `kind = "postgres"` every command that opens the database
+(`serve`, `check`, `init-admin`, `backup`, `rotate-keys`, `backend open`,
+`backend assign`) makes the checks below and then refuses to start, with
+`storage.database_unsupported`. It never falls back to SQLite. `check`
+stops there too: it does not report on the rest of the configuration
+while `kind = "postgres"`. A later part of stage 5 lets the Hub run on
+PostgreSQL; [postgres.md](./postgres.md) says how to prepare a server.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `kind` | `"sqlite"` or `"postgres"` | `"sqlite"` | The database. With `"sqlite"` no other key of the table may be written, so that a half-made move is not ignored. |
+| `host` | text | none, required for PostgreSQL | A host name or address, or the absolute path of the directory of the server's Unix socket. |
+| `port` | number | `5432` | The server's port. |
+| `name` | text | `"openseat"` | The database. |
+| `user` | text | `"openseat_hub"` | The role the Hub signs in as. It owns the schema and is not a superuser. |
+| `schema` | text | `"openseat"` | The schema of the Hub's tables: lower-case letters, digits and `_`. The role's `search_path` must name this schema and nothing else. The Hub never writes it into SQL. |
+| `password_file` | path | unset | The file that holds the role's password. Unset for sign-in by client certificate, or over a socket with `peer`. See below. |
+| `tls` | `"verify-full"`, `"verify-ca"` or `"disable"` | `"verify-full"` | How the connection is protected. `"verify-full"`: the server's certificate must chain to a trusted CA and name `host`. `"verify-ca"`: written for a certificate that does not name the host; the client of this release checks the name all the same, so it behaves as `"verify-full"`. `"disable"`: no TLS, accepted only when `host` is a socket directory. |
+| `tls_ca_file` | path | unset | CA certificates in PEM to trust for the server. They are trusted in addition to the system's CAs, not in their place. |
+| `tls_client_cert` | path | unset | A client certificate in PEM, X.509 version 3. Give it with `tls_client_key`, or neither. |
+| `tls_client_key` | path | unset | The key of `tls_client_cert`. The file is checked as the password file is. |
+| `pool_size` | number | `16` | Connections in all, from 2 to 1000: about three quarters for requests, the rest for background work and readiness; the Hub's lease of the database takes one more. |
+| `connect_timeout` | duration | `"5s"` | How long to wait to connect, and for a free connection. From `"1s"` to `"1h"`, as are the two below. |
+| `statement_timeout` | duration | `"30s"` | Sent to the server at connection. The Hub's own limit on one call is this and 5 seconds. |
+| `lock_timeout` | duration | `"5s"` | Sent to the server at connection: how long a write waits for a lock. |
+
+There is no `password` key: a password written in the table is refused,
+naming the key and not the value. There is no key for a connection
+pooler: poolers in transaction mode are not supported.
+
+**The password file** holds the password and nothing else. One line end
+(`\n` or `\r\n`) at its end is removed; nothing else is changed, so spaces
+are part of the password. The file must belong to the Hub's user or to
+root, and no other user may read or write it: mode `0600` or `0400`. A
+symbolic link is followed, and the file it names is checked, so a secret
+that Kubernetes mounts as a link works. A file that others can read is
+refused at start, naming `database.password_file`. The password is never
+written to a log line, an error, the output of `check` or the API. A new
+password takes a restart.
+
+**No `PG*` variables.** A Hub configured for PostgreSQL refuses to start,
+and every command above refuses to run, while any of `PGHOST`,
+`PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGPASSFILE`, `PGDATABASE`,
+`PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`, `PGAPPNAME` or
+`PGOPTIONS` is set in its environment. The message names the variable,
+never its value. The PostgreSQL client would read these even with every
+setting written here, and `PGOPTIONS` would change the schema the Hub
+uses. `~/.pgpass` is never read. The variables are refused only with
+`kind = "postgres"`: a Hub on SQLite never reads them, and ignores them.
+
+An example, with a password file:
+
+```toml
+[database]
+kind = "postgres"
+host = "db.example.com"
+password_file = "/etc/openseat/database.password"
+tls_ca_file = "/etc/openseat/tls/database-ca.pem"
+```
+
 ## `[content]`
 
 | Key | Type | Default | Meaning |
@@ -651,6 +717,9 @@ the name is not configured (`400` `backend.unknown`), when the backend is
 closed (`409` `backend.closed`), when it is stopped (`503`
 `backend.stopped`), or when `publishers` does not admit the user (`403`
 `backend.not_allowed`). Nothing ever falls through to another backend.
+The name of a space's backend, and of the backend each version was built
+on, is shown to everyone who may see the space, in `openseat status` and
+`openseat versions`: do not put anything secret in a backend's name.
 
 ### Backend states
 
@@ -663,7 +732,7 @@ change is recorded as the event `backend.state_changed`.
 | --- | --- | --- |
 | `open` | Yes | Run, and deploy as usual. |
 | `closed` | No: a first deployment fails with `backend.closed` | Go on: instances serve, runs run, redeployments, rollbacks and rebuilds work. |
-| `stopped` | No | Its instances and runs under way are stopped. Its spaces answer `503` `backend.stopped` on the Hub's error page, and deployments, runs and rebuilds of them fail with `backend.stopped`. `open` starts them again. |
+| `stopped` | No | Its instances, runs and builds under way are stopped; a build is not waited for. Its spaces answer `503` `backend.stopped` on the Hub's error page, and deployments, runs and rebuilds of them fail with `backend.stopped`. `open` starts them again. |
 
 The default backend cannot be closed (`409` `backend.is_default`): move
 `default = true` to another entry first. It can be stopped. A new space
@@ -745,7 +814,15 @@ whatever socket it is given.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `allow_unprotected` | true or false | `false` | For a test on this machine only. A Hub with an unprotected backend (see [`safeguards.backend_unprotected`](troubleshooting.md#safeguardsbackend_unprotected)) withholds external tokens and refuses to store secrets, integrations and connections; this key lifts that, so that every publisher gets every external token. It is accepted only with a loopback `server.listen` and `server.hub_host = "localhost"` or another loopback name. Read and checked; what it lifts comes with a later part of stage 4. |
+| `allow_unprotected` | true or false | `false` | For a test on this machine only. A Hub with an unprotected backend (see [`safeguards.backend_unprotected`](troubleshooting.md#safeguardsbackend_unprotected)) withholds external tokens and refuses to store secrets, integrations and connections; this key lifts that, so that every publisher gets every external token. It is accepted only with a loopback `server.listen` and `server.hub_host = "localhost"` or another loopback name. It also lifts the refusal to start over stored secrets, integrations and connections and over credential files. Every start logs a warning while it is set. |
+
+A backend is *unprotected* when its probe or its declarations establish,
+for instances or for builds, `distinct_identity` missing or partial, or
+`fs_isolation` missing. What `require` says plays no part, and a
+protection still pending (a `systemd` host not probed yet) makes nothing
+unprotected. The `process` backend is always unprotected. With
+`allow_unprotected` set, every publisher gets every external token: any
+content can read the database and reach every unit's Hub socket.
 
 ## Environment variables of the Hub process
 

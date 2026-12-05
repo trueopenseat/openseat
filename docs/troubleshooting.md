@@ -742,8 +742,10 @@ On a Hub upgraded to stage 4 the same code says that a space, a version
 or an environment has no backend recorded yet. The Hub records one at its
 first start after the upgrade. Until then such a space is not started,
 its running instances and runs are left alone, its unused environments
-are kept, and deleting it is refused, so that nothing it has on the host
-is forgotten. Restart the Hub, and try again.
+are kept, and deleting it is refused with `backend.missing`, so that
+nothing it has on the host is forgotten. Restart the Hub, and try again;
+if the start refuses, give the rows their backend with `openseat-hub
+backend assign <name>` while the Hub is stopped.
 
 ## Runs
 
@@ -997,6 +999,12 @@ the variables `PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
 without its value. The operator changes the server, the role or the
 environment as the message says: the Hub takes its connection only from
 the `[database]` table and the password file.
+
+In this release the Hub cannot use PostgreSQL yet. With
+`database.kind = "postgres"` it makes the checks of the environment and of
+the password file, then refuses to start with this code and the words
+"cannot use PostgreSQL yet". Remove the `[database]` table to keep the
+records in SQLite in `server.data_dir`.
 
 ## Integrations and Git sources
 
@@ -1591,6 +1599,11 @@ refused, until the `[[backends]]` entry is put back with the same name
 and kind. Put the entry back, restart the Hub, and move the spaces off
 it before removing it again.
 
+Deleting a space that was deployed before the upgrade to stage 4 and was
+never given a backend is refused with this code too: its data is on a
+backend nothing names. Stop the Hub, run `openseat-hub backend assign
+<name>`, start the Hub, and delete the space again.
+
 ### `backend.weaker`
 
 HTTP 409. Fault: caller.
@@ -1628,6 +1641,53 @@ stores no connection and releases no external token. Deleting them
 stays allowed. An operator who accepts that every publisher gets every
 external token sets `[safeguards] allow_unprotected = true`, which is
 accepted only for a Hub reached on this machine.
+
+The rule is the Hub's, not the space's: content on an unprotected
+backend can reach every unit's Hub socket and read the database, so a
+space on another backend is refused too. The answer's `detail.backend`
+names the backend, the space's own when it is the unprotected one. A
+space recorded on a backend that the configuration no longer names is
+refused the same way, even when the Hub's own backends are protected:
+nothing is known of what its content can read.
+
+**The Hub does not start.** A Hub whose `process` backend is
+unprotected also refuses to start while its database holds a secret,
+an integration or a user's connection, or while its configuration names
+a credential file (`server.tls_key`, `content.tls_key`, the key of an
+entry of `content.certificates`, `email.password_file`, an
+`auth.providers` `client_secret_file`). The message names each. Since
+such a Hub refuses to store them, the data came from one of two places:
+
+- a restored or copied database, from a Hub with a protected backend;
+- this Hub, while `[safeguards] allow_unprotected` was on.
+
+There are two ways out:
+
+1. Delete them. Start the Hub once with `[safeguards] allow_unprotected
+   = true` (it needs a loopback `server.listen` and `server.hub_host =
+   "localhost"`), delete the space secrets (`openseat secrets unset
+   NAME --space <space>`) and the integrations with their connections
+   (`openseat admin integrations delete <name>`), then remove the
+   setting again.
+2. Start from an empty data directory.
+
+Remove a credential file from the configuration; a test installation
+holds no TLS key, mail password or client secret of value. To keep them,
+use a backend that keeps content from the Hub's user, such as
+`systemd`.
+
+A `systemd` backend never refuses the start: until its probe has run its
+protections are pending, which makes nothing unprotected. A probe that
+finds one missing later withholds as above, writes the event
+`backend.unprotected` and logs an error; the Hub goes on.
+
+To watch for it: the gauge `openseat.backend.unprotected` counts, for
+each backend (attribute `backend`), the protections it lacks; it is 6
+for `process`. The event `backend.unprotected` is written at each start
+for each unprotected backend, and when a probe newly finds one. After
+each probe the Hub records what the backend established;
+`openseat-hub check` shows when, in its `safeguards:` section, and
+`openseat admin status` lists each backend.
 
 ### `rebuild.in_progress`
 

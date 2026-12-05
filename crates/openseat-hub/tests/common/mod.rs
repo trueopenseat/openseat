@@ -484,12 +484,29 @@ pub fn delete_spaces(hub: &mut Hub) {
     delete_spaces_at(hub.port, &hub.hub_host(), &token);
 }
 
+/// A port for a Hub that another process binds a moment later.
+///
+/// It is not taken from the range the system gives to a listener bound on
+/// port 0 and to outgoing connections (32768 and above on Linux). A port
+/// of that range can be given to a stand-in of another test between this
+/// call and the Hub's start, and the test then talks to that stand-in.
+/// The ports here are below that range. Each call of one test program
+/// gets another one, and test programs that run at the same time start
+/// at different places.
 pub fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const FIRST: u32 = 20_000;
+    const COUNT: u32 = 7_000;
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let start = std::process::id().wrapping_mul(97);
+    for _ in 0..COUNT {
+        let step = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = (FIRST + start.wrapping_add(step) % COUNT) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no port between {FIRST} and {} is free", FIRST + COUNT);
 }
 
 /// One answer of the server.
@@ -859,6 +876,14 @@ pub fn run(command: Command, stdin: Option<&str>) -> Ran {
     run_with_stdin(command, stdin)
 }
 
+/// What `common` writes into the configuration of a Hub on the `process`
+/// backend (stage 4, C64): the safeguards of an unprotected backend lifted,
+/// since the tests set secrets, use integrations and restart the Hub,
+/// which a testing installation refuses otherwise (C50, C67). A test of
+/// the safeguards themselves asks for a Hub without it
+/// ([`Hub::with_safeguards`]). On `systemd` nothing is written.
+pub const SAFEGUARDS_FOR_TESTS: &str = "[safeguards]\nallow_unprotected = true\n\n";
+
 /// A Hub in a temporary directory.
 pub struct Hub {
     pub dir: tempfile::TempDir,
@@ -895,6 +920,7 @@ impl Hub {
                     "[server]\nhub_host = \"{HUB_HOST}\"\nlisten = \"127.0.0.1:{port}\"\n\
                      data_dir = \"{root}/data\"\nkeys_dir = \"{root}/keys\"\n\
                      allow_insecure_cookies = true\n\n\
+                     {SAFEGUARDS_FOR_TESTS}\
                      [content]\n{content}\n\
                      [tools]\nuv = \"{}\"\n\n\
                      [[interpreters.python]]\nversion = \"{}\"\npath = \"{PYTHON}\"\n\n\
@@ -916,6 +942,16 @@ impl Hub {
             child: None,
             host_data,
         }
+    }
+
+    /// The same Hub with the safeguards of an unprotected backend in force:
+    /// what `common` writes to lift them is taken out again. Nothing runs
+    /// yet.
+    pub fn with_safeguards(self) -> Hub {
+        let path = self.config_path();
+        let config = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, config.replace(SAFEGUARDS_FOR_TESTS, "")).unwrap();
+        self
     }
 
     /// A Hub on the systemd backend of a host that `scripts/host-tests.sh`

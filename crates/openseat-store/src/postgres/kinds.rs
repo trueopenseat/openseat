@@ -345,6 +345,16 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ),
     // backends.rs
     (
+        "record_backends_at_start",
+        Kind::K,
+        Guard::Advisory(backends::FIRST_START.0),
+    ),
+    (
+        "assign_before_first_start",
+        Kind::K,
+        Guard::Advisory(backends::FIRST_START.0),
+    ),
+    (
         "sync_backends",
         Kind::R,
         Guard::First(backends::ADD_BACKEND),

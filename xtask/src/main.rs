@@ -23,7 +23,10 @@ const ALLOWED: &[(&str, &[&str])] = &[
         &["openseat-types", "openseat-telemetry"],
     ),
     ("openseat-exec", &["openseat-types", "openseat-telemetry"]),
-    ("openseat-helper", &["openseat-types"]),
+    ("openseat-helper", &["openseat-types", "openseat-shim"]),
+    // The first process of every container (stage 4, C82): no workspace
+    // crate, and only `rustix` and `nix` outside (`SOLE_DEPENDENCIES`).
+    ("openseat-shim", &[]),
     // The root program of host-account sign-in (S3C-11).
     ("openseat-pam", &["openseat-types"]),
     (
@@ -108,6 +111,18 @@ const RESTRICTED: &[(&str, &[&str])] = &[
     ("nonstick", &["openseat-pam"]),
 ];
 
+/// Workspace crates whose normal and build dependencies may be only the
+/// crates listed, each with the features listed: `None` means any
+/// features; `Some` means only those, and without the crate's default
+/// features. The shim is the first process of every container and is
+/// built static: it depends on `rustix`, and on `nix` for the signals it
+/// passes on and the descriptors it closes, safe there (C82).
+type Allowed = &'static [(&'static str, Option<&'static [&'static str]>)];
+const SOLE_DEPENDENCIES: &[(&str, Allowed)] = &[(
+    "openseat-shim",
+    &[("rustix", None), ("nix", Some(&["signal"]))],
+)];
+
 /// Features that are for tests only: (crate, feature). A dev-dependency may
 /// turn them on; a normal or build dependency may not.
 const TEST_ONLY_FEATURES: &[(&str, &str)] = &[
@@ -133,6 +148,7 @@ const KIND_NAMES: &[&str] = &[
     ".is_test(",
     ".uses_helper(",
     ".uses_host_limits(",
+    ".ran_earlier_stages(",
 ];
 
 /// Where those names may be used: a file, or every file under a directory
@@ -165,6 +181,13 @@ const KIND_EXCEPTIONS: &[(&str, &str, usize, &str)] = &[
         "the refusal of a testing backend beside the helper looks for the kind that offers no \
          protection (C22)",
     ),
+    (
+        "crates/openseat-hub/src/backend_records.rs",
+        ".ran_earlier_stages(",
+        1,
+        "the assignment at the first start after migration 17 gives the rows of earlier stages \
+         only to a default backend of the kind those stages ran (C60)",
+    ),
 ];
 
 /// One dependency of a workspace crate, as `cargo metadata` lists it.
@@ -174,6 +197,8 @@ struct Dep {
     /// `None` for a normal dependency, else `dev` or `build`.
     kind: Option<String>,
     features: BTreeSet<String>,
+    /// Whether the crate's default features are on.
+    default_features: bool,
 }
 
 fn main() -> ExitCode {
@@ -285,21 +310,24 @@ fn kind_uses(path: &str, text: &str) -> (Vec<String>, BTreeMap<&'static str, usi
     let lines: Vec<&str> = code.lines().collect();
     let mut problems = Vec::new();
     let mut used: BTreeMap<&'static str, usize> = BTreeMap::new();
+    // The lines that are read: all but those of test modules, with their
+    // numbers.
+    let mut kept: Vec<(usize, &str)> = Vec::new();
     let mut at = 0;
     while at < lines.len() {
         if let Some(end) = test_module_end(&lines, at) {
             at = end + 1;
             continue;
         }
-        let line = lines[at];
-        let number = at + 1;
+        kept.push((at + 1, lines[at]));
         at += 1;
-        if renames_the_kind(line) {
-            problems.push(format!(
-                "{path}:{number}: `BackendKind` is given another name: name it as it is, so that \
-                 a match on its variants is seen (C37)"
-            ));
-        }
+    }
+    // What spans lines: a rename or an alias of the kind, and an `impl`
+    // for it, read as words whatever the line breaks.
+    for (number, why) in kind_items(&kept) {
+        problems.push(format!("{path}:{number}: {why}"));
+    }
+    for &(number, line) in &kept {
         for name in KIND_NAMES {
             for _ in 0..uses(line, name) {
                 let count = used.entry(name).or_default();
@@ -311,7 +339,8 @@ fn kind_uses(path: &str, text: &str) -> (Vec<String>, BTreeMap<&'static str, usi
                 if *count > allowed {
                     problems.push(format!(
                         "{path}:{number}: `{name}` is named outside the code of a backend kind: \
-                         reach the backend through the set of backends (C37, C53)"
+                         reach the backend through the set of backends (C37, C53){}",
+                        exception_note(path, name)
                     ));
                 }
             }
@@ -324,16 +353,27 @@ fn kind_uses(path: &str, text: &str) -> (Vec<String>, BTreeMap<&'static str, usi
 /// allows more uses than the file has.
 fn kind_problems(path: &str, text: &str) -> Vec<String> {
     let (mut problems, used) = kind_uses(path, text);
-    for (file, name, count, _) in KIND_EXCEPTIONS {
+    for (file, name, count, why) in KIND_EXCEPTIONS {
         let found = used.get(name).copied().unwrap_or(0);
         if *file == path && found < *count {
             problems.push(format!(
                 "{path}: the exception for `{name}` allows {count} uses and {found} are left: \
-                 lower it in `KIND_EXCEPTIONS`"
+                 lower it in `KIND_EXCEPTIONS` (it was for this: {why})"
             ));
         }
     }
     problems
+}
+
+/// For a name that has an exception in the file: how many uses it allows
+/// there, and why, for the lint's message. Empty for any other.
+fn exception_note(path: &str, name: &str) -> String {
+    KIND_EXCEPTIONS
+        .iter()
+        .find(|(file, allowed, _, _)| *file == path && *allowed == name)
+        .map_or_else(String::new, |(_, _, count, why)| {
+            format!(". The exception allows {count} use(s) here, for this reason: {why}")
+        })
 }
 
 /// If a `#[cfg(test)]` module begins at line `at` (its attribute, any
@@ -382,19 +422,80 @@ fn test_module_end(lines: &[&str], at: usize) -> Option<usize> {
     Some(lines.len() - 1)
 }
 
-/// Whether `code` names `BackendKind` under another name: `BackendKind as
-/// K` in a `use`, or a `type` alias of it.
-fn renames_the_kind(code: &str) -> bool {
-    let words: Vec<&str> = code
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|w| !w.is_empty())
-        .collect();
-    let renamed = words
-        .windows(2)
-        .any(|pair| pair[0] == "BackendKind" && pair[1] == "as");
-    let aliased = words.first().is_some_and(|w| *w == "type")
-        || (words.first().is_some_and(|w| *w == "pub") && words.contains(&"type"));
-    renamed || (aliased && words.contains(&"BackendKind"))
+/// The items of `lines` (numbered code lines, comments and literals
+/// blanked) that give `BackendKind` another name or code of its own,
+/// read as a stream of words and `;` `{` so that line breaks do not
+/// matter: `BackendKind as K` in a `use`; a `type` alias of it; and an
+/// `impl … for BackendKind` (whose `Self::Systemd` would match a kind
+/// unseen). Each with the line of `BackendKind` and why.
+fn kind_items(lines: &[(usize, &str)]) -> Vec<(usize, &'static str)> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut tokens: Vec<(usize, &str)> = Vec::new();
+    for &(number, line) in lines {
+        let mut start = None;
+        let mut colon = false;
+        for (at, c) in line.char_indices() {
+            if ident(c) {
+                start.get_or_insert(at);
+                continue;
+            }
+            if let Some(from) = start.take() {
+                tokens.push((number, &line[from..at]));
+            }
+            if matches!(c, ';' | '{' | '}') {
+                tokens.push((number, &line[at..at + 1]));
+            }
+            // `::` joins the parts of a path.
+            if c == ':' && colon {
+                tokens.push((number, "::"));
+                colon = false;
+            } else {
+                colon = c == ':';
+            }
+        }
+        if let Some(from) = start {
+            tokens.push((number, &line[from..]));
+        }
+    }
+    let mut found = Vec::new();
+    for (i, &(number, word)) in tokens.iter().enumerate() {
+        if word != "BackendKind" {
+            continue;
+        }
+        let next = tokens.get(i + 1).map(|t| t.1);
+        // The word before the whole path that ends in `BackendKind`.
+        let mut first = i;
+        while first >= 2 && tokens[first - 1].1 == "::" {
+            first -= 2;
+        }
+        let before = first.checked_sub(1).map(|b| tokens[b].1);
+        if next == Some("as") {
+            found.push((
+                number,
+                "`BackendKind` is given another name: name it as it is, so that a match on its \
+                 variants is seen (C37)",
+            ));
+        } else if matches!(before, Some("for" | "impl")) {
+            found.push((
+                number,
+                "code is implemented for `BackendKind` outside the kinds' code, where `Self::` \
+                 could match its variants unseen: add it to `BackendKind` in the configuration \
+                 (C37)",
+            ));
+        } else if tokens[..i]
+            .iter()
+            .rev()
+            .take_while(|t| !matches!(t.1, ";" | "{" | "}"))
+            .any(|t| t.1 == "type")
+        {
+            found.push((
+                number,
+                "`BackendKind` is given another name by a `type` alias: name it as it is, so that \
+                 a match on its variants is seen (C37)",
+            ));
+        }
+    }
+    found
 }
 
 /// How many times `code` uses `name` as a whole identifier, path or method
@@ -557,6 +658,7 @@ fn check_deps() -> Result<(), Vec<String>> {
                     .filter_map(|f| f.as_str())
                     .map(str::to_owned)
                     .collect(),
+                default_features: d["uses_default_features"].as_bool().unwrap_or(true),
             })
             .collect();
         deps.insert(name.clone(), list.iter().map(|d| d.name.clone()).collect());
@@ -564,6 +666,7 @@ fn check_deps() -> Result<(), Vec<String>> {
     }
     let mut problems = violations(&deps);
     problems.extend(outside_violations(&detailed));
+    problems.extend(sole_violations(&detailed));
     if problems.is_empty() {
         Ok(())
     } else {
@@ -615,6 +718,49 @@ fn outside_violations(deps: &BTreeMap<String, Vec<Dep>>) -> Vec<String> {
                     problems.push(format!(
                         "crate `{name}` turns on the test-only feature `{feature}` of `{krate}` \
                          outside its dev-dependencies"
+                    ));
+                }
+            }
+        }
+    }
+    problems
+}
+
+/// Breaches of [`SOLE_DEPENDENCIES`]. `deps` maps each workspace crate to
+/// its dependencies.
+fn sole_violations(deps: &BTreeMap<String, Vec<Dep>>) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (krate, allowed) in SOLE_DEPENDENCIES {
+        let Some(on) = deps.get(*krate) else {
+            problems.push(format!("crate `{krate}` is not in the workspace"));
+            continue;
+        };
+        for dep in on {
+            if dep.kind.as_deref() == Some("dev") {
+                continue;
+            }
+            let Some((_, features)) = allowed.iter().find(|(name, _)| *name == dep.name) else {
+                let names: Vec<&str> = allowed.iter().map(|(name, _)| *name).collect();
+                problems.push(format!(
+                    "crate `{krate}` may depend only on {names:?}, not on `{}`",
+                    dep.name
+                ));
+                continue;
+            };
+            let Some(features) = features else {
+                continue;
+            };
+            if dep.default_features {
+                problems.push(format!(
+                    "crate `{krate}` may use `{}` only without its default features",
+                    dep.name
+                ));
+            }
+            for feature in &dep.features {
+                if !features.contains(&feature.as_str()) {
+                    problems.push(format!(
+                        "crate `{krate}` may use `{}` only with the features {features:?}, not `{feature}`",
+                        dep.name
                     ));
                 }
             }
@@ -693,6 +839,7 @@ mod tests {
             name: name.to_owned(),
             kind: kind.map(str::to_owned),
             features: features.iter().map(|f| (*f).to_owned()).collect(),
+            default_features: false,
         }
     }
 
@@ -718,6 +865,44 @@ mod tests {
             outside_violations(&g),
             ["crate `openseat-auth` may not depend on `nonstick`"]
         );
+    }
+
+    #[test]
+    fn the_shim_depends_on_rustix_and_nix_with_signal_only() {
+        let mut g = BTreeMap::new();
+        let shim = |list: Vec<Dep>| ("openseat-shim".to_owned(), list);
+        let (k, v) = shim(vec![
+            dep("rustix", None, &["fs", "process"]),
+            dep("nix", None, &["signal"]),
+            dep("tempfile", Some("dev"), &[]),
+        ]);
+        g.insert(k, v);
+        assert!(sole_violations(&g).is_empty());
+        let (k, v) = shim(vec![
+            dep("rustix", None, &[]),
+            dep("libc", Some("build"), &[]),
+        ]);
+        g.insert(k, v);
+        assert_eq!(
+            sole_violations(&g),
+            ["crate `openseat-shim` may depend only on [\"rustix\", \"nix\"], not on `libc`"]
+        );
+        let (k, v) = shim(vec![dep("nix", None, &["signal", "user"])]);
+        g.insert(k, v);
+        assert_eq!(
+            sole_violations(&g),
+            ["crate `openseat-shim` may use `nix` only with the features [\"signal\"], not `user`"]
+        );
+        let mut with_defaults = dep("nix", None, &["signal"]);
+        with_defaults.default_features = true;
+        let (k, v) = shim(vec![with_defaults]);
+        g.insert(k, v);
+        assert_eq!(
+            sole_violations(&g),
+            ["crate `openseat-shim` may use `nix` only without its default features"]
+        );
+        g.clear();
+        assert_eq!(sole_violations(&g).len(), 1);
     }
 
     #[test]
@@ -823,9 +1008,68 @@ mod tests {
             "use openseat_types::config::BackendKind;",
             "pub kind: BackendKind,",
             "let name = kind.as_str();",
+            "fn kind(&self) -> BackendKind { self.kind }",
+            "for entry in kinds { let k: BackendKind = entry; }",
         ] {
             assert!(kind_violations(path, line).is_empty(), "{line}");
         }
+    }
+
+    #[test]
+    fn a_rename_split_across_lines_is_reported() {
+        let path = "crates/openseat-hub/src/state.rs";
+        let text = "use openseat_types::config::{\n    BackendKind\n        as K,\n};\n";
+        let found = kind_violations(path, text);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with(&format!("{path}:2:")), "{found:?}");
+        let text = "type K =\n    openseat_types::config::\n    BackendKind;\n";
+        let found = kind_violations(path, text);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with(&format!("{path}:3:")), "{found:?}");
+        // A comment between the words changes nothing.
+        let text = "use openseat_types::config::BackendKind // the kind\n    as K;\n";
+        assert_eq!(kind_violations(path, text).len(), 1);
+    }
+
+    #[test]
+    fn code_implemented_for_the_kind_elsewhere_is_reported() {
+        let path = "crates/openseat-deploy/src/backends.rs";
+        let text = "trait Strong {\n    fn strong(self) -> bool;\n}\n\
+                    impl Strong for BackendKind {\n    fn strong(self) -> bool {\n        \
+                    matches!(self, Self::Systemd)\n    }\n}\n";
+        let found = kind_violations(path, text);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with(&format!("{path}:4:")), "{found:?}");
+        // Split across lines, and with a path.
+        let text = "impl Strong\n    for\n    openseat_types::config::BackendKind {}\n";
+        assert_eq!(kind_violations(path, text).len(), 1);
+        let text = "impl<T> From<T> for BackendKind {}\n";
+        assert_eq!(kind_violations(path, text).len(), 1);
+    }
+
+    #[test]
+    fn the_assignment_of_earlier_stages_is_the_one_exception_of_its_method() {
+        let call = "if unassigned > 0 && !default.kind.ran_earlier_stages() {\n}\n";
+        let records = "crates/openseat-hub/src/backend_records.rs";
+        assert!(kind_problems(records, call).is_empty());
+        // Elsewhere, it is a match of the kind like the others.
+        let found = kind_problems("crates/openseat-hub/src/state.rs", call);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("`.ran_earlier_stages(`"), "{found:?}");
+        // A second use in its file is refused, and the message says why
+        // the first is allowed.
+        let twice = format!("{call}{call}");
+        let found = kind_problems(records, &twice);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with(&format!("{records}:3:")), "{found:?}");
+        assert!(
+            found[0].contains("allows 1 use(s) here, for this reason: the assignment"),
+            "{found:?}"
+        );
+        // None left: the exception asks to be lowered, and says what it was for.
+        let found = kind_problems(records, "fn f() {}\n");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("(C60)"), "{found:?}");
     }
 
     #[test]

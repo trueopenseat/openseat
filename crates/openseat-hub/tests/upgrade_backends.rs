@@ -12,12 +12,13 @@ use openseat_exec::{BoxFuture, EnvKind, EnvironmentSpec, Environments, Interpret
 use openseat_hub::backend_records;
 use openseat_hub::state::App;
 use openseat_hub::{listener, startup};
-use openseat_store::repo::{BackendRepo, EventRepo, SpaceRepo, UserRepo};
+use openseat_store::repo::{BackendRepo, EventRepo, RunRepo, SpaceRepo, UserRepo};
 use openseat_store::sqlite::SqliteStore;
 use openseat_types::config::HubConfig;
 use openseat_types::error::Result;
 use openseat_types::id::{BuildId, SpaceId, UserId};
 use openseat_types::plan::EnvironmentPlan;
+use openseat_types::ports::{OutputLocator, StaticContent};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -228,10 +229,14 @@ fn temp() -> tempfile::TempDir {
         .unwrap()
 }
 
-/// What stays put across the upgrade: the environments' keys, and each
-/// version's environment.
+/// What stays put across the upgrade: the environments' keys, each
+/// version's environment, plan and settings, and each owner's approval
+/// with its settings digest.
 const KEPT: &str = "SELECT 'environment ' || key FROM environments
-    UNION ALL SELECT 'version ' || id || ' ' || IFNULL(environment_id, '-') FROM versions
+    UNION ALL SELECT 'version ' || id || ' ' || IFNULL(environment_id, '-') || ' ' || plan
+        || ' ' || settings FROM versions
+    UNION ALL SELECT 'approval ' || space_id || ' ' || IFNULL(approved_version_id, '-') || ' '
+        || IFNULL(approved_settings, '-') || ' ' || IFNULL(approved_by, '-') FROM space_hub
     ORDER BY 1";
 
 /// Makes the database look as migration 17 leaves a database of stage 3d:
@@ -293,6 +298,8 @@ struct Before {
     broken: SpaceId,
     run: openseat_types::id::RunId,
     kept: Vec<String>,
+    /// The service's spec hash before the upgrade.
+    spec_hash: String,
 }
 
 fn before(dir: &Path, fake: &FakeBackend) -> Before {
@@ -348,7 +355,30 @@ fn before(dir: &Path, fake: &FakeBackend) -> Before {
         .unwrap()
         .id;
     hub.until("the run to start", |_| fake.running_runs().contains(&run));
+    let spec_hash = hub
+        .on(hub.app.deployer.wanted_spec(svc))
+        .unwrap()
+        .expect("the service wants a spec")
+        .spec_hash;
+    let (owner, version) = hub.on(async {
+        let row = hub.app.store.space(svc).await.unwrap().unwrap();
+        (row.owner_id, row.active_version_id.unwrap())
+    });
     hub.stop();
+    // The owner approved what the service runs, as stage 3d recorded it.
+    sql(
+        dir,
+        &format!(
+            "INSERT INTO space_hub (space_id, updated_at, revision, self_access,
+                 approved_version_id, approved_settings, approved_secrets_revision, approved_by,
+                 approved_version_at, approved_settings_at, approved_secrets_at)
+             VALUES ('{svc}', 90, 1, 1, '{version}', 'a settings digest', 0, '{owner}', 90, 90, 90)
+             ON CONFLICT (space_id) DO UPDATE SET approved_version_id = excluded.approved_version_id,
+                 approved_settings = excluded.approved_settings, approved_by = excluded.approved_by,
+                 approved_version_at = 90, approved_settings_at = 90;"
+        ),
+        None,
+    );
     let kept = as_stage_3d(dir);
     Before {
         svc,
@@ -356,6 +386,7 @@ fn before(dir: &Path, fake: &FakeBackend) -> Before {
         broken,
         run,
         kept,
+        spec_hash,
     }
 }
 
@@ -430,8 +461,33 @@ fn an_upgraded_database_is_assigned_before_anything_reads_a_backend() {
             .is_terminal()
     );
     assert_eq!(hub.assigned(), vec![("a".to_owned(), 3)]);
+    // The service wants what it wanted: the instances are not replaced.
+    assert_eq!(
+        hub.on(hub.app.deployer.wanted_spec(was.svc))
+            .unwrap()
+            .unwrap()
+            .spec_hash,
+        was.spec_hash
+    );
     hub.stop();
-    assert_eq!(kept(dir.path()), was.kept, "keys and environments kept");
+    assert_eq!(
+        kept(dir.path()),
+        was.kept,
+        "keys, plans, settings, approvals kept"
+    );
+    // The owner's approval is on the space's backend, so that nothing of
+    // it differs after the upgrade.
+    assert_eq!(
+        sql(
+            dir.path(),
+            "",
+            Some(&format!(
+                "SELECT COUNT(*) FROM space_hub WHERE space_id = '{}' AND approved_backend = 'a'",
+                was.svc
+            ))
+        ),
+        vec![1]
+    );
 
     let hub = Hub::start(dir.path(), &fake);
     assert_eq!(hub.assigned(), vec![("a".to_owned(), 3)], "once only");
@@ -595,4 +651,339 @@ fn a_default_of_another_kind_waits_for_backend_assign() {
         .block_on(backend_records::assign_offline(&config, "testing"))
         .unwrap_err();
     assert!(refused.contains("records backends already"), "{refused}");
+}
+
+/// Runs SQL on the database of `dir`, as another program would, and
+/// returns the numbers the last statement selects.
+fn sql(dir: &Path, statements: &str, select: Option<&str>) -> Vec<i64> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let path = dir.join("data").join("hub.db");
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        if !statements.is_empty() {
+            sqlx::raw_sql(statements).execute(&pool).await.unwrap();
+        }
+        let found = match select {
+            Some(select) => sqlx::query_scalar(select).fetch_all(&pool).await.unwrap(),
+            None => Vec::new(),
+        };
+        pool.close().await;
+        found
+    })
+}
+
+/// How many rows have no backend: (spaces with a deployment, versions,
+/// environments, recorded backends).
+fn waiting(dir: &Path) -> Vec<i64> {
+    sql(
+        dir,
+        "",
+        Some(
+            "SELECT COUNT(*) FROM spaces WHERE backend IS NULL
+                 AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)
+             UNION ALL SELECT COUNT(*) FROM versions WHERE backend IS NULL
+             UNION ALL SELECT COUNT(*) FROM environments WHERE backend IS NULL
+             UNION ALL SELECT COUNT(*) FROM backends",
+        ),
+    )
+}
+
+/// [4.1-C, after its review: C1] A first start after the upgrade that
+/// fails at any of its steps (the assignment of the spaces, the event
+/// `backend.assigned`, the recording of the backends) changes nothing: the
+/// next start makes the assignment, or `openseat-hub backend assign`
+/// does. A failure of the last step stands for a Hub cut off before the
+/// commit too: the steps are one transaction, so nothing of it is kept
+/// either way.
+#[test]
+fn a_first_start_that_fails_at_any_step_is_made_again() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let steps = [
+        (
+            "the assignment",
+            "CREATE TRIGGER fail_once BEFORE UPDATE OF backend ON spaces
+             BEGIN SELECT RAISE(ABORT, 'a transient failure'); END;",
+        ),
+        (
+            "the event",
+            "CREATE TRIGGER fail_once BEFORE INSERT ON events
+             WHEN NEW.kind = 'backend.assigned'
+             BEGIN SELECT RAISE(ABORT, 'a transient failure'); END;",
+        ),
+        (
+            "the recording of the backends",
+            "CREATE TRIGGER fail_once BEFORE INSERT ON backends
+             BEGIN SELECT RAISE(ABORT, 'a transient failure'); END;",
+        ),
+    ];
+    for (round, (step, trigger)) in steps.into_iter().enumerate() {
+        let dir = temp();
+        let fake = FakeBackend::new();
+        fake.set_environments(Arc::new(Planner));
+        let was = before(dir.path(), &fake);
+        let at_first = waiting(dir.path());
+        assert_eq!(at_first[0], 3, "{step}: {at_first:?}");
+        assert_eq!(at_first[3], 0, "{step}: {at_first:?}");
+        sql(dir.path(), trigger, None);
+        let config = config(dir.path(), "");
+        let configured = [("default".to_owned(), "systemd".to_owned())];
+
+        let store = open(dir.path(), &runtime);
+        let refused = runtime
+            .block_on(backend_records::at_start(&store, &config, &configured, 2))
+            .unwrap_err();
+        assert!(refused.contains("a transient failure"), "{step}: {refused}");
+        assert!(assigned_in(&store, &runtime).is_empty(), "{step}");
+        runtime.block_on(store.close());
+        drop(store);
+        // Nothing was kept: no backend recorded, no row assigned.
+        assert_eq!(waiting(dir.path()), at_first, "{step}");
+        sql(dir.path(), "DROP TRIGGER fail_once;", None);
+
+        if round == 0 {
+            // The offline command works in this state.
+            let said = runtime
+                .block_on(backend_records::assign_offline(&config, "default"))
+                .unwrap();
+            assert!(said.contains("3 space(s)"), "{said}");
+        }
+        let store = open(dir.path(), &runtime);
+        let lines = runtime
+            .block_on(backend_records::at_start(&store, &config, &configured, 3))
+            .unwrap();
+        if round != 0 {
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("on the default backend `default`")),
+                "{step}: {lines:?}"
+            );
+        }
+        for space in [was.svc, was.job, was.broken] {
+            assert_eq!(
+                runtime
+                    .block_on(store.space_backend(space))
+                    .unwrap()
+                    .as_deref(),
+                Some("default"),
+                "{step}"
+            );
+        }
+        assert_eq!(
+            assigned_in(&store, &runtime),
+            vec![("default".to_owned(), 3)],
+            "{step}: once"
+        );
+        runtime.block_on(store.close());
+        drop(store);
+        assert_eq!(waiting(dir.path()), vec![0, 0, 0, 1], "{step}");
+        assert_eq!(kept(dir.path()), was.kept, "{step}");
+    }
+}
+
+/// [4.1-C, after its review: C1] A first start cut off between its steps
+/// (here: the Hub stops while the event `backend.assigned` is written,
+/// after the spaces were assigned) keeps nothing, and the next start makes
+/// the assignment once. Before the review, the backends and the spaces were
+/// committed by then, and no later start assigned again.
+#[test]
+fn a_first_start_cut_off_between_its_steps_is_made_again() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = temp();
+    let fake = FakeBackend::new();
+    fake.set_environments(Arc::new(Planner));
+    let was = before(dir.path(), &fake);
+    let at_first = waiting(dir.path());
+    // The writing of the event is made slow, so that the start can be cut
+    // off in the middle of it.
+    sql(
+        dir.path(),
+        "CREATE TABLE slow (n INTEGER);
+         WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 6000)
+         INSERT INTO slow SELECT n FROM c;
+         CREATE TRIGGER slow_once BEFORE INSERT ON events
+         WHEN NEW.kind = 'backend.assigned'
+         BEGIN SELECT (SELECT COUNT(*) FROM slow a, slow b); END;",
+        None,
+    );
+    let config = config(dir.path(), "");
+    let configured = [("default".to_owned(), "systemd".to_owned())];
+
+    let store = open(dir.path(), &runtime);
+    let cut = runtime.block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            backend_records::at_start(&store, &config, &configured, 2),
+        )
+        .await
+    });
+    assert!(cut.is_err(), "the start was not cut off: {cut:?}");
+    runtime.block_on(store.close());
+    drop(store);
+    assert_eq!(waiting(dir.path()), at_first);
+    assert!(
+        sql(
+            dir.path(),
+            "DROP TRIGGER slow_once; DROP TABLE slow;",
+            Some("SELECT COUNT(*) FROM events WHERE kind = 'backend.assigned'"),
+        )
+        .iter()
+        .all(|n| *n == 0)
+    );
+
+    let store = open(dir.path(), &runtime);
+    runtime
+        .block_on(backend_records::at_start(&store, &config, &configured, 3))
+        .unwrap();
+    assert_eq!(
+        assigned_in(&store, &runtime),
+        vec![("default".to_owned(), 3)]
+    );
+    for space in [was.svc, was.job, was.broken] {
+        assert_eq!(
+            runtime
+                .block_on(store.space_backend(space))
+                .unwrap()
+                .as_deref(),
+            Some("default")
+        );
+    }
+    runtime.block_on(store.close());
+    drop(store);
+    assert_eq!(waiting(dir.path()), vec![0, 0, 0, 1]);
+}
+
+/// [4.1-C, after its review] A job of stage 3d with a schedule and a
+/// published output: after the upgrade it is on the default, its schedule
+/// and its output are the same rows, and the output is still served.
+#[test]
+fn a_published_output_with_a_schedule_is_kept() {
+    const OUTPUT: &str = "SELECT 'output ' || id || ' ' || run_id || ' ' || size FROM outputs
+        UNION ALL SELECT 'current ' || id || ' ' || IFNULL(current_output_id, '-') FROM spaces
+        UNION ALL SELECT 'schedule ' || space_id || ' ' || key || ' ' || paused FROM schedules
+        ORDER BY 1";
+    let dir = temp();
+    let fake = FakeBackend::new();
+    fake.set_environments(Arc::new(Planner));
+    fake.set_run_behaviour(RunBehaviour::succeeds(&[("index.html", "<p>kept</p>")]));
+    let hub = Hub::start(dir.path(), &fake);
+    let site = hub.deploy(
+        "site",
+        "static",
+        &[
+            (
+                "openseat.toml",
+                &format!(
+                    "{}\n[job]\nschedule = \"0 7 * * *\"\n",
+                    project("site", "static")
+                ),
+            ),
+            ("index.html", "<p>kept</p>"),
+        ],
+    );
+    hub.until("the output to be published", |hub| {
+        hub.on(hub.app.store.current_output(site, ""))
+            .unwrap()
+            .is_some()
+    });
+    hub.stop();
+    as_stage_3d(dir.path());
+    let was = sql_text(dir.path(), OUTPUT);
+    assert!(
+        was.iter().any(|row| row.starts_with("schedule ")),
+        "{was:?}"
+    );
+    assert!(was.iter().any(|row| row.starts_with("output ")), "{was:?}");
+
+    let hub = Hub::start(dir.path(), &fake);
+    assert_eq!(
+        hub.on(hub.app.store.space_backend(site))
+            .unwrap()
+            .as_deref(),
+        Some("a")
+    );
+    assert!(
+        matches!(
+            hub.app.deployer.outputs().current(site, ""),
+            StaticContent::Output(_)
+        ),
+        "the output is served"
+    );
+    hub.stop();
+    assert_eq!(sql_text(dir.path(), OUTPUT), was);
+}
+
+/// The text rows `select` gives on the database of `dir`.
+fn sql_text(dir: &Path, select: &str) -> Vec<String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let path = dir.join("data").join("hub.db");
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let rows: Vec<String> = sqlx::query_scalar(select).fetch_all(&pool).await.unwrap();
+        pool.close().await;
+        rows
+    })
+}
+
+/// [4.1-C, after its review: C4] At the first start, versions and
+/// environments of before the upgrade are assigned although no space waits
+/// (such as the shared environments of deleted spaces), also when the
+/// default is of a kind that refuses spaces of before.
+#[test]
+fn rows_of_before_without_a_waiting_space_are_assigned_too() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = temp();
+    let fake = FakeBackend::new();
+    fake.set_environments(Arc::new(Planner));
+    before(dir.path(), &fake);
+    // Every space has its backend; versions and environments have none.
+    sql(dir.path(), "UPDATE spaces SET backend = 'testing';", None);
+    let waits = waiting(dir.path());
+    assert_eq!(waits[0], 0, "{waits:?}");
+    assert!(waits[1] > 0 && waits[2] > 0, "{waits:?}");
+    let config = config(
+        dir.path(),
+        "[[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
+    );
+    let store = open(dir.path(), &runtime);
+    runtime
+        .block_on(backend_records::at_start(
+            &store,
+            &config,
+            &[("testing".to_owned(), "process".to_owned())],
+            2,
+        ))
+        .unwrap();
+    assert_eq!(
+        assigned_in(&store, &runtime),
+        vec![("testing".to_owned(), 0)]
+    );
+    runtime.block_on(store.close());
+    drop(store);
+    assert_eq!(waiting(dir.path()), vec![0, 0, 0, 1]);
 }

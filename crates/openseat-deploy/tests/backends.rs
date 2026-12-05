@@ -663,8 +663,15 @@ async fn what_is_recorded_on_no_backend_is_kept_until_it_is_assigned() {
 
     hub.fake.clear_calls();
     let refused = hub.deployer.delete_space(space.id, None).await.unwrap_err();
-    assert_eq!(refused.code, ErrorCode::InstanceLost, "{refused:?}");
+    // `503` `backend.missing`, naming the way out (piece 4.1-C after its
+    // review: it was `instance.lost`, which named none).
+    assert_eq!(refused.code, ErrorCode::BackendMissing, "{refused:?}");
     assert!(refused.message.contains("sales"), "{}", refused.message);
+    assert!(
+        refused.message.contains("openseat-hub backend assign"),
+        "{}",
+        refused.message
+    );
     assert!(hub.store.space(space.id).await.unwrap().is_some());
     assert!(!hub.store.list_versions(space.id).await.unwrap().is_empty());
     assert!(
@@ -739,4 +746,166 @@ async fn the_spec_of_a_space_on_no_backend_is_reported_as_unreadable() {
     let specs = hub.deployer.wanted_specs().await.unwrap();
     assert!(specs.failed.is_empty(), "{:?}", specs.failed);
     assert_eq!(specs.wanted.len(), 1);
+}
+
+/// Whether `b`'s recorded state and what the dispatcher runs agree: an
+/// open backend has its service placed, and an instance that serves it
+/// is not stopped behind the dispatcher's back; a stopped one has
+/// nothing placed.
+async fn agrees(hub: &Hub, b: &Scripted, service: SpaceId, round: usize) {
+    let state = hub.store.backend_state("b").await.unwrap().unwrap();
+    match state {
+        BackendState::Stopped => {
+            assert!(
+                hub.dispatcher.status(service).is_none(),
+                "round {round}: a stopped backend's space is placed"
+            );
+        }
+        BackendState::Open => {
+            assert!(
+                hub.dispatcher.status(service).is_some(),
+                "round {round}: an open backend's space is not placed"
+            );
+            let openseat_dispatch::Acquired::Granted(lease) = hub
+                .dispatcher
+                .acquire(service, openseat_dispatch::Request::held())
+                .await
+            else {
+                panic!("round {round}: the space did not grant a slot");
+            };
+            let instance = lease.instance_id().clone();
+            drop(lease);
+            hub.breathe().await;
+            assert!(
+                !b.fake
+                    .calls()
+                    .iter()
+                    .any(|c| matches!(c, Call::Stop { instance: i, .. } if *i == instance)),
+                "round {round}: the instance an open placed was stopped"
+            );
+        }
+        other => panic!("round {round}: {other:?}"),
+    }
+}
+
+/// [4.1-C, after its review: C2] A stop and an open of one backend that
+/// overlap, in either order and however far apart, end in a state the
+/// dispatcher agrees with: the space of an open backend is placed and
+/// its new instance keeps running; that of a stopped one is not placed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_and_an_open_that_overlap_leave_the_backend_as_the_last_says() {
+    let (hub, b) = Hub::with_backends_a_and_b().await;
+    let admin = hub.administrator("operator").await;
+    let service = hub.space("svc").await;
+    hub.deploy(
+        service.id,
+        &fastapi_files(&naming("svc", Some("b")), MAIN_PY),
+    )
+    .await;
+    for round in 0..12 {
+        // The open comes 0 to 11 turns of the scheduler after the stop
+        // began: at once (both read the state before either writes), or
+        // while the stop removes the spaces and stops what is listed.
+        let stop = hub
+            .deployer
+            .set_backend_state("b", BackendState::Stopped, admin);
+        let open = async {
+            for _ in 0..round {
+                tokio::task::yield_now().await;
+            }
+            hub.deployer
+                .set_backend_state("b", BackendState::Open, admin)
+                .await
+        };
+        let (stopped, opened) = tokio::join!(stop, open);
+        stopped.unwrap();
+        opened.unwrap();
+        b.fake.clear_calls();
+        agrees(&hub, &b, service.id, round).await;
+        // And the other way round: an open, then a stop.
+        let open = hub
+            .deployer
+            .set_backend_state("b", BackendState::Open, admin);
+        let stop = async {
+            for _ in 0..round {
+                tokio::task::yield_now().await;
+            }
+            hub.deployer
+                .set_backend_state("b", BackendState::Stopped, admin)
+                .await
+        };
+        let (opened, stopped) = tokio::join!(open, stop);
+        opened.unwrap();
+        stopped.unwrap();
+        agrees(&hub, &b, service.id, round).await;
+        hub.deployer
+            .set_backend_state("b", BackendState::Open, admin)
+            .await
+            .unwrap();
+        hub.until("the space to be placed again", || async {
+            hub.dispatcher.status(service.id).is_some()
+        })
+        .await;
+    }
+    // Each change wrote its event with the state it found, in order.
+    let changes: Vec<(String, String)> = hub
+        .events
+        .all()
+        .iter()
+        .filter(|e| e.kind == "backend.state_changed")
+        .map(|e| {
+            (
+                e.detail["from"].as_str().unwrap().to_owned(),
+                e.detail["to"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    for pair in changes.windows(2) {
+        assert_eq!(pair[0].1, pair[1].0, "{changes:?}");
+    }
+}
+
+/// [4.1-B] C3 of the review of its fixes: `admin backends stop` during a
+/// build on that backend returns without waiting for the build. The
+/// deployment fails with `backend.stopped` in its Restore phase, its
+/// environment is not recorded as ready, and nothing is started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_during_a_build_does_not_wait_for_it_and_records_nothing_ready() {
+    let (hub, b) = Hub::with_backends_a_and_b().await;
+    let admin = hub.administrator("operator").await;
+    let space = hub.space("sales").await;
+    b.hold_prepare(true);
+    let begun = hub
+        .begin(
+            space.id,
+            &fastapi_files(&naming("sales", Some("b")), MAIN_PY),
+        )
+        .await;
+    hub.until("the build to begin", || async { b.prepares_begun() == 1 })
+        .await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        hub.deployer
+            .set_backend_state("b", BackendState::Stopped, admin),
+    )
+    .await
+    .expect("the stop does not wait for the build")
+    .unwrap();
+    let ended = hub.finish(begun.id).await;
+    hub.assert_failed(&ended, ErrorCode::BackendStopped, Phase::Restore)
+        .await;
+    assert!(
+        hub.store
+            .list_environments_in_state(EnvironmentState::Ready)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !b.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Start { .. }))
+    );
+    b.hold_prepare(false);
 }

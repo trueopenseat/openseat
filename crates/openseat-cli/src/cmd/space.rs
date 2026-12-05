@@ -156,7 +156,10 @@ pub fn status(ctx: &Ctx, args: StatusArgs) -> Result<()> {
     } else {
         None
     };
-    let value = serde_json::json!({ "space": space, "instances": instances, "schedule": schedule });
+    let warnings = newest_warnings(&client, &name);
+    let value = serde_json::json!({
+        "space": space, "instances": instances, "schedule": schedule, "warnings": warnings
+    });
     ctx.out.emit(&value, || {
         println!("space:    {}", space.name);
         if let Some(title) = &space.title {
@@ -228,6 +231,7 @@ pub fn status(ctx: &Ctx, args: StatusArgs) -> Result<()> {
         println!("url:      {}", output::clean(&space.url));
         println!("owner:    {}", output::clean(&space.owner));
         println!("access:   {}", word(&space.visibility));
+        print_safeguards(&space, &warnings);
         match &instances {
             // A script or a document has no instances, ever.
             Some(_) if space.kind == Some(SpaceKind::Job) => {
@@ -265,6 +269,47 @@ pub fn status(ctx: &Ctx, args: StatusArgs) -> Result<()> {
         }
     });
     Ok(())
+}
+
+/// The warnings of the space's newest deployment (stage 4, C21): the
+/// testing line of its backend and what that backend lacks. None for a
+/// space never deployed, or for a caller who may not list deployments.
+fn newest_warnings(client: &Client, name: &SpaceName) -> Vec<String> {
+    let path = format!(
+        "{}{}",
+        openseat_types::api::deployments::deployments_path(name),
+        PageQuery {
+            limit: Some(1),
+            after: None
+        }
+        .to_query()
+    );
+    client
+        .get::<Page<openseat_types::api::deployments::Deployment>>(&path)
+        .ok()
+        .and_then(|page| page.items.into_iter().next())
+        .map(|deployment| deployment.warnings)
+        .unwrap_or_default()
+}
+
+/// What `openseat status` says of the space's backend (stage 4): the
+/// protections it lacks, and the warnings of the newest deployment.
+fn print_safeguards(space: &Space, warnings: &[String]) {
+    if !space.unprotected.is_empty() {
+        let names: Vec<String> = space.unprotected.iter().map(word).collect();
+        println!(
+            "lacks:    {}{}",
+            names.join(", "),
+            space
+                .backend
+                .as_ref()
+                .map(|b| format!(" (backend `{}`)", output::clean(b)))
+                .unwrap_or_default()
+        );
+    }
+    for warning in warnings {
+        println!("warning:  {}", output::clean(warning));
+    }
 }
 
 // ---- logs and events ----

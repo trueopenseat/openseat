@@ -1,0 +1,47 @@
+{
+  "source": "recorded",
+  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
+  "call": "images",
+  "args": {},
+  "request": {
+    "method": "GET",
+    "target": "/v4.0.0/libpod/images/json",
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Api-Version": "1.41",
+      "Content-Type": "application/json",
+      "Libpod-Api-Version": "4.9.3",
+      "Server": "Libpod/4.9.3 (linux)",
+      "X-Reference-Id": "0xc000532008"
+    },
+    "body": [
+      {
+        "Id": "bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731",
+        "ParentId": "",
+        "RepoTags": [
+          "docker.io/library/alpine:3.20"
+        ],
+        "RepoDigests": [
+          "docker.io/library/alpine@sha256:c64c687cbea9300178b30c95835354e34c4e4febc4badfe27102879de0483b5e",
+          "docker.io/library/alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
+        ],
+        "Created": 1776383606,
+        "Size": 8104044,
+        "SharedSize": 0,
+        "VirtualSize": 8104044,
+        "Labels": null,
+        "Containers": 0,
+        "Names": [
+          "docker.io/library/alpine:3.20"
+        ],
+        "Digest": "sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc",
+        "History": [
+          "docker.io/library/alpine:3.20"
+        ]
+      }
+    ]
+  }
+}

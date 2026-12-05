@@ -1,0 +1,99 @@
+//! `shim`, installed as `/usr/lib/openseat/shim` and mounted read-only
+//! into every container of the `podman` kind as its entrypoint (C82, C93).
+//! Its command line is the contract with the Hub:
+//!
+//! ```text
+//! shim exec --env <dir>/env --log <file> [--deadline <secs>] [--exit <dir>/exit] -- <command...>
+//! shim relay --socket <proxy socket> --port 3128 --log <file> [--exit ...] -- <build command...>
+//! shim maint empty <tree> | mkdir <path> <uid> <gid> <mode> | remove <parent> <name>
+//!          | finish-build <tree> | pack <tree> <archive> | unpack <archive> <tree> <uid> <gid>
+//! shim probe ids <dir> | open <path>... | write <path>... | alloc <MiB> | fork <n> | cpu
+//!          | connect <socket>... | net <addr:port>... | links
+//! shim selftest [--interpreter <path>...] [--tool <path>...]
+//! ```
+//!
+//! Each mode is described in its module. Status 2 means the command line
+//! was not understood. Every mode first closes the descriptors above 2 it
+//! inherited; the modes that run a command (`exec`, `relay`, `selftest`)
+//! then block the signals they pass on to it (`signals`). They start the
+//! command through the internal mode `shim start -- <command...>`, which
+//! unblocks the signals and then becomes the command. The binary is static (musl) and built with
+//! `panic = "abort"`; it is written not to panic on anything it reads.
+
+use std::ffi::OsString;
+use std::process::ExitCode;
+
+mod exec;
+mod maint;
+mod probe;
+mod selftest;
+mod signals;
+
+/// JSON text for the modes that print an object.
+mod json {
+    /// `text` as a JSON string, quotes included.
+    pub fn string(text: &str) -> String {
+        let mut out = String::with_capacity(text.len() + 2);
+        out.push('"');
+        for c in text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                    out.push_str(&format!("\\u{:04x}", c as u32))
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn a_string_is_escaped() {
+            assert_eq!(
+                super::string("a\"b\\c\n\u{1}é"),
+                "\"a\\\"b\\\\c\\n\\u0001é\""
+            );
+        }
+    }
+}
+
+const USAGE: &str = "usage: shim exec|relay|maint|probe|selftest ...; see the shim's documentation";
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let Some((mode, rest)) = args.split_first() else {
+        eprintln!("openseat-shim: {USAGE}");
+        return ExitCode::from(2);
+    };
+    signals::close_inherited();
+    if matches!(mode.to_str(), Some("exec" | "relay" | "selftest"))
+        && let Err(e) = signals::block()
+    {
+        eprintln!("openseat-shim: cannot block the signals it passes on: {e}");
+        return ExitCode::from(126);
+    }
+    let status = match mode.to_str() {
+        Some("exec") => exec::exec(rest),
+        Some("relay") => exec::relay(rest),
+        Some("maint") => maint::run(rest),
+        Some("probe") => probe::run(rest),
+        Some("selftest") => selftest::run(rest),
+        // Internal: how `exec`, `relay` and `selftest` start a command.
+        Some("start") => signals::start(rest),
+        _ => {
+            eprintln!(
+                "openseat-shim: `{}` is not a mode; {USAGE}",
+                mode.to_string_lossy()
+            );
+            2
+        }
+    };
+    ExitCode::from(status)
+}
