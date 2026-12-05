@@ -13,9 +13,9 @@
 //! * `s`: the socket the instance listens on.
 
 use crate::backend::{
-    Backend, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Established, ExitReason,
-    HubSocketPlace, InstanceRef, ListedInstance, LogSink, ProbeResult, RunRef, Status, io_error,
-    unknown_instance,
+    Backend, Capabilities, Capacity, Check, EnvironmentRef, EnvironmentSpec, Established,
+    ExitReason, FileWork, HubSocketPlace, InstanceRef, ListedInstance, ListenMode, Location,
+    LogSink, Output, ProbeResult, RunRef, Status, Storage, io_error, unknown_instance,
 };
 use crate::env::{BuildSettings, EnvBuilder, LocalRunner};
 use crate::logs::{self, LogStream};
@@ -43,6 +43,8 @@ pub const TESTING_ONLY_WARNING: &str = "TESTING ONLY: content is not isolated";
 
 /// The log size at which `rotate_logs` rotates.
 pub const DEFAULT_MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
+/// How many rotated generations of an instance log `housekeeping` keeps.
+pub const LOG_GENERATIONS: u32 = 3;
 
 const META_FILE: &str = "meta.json";
 const EXIT_FILE: &str = "exit.json";
@@ -257,7 +259,30 @@ impl Backend for ProcessBackend {
              the Hub's database and keys and every space's secrets and files. Use it only \
              where every publisher is fully trusted and no secret of value is stored."
         ));
+        caps.location = Location::Node;
+        caps.listen_modes = vec![ListenMode::Unix];
+        caps.storage = Storage::Path;
+        caps.output = Output::File;
+        caps.file_work = FileWork::Backend;
+        caps.capacity = Capacity::Host;
+        caps.testing_only = true;
         caps
+    }
+
+    /// Rotates the instances' logs.
+    async fn housekeeping(&self) -> Result<()> {
+        let backend = self.clone();
+        tokio::task::spawn_blocking(move || {
+            backend.rotate_logs(DEFAULT_MAX_LOG_BYTES, LOG_GENERATIONS)
+        })
+        .await
+        .map_err(|e| {
+            Error::new(
+                ErrorCode::InstanceLost,
+                format!("rotating instance logs ended early: {e}"),
+            )
+        })?
+        .map(|_| ())
     }
 
     async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
@@ -916,6 +941,50 @@ mod tests {
         assert!(caps.require(&[]).is_ok(), "it requires nothing by default");
         let err = caps_err(dir.path());
         assert_eq!(err.code, ErrorCode::IsolationProtectionMissing);
+    }
+
+    #[tokio::test]
+    async fn it_declares_a_testing_backend_of_this_host_and_rotates_logs_in_housekeeping() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("d"), dir.path().join("r"));
+        let backend = ProcessBackend::new(layout.clone(), BuildSettings::default());
+        let caps = Backend::capabilities(&backend);
+        assert!(caps.testing_only);
+        assert!(
+            caps.unprotected(),
+            "every protection is established missing"
+        );
+        assert_eq!(caps.location, Location::Node);
+        assert_eq!(caps.listen_modes, [ListenMode::Unix]);
+        assert_eq!(caps.storage, Storage::Path);
+        assert_eq!(caps.output, Output::File);
+        assert_eq!(caps.file_work, FileWork::Backend);
+        assert_eq!(caps.capacity, Capacity::Host);
+        assert!(crate::kinds::check_declarations(&caps).is_ok());
+        assert_eq!(Backend::establish(&backend).await.unwrap(), caps);
+        assert_eq!(Backend::kind_version(&backend), "");
+
+        // A log over the limit is rotated; a sparse file is enough.
+        let logs = layout.instance_logs();
+        std::fs::create_dir_all(&logs).unwrap();
+        let log = logs.join("x.log");
+        std::fs::File::create(&log)
+            .unwrap()
+            .set_len(DEFAULT_MAX_LOG_BYTES + 1)
+            .unwrap();
+        Backend::housekeeping(&backend).await.unwrap();
+        assert!(crate::logs::rotated(&log, 1).exists());
+        assert!(std::fs::metadata(&log).map_or(0, |m| m.len()) <= DEFAULT_MAX_LOG_BYTES);
+    }
+
+    #[tokio::test]
+    async fn the_process_kind_moves_no_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("d"), dir.path().join("r"));
+        let backend = ProcessBackend::new(layout, BuildSettings::default());
+        let moves =
+            crate::conformance::lifecycle::moves_a_space_or_refuses(&backend, SpaceId::new()).await;
+        assert!(!moves);
     }
 
     fn caps_err(dir: &Path) -> Error {

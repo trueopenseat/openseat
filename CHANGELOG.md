@@ -2265,3 +2265,51 @@ Changed after the review:
   there (`docs/platforms.md`); no package is built.
 - A 24-hour run, and a reading of the helper and the build proxy by a
   person other than their author.
+
+### Stage 4, piece 4.1-A: the interface of several backends
+
+- A protection not yet established is `Pending`, with its reason. The
+  `systemd` backend declares every protection pending until its probe has
+  run, after a probe that could not be run, and for a protection the
+  probe left undecided because attempts were not made. Only an attempt
+  that succeeded, or could not be judged, makes a protection missing.
+  `Pending` meets no requirement. Text output shows `PENDING: <reason>`;
+  the record shows `pending`. `openseat-hub check` says `PENDING` where it
+  said `PARTIAL` for a protection whose attempts were not made.
+- A backend declares where it runs, how instances listen, where its
+  storage is, how output is read, who does the file work, what its
+  capacity is counted against, its platforms, and whether it is for
+  testing only. Each has every value of the design; a stored record
+  without them reads with the values of this host. `process` declares
+  itself testing only.
+- The declarations answer whether a backend is unprotected
+  (`distinct_identity` missing or partial, or `fs_isolation` missing, for
+  instances or builds; never a pending one), and which required
+  protections refuse an instance of a version already deployed (missing
+  or partial only).
+- The interface gains, each with a default so that no implementation
+  changes: `space_data_empty`, `hand_over_space` and `take_space`, which
+  every real kind answers as unsupported until moves are built;
+  `establish`; `housekeeping`, in which the `process` kind rotates its
+  instances' logs, moved from the Hub; and `kind_version`.
+- `Environments` moved from `openseat-deploy` to `openseat-exec`, with its
+  implementations; `openseat-deploy` re-exports it.
+- `openseat_exec::set::Backends`, not yet used by the Hub: named backends,
+  each operation routed by what the store records for the space, the
+  version, the run or the environment, or by the backend that started or
+  listed an instance on this node. A name that is not configured is
+  refused as missing, something recorded on no backend as unassigned, and
+  nothing falls through to another backend. Operations that start or
+  prepare something refuse a stopped backend; those that stop, list, read
+  or remove do not. Removing a space or an environment with no recorded
+  backend removes nothing. `Records` is what it reads; an implementation
+  in memory serves tests.
+- `openseat_exec::kinds::make` builds a backend from its entry and refuses
+  a kind that declares `remote`, `tcp` or `volume`.
+- The fake backend: every declaration settable, the three operations of a
+  move recorded and scriptable, a constructor that declares a stream of
+  output and a capacity of its own, and `Environments` from what a test
+  gives it.
+- The conformance suite asks every kind for the three operations of a
+  move: a kind that has them passes a round trip, any other answers
+  unsupported for all three.

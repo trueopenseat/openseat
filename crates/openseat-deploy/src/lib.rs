@@ -58,11 +58,7 @@ pub use variants::variant_values_hold;
 
 use openseat_content::Registry;
 use openseat_dispatch::{Clock, Dispatcher, WantedSpec};
-use openseat_exec::env::EnvBuilder;
-use openseat_exec::env::{ResolveRequest, Resolved};
-use openseat_exec::process::ProcessBackend;
-use openseat_exec::systemd::SystemdBackend;
-use openseat_exec::{BoxFuture, DynBackend, EnvironmentSpec, LogSink};
+use openseat_exec::DynBackend;
 use openseat_secrets::{Sealer, secret_binding};
 use openseat_store::model::{Millis, Space, Version};
 use openseat_store::repo::Store;
@@ -70,144 +66,17 @@ use openseat_telemetry::Metrics;
 use openseat_types::api::ErrorBody;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::event::{Event, EventSink};
-use openseat_types::id::{BuildId, ChangeId, DeploymentId, SpaceId, UserId};
+use openseat_types::id::{ChangeId, DeploymentId, SpaceId, UserId};
 use openseat_types::paths::Layout;
-use openseat_types::plan::EnvironmentPlan;
 use openseat_types::settings::SpaceSettings;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
 
-/// Planning and removing environments. `DynBackend::prepare` builds one;
-/// what comes before a build and after an environment's last use is not
-/// part of that interface, so the Hub passes it in beside the backend.
-/// Implemented for the environment builder and for the backends that own
-/// one.
-pub trait Environments: Send + Sync + 'static {
-    /// Reads the lockfile a plan names, chooses the interpreter and
-    /// computes the environment's key. Nothing is built.
-    fn plan(
-        &self,
-        plan: &EnvironmentPlan,
-        bundle_dir: &Path,
-        space: SpaceId,
-    ) -> Result<EnvironmentSpec>;
-
-    /// As `plan`, for a plan with extra build steps: the environment is
-    /// then private to the space and to the bundle `bundle`, and its key
-    /// covers the steps. Without steps it is `plan`.
-    fn plan_with_steps(
-        &self,
-        plan: &EnvironmentPlan,
-        bundle_dir: &Path,
-        space: SpaceId,
-        steps: &[openseat_types::plan::PlanStep],
-        bundle: &str,
-    ) -> Result<EnvironmentSpec> {
-        let spec = self.plan(plan, bundle_dir, space)?;
-        Ok(openseat_exec::env::with_steps(
-            spec, steps, bundle_dir, bundle,
-        ))
-    }
-
-    /// Whether the finished environment was built for another platform
-    /// than this host's. `None` when there is no finished environment.
-    fn platform_changed(&self, key: &str) -> Option<bool>;
-
-    /// Removes an environment's files. Succeeds when there are none.
-    fn remove(&self, key: &str) -> Result<()>;
-
-    /// Chooses package versions for a Python package file in the sandbox
-    /// of a build (stage 3b): the resolution of a converted bundle that
-    /// came without a lockfile. Without an implementation it is refused.
-    fn resolve(&self, request: ResolveRequest, log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
-        let _ = (request, log);
-        Box::pin(async {
-            Err(Error::new(
-                ErrorCode::ConnectResolveFailed,
-                "this server cannot choose package versions",
-            ))
-        })
-    }
-
-    /// Removes what a resolution of this id left when the Hub stopped
-    /// during it. Succeeds when there is nothing.
-    fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>> {
-        let _ = id;
-        Box::pin(async { Ok(()) })
-    }
-}
-
-impl Environments for EnvBuilder {
-    /// The `process` backend's way: a child process of the Hub. Tests
-    /// that give the deployer a bare builder get this.
-    fn resolve(&self, request: ResolveRequest, log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
-        Box::pin(async move {
-            EnvBuilder::resolve(self, &request, log, &openseat_exec::env::LocalRunner).await
-        })
-    }
-
-    fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move { EnvBuilder::discard_resolution(self, id) })
-    }
-
-    fn plan(
-        &self,
-        plan: &EnvironmentPlan,
-        bundle_dir: &Path,
-        space: SpaceId,
-    ) -> Result<EnvironmentSpec> {
-        EnvBuilder::plan(self, plan, bundle_dir, space)
-    }
-
-    fn platform_changed(&self, key: &str) -> Option<bool> {
-        EnvBuilder::platform_changed(self, key)
-    }
-
-    fn remove(&self, key: &str) -> Result<()> {
-        EnvBuilder::remove(self, key)
-    }
-}
-
-macro_rules! environments_of_backend {
-    ($backend:ty) => {
-        impl Environments for $backend {
-            fn plan(
-                &self,
-                plan: &EnvironmentPlan,
-                bundle_dir: &Path,
-                space: SpaceId,
-            ) -> Result<EnvironmentSpec> {
-                self.env_builder().plan(plan, bundle_dir, space)
-            }
-
-            fn platform_changed(&self, key: &str) -> Option<bool> {
-                self.env_builder().platform_changed(key)
-            }
-
-            fn remove(&self, key: &str) -> Result<()> {
-                self.env_builder().remove(key)
-            }
-
-            fn resolve(
-                &self,
-                request: ResolveRequest,
-                log: LogSink,
-            ) -> BoxFuture<'_, Result<Resolved>> {
-                Box::pin(async move { <$backend>::resolve(self, &request, log).await })
-            }
-
-            fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>> {
-                Box::pin(async move { <$backend>::discard_resolution(self, id).await })
-            }
-        }
-    };
-}
-
-environments_of_backend!(ProcessBackend);
-environments_of_backend!(SystemdBackend);
+/// Planning and removing environments, beside the backend. It lives with
+/// the backend interface, which implements it for the kinds.
+pub use openseat_exec::Environments;
 
 /// Counts kept beside the metrics, readable without a collector.
 #[derive(Debug, Default)]

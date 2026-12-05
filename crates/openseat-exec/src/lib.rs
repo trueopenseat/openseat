@@ -1,7 +1,11 @@
 //! The execution backend interface, its implementations and environment builds.
 //!
-//! * [`backend`]: the `Backend` interface of the core specification, and
-//!   `DynBackend`, its form for `Arc<dyn DynBackend>`.
+//! * [`backend`]: the `Backend` interface of the core specification,
+//!   `DynBackend`, its form for `Arc<dyn DynBackend>`, the declarations a
+//!   kind makes, and `Environments`.
+//! * [`set`]: the Hub's named backends, each operation routed by what the
+//!   store records; [`kinds`]: the one place that builds a kind from its
+//!   configuration; [`error`]: what they refuse with.
 //! * [`fake`]: an in-memory backend for other crates' tests.
 //! * [`process`]: the testing-only backend that runs plain child processes.
 //! * [`systemd`]: the client side of the systemd backend over the root
@@ -15,18 +19,22 @@ pub mod backend;
 pub mod build_proxy;
 pub mod conformance;
 pub mod env;
+pub mod error;
 pub mod fake;
 pub mod hub_dir;
+pub mod kinds;
 pub mod logs;
 pub mod probe;
 mod proc;
 pub mod process;
 pub mod runs;
+pub mod set;
 pub mod systemd;
 
 pub use backend::{
-    Backend, BoxFuture, Capabilities, Check, DynBackend, EnvKind, EnvironmentRef, EnvironmentSpec,
-    Established, ExitReason, HubSocketPlace, InstanceRef, Interpreter, ListedInstance, ListenMode,
-    LogSink, ProbeResult, Protection, ProtectionReport, RunRef, Status,
+    Backend, BoxFuture, Capabilities, Capacity, Check, DynBackend, EnvKind, EnvironmentRef,
+    EnvironmentSpec, Environments, Established, ExitReason, FileWork, HubSocketPlace, InstanceRef,
+    Interpreter, ListedInstance, ListenMode, Location, LogSink, Output, ProbeResult, Protection,
+    ProtectionReport, RunRef, Status, Storage,
 };
 pub use logs::{LogLine, LogStream};

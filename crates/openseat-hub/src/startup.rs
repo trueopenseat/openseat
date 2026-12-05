@@ -13,7 +13,7 @@ use openseat_deploy::{Deployer, Parts};
 use openseat_dispatch::{Clock, DispatchOptions, Dispatcher, SystemClock, WantedSpec};
 use openseat_exec::DynBackend;
 use openseat_exec::logs::instance_log;
-use openseat_exec::process::{DEFAULT_MAX_LOG_BYTES, ProcessBackend};
+use openseat_exec::process::ProcessBackend;
 use openseat_exec::systemd::SystemdBackend;
 use openseat_exec::systemd::helper_client::HelperClient;
 use openseat_proxy::{ProxyConfig, ProxyService};
@@ -41,8 +41,6 @@ const HOUSEKEEPING: Duration = Duration::from_secs(60 * 60);
 const ADOPT_RETRY: Duration = Duration::from_secs(10);
 /// How often the instances are looked at for log files to export.
 const LOG_EXPORT_POLL: Duration = Duration::from_secs(2);
-/// How many rotated generations of an instance log are kept.
-const LOG_GENERATIONS: u32 = 3;
 
 fn private_dir(path: &Path) -> Result<(), String> {
     std::fs::DirBuilder::new()
@@ -730,15 +728,11 @@ pub async fn housekeeping(app: &App) {
         tracing::warn!("removing expired sessions failed: {}", e.message);
     }
     app.integrations.sweep(now_ms()).await;
-    if let BackendHandle::Process(process) = &app.backend_handle {
-        let process = process.clone();
-        let rotated = tokio::task::spawn_blocking(move || {
-            process.rotate_logs(DEFAULT_MAX_LOG_BYTES, LOG_GENERATIONS)
-        })
-        .await;
-        if let Ok(Err(e)) = rotated {
-            tracing::warn!("rotating instance logs failed: {}", e.message);
-        }
+    // The `process` kind rotates its instances' logs.
+    if let BackendHandle::Process(process) = &app.backend_handle
+        && let Err(e) = DynBackend::housekeeping(process).await
+    {
+        tracing::warn!("rotating instance logs failed: {}", e.message);
     }
 }
 

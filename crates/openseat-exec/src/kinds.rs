@@ -1,0 +1,156 @@
+//! The kinds' factory: the one place that turns a `[[backends]]` entry
+//! into a backend. Nothing else names a kind's type or matches on its
+//! `BackendKind`.
+
+use crate::backend::{Capabilities, ListenMode, Location, Storage};
+use crate::env::BuildSettings;
+use crate::process::ProcessBackend;
+use crate::runs::OutputLimits;
+use crate::set::KindBackend;
+use crate::systemd::SystemdBackend;
+use crate::systemd::helper_client::HelperClient;
+use openseat_types::config::{BackendConfig, BackendKind, HubConfig};
+use openseat_types::helper_protocol::HELPER_SOCKET;
+use openseat_types::paths::Layout;
+use std::sync::Arc;
+
+/// Builds the backend of one entry, and refuses it when it declares what
+/// this stage cannot serve (`check_declarations`).
+///
+/// `builds` are the settings of environment builds, which the Hub makes
+/// from its configuration and the content types; the part that names the
+/// kind in an environment's key is set here.
+pub fn make(
+    config: &HubConfig,
+    entry: &BackendConfig,
+    layout: &Layout,
+    mut builds: BuildSettings,
+) -> Result<Arc<dyn KindBackend>, String> {
+    let backend: Arc<dyn KindBackend> = match entry.kind {
+        BackendKind::Process => {
+            builds.backend = "process".to_owned();
+            Arc::new(
+                ProcessBackend::new(layout.clone(), builds).with_output_limits(OutputLimits {
+                    size: config.limits.output_size.as_bytes(),
+                    files: u64::from(config.limits.output_files),
+                }),
+            )
+        }
+        BackendKind::Systemd => Arc::new(SystemdBackend::new(
+            layout.clone(),
+            HelperClient::new(HELPER_SOCKET),
+            builds,
+        )),
+        // A kind that only test builds have is never built here: the test
+        // gives its fake. Written so that such a variant compiles in.
+        #[allow(unreachable_patterns)]
+        other => {
+            return Err(format!(
+                "the backend `{}` of kind `{other:?}` is given by the test that configures it; \
+                 it is never built from the configuration",
+                entry.name
+            ));
+        }
+    };
+    check_declarations(&backend.capabilities())
+        .map_err(|why| format!("the backend `{}`: {why}", entry.name))?;
+    Ok(backend)
+}
+
+/// Refuses what a kind may declare but this stage cannot serve: a backend
+/// that runs elsewhere, instances that listen over TCP, and storage the
+/// backend mounts. Names each.
+pub fn check_declarations(caps: &Capabilities) -> Result<(), String> {
+    let mut refused = Vec::new();
+    if caps.location == Location::Remote {
+        refused.push("`location = remote`: only backends on the Hub's own host are served");
+    }
+    if caps.listen_modes.contains(&ListenMode::Tcp) {
+        refused.push("`listen = tcp`: instances listen on a Unix socket only");
+    }
+    if caps.storage == Storage::Volume {
+        refused.push("`storage = volume`: only directories on the Hub's host are served");
+    }
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the kind `{}` declares what this version cannot serve: {}",
+            caps.kind,
+            refused.join("; ")
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{Capacity, Established, FileWork, Output};
+
+    fn caps() -> Capabilities {
+        Capabilities::uniform("k", &Established::Tested)
+    }
+
+    #[test]
+    fn remote_tcp_and_volume_are_refused_by_name_and_the_rest_is_accepted() {
+        assert!(check_declarations(&caps()).is_ok());
+
+        let mut remote = caps();
+        remote.location = Location::Remote;
+        let err = check_declarations(&remote).unwrap_err();
+        assert!(err.contains("location = remote"), "{err}");
+
+        let mut tcp = caps();
+        tcp.listen_modes.push(ListenMode::Tcp);
+        let err = check_declarations(&tcp).unwrap_err();
+        assert!(err.contains("listen = tcp"), "{err}");
+
+        let mut volume = caps();
+        volume.storage = Storage::Volume;
+        let err = check_declarations(&volume).unwrap_err();
+        assert!(err.contains("storage = volume"), "{err}");
+
+        // What a kind may declare in this stage.
+        let mut accepted = caps();
+        accepted.file_work = FileWork::Workload;
+        accepted.output = Output::Stream;
+        accepted.capacity = Capacity::Own;
+        accepted.platforms = vec!["an-image".into()];
+        assert!(check_declarations(&accepted).is_ok());
+    }
+
+    #[test]
+    fn each_kind_of_the_configuration_is_built_with_its_declarations() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("d"), dir.path().join("r"));
+        let config = HubConfig::default();
+        // Read from text, so that keys added to an entry need no change here.
+        let entry = |kind: &str| -> BackendConfig {
+            toml::from_str(&format!(
+                "name = \"here\"\nkind = \"{kind}\"\ndefault = true"
+            ))
+            .unwrap()
+        };
+        let process = make(
+            &config,
+            &entry("process"),
+            &layout,
+            BuildSettings::default(),
+        )
+        .unwrap();
+        let caps = process.capabilities();
+        assert_eq!(caps.kind, "process");
+        assert!(caps.testing_only);
+        let systemd = make(
+            &config,
+            &entry("systemd"),
+            &layout,
+            BuildSettings::default(),
+        )
+        .unwrap();
+        let caps = systemd.capabilities();
+        assert_eq!(caps.kind, "systemd");
+        assert!(!caps.testing_only);
+        assert!(!systemd.kind_version().is_empty());
+    }
+}

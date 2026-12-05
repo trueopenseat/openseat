@@ -6,18 +6,20 @@
 //! `scripts/host-tests.sh`). The tests in this file use a stand-in helper
 //! socket and need no host.
 //!
-//! This backend declares every protection missing until `establish` has
+//! This backend declares every protection pending until `establish` has
 //! asked the helper to attempt the forbidden actions in probe units. What
-//! the probe did not see refused is never declared present.
+//! the probe did not see refused is never declared present; only an
+//! attempt that succeeded, or could not be judged, makes it missing.
 
 pub mod helper_client;
 pub mod protocol;
 pub mod runtime_dir;
 
 use crate::backend::{
-    Backend, Capabilities, Check, EnvKind, EnvironmentRef, EnvironmentSpec, Established,
-    ExitReason, HubSocketPlace, InstanceRef, ListedInstance, LogSink, ProbeResult, Protection,
-    ProtectionReport, RunRef, Status, io_error, unknown_instance,
+    Backend, Capabilities, Capacity, Check, EnvKind, EnvironmentRef, EnvironmentSpec, Established,
+    ExitReason, FileWork, HubSocketPlace, InstanceRef, ListedInstance, ListenMode, Location,
+    LogSink, Output, ProbeResult, Protection, ProtectionReport, RunRef, Status, Storage, io_error,
+    unknown_instance,
 };
 use crate::env::{BuildJob, BuildOutcome, BuildRunner, BuildSettings, EnvBuilder};
 use crate::logs::{self, LogStream};
@@ -81,7 +83,7 @@ pub struct SystemdBackend {
 impl SystemdBackend {
     pub fn new(layout: Layout, client: HelperClient, mut builds: BuildSettings) -> Self {
         builds.backend = "systemd".to_owned();
-        let not_checked = Established::missing(
+        let not_checked = Established::pending(
             "not established yet; `openseat-hub check` tests each protection through the helper",
         );
         Self {
@@ -93,7 +95,7 @@ impl SystemdBackend {
     }
 
     /// Records what a probe established. Until this is called, every
-    /// protection is declared missing.
+    /// protection is declared pending.
     pub fn set_protections(&self, protections: Vec<ProtectionReport>) {
         *self.protections.write().unwrap_or_else(|e| e.into_inner()) = protections;
     }
@@ -101,7 +103,7 @@ impl SystemdBackend {
     /// Has the helper attempt every forbidden action in probe units,
     /// records which protections held, and returns the single checks.
     /// When the helper cannot be asked, every protection is recorded as
-    /// missing with the reason.
+    /// pending with the reason: nothing was seen.
     pub async fn establish(&self) -> Result<Vec<ProbeCheck>> {
         match self.client.probe().await {
             Ok(checks) => {
@@ -109,7 +111,7 @@ impl SystemdBackend {
                 Ok(checks)
             }
             Err(e) => {
-                let reason = Established::missing(format!("the host could not be probed: {e}"));
+                let reason = Established::pending(format!("the host could not be probed: {e}"));
                 self.set_protections(Capabilities::uniform("systemd", &reason).protections);
                 Err(e.into())
             }
@@ -255,14 +257,34 @@ fn established(protection: Protection, scope: ProbeScope, checks: &[ProbeCheck])
     }
 }
 
-/// The six protections as a probe established them.
+/// The six protections as a probe established them. A protection the
+/// probe left undecided (see [`undecided`]) is pending where it is not
+/// present: no attempt of it succeeded.
 pub fn protections_from(checks: &[ProbeCheck]) -> Vec<ProtectionReport> {
+    let undecided = undecided(checks);
+    let pending = |state: Established| match state {
+        Established::Missing { reason } => Established::Pending { reason },
+        Established::Partial { limit } => Established::Pending { reason: limit },
+        other => other,
+    };
     Protection::ALL
         .into_iter()
-        .map(|protection| ProtectionReport {
-            protection,
-            instances: established(protection, ProbeScope::Instances, checks),
-            builds: established(protection, ProbeScope::Builds, checks),
+        .map(|protection| {
+            let instances = established(protection, ProbeScope::Instances, checks);
+            let builds = established(protection, ProbeScope::Builds, checks);
+            if undecided.contains(&protection) {
+                ProtectionReport {
+                    protection,
+                    instances: pending(instances),
+                    builds: pending(builds),
+                }
+            } else {
+                ProtectionReport {
+                    protection,
+                    instances,
+                    builds,
+                }
+            }
         })
         .collect()
 }
@@ -312,7 +334,25 @@ impl Backend for SystemdBackend {
             .clone();
         caps.warning = standing_warning(&caps.protections);
         caps.note = Some(UNVERIFIED.to_owned());
+        caps.location = Location::Node;
+        caps.listen_modes = vec![ListenMode::Unix];
+        caps.storage = Storage::Path;
+        caps.output = Output::File;
+        caps.file_work = FileWork::Backend;
+        caps.capacity = Capacity::Host;
+        caps.testing_only = false;
         caps
+    }
+
+    /// The helper's probe. A probe that could not be run leaves every
+    /// protection pending, and is the error.
+    async fn establish(&self) -> Result<Capabilities> {
+        SystemdBackend::establish(self).await?;
+        Ok(Backend::capabilities(self))
+    }
+
+    fn kind_version(&self) -> String {
+        format!("helper protocol {}", protocol::PROTOCOL_VERSION)
     }
 
     async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
@@ -1248,21 +1288,36 @@ mod tests {
         let reports = protections_from(&checks);
         let report = |p: Protection| reports.iter().find(|r| r.protection == p).unwrap().clone();
 
-        // Not made at all: missing, in so many words. Not present.
+        // Not made at all, and undecided: pending, in so many words. Not
+        // present, and not missing either: nothing was seen.
         match report(Protection::ResourceLimits).instances {
-            Established::Missing { reason } => {
+            Established::Pending { reason } => {
                 assert!(reason.contains("`memory` was not attempted"), "{reason}");
                 assert!(!reason.contains("succeeded"), "{reason}");
             }
             other => panic!("{other:?}"),
         }
-        // One of two not made: partial, which meets no requirement.
+        assert_eq!(
+            report(Protection::ResourceLimits).builds,
+            Established::Tested
+        );
+        // One of two not made: pending too, which meets no requirement.
         match report(Protection::PeerIsolation).instances {
-            Established::Partial { limit } => {
-                assert!(limit.contains("`peer-tmp` was not attempted"), "{limit}");
+            Established::Pending { reason } => {
+                assert!(reason.contains("`peer-tmp` was not attempted"), "{reason}");
             }
             other => panic!("{other:?}"),
         }
+        // One not made and another succeeded: missing, decided.
+        assert!(matches!(
+            report(Protection::NetworkPolicy).instances,
+            Established::Missing { .. }
+        ));
+        // One not made and one not judged: missing, decided.
+        assert!(matches!(
+            report(Protection::DistinctIdentity).instances,
+            Established::Missing { .. }
+        ));
         for protection in Protection::ALL {
             let r = report(protection);
             assert_eq!(
@@ -1300,12 +1355,65 @@ mod tests {
         assert_eq!(err.code, ErrorCode::IsolationProtectionMissing);
         let caps = backend.capabilities();
         assert_eq!(caps.missing(&Protection::ALL).len(), 6);
-        match &caps.report(Protection::FsIsolation).unwrap().instances {
-            Established::Missing { reason } => {
-                assert!(reason.contains("could not be probed"), "{reason}");
+        // A probe that could not be run saw nothing: pending, not missing.
+        for report in &caps.protections {
+            for state in [&report.instances, &report.builds] {
+                match state {
+                    Established::Pending { reason } => {
+                        assert!(reason.contains("could not be probed"), "{reason}");
+                    }
+                    other => panic!("{other:?}"),
+                }
             }
-            other => panic!("{other:?}"),
         }
+        assert!(!caps.unprotected());
+        assert_eq!(caps.refuses_instance(&Protection::ALL), None);
+        // The interface's form says the same, and fails the same way.
+        let err = Backend::establish(&backend).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::IsolationProtectionMissing);
+    }
+
+    #[test]
+    fn before_its_probe_every_protection_is_pending_and_the_declarations_are_the_hosts() {
+        let backend = SystemdBackend::new(
+            Layout::new("/nonexistent/data", "/nonexistent/run"),
+            HelperClient::new("/nonexistent/helper.sock"),
+            BuildSettings::default(),
+        );
+        let caps = backend.capabilities();
+        for report in &caps.protections {
+            assert!(
+                matches!(report.instances, Established::Pending { .. }),
+                "{report:?}"
+            );
+            assert!(
+                matches!(report.builds, Established::Pending { .. }),
+                "{report:?}"
+            );
+        }
+        assert_eq!(caps.missing(&Protection::ALL).len(), 6);
+        assert!(!caps.unprotected());
+        assert_eq!(caps.location, Location::Node);
+        assert_eq!(caps.listen_modes, [ListenMode::Unix]);
+        assert_eq!(caps.storage, Storage::Path);
+        assert_eq!(caps.output, Output::File);
+        assert_eq!(caps.file_work, FileWork::Backend);
+        assert_eq!(caps.capacity, Capacity::Host);
+        assert!(!caps.testing_only);
+        assert!(crate::kinds::check_declarations(&caps).is_ok());
+        assert_eq!(Backend::kind_version(&backend), "helper protocol 3");
+    }
+
+    #[tokio::test]
+    async fn the_systemd_kind_moves_no_space() {
+        let backend = SystemdBackend::new(
+            Layout::new("/nonexistent/data", "/nonexistent/run"),
+            HelperClient::new("/nonexistent/helper.sock"),
+            BuildSettings::default(),
+        );
+        let moves =
+            crate::conformance::lifecycle::moves_a_space_or_refuses(&backend, SpaceId::new()).await;
+        assert!(!moves, "no real kind moves a space before Step 0");
     }
 
     #[tokio::test]
