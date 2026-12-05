@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 openseat-types.workspace = true
+openseat-shim.workspace = true
 listenfd.workspace = true
 rustix = { workspace = true, features = ["net"] }
 serde.workspace = true

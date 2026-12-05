@@ -2759,6 +2759,7 @@ name = "openseat-helper"
 version = "0.1.0"
 dependencies = [
  "listenfd",
+ "openseat-shim",
  "openseat-types",
  "rustix",
  "serde",
