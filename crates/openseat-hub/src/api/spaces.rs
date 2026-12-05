@@ -109,8 +109,17 @@ async fn job_of(app: &App, space: &model::Space) -> ApiResult<Option<openseat_de
 }
 
 /// The space as `viewer` sees it: its owner also sees whether its state
-/// is approved (B13).
+/// is approved (B13). Everyone who sees it sees the protections its
+/// backend was established to lack (C42).
 pub async fn space_out(app: &App, space: model::Space, viewer: UserId) -> ApiResult<Space> {
+    let unprotected = app.unprotected(&space);
+    let mut out = space_fields(app, space, viewer).await?;
+    out.unprotected = unprotected;
+    Ok(out)
+}
+
+/// The fields of [`space_out`] that do not come from the safeguards.
+async fn space_fields(app: &App, space: model::Space, viewer: UserId) -> ApiResult<Space> {
     let hub = app.store.space_hub(space.id).await?;
     let owner_approval = if viewer == space.owner_id {
         Some(super::attachments::approval_out(app, &hub.approved, &space).await?)
@@ -196,8 +205,9 @@ pub fn check_visibility(app: &App, visibility: Visibility) -> ApiResult<()> {
     if visibility == Visibility::Public && !app.public_spaces_allowed() {
         return Err(Error::new(
             ErrorCode::IsolationProtectionMissing,
-            "This Hub runs content on the testing-only `process` backend, which does not \
-             isolate it. Public spaces are not available here; use `private` or `all_users`.",
+            "This Hub runs content on a backend that does not keep it from the Hub's user, \
+             such as the testing-only `process` backend. Public spaces are not available here; \
+             use `private` or `all_users`.",
         )
         .into());
     }

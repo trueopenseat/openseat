@@ -126,6 +126,11 @@ pub fn content_security_policy(targets: &[String]) -> String {
     policy
 }
 
+/// What every page of a Hub with a testing-only backend says after the
+/// testing line.
+pub const TEST_INSTALLATION_NOTICE: &str =
+    "This is a test installation; do not enter real credentials.";
+
 /// What a page says besides its form.
 pub enum Note<'a> {
     None,
@@ -163,11 +168,15 @@ pub fn page_with_targets(
         Note::Error(text) => format!("<p class=\"note\" role=\"alert\">{}</p>", escape(text)),
         Note::Info(text) => format!("<p class=\"note info\">{}</p>", escape(text)),
     };
-    // The standing warning of a testing-only backend is on every page.
+    // The standing warning of a testing-only backend is on every page, the
+    // sign-in and consent pages among them. It follows the declaration
+    // `testing_only` and nothing else: a backend's warning alone, such as
+    // that of a host not probed yet, never shows it (C38).
     let warning = if app.all_capabilities().iter().any(|caps| caps.testing_only) {
         format!(
-            "<p class=\"warn\">{}</p>",
-            escape(openseat_exec::process::TESTING_ONLY_WARNING)
+            "<p class=\"warn\">{}. {}</p>",
+            escape(openseat_exec::process::TESTING_ONLY_WARNING),
+            escape(TEST_INSTALLATION_NOTICE)
         )
     } else {
         String::new()

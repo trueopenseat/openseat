@@ -504,6 +504,13 @@ async fn report_with(config: &HubConfig, made: &[startup::Made]) -> (String, boo
     // systemd backend the helper now attempts each forbidden action in
     // probe units; nothing is taken from a setting.
     let mut established: Vec<(&BackendConfig, Capabilities, Probed)> = Vec::new();
+    // What C50's start refusal looks at: the declarations before anything
+    // is established.
+    let declared_unprotected: Vec<String> = made
+        .iter()
+        .filter(|(_, backend)| backend.capabilities().unprotected())
+        .map(|(entry, _)| entry.name.clone())
+        .collect();
     for (entry, backend) in made {
         let probed = match backend.establish().await {
             Err(e) => Some(Err(e.message)),
@@ -679,6 +686,18 @@ async fn report_with(config: &HubConfig, made: &[startup::Made]) -> (String, boo
         );
     }
 
+    check_safeguards(
+        &mut out,
+        config,
+        &established
+            .iter()
+            .map(|(entry, caps, _)| (entry.name.as_str(), caps))
+            .collect::<Vec<_>>(),
+        &declared_unprotected,
+        &mut problems,
+    )
+    .await;
+
     check_content_types(&mut out, config, &Checker::of_this_program(), &mut problems).await;
 
     check_sign_in(&mut out, config, &mut problems).await;
@@ -696,6 +715,87 @@ async fn report_with(config: &HubConfig, made: &[startup::Made]) -> (String, boo
         }
     );
     (out, ok)
+}
+
+/// The safeguards of stage 4 (C25, C50): for each backend whether it is
+/// unprotected and when the running Hub last recorded what it
+/// established, and the start refusal over what the database holds or the
+/// configuration names, as a start would make it. The database is read
+/// read-only, also while a Hub runs on it.
+async fn check_safeguards(
+    out: &mut String,
+    config: &HubConfig,
+    established: &[(&str, &Capabilities)],
+    declared_unprotected: &[String],
+    problems: &mut u32,
+) {
+    use openseat_store::sqlite::SqliteStore;
+    let _ = writeln!(out, "safeguards:");
+    let database = config::layout(config).database();
+    let facts = SqliteStore::read_safeguard_facts(&database).await;
+    if let Err(e) = &facts {
+        let _ = writeln!(
+            out,
+            "  the database {} cannot be read ({e}): what it holds is not checked",
+            database.display()
+        );
+    }
+    let facts = facts.unwrap_or_default();
+    for (name, caps) in established {
+        use openseat_exec::{Established, Protection as Kept};
+        let pending = [Kept::DistinctIdentity, Kept::FsIsolation]
+            .into_iter()
+            .filter_map(|p| caps.report(p))
+            .any(|r| {
+                matches!(r.instances, Established::Pending { .. })
+                    || matches!(r.builds, Established::Pending { .. })
+            });
+        let state = if caps.unprotected() {
+            if config.safeguards.allow_unprotected {
+                "UNPROTECTED: content runs as the Hub's user; `allow_unprotected` is set, so \
+                 every publisher gets every external token"
+            } else {
+                "UNPROTECTED: content runs as the Hub's user; no external token is given, and \
+                 no secret, integration or connection is stored"
+            }
+        } else if pending {
+            "PENDING: whether content can read what the Hub's user reads is not established \
+             yet; the safeguards apply once a probe finds it can"
+        } else {
+            "not unprotected: content cannot read what the Hub's user reads"
+        };
+        let _ = writeln!(out, "  backend `{name}`: {state}");
+        match facts.checks.iter().find(|check| check.backend == *name) {
+            Some(check) => {
+                let by = if check.kind_version.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {}", check.kind_version)
+                };
+                let _ = writeln!(
+                    out,
+                    "    protections last established by the Hub at {} (Hub {}{by})",
+                    openseat_types::api::Timestamp::from_millis(check.checked_at),
+                    check.hub_version
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "    protections not recorded yet: the Hub records them at its start"
+                );
+            }
+        }
+    }
+    let stored = crate::safeguards::Stored {
+        integrations: usize::try_from(facts.integrations).unwrap_or(usize::MAX),
+        connections: usize::try_from(facts.connections).unwrap_or(usize::MAX),
+        secrets: usize::try_from(facts.secrets).unwrap_or(usize::MAX),
+    };
+    if let Err(refusal) = crate::safeguards::start_refusal(config, declared_unprotected, stored) {
+        *problems += 1;
+        let _ = writeln!(out, "  PROBLEM: {refusal}");
+    }
 }
 
 /// What a backend established, with the single attempts of a kind that

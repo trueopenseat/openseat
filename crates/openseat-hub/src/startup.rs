@@ -465,11 +465,21 @@ async fn probe_until_decided<F, Fut>(
 /// protection, so deployments that require it are refused; but it is no
 /// sign of a missing protection either, so the Hub does not stay that way
 /// until it is restarted: the backend is tried again.
-async fn establish_at_start(backends: &Backends) {
+async fn establish_at_start(backends: &Backends, observer: &Arc<crate::safeguards::Observer>) {
     for (name, result) in backends.establish_all().await {
         let Some(named) = backends.get(&name) else {
             continue;
         };
+        // What it declares now, established or still pending, is recorded,
+        // counted and, when unprotected, written as an event (C25, C43).
+        observer
+            .established(
+                &name,
+                &named.backend.capabilities(),
+                named.backend.kind_version(),
+                true,
+            )
+            .await;
         let required = crate::state::config_protections(&named.required);
         let result = result.map_err(|e| e.message);
         let Some(again) = probe_again(&result, &required) else {
@@ -492,10 +502,24 @@ async fn establish_at_start(backends: &Backends) {
             ),
         }
         let backend = Arc::clone(&named.backend);
+        let observer = Arc::clone(observer);
         tokio::spawn(probe_until_decided(
             move || {
                 let backend = Arc::clone(&backend);
-                async move { backend.establish().await.map_err(|e| e.message) }
+                let observer = Arc::clone(&observer);
+                let name = name.clone();
+                async move {
+                    let result = backend.establish().await.map_err(|e| e.message);
+                    observer
+                        .established(
+                            &name,
+                            &backend.capabilities(),
+                            backend.kind_version(),
+                            false,
+                        )
+                        .await;
+                    result
+                }
             },
             required,
             PROBE_DELAYS,
@@ -670,6 +694,21 @@ async fn build_app(
     );
     let made = make_backends(&config, &layout, given)?;
     let budgets = own_budgets(&made)?;
+    // C50: a backend unprotected by its declarations, before anything is
+    // established, refuses a start over what it should not hold.
+    let declared_unprotected: Vec<String> = made
+        .iter()
+        .filter(|(_, backend)| backend.capabilities().unprotected())
+        .map(|(entry, _)| entry.name.clone())
+        .collect();
+    if !declared_unprotected.is_empty() {
+        let stored = crate::safeguards::Stored::of(&store).await?;
+        crate::safeguards::start_refusal(&config, &declared_unprotected, stored)?;
+    }
+    let kinds: HashMap<String, String> = made
+        .iter()
+        .map(|(entry, _)| (entry.name.clone(), entry.kind.as_str().to_owned()))
+        .collect();
     // The store learns the configured backends; one it records with
     // another kind refuses the start.
     let configured: Vec<(String, String)> = made
@@ -714,9 +753,15 @@ async fn build_app(
         &config.default_backend().name,
         Arc::new(StoreRecords::new(Arc::new(store.clone()))),
     )?);
-    establish_at_start(&backends).await;
     let events = EventWriter::start(store.clone());
     let sink: Arc<dyn EventSink> = Arc::new(events.clone());
+    let observer = Arc::new(crate::safeguards::Observer::new(
+        store.clone(),
+        Arc::clone(&sink),
+        metrics.clone(),
+        kinds,
+    ));
+    establish_at_start(&backends, &observer).await;
     let signer: Arc<dyn Signer> = Arc::new(keys.signer());
     let mut options = DispatchOptions::from_config(&config.dispatch, &config.limits);
     options.budgets = budgets;
@@ -1255,6 +1300,23 @@ fn announce(app: &App) {
     }
     for name in app.backends.names() {
         announce_missing(app, name);
+    }
+    // C50: what an unprotected backend means for this start.
+    for name in app.unprotected_backends() {
+        if app.config.safeguards.allow_unprotected {
+            tracing::warn!(
+                backend = %name,
+                "content on backend `{name}` runs as the Hub's user, and `[safeguards] \
+                 allow_unprotected` is set: every publisher gets every external token"
+            );
+        } else {
+            tracing::warn!(
+                backend = %name,
+                "content on backend `{name}` runs as the Hub's user: no external token is given \
+                 to content, no secret, integration or connection is stored, and no space is \
+                 made public"
+            );
+        }
     }
 }
 

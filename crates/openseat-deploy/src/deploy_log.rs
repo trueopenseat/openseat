@@ -12,6 +12,7 @@
 //! nor a follower loads the whole file.
 
 use crate::util::{internal, io_error};
+use openseat_exec::{Capabilities, Established, Protection};
 use openseat_types::api::deployments::{
     DeploymentLogEvent, DeploymentState, LineEvent, PhaseEvent, PhaseStatus, ResultEvent,
 };
@@ -36,6 +37,58 @@ pub const MAX_LINES: u64 = 100_000;
 pub const TAIL_LINES: usize = 20;
 /// The most of the file, as stored, one page of a follower holds.
 pub const FOLLOW_PAGE_BYTES: usize = 1024 * 1024;
+
+/// The protections a backend was established to lack, wholly or in part,
+/// for instances or for builds: `Missing` or `Partial`, or left out of its
+/// declarations, which counts as missing. A `Pending` one is not.
+pub fn missing_or_partial(caps: &Capabilities) -> Vec<Protection> {
+    Protection::ALL
+        .into_iter()
+        .filter(|protection| {
+            caps.report(*protection).is_none_or(|report| {
+                report.instances.is_missing_or_partial() || report.builds.is_missing_or_partial()
+            })
+        })
+        .collect()
+}
+
+fn established(state: &Established) -> String {
+    match state {
+        Established::Tested => "present (tested)".to_owned(),
+        Established::Derived { from } => format!("present ({from})"),
+        Established::Partial { limit } => format!("PARTIAL: {limit}"),
+        Established::Missing { reason } => format!("MISSING: {reason}"),
+        Established::Pending { reason } => format!("PENDING: {reason}"),
+    }
+}
+
+/// What a deployment on the backend `name` is told (C21): the backend's
+/// standing warning when it exists for testing only, which begins with
+/// `TESTING ONLY: content is not isolated`, then each protection the
+/// backend was established to lack. These lines begin the plan phase of
+/// every deployment, whether an environment is built or reused, and are
+/// the deployment's `warnings`. A backend with every protection present
+/// or pending has none.
+pub fn backend_lines(name: &str, caps: &Capabilities) -> Vec<String> {
+    let mut lines = Vec::new();
+    if caps.testing_only
+        && let Some(warning) = &caps.warning
+    {
+        lines.push(warning.clone());
+    }
+    for protection in missing_or_partial(caps) {
+        let line = match caps.report(protection) {
+            Some(report) => format!(
+                "the backend `{name}` lacks `{protection}`: instances {}; builds {}",
+                established(&report.instances),
+                established(&report.builds)
+            ),
+            None => format!("the backend `{name}` does not declare `{protection}`"),
+        };
+        lines.push(line);
+    }
+    lines
+}
 
 /// One event of a deployment log, with its id.
 #[derive(Clone, Debug, PartialEq)]

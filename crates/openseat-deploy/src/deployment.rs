@@ -913,6 +913,10 @@ impl<S: Store + 'static> Deployer<S> {
         let bundle_dir = inner.layout.bundle(space.id, bundle_id);
 
         self.enter(run, DeploymentState::Planning).await?;
+        // C21: every deployment says what its backend lacks, first.
+        for line in self.backend_lines(&space) {
+            run.log.hub(&line);
+        }
         let planned = step(
             clock,
             &run.cancel,
@@ -1395,6 +1399,23 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         Err(StoreError::Conflict.into())
+    }
+
+    /// The lines a deployment of the space is told about its backend
+    /// ([`crate::deploy_log::backend_lines`]): the backend recorded for the
+    /// space, or for a space on none yet the default, where the restore
+    /// phase puts it. None for a backend that is not configured, which the
+    /// restore phase refuses.
+    pub fn backend_lines(&self, space: &Space) -> Vec<String> {
+        let backends = &self.inner.backends;
+        let name = space
+            .backend
+            .clone()
+            .unwrap_or_else(|| backends.default_name().to_owned());
+        backends
+            .get(&name)
+            .map(|named| crate::deploy_log::backend_lines(&name, &named.backend.capabilities()))
+            .unwrap_or_default()
     }
 
     /// The restore phase: the environment is found or built.

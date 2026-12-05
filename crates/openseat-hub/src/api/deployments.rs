@@ -54,6 +54,7 @@ pub async fn deployment_out(
             .and_then(|v| u32::try_from(v.number).ok()),
         None => None,
     };
+    let warnings = warnings_of(app, &deployment).await?;
     Ok(Deployment {
         id: deployment.id,
         space: space.clone(),
@@ -75,8 +76,32 @@ pub async fn deployment_out(
         trigger: deployment.trigger,
         created_at: Timestamp::from_millis(deployment.created_at),
         finished_at: deployment.finished_at.map(Timestamp::from_millis),
-        warnings: Vec::new(),
+        warnings,
     })
+}
+
+/// What the deployment's backend lacks, as its log said it at the start
+/// of the plan phase (C21): the backend of the version it made, else the
+/// space's, else the default, where a first deployment goes. As the
+/// backend is now: a probe since may have changed it.
+async fn warnings_of(app: &App, deployment: &model::Deployment) -> ApiResult<Vec<String>> {
+    use openseat_store::repo::BackendRepo;
+    let recorded = match deployment.version_id {
+        Some(version) => app.store.version_backend(version).await?,
+        None => None,
+    };
+    let name = match recorded {
+        Some(name) => name,
+        None => app
+            .store
+            .space_backend(deployment.space_id)
+            .await?
+            .unwrap_or_else(|| app.backends.default_name().to_owned()),
+    };
+    Ok(app
+        .capabilities(&name)
+        .map(|caps| openseat_deploy::deploy_log::backend_lines(&name, &caps))
+        .unwrap_or_default())
 }
 
 pub async fn create(

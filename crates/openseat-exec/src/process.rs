@@ -304,8 +304,10 @@ impl Backend for ProcessBackend {
         .map(|_| ())
     }
 
+    /// Builds or reuses the environment. The testing line is not written
+    /// here: every deployment begins its plan phase with it, whether an
+    /// environment is built or reused (C21).
     async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
-        log.line(TESTING_ONLY_WARNING);
         self.builder.prepare(spec, log, &LocalRunner).await
     }
 

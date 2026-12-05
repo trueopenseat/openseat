@@ -2,6 +2,7 @@
 //! users make to them (stage 2b).
 
 use super::{ApiResult, Caller, Json, created, no_content, not_found, ok};
+use crate::safeguards::Asked;
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
@@ -233,6 +234,8 @@ pub async fn create(
     Json(body): Json<CreateIntegration>,
 ) -> ApiResult<Response> {
     caller.require_admin()?;
+    // C67: before the client secret is sealed or the row stored.
+    app.refuse_unprotected(None, Asked::Integration)?;
     let now = app.now();
     let mut row = new_integration(&body, now)?;
     // The addresses are checked as the template builds them: https only,
@@ -285,6 +288,8 @@ pub async fn update(
         changed.push("display_name");
     }
     if let Some(secret) = &body.client_secret {
+        // C67: replacing the client secret stores a new one.
+        app.refuse_unprotected(None, Asked::Integration)?;
         if secret.is_empty() || secret.expose().len() > 4096 {
             return Err(bad("`client_secret` must have 1 to 4096 characters").into());
         }
