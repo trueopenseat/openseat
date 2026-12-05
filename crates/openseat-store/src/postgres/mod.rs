@@ -895,7 +895,10 @@ mod tests {
         settings.tls = TlsMode::Disable;
         let described = format!("{:?}", options(&settings).unwrap());
         assert!(described.contains("statements_level: Off"), "{described}");
-        assert!(described.contains("slow_statements_level: Off"), "{described}");
+        assert!(
+            described.contains("slow_statements_level: Off"),
+            "{described}"
+        );
     }
 
     #[test]
