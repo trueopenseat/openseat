@@ -539,9 +539,17 @@ pub async fn delete(
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
-    app.deployer
+    let deleted = app
+        .deployer
         .delete_space(granted.space.id, Some(caller.user_id()))
         .await?;
     app.space_changed(&granted.space);
-    Ok(no_content())
+    // Deleted; what could not be removed yet is said (C126(5)).
+    Ok(match deleted.message {
+        Some(message) => ok(&openseat_types::api::spaces::SpaceDeleted {
+            remains: u64::try_from(deleted.waiting).unwrap_or(u64::MAX),
+            message,
+        }),
+        None => no_content(),
+    })
 }

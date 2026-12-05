@@ -11,7 +11,9 @@ use openseat_exec::fake::{Behaviour, Call};
 use openseat_exec::set::BackendState;
 use openseat_store::model::EnvironmentState;
 use openseat_store::model::{Deployment, DeploymentState, Space};
-use openseat_store::repo::{BackendRepo, DeploymentRepo, EnvironmentRepo, GroupRepo, SpaceRepo};
+use openseat_store::repo::{
+    BackendRepo, DeploymentRepo, EnvironmentRepo, GroupRepo, RemainsRepo, SpaceRepo,
+};
 use openseat_types::api::Phase;
 use openseat_types::error::ErrorCode;
 use openseat_types::id::SpaceId;
@@ -71,9 +73,10 @@ async fn a_failed_first_deployment_leaves_the_space_on_the_backend_that_prepared
     );
 }
 
-/// A deleted space's container-side id is held while its data is removed
-/// from its backend, and released once that removal succeeded (C125(1)):
-/// a space made afterwards gets it again.
+/// A deleted space's container-side id is held while the row of remains
+/// for its data on its backend is left, and released where that row ends
+/// because the data is gone (C125(1), C126(7)): a space made afterwards
+/// gets it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_space_s_container_uid_is_released_once_its_data_is_removed() {
     let hub = Hub::new().await;
@@ -89,13 +92,15 @@ async fn a_deleted_space_s_container_uid_is_released_once_its_data_is_removed() 
             .unwrap(),
         Some(10_000)
     );
-    hub.deployer.delete_space(space.id, None).await.unwrap();
+    let said = hub.deployer.delete_space(space.id, None).await.unwrap();
+    assert_eq!(said.waiting, 0, "{said:?}");
     assert!(
         hub.fake
             .calls()
             .iter()
             .any(|c| matches!(c, Call::RemoveSpace { space: s } if *s == space.id))
     );
+    assert!(hub.store.remains_of(space.id).await.unwrap().is_empty());
     assert_eq!(hub.store.container_uids().await.unwrap(), Vec::new());
     let next = hub.space("orders").await;
     assert_eq!(
@@ -569,7 +574,13 @@ async fn a_stopped_backend_runs_nothing_until_it_is_opened() {
             .iter()
             .any(|c| matches!(c, Call::StopRun { run: r } if *r == run.id))
     );
-    assert!(hub.events.last("run.cancelled").is_some());
+    // The event follows the state: the runner records it after the
+    // store has the run's end, and events are queued, never written with
+    // the state (`EventSink::record`).
+    hub.until("the event of the cancelled run", || async {
+        hub.events.last("run.cancelled").is_some()
+    })
+    .await;
     assert!(hub.deployer.backend_stopped(service.id).await.unwrap());
     // The space on `a` is not touched.
     assert_eq!(hub.instances(on_a.id, InstanceState::Ready).len(), 1);

@@ -464,6 +464,21 @@ Delete a space with its versions, settings and secrets.
 | `-s`, `--space <NAME>` | The space. |
 | `-y`, `--yes` | Do not ask for the space's name to confirm. |
 
+The space's records are gone when the command answers. Its data on the
+backends, its private environments and its files with the Hub are removed
+after that, each on its own. When some of them cannot be removed yet, the
+command still succeeds, and prints after `Deleted …` what waits and why:
+
+```text
+space `sales` was deleted, but 1 thing(s) of it could not be removed yet: its data on `b`: busy: … The Hub tries again in its housekeeping until they are gone; `openseat admin status` names them
+```
+
+With `--json` the answer is `{"deleted": <name>}`; when things wait it
+also has `remains`, their number, and `message`. The API answers such a
+deletion `200` with `remains` and `message`, and any other `204`. The Hub removes them later; see
+[Troubleshooting](troubleshooting.md#what-a-deleted-space-or-a-move-left).
+A refused deletion changes nothing.
+
 ### `openseat content-types list`
 
 List the installed content types with the settings each reads from
@@ -725,8 +740,13 @@ kind supports it.
     goes on as before, and the space can be deleted again. Data that
     cannot be removed yet is named by the deletion and by
     `openseat admin status`, and the Hub removes it later.
-*   A backend that answers `busy` on the way forward is asked again; only
-    a final answer undoes the move.
+*   Data a move cannot remove on the backend it leaves (the old one when
+    it ends, the new one when it is undone) is named by
+    `openseat admin status`, and the Hub removes it later, while no move
+    or version of the space is on that backend.
+*   A backend that answers `busy` on the way forward is asked again for up
+    to five minutes, each answer noted in the rebuild's row of the space;
+    then, or on a final answer, the move is undone.
 *   A cancel of the rebuild lets the move under way end as it would have.
     A cancel of the move's deployment undoes the move; an operation on
     the data that has begun ends first.

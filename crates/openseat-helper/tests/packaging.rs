@@ -329,26 +329,63 @@ fn the_accounts_are_written_early_in_the_boot_before_any_dynamic_user_can_start(
     // Known after it ran: a later transaction that pulls sysinit.target
     // does not start it again beside the helper (C124(9)).
     assert_eq!(values(&unit, "RemainAfterExit"), ["yes"]);
-    // The data directory is mounted first: the packaged path, the
-    // default of `server.data_dir`.
+    // It requires no mount and is ordered after the local file systems
+    // only, so that a data directory on a network mount, which comes
+    // after the network and so after sysinit.target, makes no ordering
+    // cycle (C128(10)).
     let default_data = openseat_types::config::HubConfig::parse(&packaged("hub.toml.example"))
         .unwrap()
         .server
         .data_dir;
+    // It runs when a directory that holds stored ids is not empty, not
+    // on the data directory, which the package's tmpfiles.d fills with
+    // empty directories (C130(5)).
+    let data = default_data.to_str().unwrap();
     assert_eq!(
-        values(&unit, "RequiresMountsFor"),
-        [default_data.to_str().unwrap()]
+        values(&unit, "ConditionDirectoryNotEmpty"),
+        ["spaces", "builds", "envs", "moving"].map(|dir| format!("|{data}/{dir}"))
     );
+    let tmpfiles = packaged("openseat.tmpfiles");
+    for dir in ["spaces", "builds", "envs", "moving"] {
+        assert!(
+            tmpfiles.contains(&format!("{data}/{dir} ")),
+            "{dir} is not made by tmpfiles.d"
+        );
+    }
+    // It claims no ordering it does not have.
+    assert!(!unit.contains("after the data directory's mount"));
+    for pulls in [
+        "RequiresMountsFor",
+        "WantsMountsFor",
+        "Requires",
+        "Wants",
+        "BindsTo",
+        "Requisite",
+    ] {
+        assert!(values(&unit, pulls).is_empty(), "{pulls}");
+    }
     assert_eq!(values(&unit, "User"), ["root"]);
     let before = values(&unit, "Before").join(" ");
-    assert!(
-        before.split_whitespace().any(|u| u == "sysinit.target"),
-        "{before}"
-    );
-    let after = values(&unit, "After").join(" ");
-    for needed in ["local-fs.target", "systemd-tmpfiles-setup.service"] {
-        assert!(after.split_whitespace().any(|u| u == needed), "{after}");
+    for needed in ["sysinit.target", "shutdown.target"] {
+        assert!(before.split_whitespace().any(|u| u == needed), "{before}");
     }
+    let after = values(&unit, "After").join(" ");
+    let mut after: Vec<&str> = after.split_whitespace().collect();
+    after.sort_unstable();
+    assert_eq!(
+        after,
+        [
+            "local-fs.target",
+            "systemd-sysusers.service",
+            "systemd-tmpfiles-setup.service"
+        ]
+    );
+    // The start has a time limit; the lock is waited for 10 seconds.
+    let limit: u64 = values(&unit, "TimeoutStartSec")
+        .first()
+        .and_then(|v| v.parse().ok())
+        .expect("TimeoutStartSec= in seconds");
+    assert!((30..=300).contains(&limit), "{limit}");
     assert_eq!(values(&unit, "WantedBy"), ["sysinit.target"]);
     assert_eq!(
         values(&unit, "ExecStart"),

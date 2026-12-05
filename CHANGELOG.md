@@ -5092,11 +5092,14 @@ Builds in place, as decision C121(7) says.
   changed in place on both databases and `spaces.container_uid` is gone.
   Deleting a space moves its id to "being released" in the same
   transaction; such an id is given to nobody, and `container_uid` still
-  answers it, until `SpaceRepo::release_container_uid`. A space without a
-  move releases it right after its rows are deleted, its data having been
-  removed before them; a space whose move the store records releases it
-  only once nothing of it is left on either backend, at the deletion or
-  when the housekeeping removed the last recorded leftover.
+  answers it, until `SpaceRepo::release_container_uid`. It is released
+  where a row of remains for the deleted space's data ends because the
+  data is gone, once no such row of the space is left on any backend
+  (C126(7)); a release that fails keeps the row, and the housekeeping
+  tries both again. A space that lives keeps its id when the data a move
+  left is removed. The housekeeping also releases the id of a deleted
+  space with no row of remains for its data left, such as one whose last
+  row ended because its backend is no longer configured.
   `SpaceRepo::container_uids` lists every id held. `Records` carries both
   (`release_container_uid`, `container_uids`), over the store and in
   memory.
@@ -5136,7 +5139,7 @@ Builds in place, as decision C121(7) says.
   `container_uid` is shown to administrators only; the text of
   `backend.uids_exhausted` says what to change; the CLI's client has the
   route's call (C125(8)).
-- Counts: error codes 137, routes 91, tables 50, migrations 18.
+- Counts: error codes 137, routes 91, tables 51, migrations 19.
 
 ### After the review of the run-state fixes
 
@@ -5271,6 +5274,62 @@ These changes follow C122 and C124(8).
   `remove_space` (`set_remove_space_error`). Its check that a directory
   is empty and its preparation refuse while a space is half taken, as
   the helper does.
+
+### Stage 4, piece 4.1-E: changed after its fourth review
+
+These changes follow C126.
+
+- A new table, `remains` (migration `0019_remains.sql`, SQLite and
+  Postgres), holds one row for each thing a deletion or a move still has
+  to remove: a space's data on a backend, a private environment, or the
+  Hub's own files of a deleted space (held archives, outputs, bundles).
+  The store has a new trait, `RemainsRepo`: `delete_space_leaving`,
+  `insert_remain`, `list_remains`, `remains_of`, `note_remain_try`,
+  `delete_remain` and `update_rebuild_space_towards`. The column
+  `rebuild_spaces.held_since` keeps since when a move holds its space;
+  `openseat admin status` says that time, not the time of the last start.
+- A deletion makes all its refusals first: it reads the space, its move,
+  its environments, its logs and its earlier rows, and only then cancels
+  its deployments. Then one step of the store deletes the space's
+  records, writes the event `space.deleted` and writes the rows. Only
+  after that is each thing removed, each on its own, and its row deleted
+  once it is gone; one failure keeps none of the others. A refused or
+  cut-off deletion changes nothing on the backends. The deletion answers
+  that the space was deleted also when things wait, with how many and what
+  (`openseat_deploy::Deleted`); the API answers `200` with `SpaceDeleted`
+  (`remains`, `message`) then, `204` otherwise, and `openseat delete`
+  prints it. A second deletion answers `404`. The phase `left:` of a
+  move's row, `openseat_deploy::moving::LEFT` and
+  `RetentionReport::deleted_data` are gone; the report counts `remains`.
+- A move that cannot remove the space's data on the backend it leaves
+  writes a row: on its old backend when it ends, on its new backend when
+  it is undone. That data is removed only while nothing names the backend
+  for the space; a move towards the backend ends the row in the write of
+  its phase.
+- The housekeeping and the start work on the rows: at most 20 a pass, the
+  one tried longest ago first, the failures in the report. A row whose
+  backend is no longer configured is dropped, with the event
+  `space.remains_dropped`. `openseat admin status` names each row with
+  its time, tries and error.
+- On the way forward of a move, `busy` is asked again for five minutes,
+  each answer noted in the rebuild's row of the space; then the move is
+  undone. In the earlier round it was asked again without end.
+- Ending a deleted space's runs waits for each run's end, without a time
+  limit, as the cancel of its deployments does.
+- `Deployer::release_space_id` is where the id a space's data had on a
+  backend is let go once the data is removed there (C126(7)); it does
+  nothing yet.
+- The fake backend answers `failed` for a first hand-over refused after
+  its walk, as the helper does, and answers `busy` for the preparation of
+  the destination (`busy_times("prepare_space")`).
+- Tests: the conformance tests `a_deletion_leaves_its_rows_in_one_step`
+  and `a_move_towards_a_backend_ends_its_remains_there`; in
+  `tests/moving.rs`, a deletion while a move builds (gate taken, source
+  silent), a deletion cut off after its store step, a store error at each
+  read before it, busy asked again and staying busy, the move's remains
+  on both sides, and busy for five minutes; in `tests/retention.rs`, one
+  environment that cannot be removed; `delete_says_what_could_not_be_removed_yet`
+  for the command line.
 
 ### Stage 4, piece 4.3-J: changed after its fourth review
 
@@ -5489,3 +5548,147 @@ Builds in place, as decision C124 (1) to (6) says.
   `maint_owns_checks_owner_and_group_not_mode` and
   `maint_clear_of_an_owner_removes_only_that_owners`. The test of a
   dropped create now checks that it keeps nothing busy.
+
+### Stage 4, piece 4.3-J: changed after its fifth review
+
+Decision C128, points (8) to (12).
+
+- A process is live while any of its threads is (C128(8)). The state in
+  `/proc/<pid>/stat` is that of the first thread. When that thread has
+  ended (`Z`) while others run, the helper reads the threads of
+  `/proc/<pid>/task/` and takes the control group from a live one. Only
+  a process with no live thread counts for nothing. When the thread it
+  read ends meanwhile, it reads again, at most 8 times, and then
+  refuses. Before, such a process was taken for gone, and a start of the
+  space whose id it held went ahead.
+- The files of `/proc` are read as bytes, and `stat` is parsed after its
+  last `)` (C128(9)). A process whose name is not text is now listed;
+  before, it was left out, and its id could be chosen for a new space.
+  A listed process whose `status` or `stat` cannot be read for a reason
+  other than that it is gone (`ENOENT`, `ESRCH`), or does not read as
+  one, makes the list fail, and with it `free_ids`, the start check and
+  `in_use`. One whose place cannot be read after the list is
+  `ids::Place::Unknown`, which refuses and names it. With `hidepid=`,
+  pid 1 is hidden too, so the earlier refusal, with what to change,
+  comes first.
+- `openseat-helper-accounts.service` is ordered after the local file
+  systems only and requires no mount (C128(10)). `RequiresMountsFor=`
+  is gone: with a data directory on a network mount it made an ordering
+  cycle at boot, since such a mount comes after the network and so
+  after `sysinit.target`. While `/var/lib/openseat` is empty (not
+  mounted yet) the unit is skipped by `ConditionDirectoryNotEmpty=`,
+  which is not a failure; the helper's own start writes the accounts.
+  It has `TimeoutStartSec=90`. Another data directory needs a drop-in
+  with the condition and `ReadWritePaths=` (`docs/platforms.md`).
+- Every writer of the accounts takes the lock on them, the start paths
+  too (`Helper::account`, which takes only the lock file;
+  `account_held` with the helper's lock held), and waits for it at most
+  10 seconds (`users::ACCOUNTS_LOCK_WAIT`, `Policy::accounts_lock_wait`),
+  after which the request answers `busy` (C128(11)). `Helper::lock` now
+  returns `Done<Locked>`; a probe's clean-up, which has no answer to
+  give, uses `lock_even_if_busy`. `restore-accounts` waits as long and
+  then reports that the lock was held. No dead-lock: the helper takes
+  its mutex and then the file, `account()` and the early unit take the
+  file alone, and nothing that holds the helper's lock takes the file
+  again (`flock` belongs to the open file, so a second open in the same
+  process would wait for the first).
+- `getent`'s group is ended and its leader reaped also when the wait
+  for the leader fails (C128(12)).
+- Every host test of the helper cleans up through its `World`: when it
+  is dropped, also after a failure, it stops the units the test asked
+  the helper for, stops the units the test started itself and removes
+  their unit files, then removes the spaces the test prepared and the
+  accounts of its range (C128(12)). The separate guard of three tests
+  is gone. The early unit's test also checks that the unit is skipped
+  while the data directory is empty, and that it requires no mount.
+- Tests:
+  - `a_process_whose_first_thread_ended_is_live_while_another_runs`,
+    `a_first_thread_that_ends_while_it_is_read_leaves_its_process_live`,
+    `a_process_with_a_name_that_is_not_text_is_listed`,
+    `a_process_that_cannot_be_read_is_not_skipped` and
+    `a_failed_wait_for_getent_ends_its_group_and_reaps_it` (`ids.rs`);
+  - `the_wait_for_the_lock_on_the_accounts_ends` (`users.rs`);
+  - `a_process_whose_first_thread_ended_and_another_runs_holds_the_id`,
+    `a_process_whose_name_is_not_text_holds_the_id`,
+    `a_process_whose_state_cannot_be_read_refuses` and
+    `a_start_waits_for_the_lock_on_the_accounts_and_then_answers_busy`
+    (`tests/hostile.rs`). `a_zombie_of_the_space_s_id_holds_nothing`
+    stays, for a real zombie;
+  - the early unit's lines in `tests/packaging.rs`.
+
+### Two tests about a stopped backend
+
+- A Hub that takes up runs at its start and cannot read whether a run's
+  backend is stopped now fails its start with the store's error. Before,
+  the error read as "not stopped", and a run found going on a stopped
+  backend went on with nothing to say so. New test:
+  `a_start_that_cannot_read_whether_a_runs_backend_is_stopped_fails`.
+- `a_run_found_going_on_a_stopped_backend_at_a_start_is_stopped` failed
+  about once in a hundred runs on a loaded machine: the first Hub of the
+  test, whose task goes on after it is dropped, was still in the run's
+  start when the test stopped the backend, read the state once more after
+  the start as the set does, and ended the run `failed` with
+  `backend.stopped`; the next Hub found nothing to take up. The test now
+  waits until the first Hub has looked at the run, which it does only once
+  its start is over.
+- `a_stopped_backend_runs_nothing_until_it_is_opened` looked for the
+  `run.cancelled` event as soon as the run's state was `cancelled`. Events
+  are queued after the state is stored and are never written with it, so
+  the test now waits for the event.
+
+### Stage 4, piece 4.3-J: changed after its sixth review
+
+Decision C130, points (3) to (6).
+
+- Every thread's ids count (C130(3)). `/proc/<pid>/status` shows the ids
+  of the first thread only, and a thread can change its own ids with the
+  raw system call. When a process has more than one thread (`Threads:`),
+  or its first thread has ended, the helper also reads
+  `/proc/<pid>/task/<tid>/status` of every other thread, and the process
+  holds every id found there: for the choice of a free id, the start
+  check and `in_use`. A thread that is gone holds nothing; one that
+  cannot be read fails the list, as a process does. A process reaped
+  while its threads are listed is gone, not unreadable (C130(6)).
+- The lock file on the accounts is held only while accounts are read or
+  written (C130(4)). `Helper::lock` is now the helper's mutex alone; the
+  file is taken by `account()`, by `remove_account()`, for each id that
+  `free_ids` writes (not while it asks the name service), and for the
+  helper's own restore of the accounts at its start. A removal of a
+  large space or the end of a build no longer makes the starts of other
+  spaces answer "busy". The order is always the mutex first, then the
+  file, and nothing that holds the file takes it again or waits for the
+  mutex, so no thread waits on itself. Each holder notes in the lock
+  file who it is and what it does; a writer that waits in vain says
+  that the accounts are locked and what the holder noted, and names no
+  unit. `finish_build` and a probe's clean-up, which have no "busy" to
+  give, remove the account all the same when the file stays held, and
+  log that. `lock_even_if_busy` is gone (`mutex()` is its plain form).
+- The early unit runs when one of the directories that hold the stored
+  ids (`spaces`, `builds`, `envs`, `moving` of the data directory) is
+  not empty, and is skipped when all are (C130(5)). The condition on the
+  data directory itself was never false on a packaged host, since the
+  package's `tmpfiles.d` makes those directories. The unit's comments,
+  `platforms.md` and `packaging/README.md` no longer say that the helper
+  writes the accounts after the data directory's mount: nothing orders
+  it so. The drop-in for another data directory names the four
+  directories.
+- `getent`'s first process is given 5 seconds to end after its group was
+  killed; a process that does not end (an uninterruptible wait) is left
+  unreaped and the failure says so, instead of holding the helper's lock
+  for ever (C130(6)).
+- The host tests use ids from 59000 to 60999, below the helper's default
+  range, except the one test that needs an id systemd gives to dynamic
+  users, and remove only the accounts written for them: those of the
+  spaces and builds they prepared, and those they wrote themselves
+  (C130(6)). The early unit's test models the mount point as tmpfiles.d
+  leaves it: its directories made, and empty.
+- Tests:
+  - `a_thread_that_runs_as_another_id_holds_that_id` and
+    `a_getent_that_does_not_end_when_killed_is_not_waited_for_without_end`
+    (`ids.rs`); `the_wait_for_the_lock_on_the_accounts_ends` now also
+    checks the holder's note (`users.rs`);
+  - `a_thread_that_runs_as_the_space_s_id_holds_it` and
+    `a_start_during_a_long_removal_of_another_space_is_not_busy`
+    (`tests/hostile.rs`); `a_start_waits_for_the_lock_on_the_accounts_and_then_answers_busy`
+    now checks the new message;
+  - the early unit's conditions in `tests/packaging.rs`.

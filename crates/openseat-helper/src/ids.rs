@@ -20,7 +20,7 @@
 
 use crate::users;
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Where systemd records the ids it gave to dynamic users.
@@ -49,26 +49,70 @@ pub struct Processes {
     proc_dir: std::path::PathBuf,
 }
 
-/// Where a listed process is, read after the list (C124(7)).
+/// Where a listed process is, read after the list (C124(7), C128(8)).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {
-    /// It ended, is a zombie, or its pid is another process's now: it
-    /// runs nothing as the id and counts for nothing.
+    /// It ended, no thread of it is left but a zombie, or its pid is
+    /// another process's now: it runs nothing as the id and counts for
+    /// nothing.
     Gone,
     /// It runs in this service.
     Unit(String),
     /// It runs, and in no service (a session, a scope, or a control
     /// group that cannot be read).
     NoUnit,
+    /// Whether it runs cannot be told: a file of it cannot be read for a
+    /// reason other than that it is gone (C128(9)). Refuses, as
+    /// [`Place::NoUnit`] does.
+    Unknown(String),
 }
 
-/// The state (field 3) and the start time (field 22) of a process, from
-/// `/proc/<pid>/stat`. `None` when the process is gone. The name (field
-/// 2) may hold spaces and parentheses: the fields are counted after the
-/// last `)`.
-fn stat_of(process: &Path) -> Option<(char, u64)> {
-    let text = std::fs::read_to_string(process.join("stat")).ok()?;
-    let (_, rest) = text.rsplit_once(')')?;
+/// How many times [`Processes::unit_of`] reads a process again whose
+/// threads end while it reads them.
+const THREAD_ROUNDS: usize = 8;
+
+/// Reads a file of `/proc` as bytes: a name may hold any byte (C128(9)).
+/// `None` when the process (or thread) is gone: `ENOENT` when it was
+/// reaped before the open, `ESRCH` when it went during the read.
+fn read_proc(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if is_gone(&e) => Ok(None),
+        Err(e) => Err(format!("`{}` cannot be read: {e}", path.display())),
+    }
+}
+
+/// Whether an error of `/proc` says that the process is gone.
+fn is_gone(e: &std::io::Error) -> bool {
+    [rustix::io::Errno::NOENT, rustix::io::Errno::SRCH]
+        .iter()
+        .any(|errno| e.raw_os_error() == Some(errno.raw_os_error()))
+}
+
+/// Whether a state (field 3 of `stat`) is that of a task that ended: a
+/// zombie (`Z`) or one being reaped (`X`).
+fn ended(state: char) -> bool {
+    matches!(state, 'Z' | 'X')
+}
+
+/// The state (field 3) and the start time (field 22) of a process or a
+/// thread, from its `stat`. `Ok(None)` when it is gone; an error when it
+/// cannot be read or does not read as `stat` does. The name (field 2)
+/// may hold any byte, spaces and parentheses among them: the fields are
+/// counted after the last `)`.
+fn stat_of(task: &Path) -> Result<Option<(char, u64)>, String> {
+    let path = task.join("stat");
+    let Some(bytes) = read_proc(&path)? else {
+        return Ok(None);
+    };
+    parse_stat(&bytes)
+        .map(Some)
+        .ok_or_else(|| format!("`{}` does not read as a process's `stat`", path.display()))
+}
+
+fn parse_stat(bytes: &[u8]) -> Option<(char, u64)> {
+    let close = bytes.iter().rposition(|b| *b == b')')?;
+    let rest = std::str::from_utf8(&bytes[close + 1..]).ok()?;
     let fields: Vec<&str> = rest.split_whitespace().collect();
     let state = fields.first()?.chars().next()?;
     let start = fields.get(19)?.parse().ok()?;
@@ -111,26 +155,39 @@ impl Processes {
             else {
                 continue;
             };
-            // A process that ended meanwhile holds nothing.
-            let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
+            // A process that ended meanwhile holds nothing. One that
+            // cannot be read for another reason is not skipped: the list
+            // fails, and with it every check that needs it (C128(9)).
+            let unreadable = |why: String| {
+                format!(
+                    "process {pid} cannot be read, so the helper cannot tell which ids it \
+                     holds: {why}"
+                )
+            };
+            let Some(status) = read_proc(&entry.path().join("status")).map_err(unreadable)? else {
                 continue;
             };
-            let Some((_, start)) = stat_of(&entry.path()) else {
+            let Some((state, start)) = stat_of(&entry.path()).map_err(unreadable)? else {
                 continue;
             };
+            let status = String::from_utf8_lossy(&status);
+            let mut ids = ids_of(&status)
+                .ok_or_else(|| unreadable("its `status` has no `Uid:` line".into()))?;
+            // `status` shows the ids of the first thread only. Another
+            // thread may run as other ids, set for that thread alone
+            // (C130(3)): every thread's count when there is more than one,
+            // or when the first has ended.
+            if threads_of(&status).is_some_and(|threads| threads > 1) || ended(state) {
+                match thread_ids(&entry.path(), pid).map_err(unreadable)? {
+                    Some(more) => ids.extend(more),
+                    None => continue,
+                }
+            }
             started.insert(pid, start);
-            for line in status.lines() {
-                let Some(ids) = line
-                    .strip_prefix("Uid:")
-                    .or_else(|| line.strip_prefix("Gid:"))
-                else {
-                    continue;
-                };
-                for id in ids.split_whitespace().filter_map(|id| id.parse().ok()) {
-                    let pids: &mut Vec<u32> = by_id.entry(id).or_default();
-                    if !pids.contains(&pid) {
-                        pids.push(pid);
-                    }
+            for id in ids {
+                let pids: &mut Vec<u32> = by_id.entry(id).or_default();
+                if !pids.contains(&pid) {
+                    pids.push(pid);
                 }
             }
         }
@@ -152,44 +209,183 @@ impl Processes {
     }
 
     /// Where listed process `pid` runs now: the systemd unit whose
-    /// control group holds it (the last part of its line of the unified
-    /// hierarchy in `/proc/<pid>/cgroup` that names a service), no unit,
-    /// or gone.
+    /// control group holds a live thread of it (the last part of its line
+    /// of the unified hierarchy in `cgroup` that names a service), no
+    /// unit, gone, or unknown.
     ///
     /// The control group is read after the list, so the process may have
     /// ended meanwhile, or its pid may have been given to another process.
     /// Its start time is read before and after the control group, and must
-    /// both times be the one the list saw; otherwise it is gone. A zombie
-    /// (state `Z` or `X`) is gone too: it runs nothing, and the kernel
+    /// both times be the one the list saw; otherwise it is gone.
+    ///
+    /// A process is live while any thread of it is (C128(8)). The state in
+    /// `/proc/<pid>/stat` is that of its first thread, which may have
+    /// ended (`Z`) while others run: then the threads of `task/` are read,
+    /// and the control group is taken from a live one. Only a process
+    /// with no live thread is gone: a zombie runs nothing, and the kernel
     /// keeps showing the control group it ended in until it is reaped.
+    /// A file that cannot be read for a reason other than that the
+    /// process is gone makes it [`Place::Unknown`] (C128(9)).
     pub fn unit_of(&self, pid: u32) -> Place {
         let process = self.proc_dir.join(pid.to_string());
         let Some(&listed) = self.started.get(&pid) else {
             return Place::Gone;
         };
-        let same = || {
-            stat_of(&process)
-                .is_some_and(|(state, start)| start == listed && !matches!(state, 'Z' | 'X'))
-        };
-        if !same() {
-            return Place::Gone;
+        for _ in 0..THREAD_ROUNDS {
+            let task = match live_task(&process, pid, listed) {
+                Ok(Some(task)) => task,
+                Ok(None) => return Place::Gone,
+                Err(why) => return Place::Unknown(why),
+            };
+            let text = std::fs::read(task.join("cgroup"));
+            match still_live(&process, &task, listed) {
+                // Still the listed process, and the thread read still
+                // runs: a control group that cannot be read is no unit,
+                // which refuses.
+                Ok(true) => {
+                    return match text
+                        .ok()
+                        .and_then(|text| unit_of_cgroup(&String::from_utf8_lossy(&text)))
+                    {
+                        Some(unit) => Place::Unit(unit),
+                        None => Place::NoUnit,
+                    };
+                }
+                // The thread ended meanwhile: another may still run.
+                Ok(false) => continue,
+                Err(why) => return Place::Unknown(why),
+            }
         }
-        let text = std::fs::read_to_string(process.join("cgroup"));
-        if !same() {
-            return Place::Gone;
-        }
-        // Still the listed process: a control group that cannot be read
-        // is no unit, which refuses.
-        match text.ok().as_deref().and_then(unit_of_cgroup) {
-            Some(unit) => Place::Unit(unit),
-            None => Place::NoUnit,
-        }
+        Place::Unknown(format!(
+            "the threads of process {pid} kept ending while the helper read them"
+        ))
     }
 
     /// Every id some process holds.
     pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.by_id.keys().copied()
     }
+}
+
+/// The user and group ids (real, effective, saved and of the file
+/// system) of a `status` text. `None` when it has no `Uid:` line.
+fn ids_of(status: &str) -> Option<Vec<u32>> {
+    if !status.lines().any(|line| line.starts_with("Uid:")) {
+        return None;
+    }
+    Some(
+        status
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("Uid:")
+                    .or_else(|| line.strip_prefix("Gid:"))
+            })
+            .flat_map(|ids| ids.split_whitespace().filter_map(|id| id.parse().ok()))
+            .collect(),
+    )
+}
+
+/// The number of threads a `status` text gives (`Threads:`).
+fn threads_of(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:"))
+        .and_then(|n| n.trim().parse().ok())
+}
+
+/// The ids of every thread of `process` (pid `pid`) but the first, from
+/// `task/<tid>/status`. `None` when the process is gone. A thread that is
+/// gone holds nothing; one that cannot be read for another reason is an
+/// error, as a process is.
+fn thread_ids(process: &Path, pid: u32) -> Result<Option<Vec<u32>>, String> {
+    let tasks = process.join("task");
+    let entries = match std::fs::read_dir(&tasks) {
+        Ok(entries) => entries,
+        Err(e) if is_gone(&e) => return Ok(None),
+        Err(e) => return Err(format!("`{}` cannot be read: {e}", tasks.display())),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if is_gone(&e) => return Ok(None),
+            Err(e) => return Err(format!("`{}` cannot be read: {e}", tasks.display())),
+        };
+        let Some(tid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if tid == pid {
+            continue;
+        }
+        let path = entry.path().join("status");
+        let Some(status) = read_proc(&path)? else {
+            continue;
+        };
+        let status = String::from_utf8_lossy(&status);
+        ids.extend(
+            ids_of(&status).ok_or_else(|| format!("`{}` has no `Uid:` line", path.display()))?,
+        );
+    }
+    Ok(Some(ids))
+}
+
+/// A live task of listed process `process` (pid `pid`, started at
+/// `listed`): the process itself when its first thread runs, else a live
+/// thread of `task/`. `None` when the process is gone or no thread of it
+/// runs.
+fn live_task(process: &Path, pid: u32, listed: u64) -> Result<Option<PathBuf>, String> {
+    match stat_of(process)? {
+        Some((_, start)) if start != listed => return Ok(None),
+        Some((state, _)) if !ended(state) => return Ok(Some(process.to_path_buf())),
+        Some(_) => {}
+        None => return Ok(None),
+    }
+    // The first thread ended: any other that runs keeps the process live.
+    let tasks = process.join("task");
+    let entries = match std::fs::read_dir(&tasks) {
+        Ok(entries) => entries,
+        Err(e) if is_gone(&e) => return Ok(None),
+        Err(e) => return Err(format!("`{}` cannot be read: {e}", tasks.display())),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            // Reaped while its threads were listed (C130(6)).
+            Err(e) if is_gone(&e) => return Ok(None),
+            Err(e) => return Err(format!("`{}` cannot be read: {e}", tasks.display())),
+        };
+        let Some(tid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if tid == pid {
+            continue;
+        }
+        let thread = entry.path();
+        if let Some((state, _)) = stat_of(&thread)?
+            && !ended(state)
+        {
+            return Ok(Some(thread));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `task`, read by [`live_task`], still runs, and `process` is
+/// still the listed one.
+fn still_live(process: &Path, task: &Path, listed: u64) -> Result<bool, String> {
+    match stat_of(process)? {
+        Some((_, start)) if start == listed => {}
+        _ => return Ok(false),
+    }
+    Ok(stat_of(task)?.is_some_and(|(state, _)| !ended(state)))
 }
 
 /// The service named by the unified hierarchy's line (`0::/...`) of a
@@ -291,6 +487,74 @@ fn leader_ended(leader: rustix::process::Pid) -> std::io::Result<Option<Option<i
 /// Only exit status 0 (every key found) and 2 (some not found) are an
 /// answer; anything else refuses the choice of an id (C121(4)).
 fn ask(getent: &Path, database: &str, ids: &[u32], wait: Duration) -> Result<String, String> {
+    ask_with(
+        getent,
+        database,
+        ids,
+        wait,
+        &leader_ended,
+        (&leader_ended, GETENT_REAP_WAIT),
+    )
+}
+
+/// How long `getent`'s first process is given to end once its group was
+/// killed (C130(6)). A process in an uninterruptible wait, for example on
+/// a hung network file system, does not end on `SIGKILL`: it is then left
+/// unreaped rather than waited for, so that the helper's lock is not held
+/// for ever. A zombie keeps its pid, so its group's number is never
+/// another's.
+const GETENT_REAP_WAIT: Duration = Duration::from_secs(5);
+
+/// The end of a child, asked without reaping it: [`leader_ended`], or in
+/// tests one that fails.
+type LeaderEnded<'a> = dyn Fn(rustix::process::Pid) -> std::io::Result<Option<Option<i32>>> + 'a;
+
+/// Kills `getent`'s group, then reaps its first process once `ended` shows
+/// it has ended, waiting for that at most `wait`. An error says that it
+/// did not end and is left unreaped.
+fn end_group(
+    child: &mut std::process::Child,
+    group: rustix::process::Pid,
+    (ended, wait): (&LeaderEnded<'_>, Duration),
+) -> Result<(), String> {
+    let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    let _ = child.kill();
+    let deadline = Instant::now() + wait;
+    loop {
+        match ended(group) {
+            Ok(Some(_)) => {
+                // It has ended: the wait returns at once.
+                let _ = child.wait();
+                return Ok(());
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                return Err(format!(
+                    "process {} did not end within {wait:?} after it was killed and is left \
+                     unreaped",
+                    child.id()
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "the end of process {} cannot be seen ({e}); it is left unreaped",
+                    child.id()
+                ));
+            }
+        }
+    }
+}
+
+/// [`ask`], with `leader_ended` to see the end of `getent` while it runs,
+/// and `reap` to see it, and how long to wait for it, once it was killed.
+fn ask_with(
+    getent: &Path,
+    database: &str,
+    ids: &[u32],
+    wait: Duration,
+    leader_ended: &LeaderEnded<'_>,
+    reap: (&LeaderEnded<'_>, Duration),
+) -> Result<String, String> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
     let failed = |why: String| {
@@ -329,18 +593,16 @@ fn ask(getent: &Path, database: &str, ids: &[u32], wait: Duration) -> Result<Str
     // The group is ended while its leader is not yet reaped: a zombie
     // keeps its pid, so the group's number cannot have been given to
     // another process (C124(10)). The leader is reaped last.
-    let end = |child: &mut std::process::Child| {
-        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-        let _ = child.kill();
-        let _ = child.wait();
+    // Ends the group and says why it failed, and whether it was left.
+    let end = |child: &mut std::process::Child, why: String| match end_group(child, group, reap) {
+        Ok(()) => failed(why),
+        Err(left) => failed(format!("{why}; {left}")),
     };
     let Some(mut stdout) = child.stdout.take() else {
-        end(&mut child);
-        return Err(failed("no output".into()));
+        return Err(end(&mut child, "no output".into()));
     };
     if let Err(e) = rustix::io::ioctl_fionbio(&stdout, true) {
-        end(&mut child);
-        return Err(failed(e.to_string()));
+        return Err(end(&mut child, e.to_string()));
     }
     let deadline = Instant::now() + wait;
     let mut text = Vec::new();
@@ -355,27 +617,28 @@ fn ask(getent: &Path, database: &str, ids: &[u32], wait: Duration) -> Result<Str
                 Ok(n) => {
                     text.extend_from_slice(&chunk[..n]);
                     if text.len() > GETENT_MAX_OUTPUT {
-                        end(&mut child);
-                        return Err(failed(format!(
-                            "its answer is longer than {GETENT_MAX_OUTPUT} bytes"
-                        )));
+                        return Err(end(
+                            &mut child,
+                            format!("its answer is longer than {GETENT_MAX_OUTPUT} bytes"),
+                        ));
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    end(&mut child);
-                    return Err(failed(e.to_string()));
-                }
+                Err(e) => return Err(end(&mut child, e.to_string())),
             }
         }
         if status.is_none() {
-            status = leader_ended(group).map_err(|e| failed(e.to_string()))?;
+            status = match leader_ended(group) {
+                Ok(status) => status,
+                // Ended and reaped on this path too (C128(12)).
+                Err(e) => return Err(end(&mut child, e.to_string())),
+            };
         }
         if let (true, Some(code)) = (closed, status) {
             // What else of the group is left goes, then the leader is
-            // reaped.
-            end(&mut child);
+            // reaped: it has ended, so that is at once.
+            let _ = end_group(&mut child, group, reap);
             // 0: every key found; 2: some not found.
             return match code {
                 Some(0) | Some(2) => Ok(String::from_utf8_lossy(&text).into_owned()),
@@ -386,10 +649,10 @@ fn ask(getent: &Path, database: &str, ids: &[u32], wait: Duration) -> Result<Str
         }
         if Instant::now() >= deadline {
             // The group goes, and the pipe is closed when `stdout` drops.
-            end(&mut child);
-            return Err(failed(format!(
-                "no complete answer within {wait:?}; it and its children were killed"
-            )));
+            return Err(end(
+                &mut child,
+                format!("no complete answer within {wait:?}; it and its children were killed"),
+            ));
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -563,6 +826,217 @@ mod tests {
         assert_eq!(place, Place::Gone);
     }
 
+    /// A thread of a planted process, in its `task/` directory: its
+    /// `stat` (state) and, if given, its control group.
+    fn plant_thread(proc_dir: &Path, pid: u32, tid: u32, state: char, unit: Option<&str>) {
+        let dir = proc_dir.join(format!("{pid}/task/{tid}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("stat"),
+            format!(
+                "{tid} (worker) {state} 1 {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 2 0 {tid} 0 0\n"
+            ),
+        )
+        .unwrap();
+        if let Some(unit) = unit {
+            std::fs::write(dir.join("cgroup"), format!("0::/system.slice/{unit}\n")).unwrap();
+        }
+    }
+
+    /// A process whose first thread ended while another runs is live; its
+    /// control group is the live thread's. Only a process with no live
+    /// thread is gone (C128(8)).
+    #[test]
+    fn a_process_whose_first_thread_ended_is_live_while_another_runs() {
+        const UID: u32 = 61184;
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = dir.path();
+        plant(proc_dir, 1, 0, 'S', 1, None);
+        // The first thread a zombie that shows its old control group; the
+        // second runs in another unit.
+        plant(proc_dir, 30, UID, 'Z', 530, Some("old.service"));
+        plant_thread(proc_dir, 30, 30, 'Z', Some("old.service"));
+        plant_thread(proc_dir, 30, 31, 'S', Some("other.service"));
+        // The same, the live thread in no unit.
+        plant(proc_dir, 32, UID, 'Z', 532, None);
+        plant_thread(proc_dir, 32, 32, 'Z', None);
+        plant_thread(proc_dir, 32, 33, 'R', None);
+        // Every thread ended.
+        plant(proc_dir, 34, UID, 'Z', 534, Some("old.service"));
+        plant_thread(proc_dir, 34, 34, 'Z', None);
+        plant_thread(proc_dir, 34, 35, 'X', Some("other.service"));
+        let listed = Processes::read(proc_dir, None).unwrap();
+        let mut pids = listed.all_of(UID).to_vec();
+        pids.sort_unstable();
+        assert_eq!(pids, [30, 32, 34]);
+        assert_eq!(listed.unit_of(30), Place::Unit("other.service".into()));
+        assert_eq!(listed.unit_of(32), Place::NoUnit);
+        assert_eq!(listed.unit_of(34), Place::Gone);
+        // The live thread ends too: gone.
+        plant_thread(proc_dir, 30, 31, 'Z', Some("other.service"));
+        assert_eq!(listed.unit_of(30), Place::Gone);
+    }
+
+    /// The first thread ends while its control group is read and another
+    /// runs on: the control group is read again, from that one.
+    #[test]
+    fn a_first_thread_that_ends_while_it_is_read_leaves_its_process_live() {
+        const UID: u32 = 61184;
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = dir.path();
+        plant(proc_dir, 1, 0, 'S', 1, None);
+        plant(proc_dir, 40, UID, 'S', 540, None);
+        plant_thread(proc_dir, 40, 40, 'S', None);
+        plant_thread(proc_dir, 40, 41, 'S', Some("other.service"));
+        let process = proc_dir.join("40");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            process.join("cgroup"),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_bits_truncate(0o600),
+            0,
+        )
+        .unwrap();
+        let listed = Processes::read(proc_dir, None).unwrap();
+        let place = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut pipe = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(process.join("cgroup"))
+                    .unwrap();
+                plant(proc_dir, 40, UID, 'Z', 540, None);
+                plant_thread(proc_dir, 40, 40, 'Z', None);
+                std::io::Write::write_all(&mut pipe, b"0::/system.slice/old.service\n").unwrap();
+            });
+            listed.unit_of(40)
+        });
+        assert_eq!(place, Place::Unit("other.service".into()));
+    }
+
+    /// A thread's `status`, in a planted process's `task/` directory.
+    fn plant_thread_status(proc_dir: &Path, pid: u32, tid: u32, uid: u32) {
+        let dir = proc_dir.join(format!("{pid}/task/{tid}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("status"),
+            format!("Name:\tworker\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t0\t0\t0\t0\n"),
+        )
+        .unwrap();
+    }
+
+    /// Every thread's ids count: a thread that runs as an id holds it,
+    /// whatever the first thread runs as (C130(3)). A thread that is gone
+    /// holds nothing; one that cannot be read fails the list.
+    #[test]
+    fn a_thread_that_runs_as_another_id_holds_that_id() {
+        const UID: u32 = 61184;
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = dir.path();
+        plant(proc_dir, 1, 0, 'S', 1, None);
+        // The first thread runs as root, the second as UID.
+        plant(proc_dir, 70, 0, 'S', 570, Some("other.service"));
+        let status = proc_dir.join("70/status");
+        let text = std::fs::read_to_string(&status).unwrap();
+        std::fs::write(&status, format!("{text}Threads:\t2\n")).unwrap();
+        plant_thread_status(proc_dir, 70, 70, 0);
+        plant_thread_status(proc_dir, 70, 71, UID);
+        let listed = Processes::read(proc_dir, None).unwrap();
+        assert_eq!(listed.all_of(UID), [70]);
+        assert!(listed.all_of(0).contains(&70));
+        assert_eq!(listed.unit_of(70), Place::Unit("other.service".into()));
+        // The first thread ended, and the other runs as UID.
+        plant(proc_dir, 72, 0, 'Z', 572, None);
+        plant_thread_status(proc_dir, 72, 73, UID);
+        let listed = Processes::read(proc_dir, None).unwrap();
+        let mut pids = listed.all_of(UID).to_vec();
+        pids.sort_unstable();
+        assert_eq!(pids, [70, 72]);
+        // A thread that ended meanwhile holds nothing.
+        std::fs::remove_file(proc_dir.join("70/task/71/status")).unwrap();
+        let listed = Processes::read(proc_dir, None).unwrap();
+        assert_eq!(listed.all_of(UID), [72]);
+        // A thread that cannot be read fails the list, as a process does.
+        std::fs::create_dir(proc_dir.join("70/task/71/status")).unwrap();
+        let error = Processes::read(proc_dir, None).unwrap_err();
+        assert!(error.contains("process 70 cannot be read"), "{error}");
+    }
+
+    /// The files of `/proc` are read as bytes: a process whose name is
+    /// not text is listed, and its place is read (C128(9)).
+    #[test]
+    fn a_process_with_a_name_that_is_not_text_is_listed() {
+        const UID: u32 = 61184;
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = dir.path();
+        plant(proc_dir, 1, 0, 'S', 1, None);
+        plant(proc_dir, 50, UID, 'S', 550, Some("web.service"));
+        let process = proc_dir.join("50");
+        // As the kernel prints a name set with `prctl(PR_SET_NAME)`:
+        // raw in `stat`, and bytes of 0x80 and above raw in `status`.
+        let mut status = b"Name:\t\xff\xfe)\n".to_vec();
+        status.extend_from_slice(
+            format!("Uid:\t{UID}\t{UID}\t{UID}\t{UID}\nGid:\t0\t0\t0\t0\n").as_bytes(),
+        );
+        std::fs::write(process.join("status"), status).unwrap();
+        let mut stat = b"50 (\xff\xfe) ) S".to_vec();
+        stat.extend_from_slice(b" 1 50 50 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 550 0 0\n");
+        std::fs::write(process.join("stat"), stat).unwrap();
+        let listed = Processes::read(proc_dir, None).unwrap();
+        assert_eq!(listed.all_of(UID), [50]);
+        assert!(listed.ids().any(|id| id == UID));
+        assert_eq!(listed.unit_of(50), Place::Unit("web.service".into()));
+    }
+
+    /// A listed process whose files cannot be read for a reason other
+    /// than that it is gone is not skipped: the list fails, or its place
+    /// is unknown, and either refuses (C128(9)).
+    #[test]
+    fn a_process_that_cannot_be_read_is_not_skipped() {
+        const UID: u32 = 61184;
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = dir.path();
+        plant(proc_dir, 1, 0, 'S', 1, None);
+        plant(proc_dir, 60, UID, 'S', 560, None);
+        let process = proc_dir.join("60");
+        // Gone between the list of names and the read: skipped.
+        std::fs::create_dir(proc_dir.join("61")).unwrap();
+        assert_eq!(Processes::read(proc_dir, None).unwrap().all_of(UID), [60]);
+        // A `status` that cannot be read (here: a directory, `EISDIR`).
+        std::fs::remove_file(process.join("status")).unwrap();
+        std::fs::create_dir(process.join("status")).unwrap();
+        let error = Processes::read(proc_dir, None).unwrap_err();
+        assert!(error.contains("process 60 cannot be read"), "{error}");
+        std::fs::remove_dir(process.join("status")).unwrap();
+        // A `stat` that cannot be read, or does not read as one.
+        plant(proc_dir, 60, UID, 'S', 560, None);
+        std::fs::remove_file(process.join("stat")).unwrap();
+        std::fs::create_dir(process.join("stat")).unwrap();
+        let error = Processes::read(proc_dir, None).unwrap_err();
+        assert!(error.contains("process 60 cannot be read"), "{error}");
+        std::fs::remove_dir(process.join("stat")).unwrap();
+        std::fs::write(process.join("stat"), "60 (x S 1\n").unwrap();
+        let error = Processes::read(proc_dir, None).unwrap_err();
+        assert!(error.contains("process 60 cannot be read"), "{error}");
+        // A `status` without its `Uid:` line.
+        plant(proc_dir, 60, UID, 'S', 560, None);
+        std::fs::write(process.join("status"), "Name:\tx\n").unwrap();
+        let error = Processes::read(proc_dir, None).unwrap_err();
+        assert!(error.contains("process 60 cannot be read"), "{error}");
+        // Listed, then its `stat` cannot be read: unknown.
+        plant(proc_dir, 60, UID, 'S', 560, None);
+        let listed = Processes::read(proc_dir, None).unwrap();
+        std::fs::remove_file(process.join("stat")).unwrap();
+        std::fs::create_dir(process.join("stat")).unwrap();
+        assert!(matches!(listed.unit_of(60), Place::Unknown(_)));
+        std::fs::remove_dir(process.join("stat")).unwrap();
+        // Its first thread ended, and the `stat` of another cannot be read.
+        plant(proc_dir, 60, UID, 'Z', 560, None);
+        plant_thread(proc_dir, 60, 62, 'S', None);
+        std::fs::remove_file(process.join("task/62/stat")).unwrap();
+        std::fs::create_dir(process.join("task/62/stat")).unwrap();
+        assert!(matches!(listed.unit_of(60), Place::Unknown(_)));
+    }
+
     #[test]
     fn the_ids_of_dynamic_users_are_read_from_names_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -654,6 +1128,111 @@ mod tests {
         let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
         assert!(stat.contains(") Z "), "{stat}");
         assert_eq!(child.wait().unwrap().code(), Some(3));
+    }
+
+    /// When the end of `getent` cannot be asked, its group is ended and
+    /// its leader reaped all the same (C128(12)).
+    #[test]
+    fn a_failed_wait_for_getent_ends_its_group_and_reaps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let child_file = dir.path().join("child");
+        let leader_file = dir.path().join("leader");
+        let getent = script(
+            dir.path(),
+            &format!(
+                "sleep 60 >/dev/null 2>&1 &\necho $! > '{}'\necho $$ > '{}'\nexec sleep 60 >/dev/null",
+                child_file.display(),
+                leader_file.display()
+            ),
+        );
+        let failing = |_: rustix::process::Pid| -> std::io::Result<Option<Option<i32>>> {
+            // Once the script has said who it is.
+            for _ in 0..500 {
+                if std::fs::read_to_string(&leader_file).is_ok_and(|t| t.ends_with('\n')) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(std::io::Error::other("no answer from waitid"))
+        };
+        let error = ask_with(
+            &getent,
+            "passwd",
+            &[61184],
+            Duration::from_secs(10),
+            &failing,
+            (&leader_ended, GETENT_REAP_WAIT),
+        )
+        .unwrap_err();
+        assert!(error.contains("no answer from waitid"), "{error}");
+        let leader: i32 = std::fs::read_to_string(&leader_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Reaped: it is no child of this process any more.
+        let asked = rustix::process::waitid(
+            rustix::process::WaitId::Pid(rustix::process::Pid::from_raw(leader).unwrap()),
+            rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOHANG,
+        );
+        assert_eq!(
+            asked.err(),
+            Some(rustix::io::Errno::CHILD),
+            "leader {leader}"
+        );
+        let child = std::fs::read_to_string(&child_file).unwrap();
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::read_to_string(format!("/proc/{}/stat", child.trim()))
+                .map_or(true, |stat| stat.contains(") Z "))
+        });
+        assert!(gone, "the child {child} of getent still runs");
+    }
+
+    /// A `getent` that does not end once killed (as one in an
+    /// uninterruptible wait would not) is waited for only so long, and is
+    /// then left unreaped, with the failure saying so (C130(6)).
+    #[test]
+    fn a_getent_that_does_not_end_when_killed_is_not_waited_for_without_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let leader_file = dir.path().join("leader");
+        let getent = script(
+            dir.path(),
+            &format!(
+                "echo $$ > '{}'\nexec sleep 60 >/dev/null",
+                leader_file.display()
+            ),
+        );
+        // As the kernel would show a process that does not die.
+        let never = |_: rustix::process::Pid| -> std::io::Result<Option<Option<i32>>> { Ok(None) };
+        let (sent, answered) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let _ = sent.send(ask_with(
+                &getent,
+                "passwd",
+                &[61184],
+                Duration::from_millis(300),
+                &leader_ended,
+                (&never, Duration::from_millis(400)),
+            ));
+        });
+        let error = answered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the wait for the killed getent did not end")
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(error.contains("left unreaped"), "{error}");
+        // It was killed for real: reaped here.
+        let leader: i32 = std::fs::read_to_string(&leader_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = rustix::process::waitpid(
+            Some(rustix::process::Pid::from_raw(leader).unwrap()),
+            rustix::process::WaitOptions::empty(),
+        );
     }
 
     /// What is left of `getent`'s group when it answered is ended with it.

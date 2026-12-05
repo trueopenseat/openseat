@@ -20,8 +20,9 @@ pub(crate) const INSERT_REBUILD: &str = "INSERT INTO rebuilds (id, created_at, u
 /// space's row is held `FOR KEY SHARE`, so that a delete of the space
 /// waits and then finds this row, which it keeps with the space's name.
 const INSERT_REBUILD_SPACE: &str = "INSERT INTO rebuild_spaces (rebuild_id, space_id, space_name,
-        position, state, phase, deployment_id, reason)
-     SELECT $1::text, id, $2::text, $3::bigint, $4::text, $5::text, $6::text, $7::text
+        position, state, phase, deployment_id, reason, held_since)
+     SELECT $1::text, id, $2::text, $3::bigint, $4::text, $5::text, $6::text, $7::text,
+        $9::bigint
      FROM spaces WHERE id = $8
      FOR KEY SHARE";
 
@@ -52,6 +53,7 @@ fn rebuild_space_from(row: &PgRow) -> StoreResult<RebuildSpaceRow> {
         phase: get(row, "phase")?,
         deployment_id: parsed_opt(row, "deployment_id")?,
         reason: get(row, "reason")?,
+        held_since: get(row, "held_since")?,
     })
 }
 
@@ -148,7 +150,8 @@ impl RebuildRepo for PgStore {
                             .bind(space.phase.clone())
                             .bind(space.deployment_id.map(|d| d.to_string()))
                             .bind(space.reason.clone())
-                            .bind(space.space_id.to_string()),
+                            .bind(space.space_id.to_string())
+                            .bind(space.held_since),
                     )
                     .await?;
                 if stored == 0 {
@@ -175,81 +178,8 @@ impl RebuildRepo for PgStore {
     }
 
     async fn update_rebuild_space(&self, row: &RebuildSpaceRow, now: Millis) -> StoreResult<()> {
-        let rebuild_id = row.rebuild_id.to_string();
-        let space_id = row.space_id.to_string();
-        let ends = matches!(
-            row.state,
-            RebuildSpaceState::Succeeded | RebuildSpaceState::Failed | RebuildSpaceState::Skipped
-        );
-        // A move under way when its rebuild ended goes on: its phases are
-        // still stored (C57).
-        let goes_on = row.state == RebuildSpaceState::Deploying;
         with_retry!(self, "update_rebuild_space", |tx| {
-            // The rebuild's row first: it is locked while the space's row
-            // is decided, so the rebuild cannot end in between.
-            let running = tx
-                .execute(
-                    sql(
-                        "UPDATE rebuilds SET updated_at = $1, revision = revision + 1
-                         WHERE id = $2 AND state = 'running'",
-                    )
-                    .bind(now)
-                    .bind(&rebuild_id),
-                )
-                .await?
-                > 0;
-            // A rebuild that is over: only a space that had not ended may
-            // take its end, and one that is deploying may stay so.
-            let changed = tx
-                .execute(
-                    sql(
-                        "UPDATE rebuild_spaces SET state = $1, phase = $2, deployment_id = $3,
-                            reason = $4
-                         WHERE rebuild_id = $5 AND space_id = $6
-                           AND ($7 OR ($8 AND state IN ('waiting', 'deploying'))
-                                OR ($9 AND state = 'deploying'))",
-                    )
-                    .bind(row.state.as_str())
-                    .bind(row.phase.clone())
-                    .bind(row.deployment_id.map(|d| d.to_string()))
-                    .bind(row.reason.clone())
-                    .bind(&rebuild_id)
-                    .bind(&space_id)
-                    .bind(running)
-                    .bind(ends)
-                    .bind(goes_on),
-                )
-                .await?
-                > 0;
-            if !changed {
-                let exists = tx
-                    .one(
-                        sql("SELECT EXISTS (SELECT 1 FROM rebuild_spaces
-                             WHERE rebuild_id = $1 AND space_id = $2) AS present")
-                        .bind(&rebuild_id)
-                        .bind(&space_id),
-                        |r| get::<bool, _>(r, "present"),
-                    )
-                    .await?;
-                // The transaction is rolled back, and nothing of it is kept.
-                return Err(if exists {
-                    StoreError::Conflict
-                } else {
-                    StoreError::NotFound
-                }
-                .into());
-            }
-            if !running {
-                tx.execute(
-                    sql(
-                        "UPDATE rebuilds SET updated_at = $1, revision = revision + 1
-                         WHERE id = $2",
-                    )
-                    .bind(now)
-                    .bind(&rebuild_id),
-                )
-                .await?;
-            }
+            update_space_in(tx, row, now).await?;
             Ok(End::Commit(()))
         })
     }
@@ -372,4 +302,89 @@ impl RebuildRepo for PgStore {
         }
         Ok(found)
     }
+}
+
+/// `update_rebuild_space` in the caller's transaction, which an error
+/// rolls back. Shared with `update_rebuild_space_towards`.
+pub(crate) async fn update_space_in(
+    tx: &mut Tx<'_>,
+    row: &RebuildSpaceRow,
+    now: Millis,
+) -> TxResult<()> {
+    let rebuild_id = row.rebuild_id.to_string();
+    let space_id = row.space_id.to_string();
+    let ends = matches!(
+        row.state,
+        RebuildSpaceState::Succeeded | RebuildSpaceState::Failed | RebuildSpaceState::Skipped
+    );
+    // A move under way when its rebuild ended goes on: its phases are
+    // still stored (C57).
+    let goes_on = row.state == RebuildSpaceState::Deploying;
+    // The rebuild's row first: it is locked while the space's row
+    // is decided, so the rebuild cannot end in between.
+    let running = tx
+        .execute(
+            sql(
+                "UPDATE rebuilds SET updated_at = $1, revision = revision + 1
+                 WHERE id = $2 AND state = 'running'",
+            )
+            .bind(now)
+            .bind(&rebuild_id),
+        )
+        .await?
+        > 0;
+    // A rebuild that is over: only a space that had not ended may
+    // take its end, and one that is deploying may stay so.
+    let changed = tx
+        .execute(
+            sql(
+                "UPDATE rebuild_spaces SET state = $1, phase = $2, deployment_id = $3,
+                    reason = $4, held_since = $10
+                 WHERE rebuild_id = $5 AND space_id = $6
+                   AND ($7 OR ($8 AND state IN ('waiting', 'deploying'))
+                        OR ($9 AND state = 'deploying'))",
+            )
+            .bind(row.state.as_str())
+            .bind(row.phase.clone())
+            .bind(row.deployment_id.map(|d| d.to_string()))
+            .bind(row.reason.clone())
+            .bind(&rebuild_id)
+            .bind(&space_id)
+            .bind(running)
+            .bind(ends)
+            .bind(goes_on)
+            .bind(row.held_since),
+        )
+        .await?
+        > 0;
+    if !changed {
+        let exists = tx
+            .one(
+                sql("SELECT EXISTS (SELECT 1 FROM rebuild_spaces
+                     WHERE rebuild_id = $1 AND space_id = $2) AS present")
+                .bind(&rebuild_id)
+                .bind(&space_id),
+                |r| get::<bool, _>(r, "present"),
+            )
+            .await?;
+        // The transaction is rolled back, and nothing of it is kept.
+        return Err(if exists {
+            StoreError::Conflict
+        } else {
+            StoreError::NotFound
+        }
+        .into());
+    }
+    if !running {
+        tx.execute(
+            sql(
+                "UPDATE rebuilds SET updated_at = $1, revision = revision + 1
+                 WHERE id = $2",
+            )
+            .bind(now)
+            .bind(&rebuild_id),
+        )
+        .await?;
+    }
+    Ok(())
 }

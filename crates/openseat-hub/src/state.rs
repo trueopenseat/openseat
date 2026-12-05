@@ -171,13 +171,20 @@ impl App {
 
     /// What an operator is warned about: the configuration's warnings,
     /// with the backends' own standing warnings first, then each space a
-    /// move holds (C119, C122), then each deleted space whose data could
-    /// not be removed everywhere yet (C122).
+    /// move holds (C119, C122). The rows of what deletions and moves
+    /// still have to remove are read from the store by
+    /// [`App::all_warnings`] (C126(4)).
     pub fn warnings(&self) -> Vec<String> {
         let mut all = warnings(&self.config, &self.all_capabilities());
         all.extend(self.config_file_warning.get().cloned());
         all.extend(self.deployer.held_moves());
-        all.extend(self.deployer.left_data());
+        all
+    }
+
+    /// [`App::warnings`], then each row of remains (C126(4)).
+    pub async fn all_warnings(&self) -> Vec<String> {
+        let mut all = self.warnings();
+        all.extend(self.deployer.remains_warnings().await);
         all
     }
 

@@ -89,12 +89,6 @@ pub const DEPLOYING: &str = "deploying";
 /// takes it.
 pub const GIVING_BACK: &str = "giving_back";
 pub const GIVEN_BACK: &str = "given_back";
-/// The phase of the row of a deleted space whose data could not be
-/// removed everywhere yet (C122): followed by the backends, separated by
-/// commas, where something of it may be left. The housekeeping tries
-/// again until it is gone; the row then ends.
-pub const LEFT: &str = "left:";
-
 /// Why a space is left out of a move of all spaces, or skipped at its
 /// turn: it is on the target already.
 pub fn already_on(to: &str) -> String {
@@ -110,8 +104,24 @@ pub const NOT_ENDED: &str = "an earlier move of the space is not finished or und
 const LOOK: Duration = Duration::from_millis(20);
 const LOOK_MOST: Duration = Duration::from_secs(5);
 
+/// How long an operation of a move on its way forward is asked again
+/// while it answers `busy` (C121(5), C126(9)).
+pub(crate) const FORWARD_BUSY: Duration = Duration::from_secs(300);
+
 /// How long a deletion waits for the step of a move under way.
 pub(crate) const DELETION_WAIT: Duration = Duration::from_secs(60);
+
+/// The error of a write of a move's row that the store refused.
+fn row_error(e: StoreError) -> Error {
+    match e {
+        StoreError::NotFound | StoreError::Conflict => Error::new(
+            ErrorCode::DeployCancelled,
+            "the move's row of the rebuild cannot be written any more; the space is left as it \
+             was",
+        ),
+        other => other.into(),
+    }
+}
 
 /// Whether the error of an operation of a move says that the call changed
 /// nothing (C119): a refusal by a rule of the kind made before anything
@@ -133,20 +143,6 @@ pub fn changed_nothing(error: &Error) -> bool {
     }
 }
 
-/// What an operator and a second deletion are told of a deleted space's
-/// data that could not be removed everywhere yet (C122).
-fn left_message(name: &str, on: &[(String, Error)]) -> String {
-    let places = on
-        .iter()
-        .map(|(backend, error)| format!("on `{backend}`: {}", error.message))
-        .collect::<Vec<_>>()
-        .join("; ");
-    format!(
-        "space `{name}` was deleted, but its data could not be removed everywhere yet: \
-         {places}. The Hub tries again in its housekeeping until it is gone"
-    )
-}
-
 /// The moves this process drives, by space.
 #[derive(Default)]
 pub(crate) struct Moves {
@@ -156,22 +152,9 @@ pub(crate) struct Moves {
     /// The spaces deleted while a move held them: their tries end, and
     /// nothing of a move begins for them again.
     deleted: Mutex<HashSet<SpaceId>>,
-    /// What deleted spaces left on a backend or with the Hub's user, by
-    /// space, until the housekeeping removed it (C122).
-    left: Mutex<HashMap<SpaceId, Left>>,
-}
-
-/// What a deleted space's data left, and where (C122).
-#[derive(Clone)]
-pub(crate) struct Left {
-    name: String,
-    /// The space's row of the rebuild that records it, when there is one.
-    row: Option<RebuildSpaceRow>,
-    /// The backends where something may be left, each with the error that
-    /// kept it there.
-    on: Vec<(String, Error)>,
-    /// When the deletion first left it.
-    since: openseat_store::model::Millis,
+    /// The spaces whose rows of remains are being worked on (C126): one
+    /// worker per space at a time.
+    pub(crate) remains_working: Mutex<HashSet<SpaceId>>,
 }
 
 /// One move under way.
@@ -526,7 +509,9 @@ impl<S: Store + 'static> Deployer<S> {
         let mut moving = Moving::new(row.rebuild_id, row, to, to, by, false);
         moving.from_known = false;
         moving.held = Some(Arc::new(Held { _gate: gate, hold }));
-        moving.held_since = Some(self.now());
+        // Since the phase that stopped it was stored, not since this start
+        // (C126(10)).
+        moving.held_since = row.held_since.or(Some(self.now()));
         moves.insert(space, moving);
     }
 
@@ -571,23 +556,6 @@ impl<S: Store + 'static> Deployer<S> {
         }
         held.sort();
         held
-    }
-
-    /// The deleted spaces whose data could not be removed everywhere yet
-    /// (C122), each with where and why, for `admin status`.
-    pub fn left_data(&self) -> Vec<String> {
-        let mut left: Vec<String> = locked(&self.inner.moves.left)
-            .values()
-            .map(|left| {
-                format!(
-                    "{} (since {})",
-                    left_message(&left.name, &left.on),
-                    openseat_types::api::Timestamp::from_millis(left.since)
-                )
-            })
-            .collect();
-        left.sort();
-        left
     }
 
     /// The move of the space this process drives, if one.
@@ -652,8 +620,20 @@ impl<S: Store + 'static> Deployer<S> {
         let mut row = moving.row.lock().await;
         let mut next = row.clone();
         next.deployment_id = Some(deployment);
+        // The space is held from the first phase on; since when is stored
+        // with it (C126(10)).
+        if next.phase.is_none() {
+            next.held_since = Some(self.now());
+        }
         next.phase = Some(phase.to_owned());
-        self.write_move_row(&next).await?;
+        if phase == STOPPING {
+            // The move goes towards its target: what an earlier move or
+            // undo left of the space's data there is the space's again, and
+            // its row of remains goes in this same write (C126(6)).
+            self.write_move_row_towards(&next, &moving.to).await?;
+        } else {
+            self.write_move_row(&next).await?;
+        }
         *row = next;
         drop(row);
         self.set_op_ended(space, false);
@@ -685,14 +665,17 @@ impl<S: Store + 'static> Deployer<S> {
             .store
             .update_rebuild_space(row, self.now())
             .await
-            .map_err(|e| match e {
-                StoreError::NotFound | StoreError::Conflict => Error::new(
-                    ErrorCode::DeployCancelled,
-                    "the move's row of the rebuild cannot be written any more; the space is \
-                     left as it was",
-                ),
-                other => other.into(),
-            })
+            .map_err(row_error)
+    }
+
+    /// [`Deployer::write_move_row`], deleting in the same store write the
+    /// space's row of remains for its data on `to` (C126(6)).
+    async fn write_move_row_towards(&self, row: &RebuildSpaceRow, to: &str) -> Result<()> {
+        self.inner
+            .store
+            .update_rebuild_space_towards(row, self.now(), to)
+            .await
+            .map_err(row_error)
     }
 
     /// The phases from `stopping` to `deploying`, under the space's gate,
@@ -741,9 +724,10 @@ impl<S: Store + 'static> Deployer<S> {
         ));
         let hold = inner.dispatcher.hold(space.id);
         let held = Arc::new(Held { _gate: gate, hold });
+        let since = moving.row.lock().await.held_since;
         if let Some(m) = locked(&inner.moves.moves).get_mut(&space.id) {
             m.held = Some(Arc::clone(&held));
-            m.held_since = Some(self.now());
+            m.held_since = since.or(Some(self.now()));
         }
 
         self.enter_phase(space.id, deployment, DRAINING).await?;
@@ -772,6 +756,7 @@ impl<S: Store + 'static> Deployer<S> {
         let backends = &inner.backends;
         let empty = self
             .asked_again(
+                space.id,
                 cancel,
                 log,
                 "the check that the data directory is empty",
@@ -783,16 +768,20 @@ impl<S: Store + 'static> Deployer<S> {
             log.hub(&format!(
                 "the space's data directory on `{from}` is empty; nothing is handed over"
             ));
-            self.asked_again(cancel, log, "the preparation of the directory", || {
-                backends.prepare_space_on(to, space.id)
-            })
+            self.asked_again(
+                space.id,
+                cancel,
+                log,
+                "the preparation of the directory",
+                || backends.prepare_space_on(to, space.id),
+            )
             .await?;
             self.set_op_ended(space.id, true);
         } else {
             self.enter_phase(space.id, deployment, HANDED_OVER).await?;
             // Ended only when it succeeded (C119): an error may have left
             // it part-done, and the undo asks for it again first.
-            self.asked_again(cancel, log, "the hand-over", || {
+            self.asked_again(space.id, cancel, log, "the hand-over", || {
                 backends.hand_over_space(from, space.id)
             })
             .await?;
@@ -800,7 +789,7 @@ impl<S: Store + 'static> Deployer<S> {
             log.hub(&format!("`{from}` handed the space's data over"));
             go_on()?;
             self.enter_phase(space.id, deployment, TAKEN).await?;
-            self.asked_again(cancel, log, "the take", || {
+            self.asked_again(space.id, cancel, log, "the take", || {
                 backends.take_space(to, space.id)
             })
             .await?;
@@ -815,12 +804,19 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// An operation of a move on its way forward, asked again while it
-    /// answers `busy`, with a rebuild's pauses (C122): `busy` is never
-    /// final, and a repeat finishes what the busy call may have left. Any
-    /// other answer is returned. A cancel is seen between the tries: the
-    /// last `busy` is then returned, and the undo asks again.
+    /// answers `busy`, with a rebuild's pauses, for at most
+    /// [`FORWARD_BUSY`] (C122, C126(9)): `busy` is not final, and a repeat
+    /// finishes what the busy call may have left. Each `busy` is kept as
+    /// the move's last error, with what the backend said holds the space,
+    /// so that `admin status` shows it. After [`FORWARD_BUSY`] the last
+    /// `busy` is returned: the move is undone, and held and tried again by
+    /// a task of its own, which keeps neither the rebuild's turn nor a
+    /// deletion waiting. Any other answer is returned. A cancel is seen
+    /// between the tries: the last `busy` is then returned, and the undo
+    /// asks again.
     async fn asked_again<T, F, Fut>(
         &self,
+        space: SpaceId,
         cancel: &tokio::sync::watch::Receiver<bool>,
         log: &crate::DeployLog,
         what: &str,
@@ -833,6 +829,7 @@ impl<S: Store + 'static> Deployer<S> {
         use openseat_exec::error::Error as Kind;
         let pauses = crate::rebuild::PAUSES;
         let mut tries = 0;
+        let mut waited = Duration::ZERO;
         loop {
             let error = match operation().await {
                 Err(e) if matches!(Kind::of(&e), Some(k @ Kind::Busy(_)) if k.code() == e.code) => {
@@ -840,8 +837,21 @@ impl<S: Store + 'static> Deployer<S> {
                 }
                 done => return done,
             };
-            let pause = pauses[tries.min(pauses.len() - 1)];
+            let mut noted = error.clone();
+            noted.message = format!("{what} answered busy: {}", error.message);
+            self.note_failed_try(space, &noted).await;
+            if waited >= FORWARD_BUSY {
+                log.hub(&format!(
+                    "{what} answered busy for {} s ({}); the move is undone, and the Hub tries \
+                     again",
+                    waited.as_secs(),
+                    error.message
+                ));
+                return Err(error);
+            }
+            let pause = pauses[tries.min(pauses.len() - 1)].min(FORWARD_BUSY - waited);
             tries += 1;
+            waited += pause;
             log.hub(&format!(
                 "{what} answered busy ({}); asked again in {} s",
                 error.message,
@@ -942,11 +952,11 @@ impl<S: Store + 'static> Deployer<S> {
         }
         // The source is never taken to be the target (C114): when a
         // restart could not tell the source, nothing is removed.
+        // What it left there is named by a row of remains before it is
+        // removed, and the row stays when the removal fails (C126(6)).
         let from = (moving.from != moving.to).then_some(moving.from.as_str());
-        if let Some(from) = from
-            && let Err(e) = inner.backends.remove_space_on(Some(from), space).await
-        {
-            tracing::warn!(space = %space, backend = %from, "what the move left on its source could not be removed: {}", e.message);
+        if let Some(from) = from {
+            self.remains_of_move(space, &moving.name, from, None).await;
         }
         self.event(
             "space.moved",
@@ -980,9 +990,10 @@ impl<S: Store + 'static> Deployer<S> {
             let gate = self.gate(space).lock_owned().await;
             let hold = inner.dispatcher.hold(space);
             let held = Arc::new(Held { _gate: gate, hold });
+            let since = moving.row.lock().await.held_since;
             if let Some(m) = locked(&inner.moves.moves).get_mut(&space) {
                 m.held = Some(held);
-                m.held_since = Some(self.now());
+                m.held_since = since.or(Some(self.now()));
             }
         }
         let phase = moving.row.lock().await.phase.clone();
@@ -1024,19 +1035,25 @@ impl<S: Store + 'static> Deployer<S> {
                 self.take_back(from, space).await?;
             }
             // Nothing left the source. An empty directory the target made
-            // for the move goes; one with anything in it stays.
-            _ => {
-                if matches!(backends.space_data_empty_on(to, space).await, Ok(true))
-                    && let Err(e) = backends.remove_space_on(Some(to), space).await
-                {
-                    tracing::warn!(space = %space, backend = %to, "the move's empty directory could not be removed: {}", e.message);
+            // for the move goes; one with anything in it stays. One that
+            // cannot be removed, or whose emptiness was not answered, is
+            // named by a row of remains for the housekeeping (C126(6)).
+            _ => match backends.space_data_empty_on(to, space).await {
+                Ok(true) => self.remains_of_move(space, &moving.name, to, None).await,
+                Ok(false) => {
+                    tracing::warn!(space = %space, backend = %to, "the move's directory on its target is not empty, and stays");
                 }
-            }
+                Err(e) => {
+                    self.remains_of_move(space, &moving.name, to, Some(&e))
+                        .await;
+                }
+            },
         }
         {
             let mut row = moving.row.lock().await;
             let mut next = row.clone();
             next.phase = None;
+            next.held_since = None;
             next.reason = Some(reason.to_owned());
             if let Err(e) = self.write_move_row(&next).await
                 && e.code != ErrorCode::DeployCancelled
@@ -1359,8 +1376,6 @@ impl<S: Store + 'static> Deployer<S> {
     /// the move's two backends: the rebuild's target, and the source that
     /// the space's record or its versions name. Read before a deletion, so
     /// that a deletion repeated after a failed one finds them still (C119).
-    /// A row of a deleted space whose data is left ([`LEFT`]) is not a
-    /// move's.
     pub(crate) async fn stored_move(
         &self,
         space: SpaceId,
@@ -1374,9 +1389,10 @@ impl<S: Store + 'static> Deployer<S> {
             let Some(to) = rebuild.to_backend else {
                 continue;
             };
-            let Some(row) = rows.into_iter().find(|r| {
-                r.space_id == space && r.phase.as_deref().is_some_and(|p| !p.starts_with(LEFT))
-            }) else {
+            let Some(row) = rows
+                .into_iter()
+                .find(|r| r.space_id == space && r.phase.is_some())
+            else {
                 continue;
             };
             let from = match store.space_backend(space).await? {
@@ -1392,225 +1408,6 @@ impl<S: Store + 'static> Deployer<S> {
             return Ok(Some((row, (from, to))));
         }
         Ok(None)
-    }
-
-    /// Removes a deleted space's data on each of `names`: what lies with
-    /// the Hub's user is taken by the backend first, then the backend's
-    /// directory goes (C114). What cannot be removed is recorded, with
-    /// where and why, in the space's row of the rebuild when there is one
-    /// and in memory, the housekeeping tries again until it is gone, and
-    /// `admin status` names it (C122). An error says what is left.
-    pub(crate) async fn discard_deleted_data(
-        &self,
-        space: SpaceId,
-        name: &str,
-        row: Option<RebuildSpaceRow>,
-        names: Vec<String>,
-    ) -> Result<()> {
-        let since = locked(&self.inner.moves.left)
-            .get(&space)
-            .map_or_else(|| self.now(), |left| left.since);
-        let on = self.discard_on(space, &names, true).await;
-        let left = Left {
-            name: name.to_owned(),
-            row,
-            on,
-            since,
-        };
-        self.record_left(space, left).await
-    }
-
-    /// Takes and removes on each backend; what failed, with its error.
-    /// A deletion asks again on `busy` (`patient`); the housekeeping, which
-    /// comes back anyway, does not wait.
-    async fn discard_on(
-        &self,
-        space: SpaceId,
-        names: &[String],
-        patient: bool,
-    ) -> Vec<(String, Error)> {
-        let backends = &self.inner.backends;
-        let mut unique: Vec<&String> = Vec::new();
-        for name in names {
-            if !unique.contains(&name) {
-                unique.push(name);
-            }
-        }
-        let mut left = Vec::new();
-        for name in unique {
-            let take = || backends.take_space(name, space);
-            let taken = if patient {
-                self.busy_again(take).await
-            } else {
-                take().await
-            };
-            let taken = match taken {
-                Ok(_) => Ok(()),
-                // Nothing of the space is there.
-                Err(e)
-                    if matches!(
-                        openseat_exec::error::Error::of(&e),
-                        Some(openseat_exec::error::Error::NotFound(_))
-                    ) =>
-                {
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            };
-            let remove = || backends.remove_space_on(Some(name), space);
-            let removed = match taken {
-                Ok(()) if patient => self.busy_again(remove).await,
-                Ok(()) => remove().await,
-                Err(e) => Err(e),
-            };
-            if let Err(e) = removed {
-                tracing::warn!(space = %space, backend = %name, "what a deleted space left could not be removed yet: {}; the housekeeping tries again", e.message);
-                left.push((name.clone(), e));
-            }
-        }
-        left
-    }
-
-    /// Stores what is left of a deleted space, or that nothing is left any
-    /// more: its row of the rebuild takes the phase [`LEFT`] with the
-    /// backends and a reason that names them, or ends.
-    async fn record_left(&self, space: SpaceId, mut left: Left) -> Result<()> {
-        let message = left_message(&left.name, &left.on);
-        if left.on.is_empty() {
-            // Nothing of the space is left on any backend: its
-            // container-side id, being released since its rows were
-            // deleted, may be given again (C125(1)). Released before the
-            // row ends, so that a failure leaves the row's `left:` phase,
-            // and the housekeeping, also after a restart, tries again.
-            if let Err(e) = self.inner.store.release_container_uid(space).await {
-                tracing::warn!(space = %space, "the container-side id of a deleted space could not be released yet: {e}; the housekeeping tries again");
-                locked(&self.inner.moves.left).insert(space, left);
-                return Err(e.into());
-            }
-        }
-        if let Some(row) = left.row.as_mut() {
-            let mut next = row.clone();
-            if left.on.is_empty() {
-                next.state = openseat_types::api::rebuilds::RebuildSpaceState::Skipped;
-                next.phase = None;
-                next.reason = Some(openseat_store::model::REBUILD_SPACE_DELETED.to_owned());
-            } else {
-                next.state = openseat_types::api::rebuilds::RebuildSpaceState::Deploying;
-                next.phase = Some(format!(
-                    "{LEFT}{}",
-                    left.on
-                        .iter()
-                        .map(|(name, _)| name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ));
-                next.reason = Some(message.clone());
-            }
-            match self
-                .inner
-                .store
-                .update_rebuild_space(&next, self.now())
-                .await
-            {
-                Ok(()) => *row = next,
-                // A row the store keeps as it is: what is left stays in
-                // memory, and is still tried again.
-                Err(e) => {
-                    tracing::warn!(space = %space, "what a deleted space left could not be recorded in its row of the rebuild: {e}")
-                }
-            }
-        }
-        let first = left.on.first().map(|(_, e)| e.code);
-        if left.on.is_empty() {
-            locked(&self.inner.moves.left).remove(&space);
-            return Ok(());
-        }
-        locked(&self.inner.moves.left).insert(space, left);
-        Err(Error::new(
-            first.unwrap_or(ErrorCode::InstanceLost),
-            message,
-        ))
-    }
-
-    /// Notes a row of a deleted space whose data is left, found in the
-    /// store (at a start): `admin status` names it, and the housekeeping
-    /// tries again.
-    pub(crate) fn note_left_row(&self, row: &RebuildSpaceRow) {
-        let Some(on) = row.phase.as_deref().and_then(|p| p.strip_prefix(LEFT)) else {
-            return;
-        };
-        let mut left = locked(&self.inner.moves.left);
-        left.entry(row.space_id).or_insert_with(|| Left {
-            name: row.space_name.to_string(),
-            row: Some(row.clone()),
-            on: on
-                .split(',')
-                .filter(|n| !n.is_empty())
-                .map(|n| {
-                    (
-                        n.to_owned(),
-                        Error::new(
-                            ErrorCode::InstanceLost,
-                            "not removed yet when the Hub started",
-                        ),
-                    )
-                })
-                .collect(),
-            since: self.now(),
-        });
-    }
-
-    /// Tries again to remove what deleted spaces left (C122): the rows the
-    /// store records and what this process keeps. The number of spaces
-    /// whose data is now gone.
-    pub(crate) async fn retry_left_data(&self) -> Result<u64> {
-        let store = &self.inner.store;
-        let mut rebuilds = store.unsettled_rebuilds().await?;
-        if let Some(running) = store.running_rebuild().await? {
-            rebuilds.push(running);
-        }
-        for (_, rows) in rebuilds {
-            for row in rows {
-                self.note_left_row(&row);
-            }
-        }
-        let spaces: Vec<SpaceId> = locked(&self.inner.moves.left).keys().copied().collect();
-        let mut gone = 0;
-        for space in spaces {
-            if self.retry_left_of(space).await == Some(Ok(())) {
-                gone += 1;
-            }
-        }
-        Ok(gone)
-    }
-
-    /// Tries again to remove what the deleted space left, if anything is
-    /// known to be left: `None` when nothing is, otherwise whether all of
-    /// it is gone now, or what is still left.
-    pub(crate) async fn retry_left_of(&self, space: SpaceId) -> Option<Result<()>> {
-        let left = locked(&self.inner.moves.left).get(&space).cloned()?;
-        let names: Vec<String> = left.on.iter().map(|(name, _)| name.clone()).collect();
-        let on = self.discard_on(space, &names, false).await;
-        Some(self.record_left(space, Left { on, ..left }).await)
-    }
-
-    /// What is left of a deleted space found in the store, read before a
-    /// second deletion: noted, so that the deletion tries again.
-    pub(crate) async fn find_left_of(&self, space: SpaceId) -> Result<()> {
-        if locked(&self.inner.moves.left).contains_key(&space) {
-            return Ok(());
-        }
-        let store = &self.inner.store;
-        let mut rebuilds = store.unsettled_rebuilds().await?;
-        if let Some(running) = store.running_rebuild().await? {
-            rebuilds.push(running);
-        }
-        for (_, rows) in rebuilds {
-            for row in rows.iter().filter(|r| r.space_id == space) {
-                self.note_left_row(row);
-            }
-        }
-        Ok(())
     }
 
     /// The spaces a move holds, by the store: those whose row of a rebuild
@@ -1633,7 +1430,7 @@ impl<S: Store + 'static> Deployer<S> {
             moving.extend(
                 rows.iter()
                     .filter(|r| {
-                        r.phase.as_deref().is_some_and(|p| !p.starts_with(LEFT))
+                        r.phase.is_some()
                             && r.state
                                 == openseat_types::api::rebuilds::RebuildSpaceState::Deploying
                     })

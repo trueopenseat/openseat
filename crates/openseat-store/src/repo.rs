@@ -22,7 +22,7 @@ use crate::model::{
     ScheduleRow, SealedTokens, Secret, SecretChange, Session, Source, Space, SpaceHub, SpaceMail,
     StrayUnit, Token, User, Version,
 };
-use crate::model::{Activated, GoneVariant, PurgedVariant};
+use crate::model::{Activated, GoneVariant, PurgedVariant, Remain};
 use crate::model::{
     AtStart, BackendRow, BackendsAtStart, ImageRow, KindClash, ProtectionCheck, RebuildRow,
     RebuildSpaceRow, StoredUid,
@@ -1940,6 +1940,58 @@ pub trait ImageRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<u64>> + Send;
 }
 
+/// What deletions and moves still have to remove (C126): rows of their
+/// own, written in the same step as the change that leaves them, and each
+/// deleted once what it names is gone.
+pub trait RemainsRepo: Send + Sync {
+    /// Deletes a space with everything [`SpaceRepo::delete_space_cascade`]
+    /// deletes and, in the same transaction, stores `event` (an event
+    /// already stored is kept) and the rows of `remains`. A row that names
+    /// what a stored row names already is not written again: the stored
+    /// row is kept as it is. `false`, and nothing written, when the space
+    /// does not exist; [`StoreError::Conflict`], and nothing written, when
+    /// its revision is not `revision`.
+    fn delete_space_leaving(
+        &self,
+        id: SpaceId,
+        revision: i64,
+        remains: &[Remain],
+        event: &Event,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Stores a row of remains. `false`, and the stored row kept as it is,
+    /// when a row names the same thing already.
+    fn insert_remain(&self, remain: &Remain) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// At most `limit` rows, the one tried longest ago first; rows never
+    /// tried come before all others, the oldest first.
+    fn list_remains(&self, limit: u32) -> impl Future<Output = StoreResult<Vec<Remain>>> + Send;
+    /// The rows of one space, in the order of [`RemainsRepo::list_remains`].
+    fn remains_of(&self, space: SpaceId) -> impl Future<Output = StoreResult<Vec<Remain>>> + Send;
+    /// Counts a failed try of the row that names what `remain` names: one
+    /// more try, at `at`, with `error`. [`StoreError::NotFound`] when there
+    /// is no such row.
+    fn note_remain_try(
+        &self,
+        remain: &Remain,
+        at: Millis,
+        error: &str,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Deletes the row that names what `remain` names: what it named is
+    /// gone. `false` when there was none.
+    fn delete_remain(&self, remain: &Remain) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Stores a space's row of a rebuild as
+    /// [`RebuildRepo::update_rebuild_space`] does and, in the same
+    /// transaction when it is stored, deletes the row of remains of the
+    /// space's data on `backend`: a move towards that backend takes the
+    /// space's data there (C126(6)). The errors are those of
+    /// `update_rebuild_space`, and then nothing is deleted.
+    fn update_rebuild_space_towards(
+        &self,
+        row: &RebuildSpaceRow,
+        now: Millis,
+        backend: &str,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+}
+
 /// Everything a database implementation provides.
 pub trait Store:
     UserRepo
@@ -1965,6 +2017,7 @@ pub trait Store:
     + BackendRepo
     + RebuildRepo
     + ImageRepo
+    + RemainsRepo
 {
 }
 
@@ -1992,6 +2045,7 @@ impl<T> Store for T where
         + BackendRepo
         + RebuildRepo
         + ImageRepo
+        + RemainsRepo
 {
 }
 

@@ -12,6 +12,15 @@ mod types_dir;
 
 include!("common/safeguards_hub.rs");
 
+/// Undoes the nineteenth migration (C126), the index before its table;
+/// then [`UNDO_18`].
+const UNDO_19: [&str; 4] = [
+    "DROP INDEX remains_tried_at",
+    "DROP TABLE remains",
+    "ALTER TABLE rebuild_spaces DROP COLUMN held_since",
+    "DELETE FROM schema_migrations WHERE number = 19",
+];
+
 /// Undoes the eighteenth migration (stage 4.3), the index before its
 /// column; then [`UNDO_17`].
 const UNDO_18: [&str; 7] = [
@@ -48,7 +57,7 @@ async fn at_migration_16(database: &Path) {
         .connect()
         .await
         .unwrap();
-    for sql in UNDO_18.into_iter().chain(UNDO_17) {
+    for sql in UNDO_19.into_iter().chain(UNDO_18).chain(UNDO_17) {
         sqlx::query(sql)
             .execute(&mut connection)
             .await

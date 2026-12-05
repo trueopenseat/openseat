@@ -40,6 +40,7 @@ fn rebuild_space_from(row: &SqliteRow) -> StoreResult<RebuildSpaceRow> {
         phase: get(row, "phase")?,
         deployment_id: parsed_opt(row, "deployment_id")?,
         reason: get(row, "reason")?,
+        held_since: get(row, "held_since")?,
     })
 }
 
@@ -144,79 +145,8 @@ impl RebuildRepo for SqliteStore {
     }
 
     async fn update_rebuild_space(&self, row: &RebuildSpaceRow, now: Millis) -> StoreResult<()> {
-        let rebuild_id = row.rebuild_id.to_string();
-        let space_id = row.space_id.to_string();
-        let ends = matches!(
-            row.state,
-            RebuildSpaceState::Succeeded | RebuildSpaceState::Failed | RebuildSpaceState::Skipped
-        );
-        // A move under way when its rebuild ended goes on: its phases are
-        // still stored (C57).
-        let goes_on = row.state == RebuildSpaceState::Deploying;
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        let running = execute(
-            sqlx::query(
-                "UPDATE rebuilds SET updated_at = ?, revision = revision + 1
-                 WHERE id = ? AND state = 'running'",
-            )
-            .bind(now)
-            .bind(rebuild_id.clone()),
-            &mut *tx,
-        )
-        .await?
-            > 0;
-        // A rebuild that is over: only a space that had not ended may
-        // take its end, and one that is deploying may stay so.
-        let changed = execute(
-            sqlx::query(
-                "UPDATE rebuild_spaces SET state = ?, phase = ?, deployment_id = ?, reason = ?
-                 WHERE rebuild_id = ? AND space_id = ?
-                   AND (? OR (? AND state IN ('waiting', 'deploying'))
-                        OR (? AND state = 'deploying'))",
-            )
-            .bind(row.state.as_str())
-            .bind(row.phase.clone())
-            .bind(row.deployment_id.map(|d| d.to_string()))
-            .bind(row.reason.clone())
-            .bind(rebuild_id.clone())
-            .bind(space_id.clone())
-            .bind(running)
-            .bind(ends)
-            .bind(goes_on),
-            &mut *tx,
-        )
-        .await?
-            > 0;
-        if !changed {
-            let exists = execute(
-                sqlx::query(
-                    "UPDATE rebuild_spaces SET state = state
-                     WHERE rebuild_id = ? AND space_id = ?",
-                )
-                .bind(rebuild_id)
-                .bind(space_id),
-                &mut *tx,
-            )
-            .await?
-                > 0;
-            // The transaction is dropped, and nothing of it is kept.
-            return Err(if exists {
-                StoreError::Conflict
-            } else {
-                StoreError::NotFound
-            });
-        }
-        if !running {
-            execute(
-                sqlx::query(
-                    "UPDATE rebuilds SET updated_at = ?, revision = revision + 1 WHERE id = ?",
-                )
-                .bind(now)
-                .bind(rebuild_id),
-                &mut *tx,
-            )
-            .await?;
-        }
+        update_space_in(&mut tx, row, now).await?;
         tx.commit().await.map_err(map_error)
     }
 
@@ -353,8 +283,8 @@ impl RebuildRepo for SqliteStore {
 fn insert_space(space: &RebuildSpaceRow) -> super::Query<'static> {
     sqlx::query(
         "INSERT INTO rebuild_spaces (rebuild_id, space_id, space_name, position, state, phase,
-            deployment_id, reason)
-         SELECT ?, id, ?, ?, ?, ?, ?, ? FROM spaces WHERE id = ?",
+            deployment_id, reason, held_since)
+         SELECT ?, id, ?, ?, ?, ?, ?, ?, ? FROM spaces WHERE id = ?",
     )
     .bind(space.rebuild_id.to_string())
     .bind(space.space_name.to_string())
@@ -363,5 +293,88 @@ fn insert_space(space: &RebuildSpaceRow) -> super::Query<'static> {
     .bind(space.phase.clone())
     .bind(space.deployment_id.map(|d| d.to_string()))
     .bind(space.reason.clone())
+    .bind(space.held_since)
     .bind(space.space_id.to_string())
+}
+
+/// [`RebuildRepo::update_rebuild_space`] in the caller's transaction,
+/// which an error leaves to be dropped.
+pub(crate) async fn update_space_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    row: &RebuildSpaceRow,
+    now: Millis,
+) -> StoreResult<()> {
+    let rebuild_id = row.rebuild_id.to_string();
+    let space_id = row.space_id.to_string();
+    let ends = matches!(
+        row.state,
+        RebuildSpaceState::Succeeded | RebuildSpaceState::Failed | RebuildSpaceState::Skipped
+    );
+    // A move under way when its rebuild ended goes on: its phases are
+    // still stored (C57).
+    let goes_on = row.state == RebuildSpaceState::Deploying;
+    let running = execute(
+        sqlx::query(
+            "UPDATE rebuilds SET updated_at = ?, revision = revision + 1
+             WHERE id = ? AND state = 'running'",
+        )
+        .bind(now)
+        .bind(rebuild_id.clone()),
+        &mut **tx,
+    )
+    .await?
+        > 0;
+    // A rebuild that is over: only a space that had not ended may
+    // take its end, and one that is deploying may stay so.
+    let changed = execute(
+        sqlx::query(
+            "UPDATE rebuild_spaces SET state = ?, phase = ?, deployment_id = ?, reason = ?,
+                held_since = ?
+             WHERE rebuild_id = ? AND space_id = ?
+               AND (? OR (? AND state IN ('waiting', 'deploying'))
+                    OR (? AND state = 'deploying'))",
+        )
+        .bind(row.state.as_str())
+        .bind(row.phase.clone())
+        .bind(row.deployment_id.map(|d| d.to_string()))
+        .bind(row.reason.clone())
+        .bind(row.held_since)
+        .bind(rebuild_id.clone())
+        .bind(space_id.clone())
+        .bind(running)
+        .bind(ends)
+        .bind(goes_on),
+        &mut **tx,
+    )
+    .await?
+        > 0;
+    if !changed {
+        let exists = execute(
+            sqlx::query(
+                "UPDATE rebuild_spaces SET state = state
+                 WHERE rebuild_id = ? AND space_id = ?",
+            )
+            .bind(rebuild_id)
+            .bind(space_id),
+            &mut **tx,
+        )
+        .await?
+            > 0;
+        // The transaction is dropped, and nothing of it is kept.
+        return Err(if exists {
+            StoreError::Conflict
+        } else {
+            StoreError::NotFound
+        });
+    }
+    if !running {
+        execute(
+            sqlx::query("UPDATE rebuilds SET updated_at = ?, revision = revision + 1 WHERE id = ?")
+                .bind(now)
+                .bind(rebuild_id),
+            &mut **tx,
+        )
+        .await?;
+    }
+    Ok(())
 }

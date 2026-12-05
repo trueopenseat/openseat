@@ -1083,6 +1083,22 @@ impl<S: Store + 'static> Deployer<S> {
             }
             match run.state {
                 RunState::Running => {
+                    // A run of a stopped backend is ended as the stop ends
+                    // it (C59), as the instances of that backend are at
+                    // adoption: its cancel may have failed at the stop, or
+                    // the Hub was down then. A state that cannot be read
+                    // fails the start, as a run list that cannot be read
+                    // does: read as "not stopped" it would let the run go
+                    // on on a stopped backend with nothing to say so.
+                    let stopped = self.on_stopped_backend(&run).await.map_err(|e| {
+                        Error::new(
+                            e.code,
+                            format!(
+                                "whether the backend of run `{}` is stopped cannot be read: {}",
+                                run.id, e.message
+                            ),
+                        )
+                    })?;
                     let (backend, memory) = match self.context(&run).await {
                         Ok(context) => (
                             budget_of(&context.version).to_owned(),
@@ -1093,11 +1109,7 @@ impl<S: Store + 'static> Deployer<S> {
                     let reservation = inner.dispatcher.count_run(&backend, memory);
                     self.watch(run.clone(), reservation, false);
                     report.watched.push(run.id);
-                    // A run of a stopped backend is ended as the stop ends
-                    // it (C59), as the instances of that backend are at
-                    // adoption: its cancel may have failed at the stop, or
-                    // the Hub was down then.
-                    if self.on_stopped_backend(&run).await {
+                    if stopped {
                         match self.cancel_run(run.id, None).await {
                             Ok(_) => report.stopped.push(run.id),
                             Err(e) => tracing::warn!(
@@ -1116,21 +1128,18 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// Whether the store records the run's backend, or for a render whose
-    /// version was never stored its space's, as stopped.
-    async fn on_stopped_backend(&self, run: &Run) -> bool {
+    /// version was never stored its space's, as stopped. A run with no
+    /// backend recorded is on none. An error is the store's.
+    async fn on_stopped_backend(&self, run: &Run) -> Result<bool> {
         let store = &self.inner.store;
-        let on = match store.run_backend(run.id).await {
-            Ok(Some(on)) => Some(on),
-            Ok(None) => store.space_backend(run.space_id).await.ok().flatten(),
-            Err(_) => None,
+        let on = match store.run_backend(run.id).await? {
+            Some(on) => Some(on),
+            None => store.space_backend(run.space_id).await?,
         };
-        match on {
-            Some(name) => matches!(
-                self.inner.backends.state_of(&name).await,
-                Ok(BackendState::Stopped)
-            ),
+        Ok(match on {
+            Some(name) => self.inner.backends.state_of(&name).await? == BackendState::Stopped,
             None => false,
-        }
+        })
     }
 
     /// One pass of the scheduler: starts waiting runs while the limits
@@ -2435,7 +2444,7 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// Ends every run of a space and forgets what it serves. For deleting
-    /// the space.
+    /// the space, after its last refusal: only the first read can fail.
     pub(crate) async fn end_runs_of(&self, space: SpaceId) -> Result<()> {
         let inner = &self.inner;
         let unfinished: Vec<Run> = inner
@@ -2448,17 +2457,10 @@ impl<S: Store + 'static> Deployer<S> {
         for run in &unfinished {
             let _ = self.cancel_run(run.id, None).await;
         }
+        // Waited for as long as the deletion's caller waits: the deletion
+        // has stopped refusing (C126(8)).
         for run in &unfinished {
-            let ended = self.wait_run(run.id);
-            if tokio::time::timeout(Duration::from_secs(60), ended)
-                .await
-                .is_err()
-            {
-                return Err(internal(format!(
-                    "run `{}` did not stop; cancel it, then delete the space again",
-                    run.id
-                )));
-            }
+            let _ = self.wait_run(run.id).await;
         }
         inner.jobs.index.forget(space);
         Ok(())

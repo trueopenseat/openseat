@@ -30,7 +30,7 @@ use openseat_store::sqlite::SqliteStore;
 use openseat_types::api::deployments::DeploymentLogEvent;
 use openseat_types::error::{ErrorCode, Result};
 use openseat_types::event::{Event, EventSink};
-use openseat_types::id::{BundleId, DeploymentId, InstanceId, SpaceId, UserId, VersionId};
+use openseat_types::id::{BundleId, DeploymentId, InstanceId, RunId, SpaceId, UserId, VersionId};
 use openseat_types::paths::Layout;
 use openseat_types::settings::{OperatorLimits, ServerDefaults};
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
@@ -125,6 +125,8 @@ pub struct Scripted {
     envs: Arc<Mutex<Option<Arc<EnvBuilder>>>>,
     /// The protections the backend's entry requires.
     required: Arc<Mutex<Vec<Protection>>>,
+    /// The runs whose status a Hub has asked for.
+    looked_at: Arc<Mutex<std::collections::HashSet<RunId>>>,
 }
 
 impl Scripted {
@@ -136,7 +138,15 @@ impl Scripted {
             start_output: Arc::new(Mutex::new(Vec::new())),
             envs: Arc::new(Mutex::new(None)),
             required: Arc::new(Mutex::new(Vec::new())),
+            looked_at: Arc::new(Mutex::new(std::collections::HashSet::new())),
         }
+    }
+
+    /// Whether a Hub has asked how the run is doing: a Hub that started
+    /// it does so only once its start is over, the second look at the
+    /// backend's state after the start included.
+    pub fn looked_at(&self, run: RunId) -> bool {
+        self.looked_at.lock().unwrap().contains(&run)
     }
 
     /// The protections the backend requires from the next Hub process
@@ -241,6 +251,7 @@ impl Backend for Scripted {
         Backend::start_run(&self.fake, spec).await
     }
     async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
+        self.looked_at.lock().unwrap().insert(run.run_id);
         Backend::run_status(&self.fake, run).await
     }
     async fn run_was_started(&self, run: &RunRef) -> Option<bool> {

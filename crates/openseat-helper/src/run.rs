@@ -731,7 +731,7 @@ impl Helper {
         let scratch = files::open_beneath(&data, &Path::new("runs").join(run_id.to_string()))?;
         self.hub_owned(&scratch, "the run's directory")?;
         self.record_start(&scratch, *run_id, instance_id)?;
-        let guard = self.lock();
+        let guard = self.lock()?;
         let root = Owner { uid: 0, gid: 0 };
         let result = files::create_dir(&run, OsStr::new(RUN_RESULT_DIR_NAME), root, 0o700)
             .map_err(|e| {
@@ -918,7 +918,7 @@ impl Helper {
         // follows walks, copies and removes this run's own trees, which
         // can take minutes, and must not hold up every other request.
         let scratch = {
-            let _guard = self.lock();
+            let _guard = self.lock()?;
             let Some(scratch) = self.open_scratch(run)? else {
                 return Ok(Reply::RunFinished {
                     finished: RunFinished {
@@ -1052,7 +1052,7 @@ impl Helper {
         let _busy = self.busy(run)?;
         let bound = self.bound(run, instance)?;
         let scratch = {
-            let _guard = self.lock();
+            let _guard = self.lock()?;
             match self.open_scratch(run)? {
                 Some(scratch) => {
                     self.hub_owned(&scratch, "the run's directory")?;

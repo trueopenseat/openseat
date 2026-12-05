@@ -492,41 +492,8 @@ impl SpaceRepo for PgStore {
     async fn delete_space_cascade(&self, id: SpaceId, revision: i64) -> StoreResult<()> {
         let id = id.to_string();
         with_retry!(self, "delete_space_cascade", |tx| {
-            tx.guard_row(sql(LOCK_SPACE_TO_DELETE).bind(&id)).await?;
-            if revision_to_delete(tx, &id, revision).await?.is_none() {
+            if !delete_cascade_in(tx, &id, revision).await? {
                 return Ok(End::Rollback(()));
-            }
-            keep_rebuild_rows(tx, &id).await?;
-            // In the order that leaves no row referring to a deleted one.
-            for text in [
-                "DELETE FROM auth_codes WHERE space_id = $1",
-                "DELETE FROM content_sessions WHERE space_id = $1",
-                "DELETE FROM addresses WHERE space_id = $1",
-                "DELETE FROM access_rules WHERE space_id = $1",
-                "DELETE FROM secrets WHERE space_id = $1",
-                "DELETE FROM sources WHERE space_id = $1",
-                "DELETE FROM grants WHERE space_id = $1",
-                "DELETE FROM space_integrations WHERE space_id = $1",
-                "DELETE FROM space_hub WHERE space_id = $1",
-                "DELETE FROM stray_units WHERE space_id = $1",
-                "DELETE FROM schedules WHERE space_id = $1",
-                "DELETE FROM space_mail WHERE space_id = $1",
-                "DELETE FROM mail_outbox WHERE space_id = $1",
-                "DELETE FROM mail_counts WHERE space_id = $1",
-                "DELETE FROM foreign_bundles WHERE space_id = $1",
-                "DELETE FROM changes WHERE space_id = $1",
-                "DELETE FROM variant_outputs WHERE space_id = $1",
-                "DELETE FROM variants_gone WHERE space_id = $1",
-                "DELETE FROM outputs WHERE space_id = $1",
-                "DELETE FROM deployments WHERE space_id = $1",
-                "DELETE FROM runs WHERE space_id = $1",
-                "DELETE FROM versions WHERE space_id = $1",
-                "DELETE FROM bundles WHERE space_id = $1",
-                "DELETE FROM environments WHERE private_space_id = $1",
-                RELEASING,
-                "DELETE FROM spaces WHERE id = $1",
-            ] {
-                tx.execute(sql(text).bind(&id)).await?;
             }
             Ok(End::Commit(()))
         })
@@ -877,4 +844,47 @@ pub(super) async fn space_exists(tx: &mut Tx<'_>, id: &str) -> TxResult<bool> {
         .optional(sql(SPACE_EXISTS).bind(id.to_owned()), |_| Ok(()))
         .await?
         .is_some())
+}
+
+/// `delete_space_cascade` in the caller's transaction, from its guard on:
+/// `false`, and nothing deleted, when the space does not exist. Shared
+/// with `delete_space_leaving` (C126).
+pub(crate) async fn delete_cascade_in(tx: &mut Tx<'_>, id: &str, revision: i64) -> TxResult<bool> {
+    tx.guard_row(sql(LOCK_SPACE_TO_DELETE).bind(id)).await?;
+    if revision_to_delete(tx, id, revision).await?.is_none() {
+        return Ok(false);
+    }
+    keep_rebuild_rows(tx, id).await?;
+    // In the order that leaves no row referring to a deleted one.
+    for text in [
+        "DELETE FROM auth_codes WHERE space_id = $1",
+        "DELETE FROM content_sessions WHERE space_id = $1",
+        "DELETE FROM addresses WHERE space_id = $1",
+        "DELETE FROM access_rules WHERE space_id = $1",
+        "DELETE FROM secrets WHERE space_id = $1",
+        "DELETE FROM sources WHERE space_id = $1",
+        "DELETE FROM grants WHERE space_id = $1",
+        "DELETE FROM space_integrations WHERE space_id = $1",
+        "DELETE FROM space_hub WHERE space_id = $1",
+        "DELETE FROM stray_units WHERE space_id = $1",
+        "DELETE FROM schedules WHERE space_id = $1",
+        "DELETE FROM space_mail WHERE space_id = $1",
+        "DELETE FROM mail_outbox WHERE space_id = $1",
+        "DELETE FROM mail_counts WHERE space_id = $1",
+        "DELETE FROM foreign_bundles WHERE space_id = $1",
+        "DELETE FROM changes WHERE space_id = $1",
+        "DELETE FROM variant_outputs WHERE space_id = $1",
+        "DELETE FROM variants_gone WHERE space_id = $1",
+        "DELETE FROM outputs WHERE space_id = $1",
+        "DELETE FROM deployments WHERE space_id = $1",
+        "DELETE FROM runs WHERE space_id = $1",
+        "DELETE FROM versions WHERE space_id = $1",
+        "DELETE FROM bundles WHERE space_id = $1",
+        "DELETE FROM environments WHERE private_space_id = $1",
+        RELEASING,
+        "DELETE FROM spaces WHERE id = $1",
+    ] {
+        tx.execute(sql(text).bind(id)).await?;
+    }
+    Ok(true)
 }
