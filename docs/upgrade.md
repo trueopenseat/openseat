@@ -298,6 +298,39 @@ What happens, and what the test checks:
         letters, a `-` at the start or the end, `--`, or a digit at the
         start. Rename the entry, for example `GPU` to `gpu`. Stage 3d
         stored no backend name, so nothing else changes.
+*   **A Hub of one backend (stage 4).** On an installation of one
+    backend the Hub of stage 4 does what the Hub of stage 3d did, with
+    these differences:
+    *   Do not rename the backend's entry. The store records the name on
+        every space. After a rename the spaces are on a backend that is
+        not configured: their deployments fail with `backend.missing`,
+        nothing new starts, and the running instances drain and stop
+        when they are idle. Nothing is deleted, and putting the old name
+        back puts everything back. Stage 3d stored no name, so a rename
+        changed nothing then.
+    *   While the backend cannot list its instances at start (the helper
+        is not running yet), requests to a space that has no running
+        instance get `503` `node.at_capacity`, with a message that says
+        the backend has not listed its instances yet. Stage 3d answered
+        `space.not_deployed` until the listing worked. Nothing is started
+        or stopped meanwhile, and the Hub lists again until it works.
+    *   A refused rebuild says which backend lacks the protection, in a
+        new field `backend` of its detail. It is refused in the same
+        cases as before.
+    *   The log of an instance the Hub no longer knows, such as one that
+        ended before a restart, is read as before. With two backends or
+        more it is not: nothing says which backend wrote it.
+    *   A deployment refused because the backend lacks a protection it
+        requires fails in the Restore phase, before anything is prepared,
+        for every kind of content. Stage 3d failed it in the Start phase.
+    *   A start refused by the Hub itself (the backend is stopped, or
+        lacks a protection) answers with that refusal's code. It is not
+        counted as a crash, and the space does not wait as one that keeps
+        crashing.
+    *   Rows the upgrade leaves without a backend wait for the Hub to
+        record one: their instances and runs are left alone, their
+        unused environments are kept, and deleting such a space is
+        refused with `instance.lost` until then.
 *   **The helper's protocol.** The Hub of stage 2b, milestone 3, speaks
     version 2 of the helper's protocol, which names each unit's Hub socket
     directory. The new helper answers a request of version 1 in version 1,
