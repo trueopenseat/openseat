@@ -84,6 +84,21 @@ writer or a release that the search missed, and at whether a pending
 protection (C51, which never makes a backend unprotected) leaves a window
 on a host whose probe cannot run.
 
+The review of this piece found such windows, now closed: a failed probe
+turned a decided `Missing` back into `Pending`, also across a restart;
+an undecided `distinct_identity` was not probed again when `require`
+left it out; and a first deployment's `[access] visibility = "public"`
+made a space public past the check. What a probe decided is now kept
+until a probe decides it again, and each backend starts from its last
+recorded check; the probe is repeated while either protection the
+safeguards are decided by is undecided; and the deployer asks the Hub
+before a first deployment makes its space public. Left as it is, and
+said instead: secrets stored before a backend was found unprotected are
+still given to instances. The log, the event, `check` and `admin status`
+count them and name their spaces, so that the operator replaces them.
+A `process` Hub whose configuration file its own user can change lets
+content set `allow_unprotected`; `check` warns of it.
+
 **Not read by either reading:** connecting to an instance without
 following links (stage 4, piece 4.3-A, C74). Found while designing the
 `podman` backend, from the code, not from an exploit. Every kind reaches
