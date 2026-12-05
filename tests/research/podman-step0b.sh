@@ -28,7 +28,10 @@
 # of the runtime user are covered (C115(5)).
 # N6 runs the printed `--network-rules`, R3 the printed `recover`. The Hub
 # is built from this checkout with the cargo of the user that ran sudo,
-# unless OPENSEAT_HUB names an openseat-hub to use.
+# unless OPENSEAT_HUB names an openseat-hub to use. F8 does its file work
+# with `shim maint`, as maintenance containers of the kind do (piece
+# 4.3-M): the package's /usr/lib/openseat/shim, the shim OPENSEAT_SHIM
+# names, or one built from this checkout for musl.
 
 set -u
 export LC_ALL=C
@@ -560,27 +563,104 @@ s_Z() {
 }
 
 ########################################################################
+# The shim that section F8 drives (`shim maint`, piece 4.3-M): the
+# package's, a build named by OPENSEAT_SHIM, or one built here from this
+# checkout (static, for musl, as the release builds it).
+MSHIM=/usr/lib/os-s0b/maint-shim
+f8_shim() {
+  local src=${OPENSEAT_SHIM:-}
+  if [ -z "$src" ] && [ -x /usr/lib/openseat/shim ]; then src=/usr/lib/openseat/shim; fi
+  if [ -z "$src" ]; then
+    local home cargo rustup target
+    home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
+    cargo=$home/.cargo/bin/cargo
+    [ -x "$cargo" ] || cargo=$(command -v cargo || echo cargo)
+    rustup=$(dirname "$cargo")/rustup
+    target=$ARCH-unknown-linux-musl
+    [ -x "$rustup" ] && sudo -u "${SUDO_USER:-root}" -H "$rustup" target add "$target" >/dev/null 2>&1
+    T=2400 H=20 show sudo -u "${SUDO_USER:-root}" -H env PATH="$(dirname "$cargo"):/usr/bin:/bin" CARGO_INCREMENTAL=0 \
+      "$cargo" build -q --locked --profile shim --target "$target" -p openseat-shim --bin shim --manifest-path "$ROOT/Cargo.toml"
+    src=$ROOT/target/$target/shim/shim
+  fi
+  [ -x "$src" ] || return 1
+  install -d -m 0755 "$(dirname "$MSHIM")"
+  install -m 0755 "$src" "$MSHIM"
+}
+
+# Maintenance as the kind runs it: `shim maint` as the entrypoint, id 0 of
+# the mapping with the four capabilities, no network, a read-only root;
+# both roots of the kind's trees first a fresh, empty, read-only tmpfs of
+# the container (C116(1), unless F8_MASKS=0), then each bind at the same
+# path inside as outside. Usage: mt BIND... -- OPERATION ARGS..., a BIND
+# ending in :ro is read-only.
+F8_MASKS=1
+mt() {
+  local -a v=() masks=()
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do
+    case $1 in
+      *:ro) v+=(-v "${1%:ro}:${1%:ro}:ro,nosuid,nodev") ;;
+      *) v+=(-v "$1:$1:rw,nosuid,nodev") ;;
+    esac
+    shift
+  done
+  shift
+  if [ "$F8_MASKS" = 1 ]; then
+    masks=(--tmpfs "$P:ro,nosuid,nodev,noexec,notmpcopyup,mode=0755,size=65536"
+           --tmpfs "$R:ro,nosuid,nodev,noexec,notmpcopyup,mode=0755,size=65536")
+  fi
+  pm run --rm --network=none --user 0:0 --cap-drop=all --cap-add=CHOWN,DAC_OVERRIDE,FOWNER,FSETID \
+    --security-opt=no-new-privileges --read-only \
+    -v "$MSHIM:/usr/lib/openseat/shim:ro" --entrypoint /usr/lib/openseat/shim \
+    "${masks[@]}" "${v[@]}" "$ALPINE_TAG" maint "$@"
+}
+export MSHIM P R ALPINE_TAG F8_MASKS
+export -f mt
+
 s_F8() {
-  sec "F8 (S0b-7 extended): the file model under the final modes"
+  sec "F8 (S0b-7 extended): the file model under the final modes, driven by shim maint"
   local s1 s2
   s1=$(hid 10001); s2=$(hid 10002)
   local DATA=$P/data
-  # 1. Maintenance makes the space's trees.
-  show pm "${M[@]}" -v "$DATA:/p" "$ALPINE_TAG" sh -c '
-    mkdir -p /p/spaces /p/bundles /p/envs /p/runs
-    mkdir /p/spaces/sp1 /p/spaces/sp2 && chown 10001:10001 /p/spaces/sp1 && chown 10002:10002 /p/spaces/sp2 && chmod 0700 /p/spaces/sp1 /p/spaces/sp2 && echo made'
+  if ! f8_shim; then
+    res F8-0 FAIL "no shim to drive maintenance with: set OPENSEAT_SHIM, install the package, or install the musl target"
+    return
+  fi
+  res F8-0 INFO "maintenance runs the shim $MSHIM ($(stat -c %s "$MSHIM") bytes)"
+  # 0. C116(1): both roots a read-only tmpfs of the container, the binds
+  # beneath them. Without that, the rest runs unmasked and says so.
+  show mt "$DATA" -- mkdir "$DATA/spaces" 0 0 0700
+  if [ -d "$DATA/spaces" ]; then
+    res F8-15 PASS "maintenance ran with both roots a fresh, empty, read-only tmpfs and the binds beneath them (C116(1))"
+  else
+    res F8-15 FAIL "with both roots a read-only tmpfs: $(one)"
+    F8_MASKS=0; export F8_MASKS
+    show mt "$DATA" -- mkdir "$DATA/spaces" 0 0 0700
+  fi
+  # 1. Maintenance makes the category directories (`data` mounted), then
+  # the spaces' directories (only the category mounted, C116(2)).
+  local c
+  for c in bundles envs runs; do show mt "$DATA" -- mkdir "$DATA/$c" 0 0 0700; done
+  show mt "$DATA/spaces" -- mkdir "$DATA/spaces/sp1" 10001 10001 0700
+  show mt "$DATA/spaces" -- mkdir "$DATA/spaces/sp2" 10002 10002 0700
   res F8-1 INFO "maintenance made the spaces: $(stat -c '%n %u %a' $DATA/spaces/sp1 $DATA/spaces/sp2 2>&1 | tr '\n' ';') (expected hosts ids $s1, $s2)"
-  # 2. A bundle crosses in: the Hub writes an archive into a directory of
-  # its own under transfer; maintenance unpacks it into the runtime's tree.
+  # 2. A bundle crosses in: the Hub writes an archive (ustar) into a
+  # directory of its own under transfer; maintenance unpacks it into the
+  # runtime's tree and makes it read-only.
   mkdir -p "$WORK/bsrc/sub"; echo 'print("bundle")' > "$WORK/bsrc/app.py"; echo data > "$WORK/bsrc/sub/x"
-  tar -C "$WORK/bsrc" -cf "$WORK/b1.tar" .
+  tar -C "$WORK/bsrc" --format=ustar -cf "$WORK/b1.tar" app.py sub
   chmod 644 "$WORK/b1.tar"
   show ashub sh -c "umask 077; mkdir $P/transfer/op1 && chmod 0770 $P/transfer/op1 && cp $WORK/b1.tar $P/transfer/op1/in.tar && chmod 0644 $P/transfer/op1/in.tar && stat -c '%n %U:%G %a' $P/transfer/op1 $P/transfer/op1/in.tar"
   res F8-2 INFO "the Hub's operation directory and archive: $(one)"
-  show pm "${M[@]}" -v "$DATA:/p" -v "$P/transfer/op1:/t:ro" "$ALPINE_TAG" sh -c '
-    mkdir -p /p/bundles/sp1/b1 && tar -C /p/bundles/sp1/b1 --no-same-owner -xf /t/in.tar &&
-    chown -R 0:0 /p/bundles/sp1/b1 && find /p/bundles/sp1/b1 -type d -exec chmod 0555 {} + && find /p/bundles/sp1/b1 -type f -exec chmod 0444 {} + && echo unpacked'
-  if out | grep -q unpacked; then res F8-3 PASS "maintenance read the Hub's archive through transfer and unpacked it"; else res F8-3 FAIL "unpacking: $(one)"; fi
+  local ok=1
+  show mt "$DATA/bundles" -- mkdir "$DATA/bundles/sp1" 0 0 0700 || ok=0
+  show mt "$DATA/bundles/sp1" -- mkdir "$DATA/bundles/sp1/b1" 0 0 0700 || ok=0
+  show mt "$DATA/bundles/sp1/b1" "$P/transfer/op1:ro" -- unpack "$P/transfer/op1/in.tar" "$DATA/bundles/sp1/b1" 0 0 || ok=0
+  show mt "$DATA/bundles/sp1/b1" -- finish-build "$DATA/bundles/sp1/b1" || ok=0
+  if [ $ok = 1 ] && [ "$(stat -c %a "$DATA/bundles/sp1/b1/app.py")" = 444 ]; then
+    res F8-3 PASS "maintenance read the Hub's archive through transfer, unpacked it and made it read-only: $(stat -c '%n %u %a' "$DATA/bundles/sp1/b1" "$DATA/bundles/sp1/b1/sub" "$DATA/bundles/sp1/b1/app.py" | tr '\n' ';')"
+  else
+    res F8-3 FAIL "unpacking: $(one)"
+  fi
   show ashub sh -c "rm $P/transfer/op1/in.tar && rmdir $P/transfer/op1 && echo hub-removed"
   if out | grep -q hub-removed; then res F8-4 PASS "the Hub removed its operation directory"; else res F8-4 FAIL "$(one)"; fi
   # 3. The log file: the Hub's, in the set-up's log directory.
@@ -611,32 +691,28 @@ s_F8() {
   fi
   # 6. A run's output crosses out: maintenance archives it into an
   # operation directory of the Hub's; the Hub reads it and removes both.
-  show pm "${M[@]}" -v "$DATA:/p" "$ALPINE_TAG" sh -c 'mkdir -p /p/runs/r1/output && chown 10001:10001 /p/runs/r1/output && echo ok'
+  # The output holds a link leading out and a fifo: the archive keeps the
+  # link as a link and refuses the fifo, naming it.
+  show mt "$DATA/runs" -- mkdir "$DATA/runs/r1" 0 0 0700
+  show mt "$DATA/runs/r1" -- mkdir "$DATA/runs/r1/output" 10001 10001 0700
   show pm run --rm --network=none --user 10001:10001 -v "$DATA/runs/r1/output:/output" "$ALPINE_TAG" sh -c 'umask 077; mkdir /output/sub; echo result > /output/sub/report.html; ln -s /etc/shadow /output/evil; mkfifo /output/p'
   ashub sh -c "umask 077; mkdir $P/transfer/op2 && chmod 0770 $P/transfer/op2"
-  show pm "${M[@]}" -v "$DATA/runs/r1/output:/o:ro" -v "$P/transfer/op2:/t" "$PYTHON_TAG" python3 -c '
-import os, stat, tarfile
-t = tarfile.open("/t/out.tar", "w")
-for root, dirs, files in os.walk("/o"):
-    for n in sorted(dirs + files):
-        p = os.path.join(root, n); m = os.lstat(p).st_mode
-        if stat.S_ISREG(m) or stat.S_ISDIR(m) or stat.S_ISLNK(m):
-            t.add(p, arcname=os.path.relpath(p, "/o"), recursive=False)
-        else:
-            print("skipped-special", p)
-t.close()
-print(sorted(os.listdir("/t")), oct(os.stat("/t/out.tar").st_mode))'
-  res F8-8 INFO "maintenance archived the output: $(one)"
+  show mt "$DATA/runs/r1/output:ro" "$P/transfer/op2" -- pack "$DATA/runs/r1/output" "$P/transfer/op2/out.tar"
+  local refused_fifo=0
+  out | grep -q '`p`' && [ ! -e "$P/transfer/op2/out.tar" ] && refused_fifo=1
+  show mt "$DATA/runs/r1/output" -- remove "$DATA/runs/r1/output" p
+  show mt "$DATA/runs/r1/output:ro" "$P/transfer/op2" -- pack "$DATA/runs/r1/output" "$P/transfer/op2/out.tar"
+  res F8-8 INFO "maintenance archived the output (the fifo refused first: $refused_fifo): $(stat -c '%n %U:%G %a' "$P/transfer/op2/out.tar" 2>&1)"
   show ashub sh -c "cd /; tar -tvf $P/transfer/op2/out.tar; tar -xOf $P/transfer/op2/out.tar sub/report.html; rm $P/transfer/op2/out.tar && rmdir $P/transfer/op2 && echo hub-removed"
-  if out | grep -q '^result' && out | grep -q hub-removed; then res F8-9 PASS "the Hub read the run's output from the archive and removed it: $(one 200)"; else res F8-9 FAIL "$(one)"; fi
+  if out | grep -q '^result' && out | grep -q hub-removed && [ $refused_fifo = 1 ]; then res F8-9 PASS "the Hub read the run's output from the archive and removed it; the fifo was refused by name: $(one 200)"; else res F8-9 FAIL "fifo refused: $refused_fifo; $(one)"; fi
   # 6b. An environment: built by a build's id, then made id 0's and
   # read-only by maintenance; any space whose key matches reads it.
-  show pm "${M[@]}" -v "$DATA:/p" "$ALPINE_TAG" sh -c 'mkdir -p /p/envs/k1 && chown 10003:10003 /p/envs/k1 && echo ok'
+  show mt "$DATA/envs" -- mkdir "$DATA/envs/k1" 10003 10003 0700
   show pm run --rm --network=none --user 10003:10003 -v "$DATA/envs/k1:/env" "$ALPINE_TAG" sh -c 'umask 077; mkdir /env/lib; echo pkg > /env/lib/mod.py; echo built'
-  show pm "${M[@]}" -v "$DATA/envs/k1:/env" "$ALPINE_TAG" sh -c 'chown -R 0:0 /env && chmod -R a+rX,go-w /env && find /env -type d -exec chmod 0555 {} + && find /env -type f -exec chmod 0444 {} + && echo finished'
+  show mt "$DATA/envs/k1" -- finish-build "$DATA/envs/k1"
   show pm run --rm --network=none --user 10001:10001 -v "$DATA/envs/k1:/env:ro" "$ALPINE_TAG" sh -c 'cat /env/lib/mod.py; echo x > /env/lib/w 2>/dev/null && echo env-WRITABLE || echo env-refused'
   if out | grep -q '^pkg' && out | grep -q env-refused; then res F8-14 PASS "an environment built by a build id, finished by maintenance, read and not written by a space's container"; else res F8-14 FAIL "$(one)"; fi
-  show pm "${M[@]}" -v "$DATA:/p" "$ALPINE_TAG" rm -rf /p/envs/k1
+  show mt "$DATA/envs" -- remove "$DATA/envs" k1
   # 7. Refusals.
   show asother sh -c "ls $P/data; ls $P/transfer; cat $P/logs/i1.log; ls $R; echo x >> $P/logs/i1.log"
   local refused; refused=$(out | grep -c 'Permission denied')
@@ -646,8 +722,12 @@ print(sorted(os.listdir("/t")), oct(os.stat("/t/out.tar").st_mode))'
   if [ "$refused" -ge 5 ]; then res F8-11 PASS "the runtime user is refused on the Hub's tree, a systemd space's bundle and data, the Hub's socket directories and the probes' directory ($refused refusals)"; else res F8-11 FAIL "runtime user: $(one 300)"; fi
   show pm "${M[@]}" -v /var/lib/openseat/bundles/sysd1:/b:ro "$ALPINE_TAG" cat /b/b1/app.py
   if out | grep -q 'systemd bundle'; then res F8-12 FAIL "a maintenance container read a systemd space's bundle"; else res F8-12 PASS "a maintenance container cannot even mount a systemd space's bundle: $(one 160)"; fi
-  # 8. Removal, the planned way: maintenance removes the space's trees.
-  show pm "${M[@]}" -v "$DATA:/p" "$ALPINE_TAG" sh -c 'rm -rf /p/spaces/sp1 /p/spaces/sp2 /p/bundles/sp1 /p/runs/r1 && find /p -mindepth 1 | sort'
+  # 8. Removal, the planned way: maintenance removes the space's trees,
+  # each with only its category mounted, following no link.
+  show mt "$DATA/spaces" -- remove "$DATA/spaces" sp1
+  show mt "$DATA/spaces" -- remove "$DATA/spaces" sp2
+  show mt "$DATA/bundles" -- remove "$DATA/bundles" sp1
+  show mt "$DATA/runs" -- remove "$DATA/runs" r1
   ashub rm -f /var/lib/openseat/logs/instances/i1.log "$P/logs/i1.log"
   local left; left=$(find "$DATA" "$P/transfer" "$P/logs" -mindepth 1 ! -path "$DATA/spaces" ! -path "$DATA/bundles" ! -path "$DATA/envs" ! -path "$DATA/runs" | head -5)
   if [ -z "$left" ] && [ "$(cat /var/lib/openseat/spaces/sysd1/f)" = secret ]; then
@@ -655,6 +735,18 @@ print(sorted(os.listdir("/t")), oct(os.stat("/t/out.tar").st_mode))'
   else
     res F8-13 FAIL "left: $left"
   fi
+  # 9. A runtime directory with an entry its owner cannot enter (C94,
+  # S8-12): maintenance with only that directory mounted empties it.
+  install -d -m 0700 -o "$HUB" -g "$HUB" "$R/i/m1"
+  setfacl -m "u:$(ruid):rwx,u:$s1:rwx" "$R/i/m1" || res F8-16 INFO "setfacl failed: the entries of C91 are missing"
+  show pm run --rm --network=none --user 10001:10001 -v "$R/i/m1:/w" "$ALPINE_TAG" sh -c 'mkdir /w/d && echo x > /w/d/f && chmod 0700 /w/d && echo made'
+  show mt "$R/i/m1" -- clear "$R/i/m1"
+  if [ -d "$R/i/m1" ] && [ -z "$(ls -A "$R/i/m1")" ]; then
+    res F8-16 PASS "maintenance emptied a runtime directory with only that directory mounted"
+  else
+    res F8-16 FAIL "the runtime directory still holds: $(ls -A "$R/i/m1" 2>&1 | tr '\n' ' ')"
+  fi
+  rm -rf "$R/i/m1"
 }
 
 ########################################################################

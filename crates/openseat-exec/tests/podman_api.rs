@@ -1805,8 +1805,19 @@ fn the_sandbox_is_as_the_table_says() {
 fn the_mounts_are_the_plans_with_the_shim_and_tmp() {
     each_body(|plan, b| {
         let mounts = b["mounts"].as_array().unwrap();
-        assert_eq!(mounts.len(), plan.mounts.len() + 2);
-        for (mount, theirs) in plan.mounts.iter().zip(&mounts[1..]) {
+        // After the shim, the roots' masks where the role has them
+        // (C116(1); maintenance since piece 4.3-M, `podman_maint.rs`).
+        let masks: Vec<Value> = if spec::masks_roots(plan.role) {
+            spec::ROOTS
+                .iter()
+                .map(|root| spec::root_mask(root))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(mounts.len(), plan.mounts.len() + 2 + masks.len());
+        assert_eq!(mounts[1..1 + masks.len()], masks[..], "{:?}", plan.role);
+        for (mount, theirs) in plan.mounts.iter().zip(&mounts[1 + masks.len()..]) {
             assert_eq!(
                 *theirs,
                 json!({

@@ -2733,6 +2733,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "openseat-shim",
  "openseat-types",
  "rustix",
  "serde",
