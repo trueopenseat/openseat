@@ -5546,3 +5546,26 @@ Decision C128, points (8) to (12).
   `remove_space_skips_a_runtime_directory_that_is_gone`. The test of the
   whole-call limit now reaches a second container, and passes
   `Duration::MAX`.
+
+### Stage 4, piece 4.3-M: tests of the `podman` kind's file work that cannot hang
+
+- `podman_maint.rs`: the fake runtime's writers, which keep adding files
+  to an operation directory, waited for a head start of 20,000 files with
+  no limit, on the test's only runtime thread. When the writers could not
+  make that many files (a file system without room for them), the test
+  never ended, and four writer threads kept running at full speed. The
+  head start now has a limit (60 s) and does not block the runtime; a
+  writer whose create fails stops and says why; writers stop after
+  120 s whatever happens, and also when a test fails.
+- The fake's work on an operation directory runs on a thread for
+  blocking work, and its `maint clear` moves directories away instead of
+  removing them one by one. On a slow file system the clear took longer
+  than the create's time limit, and
+  `an_operation_directory_the_hub_cannot_empty_is_handed_to_maintenance`
+  failed under load. The code under test was right: it gave up at its
+  limit and said so.
+- Every test of the program has a hard limit (300 s). A test that does
+  not end within it stops the test program with a message that names the
+  test, so a fault fails the job instead of hanging it. The crossing of
+  `a_crossing_whose_operation_directory_keeps_filling_ends_and_says_so`
+  also has a limit of its own.
