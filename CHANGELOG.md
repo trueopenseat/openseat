@@ -3442,3 +3442,62 @@ later piece.
   or a shared library, or whose `shim selftest` does not run;
   `scripts/verify-release.sh` checks the shim in a package. CI builds it
   static for both architectures and runs its tests as root.
+
+### Stage 4, piece 4.3-C: the review round
+
+Fixes of the security review of the libpod client and the create body.
+
+- Mounts (`spec::check`) follow §3's mount table and C91. A target must
+  equal its source. A source must be a place the table names, under
+  `spec::DATA_ROOT` (`/var/lib/openseat-podman`) or `spec::RUN_ROOT`
+  (`/run/openseat-ctr`): `data/bundles/<space>/<bundle>`,
+  `data/envs/<key>`, `data/spaces/<space>`, `data/runs/<run>/work` and
+  `output`, `logs/<name>.log`, `transfer/<op>`, `i/<id>`, `h/<id>`,
+  `b/<build>` (`spec::place_of`). Anything else is refused: the API
+  socket's directory, Podman's storage, the runtime user's home, `/`, the
+  Hub's own trees. A bundle is read-only, an environment read-only but
+  for its build, a transfer directory and any deeper tree under `data`
+  are for maintenance only; maintenance mounts one tree or runtime
+  directory, at most one transfer directory and one log, and never a
+  socket's directory. No target lies on, over or under another, the
+  shim, `/tmp`, `/proc`, `/sys` or `/dev`. The two roots are constants
+  until piece 4.3-E's layout supplies them.
+- A create answered with any warning is refused: the client deletes the
+  container it just made and returns the new `ApiError::Warning`, which
+  names the warning (cut, escaped) and whether the delete worked.
+- Total sizes, counted as Go's JSON writes them: the command at most
+  8 KiB, the labels 4 KiB, `PATH` and `LANG` 4 KiB, the mounts' paths
+  8 KiB, the whole body 32 KiB. The per-argument limits are gone. One
+  container is then at most 18 KiB of `list`'s answer, and `list` alone
+  may read 32 MiB (`api::MAX_LIST_BODY`): 1,820 containers.
+- The body pins what `containers.conf` could otherwise decide, at the
+  values the recorded inspect shows: `privileged` false, `oci_runtime`
+  `crun`, `userns` `host` (the rootless user's own mapping), `pidns`,
+  `utsns` and `cgroupns` `private`, `ipcns` `shareable`, `cgroups_mode`
+  `enabled`, `devices` empty, `shm_size` 65,536,000, `dns_search` `["."]`
+  (no search domain of the host's), `hostadd` empty and `restart_policy`
+  `no`. `FIELDS`, the reference fixture and its diff test list them.
+  The recorded answers of `create.json` and `create-absent-image.json`
+  were for the earlier body, so both are marked "documentation" until the
+  recorder runs again.
+- The client: a delete report whose `Err` is anything but absent or
+  `null` (`{}` and `""` included), or that names another container, is a
+  refusal. `list` refuses an empty value, a key outside the Hub's label
+  grammar, and `=`, `*`, `?`, `[`, `]` and `\` in the value. `stop` cuts
+  its grace to one day (`api::MAX_STOP_GRACE`) and cannot overflow.
+  `inspect` refuses an answer about another container than the full id or
+  name asked for. `wait` refuses a result outside 0 to 255. `ExitCode` is
+  `None` unless the container has exited. A malformed answer is
+  `Decode`; `Unavailable` is only a socket that cannot be connected to.
+- The recorder also makes, starts, inspects and removes one container
+  with the network allowed (`create-network.json`,
+  `inspect-network.json`, "documentation" until it runs; the inspect
+  keeps pasta's command line from the host's process list). It prints
+  each container's `/etc/resolv.conf`, `/etc/hosts` and the resolver used
+  for a name, in the log only. `--extract` takes only the fixtures' own
+  names, each a plain file, and refuses the whole block otherwise.
+- Tests: the stand-in server fails a test when bytes follow the one
+  request it expects, or when a request is sent in chunks. The test of
+  "no other path" says what it shows: the request functions are private,
+  and its scan, now also of the one `Call` each public call names, is a
+  second line.
