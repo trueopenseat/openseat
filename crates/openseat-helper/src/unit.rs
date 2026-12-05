@@ -1250,7 +1250,25 @@ pub fn run(host: &Host, p: &RunParams<'_>) -> Unit {
             prop("IPAddressAllow", Value::Nets(vec![LOOPBACK_V4])),
         ]);
     } else {
-        properties.extend(instance_network(host, p.network, &name));
+        let mut network = instance_network(host, p.network, &name);
+        if p.loopback {
+            // The same kernel with outbound network: Jupyter and ZeroMQ
+            // list the interfaces (`getifaddrs`, over netlink) before they
+            // bind to 127.0.0.1, and ZeroMQ aborts when that fails. Without
+            // netlink every Quarto document with Python in a space with
+            // `network = "allow"` failed to render ("Address family not
+            // supported by protocol"). Netlink in the namespace of the
+            // unit's own sees that namespace only.
+            for property in &mut network {
+                if let Value::Filter { names, .. } = &mut property.value
+                    && property.name == "RestrictAddressFamilies"
+                    && names.iter().any(|n| n == "AF_INET")
+                {
+                    names.push("AF_NETLINK".to_owned());
+                }
+            }
+        }
+        properties.extend(network);
     }
     Unit { name, properties }
 }
@@ -2182,6 +2200,84 @@ mod tests {
         for unit in [&deny, &allow] {
             assert_eq!(unit.get("SocketBindDeny"), None);
         }
+    }
+
+    /// The unit of a run of the fixture's instance id, with or without a
+    /// network and a loopback interface.
+    fn run_unit_of(network: Network, loopback: bool) -> Unit {
+        let fixture = Fixture::new();
+        run(
+            &host(),
+            &RunParams {
+                instance_id: &fixture.id,
+                user: Owner {
+                    uid: 61200,
+                    gid: 61200,
+                },
+                bundle: dir("/var/lib/openseat/bundles/s/b", 2049, 11),
+                environment: Some(dir("/var/lib/openseat/envs/k", 2049, 12)),
+                interpreter: Some(Path::new("/opt/python/3.13.1/bin/python3")),
+                data: dir("/var/lib/openseat/spaces/s/data", 2049, 13),
+                work: None,
+                output: None,
+                tools: &[],
+                result_dir: Path::new("/run/openseat/r/abcdefghijkl/result"),
+                hub_socket: None,
+                workdir: Path::new("/var/lib/openseat/bundles/s/b/app"),
+                command: &fixture.command,
+                limits: &fixture.limits,
+                network,
+                loopback,
+                timeout: std::time::Duration::from_secs(60),
+            },
+        )
+    }
+
+    fn families_of(unit: &Unit) -> Vec<String> {
+        match unit.get("RestrictAddressFamilies") {
+            Some(Value::Filter { allow: true, names }) => names.clone(),
+            other => panic!("RestrictAddressFamilies: {other:?}"),
+        }
+    }
+
+    /// A run whose content type asks for a loopback interface (Quarto
+    /// with a Jupyter kernel) gets one, and netlink to list it, whatever
+    /// its space's network setting. With `allow` it is the namespace of
+    /// its network unit, with `deny` an empty one; a run that asks for no
+    /// loopback keeps what an instance has.
+    #[test]
+    fn a_run_with_a_loopback_lists_its_interfaces_with_or_without_a_network() {
+        let deny = run_unit_of(Network::Deny, true);
+        assert_eq!(deny.name, "openseat-r-abcdefghijkl.service");
+        assert_eq!(deny.get("PrivateNetwork"), Some(&Value::Bool(true)));
+        assert_eq!(
+            families_of(&deny),
+            ["AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK"]
+        );
+        assert_eq!(nets(&deny, "IPAddressAllow"), ["127.0.0.0/8"]);
+
+        let allow = run_unit_of(Network::Allow, true);
+        assert_eq!(allow.get("PrivateNetwork"), None);
+        assert_eq!(
+            allow.get("NetworkNamespacePath"),
+            Some(&Value::Str("/run/openseat-netns/r-abcdefghijkl".into()))
+        );
+        assert_eq!(
+            families_of(&allow),
+            ["AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK"]
+        );
+        // The loopback address is the namespace's own and is not denied.
+        assert_eq!(
+            nets(&allow, "IPAddressDeny"),
+            ["169.254.0.0/16", "fe80::/10", "192.0.2.10/32"]
+        );
+        assert_eq!(nets(&allow, "IPAddressAllow"), ["169.254.1.1/32"]);
+
+        assert_eq!(
+            families_of(&run_unit_of(Network::Allow, false)),
+            ["AF_UNIX", "AF_INET", "AF_INET6"]
+        );
+        assert_eq!(families_of(&run_unit_of(Network::Deny, false)), ["AF_UNIX"]);
     }
 
     #[test]
