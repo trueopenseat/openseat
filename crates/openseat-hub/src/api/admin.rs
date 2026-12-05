@@ -8,12 +8,10 @@ use axum::response::Response;
 use openseat_exec::env::Platform;
 use openseat_exec::{Capabilities, Established};
 use openseat_store::sqlite::SqliteStore;
-use openseat_types::api::Timestamp;
 use openseat_types::api::admin::{
     AdminStatus, BackendStatus, DatabaseStatus, HostBudget, NodeStatus, ProtectionStatus,
     VersionsStatus,
 };
-use openseat_types::api::backends::{BackendInfo, BackendState, ProtectionInfo, ProtectionLevel};
 use openseat_types::config::Protection;
 use openseat_types::plan::PLAN_VERSION;
 use openseat_types::units::ByteSize;
