@@ -958,7 +958,9 @@ mod tests {
                 .to_owned()
         };
         let limits = line("resource_limits");
-        assert!(limits.contains("instances PARTIAL"), "{limits}");
+        // Undecided for want of an attempt: pending, neither present nor
+        // missing.
+        assert!(limits.contains("instances PENDING"), "{limits}");
         assert!(limits.contains("`memory` was not attempted"), "{limits}");
         assert!(line("fs_isolation").contains("instances present (tested)"));
     }

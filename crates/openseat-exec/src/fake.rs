@@ -1,19 +1,23 @@
 //! An in-memory backend for the tests of other crates. Nothing is started;
 //! a test scripts how each instance behaves and reads back what was called.
 
+use crate::backend::unknown_instance;
 use crate::backend::{
-    Backend, BoxFuture, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Established,
-    ExitReason, HubSocketPlace, InstanceRef, ListedInstance, LogSink, ProbeResult, RunRef, Status,
-    unknown_instance,
+    Backend, BoxFuture, Capabilities, Capacity, Check, EnvironmentRef, EnvironmentSpec,
+    Environments, Established, ExitReason, HubSocketPlace, InstanceRef, ListedInstance, LogSink,
+    Output, ProbeResult, Protection, RunRef, Status,
 };
+use crate::env::{ResolveRequest, Resolved};
+use crate::error::unsupported;
 use crate::logs::LogStream;
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::{InstanceId, RunId, SpaceId};
+use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId};
+use openseat_types::plan::EnvironmentPlan;
 use openseat_types::spec::{
     InstanceMetadata, InstanceSpec, OutputTree, RunEnd, RunFinished, RunSpec, RunStatus,
 };
-use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -149,6 +153,21 @@ pub enum Call {
     RemoveRun {
         run: RunId,
     },
+    SpaceDataEmpty {
+        space: SpaceId,
+    },
+    HandOverSpace {
+        space: SpaceId,
+    },
+    TakeSpace {
+        space: SpaceId,
+    },
+    Establish,
+    Housekeeping,
+    /// `Environments::remove`.
+    RemoveEnvironment {
+        key: String,
+    },
 }
 
 /// Serves one connection that a test opened with `connect`.
@@ -232,6 +251,16 @@ struct Inner {
     /// Where the Hub socket directories are: a directory of its own under
     /// the system's temporary directory, removed with the last clone.
     hub_root: HubRoot,
+    /// Whether the three operations of a move are implemented.
+    moves: bool,
+    /// What the three operations of a move fail with, while set.
+    move_error: Option<Error>,
+    /// The spaces whose data directory holds something.
+    space_data: HashSet<SpaceId>,
+    /// The spaces whose data was handed to the Hub's user and not taken.
+    handed_over: HashSet<SpaceId>,
+    /// What plans environments, when a test gave one.
+    environments: Option<Arc<dyn Environments>>,
 }
 
 /// A temporary directory that is removed when dropped.
@@ -300,10 +329,99 @@ impl FakeBackend {
                 failing_status: None,
                 started_runs: Vec::new(),
                 hub_root: HubRoot::new(),
+                moves: true,
+                move_error: None,
+                space_data: HashSet::new(),
+                handed_over: HashSet::new(),
+                environments: None,
             })),
         }
     }
 
+    /// A fake that declares what a backend elsewhere would, as far as this
+    /// stage accepts it: output read as a stream and a capacity of its own.
+    /// It still runs on this node, listens on a Unix socket and uses
+    /// directories, since anything else is refused.
+    pub fn remote_like() -> Self {
+        let fake = Self::new();
+        fake.update_capabilities(|caps| {
+            caps.kind = "remote-like".to_owned();
+            caps.output = Output::Stream;
+            caps.capacity = Capacity::Own;
+        });
+        fake
+    }
+
+    /// Changes any of the declarations in place.
+    pub fn update_capabilities(&self, change: impl FnOnce(&mut Capabilities)) {
+        change(&mut self.lock().capabilities);
+    }
+
+    /// Declares one protection's state, for instances and for builds.
+    pub fn set_protection(
+        &self,
+        protection: Protection,
+        instances: Established,
+        builds: Established,
+    ) {
+        self.update_capabilities(|caps| {
+            if let Some(report) = caps
+                .protections
+                .iter_mut()
+                .find(|r| r.protection == protection)
+            {
+                report.instances = instances;
+                report.builds = builds;
+            }
+        });
+    }
+
+    /// Whether the three operations of a move are implemented (they are
+    /// by default). Without, they answer `Unsupported` as a real kind does.
+    pub fn set_moves(&self, supported: bool) {
+        self.lock().moves = supported;
+    }
+
+    /// Makes the three operations of a move fail with this error until
+    /// cleared with `None`.
+    pub fn set_move_error(&self, error: Option<Error>) {
+        self.lock().move_error = error;
+    }
+
+    /// Puts something into a space's data directory, or empties it.
+    pub fn set_space_data(&self, space: SpaceId, has_data: bool) {
+        let mut inner = self.lock();
+        if has_data {
+            inner.space_data.insert(space);
+        } else {
+            inner.space_data.remove(&space);
+        }
+    }
+
+    /// Whether the space's data was handed over and not taken back.
+    pub fn handed_over(&self, space: SpaceId) -> bool {
+        self.lock().handed_over.contains(&space)
+    }
+
+    /// What plans, checks and resolves environments for this fake, such
+    /// as an `EnvBuilder`. Without one, planning fails.
+    pub fn set_environments(&self, environments: Arc<dyn Environments>) {
+        self.lock().environments = Some(environments);
+    }
+
+    fn environments(&self) -> Option<Arc<dyn Environments>> {
+        self.lock().environments.clone()
+    }
+
+    /// The error of a move operation, if it does not go ahead.
+    fn move_refusal(&self, call: Call, operation: &str) -> Option<Error> {
+        let mut inner = self.lock();
+        inner.calls.push(call);
+        if !inner.moves {
+            return Some(unsupported(operation));
+        }
+        inner.move_error.clone()
+    }
     fn lock(&self) -> MutexGuard<'_, Inner> {
         // A panic in another test thread must not hide this test's result.
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
@@ -752,15 +870,15 @@ impl Backend for FakeBackend {
         if !inner.spaces.contains(&space) {
             inner.spaces.push(space);
         }
-        Ok(PathBuf::from("/fake/spaces")
-            .join(space.to_string())
-            .join("data"))
+        Ok(fake_space_data(space))
     }
 
     async fn remove_space(&self, space: SpaceId) -> Result<()> {
         let mut inner = self.lock();
         inner.calls.push(Call::RemoveSpace { space });
         inner.spaces.retain(|s| *s != space);
+        inner.space_data.remove(&space);
+        inner.handed_over.remove(&space);
         Ok(())
     }
 
@@ -944,6 +1062,108 @@ impl Backend for FakeBackend {
             inner.removed_runs.push(run.run_id);
         }
         Ok(())
+    }
+
+    async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {
+        if let Some(error) = self.move_refusal(Call::SpaceDataEmpty { space }, "space_data_empty") {
+            return Err(error);
+        }
+        Ok(!self.lock().space_data.contains(&space))
+    }
+
+    async fn hand_over_space(&self, space: SpaceId) -> Result<()> {
+        if let Some(error) = self.move_refusal(Call::HandOverSpace { space }, "hand_over_space") {
+            return Err(error);
+        }
+        self.lock().handed_over.insert(space);
+        Ok(())
+    }
+
+    async fn take_space(&self, space: SpaceId) -> Result<PathBuf> {
+        if let Some(error) = self.move_refusal(Call::TakeSpace { space }, "take_space") {
+            return Err(error);
+        }
+        let mut inner = self.lock();
+        inner.handed_over.remove(&space);
+        if !inner.spaces.contains(&space) {
+            inner.spaces.push(space);
+        }
+        Ok(fake_space_data(space))
+    }
+
+    async fn establish(&self) -> Result<Capabilities> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::Establish);
+        Ok(inner.capabilities.clone())
+    }
+
+    async fn housekeeping(&self) -> Result<()> {
+        self.lock().calls.push(Call::Housekeeping);
+        Ok(())
+    }
+
+    fn kind_version(&self) -> String {
+        "fake".to_owned()
+    }
+}
+
+fn fake_space_data(space: SpaceId) -> PathBuf {
+    PathBuf::from("/fake/spaces")
+        .join(space.to_string())
+        .join("data")
+}
+
+impl Environments for FakeBackend {
+    fn plan(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+    ) -> Result<EnvironmentSpec> {
+        match self.environments() {
+            Some(environments) => environments.plan(plan, bundle_dir, space),
+            None => Err(Error::new(
+                ErrorCode::PlanToolUnavailable,
+                "the fake backend plans no environment until a test gives it what does",
+            )),
+        }
+    }
+
+    fn platform_changed(&self, key: &str) -> Option<bool> {
+        self.environments()?.platform_changed(key)
+    }
+
+    fn remove(&self, key: &str) -> Result<()> {
+        self.lock().calls.push(Call::RemoveEnvironment {
+            key: key.to_owned(),
+        });
+        match self.environments() {
+            Some(environments) => environments.remove(key),
+            None => Ok(()),
+        }
+    }
+
+    fn resolve(&self, request: ResolveRequest, log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
+        let environments = self.environments();
+        Box::pin(async move {
+            match environments {
+                Some(environments) => environments.resolve(request, log).await,
+                None => Err(Error::new(
+                    ErrorCode::ConnectResolveFailed,
+                    "the fake backend cannot choose package versions",
+                )),
+            }
+        })
+    }
+
+    fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>> {
+        let environments = self.environments();
+        Box::pin(async move {
+            match environments {
+                Some(environments) => environments.discard_resolution(id).await,
+                None => Ok(()),
+            }
+        })
     }
 }
 
@@ -1134,6 +1354,76 @@ mod tests {
         let err = Backend::prepare(&fake, env, LogSink::discard()).await;
         assert_eq!(err.unwrap_err(), failure);
         assert_eq!(fake.prepared().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_fake_moves_a_space_and_can_be_made_to_refuse_as_a_real_kind_does() {
+        let fake = FakeBackend::new();
+        let space = SpaceId::new();
+        assert!(crate::conformance::lifecycle::moves_a_space_or_refuses(&fake, space).await);
+        let moved: Vec<Call> = fake
+            .calls()
+            .into_iter()
+            .filter(|c| matches!(c, Call::HandOverSpace { .. } | Call::TakeSpace { .. }))
+            .collect();
+        assert_eq!(
+            moved,
+            [Call::HandOverSpace { space }, Call::TakeSpace { space }]
+        );
+
+        // Scripted: data in the directory, a hand-over that is left.
+        let other = SpaceId::new();
+        fake.set_space_data(other, true);
+        assert!(!Backend::space_data_empty(&fake, other).await.unwrap());
+        Backend::hand_over_space(&fake, other).await.unwrap();
+        assert!(fake.handed_over(other));
+        let failure = Error::new(ErrorCode::StorageNoSpace, "full");
+        fake.set_move_error(Some(failure.clone()));
+        assert_eq!(
+            Backend::take_space(&fake, other).await.unwrap_err(),
+            failure
+        );
+        fake.set_move_error(None);
+        Backend::take_space(&fake, other).await.unwrap();
+        assert!(!fake.handed_over(other));
+
+        fake.set_moves(false);
+        assert!(!crate::conformance::lifecycle::moves_a_space_or_refuses(&fake, space).await);
+    }
+
+    #[tokio::test]
+    async fn every_declaration_can_be_set_and_a_remote_like_fake_declares_its_own_budget() {
+        let fake = FakeBackend::remote_like();
+        let caps = Backend::capabilities(&fake);
+        assert_eq!(caps.output, Output::Stream);
+        assert_eq!(caps.capacity, Capacity::Own);
+        assert!(crate::kinds::check_declarations(&caps).is_ok());
+        fake.update_capabilities(|caps| caps.testing_only = true);
+        fake.set_protection(
+            Protection::DistinctIdentity,
+            Established::pending("not yet"),
+            Established::Tested,
+        );
+        let caps = Backend::establish(&fake).await.unwrap();
+        assert!(caps.testing_only);
+        assert!(!caps.has(Protection::DistinctIdentity));
+        assert!(!caps.unprotected(), "pending is not unprotected");
+        Backend::housekeeping(&fake).await.unwrap();
+        assert_eq!(fake.calls(), [Call::Establish, Call::Housekeeping]);
+    }
+
+    #[test]
+    fn the_fake_plans_environments_only_with_what_it_was_given() {
+        let fake = FakeBackend::new();
+        let plan = EnvironmentPlan::PythonUv {
+            lockfile: "uv.lock".into(),
+            python: None,
+        };
+        let err = Environments::plan(&fake, &plan, Path::new("/b"), SpaceId::new()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PlanToolUnavailable);
+        assert_eq!(Environments::platform_changed(&fake, "k"), None);
+        Environments::remove(&fake, "k").unwrap();
+        assert_eq!(fake.calls(), [Call::RemoveEnvironment { key: "k".into() }]);
     }
 
     #[tokio::test]

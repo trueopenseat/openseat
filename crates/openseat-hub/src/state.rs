@@ -119,6 +119,7 @@ impl App {
             Established::Derived { from } => format!("present ({from})"),
             Established::Partial { limit } => format!("PARTIAL: {limit}"),
             Established::Missing { reason } => format!("MISSING: {reason}"),
+            Established::Pending { reason } => format!("PENDING: {reason}"),
         }
     }
 
@@ -168,6 +169,7 @@ pub fn established_text(state: &Established) -> String {
         Established::Derived { from } => format!("present ({from})"),
         Established::Partial { limit } => format!("PARTIAL: {limit}"),
         Established::Missing { reason } => format!("MISSING: {reason}"),
+        Established::Pending { reason } => format!("PENDING: {reason}"),
     }
 }
 

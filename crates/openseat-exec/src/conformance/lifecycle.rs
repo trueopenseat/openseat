@@ -3,8 +3,9 @@
 
 use super::{Harness, http_get, ready_check, wait_ready};
 use crate::backend::{Backend, ExitReason, InstanceRef, Status};
+use crate::error::Error as BackendError;
 use openseat_types::error::ErrorCode;
-use openseat_types::id::InstanceId;
+use openseat_types::id::{InstanceId, SpaceId};
 use std::time::{Duration, Instant};
 
 const READY: Duration = Duration::from_secs(20);
@@ -21,6 +22,7 @@ pub async fn run_all<B: Backend>(backend: &B, harness: &Harness) {
     refuses_a_command_that_cannot_run(backend, harness).await;
     lists_instances_with_their_metadata(backend, harness).await;
     fails_for_an_instance_it_does_not_hold(backend).await;
+    moves_a_space_or_refuses(backend, SpaceId::new()).await;
 }
 
 async fn wait_status<B: Backend>(
@@ -425,4 +427,52 @@ pub async fn adopts_after_restart<B: Backend>(make: impl Fn() -> B, harness: &Ha
         .await
         .expect("stop");
     assert_gone(&second, harness, &instance).await;
+}
+
+/// The three operations of a move. A kind that does not move spaces
+/// answers `Unsupported` to all three and is not asked for anything else.
+/// One that does passes a round trip on a new space: its data directory is
+/// empty, is handed over to the Hub's user and taken back, and is removed.
+/// Returns whether the kind moves spaces.
+pub async fn moves_a_space_or_refuses<B: Backend>(backend: &B, space: SpaceId) -> bool {
+    let unsupported = |result: Result<(), openseat_types::error::Error>, what: &str| match result {
+        Err(e) => assert_eq!(
+            BackendError::of(&e),
+            Some(BackendError::Unsupported),
+            "{what}: {e}"
+        ),
+        Ok(()) => panic!("{what} succeeded on a kind that does not move spaces"),
+    };
+    match backend.space_data_empty(space).await {
+        Err(e) if BackendError::of(&e) == Some(BackendError::Unsupported) => {
+            unsupported(backend.hand_over_space(space).await, "hand_over_space");
+            unsupported(backend.take_space(space).await.map(|_| ()), "take_space");
+            return false;
+        }
+        // Asked before the space has a directory: either answer is right,
+        // as long as it is not "unsupported".
+        _ => {}
+    }
+    let made = backend.prepare_space(space).await.expect("prepare_space");
+    assert!(
+        backend
+            .space_data_empty(space)
+            .await
+            .expect("space_data_empty"),
+        "a new space's data directory is empty"
+    );
+    backend
+        .hand_over_space(space)
+        .await
+        .expect("hand_over_space");
+    let taken = backend.take_space(space).await.expect("take_space");
+    assert_eq!(taken, made, "the space's data is where it was prepared");
+    assert!(
+        backend
+            .space_data_empty(space)
+            .await
+            .expect("space_data_empty after the round trip")
+    );
+    backend.remove_space(space).await.expect("remove_space");
+    true
 }
