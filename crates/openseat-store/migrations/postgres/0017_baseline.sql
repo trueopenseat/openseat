@@ -388,12 +388,14 @@ CREATE TABLE providers (
 CREATE TABLE rebuild_spaces (
     rebuild_id text COLLATE "C" NOT NULL,
     space_id text COLLATE "C" NOT NULL,
+    space_name text COLLATE "C" NOT NULL,
     position bigint NOT NULL,
     state text COLLATE "C" NOT NULL,
     phase text COLLATE "C",
     deployment_id text COLLATE "C",
     reason text COLLATE "C",
-    PRIMARY KEY (rebuild_id, space_id)
+    PRIMARY KEY (rebuild_id, space_id),
+    UNIQUE (rebuild_id, position)
 );
 
 CREATE TABLE rebuilds (
@@ -801,10 +803,6 @@ ALTER TABLE mail_outbox ADD FOREIGN KEY (space_id) REFERENCES spaces (id)
 ALTER TABLE outputs ADD FOREIGN KEY (run_id) REFERENCES runs (id)
     DEFERRABLE INITIALLY IMMEDIATE;
 ALTER TABLE outputs ADD FOREIGN KEY (space_id) REFERENCES spaces (id)
-    DEFERRABLE INITIALLY IMMEDIATE;
-ALTER TABLE rebuild_spaces ADD FOREIGN KEY (deployment_id) REFERENCES deployments (id)
-    DEFERRABLE INITIALLY IMMEDIATE;
-ALTER TABLE rebuild_spaces ADD FOREIGN KEY (space_id) REFERENCES spaces (id)
     DEFERRABLE INITIALLY IMMEDIATE;
 ALTER TABLE rebuild_spaces ADD FOREIGN KEY (rebuild_id) REFERENCES rebuilds (id)
     DEFERRABLE INITIALLY IMMEDIATE;

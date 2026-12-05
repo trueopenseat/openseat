@@ -640,6 +640,10 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("providers_pkey", UniqueMeans::NameTaken),
     ("providers_provider_id_key", UniqueMeans::NameTaken),
     ("rebuild_spaces_pkey", UniqueMeans::NameTaken),
+    (
+        "rebuild_spaces_rebuild_id_position_key",
+        UniqueMeans::NameTaken,
+    ),
     ("rebuilds_pkey", UniqueMeans::NameTaken),
     ("rebuilds_running", UniqueMeans::NameTaken),
     ("retired_connect_keys_pkey", UniqueMeans::NameTaken),

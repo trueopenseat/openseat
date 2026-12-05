@@ -18,6 +18,7 @@ use crate::repo::{
     MailRepo, RebuildRepo, RunRepo, ScheduleRepo, SpaceRepo, StoreError, StoreResult, VariantRepo,
 };
 use openseat_types::ErrorCode;
+use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::RebuildState;
 use openseat_types::api::runs::RunState;
@@ -860,14 +861,14 @@ impl BackendRepo for PgStore {
         Err(not_in_this_build())
     }
 
-    async fn backend_state(&self, _name: &str) -> StoreResult<Option<String>> {
+    async fn backend_state(&self, _name: &str) -> StoreResult<Option<BackendState>> {
         Err(not_in_this_build())
     }
 
     async fn set_backend_state(
         &self,
         _name: &str,
-        _state: &str,
+        _state: BackendState,
         _by: Option<UserId>,
         _now: Millis,
     ) -> StoreResult<BackendRow> {
@@ -943,7 +944,7 @@ impl RebuildRepo for PgStore {
         Err(not_in_this_build())
     }
 
-    async fn update_rebuild_space(&self, _row: &RebuildSpaceRow) -> StoreResult<()> {
+    async fn update_rebuild_space(&self, _row: &RebuildSpaceRow, _now: Millis) -> StoreResult<()> {
         Err(not_in_this_build())
     }
 
