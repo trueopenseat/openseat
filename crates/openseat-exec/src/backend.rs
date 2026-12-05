@@ -633,6 +633,22 @@ impl EnvironmentHold {
             held.keep(self.guard, backend, error.clone());
         }
     }
+
+    /// Stores the hold in its [`HeldKey`] before the earlier environment
+    /// is put back, with `error` as why until the heal ends (C133(1)): a
+    /// heal that is cut off then leaves the key held. The heal's success
+    /// lets it go ([`HeldKey::release`]); its failure says why
+    /// ([`HeldKey::update`]). A hold made without a place to keep it is
+    /// handed back.
+    pub fn keep_until_healed(self, error: &Error) -> std::result::Result<Arc<HeldKey>, Self> {
+        match self.kept_by {
+            Some((held, backend)) => {
+                held.keep(self.guard, backend, error.clone());
+                Ok(held)
+            }
+            None => Err(self),
+        }
+    }
 }
 
 impl fmt::Debug for EnvironmentHold {
@@ -752,6 +768,14 @@ impl HeldKey {
                     pause: first,
                 });
             }
+        }
+    }
+
+    /// Replaces why the key is held, keeping since when, the tries and the
+    /// pause: the heal that the hold was stored for failed with `error`.
+    pub fn update(&self, error: Error) {
+        if let Some(held) = self.lock().as_mut() {
+            held.failure.error = error;
         }
     }
 
