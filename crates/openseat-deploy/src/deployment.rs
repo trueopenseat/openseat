@@ -1784,19 +1784,26 @@ impl<S: Store + 'static> Deployer<S> {
 
         // An environment built for another platform is built again in its
         // place, which takes it from whatever still runs from it. Nothing
-        // starts from it on this node until the build has ended (starts
-        // wait), and nothing may use it: checked now, and again under the
-        // key's lock right before it is moved aside.
+        // starts from it on this node until the build has ended and the
+        // environment at its place is whole again (starts wait; the builder
+        // keeps the hold that long, also after a cancel), and nothing may
+        // use it: checked now, and again under the key's lock right before
+        // it is moved aside. A deployment that waited for the hold asks
+        // again: another one may have built it meanwhile.
         let mut spec = spec;
-        let mut _replacing = None;
         if inner.backends.platform_changed(&spec.key).await? == Some(true) {
-            _replacing = Some(inner.backends.hold_environment(&spec.key).await);
-            self.refuse_while_used(row.id, &spec.key).await?;
-            let (deployer, environment, key) = (self.clone(), row.id, spec.key.clone());
-            spec.before_replacing = Some(ReplaceCheck::new(move || {
-                let (deployer, key) = (deployer.clone(), key.clone());
-                Box::pin(async move { deployer.refuse_while_used(environment, &key).await })
-            }));
+            let hold = inner.backends.hold_environment(&spec.key).await;
+            if inner.backends.platform_changed(&spec.key).await? == Some(true) {
+                self.refuse_while_used(row.id, &spec.key).await?;
+                let (deployer, environment, key) = (self.clone(), row.id, spec.key.clone());
+                spec.before_replacing = Some(
+                    ReplaceCheck::new(move || {
+                        let (deployer, key) = (deployer.clone(), key.clone());
+                        Box::pin(async move { deployer.refuse_while_used(environment, &key).await })
+                    })
+                    .holding(hold),
+                );
+            }
         }
 
         let sink = {
@@ -1813,7 +1820,11 @@ impl<S: Store + 'static> Deployer<S> {
             }
             None => inner.backends.prepare(spec.clone(), sink).await,
         };
-        drop(_replacing);
+        // The hold, when the builder did not take it over: a copy of the
+        // spec may outlive the call.
+        if let Some(check) = spec.before_replacing.take() {
+            drop(check.take_hold());
+        }
         let took = Duration::from_millis(inner.clock.now().saturating_sub(began));
         let environment = match built {
             Ok(environment) => environment,
@@ -2506,6 +2517,18 @@ impl<S: Store + 'static> Deployer<S> {
                     None,
                     Some(ErrorCode::DeployInterrupted),
                     json!({ "change": change.id.to_string() }),
+                );
+            }
+        }
+        // What builds cut off by the stop left, on every backend, also
+        // under keys that are never deployed again: the earlier environment
+        // of a build in place is back before the rows below are read.
+        for (backend, failed) in inner.backends.heal_environments().await {
+            for (key, e) in failed {
+                tracing::warn!(
+                    backend = %backend,
+                    environment = %key,
+                    "what a cut-off build left could not be put right: {e}"
                 );
             }
         }

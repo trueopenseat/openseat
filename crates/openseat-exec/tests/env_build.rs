@@ -4,7 +4,7 @@
 //! These tests need uv on the `PATH`, Python at `/usr/local/bin/python3`
 //! and a network that reaches `pypi.org` and `files.pythonhosted.org`.
 
-use openseat_exec::backend::{Backend, EnvKind, Interpreter, LogSink};
+use openseat_exec::backend::{Backend, EnvKind, Interpreter, LogSink, ReplaceCheck};
 use openseat_exec::conformance::{Harness, http_get, wait_ready};
 use openseat_exec::env::{BuildSettings, RECORD_FILE};
 use openseat_exec::process::{ProcessBackend, TESTING_ONLY_WARNING};
@@ -273,10 +273,12 @@ async fn an_environment_is_built_from_uv_lock_reused_and_imported_by_an_instance
         restarted.env_builder().platform_changed(&spec.key),
         Some(true)
     );
-    let respec = restarted
+    let mut respec = restarted
         .env_builder()
         .plan(&uv_plan(), &fixture.bundle, space)
         .unwrap();
+    // Nothing uses it here.
+    respec.before_replacing = Some(ReplaceCheck::new(|| Box::pin(async { Ok(()) })));
     let rebuilt = restarted.prepare(respec, LogSink::discard()).await.unwrap();
     assert!(!rebuilt.reused);
     assert_eq!(rebuilt.path, built.path);
@@ -670,11 +672,15 @@ async fn a_build_in_place_that_fails_or_is_cancelled_leaves_the_earlier_environm
     let mut hasty = settings();
     hasty.timeout = Duration::from_millis(1);
     let failing = fixture.backend(hasty.clone());
+    // A build in place goes ahead only with a check of what uses the
+    // environment; nothing does here.
     let again = || {
-        backend
+        let mut spec = backend
             .env_builder()
             .plan(&uv_plan(), &fixture.bundle, SpaceId::new())
-            .unwrap()
+            .unwrap();
+        spec.before_replacing = Some(ReplaceCheck::new(|| Box::pin(async { Ok(()) })));
+        spec
     };
     let err = failing
         .prepare(again(), LogSink::discard())

@@ -506,22 +506,60 @@ pub struct EnvironmentSpec {
     /// Made under the key's lock right before a finished environment of
     /// this key built for another platform is moved aside to be built
     /// again in its place. An error ends the call with it, and nothing is
-    /// moved.
+    /// moved. Required for such a build: without it, the call is refused
+    /// and nothing is moved.
     pub before_replacing: Option<ReplaceCheck>,
 }
 
 /// A check that nothing uses an environment that is to be built again in
-/// its place ([`EnvironmentSpec::before_replacing`]).
+/// its place ([`EnvironmentSpec::before_replacing`]), and the hold that
+/// keeps starts from it ([`EnvironmentHold`]). The builder takes the hold
+/// over when it moves the environment aside, and lets it go once the
+/// environment at the key's place is finished or the earlier one is back,
+/// also when that is done by a task after a cancel.
 #[derive(Clone)]
-pub struct ReplaceCheck(Arc<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync>);
+pub struct ReplaceCheck {
+    check: Arc<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync>,
+    hold: Arc<std::sync::Mutex<Option<EnvironmentHold>>>,
+}
 
 impl ReplaceCheck {
     pub fn new(check: impl Fn() -> BoxFuture<'static, Result<()>> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(check))
+        Self {
+            check: Arc::new(check),
+            hold: Arc::default(),
+        }
+    }
+
+    /// The same check, carrying `hold` until the builder takes it over.
+    #[must_use]
+    pub fn holding(self, hold: EnvironmentHold) -> Self {
+        *self.hold.lock().unwrap_or_else(|e| e.into_inner()) = Some(hold);
+        self
     }
 
     pub async fn run(&self) -> Result<()> {
-        (self.0)().await
+        (self.check)().await
+    }
+
+    /// The hold: for the builder that moves the environment aside, and
+    /// for the caller to let go once the build has returned, when the
+    /// builder did not take it (a clone of the spec may outlive the call).
+    pub fn take_hold(&self) -> Option<EnvironmentHold> {
+        self.hold.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+/// Keeps every start from an environment on this node waiting while it
+/// is held ([`crate::Backends::hold_environment`]).
+#[derive(Debug)]
+pub struct EnvironmentHold {
+    _guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+impl EnvironmentHold {
+    pub(crate) fn new(guard: tokio::sync::OwnedRwLockWriteGuard<()>) -> Self {
+        Self { _guard: guard }
     }
 }
 
@@ -534,7 +572,7 @@ impl fmt::Debug for ReplaceCheck {
 /// Two checks are equal when they are the same check.
 impl PartialEq for ReplaceCheck {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.check, &other.check)
     }
 }
 
@@ -977,7 +1015,24 @@ pub trait Environments: Send + Sync + 'static {
     fn platform_changed(&self, key: &str) -> Option<bool>;
 
     /// Removes an environment's files. Succeeds when there are none.
+    /// What a cut-off build left that only its runner can remove is put
+    /// right by [`Environments::heal`] first.
     fn remove(&self, key: &str) -> Result<()>;
+
+    /// Puts right what a build of `key` that was cut off left: the
+    /// runner discards what is still the build's, and an earlier
+    /// environment set aside is put back. Succeeds when there is nothing.
+    fn heal(&self, key: &str) -> BoxFuture<'_, Result<()>> {
+        let _ = key;
+        Box::pin(async { Ok(()) })
+    }
+
+    /// [`Environments::heal`] for every key a cut-off build left a note
+    /// or an earlier environment under: at the Hub's start. The keys that
+    /// could not be put right, each with its error.
+    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
+        Box::pin(async { Vec::new() })
+    }
 
     /// Chooses package versions for a Python package file in the sandbox
     /// of a build (stage 3b): the resolution of a converted bundle that
@@ -1029,6 +1084,15 @@ impl Environments for EnvBuilder {
     fn remove(&self, key: &str) -> Result<()> {
         EnvBuilder::remove(self, key)
     }
+
+    fn heal(&self, key: &str) -> BoxFuture<'_, Result<()>> {
+        let key = key.to_owned();
+        Box::pin(async move { EnvBuilder::heal(self, &key, &crate::env::LocalRunner).await })
+    }
+
+    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
+        Box::pin(EnvBuilder::heal_all(self, &crate::env::LocalRunner))
+    }
 }
 
 /// `Environments` for a backend that owns an environment builder and
@@ -1051,6 +1115,20 @@ macro_rules! environments_of_backend {
 
             fn remove(&self, key: &str) -> openseat_types::error::Result<()> {
                 self.env_builder().remove(key)
+            }
+
+            fn heal(
+                &self,
+                key: &str,
+            ) -> $crate::backend::BoxFuture<'_, openseat_types::error::Result<()>> {
+                let key = key.to_owned();
+                Box::pin(async move { <$backend>::heal_environment(self, &key).await })
+            }
+
+            fn heal_all(
+                &self,
+            ) -> $crate::backend::BoxFuture<'_, Vec<(String, openseat_types::error::Error)>> {
+                Box::pin(<$backend>::heal_environments(self))
             }
 
             fn resolve(

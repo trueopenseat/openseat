@@ -360,6 +360,34 @@ async fn what_is_recorded_nowhere_is_removed_nowhere_and_a_missing_backend_refus
     assert_eq!(two.b.calls()[1], Call::RemoveSpace { space: gone });
 }
 
+/// What a cut-off build left under a key is put right before the key is
+/// removed, on the backend recorded for it (C121(7)): only its runner can
+/// remove what is still a build's. At start, every backend puts right
+/// what cut-off builds left under any key.
+#[tokio::test]
+async fn cut_off_builds_are_put_right_before_a_removal_and_at_start() {
+    let two = Two::new();
+    let set = two.set();
+    two.records.set_environment("on-b", "b");
+    set.remove_environment("on-b").await.unwrap();
+    assert!(two.a.healed().is_empty());
+    assert_eq!(
+        two.b.healed(),
+        [Some("on-b".to_owned()), Some("removed on-b".to_owned())]
+    );
+
+    let healed = set.heal_environments().await;
+    assert_eq!(
+        healed
+            .iter()
+            .map(|(name, failed)| (name.as_str(), failed.len()))
+            .collect::<Vec<_>>(),
+        [("a", 0), ("b", 0)]
+    );
+    assert_eq!(two.a.healed(), [None]);
+    assert_eq!(two.b.healed().last(), Some(&None));
+}
+
 #[tokio::test]
 async fn a_stopped_backend_starts_nothing_and_still_stops_lists_and_removes() {
     let two = Two::new();
@@ -675,6 +703,13 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
                 .map(|(n, _)| n)
                 .collect(),
         ),
+        "heal_all" => names(
+            set.heal_environments()
+                .await
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect(),
+        ),
         "housekeeping" => names(
             set.housekeeping_all()
                 .await
@@ -718,6 +753,8 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         // `Environments`: checking and removal by the environment's
         // record; the rest by the space's backend.
         "remove" => answer(set.remove_environment(route.key).await),
+        // Put right as the first step of a removal, by the record.
+        "heal" => answer(set.remove_environment(route.key).await),
         "platform_changed" => answer(set.platform_changed(route.key).await),
         "plan" => answer(set.plan(route.space, &uv_plan(), Path::new("/b")).await),
         "plan_with_steps" => answer(
@@ -751,6 +788,7 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         "hub_socket_dirs",
         "establish",
         "housekeeping",
+        "heal_all",
     ];
     let by_instance = [
         "stop",
@@ -825,7 +863,7 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         match op {
             // What is recorded nowhere is removed nowhere, and was built
             // for no platform.
-            "remove_space" | "remove" | "platform_changed" => {
+            "remove_space" | "remove" | "heal" | "platform_changed" => {
                 assert_eq!(got, Answer::Nothing, "{op}")
             }
             // A move names its backend, not a record.

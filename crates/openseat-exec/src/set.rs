@@ -239,8 +239,8 @@ impl Backends {
     /// `key` on this node waiting until the guard is dropped: the
     /// environment is built again in its place. Starts under way end
     /// first, so that a check made once this returns sees them.
-    pub async fn hold_environment(&self, key: &str) -> tokio::sync::OwnedRwLockWriteGuard<()> {
-        self.environment_lock(key).write_owned().await
+    pub async fn hold_environment(&self, key: &str) -> crate::backend::EnvironmentHold {
+        crate::backend::EnvironmentHold::new(self.environment_lock(key).write_owned().await)
     }
 
     /// Waits while the environment at `env_path` is held
@@ -1140,12 +1140,15 @@ impl Backends {
     }
 
     /// Removes an environment on the backend `name`, read before its
-    /// record went. `None` removes nothing.
+    /// record went. `None` removes nothing. What a build that was cut off
+    /// left there is put right first, by its runner, which alone can
+    /// remove what is still a build's.
     pub async fn remove_environment_on(&self, name: Option<&str>, key: &str) -> Result<()> {
         let Some(name) = name else {
             return Ok(());
         };
         let backend = Arc::clone(&self.named(name)?.backend);
+        backend.heal(key).await?;
         let key = key.to_owned();
         tokio::task::spawn_blocking(move || backend.remove(&key))
             .await
@@ -1155,6 +1158,17 @@ impl Backends {
                     format!("removing an environment ended early: {e}"),
                 )
             })?
+    }
+
+    /// Puts right, on every backend, what builds that were cut off left
+    /// ([`Environments::heal_all`]): at start, before anything is
+    /// deployed. Each backend with the keys it could not put right.
+    pub async fn heal_environments(&self) -> Vec<(String, Vec<(String, Error)>)> {
+        let mut all = Vec::new();
+        for named in &self.named {
+            all.push((named.name.clone(), named.backend.heal_all().await));
+        }
+        all
     }
 
     /// Has every backend establish its protections.

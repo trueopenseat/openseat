@@ -1551,6 +1551,61 @@ async fn a_deployment_found_by_its_time_is_the_one_of_its_own_rebuild() {
     assert_eq!(none.spaces[0].state, RebuildSpaceState::Failed);
 }
 
+/// Two rebuilds made in the same millisecond as the first one's
+/// deployment, both of whose spaces could not be stored with their
+/// deployments: each is given its own, by the order of the ids.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebuilds_in_one_millisecond_are_each_given_their_own_deployment() {
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    deployed(&hub, "a").await;
+    // The clock does not move: every row is made at the same time.
+    let first = hub
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    let first = ended(&hub, first.id).await;
+    let own = first.spaces[0].deployment_id.unwrap();
+    let second = hub
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    let second = ended(&hub, second.id).await;
+    let later = second.spaces[0].deployment_id.unwrap();
+    assert_eq!(first.created_at, second.created_at);
+    assert_eq!(
+        hub.deployment(own).await.created_at,
+        hub.deployment(later).await.created_at
+    );
+
+    hub.on_the_database(&format!(
+        "UPDATE rebuild_spaces SET state = 'deploying', deployment_id = NULL
+         WHERE rebuild_id IN ('{}', '{}')",
+        first.id, second.id
+    ))
+    .await;
+    hub.deployer.resume_rebuild().await.unwrap();
+    let settled = |id: RebuildId| {
+        let hub = &hub;
+        async move {
+            let rebuild = hub.deployer.rebuild(id).await.unwrap().unwrap();
+            (rebuild.spaces[0].state != RebuildSpaceState::Deploying).then_some(rebuild)
+        }
+    };
+    hub.until("both to be settled", || async {
+        settled(first.id).await.is_some() && settled(second.id).await.is_some()
+    })
+    .await;
+    let first = settled(first.id).await.unwrap();
+    assert_eq!(first.spaces[0].deployment_id, Some(own), "{first:?}");
+    assert_eq!(first.spaces[0].state, RebuildSpaceState::Succeeded);
+    let second = settled(second.id).await.unwrap();
+    assert_eq!(second.spaces[0].deployment_id, Some(later), "{second:?}");
+    assert_eq!(second.spaces[0].state, RebuildSpaceState::Succeeded);
+}
+
 /// An environment of another platform with its record, as a Hub of the
 /// host before an upgrade left it, and the next Hub, which runs none of
 /// the spaces that use it.
@@ -1591,6 +1646,59 @@ async fn built_before_and_started(hub: &Hub, space: SpaceId) -> Hub {
     })
     .await;
     next
+}
+
+/// A build in place that a stop of the Hub cut off, under a key that is
+/// never deployed again, is put right at the next start (C121(7)): the
+/// earlier environment is back, and neither the note of the build nor
+/// what it wrote is left.
+#[tokio::test]
+async fn a_build_in_place_cut_off_by_a_stop_is_put_right_at_the_next_start() {
+    use openseat_exec::env::{EnvRecord, RECORD_FILE};
+    use openseat_store::repo::EnvironmentRepo;
+    let hub = Hub::new().await;
+    let space = deployed(&hub, "sales").await;
+    let environment_id = hub.active_version(space.id).await.environment_id.unwrap();
+    let key = hub
+        .store
+        .environment(environment_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .key;
+    let mut before = platform();
+    before.os_version = "0".into();
+    let record = EnvRecord {
+        key: key.clone(),
+        kind: openseat_exec::EnvKind::PythonUvLock,
+        platform: before,
+        interpreter: openseat_exec::Interpreter {
+            version: "3.12.0".into(),
+            path: "/usr/bin/python3".into(),
+        },
+        private_space_id: None,
+        built_at: 0,
+    };
+    let env = hub.layout.environment(&key);
+    std::fs::create_dir_all(&env).unwrap();
+    std::fs::write(env.join(RECORD_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
+    // What the stop left: the earlier environment aside, the note of the
+    // build, and a half-written tree at the key's place.
+    let aside = env.with_file_name(format!(".replaced-{key}"));
+    let note = env.with_file_name(format!(".building-{key}"));
+    std::fs::rename(&env, &aside).unwrap();
+    std::fs::create_dir_all(env.join("lib")).unwrap();
+    std::fs::write(env.join("lib/half-written"), "junk").unwrap();
+    std::fs::write(&note, openseat_types::id::BuildId::new().to_string()).unwrap();
+    assert_eq!(hub.envs.record(&key), None);
+
+    let next = Hub::on(hub.host.clone(), config());
+    next.deployer.recover().await.unwrap();
+    assert!(!note.exists(), "the note is gone");
+    assert!(!aside.exists(), "nothing is left beside it");
+    assert!(!env.join("lib/half-written").exists());
+    assert_eq!(next.envs.record(&key).unwrap().platform.os_version, "0");
+    assert_eq!(next.envs.platform_changed(&key), Some(true));
 }
 
 /// While an environment is built again in its place, an instance of a
@@ -1658,6 +1766,104 @@ async fn a_sharer_that_starts_during_a_build_in_place_waits_and_is_seen_under_th
     assert!(reason.contains("by b:"), "{reason}");
     next.until("b to start once the build ended", || async {
         next.instances(b.id, InstanceState::Ready).len() == 1
+    })
+    .await;
+}
+
+/// A deployment that waited for the hold of a build in place asks again
+/// whether a build is still needed (C121(7)): the build it waited for
+/// made the environment this platform's, so it reuses it, and a start of
+/// a sharer that waited behind it does not have it refused as "still in
+/// use".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_that_waited_for_a_build_in_place_reuses_what_it_built() {
+    use openseat_dispatch::Gate;
+    use openseat_exec::env::{EnvRecord, RECORD_FILE};
+    use openseat_store::repo::EnvironmentRepo;
+    use openseat_types::api::instances::InstanceState;
+
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    let a = deployed(&hub, "a").await;
+    let b = deployed(&hub, "b").await;
+    let c = deployed(&hub, "c").await;
+    let c_spec = hub
+        .deployer
+        .wanted_specs()
+        .await
+        .unwrap()
+        .wanted
+        .into_iter()
+        .find(|(space, _)| *space == c.id)
+        .unwrap()
+        .1;
+    let environment_id = hub.active_version(a.id).await.environment_id.unwrap();
+    let key = hub
+        .store
+        .environment(environment_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .key;
+    let next = built_before_and_started(&hub, a.id).await;
+    assert_eq!(next.envs.platform_changed(&key), Some(true));
+
+    // The rebuild of `a` builds in place, and is held in its build.
+    let builds = next.backend.prepares_begun();
+    next.backend.hold_prepare(true);
+    let rebuild = next
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    next.until("the build to begin", || async {
+        next.backend.prepares_begun() > builds
+    })
+    .await;
+    // A deployment of `b` waits for the hold, and a start of `c` behind it.
+    let project = project("b", SETTINGS);
+    let waiting = next.begin(b.id, &fastapi_files(&project, MAIN_PY)).await;
+    next.until_state(waiting.id, DeploymentState::Restoring)
+        .await;
+    for _ in 0..50 {
+        next.breathe().await;
+    }
+    let _ = next.dispatcher.set_spec(c.id, c_spec, Gate::Deploy);
+    for _ in 0..50 {
+        next.breathe().await;
+    }
+
+    // The build makes it this platform's, and ends.
+    let record = EnvRecord {
+        key: key.clone(),
+        kind: openseat_exec::EnvKind::PythonUvLock,
+        platform: platform(),
+        interpreter: openseat_exec::Interpreter {
+            version: "3.12.0".into(),
+            path: "/usr/bin/python3".into(),
+        },
+        private_space_id: None,
+        built_at: 0,
+    };
+    let dir = next.layout.environment(&key);
+    std::fs::write(dir.join(RECORD_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
+    next.backend.hold_prepare(false);
+    let rebuild = ended(&next, rebuild.id).await;
+    assert_eq!(
+        state_of(&rebuild, "a"),
+        RebuildSpaceState::Succeeded,
+        "{rebuild:?}"
+    );
+
+    let ended = next.finish(waiting.id).await;
+    assert_eq!(
+        ended.state,
+        DeploymentState::Succeeded,
+        "{:?}",
+        next.deployer.deployment_error(&ended)
+    );
+    next.until("c to start", || async {
+        next.instances(c.id, InstanceState::Ready).len() == 1
     })
     .await;
 }

@@ -698,47 +698,57 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// The deployment of `space` that `rebuild` made, found in the store:
-    /// the first with the trigger `rebuild` created since the rebuild
-    /// began and before the next rebuild was made. One rebuild deploys
-    /// at a time and a space once, and a space is marked before its
-    /// deployment is created, so no other fits; a later rebuild's
-    /// deployment of the space comes after it.
+    /// the first with the trigger `rebuild` made after the rebuild and
+    /// before the next rebuild, in the order of their ids. One rebuild
+    /// deploys at a time and a space once, a space is marked before its
+    /// deployment is created, and a rebuild starts only once the one
+    /// before it has ended; so no other deployment fits, and a later
+    /// rebuild's deployment of the space comes after it.
+    ///
+    /// Ids, not times: ids are UUIDv7 values that one process makes in the
+    /// order it makes them, also in the same millisecond and when the wall
+    /// clock steps back, so the rebuild's own deployment is always found.
+    /// What is left is a Hub that restarted after the clock stepped back
+    /// and whose rebuild made no deployment: it may then be given a later
+    /// rebuild's. That only labels the history of the space in the
+    /// rebuild; what is active is the space's own.
     async fn rebuild_deployment_of(
         &self,
         rebuild: &RebuildRow,
         space: SpaceId,
     ) -> Result<Option<DeploymentId>> {
         let store = &self.inner.store;
-        // Made while this rebuild ran: not before it, and not after the
-        // next one was made. One rebuild runs at a time, so the first such
-        // deployment is this rebuild's; a later one is the next one's.
+        let after = rebuild.id.as_uuid();
+        // The next rebuild, by time; one made earlier, as a clock that
+        // stepped back can show it, bounds nothing.
         let until = store
             .next_rebuild(rebuild)
             .await?
-            .map(|next| next.created_at);
-        let mut first = None::<(_, DeploymentId)>;
+            .map(|next| next.id.as_uuid())
+            .filter(|until| *until > after);
+        let mut first = None::<DeploymentId>;
         let mut before = None;
         loop {
+            // Newest first, by id.
             let page = store.list_deployments(space, before, 50).await?;
             let Some(last) = page.last() else {
                 break;
             };
             before = Some(last.id);
-            let older = last.created_at < rebuild.created_at;
             for d in &page {
+                let id = d.id.as_uuid();
                 if d.trigger == DeploymentTrigger::Rebuild
-                    && d.created_at >= rebuild.created_at
-                    && until.is_none_or(|until| d.created_at < until)
-                    && first.is_none_or(|first| (d.created_at, d.id) < first)
+                    && id > after
+                    && until.is_none_or(|until| id < until)
                 {
-                    first = Some((d.created_at, d.id));
+                    first = Some(d.id);
                 }
             }
-            if older || page.len() < 50 {
+            if last.id.as_uuid() < after || page.len() < 50 {
                 break;
             }
         }
-        Ok(first.map(|(_, id)| id))
+        Ok(first)
     }
 
     async fn run_rebuild(&self, id: RebuildId) -> Result<()> {
