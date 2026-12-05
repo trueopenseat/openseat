@@ -2950,17 +2950,22 @@ Connecting to an instance without following links (C74).
   environments are written; every other method answers
   `storage.database_unavailable` with "not in this build".
 - Connecting: TLS with `verify-full` by default, `verify-ca`, or none
-  only for a Unix socket directory; the password is never in a log
-  line, an error, `Debug` output or the process list, and no statement
-  text is logged. Connection settings from `PG…` variables in the
-  environment are refused, by name. Two pools, for requests and for
-  background work.
+  only for a Unix socket directory. `verify-ca` checks the certificate's
+  names as well: with sqlx 0.8.6 and rustls 0.23 a certificate for
+  another name is refused in both modes, and a test pins this. The CA
+  file given is trusted in addition to the system's roots, not instead
+  of them. The password is never in a log line, an error, `Debug` output
+  or the process list, and no statement text is logged. Connection
+  settings from `PG…` variables in the environment are refused, by
+  name. Two pools, for requests and for background work.
 - At start the store refuses, with `storage.database_unsupported`, a
   server older than 15, a database not in UTF8 or without the collation
   `"C"`, transactions that do not start at read committed, a role that
   is a superuser, a schema the role does not own, and a `search_path`
-  that names anything but the schema. The Hub's lease of the database is
-  taken with `hold_hub`; another holder gives `storage.database_in_use`.
+  that names anything but the schema. The setting is read as well as
+  `current_schemas`, which leaves out a schema that does not exist yet.
+  The Hub's lease of the database is taken with `hold_hub`; another
+  holder gives `storage.database_in_use`.
 - One baseline migration, `migrations/postgres/0017_baseline.sql`, at
   the SQLite migration of the same number; its tables, keys, references,
   indexes and checks are compared with SQLite's by a test. Migrations run
@@ -2978,6 +2983,9 @@ Connecting to an instance without following links (C74).
   otherwise; with `OPENSEAT_REQUIRE_POSTGRES=1` it fails instead. Each
   guarded write is paused after its guard by a test-only hook, and a
   second writer is shown to wait; without the guard the anomaly is shown.
+  Six conformance cases of these repositories create a space, which is
+  not in this build; they are listed in the test file (`LEFT_OUT`), and a
+  test fails as soon as one of them no longer reaches a stub.
   `tests/sqlite_pins.rs` pins the SHA-256 of every SQLite migration and
   of the SQL texts of every file of `src/sqlite`.
 - CI: a `postgres` job runs the suite on PostgreSQL 15 and 19, the

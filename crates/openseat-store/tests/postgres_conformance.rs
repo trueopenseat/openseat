@@ -311,6 +311,57 @@ macro_rules! cases {
     };
 }
 
+/// The conformance cases of B1's repositories that reach a repository of
+/// B2, still "not in this build", and so are not in `cases!`: each name,
+/// and the first method of B2 it reaches. `left_out_cases_still_reach_a_stub` fails as soon
+/// as one of them passes, so that it is moved into `cases!` then.
+const LEFT_OUT: &[(&str, &str)] = &[
+    ("crud::groups_and_identities", "insert_space"),
+    ("crud::sessions", "insert_space"),
+    ("crud::environments", "insert_space"),
+    ("crud::deleting_a_user", "insert_space"),
+    // Its user, group, identity and subject parts pass first.
+    ("types::a_text_with_nul", "insert_space"),
+    ("types::long_texts_in_indexed_columns", "insert_space"),
+];
+
+/// Runs one case of `LEFT_OUT` on a fresh store.
+async fn left_out(name: &str, store: PgStore) {
+    let refused = conformance::Outcome::Refused;
+    match name {
+        "crud::groups_and_identities" => conformance::crud::groups_and_identities(&store).await,
+        "crud::sessions" => conformance::crud::sessions(&store).await,
+        "crud::environments" => conformance::crud::environments(&store).await,
+        "crud::deleting_a_user" => conformance::crud::deleting_a_user(&store).await,
+        "types::a_text_with_nul" => conformance::types::a_text_with_nul(&store, refused).await,
+        "types::long_texts_in_indexed_columns" => {
+            conformance::types::long_texts_in_indexed_columns(&store, refused).await
+        }
+        other => panic!("no case {other}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn left_out_cases_still_reach_a_stub() {
+    for (name, _) in LEFT_OUT {
+        let Some(store) = fresh().await else { return };
+        let outcome = tokio::spawn(left_out(name, store)).await;
+        let Err(failure) = outcome else {
+            panic!("{name} passes on Postgres now: move it into `cases!`")
+        };
+        let payload = failure.into_panic();
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default();
+        assert!(
+            message.contains("not in this build"),
+            "{name} fails for another reason than a stub: {message}"
+        );
+    }
+}
+
 cases! {
     crud_users => conformance::crud::users,
     crud_leases => conformance::crud::leases,
@@ -593,11 +644,10 @@ async fn a_certificate_for_another_name_is_refused() {
         settings.tls = tls;
         PgStore::open(&settings, NOW).await.unwrap().close().await;
     }
-    // Another name is refused by verify-full. verify-ca refuses it too:
-    // sqlx 0.8.6 lets through only rustls's older name error, and the
-    // rustls in the lock reports the newer one. The plan's verify-ca, a
-    // certificate checked against the authority alone, is not what this
-    // build does; the test pins what it does.
+    // Another name is refused by verify-full, and by verify-ca too: sqlx
+    // 0.8.6 lets through only rustls's older name error, and rustls 0.23
+    // reports a newer one. If an update of either makes verify-ca accept
+    // the name, this test fails, and the documentation must change.
     for tls in [TlsMode::VerifyFull, TlsMode::VerifyCa] {
         let mut settings = case.settings();
         settings.host = other.clone();

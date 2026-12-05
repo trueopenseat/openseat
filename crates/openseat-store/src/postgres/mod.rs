@@ -87,9 +87,10 @@ impl std::fmt::Debug for Password {
 pub enum TlsMode {
     /// The server's certificate chains to a trusted CA and names the host.
     VerifyFull,
-    /// The certificate chains to a trusted CA; its names are not meant to be
-    /// checked. With sqlx 0.8.6 and the rustls of the lock file they are
-    /// checked all the same, as by `VerifyFull`.
+    /// The certificate chains to a trusted CA. Its names are checked too:
+    /// with sqlx 0.8.6 and rustls 0.23 a certificate for another name is
+    /// refused, as by `VerifyFull`. sqlx lets through only rustls's older
+    /// name error, and this rustls reports a newer one. A test pins this.
     VerifyCa,
     /// No TLS: only for a Unix socket directory.
     Disable,
