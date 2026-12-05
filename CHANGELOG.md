@@ -2614,6 +2614,14 @@ unprivileged user (C64).
   helper to probe. Piece 4.2-C moves it to a `test` backend.
 - README: the root tests run through `cargo test --config` with `sudo` as
   the runner, so that root leaves nothing in `target`.
+- `operator_types`' test that a check's child inherits nothing but its
+  pipes failed on its first run as the CI runner's user: the runner
+  leaves pipes open without close-on-exec to the programs it starts, and
+  they pass through to any child (`sudo` had closed them). The test now
+  leaves out, and names, what its own program was given that way; the
+  Hub cannot mark such descriptors without `unsafe`, a known gap now in
+  docs/security-review.md. The `check` job's unprivileged steps run with
+  `--no-fail-fast`.
 
 #### Not in this piece
 
