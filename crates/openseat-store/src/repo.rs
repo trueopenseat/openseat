@@ -492,7 +492,9 @@ pub trait SpaceRepo: Send + Sync {
     /// alias of another space. A space with an external name gets the next
     /// external number, which is never given again; it fails with
     /// [`StoreError::ExternalNameTaken`] when its owner has a space with
-    /// the same non-empty external name.
+    /// the same non-empty external name. A space inserted with an active
+    /// version is refused with [`StoreError::NotFound`], and nothing is
+    /// stored: a version refers to its space, so it cannot be stored yet.
     fn insert_space(&self, space: &Space) -> impl Future<Output = StoreResult<()>> + Send;
     fn space(&self, id: SpaceId) -> impl Future<Output = StoreResult<Option<Space>>> + Send;
     fn space_by_name(&self, name: &str) -> impl Future<Output = StoreResult<Option<Space>>> + Send;

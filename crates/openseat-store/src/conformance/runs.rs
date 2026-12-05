@@ -1043,11 +1043,9 @@ pub async fn an_activation_refreshes_and_keeps_a_removed_variant<S: Store>(store
     assert_eq!(store.output(of_emea.id).await.unwrap(), None);
 }
 
-/// One writer, one step at a time: an activation of a space read before
-/// another change of it is refused as a conflict, and writes nothing that
-/// goes with it: no schedule, no record of a variant that leaves, no
-/// refresh run.
-pub async fn a_stale_activation_writes_nothing<S: Store>(store: &S) {
+/// A job space activated once, with a schedule and a variant: the start
+/// of the two cases below. Gives the world and the space as stored.
+async fn a_job_with_a_variant<S: Store>(store: &S) -> (World, Space) {
     use openseat_types::params::{ParamDecls, VariantName};
     use openseat_types::settings::VariantSettings;
     let w = world(store).await;
@@ -1074,32 +1072,74 @@ pub async fn a_stale_activation_writes_nothing<S: Store>(store: &S) {
         .await
         .unwrap()
         .space;
+    (w, read)
+}
 
+/// An activation of `from` that changes everything an activation writes:
+/// the version, the schedule, a variant that leaves, a refresh run.
+fn an_activation_of(w: &World, from: &Space, at: i64) -> (Space, Run) {
+    let mut next = from.clone();
+    next.active_version_id = Some(w.one.id);
+    next.settings.job.schedule = Some("30 9 * * *".to_owned());
+    next.settings.variants.clear();
+    next.updated_at = at;
+    let mut refresh = run(&w.one, &w.ada);
+    refresh.trigger = RunTrigger::Refresh;
+    refresh.requested_by = None;
+    (next, refresh)
+}
+
+/// The activation is refused as a conflict, and the space, its schedule,
+/// its variants and its runs are as they were.
+async fn refused_with_nothing_written<S: Store>(
+    store: &S,
+    next: &Space,
+    refresh: &Run,
+    before: &Space,
+) {
+    let schedule = store.schedule(before.id).await.unwrap();
+    assert_eq!(
+        store
+            .activate_job_version_with(next, None, std::slice::from_ref(refresh))
+            .await
+            .map(|done| done.space),
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(store.space(before.id).await.unwrap().as_ref(), Some(before));
+    assert_eq!(store.schedule(before.id).await.unwrap(), schedule);
+    assert!(store.gone_variants(before.id).await.unwrap().is_empty());
+    assert_eq!(store.run(refresh.id).await.unwrap(), None);
+}
+
+/// One writer, one step at a time: an activation of a space read before
+/// another change of it is refused as a conflict, and writes nothing that
+/// goes with it: no schedule, no record of a variant that leaves, no
+/// refresh run.
+pub async fn a_stale_activation_writes_nothing<S: Store>(store: &S) {
+    let (w, read) = a_job_with_a_variant(store).await;
     // Another change of the settings comes first.
     let mut titled = read.clone();
     titled.title = Some("Report".to_owned());
     titled.updated_at = T0 + 2;
     let titled = store.update_space(&titled).await.unwrap();
-    let schedule = store.schedule(w.report.id).await.unwrap();
-
     // The activation from the space as read before it.
-    let mut stale = read.clone();
-    stale.active_version_id = Some(w.one.id);
-    stale.settings.job.schedule = Some("30 9 * * *".to_owned());
-    stale.settings.variants.clear();
-    stale.updated_at = T0 + 3;
-    let mut refresh = run(&w.one, &w.ada);
-    refresh.trigger = RunTrigger::Refresh;
-    refresh.requested_by = None;
-    assert_eq!(
-        store
-            .activate_job_version_with(&stale, None, std::slice::from_ref(&refresh))
-            .await
-            .map(|done| done.space),
-        Err(StoreError::Conflict)
-    );
-    assert_eq!(store.space(w.report.id).await.unwrap(), Some(titled));
-    assert_eq!(store.schedule(w.report.id).await.unwrap(), schedule);
-    assert!(store.gone_variants(w.report.id).await.unwrap().is_empty());
-    assert_eq!(store.run(refresh.id).await.unwrap(), None);
+    let (stale, refresh) = an_activation_of(&w, &read, T0 + 3);
+    refused_with_nothing_written(store, &stale, &refresh, &titled).await;
+}
+
+/// An activation whose compare-and-set changes no row is refused as a
+/// conflict and writes nothing, even when nothing it read before told it
+/// so. `hold` is given the space the activation will write, and makes the
+/// database change no row for it (on SQLite, a trigger that ignores that
+/// update). With one writer this cannot happen by itself; with several,
+/// another writer can come between the check of the revision and the
+/// write.
+pub async fn an_activation_that_changes_no_row_writes_nothing<S: Store>(
+    store: &S,
+    hold: impl AsyncFnOnce(&Space),
+) {
+    let (w, read) = a_job_with_a_variant(store).await;
+    let (next, refresh) = an_activation_of(&w, &read, T0 + 3);
+    hold(&next).await;
+    refused_with_nothing_written(store, &next, &refresh, &read).await;
 }

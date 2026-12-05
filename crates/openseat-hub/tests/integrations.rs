@@ -947,6 +947,62 @@ async fn owner_job(f: &Fixture, units: usize) -> (model::Space, Vec<std::path::P
     .await
 }
 
+/// `space` with version 1 of a job stored, declaring `region` (default
+/// `EMEA`), and made its active version.
+async fn with_a_version(f: &Fixture, space: model::Space) -> model::Space {
+    use openseat_store::repo::{DeploymentRepo, SpaceRepo};
+    let bundle = model::Bundle {
+        id: openseat_types::id::BundleId::new(),
+        created_at: now(),
+        space_id: space.id,
+        content_hash: "sha256:aaaa".to_owned(),
+        size: 1,
+        file_count: 1,
+    };
+    f.app.store.insert_bundle(&bundle).await.unwrap();
+    let plan: openseat_types::plan::VersionPlan = serde_json::from_value(serde_json::json!({
+        "kind": "job",
+        "plan_version": 1,
+        "environment": null,
+        "run": {
+            "command": ["{tool:quarto}/quarto", "render", "--output-dir", "{output}"],
+            "env": {},
+            "workdir": "copy",
+            "loopback": false
+        },
+        "outputs": { "index": "index.html" },
+        "run_on_deploy": true
+    }))
+    .unwrap();
+    let version = f
+        .app
+        .store
+        .insert_version(&model::Version {
+            id: openseat_types::id::VersionId::new(),
+            created_at: now(),
+            space_id: space.id,
+            bundle_id: bundle.id,
+            number: 1,
+            plan,
+            plan_version: openseat_types::plan::PLAN_VERSION,
+            definition_version: String::new(),
+            environment_id: None,
+            interpreter_version: None,
+            interpreter_path: None,
+            backend: None,
+            settings: Default::default(),
+            params: serde_json::from_value(serde_json::json!({
+                "region": { "type": "string", "default": "EMEA" }
+            }))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    let mut active = space;
+    active.active_version_id = Some(version.id);
+    f.app.store.update_space(&active).await.unwrap()
+}
+
 /// A space of the admin's of `kind`, with `o2` attached `attached_as`, its
 /// state approved, and `units` Hub sockets bound in process.
 async fn bound_space(
@@ -969,13 +1025,16 @@ async fn bound_space(
         owner_id: f.admin,
         visibility: openseat_types::project::Visibility::Private,
         settings: Default::default(),
-        active_version_id: Some(openseat_types::id::VersionId::new()),
+        active_version_id: None,
         secrets_revision: 0,
         node_id: f.app.deployer.config().node_id.clone(),
         external: None,
         backend: None,
     };
     f.app.store.insert_space(&space).await.unwrap();
+    // Its active version, stored: the store refuses a space that points at
+    // a version it does not have.
+    let space = with_a_version(f, space).await;
     f.app
         .store
         .put_attachment(&model::Attachment {
@@ -1418,58 +1477,12 @@ async fn a_run_with_values_is_judged_against_the_owner_of_the_moment() {
 /// which the approval covers (C10, L3 of the review of 3d.2-A2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_variant_run_whose_values_no_longer_hold_withholds_the_owners_token() {
-    use openseat_store::repo::{DeploymentRepo, RunRepo, SpaceRepo};
+    use openseat_store::repo::{RunRepo, SpaceRepo};
     use openseat_types::api::runs::{RunState, RunTrigger};
     let f = fixture().await;
     connect(&f, &f.app.integrations, f.admin, "s1").await;
     let (space, _, _) = owner_job(&f, 0).await;
     let version = space.active_version_id.unwrap();
-    let bundle = model::Bundle {
-        id: openseat_types::id::BundleId::new(),
-        created_at: now(),
-        space_id: space.id,
-        content_hash: "sha256:aaaa".to_owned(),
-        size: 1,
-        file_count: 1,
-    };
-    f.app.store.insert_bundle(&bundle).await.unwrap();
-    let plan: openseat_types::plan::VersionPlan = serde_json::from_value(serde_json::json!({
-        "kind": "job",
-        "plan_version": 1,
-        "environment": null,
-        "run": {
-            "command": ["{tool:quarto}/quarto", "render", "--output-dir", "{output}"],
-            "env": {},
-            "workdir": "copy",
-            "loopback": false
-        },
-        "outputs": { "index": "index.html" },
-        "run_on_deploy": true
-    }))
-    .unwrap();
-    f.app
-        .store
-        .insert_version(&model::Version {
-            id: version,
-            created_at: now(),
-            space_id: space.id,
-            bundle_id: bundle.id,
-            number: 1,
-            plan,
-            plan_version: openseat_types::plan::PLAN_VERSION,
-            definition_version: String::new(),
-            environment_id: None,
-            interpreter_version: None,
-            interpreter_path: None,
-            backend: None,
-            settings: Default::default(),
-            params: serde_json::from_value(serde_json::json!({
-                "region": { "type": "string", "default": "EMEA" }
-            }))
-            .unwrap(),
-        })
-        .await
-        .unwrap();
     // The variant `north` renders APAC; the owner approves that state.
     let mut with = f.app.store.space(space.id).await.unwrap().unwrap();
     with.settings.variants.insert(
