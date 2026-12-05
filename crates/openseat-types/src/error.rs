@@ -190,6 +190,10 @@ codes! {
     VariantsUnknown => "variants.unknown", Some(404), Caller;
     // Stage 3c, host accounts.
     AuthAccountMismatch => "auth.account_mismatch", Some(403), Operator;
+    // Stage 5, milestone 5.1: the database, refused at start.
+    StorageDatabaseInUse => "storage.database_in_use", None, Operator;
+    StorageDatabaseMoved => "storage.database_moved", None, Operator;
+    StorageDatabaseUnsupported => "storage.database_unsupported", None, Operator;
 }
 
 /// A text that is not one of the known codes.
@@ -272,7 +276,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 117);
+        assert_eq!(seen.len(), 120);
     }
 
     #[test]
@@ -308,6 +312,14 @@ mod tests {
         }
         assert_eq!(AuthProviderError.http_status(), Some(400));
         assert_eq!(AuthProviderError.fault(), Fault::Caller);
+        for code in [
+            StorageDatabaseInUse,
+            StorageDatabaseMoved,
+            StorageDatabaseUnsupported,
+        ] {
+            assert_eq!(code.http_status(), None);
+            assert_eq!(code.fault(), Fault::Operator);
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@ mod providers;
 mod runs;
 mod saml;
 mod schedules;
+mod schema;
 mod sessions;
 mod spaces;
 mod variants;

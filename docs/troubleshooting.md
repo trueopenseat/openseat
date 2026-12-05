@@ -943,6 +943,39 @@ not full or read-only, and that no second Hub uses the same data directory.
 While the database is away, spaces that are already serving keep serving to
 known viewers for up to `access.max_stale`.
 
+The next three codes belong to a Hub on PostgreSQL, which a later release
+adds. This release defines them and does not give them yet. Each stops the
+Hub at start; none is an answer to a request.
+
+### `storage.database_in_use`
+
+HTTP none. Fault: operator.
+
+Another Hub uses the same PostgreSQL database, and its claim on it is still
+valid. One Hub uses a database at a time. The operator stops the other Hub,
+or points this one at a database of its own. A Hub that stopped without
+giving up its claim loses it after 30 seconds; start again after that.
+
+### `storage.database_moved`
+
+HTTP none. Fault: operator.
+
+The Hub is configured for SQLite, and the installation was moved to
+PostgreSQL: the file `<data_dir>/database_moved` exists. Starting on the old
+file would split the installation in two. The operator points the
+configuration at the PostgreSQL database. To go back to SQLite before
+anything was written to PostgreSQL, the operator removes the file.
+
+### `storage.database_unsupported`
+
+HTTP none. Fault: operator.
+
+The PostgreSQL server or the Hub's role is not one the Hub uses, and the
+message names why: a server older than version 15, a role that is a
+superuser, a `search_path` whose first schema is not `database.schema`, a
+schema the role does not own, or a connection whose TLS settings are
+refused. The operator changes the server or the role as the message says.
+
 ## Integrations and Git sources
 
 ### `integration.not_found`

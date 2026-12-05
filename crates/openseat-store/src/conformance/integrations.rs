@@ -525,7 +525,7 @@ pub async fn following_a_source<S: Store>(store: &S) {
     assert_eq!(store.last_sign_in(bob.id).await.unwrap(), Some(T0 + 10));
 }
 
-fn grant_of(
+pub(crate) fn grant_of(
     user: &crate::model::User,
     space: &crate::model::Space,
     integration: &Integration,
@@ -546,7 +546,7 @@ fn grant_of(
     }
 }
 
-fn attachment_of(
+pub(crate) fn attachment_of(
     space: &crate::model::Space,
     integration: &Integration,
     way: openseat_types::api::hub_socket::AttachedAs,
