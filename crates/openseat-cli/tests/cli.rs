@@ -3444,3 +3444,135 @@ fn a_variants_schedule_and_mail_are_asked_for_by_name_and_never_from_an_older_hu
     assert!(mock.calls("GET", "/api/v1/spaces/old/mail").is_empty());
     assert!(mock.calls("PUT", "/api/v1/spaces/old/mail").is_empty());
 }
+
+fn rebuild_of(
+    state: openseat_types::api::rebuilds::RebuildState,
+    spaces: &[(
+        &str,
+        openseat_types::api::rebuilds::RebuildSpaceState,
+        Option<&str>,
+    )],
+) -> openseat_types::api::rebuilds::Rebuild {
+    use openseat_types::api::rebuilds::{Rebuild, RebuildSpace};
+    Rebuild {
+        id: "0193a5b0-0000-7000-8000-0000000000a1".parse().unwrap(),
+        state,
+        requested_by: Some("admin".into()),
+        to_backend: None,
+        allow_weaker: false,
+        include_owner_integrations: false,
+        spaces: spaces
+            .iter()
+            .map(|(name, state, reason)| RebuildSpace {
+                space: name.parse().unwrap(),
+                state: *state,
+                phase: None,
+                deployment_id: None,
+                reason: reason.map(str::to_owned),
+            })
+            .collect(),
+        created_at: ts(),
+        updated_at: ts(),
+    }
+}
+
+#[test]
+fn admin_rebuild_follows_the_rebuild_and_exits_1_when_a_space_failed() {
+    use openseat_types::api::rebuilds::{RebuildRequest, RebuildSpaceState as S, RebuildState};
+    let started = rebuild_of(
+        RebuildState::Running,
+        &[
+            (
+                "owned",
+                S::Skipped,
+                Some("an integration is attached as `owner`"),
+            ),
+            ("a", S::Deploying, None),
+            ("b", S::Waiting, None),
+        ],
+    );
+    let finished = rebuild_of(
+        RebuildState::Finished,
+        &[
+            (
+                "owned",
+                S::Skipped,
+                Some("an integration is attached as `owner`"),
+            ),
+            ("a", S::Succeeded, None),
+            ("b", S::Failed, Some("the new version did not start")),
+        ],
+    );
+    let path = format!("/api/v1/admin/rebuilds/{}", started.id);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mock = {
+        let (started, finished, path, reads) = (
+            started.clone(),
+            finished.clone(),
+            path.clone(),
+            reads.clone(),
+        );
+        Mock::start(move |r| {
+            if r.is("POST", "/api/v1/admin/rebuilds") {
+                return json(202, &started);
+            }
+            if r.is("GET", &path) {
+                let n = reads.fetch_add(1, Ordering::SeqCst);
+                return json(200, if n == 0 { &started } else { &finished });
+            }
+            if r.is("POST", &format!("{path}/cancel")) {
+                let mut cancelled = finished.clone();
+                cancelled.state = RebuildState::Cancelled;
+                return json(200, &cancelled);
+            }
+            None
+        })
+    };
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["admin", "rebuild", "owned", "a", "b"]),
+        "",
+    )
+    .expect(1);
+    let sent: RebuildRequest = mock.calls("POST", "/api/v1/admin/rebuilds")[0].json();
+    assert_eq!(
+        sent,
+        RebuildRequest {
+            spaces: vec![
+                "owned".parse().unwrap(),
+                "a".parse().unwrap(),
+                "b".parse().unwrap()
+            ],
+            ..RebuildRequest::default()
+        }
+    );
+    for expected in [
+        "skipped owned: an integration is attached as `owner`",
+        "a: succeeded",
+        "b: failed: the new version did not start",
+    ] {
+        assert!(ran.stdout.contains(expected), "{expected}: {ran:#?}");
+    }
+    assert!(
+        ran.stderr.contains("1 succeeded, 1 failed, 1 skipped"),
+        "{ran:#?}"
+    );
+
+    // `--all` and naming spaces exclude each other.
+    run(
+        home.signed_in(&mock)
+            .args(["admin", "rebuild", "a", "--all"]),
+        "",
+    )
+    .expect(2);
+
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["admin", "rebuilds", &started.id.to_string(), "--cancel"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("cancelled"), "{ran:#?}");
+    assert_eq!(mock.calls("POST", &format!("{path}/cancel")).len(), 1);
+}
