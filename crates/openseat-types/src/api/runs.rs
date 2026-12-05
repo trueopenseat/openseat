@@ -394,6 +394,9 @@ mod tests {
 
     #[test]
     fn a_run_has_the_shape_of_the_specification() {
+        crate::api::testing::refuses_unknown::<OutputsQuery>(
+            json!({"variant": "apac", "limit": 5}),
+        );
         let id = RunId::new();
         let run = Run {
             id,

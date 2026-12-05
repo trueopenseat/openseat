@@ -1463,7 +1463,7 @@ unknown, though the Hub keeps its outputs for seven days.
 
 ## Problems without a code
 
-### A variant's address answers `404`
+### A variant's address is not found
 
 `<address>/.openseat/variants/<name>/` answers `404` when:
 

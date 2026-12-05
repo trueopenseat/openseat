@@ -244,11 +244,50 @@ pub fn render_error(body: &ErrorBody) -> String {
 }
 
 /// Text from the server with control characters removed, so that a log line
-/// cannot move the cursor or recolour the terminal.
+/// cannot move the cursor or recolour the terminal; and with the invisible
+/// format characters removed too, so that a name cannot reorder what is
+/// shown around it (bidirectional overrides and isolates) or hide that it
+/// differs from another (zero-width characters).
 pub fn clean(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
+        .map(|c| {
+            if (c.is_control() && c != '\t') || is_format(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
+}
+
+/// The format characters of Unicode (category Cf) and the line and
+/// paragraph separators: none is meant to be seen, and some change how
+/// the text around them is shown.
+fn is_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 /// Prints rows under headers, in columns as wide as their widest cell.
@@ -318,6 +357,45 @@ pub fn confirm(question: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invisible_format_characters_are_removed_like_control_characters() {
+        for c in [
+            '\u{202A}',
+            '\u{202B}',
+            '\u{202C}',
+            '\u{202D}',
+            '\u{202E}',
+            '\u{2066}',
+            '\u{2067}',
+            '\u{2068}',
+            '\u{2069}',
+            '\u{200B}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{200E}',
+            '\u{200F}',
+            '\u{FEFF}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2060}',
+            '\u{00AD}',
+            '\u{061C}',
+            '\u{E0041}',
+            '\u{1B}',
+            '\u{7}',
+            '\u{9B}',
+        ] {
+            let text = format!("apac{c}emea");
+            assert_eq!(clean(&text), "apac emea", "U+{:04X}", u32::from(c));
+        }
+        // Text that is meant to be seen is kept, tabs and accents included.
+        for text in ["sales-report", "Zürich\tÅland", "東京", "a b"] {
+            assert_eq!(clean(text), text);
+        }
+        // And in a table.
+        assert_eq!(clean("\u{202E}gpj.exe"), " gpj.exe");
+    }
 
     #[test]
     fn exit_codes_follow_the_specification() {

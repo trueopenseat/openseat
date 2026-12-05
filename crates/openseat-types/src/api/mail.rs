@@ -33,8 +33,10 @@ pub fn mail_path(space: &SpaceName) -> String {
 
 /// The query of [`GET`] and [`PUT`] (stage 3d): the variant whose own
 /// settings are meant; absent, the space's. A name the settings do not
-/// have is `404` `variants.unknown`.
+/// have is `404` `variants.unknown`; an empty one, and any other field,
+/// `400` `request.invalid`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MailQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
@@ -183,6 +185,8 @@ mod tests {
             },
             json!({"accepted": false, "error": "connection refused"}),
         );
+        // A misspelt query is refused, not read as the space's own.
+        refuses_unknown::<MailQuery>(json!({"variant": "apac"}));
         assert_eq!(variant_if_match("apac", 1), "apac:1");
         for (value, read) in [
             ("apac:1", Some(("apac", 1))),

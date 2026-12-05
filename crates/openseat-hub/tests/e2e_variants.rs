@@ -473,6 +473,64 @@ fn a_variant_is_served_at_its_address_and_the_access_check_comes_first() {
 fn in_host_mode_a_variant_is_served_below_the_spaces_path_and_refused_alike() {
     let site = Site::start(true);
     a_variant_is_served_after_the_access_check(&site);
+
+    // The browser's sign-in, without a browser: a page of the variant
+    // sends to the Hub, whose form is posted to the content host's root,
+    // which sends back to the variant's address with the session.
+    let hub = &site.hub;
+    let content = format!("{CONTENT_HOST}:{}", hub.port);
+    let address = format!("/s/{SPACE}/.openseat/variants/apac/");
+    let first = http(
+        hub.port,
+        "GET",
+        &content,
+        &address,
+        &[("Accept", "text/html")],
+        None,
+    );
+    assert_eq!(first.status, 302, "{}", first.text());
+    let to_hub = first.header("location").unwrap().to_owned();
+    let authorize = to_hub.strip_prefix(&hub.hub_origin()).unwrap().to_owned();
+    let signed_in = hub.browser_sign_in("admin", ADMIN_PASSWORD);
+    let answer = http(
+        hub.port,
+        "GET",
+        &hub.hub_host(),
+        &authorize,
+        &[("Accept", "text/html"), ("Cookie", &signed_in.header())],
+        None,
+    );
+    assert_eq!(answer.status, 200, "{}", answer.text());
+    let form = common::posted_form(&answer.text()).expect("the Hub's form");
+    assert_eq!(form.action, format!("http://{content}/.openseat/callback"));
+    let body = format!("code={}&state={}", form.code, form.state);
+    let back = http(
+        hub.port,
+        "POST",
+        &content,
+        "/.openseat/callback",
+        &[
+            ("Accept", "text/html"),
+            ("Origin", &hub.hub_origin()),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ],
+        Some(body.as_bytes()),
+    );
+    assert_eq!(back.status, 303, "{}", back.text());
+    assert_eq!(back.header("location"), Some(address.as_str()));
+    let mut jar = common::Jar::default();
+    jar.take(&back);
+    assert!(jar.has("openseat_content"), "{:?}", back.headers);
+    let page = http(
+        hub.port,
+        "GET",
+        &content,
+        &address,
+        &[("Accept", "text/html"), ("Cookie", &jar.header())],
+        None,
+    );
+    assert_eq!(page.status, 200, "{}", page.text());
+    assert!(page.text().contains("region=APAC"), "{}", page.text());
 }
 
 #[test]
@@ -636,4 +694,37 @@ fn a_variants_schedule_and_mail_ask_what_the_defaults_ask() {
     assert_eq!(reply.status, 200, "{}", reply.text());
     assert!(reply.json().get("own").is_none(), "{}", reply.text());
     assert_eq!(reply.json()["revision"], 0, "{}", reply.text());
+
+    // An empty or misspelt variant never acts on the space's own: it is
+    // refused, and the default's settings and schedule stay as they were.
+    let base = format!("/api/v1/spaces/{SPACE}");
+    let own_mail = site.api("GET", &format!("{base}/mail"), None).json();
+    let own_schedule = site.api("GET", &format!("{base}/schedule"), None).json();
+    for (method, path, json) in [
+        ("GET", format!("{base}/schedule?variant="), None),
+        ("POST", format!("{base}/schedule/pause?variant="), None),
+        ("POST", format!("{base}/schedule/resume?variant="), None),
+        ("GET", format!("{base}/mail?variant="), None),
+        ("PUT", format!("{base}/mail?variant="), Some(body)),
+        ("GET", format!("{base}/schedule?varient=apac"), None),
+        ("POST", format!("{base}/schedule/pause?varient=apac"), None),
+        ("GET", format!("{base}/mail?varient=apac"), None),
+        ("PUT", format!("{base}/mail?varient=apac"), Some(body)),
+        ("GET", format!("{base}/outputs?varient=apac"), None),
+    ] {
+        let reply = site.api(method, &path, json);
+        assert_eq!(reply.status, 400, "{method} {path}: {}", reply.text());
+        assert_eq!(
+            reply.json()["code"],
+            "request.invalid",
+            "{method} {path}: {}",
+            reply.text()
+        );
+    }
+    let reply = site.api("GET", &format!("{base}/mail"), None);
+    assert_eq!(reply.json(), own_mail);
+    // The space has no schedule of its own, and still has none.
+    let reply = site.api("GET", &format!("{base}/schedule"), None);
+    assert_eq!(reply.json()["code"], own_schedule["code"]);
+    assert_eq!(reply.json()["schedule"], own_schedule["schedule"]);
 }

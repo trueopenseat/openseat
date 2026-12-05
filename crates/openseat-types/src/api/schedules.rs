@@ -32,8 +32,10 @@ pub const RESUME: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/schedu
 /// The query of the schedule's routes (stage 3d): the variant whose
 /// schedule is meant, `404` `variants.unknown` for a name the settings do
 /// not have. A variant's schedule is in the project file only, so [`PUT`]
-/// and [`DELETE`] refuse it with `400` `request.invalid`.
+/// and [`DELETE`] refuse it with `400` `request.invalid`, as every route
+/// refuses an empty `variant` and any other field.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScheduleQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
@@ -128,6 +130,7 @@ mod tests {
 
     #[test]
     fn a_schedule_has_the_shape_of_the_specification() {
+        refuses_unknown::<ScheduleQuery>(json!({"variant": "apac"}));
         let run = RunId::new();
         round_trip(
             &Schedule {

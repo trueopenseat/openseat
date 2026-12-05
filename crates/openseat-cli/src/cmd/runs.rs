@@ -38,7 +38,7 @@ pub struct RunArgs {
     params: Vec<String>,
     /// Render one of the space's variants, with the values its
     /// `[variants.<name>]` gives; `openseat variants` lists them.
-    #[arg(long, value_name = "NAME", conflicts_with = "params")]
+    #[arg(long, value_name = "NAME", conflicts_with = "params", value_parser = super::variants::parse_variant)]
     variant: Option<String>,
 }
 
@@ -111,7 +111,7 @@ pub enum RunsCommand {
         #[arg(value_name = "SPACE")]
         space: Option<String>,
         /// Only the outputs of this variant.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", value_parser = super::variants::parse_variant)]
         variant: Option<String>,
     },
 }
@@ -280,6 +280,10 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> Result<()> {
     // parameters, so an earlier Hub still takes it.
     let run: Run = match (params, args.variant) {
         (_, Some(variant)) => {
+            // An older Hub would ignore `variant` and render, publish and
+            // mail the default: ask first whether it knows variants. The
+            // answer is checked as well, in case it does not.
+            super::variants::hub_knows_variants(&client, &name)?;
             let answer: Json = client.call(
                 Method::Post,
                 &runs_path(&name),

@@ -207,7 +207,8 @@ async fn a_name_that_is_no_variant_is_not_found_and_never_looked_up() {
         )
         .await;
         let reply = parse_reply(&raw);
-        assert_eq!(reply.status, 404, "{target}");
+        // A dot segment is refused before anything else (`400`).
+        assert!(matches!(reply.status, 400 | 404), "{target}");
         assert!(!reply.text().contains("APAC"), "{target}");
         assert!(!reply.text().contains("DEFAULT"), "{target}");
     }
@@ -242,6 +243,7 @@ async fn a_path_inside_a_variant_cannot_leave_its_output() {
         "/.openseat/variants/apac/..%2fsecret.txt",
         "/.openseat/variants/apac/site_libs%2fapp.js",
         "/.openseat/variants/apac/%00",
+        "/.openseat/variants/apac/%252e%252e/secret.txt",
     ] {
         let raw = send_raw(
             site.hub.addr,
@@ -261,7 +263,6 @@ async fn a_path_inside_a_variant_cannot_leave_its_output() {
         "/.openseat/variants/apac//secret.txt",
         "/.openseat/variants/apac/secret.txt",
         "/.openseat/variants/apac/o1/index.html",
-        "/.openseat/variants/apac/%252e%252e/secret.txt",
     ] {
         let reply = site.get(target).await;
         assert_eq!(reply.status, 404, "{target}");
@@ -303,7 +304,6 @@ async fn access_is_checked_first_with_the_rules_of_the_space() {
         "/.openseat/variants/emea/",
         "/.openseat/variants/amer/",
         "/.openseat/variants/NOT-A-NAME/",
-        "/.openseat/variants/apac/../x",
     ] {
         let reply = get(REPORT, target)
             .cookie(&cookie)
@@ -314,6 +314,14 @@ async fn access_is_checked_first_with_the_rules_of_the_space() {
         assert!(reply.header("location").is_none(), "{target}");
         assert!(!reply.text().contains("APAC"), "{target}");
     }
+    // A dot segment is refused before the access check, for everyone
+    // alike, and says nothing about the space.
+    let dotted = get(REPORT, "/.openseat/variants/apac/../x")
+        .cookie(&cookie)
+        .send(site.hub.addr)
+        .await;
+    assert_eq!(dotted.status, 400);
+    assert_eq!(dotted.json()["code"], "request.invalid");
     // Nobody at all: a program is asked for a token, a browser is sent to
     // sign in, and comes back to the variant's address.
     for target in ["/.openseat/variants/apac/", "/.openseat/variants/amer/"] {
@@ -529,4 +537,68 @@ async fn in_host_mode_a_variant_is_under_each_address_after_the_access_check() {
         .send(site.hub.addr)
         .await;
     assert_eq!(root.status, 404);
+}
+
+/// No spelling of `/.openseat/` reaches an instance (L1 of the review): a
+/// dot segment or a backslash, plain or encoded, is refused with `400`
+/// before anything reads the path; a first segment that a lenient reader
+/// would take for `.openseat` is the Hub's.
+#[tokio::test]
+async fn no_spelling_of_the_reserved_path_reaches_an_instance() {
+    let (hub, upstream) = hub().await;
+    let space = hub.resolver.add("sales");
+    let (_, session) = hub.access.signed_in("alice", space);
+    let status = |raw: &[u8]| {
+        let text = String::from_utf8_lossy(raw);
+        text.split(' ').nth(1).unwrap_or("").to_owned()
+    };
+    let send = |target: &str| {
+        let request = format!(
+            "GET {target} HTTP/1.1\r\nHost: sales.apps.example.com\r\n\
+             Cookie: {CONTENT}={session}\r\nConnection: close\r\n\r\n"
+        );
+        let addr = hub.addr;
+        async move { send_raw(addr, request.as_bytes()).await }
+    };
+    for target in [
+        "/x/../.openseat/variants/x/",
+        "/./.openseat/variants/x/",
+        "/%2e/.openseat/x",
+        "/x/%2E%2E/.openseat/x",
+        "/x/..;/.openseat/x",
+        "/x/%252e%252e/.openseat/x",
+        "/.openseat\\variants\\x",
+        "/x%5c..%5c.openseat/x",
+        "/x/../report",
+    ] {
+        let raw = send(target).await;
+        assert_eq!(
+            status(&raw),
+            "400",
+            "{target}: {}",
+            String::from_utf8_lossy(&raw)
+        );
+    }
+    for target in [
+        "/.openseat;x/variants/x/",
+        "/%252eopenseat/variants/x/",
+        "/.openseat%00/x",
+        "/%2eopenseat%2500/x",
+        "/%c0%aeopenseat/x",
+        "/%e0%80%aeopenseat/x",
+        "/.OpenSeat/variants/x/",
+    ] {
+        let raw = send(target).await;
+        let code = status(&raw);
+        assert!(
+            code == "404" || code == "400",
+            "{target}: {}",
+            String::from_utf8_lossy(&raw)
+        );
+    }
+    assert!(upstream.seen().is_empty(), "{:?}", upstream.seen());
+    // A plain path still reaches the instance.
+    let raw = send("/report").await;
+    assert_eq!(status(&raw), "200", "{}", String::from_utf8_lossy(&raw));
+    assert_eq!(upstream.seen().len(), 1);
 }

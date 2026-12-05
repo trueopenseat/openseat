@@ -1647,7 +1647,8 @@ Departures from the design, where it was silent or simpler was safer:
   lookup; so is an unknown variant, a removed one, and every name on a
   service.
 - Nothing under `/.openseat/` reaches an application, also when the
-  first segment is written with escapes such as `/%2Eopenseat/`.
+  first segment is written with escapes such as `/%2Eopenseat/` (other
+  spellings: see the changes after the review of 3d.2-C).
 - `OutputLocator::current` answers `NoSuchVariant` for a name the space
   does not have, apart from `NoOutput` (M2 of the review); on a variant
   path every answer but an output is `404` after the access check.
@@ -1655,7 +1656,7 @@ Departures from the design, where it was silent or simpler was safer:
   variant with its complete values, schedule, address and what it
   shows. `openseat variants [SPACE] [--values]` prints it.
 - `openseat run --variant <NAME>`. Against a Hub older than variants the
-  command fails and names the run that Hub started.
+  command fails (since the review of 3d.2-C, before asking for a run).
 - `GET .../outputs` has `variant` in each output and takes `?variant=`
   (`""` for the default); `current` says what the default or its variant
   serves. Outputs of a variant not in the settings are not shown (L2,
@@ -1687,6 +1688,45 @@ Departures from the design, where it was silent or simpler was safer:
   `crates/openseat-hub/tests/e2e_variants.rs`, the owner's approval in
   `crates/openseat-hub/tests/integrations.rs`, and the CLI in
   `crates/openseat-cli/tests/cli.rs`.
+
+### Stage 3d, piece 3d.2-C: changed after its review
+
+- `openseat run --variant` first asks whether the Hub knows variants. An
+  older Hub is never asked for a run, so it never starts, publishes and
+  mails a run of the default instead (M1). A run a Hub still answers
+  with as the default's fails the command and is named, as before.
+- `docs/reports.md` states the disk a space's outputs may use: the output
+  served and the one before it, outputs kept for ten minutes after they
+  leave service, outputs stored but not published until the next
+  pruning, and the outputs of at most 32 removed variants for seven
+  days, which are not listed (M2).
+- Tests: the hostile values of the verification plan, given as a
+  variant's values, reach an R Markdown document, a Quarto document with
+  knitr and one with Jupyter as those exact strings and run nothing
+  (M3). They run where Quarto, pandoc and R are, as the other tests of
+  parameters through documents.
+- In every content mode, a path with a dot segment (`.` or `..`, also
+  percent-encoded once or twice, also before a `;`) or a backslash (also
+  `%5C`) is refused with `400` before anything else, as `host` mode
+  already did. A first segment that means `.openseat` once decoded once
+  or twice, cut at `;` or at a NUL, or with an overlong UTF-8 form
+  undone, is reserved like `/.openseat/` itself: none of these reaches an
+  application (L1). An application behind a space that read `..` in its
+  own paths no longer gets such requests.
+- `?variant=` with an empty value on the schedule and mail routes is
+  `400 request.invalid`, not the default's; so is a misspelt field such
+  as `?varient=` on the schedule, mail and outputs routes (L2). The CLI
+  refuses a `--variant` that cannot be a variant's name before sending
+  anything, for `run`, `runs outputs`, `schedule` and `mail`.
+- The test of a variant added by a collaborator drives real deployments,
+  the collaborator's and then the owner's with `keep_settings` (L4).
+- `docs/reports.md`: the example of a variant's mail also names its
+  failure mail, and says why (L5).
+- The CLI replaces invisible format characters (bidirectional controls,
+  zero-width characters, the byte order mark and the like) in what it
+  prints from the Hub, as it did control characters (L6).
+- `docs/troubleshooting.md`: the entry on a variant's address that is not
+  found no longer has a heading the guide's test takes for an error code.
 
 ### Stage 3c, piece 3c.2-A: `openseat-pam`, the host-account check
 

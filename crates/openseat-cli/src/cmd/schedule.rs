@@ -43,7 +43,12 @@ pub struct ScheduleArgs {
     resume: bool,
     /// A variant's own schedule: shown, paused or resumed. It is set in
     /// `[variants.<name>]` of openseat.toml only.
-    #[arg(long, value_name = "NAME", conflicts_with_all = ["fields", "clear"])]
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["fields", "clear"],
+        value_parser = super::variants::parse_variant
+    )]
     variant: Option<String>,
 }
 

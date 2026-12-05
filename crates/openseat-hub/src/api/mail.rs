@@ -24,9 +24,12 @@ pub async fn get(
     Query(query): Query<MailQuery>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
-    let Some(variant) = query.variant.filter(|v| !v.is_empty()) else {
+    let Some(variant) = query.variant else {
         return Ok(ok(&app.deployer.mail_settings(granted.space.id).await?));
     };
+    if variant.is_empty() {
+        return Err(super::schedules::empty_variant());
+    }
     let shown = app
         .deployer
         .variant_mail_settings(granted.space.id, &variant)
@@ -91,6 +94,9 @@ pub async fn put(
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
     super::spaces::refuse_without_type(&granted.space)?;
+    if query.variant.as_deref() == Some("") {
+        return Err(super::schedules::empty_variant());
+    }
     let variant = query.variant.unwrap_or_default();
     let revision = revision_for(&headers, &variant)?;
     let shown = app

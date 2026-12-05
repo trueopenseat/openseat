@@ -189,9 +189,12 @@ where it stopped. Ctrl-C stops the following, not the run.
 A request is refused with `run.already_active` or `run.queue_full`
 according to the space's `[job] concurrency`, which applies to each
 variant on its own. A name the space's settings do not have is refused
-with `variants.unknown`. Against a Hub older than variants, which would
-render the default instead, the command fails and names the run it
-started.
+with `variants.unknown`. A name that cannot be a variant's is refused
+before anything is sent. With `--variant` the command first asks whether
+the Hub knows variants: a Hub older than variants would render, publish
+and mail the default instead, so against one the command fails and asks
+for no run. Should a Hub still answer with a run of the default, the
+command fails and names that run.
 
 ### `openseat variants`
 

@@ -3104,6 +3104,9 @@ fn run_with_a_variant_sends_its_name_alone() {
     let mut answer = queued_run();
     answer["variant"] = serde_json::json!("apac");
     let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces/nightly/variants") {
+            return Some(Reply::Json(200, serde_json::json!([])));
+        }
         r.is("POST", "/api/v1/spaces/nightly/runs")
             .then(|| Some(Reply::Json(202, answer.clone())))
             .flatten()
@@ -3133,15 +3136,69 @@ fn run_with_a_variant_sends_its_name_alone() {
     .expect(2);
     assert!(ran.stderr.contains("--variant"), "{ran:#?}");
     assert_eq!(mock.calls("POST", "/api/v1/spaces/nightly/runs").len(), 1);
+
+    // A name that cannot be a variant's, or none, is refused before
+    // anything is sent: an empty one would mean the default to the Hub.
+    for name in ["", "APAC", "a--b", "apac-", "1a", "a/b"] {
+        for args in [
+            &["run", "nightly", "--variant", name][..],
+            &["runs", "outputs", "nightly", "--variant", name][..],
+            &["schedule", "-s", "nightly", "--variant", name][..],
+            &["mail", "nightly", "--variant", name][..],
+        ] {
+            let ran = run(home.signed_in(&mock).args(args), "");
+            assert_eq!(ran.code, 2, "{args:?}: {ran:#?}");
+            assert!(
+                ran.stderr.contains("not a variant name"),
+                "{args:?}: {ran:#?}"
+            );
+        }
+    }
+    assert_eq!(mock.calls("POST", "/api/v1/spaces/nightly/runs").len(), 1);
+    assert_eq!(
+        mock.calls("GET", "/api/v1/spaces/nightly/variants").len(),
+        1
+    );
 }
 
-/// A Hub older than variants starts a run of the default; the command
-/// fails and names that run.
+/// A Hub older than variants would render, publish and mail the default:
+/// the command asks first whether it knows variants, and sends nothing
+/// when it does not.
+#[test]
+fn a_run_of_a_variant_is_never_asked_of_a_hub_older_than_variants() {
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces/nightly/variants") {
+            let body = ErrorBody::from(Error::new(
+                ErrorCode::RequestNotFound,
+                "The Hub has nothing at this address.",
+            ));
+            return Some(Reply::Json(404, serde_json::to_value(body).unwrap()));
+        }
+        r.is("POST", "/api/v1/spaces/nightly/runs")
+            .then(|| Some(Reply::Json(202, queued_run())))
+            .flatten()
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["run", "nightly", "--variant", "apac", "--wait"]),
+        "",
+    );
+    assert_ne!(ran.code, 0, "{ran:#?}");
+    assert!(ran.stderr.contains("does not know variants"), "{ran:#?}");
+    assert!(mock.calls("POST", "/api/v1/spaces/nightly/runs").is_empty());
+}
+
+/// A Hub that lists variants but started a run of the default anyway:
+/// the second check, of the answer, fails the command and names the run.
 #[test]
 fn a_variant_a_hub_did_not_take_fails_the_command_and_names_the_run() {
     let older = queued_run();
     let id = older["id"].as_str().unwrap().to_owned();
     let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces/nightly/variants") {
+            return Some(Reply::Json(200, serde_json::json!([])));
+        }
         r.is("POST", "/api/v1/spaces/nightly/runs")
             .then(|| Some(Reply::Json(202, older.clone())))
             .flatten()
