@@ -308,6 +308,10 @@ written to a file that the Hub reads when it is back. The limit is the
 run: a change of `run_timeout` applies to the next run, and the Hub keeps
 using the started run's own limit, also after a restart.
 
+A run is recorded as `running` just before the Hub starts its unit. If the
+Hub stops in that moment, no unit is started, and the run ends as `lost`
+when the Hub is back.
+
 After a restart of the host there are no units and no results. A run that
 was going then ends as `lost` when the Hub is back, and its working copy
 and unfinished output are removed. The helper can do that because it wrote

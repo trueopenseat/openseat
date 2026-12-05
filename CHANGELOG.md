@@ -4425,3 +4425,47 @@ new recording.
 - Changed tests: `statuses_are_mapped_as_libpod_documents_them` accepts
   `LeftOver` for an undocumented status of create, where the fake server
   answers the delete that follows the same way.
+
+### A run's time limit across a stop of the Hub: the flaky end-to-end test
+
+The test `a_run_longer_than_its_time_limit_is_ended_also_when_the_hub_is_stopped_during_it`
+failed now and then on hosted CI, on the `process` and the `systemd`
+backends: the run was never recorded `timed_out`.
+
+- Cause: the scheduler records a run as `running` before the backend is
+  asked to start it. The test stopped the Hub as soon as the API said
+  `running`. When the Hub stopped in that moment, no process or unit was
+  ever started, and the next Hub, finding neither a unit nor a result,
+  recorded the run `lost`, not `timed_out`. The run's time limit played no
+  part.
+- The test now waits until the run's log has the script's own line before
+  it stops the Hub. Its waits for a run's state fail at once, with the run,
+  when the run ends in another state.
+- A run that a Hub took up at its start and found gone has a message that
+  names both causes: the Hub stopped before the run's unit was started, or
+  the host restarted. `docs/jobs.md` and `run.lost` in
+  `docs/troubleshooting.md` say so.
+- New test of the deployer: `a_run_whose_start_a_stopped_hub_cut_off_is_recorded_as_lost`.
+- After this change, the test still failed once in 110 runs on the
+  `process` backend: the run had written its line, and the next Hub still
+  recorded it `lost`. That cause is not decided. For the next failure the
+  test prints what the run left before the Hub starts again (the
+  backend's record of the process, any result, and whether the process
+  is still there), and the Hub logs a warning when a run it took up at
+  its start is gone and left no result.
+- The `process` backend: when the next Hub ends a run at its time limit,
+  that end is the answer even if the record of it cannot be written, and
+  the record is written even when the killed process is slow to go.
+  Before, a later look found the process gone and no result, and the run
+  was recorded `lost`. New test:
+  `a_run_ended_at_its_time_limit_is_timed_out_also_when_its_result_cannot_be_written`.
+- On the `systemd` backend, a run that exited 1 was once recorded `lost`
+  on hosted CI (`a_failed_run_is_tried_once_more_and_a_timed_out_run_is_not`).
+  The cause is not decided; the run's message, which names the path that
+  ended it, was not printed. Now: that test and the others that wait for
+  a run's end print the run and the Hub's log when the end differs; the
+  Hub logs a warning with the message whenever it records a run `lost`;
+  the helper logs what systemd said of a run's unit (state, exit status,
+  signal, memory kill) whenever it answers that the run is lost or was
+  not set up; and the host jobs print every helper record that has a
+  message, not only the last 200 lines of the log.
