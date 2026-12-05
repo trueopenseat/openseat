@@ -131,6 +131,23 @@ jobs:
         if: failure()
         run: sh -c 'tail -n 200 target/host-tests/run-*/*.log target/host-tests/boot.log' || true
 
+  # Research for stage 4, Step 0, not a test of the Hub: what rootless
+  # Podman under a system user of its own gives on a normally booted
+  # Ubuntu 24.04. It never fails the workflow. Its results are the lines
+  # of the job's log that begin with `S0R|`.
+  podman-step0:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Podman experiments
+        run: sudo tests/research/podman-step0.sh
+
   # The client archive on each platform of the specification's P4: built,
   # run once, its unit tests run, and packed with its checksum.
   client:
