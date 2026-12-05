@@ -188,7 +188,8 @@ impl SystemdBackend {
     }
 
     /// Chooses package versions for a package file in a resolution unit
-    /// of the helper (protocol version 3, stage 3b).
+    /// of the helper (protocol version 3, stage 3b). An operation keeps
+    /// the protocol version that added it (C99).
     pub async fn resolve(
         &self,
         request: &crate::env::ResolveRequest,
@@ -617,6 +618,39 @@ impl Backend for SystemdBackend {
         }
     }
 
+    /// Through the helper (protocol 4, C78): whether `spaces/<id>/data`
+    /// has no entry. Refused while a unit of the space runs.
+    async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {
+        self.client
+            .space_data_empty(space)
+            .await
+            .map_err(|e| move_error("space_data_empty", e))
+    }
+
+    /// Through the helper: the space's data becomes the neutral form
+    /// `moving/<id>`, the Hub's user's.
+    async fn hand_over_space(&self, space: SpaceId) -> Result<()> {
+        let path = self
+            .client
+            .move_space(Operation::HandOverSpace { space_id: space })
+            .await
+            .map_err(|e| move_error("hand_over_space", e))?;
+        self.expect_path("hand_over_space", &path, &self.layout.moving(space))
+    }
+
+    /// Through the helper: the neutral form becomes the space's data
+    /// directory, the space's user's.
+    async fn take_space(&self, space: SpaceId) -> Result<PathBuf> {
+        let path = self
+            .client
+            .move_space(Operation::TakeSpace { space_id: space })
+            .await
+            .map_err(|e| move_error("take_space", e))?;
+        let data = self.layout.space_data(space);
+        self.expect_path("take_space", &path, &data)?;
+        Ok(data)
+    }
+
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
         let run = RunRef {
             run_id: spec.run_id,
@@ -1043,6 +1077,28 @@ impl SystemdBackend {
         Ok(meta.uid())
     }
 
+    /// The helper answered with the path the layout names, or the two
+    /// disagree about the data directory.
+    fn expect_path(
+        &self,
+        operation: &str,
+        path: &std::path::Path,
+        expected: &std::path::Path,
+    ) -> Result<()> {
+        if path == expected {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorCode::InstanceLost,
+            format!(
+                "openseat-helper answered `{operation}` with `{}`, not `{}`; the Hub and the \
+                 helper disagree about the data directory",
+                path.display(),
+                expected.display()
+            ),
+        ))
+    }
+
     fn cached_owners(
         &self,
     ) -> std::sync::MutexGuard<'_, std::collections::HashMap<InstanceId, u32>> {
@@ -1071,6 +1127,21 @@ impl SystemdBackend {
         std::fs::symlink_metadata(&dir)
             .is_ok_and(|m| m.is_dir())
             .then_some(dir)
+    }
+}
+
+/// The error of an operation of a move. A helper of an earlier release,
+/// which does not speak protocol 4, makes the kind one that does not move
+/// spaces, with what the operator changes: the Hub then refuses a move to
+/// or from this backend as it does for any kind that does not move.
+fn move_error(operation: &str, error: HelperError) -> Error {
+    if error.is_unsupported_version() {
+        crate::error::unsupported_here(format!(
+            "this backend cannot `{operation}`: openseat-helper is of an earlier release that \
+             does not move spaces ({error}). Upgrade openseat-helper to the Hub's release"
+        ))
+    } else {
+        error.into()
     }
 }
 
@@ -1192,10 +1263,20 @@ mod tests {
                     },
                     None => not_found,
                 },
-                Operation::PrepareSpace { space_id } => Outcome::Ok {
+                Operation::PrepareSpace { space_id } | Operation::TakeSpace { space_id } => {
+                    Outcome::Ok {
+                        reply: Reply::Path {
+                            path: data.space_data(*space_id),
+                        },
+                    }
+                }
+                Operation::HandOverSpace { space_id } => Outcome::Ok {
                     reply: Reply::Path {
-                        path: data.space_data(*space_id),
+                        path: data.moving(*space_id),
                     },
+                },
+                Operation::SpaceDataEmpty { .. } => Outcome::Ok {
+                    reply: Reply::Empty { empty: true },
                 },
                 Operation::Probe {} => Outcome::Ok {
                     reply: Reply::Probes {
@@ -1575,19 +1656,138 @@ mod tests {
         assert_eq!(caps.capacity, Capacity::Host);
         assert!(!caps.testing_only);
         assert!(crate::kinds::check_declarations(&caps).is_ok());
-        assert_eq!(Backend::kind_version(&backend), "helper protocol 3");
+        assert_eq!(Backend::kind_version(&backend), "helper protocol 4");
     }
 
     #[tokio::test]
-    async fn the_systemd_kind_moves_no_space() {
+    async fn the_systemd_kind_moves_a_space_through_the_helper_in_protocol_four() {
+        let f = fixture(UnitState::Exited);
+        let space = SpaceId::new();
+        let moves =
+            crate::conformance::lifecycle::moves_a_space_or_refuses(&f.backend, space).await;
+        assert!(moves, "the systemd kind implements the three operations");
+        let requests = f.helper.requests.lock().unwrap().clone();
+        let moving: Vec<(&str, u32)> = requests
+            .iter()
+            .filter(|r| r.operation.is_move())
+            .map(|r| (r.operation.name(), r.version))
+            .collect();
+        assert_eq!(
+            moving,
+            [
+                ("space_data_empty", 4),
+                ("space_data_empty", 4),
+                ("hand_over_space", 4),
+                ("take_space", 4),
+                ("space_data_empty", 4),
+            ]
+        );
+        // Every other operation still names the version that has it.
+        assert!(
+            requests
+                .iter()
+                .filter(|r| !r.operation.is_move())
+                .all(|r| r.version == 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn with_an_older_helper_the_systemd_kind_moves_no_space_and_says_to_upgrade_it() {
+        let dir = tempfile::Builder::new()
+            .prefix("oss")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        // A helper of protocol 3 cannot read an operation of version 4: it
+        // answers that the message is invalid, in its own version.
+        let helper = FakeHelper::speaking(
+            Arc::new(|request: &Request| {
+                if request.version > 3 {
+                    Outcome::Error {
+                        code: HelperErrorCode::Invalid,
+                        message: "the frame is not a valid message".into(),
+                    }
+                } else {
+                    Outcome::Ok { reply: Reply::Done }
+                }
+            }),
+            3,
+        );
         let backend = SystemdBackend::new(
-            Layout::new("/nonexistent/data", "/nonexistent/run"),
-            HelperClient::new("/nonexistent/helper.sock"),
+            layout,
+            HelperClient::new(&helper.socket),
             BuildSettings::default(),
         );
-        let moves =
-            crate::conformance::lifecycle::moves_a_space_or_refuses(&backend, SpaceId::new()).await;
-        assert!(!moves, "no real kind moves a space before Step 0");
+        let space = SpaceId::new();
+        let moves = crate::conformance::lifecycle::moves_a_space_or_refuses(&backend, space).await;
+        assert!(!moves, "an older helper does not move spaces");
+        let err = Backend::hand_over_space(&backend, space).await.unwrap_err();
+        assert_eq!(
+            crate::error::Error::of(&err),
+            Some(crate::error::Error::Unsupported)
+        );
+        assert!(
+            err.message.contains("Upgrade openseat-helper"),
+            "{}",
+            err.message
+        );
+        // A helper that says so with its own code is read the same way.
+        let says = FakeHelper::start(Arc::new(|_: &Request| Outcome::Error {
+            code: HelperErrorCode::UnsupportedVersion,
+            message: "the helper speaks 1 to 3".into(),
+        }));
+        let backend = SystemdBackend::new(
+            Layout::new(dir.path().join("d2"), dir.path().join("r2")),
+            HelperClient::new(&says.socket),
+            BuildSettings::default(),
+        );
+        let err = Backend::space_data_empty(&backend, space)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::error::Error::of(&err),
+            Some(crate::error::Error::Unsupported)
+        );
+        assert!(err.message.contains("Upgrade openseat-helper"));
+    }
+
+    #[tokio::test]
+    async fn a_move_answered_with_another_path_or_refused_is_an_error_not_a_move() {
+        let dir = tempfile::Builder::new()
+            .prefix("oss")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let helper = FakeHelper::start(Arc::new(|request: &Request| match request.operation {
+            Operation::HandOverSpace { .. } | Operation::TakeSpace { .. } => Outcome::Ok {
+                reply: Reply::Path {
+                    path: "/var/lib/openseat/hub.db".into(),
+                },
+            },
+            _ => Outcome::Error {
+                code: HelperErrorCode::Refused,
+                message: "a unit of this space is running".into(),
+            },
+        }));
+        let backend = SystemdBackend::new(
+            layout,
+            HelperClient::new(&helper.socket),
+            BuildSettings::default(),
+        );
+        let space = SpaceId::new();
+        for err in [
+            Backend::hand_over_space(&backend, space).await.unwrap_err(),
+            Backend::take_space(&backend, space).await.unwrap_err(),
+        ] {
+            assert_eq!(err.code, ErrorCode::InstanceLost);
+            assert!(err.message.contains("disagree"), "{}", err.message);
+        }
+        let err = Backend::space_data_empty(&backend, space)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InstanceLost);
+        assert!(err.message.contains("is running"), "{}", err.message);
+        assert_eq!(crate::error::Error::of(&err), None);
     }
 
     #[tokio::test]

@@ -22,7 +22,9 @@ pub async fn run_all<B: Backend>(backend: &B, harness: &Harness) {
     refuses_a_command_that_cannot_run(backend, harness).await;
     lists_instances_with_their_metadata(backend, harness).await;
     fails_for_an_instance_it_does_not_hold(backend).await;
-    moves_a_space_or_refuses(backend, SpaceId::new()).await;
+    if moves_a_space_or_refuses(backend, SpaceId::new()).await {
+        moves_data_unchanged(backend, harness).await;
+    }
     never_connects_through_a_link(backend, harness).await;
 }
 
@@ -476,6 +478,117 @@ pub async fn moves_a_space_or_refuses<B: Backend>(backend: &B, space: SpaceId) -
     );
     backend.remove_space(space).await.expect("remove_space");
     true
+}
+
+/// The round trip of a move with data in it (C78): what the Hub's user
+/// writes into the neutral form, with modes 0600 and 0755, a link leading
+/// out of the tree, an empty directory and a nested file, is taken as the
+/// space's data, handed over again and found unchanged, every entry the
+/// Hub's user's again and the link's target untouched. For a kind that
+/// moves spaces.
+pub async fn moves_data_unchanged<B: Backend>(backend: &B, harness: &Harness) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let space = SpaceId::new();
+    let data = backend.prepare_space(space).await.expect("prepare_space");
+    backend
+        .hand_over_space(space)
+        .await
+        .expect("hand_over_space of an empty space");
+    let moving = harness.layout().moving(space);
+    assert!(moving.is_dir(), "the neutral form is at `moving/<space>`");
+    let write = |name: &str, content: &[u8], mode: u32| {
+        let path = moving.join(name);
+        std::fs::write(&path, content).expect("the neutral form is the Hub's");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    write("private", b"only the owner reads this", 0o600);
+    write("tool", b"#!/bin/sh\n", 0o755);
+    std::fs::create_dir(moving.join("empty")).unwrap();
+    std::fs::create_dir_all(moving.join("a/b")).unwrap();
+    std::fs::write(moving.join("a/b/deep"), b"deep").unwrap();
+    // A link leading out: given as a link, its target never touched.
+    let outside = std::path::Path::new("/etc/passwd");
+    let outside_before = std::fs::metadata(outside).expect("/etc/passwd");
+    std::os::unix::fs::symlink(outside, moving.join("out")).unwrap();
+    let before = tree_shape(&moving);
+
+    let taken = backend.take_space(space).await.expect("take_space");
+    assert_eq!(taken, data, "the data is taken into the space's directory");
+    assert!(!moving.exists(), "the neutral form is gone once taken");
+    assert!(
+        !backend
+            .space_data_empty(space)
+            .await
+            .expect("space_data_empty"),
+        "the taken data is the space's"
+    );
+    backend
+        .hand_over_space(space)
+        .await
+        .expect("hand_over_space with data");
+    assert_eq!(tree_shape(&moving), before, "the data came back unchanged");
+    let hub = crate::hub_dir::own_uid();
+    for entry in tree_paths(&moving) {
+        let meta = std::fs::symlink_metadata(&entry).unwrap();
+        assert_eq!(meta.uid(), hub, "`{}` is the Hub's again", entry.display());
+    }
+    let outside_after = std::fs::metadata(outside).unwrap();
+    assert_eq!(
+        (
+            outside_after.uid(),
+            outside_after.gid(),
+            outside_after.mode()
+        ),
+        (
+            outside_before.uid(),
+            outside_before.gid(),
+            outside_before.mode()
+        ),
+        "the link's target is untouched"
+    );
+    backend.take_space(space).await.expect("take_space again");
+    backend.remove_space(space).await.expect("remove_space");
+}
+
+/// Every path of a tree, the top first; links are not followed.
+fn tree_paths(top: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = vec![top.to_path_buf()];
+    let meta = std::fs::symlink_metadata(top).unwrap();
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(top).unwrap() {
+            out.extend(tree_paths(&entry.unwrap().path()));
+        }
+    }
+    out
+}
+
+/// What a tree holds, by relative path: mode, and a file's content or a
+/// link's target.
+fn tree_shape(top: &std::path::Path) -> Vec<(std::path::PathBuf, u32, Vec<u8>)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out: Vec<_> = tree_paths(top)
+        .into_iter()
+        .map(|path| {
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let what = if meta.file_type().is_symlink() {
+                std::fs::read_link(&path)
+                    .unwrap()
+                    .into_os_string()
+                    .into_encoded_bytes()
+            } else if meta.is_file() {
+                std::fs::read(&path).unwrap()
+            } else {
+                Vec::new()
+            };
+            (
+                path.strip_prefix(top).unwrap().to_path_buf(),
+                meta.mode(),
+                what,
+            )
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// The content replaces its socket with a link to a socket the test
