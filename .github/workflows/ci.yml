@@ -223,12 +223,18 @@ jobs:
         env:
           OPENSEAT_TEST_UNPRIVILEGED: "1"
         run: cargo test -p openseat-hub --no-default-features --locked --lib --test in_process --test foreign_bundles --test testing_backend
-      # The one crate whose tests need root: the helper's change the owner
-      # of files and plant set-user-id files and links to check that the
-      # helper refuses them, and fail as another user. Last, since what
-      # root writes under target is given back below.
-      - name: Test the helper
-        run: sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" "$(which cargo)" test --locked -p openseat-helper
+      # The tests that need root, last, since what root writes under target
+      # is given back below. The helper's change the owner of files and
+      # plant set-user-id files and links to check that the helper refuses
+      # them, and fail as another user. Of the Hub's, only the unit tests
+      # named `as_root_`, which build no Hub: they give a file to another
+      # user. OPENSEAT_TEST_AS_ROOT makes them fail, not skip, if not root.
+      - name: Test what needs root
+        env:
+          OPENSEAT_TEST_AS_ROOT: "1"
+        run: |
+          sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" "$(which cargo)" test --locked -p openseat-helper
+          sudo --preserve-env=OPENSEAT_TEST_AS_ROOT,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" "$(which cargo)" test --locked -p openseat-hub --lib as_root_
       - name: dex's log
         if: failure()
         run: docker logs dex 2>&1 | tail -n 100 || true
@@ -445,6 +451,7 @@ jobs:
           sudo dpkg --purge openseat-hub
           sudo rm -rf /var/lib/openseat /etc/openseat /var/backups/openseat
           test ! -e /etc/pam.d/openseat
+          test ! -e /run/openseat-helper && test ! -e /run/openseat-pam
       - name: Build the next version of the package
         run: OPENSEAT_RELEASE_VERSION=0.1.1 scripts/build-release.sh --out target/dist-next
       # Install one version, deploy, upgrade to the next while the
@@ -456,6 +463,7 @@ jobs:
           sudo dpkg --purge openseat-hub
           sudo rm -rf /var/lib/openseat /etc/openseat /var/backups/openseat
           test ! -e /etc/pam.d/openseat
+          test ! -e /run/openseat-helper && test ! -e /run/openseat-pam
       # The package of stage 1, built from its own source with its own
       # script, as it would have been released.
       - name: Build the package of stage 1
@@ -470,12 +478,10 @@ jobs:
       # this Hub: sign in, deploy, status, logs, delete. Its Hub runs on the
       # testing backend (`process`), which refuses to start where the
       # directories of the helper's and openseat-pam's sockets are. The
-      # package made them through tmpfiles, and they stay in /run after
-      # it is removed; they go first.
-      - name: Clear the runtime directories the package left
+      # package's postrm removes them; the step before shows they are gone.
+      - name: Clear what the upgrade from stage 1 left
         run: |
-          sudo dpkg --purge openseat-hub || true
-          sudo rm -rf /run/openseat-helper /run/openseat-pam
+          sudo dpkg --purge openseat-hub
           test ! -e /run/openseat-helper && test ! -e /run/openseat-pam
       - name: The client of stage 1 against this Hub
         run: tests/e2e/stage1-client.sh

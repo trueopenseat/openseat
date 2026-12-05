@@ -1,12 +1,13 @@
 #!/bin/bash
 # Run by Quarto after the render, inside the run's sandbox. It plants in
 # the output directory what a published output may not hold. `HOSTILE`
-# chooses what; the default is a link to a file of the host.
+# chooses what; the default is a link to a file of the host, /etc/passwd,
+# or to the file HOSTILE_TARGET names.
 set -u
 out="${OPENSEAT_OUTPUT_DIR:?the run has an output directory}"
 case "${HOSTILE:-link}" in
   link)
-    ln -s /etc/passwd "$out/passwd" ;;
+    ln -s "${HOSTILE_TARGET:-/etc/passwd}" "$out/passwd" ;;
   link-to-space)
     # A link to where another space's data would be.
     ln -s "${HOSTILE_TARGET:-/var/lib/openseat/spaces}" "$out/other-space" ;;
