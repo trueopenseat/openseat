@@ -1,0 +1,1759 @@
+//! The Postgres store (stage 5, piece 5.1-B1): the conformance cases of
+//! its repositories, by name, and what is specific to Postgres: P1 to P5,
+//! the start checks, the retry wrapper, the guards and the schema.
+//!
+//! The server is described by the file that `OPENSEAT_TEST_POSTGRES`
+//! names, as `key = value` lines:
+//!
+//! ```text
+//! host = localhost
+//! port = 5432
+//! admin_user = postgres
+//! admin_password_file = /path/to/a/file
+//! admin_database = postgres
+//! tls = verify-full          # or verify-ca, or disable for a socket
+//! tls_ca_file = /path/to/ca.crt
+//! other_name = 127.0.0.1     # optional: the server under a name its
+//!                            # certificate does not hold
+//! ```
+//!
+//! The administrative role must be a superuser. The tests drop and make
+//! the database `openseat_test` and the roles named `openseat_t_…`; each
+//! case gets a role and a schema of its own there. Without the variable
+//! every test that needs the server says so and passes, unless
+//! `OPENSEAT_REQUIRE_POSTGRES=1`, when it fails.
+
+use openseat_store::conformance::{self, schema::differences};
+use openseat_store::model::{
+    AttemptPolicy, DeviceCode, DeviceCodeId, DeviceCodeState, DevicePoll, DeviceStart,
+    DeviceStartLimit, Environment, EnvironmentKind, EnvironmentState, Group, LOCAL_SOURCE,
+    LoginReservation, LoginReservations, SamlCaps, SamlRequest, ServerRole, Session, Token, User,
+};
+use openseat_store::model::{
+    AuthCode, AuthCodeId, ContentSession, ContentSessionId, Identity, IdentityId,
+};
+use openseat_store::postgres::kinds::{Guard, KINDS};
+use openseat_store::postgres::tx::ADVISORY_LOCK;
+use openseat_store::postgres::{Fault, Password, PgSettings, PgStore, Point, TlsMode, UNIQUE_KEYS};
+use openseat_store::repo::{
+    EnvironmentRepo, EventRepo, GroupRepo, HostAccountRepo, LeaseRepo, ProviderRepo, SamlRepo,
+    SessionRepo, StoreError, TokenRepo, UserRepo,
+};
+use openseat_store::sqlite::SqliteStore;
+use openseat_types::api::tokens::TokenForm;
+use openseat_types::event::Event;
+use openseat_types::id::{EventId, GroupId, SessionId, TokenId, UserId};
+use sqlx::Connection;
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+const NOW: i64 = 1_800_000_000_000;
+const DATABASE: &str = "openseat_test";
+
+// ---------------------------------------------------------------------
+// The server and a schema for each case.
+
+struct Server {
+    host: String,
+    port: u16,
+    admin_user: String,
+    admin_password: String,
+    admin_database: String,
+    tls: TlsMode,
+    ca: Option<PathBuf>,
+    other_name: Option<String>,
+}
+
+fn read_config(path: &std::path::Path) -> Server {
+    let text = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("cannot read the file OPENSEAT_TEST_POSTGRES names: {e}"));
+    let mut values = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .unwrap_or_else(|| panic!("a line of the server's file is not `key = value`"));
+        values.insert(key.trim().to_owned(), value.trim().to_owned());
+    }
+    let get = |key: &str| {
+        values
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| panic!("the server's file has no `{key}`"))
+    };
+    let password_file = get("admin_password_file");
+    let admin_password = std::fs::read_to_string(&password_file)
+        .unwrap_or_else(|e| panic!("cannot read the administrative password's file: {e}"))
+        .trim_end_matches(['\n', '\r'])
+        .to_owned();
+    Server {
+        host: get("host"),
+        port: get("port").parse().expect("a port number"),
+        admin_user: get("admin_user"),
+        admin_password,
+        admin_database: values
+            .get("admin_database")
+            .cloned()
+            .unwrap_or_else(|| "postgres".to_owned()),
+        tls: match values.get("tls").map(String::as_str) {
+            None | Some("verify-full") => TlsMode::VerifyFull,
+            Some("verify-ca") => TlsMode::VerifyCa,
+            Some("disable") => TlsMode::Disable,
+            Some(_) => panic!("`tls` is verify-full, verify-ca or disable"),
+        },
+        ca: values.get("tls_ca_file").map(PathBuf::from),
+        other_name: values.get("other_name").cloned(),
+    }
+}
+
+/// The server, or `None` with the reason printed when there is none and
+/// none is required.
+fn server() -> Option<&'static Server> {
+    static SERVER: OnceLock<Option<Server>> = OnceLock::new();
+    let server = SERVER.get_or_init(|| {
+        std::env::var_os("OPENSEAT_TEST_POSTGRES")
+            .map(|path| read_config(std::path::Path::new(&path)))
+    });
+    if server.is_none() {
+        assert!(
+            std::env::var("OPENSEAT_REQUIRE_POSTGRES").as_deref() != Ok("1"),
+            "OPENSEAT_REQUIRE_POSTGRES=1, and OPENSEAT_TEST_POSTGRES names no server"
+        );
+        eprintln!("skipped: OPENSEAT_TEST_POSTGRES names no Postgres server");
+    }
+    server.as_ref()
+}
+
+fn admin_options(server: &Server, database: &str) -> PgConnectOptions {
+    let mut options = PgConnectOptions::new_without_pgpass()
+        .host(&server.host)
+        .port(server.port)
+        .username(&server.admin_user)
+        .password(&server.admin_password)
+        .database(database)
+        .ssl_mode(match server.tls {
+            TlsMode::VerifyFull => PgSslMode::VerifyFull,
+            TlsMode::VerifyCa => PgSslMode::VerifyCa,
+            TlsMode::Disable => PgSslMode::Disable,
+        });
+    if let Some(ca) = &server.ca {
+        options = options.ssl_root_cert(ca);
+    }
+    options
+}
+
+async fn admin(server: &Server, database: &str) -> PgConnection {
+    PgConnection::connect_with(&admin_options(server, database))
+        .await
+        .expect("the administrative role connects")
+}
+
+/// Drops what an earlier run left, and makes the database, once.
+const DROP_DATABASE: &str = "DROP DATABASE IF EXISTS openseat_test WITH (FORCE)";
+
+const DROP_ROLES: &str = "DO $$ DECLARE r text; BEGIN
+        FOR r IN SELECT rolname FROM pg_roles WHERE rolname LIKE 'openseat\\_t\\_%'
+        LOOP EXECUTE format('DROP ROLE %I', r); END LOOP;
+    END $$";
+
+const CREATE_DATABASE: &str = "CREATE DATABASE openseat_test";
+
+async fn prepared(server: &Server) {
+    static PREPARED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    PREPARED
+        .get_or_init(|| async {
+            let mut conn = admin(server, &server.admin_database).await;
+            sqlx::raw_sql(DROP_DATABASE)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            sqlx::raw_sql(DROP_ROLES).execute(&mut conn).await.unwrap();
+            sqlx::raw_sql(CREATE_DATABASE)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            let _ = conn.close().await;
+        })
+        .await;
+}
+
+/// Makes a role, and a schema that `owner` owns, and gives the role the
+/// search path `path`. Every name is bound, and quoted by the server.
+const MAKE_CASE: &str = "CREATE FUNCTION pg_temp.make_case(role text, password text,
+        schema text, owner text, path text[]) RETURNS void LANGUAGE plpgsql AS $$
+    BEGIN
+        EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L', role, password);
+        EXECUTE format('CREATE SCHEMA %I AUTHORIZATION %I', schema, owner);
+        EXECUTE format('GRANT USAGE, CREATE ON SCHEMA %I TO %I', schema, role);
+        EXECUTE format('ALTER ROLE %I SET search_path = %s', role,
+            (SELECT string_agg(quote_ident(p), ', ') FROM unnest(path) AS p));
+    END $$";
+
+/// A role and a schema of one case.
+struct Case {
+    server: &'static Server,
+    role: String,
+    schema: String,
+    password: String,
+}
+
+/// How a case's role and schema are made.
+#[derive(Default)]
+struct Shape {
+    /// The schema is the administrative role's.
+    owned_by_admin: bool,
+    /// Further schemas on the role's search path.
+    also: Vec<String>,
+}
+
+fn random_hex() -> String {
+    uuid_hex(&EventId::new().to_string())
+}
+
+fn uuid_hex(text: &str) -> String {
+    text.chars().filter(char::is_ascii_hexdigit).collect()
+}
+
+async fn case_shaped(shape: Shape) -> Option<Case> {
+    let server = server()?;
+    prepared(server).await;
+    let id = random_hex();
+    let case = Case {
+        server,
+        role: format!("openseat_t_{id}"),
+        schema: format!("s_{id}"),
+        password: random_hex(),
+    };
+    let mut conn = admin(server, DATABASE).await;
+    sqlx::raw_sql(MAKE_CASE).execute(&mut conn).await.unwrap();
+    let owner = if shape.owned_by_admin {
+        server.admin_user.clone()
+    } else {
+        case.role.clone()
+    };
+    let mut path = vec![case.schema.clone()];
+    path.extend(shape.also);
+    sqlx::query("SELECT pg_temp.make_case($1, $2, $3, $4, $5)")
+        .bind(&case.role)
+        .bind(&case.password)
+        .bind(&case.schema)
+        .bind(&owner)
+        .bind(&path)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let _ = conn.close().await;
+    Some(case)
+}
+
+async fn case() -> Option<Case> {
+    case_shaped(Shape::default()).await
+}
+
+impl Case {
+    fn settings(&self) -> PgSettings {
+        let server = self.server;
+        let mut settings = PgSettings::new(server.host.clone());
+        settings.port = server.port;
+        settings.name = DATABASE.to_owned();
+        settings.user = self.role.clone();
+        settings.schema = self.schema.clone();
+        settings.password = Some(Password::new(self.password.clone()));
+        settings.tls = server.tls;
+        settings.ca = server.ca.clone();
+        settings.connect_timeout = Duration::from_secs(30);
+        settings
+    }
+
+    async fn open(&self) -> PgStore {
+        PgStore::open(&self.settings(), NOW)
+            .await
+            .expect("the store opens")
+    }
+
+    /// The administrative role on the case's schema.
+    async fn admin(&self) -> PgConnection {
+        let mut conn = admin(self.server, DATABASE).await;
+        sqlx::query("SELECT set_config('search_path', $1, false)")
+            .bind(&self.schema)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn
+    }
+}
+
+/// A store on a fresh schema; `None` without a server.
+async fn fresh() -> Option<PgStore> {
+    Some(case().await?.open().await)
+}
+
+// ---------------------------------------------------------------------
+// The conformance cases of B1's repositories, by name.
+
+macro_rules! cases {
+    ($($name:ident => $case:path),* $(,)?) => {
+        $(
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn $name() {
+                let Some(store) = fresh().await else { return };
+                Box::pin($case(&store)).await;
+            }
+        )*
+    };
+}
+
+cases! {
+    crud_users => conformance::crud::users,
+    crud_leases => conformance::crud::leases,
+    crud_events => conformance::crud::events,
+    crud_groups_of_a_source => conformance::crud::groups_of_a_source,
+    crud_provider_records => conformance::crud::provider_records,
+    crud_device_code_starts => conformance::crud::device_code_starts,
+    crud_device_codes => conformance::crud::device_codes,
+    crud_tokens => conformance::crud::tokens,
+    crud_login_attempts => conformance::crud::login_attempts,
+    crud_reserved_login_attempts => conformance::crud::reserved_login_attempts,
+    crud_user_numbers_token_forms_and_sign_in_times =>
+        conformance::crud::user_numbers_token_forms_and_sign_in_times,
+    host_accounts_several_counts_in_one_step =>
+        conformance::host_accounts::several_counts_in_one_step,
+    host_accounts_identities_sharing_a_uid_or_a_name =>
+        conformance::host_accounts::identities_sharing_a_uid_or_a_name,
+    concurrency_one_lease_two_holders => conformance::concurrency::one_lease_two_holders,
+    concurrency_one_row_two_writers => conformance::concurrency::one_row_two_writers,
+    concurrency_a_retry_after_a_conflict_succeeds =>
+        conformance::concurrency::a_retry_after_a_conflict_succeeds,
+    concurrency_a_write_repeated_after_an_unknown_outcome =>
+        conformance::concurrency::a_write_repeated_after_an_unknown_outcome,
+    concurrency_one_device_code_decided_and_polled_by_many =>
+        conformance::concurrency::one_device_code_decided_and_polled_by_many,
+    concurrency_device_codes_started_at_one_moment_stay_within_the_limit =>
+        conformance::concurrency::device_codes_started_at_one_moment_stay_within_the_limit,
+    concurrency_users_created_at_once_get_distinct_numbers =>
+        conformance::concurrency::users_created_at_once_get_distinct_numbers,
+    concurrency_no_failed_sign_in_is_lost => conformance::concurrency::no_failed_sign_in_is_lost,
+    concurrency_attempts_at_one_moment_pass_only_while_free =>
+        conformance::concurrency::attempts_at_one_moment_pass_only_while_free,
+    concurrency_sign_in_failures_for_one_name_and_for_the_hub =>
+        conformance::concurrency::sign_in_failures_for_one_name_and_for_the_hub,
+    saml_waiting_requests_and_their_caps => conformance::saml::waiting_requests_and_their_caps,
+    saml_refusals_of_a_request_are_counted =>
+        conformance::saml::refusals_of_a_request_are_counted,
+    saml_a_finished_sign_in_is_one_transaction =>
+        conformance::saml::a_finished_sign_in_is_one_transaction,
+    saml_one_request_and_one_assertion_finished_by_many =>
+        conformance::saml::one_request_and_one_assertion_finished_by_many,
+    saml_starts_at_one_moment_stay_within_the_caps =>
+        conformance::saml::starts_at_one_moment_stay_within_the_caps,
+    races_a_device_grant_is_given_once_round_after_round =>
+        conformance::races::a_device_grant_is_given_once_round_after_round,
+    races_device_codes_from_many_networks_stay_within_every_limit =>
+        conformance::races::device_codes_from_many_networks_stay_within_every_limit,
+    races_saml_sign_ins_from_many_networks_stay_within_every_cap =>
+        conformance::races::saml_sign_ins_from_many_networks_stay_within_every_cap,
+    races_a_delete_and_an_insert_that_refers_to_it =>
+        conformance::races::a_delete_and_an_insert_that_refers_to_it,
+    races_replacements_of_members_at_once => conformance::races::replacements_of_members_at_once,
+}
+
+// ---------------------------------------------------------------------
+// Values the store refuses (P9, C39).
+
+#[tokio::test]
+async fn a_text_with_nul_and_an_incompressible_long_name_are_invalid_and_write_nothing() {
+    let Some(store) = fresh().await else { return };
+    for name in [
+        "nul\u{0}name".to_owned(),
+        conformance::types::incompressible("a long name", 3200),
+    ] {
+        let refused = user(&name);
+        match store.insert_user(&refused).await {
+            Err(StoreError::Invalid(why)) => assert!(!why.contains("name"), "{why}"),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+        assert_eq!(store.user(refused.id).await.unwrap(), None);
+    }
+    assert!(store.list_users().await.unwrap().is_empty());
+    // The counter of user numbers did not move either.
+    let next = user("next");
+    store.insert_user(&next).await.unwrap();
+    assert_eq!(store.user_number(next.id).await.unwrap(), Some(1));
+}
+
+// ---------------------------------------------------------------------
+// The baseline (C45).
+
+#[test]
+fn the_baseline_is_at_sqlite_s_newest_migration() {
+    assert_eq!(PgStore::SCHEMA_VERSION, SqliteStore::schema_version());
+}
+
+#[tokio::test]
+async fn the_baseline_is_sqlite_s_schema() {
+    let Some(store) = fresh().await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite = SqliteStore::open(&dir.path().join("hub.db"), NOW)
+        .await
+        .unwrap();
+    let left = sqlite.schema().await.unwrap();
+    let right = store.schema().await.unwrap();
+    assert!(left.tables.len() > 40, "{} tables", left.tables.len());
+    let found = differences(&left, &right);
+    assert!(
+        found.is_empty(),
+        "the schemas differ:\n{}",
+        found
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+#[tokio::test]
+async fn the_trigger_retires_a_connect_token_s_hash_in_the_store_s_schema() {
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let owner = user("owner");
+    store.insert_user(&owner).await.unwrap();
+    let connect = Token {
+        form: TokenForm::Connect,
+        ..token(&owner, "connect-hash")
+    };
+    let hub = token(&owner, "hub-hash");
+    store.insert_token(&connect).await.unwrap();
+    store.insert_token(&hub).await.unwrap();
+    store.delete_tokens_of_user(owner.id).await.unwrap();
+    assert!(store.connect_key_known("connect-hash").await.unwrap());
+    assert!(!store.connect_key_known("hub-hash").await.unwrap());
+    // Run by a role whose search path names another schema first, the
+    // function still writes into its own.
+    let mut conn = case.admin().await;
+    let hash: Option<String> =
+        sqlx::query_scalar("SELECT hash FROM retired_connect_keys WHERE hash = $1")
+            .bind("connect-hash")
+            .fetch_optional(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(hash.as_deref(), Some("connect-hash"));
+}
+
+#[tokio::test]
+async fn every_unique_key_is_named_in_the_mapping() {
+    let Some(case) = case().await else { return };
+    let _store = case.open().await;
+    let mut conn = case.admin().await;
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT i.relname::text FROM pg_index ix
+         JOIN pg_class i ON i.oid = ix.indexrelid
+         JOIN pg_class t ON t.oid = ix.indrelid
+         WHERE ix.indisunique AND t.relnamespace = (
+             SELECT oid FROM pg_namespace WHERE nspname = current_schema())
+         ORDER BY 1",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let catalogue: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    let mapped: BTreeSet<&str> = UNIQUE_KEYS.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        catalogue.difference(&mapped).collect::<Vec<_>>(),
+        Vec::<&&str>::new(),
+        "unique keys of the schema that the mapping does not name"
+    );
+    assert_eq!(
+        mapped.difference(&catalogue).collect::<Vec<_>>(),
+        Vec::<&&str>::new(),
+        "names in the mapping that the schema does not have"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_stores_opened_at_once_migrate_once() {
+    let Some(case) = case().await else { return };
+    let settings = case.settings();
+    let (a, b) = tokio::join!(
+        PgStore::open(&settings, NOW),
+        PgStore::open(&settings, NOW + 1)
+    );
+    a.unwrap();
+    b.unwrap();
+    let mut conn = case.admin().await;
+    let applied: Vec<i64> = sqlx::query_scalar("SELECT number FROM schema_migrations")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(applied, [PgStore::SCHEMA_VERSION]);
+}
+
+// ---------------------------------------------------------------------
+// The start checks (P3, C24, C46).
+
+fn unsupported(result: Result<PgStore, StoreError>) -> String {
+    match result {
+        Err(StoreError::Unsupported(why)) => {
+            assert_eq!(
+                openseat_types::Error::from(StoreError::Unsupported(why.clone())).code,
+                openseat_types::ErrorCode::StorageDatabaseUnsupported
+            );
+            why
+        }
+        Err(other) => panic!("expected Unsupported, got {other:?}"),
+        Ok(_) => panic!("expected Unsupported, the store opened"),
+    }
+}
+
+#[tokio::test]
+async fn a_superuser_is_refused() {
+    let Some(case) = case().await else { return };
+    let server = case.server;
+    let mut settings = case.settings();
+    settings.user = server.admin_user.clone();
+    settings.password = Some(Password::new(server.admin_password.clone()));
+    let why = unsupported(PgStore::open(&settings, NOW).await);
+    assert!(why.contains("superuser"), "{why}");
+}
+
+#[tokio::test]
+async fn a_search_path_with_another_schema_is_refused() {
+    let Some(case) = case_shaped(Shape {
+        also: vec!["other".to_owned()],
+        ..Shape::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let why = unsupported(PgStore::open(&case.settings(), NOW).await);
+    assert!(why.contains("search_path"), "{why}");
+}
+
+#[tokio::test]
+async fn a_schema_the_role_does_not_own_is_refused() {
+    let Some(case) = case_shaped(Shape {
+        owned_by_admin: true,
+        ..Shape::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let why = unsupported(PgStore::open(&case.settings(), NOW).await);
+    assert!(why.contains("owned by another role"), "{why}");
+}
+
+/// Run in a process of its own, with a variable of P1 set: the test
+/// binary runs itself.
+#[test]
+fn a_pg_variable_in_the_environment_is_refused() {
+    const CHILD: &str = "OPENSEAT_TEST_PG_VARIABLE_CHILD";
+    const VALUE: &str = "-c search_path=elsewhere";
+    if std::env::var_os(CHILD).is_some() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let why = unsupported(runtime.block_on(PgStore::open(&PgSettings::new("db.invalid"), NOW)));
+        assert!(why.contains("PGOPTIONS"), "{why}");
+        assert!(!why.contains("elsewhere"), "{why}");
+        return;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "a_pg_variable_in_the_environment_is_refused",
+            "--exact",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1")
+        .env("PGOPTIONS", VALUE)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the child failed");
+}
+
+#[tokio::test]
+async fn a_certificate_for_another_name_is_refused() {
+    let Some(case) = case().await else { return };
+    let Some(other) = case.server.other_name.clone() else {
+        eprintln!("skipped: the server's file names no `other_name`");
+        return;
+    };
+    // The certificate's own name connects in both modes.
+    for tls in [TlsMode::VerifyFull, TlsMode::VerifyCa] {
+        let mut settings = case.settings();
+        settings.tls = tls;
+        PgStore::open(&settings, NOW).await.unwrap().close().await;
+    }
+    // Another name is refused by verify-full. verify-ca refuses it too:
+    // sqlx 0.8.6 lets through only rustls's older name error, and the
+    // rustls in the lock reports the newer one. The plan's verify-ca, a
+    // certificate checked against the authority alone, is not what this
+    // build does; the test pins what it does.
+    for tls in [TlsMode::VerifyFull, TlsMode::VerifyCa] {
+        let mut settings = case.settings();
+        settings.host = other.clone();
+        settings.tls = tls;
+        match PgStore::open(&settings, NOW).await {
+            Err(StoreError::Unavailable(why)) => {
+                assert!(why.contains("certificate"), "{why}")
+            }
+            Err(other) => panic!("expected a certificate failure, got {other:?}"),
+            Ok(_) => panic!("a certificate for another name was accepted"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// The password and the values of rows are never in an error (P5).
+
+fn holds_no_secret(what: &str, text: &str, secrets: &[&str]) {
+    for secret in secrets {
+        assert!(!text.contains(secret), "{what} holds a secret: {text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn errors_hold_neither_the_password_nor_a_row_s_values() {
+    let Some(case) = case().await else { return };
+    let password = case.password.clone();
+    let secrets = [password.as_str(), "secret-row-name"];
+
+    // The store's own description, for its start-up log.
+    let settings = case.settings();
+    holds_no_secret("the description", &settings.describe(), &secrets);
+
+    // A refused connection.
+    let mut refused = case.settings();
+    refused.port = 1;
+    let e = PgStore::open(&refused, NOW).await.err().unwrap();
+    holds_no_secret("a refused connection", &format!("{e} {e:?}"), &secrets);
+
+    // A wrong password, which is itself not shown.
+    let mut wrong = case.settings();
+    wrong.password = Some(Password::new(format!("wrong-{password}")));
+    let e = PgStore::open(&wrong, NOW).await.err().unwrap();
+    assert!(matches!(e, StoreError::Unavailable(_)), "{e:?}");
+    holds_no_secret("a wrong password", &format!("{e} {e:?}"), &secrets);
+
+    // A duplicate key.
+    let store = case.open().await;
+    let first = user("secret-row-name");
+    store.insert_user(&first).await.unwrap();
+    let e = store
+        .insert_user(&user("secret-row-name"))
+        .await
+        .unwrap_err();
+    assert_eq!(e, StoreError::NameTaken);
+    holds_no_secret("a duplicate key", &format!("{e} {e:?}"), &secrets);
+
+    // A lock timeout and a statement timeout: the row is held elsewhere.
+    let mut conn = case.admin().await;
+    sqlx::raw_sql("BEGIN").execute(&mut conn).await.unwrap();
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(first.id.to_string())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    for (lock, statement, code) in [
+        (Duration::from_millis(200), Duration::from_secs(30), "55P03"),
+        (Duration::from_secs(30), Duration::from_millis(200), "57014"),
+    ] {
+        let mut settings = case.settings();
+        settings.lock_timeout = lock;
+        settings.statement_timeout = statement;
+        let timed = PgStore::open(&settings, NOW).await.unwrap();
+        let mut changed = first.clone();
+        changed.email = Some("secret-row-name@example.invalid".to_owned());
+        let e = timed.update_user(&changed).await.unwrap_err();
+        let text = format!("{e} {e:?}");
+        assert!(matches!(e, StoreError::Unavailable(_)), "{text}");
+        assert!(text.contains(code), "{text}");
+        holds_no_secret("a timeout", &text, &secrets);
+        timed.close().await;
+    }
+    sqlx::raw_sql("ROLLBACK").execute(&mut conn).await.unwrap();
+}
+
+// ---------------------------------------------------------------------
+// The retry wrapper (C17).
+
+fn begins(store: &PgStore, method: &str) -> usize {
+    store
+        .recorded()
+        .iter()
+        .filter(|s| s.method == method && s.sql == "BEGIN")
+        .count()
+}
+
+#[tokio::test]
+async fn a_serialization_failure_runs_the_transaction_again() {
+    let Some(store) = fresh().await else { return };
+    store.record(true);
+    store.inject("insert_group", Fault::Serialization);
+    let g = group("again");
+    store.insert_group(&g).await.unwrap();
+    assert_eq!(begins(&store, "insert_group"), 2);
+    assert_eq!(store.group(g.id).await.unwrap(), Some(g));
+}
+
+#[tokio::test]
+async fn a_connection_lost_before_commit_runs_once_more() {
+    let Some(store) = fresh().await else { return };
+    store.record(true);
+    store.inject("insert_group", Fault::Terminate);
+    let g = group("lost");
+    store.insert_group(&g).await.unwrap();
+    assert_eq!(begins(&store, "insert_group"), 2);
+    assert_eq!(store.group(g.id).await.unwrap(), Some(g));
+}
+
+#[tokio::test]
+async fn an_io_error_during_commit_is_an_unknown_outcome() {
+    let Some(store) = fresh().await else { return };
+    store.inject("insert_group", Fault::LoseCommitAnswer);
+    let g = group("unknown");
+    match store.insert_group(&g).await {
+        Err(StoreError::Unavailable(why)) => assert!(why.contains("outcome unknown"), "{why}"),
+        other => panic!("expected an unknown outcome, got {other:?}"),
+    }
+    // Here the commit happened: a caller reads again to learn it.
+    assert_eq!(store.group(g.id).await.unwrap(), Some(g.clone()));
+    // And repeating the insert is safe.
+    store.insert_group(&g).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_deferred_constraint_at_commit_is_that_error() {
+    let Some(store) = fresh().await else { return };
+    store.inject("insert_token", Fault::DeferConstraints);
+    let nobody = user("nobody");
+    assert_eq!(
+        store.insert_token(&token(&nobody, "orphan")).await,
+        Err(StoreError::InUse)
+    );
+    assert_eq!(store.token_by_hash("orphan").await.unwrap(), None);
+}
+
+// ---------------------------------------------------------------------
+// The kinds table (C37): the first statement of every write method.
+
+#[tokio::test]
+async fn every_write_method_sends_its_guard_first() {
+    let Some(store) = fresh().await else { return };
+    let mut checked = BTreeSet::new();
+    for (method, _kind, guard) in KINDS {
+        store.record(true);
+        call(&store, method).await;
+        store.record(false);
+        let sent: Vec<String> = store
+            .recorded()
+            .into_iter()
+            .filter(|s| s.method == *method)
+            .map(|s| s.sql)
+            .collect();
+        assert_eq!(sent.first().map(String::as_str), Some("BEGIN"), "{method}");
+        let first = sent.get(1).map(String::as_str);
+        match guard {
+            Guard::None => assert!(first.is_some(), "{method} sent nothing"),
+            Guard::First(text) => assert_eq!(first, Some(*text), "{method}"),
+            Guard::Advisory(_) => assert_eq!(first, Some(ADVISORY_LOCK), "{method}"),
+        }
+        checked.insert(*method);
+    }
+    let named: BTreeSet<&str> = WRITE_METHODS.iter().copied().collect();
+    assert_eq!(
+        named.difference(&checked).collect::<Vec<_>>(),
+        Vec::<&&str>::new(),
+        "write methods missing from kinds.rs"
+    );
+}
+
+/// Every write method of B1's repositories.
+const WRITE_METHODS: &[&str] = &[
+    "insert_user",
+    "update_user",
+    "delete_user",
+    "insert_group",
+    "update_group",
+    "delete_group",
+    "add_group_member",
+    "remove_group_member",
+    "set_group_members",
+    "set_groups_of_user_from",
+    "insert_identity",
+    "delete_identity",
+    "insert_token",
+    "touch_token",
+    "delete_token",
+    "delete_tokens_of_user",
+    "delete_expired_tokens",
+    "put_login_attempt",
+    "reserve_login_attempt",
+    "delete_login_attempt",
+    "delete_passed_login_attempts",
+    "insert_session",
+    "touch_session",
+    "delete_session",
+    "delete_sessions_of_user",
+    "delete_expired_sessions",
+    "insert_content_session",
+    "delete_content_sessions_of_space",
+    "delete_expired_content_sessions",
+    "insert_auth_code",
+    "use_auth_code",
+    "delete_expired_auth_codes",
+    "record_provider",
+    "insert_device_code",
+    "start_device_code",
+    "decide_device_code",
+    "poll_device_code",
+    "delete_expired_device_codes",
+    "insert_saml_request",
+    "count_saml_refusal",
+    "claim_saml_request",
+    "finish_saml_sign_in",
+    "delete_expired_saml_rows",
+    "reserve_login_attempts",
+    "acquire_lease",
+    "release_lease",
+    "insert_events",
+    "delete_events_before",
+    "insert_environment",
+    "set_environment_state",
+    "touch_environment",
+    "delete_environment",
+];
+
+const POLICY: AttemptPolicy = AttemptPolicy {
+    free_failures: 100,
+    first_delay: 1000,
+    max_delay: 60_000,
+};
+
+const ADDR: &str = "192.0.2.9";
+
+fn addr() -> IpAddr {
+    ADDR.parse().unwrap()
+}
+
+/// Drops an answer the test does not look at.
+fn ignore<T>(_: T) {}
+
+/// Calls `method` once, on rows it makes first.
+async fn call(store: &PgStore, method: &str) {
+    let owner = user(&format!("owner-{}", random_hex()));
+    // The fixtures are written with recording off.
+    store.record(false);
+    store.insert_user(&owner).await.unwrap();
+    let g = group(&format!("group-{}", random_hex()));
+    store.insert_group(&g).await.unwrap();
+    let s = session(&owner, &random_hex());
+    store.insert_session(&s).await.unwrap();
+    let code = device_code(&random_hex(), &random_hex());
+    store.insert_device_code(&code).await.unwrap();
+    store.record(true);
+    match method {
+        "insert_user" => store.insert_user(&user(&random_hex())).await.unwrap(),
+        "update_user" => ignore(store.update_user(&owner).await.unwrap()),
+        "delete_user" => store.delete_user(owner.id, 1).await.unwrap(),
+        "insert_group" => store.insert_group(&group(&random_hex())).await.unwrap(),
+        "update_group" => ignore(store.update_group(&g).await.unwrap()),
+        "delete_group" => store.delete_group(g.id, 1).await.unwrap(),
+        "add_group_member" => store.add_group_member(g.id, owner.id, NOW).await.unwrap(),
+        "remove_group_member" => store.remove_group_member(g.id, owner.id).await.unwrap(),
+        "set_group_members" => store
+            .set_group_members(g.id, &[owner.id], NOW)
+            .await
+            .unwrap(),
+        "set_groups_of_user_from" => store
+            .set_groups_of_user_from(owner.id, LOCAL_SOURCE, &[g.id], NOW)
+            .await
+            .unwrap(),
+        "insert_identity" => store.insert_identity(&identity(&owner)).await.unwrap(),
+        "delete_identity" => store.delete_identity(IdentityId::new()).await.unwrap(),
+        "insert_token" => store
+            .insert_token(&token(&owner, &random_hex()))
+            .await
+            .unwrap(),
+        "touch_token" => store.touch_token(TokenId::new(), NOW).await.unwrap(),
+        "delete_token" => store.delete_token(TokenId::new()).await.unwrap(),
+        "delete_tokens_of_user" => ignore(store.delete_tokens_of_user(owner.id).await.unwrap()),
+        "delete_expired_tokens" => ignore(store.delete_expired_tokens(NOW).await.unwrap()),
+        "put_login_attempt" => ignore(
+            store
+                .put_login_attempt(&openseat_store::model::LoginAttempt {
+                    created_at: NOW,
+                    updated_at: NOW,
+                    revision: 0,
+                    user_name: random_hex(),
+                    client_addr: addr(),
+                    failures: 1,
+                    next_allowed_at: NOW,
+                })
+                .await
+                .unwrap(),
+        ),
+        "reserve_login_attempt" => ignore(
+            store
+                .reserve_login_attempt(&random_hex(), addr(), NOW, POLICY)
+                .await
+                .unwrap(),
+        ),
+        "delete_login_attempt" => store
+            .delete_login_attempt(&random_hex(), addr())
+            .await
+            .unwrap(),
+        "delete_passed_login_attempts" => {
+            ignore(store.delete_passed_login_attempts(NOW).await.unwrap())
+        }
+        "insert_session" => store
+            .insert_session(&session(&owner, &random_hex()))
+            .await
+            .unwrap(),
+        "touch_session" => store.touch_session(s.id, NOW + 1, NOW + 2).await.unwrap(),
+        "delete_session" => store.delete_session(s.id).await.unwrap(),
+        "delete_sessions_of_user" => {
+            ignore(store.delete_sessions_of_user(owner.id, None).await.unwrap())
+        }
+        "delete_expired_sessions" => ignore(store.delete_expired_sessions(NOW).await.unwrap()),
+        "insert_content_session" => store
+            .insert_content_session(&content_session(&s))
+            .await
+            .unwrap(),
+        "delete_content_sessions_of_space" => ignore(
+            store
+                .delete_content_sessions_of_space(openseat_types::id::SpaceId::new())
+                .await
+                .unwrap(),
+        ),
+        "delete_expired_content_sessions" => {
+            ignore(store.delete_expired_content_sessions(NOW).await.unwrap())
+        }
+        "insert_auth_code" => {
+            // An auth code names a space; none exists in this half.
+            let _ = store.insert_auth_code(&auth_code(&s)).await;
+        }
+        "use_auth_code" => ignore(store.use_auth_code(&random_hex(), NOW).await.unwrap()),
+        "delete_expired_auth_codes" => ignore(store.delete_expired_auth_codes(NOW).await.unwrap()),
+        "record_provider" => ignore(
+            store
+                .record_provider(&random_hex(), "https://issuer.example", NOW)
+                .await
+                .unwrap(),
+        ),
+        "insert_device_code" => store
+            .insert_device_code(&device_code(&random_hex(), &random_hex()))
+            .await
+            .unwrap(),
+        "start_device_code" => ignore(
+            store
+                .start_device_code(&device_code(&random_hex(), &random_hex()), NOW, LIMIT)
+                .await
+                .unwrap(),
+        ),
+        "decide_device_code" => ignore(
+            store
+                .decide_device_code(code.id, owner.id, Some(&["read".to_owned()]), None, NOW)
+                .await
+                .unwrap(),
+        ),
+        "poll_device_code" => ignore(
+            store
+                .poll_device_code(&code.device_code_hash, NOW, 0)
+                .await
+                .unwrap(),
+        ),
+        "delete_expired_device_codes" => {
+            ignore(store.delete_expired_device_codes(NOW).await.unwrap())
+        }
+        "insert_saml_request" => ignore(
+            store
+                .insert_saml_request(&saml_request("192.0.2.1", "192.0.2.0/24"), CAPS)
+                .await
+                .unwrap(),
+        ),
+        "count_saml_refusal" => ignore(store.count_saml_refusal(&random_hex(), 3).await.unwrap()),
+        "claim_saml_request" => ignore(
+            store
+                .claim_saml_request(&random_hex(), "provider", NOW)
+                .await
+                .unwrap(),
+        ),
+        "finish_saml_sign_in" => ignore(
+            store
+                .finish_saml_sign_in("provider", &random_hex(), NOW + 1000, None, NOW)
+                .await
+                .unwrap(),
+        ),
+        "delete_expired_saml_rows" => ignore(store.delete_expired_saml_rows(NOW).await.unwrap()),
+        "reserve_login_attempts" => ignore(
+            store
+                .reserve_login_attempts(&[(random_hex(), addr(), POLICY)], NOW)
+                .await
+                .unwrap(),
+        ),
+        "acquire_lease" => ignore(
+            store
+                .acquire_lease(&random_hex(), "me", 1000, NOW)
+                .await
+                .unwrap(),
+        ),
+        "release_lease" => store.release_lease(&random_hex(), "me", NOW).await.unwrap(),
+        "insert_events" => store.insert_events(&[event()]).await.unwrap(),
+        "delete_events_before" => ignore(store.delete_events_before(NOW).await.unwrap()),
+        "insert_environment" => store
+            .insert_environment(&environment(&random_hex()))
+            .await
+            .unwrap(),
+        "set_environment_state" => {
+            let e = environment(&random_hex());
+            store.record(false);
+            store.insert_environment(&e).await.unwrap();
+            store.record(true);
+            ignore(
+                store
+                    .set_environment_state(e.id, 1, EnvironmentState::Ready, Some(1), NOW)
+                    .await
+                    .unwrap(),
+            );
+        }
+        "touch_environment" => store
+            .touch_environment(openseat_types::id::EnvironmentId::new(), NOW)
+            .await
+            .unwrap(),
+        "delete_environment" => store
+            .delete_environment(openseat_types::id::EnvironmentId::new(), 1)
+            .await
+            .unwrap(),
+        other => panic!("the test does not call `{other}`: add it"),
+    }
+}
+
+// ---------------------------------------------------------------------
+// The guards, raced deterministically (C37): the first transaction is
+// held at a point; with its guard the second waits, without it the
+// anomaly the guard prevents appears.
+
+/// Runs `first` until it is held at `point`, then `second` beside it.
+/// Returns both answers, and whether `second` was still waiting 300 ms
+/// after it started.
+async fn race<A, B>(
+    store: &PgStore,
+    method: &'static str,
+    point: Point,
+    first: impl Future<Output = A> + Send + 'static,
+    second: impl Future<Output = B> + Send + 'static,
+) -> (A, B, bool)
+where
+    A: Send + 'static,
+    B: Send + 'static,
+{
+    let mut pause = store.pause(method, point);
+    let first = tokio::spawn(first);
+    pause.reached().await;
+    let mut second = tokio::spawn(second);
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut second).await;
+    pause.release();
+    let first = first.await.unwrap();
+    match early {
+        Ok(second) => (first, second.unwrap(), false),
+        Err(_) => (first, second.await.unwrap(), true),
+    }
+}
+
+/// Both ways: with the guard, and with it taken out.
+async fn both_ways<F, Fut>(test: F)
+where
+    F: Fn(PgStore, bool) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    for guarded in [true, false] {
+        let Some(store) = fresh().await else { return };
+        test(store, guarded).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_group_guards_a_replacement_of_its_members() {
+    both_ways(|store, guarded| async move {
+        let users = [user("u1"), user("u2"), user("u3")];
+        for u in &users {
+            store.insert_user(u).await.unwrap();
+        }
+        let g = group("g");
+        store.insert_group(&g).await.unwrap();
+        if !guarded {
+            store.without_guard("set_group_members");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let (one, two) = ([users[0].id, users[1].id], [users[2].id]);
+        let (x, y, waited) = race(
+            &store,
+            "set_group_members",
+            Point::BeforeCommit,
+            async move { a.set_group_members(g.id, &one, NOW).await },
+            async move { b.set_group_members(g.id, &two, NOW).await },
+        )
+        .await;
+        x.unwrap();
+        y.unwrap();
+        let members: BTreeSet<UserId> = store
+            .list_group_members(g.id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|u| u.id)
+            .collect();
+        assert_eq!(waited, guarded);
+        if guarded {
+            assert_eq!(members, BTreeSet::from([users[2].id]));
+        } else {
+            // A mixture of both replacements.
+            assert_eq!(members.len(), 3);
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_user_guards_its_groups_from_one_source() {
+    both_ways(|store, guarded| async move {
+        let u = user("u");
+        store.insert_user(&u).await.unwrap();
+        let groups: Vec<Group> = ["g1", "g2", "g3"]
+            .iter()
+            .map(|name| Group {
+                source: "ldap".to_owned(),
+                ..group(name)
+            })
+            .collect();
+        for g in &groups {
+            store.insert_group(g).await.unwrap();
+        }
+        if !guarded {
+            store.without_guard("set_groups_of_user_from");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let (one, two) = ([groups[0].id, groups[1].id], [groups[2].id]);
+        let (x, y, waited) = race(
+            &store,
+            "set_groups_of_user_from",
+            Point::BeforeCommit,
+            async move { a.set_groups_of_user_from(u.id, "ldap", &one, NOW).await },
+            async move { b.set_groups_of_user_from(u.id, "ldap", &two, NOW).await },
+        )
+        .await;
+        x.unwrap();
+        y.unwrap();
+        let of_user: BTreeSet<GroupId> = store
+            .list_groups_of_user(u.id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|g| g.id)
+            .collect();
+        assert_eq!(waited, guarded);
+        if guarded {
+            assert_eq!(of_user, BTreeSet::from([groups[2].id]));
+        } else {
+            assert_eq!(of_user.len(), 3);
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_user_is_locked_before_its_rows_go() {
+    both_ways(|store, guarded| async move {
+        let u = user("u");
+        store.insert_user(&u).await.unwrap();
+        if !guarded {
+            store.without_guard("delete_user");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        // Held once its tokens are deleted: statement 5, after the read of
+        // the revision and the deletes of codes, content sessions and
+        // sessions.
+        let (deleted, inserted, waited) = race(
+            &store,
+            "delete_user",
+            Point::AfterStatement(5),
+            async move { a.delete_user(u.id, 1).await },
+            async move { b.insert_token(&token(&u, "late")).await },
+        )
+        .await;
+        assert_eq!(waited, guarded);
+        if guarded {
+            deleted.unwrap();
+            assert_eq!(inserted, Err(StoreError::InUse));
+        } else {
+            // The token came in after the tokens were deleted: the delete
+            // of the user fails, though nothing that stays refers to it.
+            inserted.unwrap();
+            assert_eq!(deleted, Err(StoreError::InUse));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_group_is_locked_before_its_members_go() {
+    both_ways(|store, guarded| async move {
+        let u = user("u");
+        store.insert_user(&u).await.unwrap();
+        let g = group("g");
+        store.insert_group(&g).await.unwrap();
+        if !guarded {
+            store.without_guard("delete_group");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        // Held once its members are deleted: statement 2.
+        let (deleted, added, waited) = race(
+            &store,
+            "delete_group",
+            Point::AfterStatement(2),
+            async move { a.delete_group(g.id, 1).await },
+            async move { b.add_group_member(g.id, u.id, NOW).await },
+        )
+        .await;
+        assert_eq!(waited, guarded);
+        if guarded {
+            deleted.unwrap();
+            assert_eq!(added, Err(StoreError::InUse));
+        } else {
+            added.unwrap();
+            assert_eq!(deleted, Err(StoreError::InUse));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleted_sessions_are_locked_before_their_content_sessions_go() {
+    both_ways(|store, guarded| async move {
+        let u = user("u");
+        store.insert_user(&u).await.unwrap();
+        let s = session(&u, "s");
+        store.insert_session(&s).await.unwrap();
+        if !guarded {
+            store.without_guard("delete_sessions_of_user");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        // Held once the content sessions are deleted: statement 3, after
+        // the list of sessions and the delete of codes.
+        let (deleted, inserted, waited) = race(
+            &store,
+            "delete_sessions_of_user",
+            Point::AfterStatement(3),
+            async move { a.delete_sessions_of_user(u.id, None).await },
+            async move { b.insert_content_session(&content_session(&s)).await },
+        )
+        .await;
+        assert_eq!(waited, guarded);
+        if guarded {
+            assert_eq!(deleted, Ok(1));
+            assert_eq!(inserted, Err(StoreError::InUse));
+        } else {
+            inserted.unwrap();
+            assert_eq!(deleted, Err(StoreError::InUse));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_counter_of_a_name_guards_each_failed_sign_in() {
+    both_ways(|store, guarded| async move {
+        store
+            .reserve_login_attempt("ada", addr(), NOW, POLICY)
+            .await
+            .unwrap();
+        if !guarded {
+            store.without_guard("reserve_login_attempt");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        // Held once the count is read: statement 2, after the row's
+        // placement.
+        let (x, y, waited) = race(
+            &store,
+            "reserve_login_attempt",
+            Point::AfterStatement(2),
+            async move { a.reserve_login_attempt("ada", addr(), NOW, POLICY).await },
+            async move { b.reserve_login_attempt("ada", addr(), NOW, POLICY).await },
+        )
+        .await;
+        assert!(matches!(x.unwrap(), LoginReservation::Allowed(_)));
+        assert!(matches!(y.unwrap(), LoginReservation::Allowed(_)));
+        let failures = store
+            .login_attempt("ada", addr())
+            .await
+            .unwrap()
+            .unwrap()
+            .failures;
+        assert_eq!(waited, guarded);
+        // Without the guard one failure is lost.
+        assert_eq!(failures, if guarded { 3 } else { 2 });
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_counters_of_several_names_guard_each_failed_sign_in() {
+    both_ways(|store, guarded| async move {
+        let keys = vec![
+            ("ada".to_owned(), addr(), POLICY),
+            ("hub".to_owned(), addr(), POLICY),
+        ];
+        store.reserve_login_attempts(&keys, NOW).await.unwrap();
+        if !guarded {
+            store.without_guard("reserve_login_attempts");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let (ka, kb) = (keys.clone(), keys.clone());
+        // Held once both counts are read: statement 4, after the two
+        // placements.
+        let (x, y, waited) = race(
+            &store,
+            "reserve_login_attempts",
+            Point::AfterStatement(4),
+            async move { a.reserve_login_attempts(&ka, NOW).await },
+            async move { b.reserve_login_attempts(&kb, NOW).await },
+        )
+        .await;
+        assert!(matches!(x.unwrap(), LoginReservations::Allowed(_)));
+        assert!(matches!(y.unwrap(), LoginReservations::Allowed(_)));
+        assert_eq!(waited, guarded);
+        for name in ["ada", "hub"] {
+            let failures = store
+                .login_attempt(name, addr())
+                .await
+                .unwrap()
+                .unwrap()
+                .failures;
+            assert_eq!(failures, if guarded { 3 } else { 2 }, "{name}");
+        }
+    })
+    .await;
+}
+
+const LIMIT: DeviceStartLimit = DeviceStartLimit {
+    since: NOW - 3_600_000,
+    max_from_net: 100,
+    max_pending_from_net: 100,
+    max_pending_from_prefix: 100,
+    max_pending: 1,
+    may_evict: false,
+};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_key_of_device_codes_guards_the_cap_on_pending_codes() {
+    both_ways(|store, guarded| async move {
+        if !guarded {
+            store.without_guard("start_device_code");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let one = device_code("d1", "u1");
+        let two = DeviceCode {
+            client_net: "198.51.100.7".to_owned(),
+            client_prefix: "198.51.100.0/24".to_owned(),
+            ..device_code("d2", "u2")
+        };
+        // Held once the four counts are read.
+        let (x, y, waited) = race(
+            &store,
+            "start_device_code",
+            Point::AfterStatement(4),
+            async move { a.start_device_code(&one, NOW, LIMIT).await },
+            async move { b.start_device_code(&two, NOW, LIMIT).await },
+        )
+        .await;
+        assert_eq!(x.unwrap(), DeviceStart::Stored { evicted: 0 });
+        assert_eq!(waited, guarded);
+        if guarded {
+            assert_eq!(y.unwrap(), DeviceStart::Busy);
+        } else {
+            // Two pending codes, with room for one.
+            assert_eq!(y.unwrap(), DeviceStart::Stored { evicted: 0 });
+        }
+    })
+    .await;
+}
+
+const CAPS: SamlCaps = SamlCaps {
+    per_net: 100,
+    per_prefix: 100,
+    total: 1,
+};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_key_of_saml_requests_guards_the_cap_on_waiting_sign_ins() {
+    both_ways(|store, guarded| async move {
+        if !guarded {
+            store.without_guard("insert_saml_request");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let one = saml_request("192.0.2.1", "192.0.2.0/24");
+        let two = saml_request("198.51.100.1", "198.51.100.0/24");
+        let (k1, k2) = (one.key.clone(), two.key.clone());
+        // Held once the three counts are read.
+        let (x, y, waited) = race(
+            &store,
+            "insert_saml_request",
+            Point::AfterStatement(3),
+            async move { a.insert_saml_request(&one, CAPS).await },
+            async move { b.insert_saml_request(&two, CAPS).await },
+        )
+        .await;
+        assert_eq!(x.unwrap(), 0);
+        let evicted = y.unwrap();
+        assert_eq!(waited, guarded);
+        let waiting = [
+            store.saml_request(&k1).await.unwrap().is_some(),
+            store.saml_request(&k2).await.unwrap().is_some(),
+        ];
+        if guarded {
+            // The second made room by taking the first's place.
+            assert_eq!((evicted, waiting), (1, [false, true]));
+        } else {
+            // Two waiting, with room for one.
+            assert_eq!((evicted, waiting), (0, [true, true]));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_code_guards_its_grant() {
+    both_ways(|store, guarded| async move {
+        let u = user("u");
+        store.insert_user(&u).await.unwrap();
+        let code = device_code("device", "user");
+        store.insert_device_code(&code).await.unwrap();
+        store
+            .decide_device_code(code.id, u.id, Some(&["read".to_owned()]), None, NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        if !guarded {
+            store.without_guard("poll_device_code");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        // Held once the code is read.
+        let (x, y, waited) = race(
+            &store,
+            "poll_device_code",
+            Point::AfterStatement(1),
+            async move { a.poll_device_code("device", NOW + 1, 0).await },
+            async move { b.poll_device_code("device", NOW + 1, 0).await },
+        )
+        .await;
+        let granted = [x.unwrap(), y.unwrap()]
+            .iter()
+            .filter(|poll| matches!(poll, DevicePoll::Granted(_)))
+            .count();
+        assert_eq!(waited, guarded);
+        // Without the guard the token is given twice.
+        assert_eq!(granted, if guarded { 1 } else { 2 });
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------
+// The `hub` lease (C44).
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hub_lease_has_one_holder_by_the_server_s_clock() {
+    let Some(store) = fresh().await else { return };
+    let mut first = store.hold_hub("hub-a", 60_000).await.unwrap();
+    let fencing = first.lease().fencing;
+    match store.hold_hub("hub-b", 60_000).await {
+        Err(StoreError::HeldElsewhere(why)) => assert!(why.contains("hub-a"), "{why}"),
+        Err(other) => panic!("expected HeldElsewhere, got {other:?}"),
+        Ok(_) => panic!("two holders"),
+    }
+    assert_eq!(first.renew().await.unwrap().fencing, fencing);
+    first.release().await.unwrap();
+    let second = store.hold_hub("hub-b", 60_000).await.unwrap();
+    assert_eq!(second.lease().fencing, fencing + 1);
+    assert!(second.lease().expires_at > 0);
+}
+
+// ---------------------------------------------------------------------
+// P4: no SQL from outside. Every query of `src/postgres` is a text
+// written in the source.
+
+#[test]
+fn no_query_is_built_at_run_time() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = root.join("src/postgres");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+        .collect();
+    files.push(root.join("src/events.rs"));
+    files.push(root.join("tests/postgres_conformance.rs"));
+    files.sort();
+    // `sql` takes only a `&'static str`: a text made at run time cannot
+    // reach it without being leaked.
+    let module = std::fs::read_to_string(dir.join("mod.rs")).unwrap();
+    // So does `script`, the one way to a migration's text. Their bodies
+    // are the only calls with a text that is not written there.
+    const WRAPPERS: [(&str, &str); 2] = [
+        (
+            "pub(crate) fn sql<'q>(text: &'static str) -> Query<'q> {",
+            "sqlx::query(text)",
+        ),
+        (
+            "pub(crate) fn script(text: &'static str) -> sqlx::RawSql<'static> {",
+            "sqlx::raw_sql(text)",
+        ),
+    ];
+    for (signature, _) in WRAPPERS {
+        assert!(module.contains(signature), "{signature}");
+    }
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        // This scanner names what it looks for; it is not scanned.
+        let text = match text.find("#[test]\nfn no_query_is_built_at_run_time") {
+            Some(at) => &text[..at],
+            None => &text[..],
+        };
+        let name = file.display().to_string();
+        let lines: Vec<&str> = text.lines().collect();
+        for (n, line) in lines.iter().enumerate() {
+            if n > 0
+                && WRAPPERS
+                    .iter()
+                    .any(|(sig, body)| lines[n - 1].trim() == *sig && line.trim() == *body)
+            {
+                continue;
+            }
+            let code = line.split("//").next().unwrap_or("");
+            assert!(
+                !code.contains(".leak(") && !code.contains("Box::leak"),
+                "{name}:{}: a leaked text",
+                n + 1
+            );
+            assert!(!code.contains("concat!("), "{name}:{}: concat!", n + 1);
+            for call in [
+                "sqlx::query(",
+                "sqlx::query_as(",
+                "sqlx::query_scalar(",
+                "sqlx::raw_sql(",
+                "PgConnection::execute(",
+            ] {
+                let mut rest = code;
+                while let Some(at) = rest.find(call) {
+                    let argument = rest[at + call.len()..].trim_start();
+                    let literal = argument.is_empty()
+                        || argument.starts_with('"')
+                        || argument.starts_with("r\"")
+                        || argument.starts_with("r#\"")
+                        || argument
+                            .chars()
+                            .take_while(|c| *c != ')' && *c != ',')
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+                    assert!(
+                        literal,
+                        "{name}:{}: a query that is not a text of the source",
+                        n + 1
+                    );
+                    rest = &rest[at + call.len()..];
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Rows for the tests.
+
+fn user(name: &str) -> User {
+    User {
+        id: UserId::new(),
+        created_at: NOW,
+        updated_at: NOW,
+        revision: 1,
+        name: name.to_owned(),
+        email: None,
+        role: ServerRole::Publisher,
+        password_hash: None,
+        must_change_password: false,
+        otp_expires_at: None,
+        disabled: false,
+        mail_off: false,
+        email_verified: true,
+    }
+}
+
+fn group(name: &str) -> Group {
+    Group {
+        id: GroupId::new(),
+        created_at: NOW,
+        updated_at: NOW,
+        revision: 1,
+        name: name.to_owned(),
+        source: LOCAL_SOURCE.to_owned(),
+    }
+}
+
+fn identity(of: &User) -> Identity {
+    Identity {
+        id: IdentityId::new(),
+        created_at: NOW,
+        user_id: of.id,
+        provider: "provider".to_owned(),
+        subject: random_hex(),
+    }
+}
+
+fn token(owner: &User, hash: &str) -> Token {
+    Token {
+        id: TokenId::new(),
+        created_at: NOW,
+        updated_at: NOW,
+        revision: 1,
+        user_id: owner.id,
+        hash: hash.to_owned(),
+        scopes: vec!["read".to_owned()],
+        expires_at: NOW + 60_000,
+        last_used_at: None,
+        label: "laptop".to_owned(),
+        interactive: false,
+        signed_in_at: None,
+        form: TokenForm::Hub,
+    }
+}
+
+fn session(owner: &User, value_hash: &str) -> Session {
+    Session {
+        id: SessionId::new(),
+        created_at: NOW,
+        updated_at: NOW,
+        revision: 1,
+        user_id: owner.id,
+        value_hash: value_hash.to_owned(),
+        expires_at: NOW + 60_000,
+        last_seen_at: NOW,
+        signed_in_at: Some(NOW),
+        not_after: None,
+    }
+}
+
+fn content_session(of: &Session) -> ContentSession {
+    ContentSession {
+        id: ContentSessionId::new(),
+        created_at: NOW,
+        updated_at: NOW,
+        revision: 1,
+        session_id: of.id,
+        at: None,
+        value_hash: random_hex(),
+        expires_at: NOW + 60_000,
+    }
+}
+
+fn auth_code(of: &Session) -> AuthCode {
+    AuthCode {
+        id: AuthCodeId::new(),
+        created_at: NOW,
+        updated_at: NOW,
+        revision: 1,
+        code_hash: random_hex(),
+        state_hash: "state".to_owned(),
+        session_id: of.id,
+        space_id: openseat_types::id::SpaceId::new(),
+        address_id: None,
+        expires_at: NOW + 60_000,
+        used_at: None,
+    }
+}
+
+fn device_code(device_hash: &str, user_hash: &str) -> DeviceCode {
+    DeviceCode {
+        id: DeviceCodeId::new(),
+        created_at: NOW,
+        updated_at: NOW,
+        revision: 1,
+        device_code_hash: device_hash.to_owned(),
+        user_code_hash: user_hash.to_owned(),
+        label: "laptop".to_owned(),
+        client_addr: "192.0.2.7".parse().unwrap(),
+        client_net: "192.0.2.7".to_owned(),
+        client_prefix: "192.0.2.0/24".to_owned(),
+        scopes: vec!["read".to_owned()],
+        user_id: None,
+        state: DeviceCodeState::Pending,
+        last_polled_at: None,
+        decided_at: None,
+        fresh: false,
+        signed_in_at: None,
+        expires_at: NOW + 600_000,
+    }
+}
+
+fn saml_request(net: &str, prefix: &str) -> SamlRequest {
+    SamlRequest {
+        key: random_hex(),
+        provider_id: "provider".to_owned(),
+        nonce_hash: "nonce".to_owned(),
+        request_id: random_hex(),
+        tracker: vec![1, 2, 3],
+        return_to: "/".to_owned(),
+        fresh: false,
+        reauth_device: None,
+        reauth_user: None,
+        client_net: net.to_owned(),
+        client_prefix: prefix.to_owned(),
+        created_at: NOW,
+        expires_at: NOW + 600_000,
+    }
+}
+
+fn environment(key: &str) -> Environment {
+    Environment {
+        id: openseat_types::id::EnvironmentId::new(),
+        created_at: NOW,
+        updated_at: NOW,
+        revision: 1,
+        key: key.to_owned(),
+        kind: EnvironmentKind::PythonUv,
+        private_space_id: None,
+        state: EnvironmentState::Building,
+        size: None,
+        last_used_at: NOW,
+        backend: None,
+    }
+}
+
+fn event() -> Event {
+    Event {
+        id: EventId::new(),
+        created_at: NOW,
+        space_id: None,
+        actor_id: None,
+        kind: "test.event".to_owned(),
+        reason: None,
+        detail: serde_json::json!({ "n": 1 }),
+        source_addr: None,
+    }
+}
+
+#[test]
+fn the_kinds_table_names_every_write_method_once() {
+    let mut names: Vec<&str> = KINDS.iter().map(|(name, _, _)| *name).collect();
+    names.sort_unstable();
+    let mut methods: Vec<&str> = WRITE_METHODS.to_vec();
+    methods.sort_unstable();
+    assert_eq!(names, methods);
+}
