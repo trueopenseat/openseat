@@ -1154,3 +1154,49 @@ pub struct SpaceHub {
     pub self_access: bool,
     pub approved: Approved,
 }
+
+/// What the update that made a job's version active wrote beside the
+/// space (stage 3d, piece 3d.2-A2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Activated {
+    /// The space as stored.
+    pub space: Space,
+    /// The refresh runs stored, one for each variant that had no queued
+    /// run of the version with its values (C18).
+    pub refresh: Vec<Run>,
+    /// Queued refresh runs of other versions, now cancelled (C31).
+    pub cancelled: Vec<RunId>,
+    /// Variants that left the settings: their output and mail settings
+    /// are kept for [`VARIANT_KEPT_MS`].
+    pub gone: Vec<String>,
+    /// Variants that came back with the complete values recorded when they
+    /// left: their output and mail settings are theirs again (C30).
+    pub returned: Vec<String>,
+    /// Variants that came back with other values: what was kept of them
+    /// was deleted.
+    pub purged: Vec<PurgedVariant>,
+}
+
+/// A variant whose kept output and mail settings were deleted. The files
+/// of `outputs` are the caller's to remove.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PurgedVariant {
+    pub space_id: SpaceId,
+    pub variant: String,
+    pub outputs: Vec<OutputId>,
+}
+
+/// A variant that is no longer in its space's settings (C9, C30).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GoneVariant {
+    pub space_id: SpaceId,
+    pub variant: String,
+    /// Its complete values when it left, as JSON; `null` when they did not
+    /// fit the version active then.
+    pub params: serde_json::Value,
+    pub gone_at: Millis,
+}
+
+/// How long a variant that left the settings keeps its output and mail
+/// settings: seven days.
+pub const VARIANT_KEPT_MS: Millis = 7 * 24 * 60 * 60 * 1000;

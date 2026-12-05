@@ -1600,6 +1600,41 @@ Departures from the design, where it was silent or simpler was safer:
   `crates/openseat-store/src/conformance/schedules.rs` and `mail.rs`,
   `crates/openseat-deploy/tests/scheduler.rs` and `tests/mail.rs`.
 
+### Stage 3d, piece 3d.2-A2: the refresh, retention and the seven days
+
+- Each activation of a document's version, by a deployment, a rollback
+  or following, queues one run of each variant with the trigger
+  `refresh`, in the update that makes the version active. A refresh run
+  has no requester and sends no mail. A full queue and `concurrency` do
+  not refuse or hold it; it waits for `limits.runs_per_space` and the
+  server's slots. It is never tried again. The same update cancels the
+  queued refresh runs of other versions, which could never publish.
+- A variant keeps the output it serves and the one before; the default
+  keeps `outputs_kept`. The disk a space can use is
+  `(outputs_kept + 2 × variants) × limits.output_size`.
+- A variant that leaves the settings is not served. Its complete values
+  are recorded, and its output and mail settings are kept for seven
+  days. If it comes back within them with the same complete values, both
+  are its own again; with other values, both are deleted. After seven
+  days the hourly clean-up deletes them. The event `variants.purged`
+  names the variant and why, never a value. A variant that a Hub of
+  piece 3d.2-A1 removed without a record counts as removed at the first
+  clean-up after the upgrade.
+- Changed after the review of piece 3d.2-A1: a run of a variant whose
+  stored values are no longer the variant's in the present settings runs
+  without the owner's token, at its start and at every token request;
+  with both `variant` and values, the owner's rule is checked first; a
+  store error after an activation no longer fails the deployment; the
+  values a variant has now are read by their structure, so that a rule
+  added later does not drop every variant's output.
+- What can still refuse a run of a variant with `run.queue_full`: runs
+  that already wait, such as retries, runs of `concurrency = "queue"`,
+  and refresh runs.
+- Tests: `crates/openseat-store/src/conformance/runs.rs`,
+  `crates/openseat-store/src/sqlite/variants.rs`,
+  `crates/openseat-deploy/tests/variants.rs`,
+  `crates/openseat-deploy/tests/params.rs`.
+
 ### Stage 3d, piece 3d.2-C: serving, API, CLI and documents for variants
 
 - A variant is served at `<address>/.openseat/variants/<name>/`, under
@@ -1798,9 +1833,25 @@ Departures from the design, where it was silent or simpler was safer:
   migration in `docs/upgrade.md`.
 - Found with Keycloak: it sets `AuthnInstant` to the time of each
   response, even when it answers from its own session without asking for
-  a password. Every sign-in through Keycloak therefore counts as recent.
-  `ForceAuthn` is honoured: Keycloak asks for the password again. The
-  documentation says so.
+  a password. `ForceAuthn` is honoured: Keycloak asks for the password
+  again. See the next section for what the Hub does about it.
+
+### Stage 3c, piece 3c.1-C: a SAML sign-in is recent only with `ForceAuthn`
+
+- A session made through a SAML provider counts as a recent sign-in only
+  when the request asked for `ForceAuthn` and the answer's `AuthnInstant`
+  is within five minutes, as before. The ordinary sign-in does not ask for
+  `ForceAuthn` and its session no longer counts as recent, whatever its
+  `AuthnInstant` says. The token form for Posit Connect's clients then
+  sends the person to sign in again with `ForceAuthn` once; the `admin`
+  scope always did. An answer to `ForceAuthn` with an old `AuthnInstant`
+  is still refused (`not_fresh`). The flag is read from the stored
+  request; no column was added.
+- Tests: `sign_in_saml` (an answer without `ForceAuthn` gives no recent
+  sign-in, one with it does, and its assertion is still used once);
+  `sign_in_keycloak` (the token form, opened with the session of a
+  sign-in Keycloak answered without the password, asks for the password
+  again and then opens).
 
 ### Stage 3a, milestone 3: following a branch
 

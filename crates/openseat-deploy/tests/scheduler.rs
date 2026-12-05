@@ -1123,6 +1123,23 @@ async fn deploy_report(hub: &Hub, space: SpaceId, project: &str) {
         &[("openseat.toml", project), ("report.qmd", "# Report\n")],
     )
     .await;
+    // The deployment queued a refresh of each variant: they end before
+    // the test goes on, so that no firing meets one.
+    for _ in 0..4000 {
+        let refreshing = hub
+            .store
+            .list_unfinished_runs()
+            .await
+            .unwrap()
+            .into_iter()
+            .any(|run| run.space_id == space && run.trigger == RunTrigger::Refresh);
+        if !refreshing {
+            return;
+        }
+        hub.breathe().await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    panic!("the refresh runs did not end");
 }
 
 async fn report(hub: &Hub, project: &str) -> Space {
@@ -1322,7 +1339,9 @@ async fn firings_of_variants_in_one_minute_refuse_none_of_another() {
     let refused = hub.events.last("schedule.firing_refused").unwrap();
     assert_eq!(refused.reason, Some(ErrorCode::RunAlreadyActive));
     assert_eq!(refused.detail["variant"], "b");
-    assert_eq!(runs(&hub, space.id).await.len(), 5);
+    let fired = runs(&hub, space.id).await;
+    let fired = fired.iter().filter(|r| r.trigger == RunTrigger::Schedule);
+    assert_eq!(fired.count(), 4);
     hub.deployer.release_runs();
 }
 

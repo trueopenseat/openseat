@@ -1087,7 +1087,23 @@ async fn report(hub: &Hub) -> Space {
         &[("openseat.toml", REPORT), ("report.qmd", "# Report\n")],
     )
     .await;
-    hub.reload(space.id).await
+    // The deployment queued a refresh of each variant: they end before
+    // the test goes on, so that no run or firing meets one.
+    for _ in 0..4000 {
+        let refreshing = hub
+            .store
+            .list_unfinished_runs()
+            .await
+            .unwrap()
+            .into_iter()
+            .any(|run| run.space_id == space.id && run.trigger == RunTrigger::Refresh);
+        if !refreshing {
+            return hub.reload(space.id).await;
+        }
+        hub.breathe().await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    panic!("the refresh runs did not end");
 }
 
 async fn run_variant(hub: &Hub, space: SpaceId, name: &str, behaviour: RunBehaviour) -> Run {

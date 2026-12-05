@@ -52,7 +52,7 @@ pub(crate) struct Jobs {
     /// Held while a request is admitted and while waiting runs are
     /// started, so that two requests cannot both find room for one.
     admit: tokio::sync::Mutex<()>,
-    wake: Notify,
+    pub(crate) wake: Notify,
     /// One per run that is not over and that this process knows.
     done: Mutex<HashMap<RunId, watch::Sender<bool>>>,
     /// The version of a run that belongs to a deployment. It is stored
@@ -211,12 +211,16 @@ fn will_retry(run: &Run, given_up: bool, retries: Option<u32>) -> bool {
     let Some(retries) = retries else {
         return false;
     };
+    let tried_again = match run.trigger {
+        RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess | RunTrigger::Schedule => true,
+        // A deployment's render fails the deployment; a refresh leaves the
+        // variant's earlier output until the next firing or activation
+        // (C34).
+        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Refresh => false,
+    };
     !given_up
         && matches!(run.reason, Some(ErrorCode::RunFailed | ErrorCode::RunLost))
-        && matches!(
-            run.trigger,
-            RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess | RunTrigger::Schedule
-        )
+        && tried_again
         && run.attempt <= i64::from(retries)
 }
 
@@ -411,7 +415,7 @@ impl<S: Store + 'static> Deployer<S> {
         })
     }
 
-    fn run_done(&self, id: RunId) {
+    pub(crate) fn run_done(&self, id: RunId) {
         if let Some(done) = locked(&self.inner.jobs.done).remove(&id) {
             let _ = done.send(true);
         }
@@ -421,14 +425,14 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Makes the run known to this process and returns what becomes
     /// true when it is over.
-    fn track(&self, id: RunId) -> watch::Receiver<bool> {
+    pub(crate) fn track(&self, id: RunId) -> watch::Receiver<bool> {
         locked(&self.inner.jobs.done)
             .entry(id)
             .or_insert_with(|| watch::channel(false).0)
             .subscribe()
     }
 
-    fn new_run(
+    pub(crate) fn new_run(
         &self,
         space: &Space,
         version: &Version,
@@ -577,7 +581,13 @@ impl<S: Store + 'static> Deployer<S> {
         let variant = request.variant.clone().unwrap_or_default();
         let values = match &request.variant {
             None => self.values_of(&space, &version, &job, user, given).await?,
-            Some(name) => variant_values(&space, &version, name, given)?,
+            Some(name) => {
+                // The owner's rule comes first, as for values alone.
+                if !given.is_empty() {
+                    self.owner_rule(&space, user).await?;
+                }
+                variant_values(&space, &version, name, given)?
+            }
         };
 
         let admitted = inner.jobs.admit.lock().await;
@@ -663,22 +673,10 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(Some(run))
     }
 
-    /// The complete values of a requested run: the given ones checked
-    /// against the version's declarations, the rest at their defaults.
-    async fn values_of(
-        &self,
-        space: &Space,
-        version: &Version,
-        job: &JobPlan,
-        user: Option<UserId>,
-        given: &Values,
-    ) -> Result<ParamValues> {
-        if given.is_empty() {
-            return Ok(version.params.defaults());
-        }
-        // On a space whose runs may act with the owner's account, only the
-        // owner chooses values (C10). This comes first: whoever may not
-        // give values learns nothing else of the space from the refusal.
+    /// On a space whose runs may act with the owner's account, only the
+    /// owner chooses values (C10). Checked first: whoever may not give
+    /// values learns nothing else of the space from the refusal.
+    async fn owner_rule(&self, space: &Space, user: Option<UserId>) -> Result<()> {
         if user != Some(space.owner_id)
             && self
                 .inner
@@ -697,6 +695,23 @@ impl<S: Store + 'static> Deployer<S> {
                 ),
             ));
         }
+        Ok(())
+    }
+
+    /// The complete values of a requested run: the given ones checked
+    /// against the version's declarations, the rest at their defaults.
+    async fn values_of(
+        &self,
+        space: &Space,
+        version: &Version,
+        job: &JobPlan,
+        user: Option<UserId>,
+        given: &Values,
+    ) -> Result<ParamValues> {
+        if given.is_empty() {
+            return Ok(version.params.defaults());
+        }
+        self.owner_rule(space, user).await?;
         if job.outputs.is_some() {
             return Err(Error::new(
                 ErrorCode::ParamsUseVariant,
@@ -1149,6 +1164,9 @@ impl<S: Store + 'static> Deployer<S> {
                     let room = match run.trigger {
                         // It belongs to its deployment, not to `concurrency`.
                         RunTrigger::Deploy | RunTrigger::Rollback => true,
+                        // An activation's refresh is not held by
+                        // `concurrency`, only by the space's limit (C18).
+                        RunTrigger::Refresh => here < per_space,
                         _ if context.settings.concurrency == Concurrency::Allow => here < per_space,
                         // `skip` and `queue`: one run of each variant at a
                         // time, and the space's runs together within
@@ -1690,7 +1708,10 @@ impl<S: Store + 'static> Deployer<S> {
         // while it runs (C27). The approved state covers the version, the
         // settings and the secrets, never a run's values, and an
         // integration may have been attached after the run was asked for.
-        let marked = run.params_given && run.requested_by != Some(context.space.owner_id);
+        // So does a variant's run whose values are no longer the variant's
+        // in the present settings, which the approval covers (C10).
+        let marked = (run.params_given && run.requested_by != Some(context.space.owner_id))
+            || !crate::variant_values_hold(&context.space, &context.version.params, run);
         spec.state = (!marked).then_some(state);
         if let Some(id) = context.version.environment_id {
             let _ = inner.store.touch_environment(id, self.now()).await;
@@ -2009,7 +2030,11 @@ impl<S: Store + 'static> Deployer<S> {
         if let Some(output) = &output
             && matches!(
                 run.trigger,
-                RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess | RunTrigger::Schedule
+                RunTrigger::Api
+                    | RunTrigger::Retry
+                    | RunTrigger::SelfAccess
+                    | RunTrigger::Schedule
+                    | RunTrigger::Refresh
             )
         {
             // The store does not publish the output of a run whose row says

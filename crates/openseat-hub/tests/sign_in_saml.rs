@@ -26,6 +26,7 @@ use openseat_hub::startup;
 use openseat_hub::state::App;
 use openseat_store::model::{SamlRequest, ServerRole, Session, User};
 use openseat_store::repo::{EventRepo, GroupRepo, ProviderRepo, SamlRepo, SessionRepo, UserRepo};
+use openseat_types::ErrorCode;
 use openseat_types::api::device::DeviceRequest;
 use openseat_types::api::tokens::TokenScope;
 use openseat_types::config::HubConfig;
@@ -1279,6 +1280,85 @@ async fn a_fresh_sign_in_asks_for_force_authn_and_refuses_a_stale_one() {
         .await
         .unwrap();
     assert!(principal.session_signed_in_at.is_some());
+}
+
+#[tokio::test]
+async fn only_a_sign_in_with_force_authn_counts_as_recent() {
+    let hub = Hub::start(Subject::NameId).await;
+    // `hub-mapping` says the person signed in ten seconds ago. Without
+    // `ForceAuthn` in the request that proves nothing: a provider may say
+    // so of every answer from its own session.
+    let session = hub.sign_in().await;
+    let principal = hub
+        .app
+        .auth
+        .authenticate_session(&session, None)
+        .await
+        .unwrap();
+    assert_eq!(principal.session_signed_in_at, None);
+    assert_eq!(
+        principal
+            .require_recent_session_sign_in(NOW)
+            .unwrap_err()
+            .code,
+        ErrorCode::AuthRecentSigninRequired
+    );
+    // So the token form sends the person to sign in again, with
+    // `ForceAuthn`, and no further.
+    let user = hub.app.store.user_by_name("member").await.unwrap().unwrap();
+    let start = hub
+        .app
+        .auth
+        .begin_fresh_sign_in(&user, "/connect/tokens/new", client(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(forces_authn(&start.redirect));
+
+    // The same answer to a request with `ForceAuthn`, not for an action
+    // that needs a recent sign-in: the session counts as recent from its
+    // `AuthnInstant`, as for one that needs it.
+    let forced = Purpose {
+        force: true,
+        ..Purpose::default()
+    };
+    let waiting = hub.waiting_of(PROVIDER, forced.clone()).await;
+    let answer = hub
+        .post(&hub_case("hub-second-assertion-id"), &waiting, client(1))
+        .await;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
+    let principal = hub
+        .app
+        .auth
+        .authenticate_session(&answer.session().unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(principal.session_signed_in_at, Some(NOW));
+    principal.require_recent_session_sign_in(NOW).unwrap();
+    // A forced answer is still used once.
+    let again = hub.waiting_of(PROVIDER, forced.clone()).await;
+    let reason = hub
+        .refusal(
+            &hub_case("hub-second-assertion-id"),
+            &again.key,
+            &again.cookie(),
+            true,
+            client(1),
+        )
+        .await;
+    assert_eq!(reason.as_deref(), Some("replayed"));
+    // And an old sign-in in answer to `ForceAuthn` is still refused.
+    let stale = hub.waiting_of(PROVIDER, forced).await;
+    let reason = hub
+        .refusal(
+            &hub_case("hub-stale-authn"),
+            &stale.key,
+            &stale.cookie(),
+            true,
+            client(1),
+        )
+        .await;
+    assert_eq!(reason.as_deref(), Some("not_fresh"));
 }
 
 #[tokio::test]

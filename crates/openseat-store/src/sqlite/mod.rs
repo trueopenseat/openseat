@@ -18,6 +18,7 @@ mod saml;
 mod schedules;
 mod sessions;
 mod spaces;
+mod variants;
 
 pub use events::EventWriter;
 

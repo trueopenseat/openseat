@@ -346,12 +346,15 @@ with `openseat tokens create` never counts, and a browser's sign-in
 session never counts for the API.
 
 A sign-in session records when its person signed in, through a provider or
-with a password; renewing the session does not change it. The account
-page's form that creates a token for Posit Connect's clients, and only it,
-takes a session signed in within the last 15 minutes. With an older one the
-page sends the person to sign in again and comes back to the form. Sessions
-made before this release do not know when their person signed in, so their
-person signs in again first. The form, like every form of the Hub's pages,
+with a password; renewing the session does not change it. Through a SAML
+provider, only a sign-in that asked for `ForceAuthn` records it (see
+[Recent sign-ins and `ForceAuthn`](#recent-sign-ins-and-forceauthn)).
+The account page's form that creates a token for Posit Connect's clients,
+and only it, takes a session signed in within the last 15 minutes. With an
+older one, or one that does not record it, the page sends the person to
+sign in again and comes back to the form. Sessions made before this
+release do not know when their person signed in, so their person signs in
+again first. The form, like every form of the Hub's pages,
 is refused when it is posted from another site.
 
 ## When the provider is down
@@ -569,22 +572,29 @@ Posit Connect's tokens need a recent sign-in (see
 [When a sign-in must be recent](#when-a-sign-in-must-be-recent)). With a
 SAML provider, the Hub sends the person to the provider with `ForceAuthn`
 and accepts the answer only if its `AuthnInstant` is within the last five
-minutes. A session counts as signed in recently when its assertion's
-`AuthnInstant` was within five minutes.
+minutes; an older one is refused with the reason `not_fresh`.
 
-This is only as good as the provider's `AuthnInstant`. A provider that
-reports the time of the response, not the time the person proved who they
-are, makes every sign-in through it look recent. **Keycloak 26.8.2 does
-so**: a sign-in that Keycloak answers from its own session, without asking
-for a password, carries the time of the response. With Keycloak, a person
-who signed in to Keycloak hours ago, and to the Hub just now, may use the
-token form without typing a password again. Keycloak honours `ForceAuthn`,
-so the `admin` scope is safe: Keycloak asks for the password again. Results
+Only such a sign-in counts as recent. A session made from an answer to a
+request without `ForceAuthn`, the ordinary "Sign in with ...", never
+counts as recent, whatever its `AuthnInstant` says. A provider may report
+the time of the response, not the time the person proved who they are,
+and **Keycloak 26.8.2 does so**: a sign-in that Keycloak answers from its
+own session, without asking for a password, carries the time of the
+response. So the first time a person opens the token form after an
+ordinary sign-in, the Hub sends them to the provider once more, with
+`ForceAuthn`, and back to the form; for 15 minutes after that the form
+opens at once. The ordinary sign-in itself never asks for `ForceAuthn`.
+The `admin` scope always asks for it.
+
+`ForceAuthn` is only as good as the provider. One that ignores it and
+answers from its own session with an old `AuthnInstant` is refused
+(`not_fresh`). One that ignores it and reports the time of the response
+would pass; Keycloak honours it and asks for the password again. Results
 per provider:
 
 | Provider | `ForceAuthn` honoured | `AuthnInstant` of a sign-in from the provider's session |
 | --- | --- | --- |
-| Keycloak 26.8.2 | yes (tested) | the time of the response (tested): every sign-in looks recent |
+| Keycloak 26.8.2 | yes (tested): the password is asked again | the time of the response (tested); the Hub does not count it as recent |
 | Entra ID, Okta, ADFS, Shibboleth | not tried | not tried |
 
 ### Single logout
@@ -700,7 +710,8 @@ administration console.
 What to know about Keycloak:
 
 *   A sign-in from Keycloak's own session reports the time of the response
-    as `AuthnInstant` (see [Recent sign-ins](#recent-sign-ins-and-forceauthn)).
+    as `AuthnInstant`. The Hub counts only sign-ins with `ForceAuthn` as
+    recent (see [Recent sign-ins](#recent-sign-ins-and-forceauthn)).
 *   `SessionNotOnOrAfter` is the time of the response plus the realm's
     "SSO Session Max", counted again at every response. A Hub session can
     therefore last longer than the Keycloak session it came from, up to
@@ -775,6 +786,10 @@ Tested against Keycloak:
 *   The `admin` scope of `openseat login --admin`, approved on the device
     page: the request carries `ForceAuthn`, Keycloak asks for the password
     again although its session is live, and the CLI gets its token.
+*   The token form for Posit Connect's clients, opened with the session of
+    a sign-in that Keycloak answered without the password: the Hub sends
+    the person to sign in again with `ForceAuthn`, Keycloak asks for the
+    password, and the person comes back to the form, which then opens.
 *   A response changed on its way (one attribute value): refused with the
     reason `signature`. A response posted again: refused (`no_request`).
     An earlier response posted into a new sign-in of the same browser,

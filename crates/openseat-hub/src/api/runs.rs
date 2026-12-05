@@ -238,9 +238,11 @@ pub async fn cancel(
     // takes. A token that may only start and cancel runs may not.
     let (run, space) = find_for(&app, &caller, &id, |run| match run.trigger {
         RunTrigger::Deploy | RunTrigger::Rollback => Needed::Deploy,
-        RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess | RunTrigger::Schedule => {
-            Needed::Run
-        }
+        RunTrigger::Api
+        | RunTrigger::Retry
+        | RunTrigger::SelfAccess
+        | RunTrigger::Schedule
+        | RunTrigger::Refresh => Needed::Run,
     })
     .await?;
     let run = app

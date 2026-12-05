@@ -16,7 +16,7 @@ use openseat_types::id::{OutputId, SpaceId};
 use openseat_types::plan::is_plain_relative;
 use openseat_types::ports::{OutputDir, OutputLocator, StaticContent};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -317,11 +317,12 @@ impl<S: Store + 'static> Deployer<S> {
     /// Deletes the outputs of a space that are no longer kept, and the
     /// records and logs of runs beyond `runs_kept`.
     ///
-    /// The current output and the one before it are never deleted. Others
-    /// beyond `outputs_kept` go once they have not been current for the
-    /// grace period. Returns how many outputs were deleted. Only the
-    /// default rendering's outputs are counted and deleted here; those of
-    /// variants are kept.
+    /// The default rendering keeps `outputs_kept` outputs, and each variant
+    /// two (C19), counted apart. The current output and the one before it
+    /// are never deleted. Others go once they have not been current for
+    /// the grace period. Returns how many outputs were deleted. What is
+    /// kept of a variant that left the settings is counted the same way
+    /// until its seven days are over.
     pub(crate) async fn prune_job(
         &self,
         space: SpaceId,
@@ -330,14 +331,47 @@ impl<S: Store + 'static> Deployer<S> {
         now: Millis,
     ) -> Result<u64> {
         let inner = &self.inner;
-        let outputs: Vec<Output> = inner
-            .store
-            .list_outputs(space)
-            .await?
-            .into_iter()
-            .filter(|o| o.variant.is_empty())
-            .collect();
-        let current = inner.store.current_output(space, "").await?.map(|o| o.id);
+        let mut renderings: BTreeMap<String, Vec<Output>> = BTreeMap::new();
+        for output in inner.store.list_outputs(space).await? {
+            renderings
+                .entry(output.variant.clone())
+                .or_default()
+                .push(output);
+        }
+        let mut deleted = 0;
+        for (variant, outputs) in &renderings {
+            let kept = if variant.is_empty() {
+                usize::try_from(outputs_kept).unwrap_or(usize::MAX)
+            } else {
+                VARIANT_OUTPUTS_KEPT
+            };
+            let current = inner
+                .store
+                .current_output(space, variant)
+                .await?
+                .map(|o| o.id);
+            deleted += self
+                .prune_outputs(space, outputs, current, kept, now)
+                .await?;
+        }
+        for run in inner.store.prune_runs(space, runs_kept.max(1), now).await? {
+            let _ = std::fs::remove_file(openseat_exec::runs::run_log(&inner.layout, run));
+        }
+        Ok(deleted)
+    }
+
+    /// Deletes the outputs of one rendering, newest first in `outputs`,
+    /// beyond the `kept` newest, except `current` and the one current
+    /// before it, once they have not been current for the grace period.
+    async fn prune_outputs(
+        &self,
+        space: SpaceId,
+        outputs: &[Output],
+        current: Option<OutputId>,
+        kept: usize,
+        now: Millis,
+    ) -> Result<u64> {
+        let inner = &self.inner;
         let previous = outputs
             .iter()
             .filter(|o| o.superseded_at.is_some())
@@ -345,9 +379,8 @@ impl<S: Store + 'static> Deployer<S> {
             .map(|o| o.id);
         let grace =
             Millis::try_from(inner.config.runs.output_grace.as_millis()).unwrap_or(Millis::MAX);
-        let kept = usize::try_from(outputs_kept).unwrap_or(usize::MAX).max(1);
         let mut deleted = 0;
-        for output in outputs.iter().skip(kept) {
+        for output in outputs.iter().skip(kept.max(1)) {
             if Some(output.id) == current || Some(output.id) == previous {
                 continue;
             }
@@ -367,20 +400,19 @@ impl<S: Store + 'static> Deployer<S> {
                 .map_err(|e| internal(e.to_string()))?;
             removed.map_err(|e| io_error("cannot remove an output", &e))?;
             deleted += 1;
-            self.event(
-                "output.deleted",
-                space,
-                None,
-                None,
-                json!({ "output": output.id.to_string() }),
-            );
-        }
-        for run in inner.store.prune_runs(space, runs_kept.max(1), now).await? {
-            let _ = std::fs::remove_file(openseat_exec::runs::run_log(&inner.layout, run));
+            let mut detail = json!({ "output": output.id.to_string() });
+            if !output.variant.is_empty() {
+                detail["variant"] = json!(output.variant);
+            }
+            self.event("output.deleted", space, None, None, detail);
         }
         Ok(deleted)
     }
 }
+
+/// How many outputs a variant keeps: the one it serves and the one before
+/// (C19).
+pub(crate) const VARIANT_OUTPUTS_KEPT: usize = 2;
 
 /// The error code of an output that cannot be published.
 pub(crate) const REFUSED: ErrorCode = ErrorCode::RunOutputRefused;
