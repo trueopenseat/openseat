@@ -2238,6 +2238,7 @@ fn a_connect_token_from_the_account_page_needs_a_new_provider_sign_in() {
 }
 
 /// The start of `openseat login`, or of `openseat login --fresh`.
+#[cfg(feature = "connect")]
 fn device_start_fresh(world: &World, fresh: bool) -> (String, String) {
     let body = format!("{{\"label\":\"build server\",\"fresh\":{fresh}}}");
     let reply = world.api("POST", "/api/v1/auth/device", None, Some(&body));
@@ -2250,6 +2251,7 @@ fn device_start_fresh(world: &World, fresh: bool) -> (String, String) {
 }
 
 /// The token of an approved device code, after the polling interval.
+#[cfg(feature = "connect")]
 fn device_token(world: &World, device_code: &str) -> String {
     world.clock.0.fetch_add(6_000, Ordering::Relaxed);
     let poll = world.device_poll(device_code);
@@ -2258,6 +2260,7 @@ fn device_token(world: &World, device_code: &str) -> String {
 }
 
 /// A token of Posit Connect's form, made with `token` (B14 and §7).
+#[cfg(feature = "connect")]
 fn connect_token_with(world: &World, token: &str) -> Reply {
     world.api(
         "POST",
