@@ -771,6 +771,9 @@ fn status(ctx: &Ctx) -> Result<()> {
         for p in &s.backend.protections {
             let state = if p.present {
                 "present".to_owned()
+            } else if let Some(held) = &p.held_missing {
+                // What the safeguards hold, whatever the backend declares.
+                format!("held {}", output::clean(held))
             } else if p.pending {
                 // What a deployment that requires it reads (C109).
                 let last = p

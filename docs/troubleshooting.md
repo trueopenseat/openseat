@@ -1677,7 +1677,9 @@ the Hub stores. There are two cases.
   partial, or `fs_isolation` missing, for instances or for builds. Run
   `openseat-hub check`: it says which protection is missing and why. Fix the host (see
   [`[isolation]`](configuration.md#isolation)), then restart the Hub so
-  that it probes again.
+  that it probes again. `check` records nothing: once its own probe
+  finds present what the Hub recorded missing, it says that the running
+  Hub keeps it missing until it is restarted.
 
 While that lasts the Hub stores no secret, creates no integration,
 stores no connection and releases no external token. Deleting them
@@ -1757,7 +1759,9 @@ be read"). `openseat-hub check` says `as decided by an earlier probe
 of a later one. In `openseat admin status`, a protection the backend
 declares pending now is shown `PENDING`, with when it was last decided,
 never as present: a deployment that requires it is refused as pending.
-`established at` is the time of the last probe that answered. A
+A protection the safeguards hold missing or partial is shown `held`
+with its reason, also while the backend declares it present again and
+no probe that found so was recorded. `established at` is the time of the last probe that answered. A
 database from stage 3d holds no recorded check, so the upgrade starts
 with nothing decided.
 
