@@ -9,11 +9,20 @@
 //! for each interpreter and tool what `<path> --version` printed (the
 //! first 4 KiB of its output and error, given 10 s) and how it ended.
 //! Ends with 0 when it could look; a path that does not run is a result.
+//!
+//! Each `--version` runs in a process group of its own, and the signals
+//! the shim passes on (`signals`) go to that group while it runs. One that
+//! comes between two of them is dropped.
 
 use crate::json;
+use crate::signals::{self, Group};
+use nix::sys::signal::Signal;
+use rustix::process::{WaitId, WaitIdOptions};
 use std::ffi::OsString;
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How long a `--version` may take.
@@ -58,10 +67,45 @@ fn os_release() -> Vec<(String, String)> {
         .collect()
 }
 
+/// The group signals go to; its thread starts with the first `--version`.
+fn group() -> &'static Arc<Group> {
+    static GROUP: OnceLock<Arc<Group>> = OnceLock::new();
+    GROUP.get_or_init(|| {
+        let group = Arc::new(Group::default());
+        let _ = signals::pass_on(Arc::clone(&group));
+        group
+    })
+}
+
+/// Whether `pid` has ended, without reaping it.
+fn has_ended(pid: u32) -> bool {
+    let Some(pid) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return true;
+    };
+    !matches!(
+        rustix::process::waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
+        ),
+        Ok(None)
+    )
+}
+
 /// What `<path> --version` printed and how it ended.
 fn version(path: &OsString) -> String {
     let shown = json::string(&path.to_string_lossy());
-    let child = Command::new(path)
+    // A path that cannot be run is said here: started through the shim's
+    // mode `start` (`signals::unblocked`), it would be a status.
+    if let Err(e) = rustix::fs::access(path, rustix::fs::Access::EXEC_OK) {
+        return format!(
+            "{{\"path\":{shown},\"ran\":false,\"error\":{}}}",
+            json::string(&std::io::Error::from(e).to_string())
+        );
+    }
+    let child = signals::unblocked(path)
         .arg("--version")
         .env_clear()
         .envs(
@@ -72,6 +116,7 @@ fn version(path: &OsString) -> String {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn();
     let mut child = match child {
         Ok(child) => child,
@@ -104,19 +149,25 @@ fn version(path: &OsString) -> String {
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
     );
+    let group = group();
+    if let Ok(pid) = i32::try_from(child.id()) {
+        group.set(pid);
+    }
     let started = Instant::now();
+    // The group is cleared before its first process is reaped, so that a
+    // signal never reaches a group id given to another process.
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() < VERSION_TIME => {
-                std::thread::sleep(Duration::from_millis(20))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
+        if has_ended(child.id()) {
+            group.clear();
+            break child.wait().ok();
         }
+        if started.elapsed() >= VERSION_TIME {
+            group.send(Signal::SIGKILL);
+            group.clear();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     };
     let text = |handle: std::io::Result<std::thread::JoinHandle<Vec<u8>>>| {
         handle.ok().and_then(|h| h.join().ok()).unwrap_or_default()

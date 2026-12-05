@@ -23,7 +23,8 @@
 //! So nothing follows a link, nothing resolves a path string twice, no
 //! special file is opened, no device or set-id file is created, nothing is
 //! allocated from a size or a count that content chose, and every refusal
-//! names the entry. It depends on `rustix` only.
+//! names the entry. The library uses `rustix` only; the program also uses
+//! `nix` for signals and descriptors.
 
 pub mod archive;
 pub mod envfile;

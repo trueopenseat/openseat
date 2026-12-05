@@ -15,7 +15,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const SHIM: &str = env!("CARGO_BIN_EXE_shim");
+/// The shim tested: the one Cargo built for these tests, or the one
+/// `OPENSEAT_TEST_SHIM` names (the static build, for instance).
+static SHIM: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    std::env::var("OPENSEAT_TEST_SHIM").unwrap_or_else(|_| env!("CARGO_BIN_EXE_shim").to_owned())
+});
 
 /// A runtime directory with an environment file, and a log file.
 struct Run {
@@ -58,7 +62,7 @@ impl Run {
     }
 
     fn command(&self, extra: &[&str], command: &[&str]) -> Command {
-        let mut c = Command::new(SHIM);
+        let mut c = Command::new(&*SHIM);
         c.arg("exec")
             .arg("--env")
             .arg(self.run.join("env"))
@@ -213,32 +217,350 @@ fn the_rest_of_the_group_is_ended_and_reaped_when_the_workload_ends() {
     assert!(!Path::new(&format!("/proc/{pid}")).exists());
 }
 
+/// Waits until `path` holds a line, for at most 10 s.
+fn wait_for_line(path: &Path) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if text.ends_with('\n') || Instant::now() > deadline {
+            return text;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The signals blocked of process `pid`, from `/proc/<pid>/status`.
+fn blocked(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|line| line.strip_prefix("SigBlk:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .unwrap_or(0)
+}
+
+/// Whether TERM (15) is in a mask of `/proc/<pid>/status`.
+fn has_term(mask: u64) -> bool {
+    mask & (1 << (15 - 1)) != 0
+}
+
+fn term(pid: u32) {
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap(),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+}
+
+/// A grandchild that writes `term` to `$OUT` when TERM reaches it; its
+/// parent, the command, waits for it and then ends with 3. The command
+/// writes the grandchild's pid to `$READY` once both have their traps.
+const TRAPPED: &str =
+    r#"trap 'echo term > "$OUT"; exit 0' TERM; echo $$ > "$READY"; while :; do sleep 0.1; done"#;
+const LEADER: &str =
+    r#"trap 'wait $child; exit 3' TERM; /bin/sh -c "$TRAPPED" & child=$!; wait $child"#;
+
 #[test]
-#[ignore = "signals are not passed on: rustix gives sigaction, sigprocmask and sigwait only as \
-            unsafe functions, which the workspace forbids (see src/exec.rs and the report of 4.3-B)"]
 fn term_reaches_the_whole_group() {
+    let ready = tempfile::NamedTempFile::new().unwrap();
+    let ready_path = ready.path().display().to_string();
+    let b = Run::new(&[("TRAPPED", TRAPPED), ("READY", &ready_path)]);
+    let mut child = b.command(&[], &["/bin/sh", "-c", LEADER]).spawn().unwrap();
+    let grandchild: i32 = wait_for_line(ready.path()).trim().parse().unwrap();
+    term(child.id());
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(3), "{}", b.log());
+    assert_eq!(b.out().trim(), "term", "{}", b.log());
+    assert!(!alive(grandchild));
+    let record = b.record();
+    assert_eq!((record.status, record.signal), (Some(3), None));
+    assert!(!record.deadline);
+}
+
+#[test]
+fn a_term_to_the_shim_ends_the_command_and_the_record_says_so() {
     let b = Run::new(&[]);
     let mut child = b
         .command(
             &[],
-            &["/bin/sh", "-c", r#"sleep 60 & echo $! > "$OUT"; wait"#],
+            &["/bin/sh", "-c", r#"echo $$ > "$OUT"; exec sleep 60"#],
         )
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while b.out().trim().is_empty() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+    wait_for_line(&b.out);
+    let started = Instant::now();
+    term(child.id());
+    let status = child.wait().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(status.code(), Some(128 + 15), "{}", b.log());
+    let record = b.record();
+    assert_eq!((record.status, record.signal), (None, Some(15)));
+    assert!(!record.deadline);
+}
+
+#[test]
+fn a_command_that_ignores_term_is_ended_by_the_deadline_as_before() {
+    let b = Run::new(&[]);
+    let started = Instant::now();
+    let mut child = b
+        .command(
+            &["--deadline", "1"],
+            &[
+                "/bin/sh",
+                "-c",
+                r#"trap '' TERM; echo ready > "$OUT"; while :; do sleep 0.1; done"#,
+            ],
+        )
+        .spawn()
+        .unwrap();
+    wait_for_line(&b.out);
+    // Passed on and ignored.
+    term(child.id());
+    let status = child.wait().unwrap();
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(5), "{took:?}");
+    assert!(took < Duration::from_secs(30), "{took:?}");
+    assert_eq!(status.code(), Some(128 + 9), "{}", b.log());
+    let record = b.record();
+    assert_eq!(record.signal, Some(9));
+    assert!(record.deadline);
+}
+
+#[test]
+fn a_signal_that_comes_before_the_command_starts_is_not_lost() {
+    // The shim is stopped as soon as it has blocked TERM; while it is
+    // stopped and has no child, TERM is sent. Tried until that moment is
+    // caught before the command has started.
+    for _ in 0..50 {
+        let b = Run::new(&[]);
+        let mut child = b.command(&[], &["sleep", "60"]).spawn().unwrap();
+        let pid = child.id();
+        let raw = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        while !has_term(blocked(pid)) {
+            std::hint::spin_loop();
+        }
+        rustix::process::kill_process(raw, rustix::process::Signal::STOP).unwrap();
+        // Stopped once its state says so.
+        while !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .unwrap_or_default()
+            .rsplit(')')
+            .next()
+            .unwrap_or("")
+            .trim_start()
+            .starts_with('T')
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let children: String = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|t| std::fs::read_to_string(t.path().join("children")).unwrap_or_default())
+            .collect();
+        let before = children.trim().is_empty();
+        let started = Instant::now();
+        term(pid);
+        rustix::process::kill_process(raw, rustix::process::Signal::CONT).unwrap();
+        let status = child.wait().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the TERM was lost"
+        );
+        assert_eq!(status.code(), Some(128 + 15), "{}", b.log());
+        assert_eq!(b.record().signal, Some(15));
+        if before {
+            return;
+        }
     }
-    let pid: i32 = b.out().trim().parse().unwrap();
-    rustix::process::kill_process(
-        rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap(),
-        rustix::process::Signal::TERM,
+    panic!("the command had always started before the shim could be stopped");
+}
+
+#[test]
+fn signals_after_the_command_ended_do_nothing_wrong() {
+    // The command ignores TERM and ends with 7 by itself; TERM is sent to
+    // the shim again and again until the shim has ended.
+    let b = Run::new(&[]);
+    let mut child = b
+        .command(
+            &[],
+            &[
+                "/bin/sh",
+                "-c",
+                r#"trap '' TERM; echo ready > "$OUT"; sleep 0.3; exit 7"#,
+            ],
+        )
+        .spawn()
+        .unwrap();
+    wait_for_line(&b.out);
+    let pid = rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(status.code(), Some(7), "{}", b.log());
+    let record = b.record();
+    assert_eq!((record.status, record.signal), (Some(7), None));
+}
+
+/// The line `SigBlk:` of a log, as a mask.
+fn sig_blk(text: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("SigBlk:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+}
+
+#[test]
+fn the_command_starts_with_no_signal_blocked() {
+    // `grep` itself, not a shell: `dash` empties its mask when it starts,
+    // and would hide a mask the shim left blocked.
+    let grep = ["grep", "^SigBlk:", "/proc/self/status"];
+    let b = Run::new(&[]);
+    let output = b.command(&[], &grep).output().unwrap();
+    assert!(output.status.success(), "exec: {output:?} {}", b.log());
+    assert_eq!(sig_blk(&b.log()), Some(0), "exec: {}", b.log());
+
+    let b = Run::new(&[]);
+    let socket = b.run.join("proxy.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let output = Command::new(&*SHIM)
+        .args(["relay", "--socket"])
+        .arg(&socket)
+        .args(["--port", &port.to_string(), "--log"])
+        .arg(&b.log)
+        .arg("--env")
+        .arg(b.run.join("env"))
+        .arg("--")
+        .args(grep)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "relay: {output:?} {}", b.log());
+    assert_eq!(sig_blk(&b.log()), Some(0), "relay: {}", b.log());
+
+    // `selftest` runs `<tool> --version`: here a Perl script (perl-base is
+    // part of every Debian and Ubuntu installation) that writes its mask.
+    let perl = Path::new("/usr/bin/perl");
+    if !perl.exists() {
+        eprintln!(
+            "skipped: the part of the_command_starts_with_no_signal_blocked for `selftest` needs /usr/bin/perl"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("mask");
+    let tool = dir.path().join("tool");
+    std::fs::write(
+        &tool,
+        format!(
+            "#!/usr/bin/perl\nopen(my $in, '<', '/proc/self/status') or die;\n\
+             open(my $out, '>', '{}') or die;\nprint $out grep {{ /^SigBlk:/ }} <$in>;\n",
+            out.display()
+        ),
     )
     .unwrap();
-    let status = child.wait().unwrap();
-    assert_eq!(status.code(), Some(128 + 15));
-    assert!(!alive(pid));
-    assert_eq!(b.record().signal, Some(15));
+    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let output = Command::new(&*SHIM)
+        .args(["selftest", "--tool"])
+        .arg(&tool)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "selftest: {output:?}");
+    let written = std::fs::read_to_string(&out).unwrap_or_default();
+    assert_eq!(
+        sig_blk(&written),
+        Some(0),
+        "selftest: {written:?} {output:?}"
+    );
+}
+
+#[test]
+fn the_command_gets_no_descriptor_the_shim_inherited() {
+    // Descriptor 50, not close-on-exec, is open in the shim's parent.
+    let file = tempfile::tempfile().unwrap();
+    let high = rustix::io::fcntl_dupfd_cloexec(&file, 50).unwrap();
+    rustix::io::fcntl_setfd(&high, rustix::io::FdFlags::empty()).unwrap();
+    let number = std::os::fd::AsRawFd::as_raw_fd(&high);
+    // `ls` lists its own descriptor of the directory too: the lowest free
+    // number, 3.
+    let list = r#"ls /proc/self/fd > "$OUT""#;
+    // Without the shim, the command would get it.
+    let direct = Command::new("/bin/sh")
+        .args(["-c", &list.replace("\"$OUT\"", "/dev/stdout")])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&direct.stdout)
+            .split_whitespace()
+            .any(|n| n == number.to_string()),
+        "{direct:?}"
+    );
+    let b = Run::new(&[]);
+    let output = b.sh(list);
+    assert!(output.status.success(), "{output:?}");
+    let seen: Vec<String> = b.out().split_whitespace().map(str::to_owned).collect();
+    assert_eq!(seen, ["0", "1", "2", "3"], "{}", b.log());
+    drop(high);
+}
+
+/// The shim as the first process of a new pid namespace, as in a
+/// container: a TERM from outside reaches the command. Needs root and
+/// `unshare`; skipped by name where the namespace cannot be made, unless
+/// `OPENSEAT_TEST_AS_ROOT` is set.
+#[test]
+fn as_the_first_process_of_a_pid_namespace_term_reaches_the_command() {
+    let can = rustix::process::geteuid().is_root()
+        && Command::new("unshare")
+            .args(["--pid", "--fork", "--mount-proc", "true"])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+    if !can {
+        assert!(
+            std::env::var_os("OPENSEAT_TEST_AS_ROOT").is_none(),
+            "a pid namespace cannot be made here and OPENSEAT_TEST_AS_ROOT is set"
+        );
+        eprintln!(
+            "skipped: as_the_first_process_of_a_pid_namespace_term_reaches_the_command \
+             needs root and `unshare --pid`"
+        );
+        return;
+    }
+    let ready = tempfile::NamedTempFile::new().unwrap();
+    let ready_path = ready.path().display().to_string();
+    let b = Run::new(&[("TRAPPED", TRAPPED), ("READY", &ready_path)]);
+    let shim = b.command(&[], &["/bin/sh", "-c", LEADER]);
+    let mut outer = Command::new("unshare");
+    outer
+        .args(["--pid", "--fork", "--mount-proc", "--"])
+        .arg(shim.get_program())
+        .args(shim.get_args())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin");
+    let mut unshare = outer.spawn().unwrap();
+    wait_for_line(ready.path());
+    // The shim, seen from here: the child of `unshare`.
+    let children =
+        std::fs::read_to_string(format!("/proc/{0}/task/{0}/children", unshare.id())).unwrap();
+    let shim_pid: u32 = children.split_whitespace().next().unwrap().parse().unwrap();
+    let ns_pid = std::fs::read_to_string(format!("/proc/{shim_pid}/status"))
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("NSpid:").map(str::to_owned))
+        .unwrap();
+    assert_eq!(ns_pid.split_whitespace().last(), Some("1"), "{ns_pid}");
+    let started = Instant::now();
+    term(shim_pid);
+    let status = unshare.wait().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(status.code(), Some(3), "{}", b.log());
+    assert_eq!(b.out().trim(), "term", "{}", b.log());
+    assert_eq!(b.record().status, Some(3));
 }
 
 #[test]
@@ -300,7 +622,7 @@ fn a_missing_log_or_bad_arguments_end_the_shim_before_anything_runs() {
         &["selftest", "--interpreter"],
         &["relay", "--port", "3128", "--", "true"],
     ] {
-        let output = Command::new(SHIM).args(args).output().unwrap();
+        let output = Command::new(&*SHIM).args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(
             !String::from_utf8_lossy(&output.stderr).contains("panicked"),
@@ -382,14 +704,15 @@ fn relay_carries_the_workloads_connections_to_the_proxy_socket() {
         .unwrap()
         .port();
     let address = format!("127.0.0.1:{port}");
-    let output = Command::new(SHIM)
+    let output = Command::new(&*SHIM)
         .args(["relay", "--socket"])
         .arg(&socket)
         .args(["--port", &port.to_string(), "--log"])
         .arg(&log)
         .args(["--", "/bin/sh", "-c"])
         .arg(format!(
-            "{SHIM} probe net {address}; n=0; while [ ! -e {} ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done; test -e {}",
+            "{} probe net {address}; n=0; while [ ! -e {} ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done; test -e {}",
+            *SHIM,
             reached.display(),
             reached.display()
         ))
@@ -407,7 +730,7 @@ fn relay_carries_the_workloads_connections_to_the_proxy_socket() {
         .local_addr()
         .unwrap()
         .port();
-    let output = Command::new(SHIM)
+    let output = Command::new(&*SHIM)
         .args(["relay", "--socket"])
         .arg(&socket)
         .args(["--port", &port.to_string(), "--log"])
@@ -421,7 +744,11 @@ fn relay_carries_the_workloads_connections_to_the_proxy_socket() {
 // ------------------------------------------------------------------- maint
 
 fn maint(args: &[&Path]) -> Output {
-    Command::new(SHIM).arg("maint").args(args).output().unwrap()
+    Command::new(&*SHIM)
+        .arg("maint")
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 fn s(text: &str) -> &Path {
@@ -460,7 +787,7 @@ fn maint_packs_unpacks_empties_makes_and_removes() {
     );
     // Limits are passed on.
     let small = dir.path().join("small");
-    let refused = Command::new(SHIM)
+    let refused = Command::new(&*SHIM)
         .args(["maint", "pack"])
         .args([&tree, &small])
         .args(["--max-entries", "1"])
@@ -538,7 +865,7 @@ fn maint_finish_build_makes_an_environment_read_only_or_removes_it() {
 fn probe_and_selftest_print_one_json_object() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        let output = Command::new(SHIM)
+        let output = Command::new(&*SHIM)
             .args(args)
             .stdin(Stdio::null())
             .output()
