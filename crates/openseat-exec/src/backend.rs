@@ -748,6 +748,13 @@ pub trait Backend: Send + Sync + 'static {
     /// not find out. The last two say nothing about the run: ask again.
     fn run_status(&self, run: &RunRef) -> impl Future<Output = Result<RunStatus>> + Send;
 
+    /// Whether this backend was ever asked to start the run, from its own
+    /// record of the start: `Some(true)` when the record is there,
+    /// `Some(false)` when there is none, `None` when the backend keeps no
+    /// such record or cannot read it. The Hub asks it of a run it found
+    /// gone, to say whether a Hub stopped before it asked for the start.
+    fn run_was_started(&self, run: &RunRef) -> impl Future<Output = Option<bool>> + Send;
+
     /// Ends a run that is still going: asks, then ends it by force after
     /// the grace period. A run that has ended already is left as it is.
     fn stop_run(&self, run: &RunRef, grace: Duration) -> impl Future<Output = Result<()>> + Send;
@@ -872,6 +879,7 @@ pub trait DynBackend: Send + Sync + 'static {
     fn remove_space(&self, space: SpaceId) -> BoxFuture<'_, Result<()>>;
     fn start_run(&self, spec: RunSpec) -> BoxFuture<'_, Result<RunRef>>;
     fn run_status<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Result<RunStatus>>;
+    fn run_was_started<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Option<bool>>;
     fn stop_run<'a>(&'a self, run: &'a RunRef, grace: Duration) -> BoxFuture<'a, Result<()>>;
     fn finish_run<'a>(
         &'a self,
@@ -971,6 +979,9 @@ impl<T: Backend> DynBackend for T {
     }
     fn run_status<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Result<RunStatus>> {
         Box::pin(Backend::run_status(self, run))
+    }
+    fn run_was_started<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Option<bool>> {
+        Box::pin(Backend::run_was_started(self, run))
     }
     fn stop_run<'a>(&'a self, run: &'a RunRef, grace: Duration) -> BoxFuture<'a, Result<()>> {
         Box::pin(Backend::stop_run(self, run, grace))

@@ -2081,6 +2081,9 @@ async fn a_render_left_behind_that_cannot_be_stopped_still_counts_for_its_space(
     assert_eq!(stray(&hub).await, [render]);
 }
 
+/// The backend was asked to start this run, and its record says so: the
+/// message says the run was started and is gone, never that the Hub
+/// stopped before the start (C123(4)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_that_was_lost_with_its_host_is_recorded_as_lost() {
     let hub = Hub::new().await;
@@ -2100,14 +2103,20 @@ async fn a_run_that_was_lost_with_its_host_is_recorded_as_lost() {
     let run = ended(&hub, going.id).await;
     assert_eq!(run.state, RunState::Lost);
     assert_eq!(run.reason, Some(ErrorCode::RunLost));
+    let message = run.message.unwrap_or_default();
+    assert!(
+        message.contains("the run was started and is gone"),
+        "{message}"
+    );
+    assert!(!message.contains("the Hub stopped"), "{message}");
 }
 
 /// A run is recorded `running` before its backend is asked to start it.
 /// A Hub that stops in between leaves a run that the store says is going
 /// and that nothing started. The next Hub finds no unit and no result: the
 /// run is lost, whatever its time limit, and its message says that the
-/// Hub may have stopped before the start. Seeing a run `running` is not
-/// seeing its script run.
+/// Hub stopped before the start: the backend has no record of being
+/// asked. Seeing a run `running` is not seeing its script run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_whose_start_a_stopped_hub_cut_off_is_recorded_as_lost() {
     let hub = Hub::new().await;
@@ -2141,9 +2150,10 @@ async fn a_run_whose_start_a_stopped_hub_cut_off_is_recorded_as_lost() {
     assert_eq!(run.reason, Some(ErrorCode::RunLost));
     let message = run.message.unwrap_or_default();
     assert!(
-        message.contains("the Hub stopped before the run's unit was started"),
+        message.contains("the Hub stopped before the run was started"),
         "{message}"
     );
+    assert!(!message.contains("was started and is gone"), "{message}");
     // The run is not started by the Hub that took it up.
     assert!(hub.fake.running_runs().is_empty());
     // The task of the Hub that stopped is let go; it is released.

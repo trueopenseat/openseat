@@ -1141,6 +1141,14 @@ pub struct RunParams<'a> {
     pub timeout: std::time::Duration,
 }
 
+/// The stop time of a run's unit, in microseconds. systemd uses it twice
+/// for a run: as the wait from SIGTERM to SIGKILL when the run is stopped
+/// or reaches its time limit, and as the time the `ExecStopPost` step
+/// that writes the run's result may take. With the two seconds of an
+/// instance a slow host could kill that step before it wrote the result,
+/// and a run that had ended would read as one that was never set up.
+pub const RUN_STOP_TIME_USEC: u64 = 10_000_000;
+
 /// The unit of a run: the sandbox of an instance, with what experiment
 /// E13 of stage 2a found a run needs.
 ///
@@ -1150,6 +1158,8 @@ pub struct RunParams<'a> {
 ///     it however the unit ended: exit, signal, time limit, out of memory.
 /// *   `RuntimeMaxUSec`: the time limit holds while neither the Hub nor
 ///     the helper is running.
+/// *   `TimeoutStopUSec`: ten seconds, not the two of an instance (see
+///     [`RUN_STOP_TIME_USEC`]).
 pub fn run(host: &Host, p: &RunParams<'_>) -> Unit {
     let mut roots: Vec<PathBuf> = p
         .interpreter
@@ -1243,9 +1253,10 @@ pub fn run(host: &Host, p: &RunParams<'_>) -> Unit {
             tmp_size(p.limits.memory.as_bytes()),
         )
         .into_iter()
-        .filter(|property| property.name != "RemainAfterExit"),
+        .filter(|property| !["RemainAfterExit", "TimeoutStopUSec"].contains(&property.name)),
     );
     properties.push(prop("RemainAfterExit", Value::Bool(false)));
+    properties.push(prop("TimeoutStopUSec", Value::U64(RUN_STOP_TIME_USEC)));
     properties.extend(limits(
         p.limits.cpu,
         p.limits.memory.as_bytes(),
@@ -2289,6 +2300,26 @@ mod tests {
             Some(Value::Filter { allow: true, names }) => names.clone(),
             other => panic!("RestrictAddressFamilies: {other:?}"),
         }
+    }
+
+    /// A run's unit has ten seconds of stop time, once: for the step that
+    /// writes its result and for the wait from SIGTERM to SIGKILL. An
+    /// instance keeps its two.
+    #[test]
+    fn a_run_has_ten_seconds_to_stop_and_an_instance_keeps_two() {
+        let unit = run_unit_of(Network::Deny, false);
+        let stop: Vec<&Value> = unit
+            .properties
+            .iter()
+            .filter(|p| p.name == "TimeoutStopUSec")
+            .map(|p| &p.value)
+            .collect();
+        assert_eq!(stop, [&Value::U64(10_000_000)]);
+        let instance = Fixture::new().unit(Network::Deny, "/usr/bin/python3.12");
+        assert_eq!(
+            instance.get("TimeoutStopUSec"),
+            Some(&Value::U64(2_000_000))
+        );
     }
 
     /// A run whose content type asks for a loopback interface (Quarto

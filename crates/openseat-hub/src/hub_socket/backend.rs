@@ -223,6 +223,10 @@ impl DynBackend for SocketBackend {
         self.inner.run_status(run)
     }
 
+    fn run_was_started<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Option<bool>> {
+        self.inner.run_was_started(run)
+    }
+
     fn stop_run<'a>(&'a self, run: &'a RunRef, grace: Duration) -> BoxFuture<'a, Result<()>> {
         self.inner.stop_run(run, grace)
     }

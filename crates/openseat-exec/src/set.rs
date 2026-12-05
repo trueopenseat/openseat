@@ -985,6 +985,13 @@ impl Backends {
         self.of_run(run).await?.backend.stop_run(run, grace).await
     }
 
+    /// Whether the run's backend was asked to start it (see
+    /// [`crate::backend::Backend::run_was_started`]). Refused as the other
+    /// operations of a run are when no backend is known for it.
+    pub async fn run_was_started(&self, run: &RunRef) -> Result<Option<bool>> {
+        Ok(self.of_run(run).await?.backend.run_was_started(run).await)
+    }
+
     pub async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
         self.of_run(run)
             .await?

@@ -381,7 +381,16 @@ logged.
 A Hub that is stopped at the moment it starts a run can leave a run that is
 recorded as `running` and has no unit. When the Hub is back, that run ends
 as `lost` (`run.lost`); with `retries` it is tried again. This was seen in
-a host test that stopped the Hub right after it asked for a run.
+a host test that stopped the Hub right after it asked for a run. Its
+message says that the Hub stopped before the run was started only when the
+backend has no record of being asked to start it (the helper's record of
+the start, or the `process` backend's own record of the process);
+otherwise it says that the run was started and is gone.
+
+On the `systemd` backend a run's unit has ten seconds to stop: when a run
+is stopped or reaches its time limit, its program gets SIGTERM and, ten
+seconds later, SIGKILL; the step that then writes the run's result has ten
+seconds of its own.
 
 The render of a deployment is different. A deployment does not survive a
 restart of the Hub, so a Hub that starts stops such a render and records it
