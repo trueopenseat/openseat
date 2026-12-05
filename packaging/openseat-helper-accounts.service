@@ -12,7 +12,22 @@
 #
 # It needs no bus and no network: it reads the configuration, the host's
 # own accounts and the data directory, and writes /run/userdb and the
-# root-owned marks under /var/lib/openseat/spaces.
+# root-owned marks under /var/lib/openseat/spaces. It holds the same lock
+# as the helper (/run/userdb/.openseat-helper.lock) while it writes, and
+# stays active after it ran (RemainAfterExit=yes), so a later start of a
+# service does not run it again.
+#
+# What it does not cover: a data directory that is not mounted by
+# local-fs.target (a network or `nofail` mount; RequiresMountsFor= below
+# then orders this unit after it, which may be too late, or fails it), and
+# services without default dependencies that use dynamic users, which may
+# start beside it. Every start of a unit of a space checks the space's id
+# again in any case. An installation whose `server.data_dir` is not
+# /var/lib/openseat adds a drop-in with `RequiresMountsFor=` and
+# `ReadWritePaths=` for its directory (docs/platforms.md).
+#
+# Start it by hand only while the helper is stopped:
+# `systemctl restart openseat-helper` does the same under its own lock.
 
 [Unit]
 Description=True Open Seat: accounts of the helper's user ids
@@ -22,9 +37,12 @@ After=local-fs.target systemd-sysusers.service systemd-tmpfiles-setup.service
 Before=sysinit.target shutdown.target
 Conflicts=shutdown.target
 ConditionPathExists=/etc/openseat/hub.toml
+# The packaged data directory, `server.data_dir`'s default.
+RequiresMountsFor=/var/lib/openseat
 
 [Service]
 Type=oneshot
+RemainAfterExit=yes
 User=root
 ExecStart=/usr/lib/openseat/openseat-helper restore-accounts --config /etc/openseat/hub.toml
 UMask=0077

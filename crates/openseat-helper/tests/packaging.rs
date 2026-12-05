@@ -326,6 +326,19 @@ fn the_accounts_are_written_early_in_the_boot_before_any_dynamic_user_can_start(
     let unit = packaged("openseat-helper-accounts.service");
     assert_eq!(values(&unit, "DefaultDependencies"), ["no"]);
     assert_eq!(values(&unit, "Type"), ["oneshot"]);
+    // Known after it ran: a later transaction that pulls sysinit.target
+    // does not start it again beside the helper (C124(9)).
+    assert_eq!(values(&unit, "RemainAfterExit"), ["yes"]);
+    // The data directory is mounted first: the packaged path, the
+    // default of `server.data_dir`.
+    let default_data = openseat_types::config::HubConfig::parse(&packaged("hub.toml.example"))
+        .unwrap()
+        .server
+        .data_dir;
+    assert_eq!(
+        values(&unit, "RequiresMountsFor"),
+        [default_data.to_str().unwrap()]
+    );
     assert_eq!(values(&unit, "User"), ["root"]);
     let before = values(&unit, "Before").join(" ");
     assert!(

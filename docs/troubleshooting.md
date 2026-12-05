@@ -2029,8 +2029,11 @@ program could read and change the space's files, and the space its.
 1.  Find what holds the id: `getent passwd <id>` names the account, and
     `ls /run/systemd/dynamic-uid/` lists the ids systemd gave out. For a
     process, the message names it: `ps -o pid,user,unit -p <pid>`.
-2.  Make sure the helper's accounts are there:
-    `systemctl enable --now openseat-helper-accounts.service`.
+2.  Make sure the helper's accounts are there, and are written again at
+    the next boot: `systemctl enable openseat-helper-accounts.service`,
+    then `systemctl restart openseat-helper.service`, which writes them
+    under its lock. Start `openseat-helper-accounts.service` by hand only
+    while the helper is stopped.
 3.  Restart the service that holds the id (`systemctl restart <unit>`).
     systemd then gives it another id: it sees the helper's account now.
     Stop a process that is not a service's.

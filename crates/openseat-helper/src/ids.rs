@@ -41,8 +41,38 @@ const GETENT_MAX_OUTPUT: usize = 1 << 20;
 pub struct Processes {
     /// For each user or group id, every process that holds it.
     by_id: HashMap<u32, Vec<u32>>,
+    /// When each listed process started (field 22 of `/proc/<pid>/stat`,
+    /// in clock ticks since boot): a pid that shows another start time
+    /// later is another process.
+    started: HashMap<u32, u64>,
     /// Where they were read, for [`Processes::unit_of`].
     proc_dir: std::path::PathBuf,
+}
+
+/// Where a listed process is, read after the list (C124(7)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// It ended, is a zombie, or its pid is another process's now: it
+    /// runs nothing as the id and counts for nothing.
+    Gone,
+    /// It runs in this service.
+    Unit(String),
+    /// It runs, and in no service (a session, a scope, or a control
+    /// group that cannot be read).
+    NoUnit,
+}
+
+/// The state (field 3) and the start time (field 22) of a process, from
+/// `/proc/<pid>/stat`. `None` when the process is gone. The name (field
+/// 2) may hold spaces and parentheses: the fields are counted after the
+/// last `)`.
+fn stat_of(process: &Path) -> Option<(char, u64)> {
+    let text = std::fs::read_to_string(process.join("stat")).ok()?;
+    let (_, rest) = text.rsplit_once(')')?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let state = fields.first()?.chars().next()?;
+    let start = fields.get(19)?.parse().ok()?;
+    Some((state, start))
 }
 
 impl Processes {
@@ -58,14 +88,17 @@ impl Processes {
             if !shown {
                 return Err(format!(
                     "`{}` does not show process {pid}, so the helper cannot see the processes \
-                     of other users and cannot tell whether an id is in use. Mount /proc \
-                     without `hidepid=` (and without `subset=pid`), and run the helper in the \
-                     host's process namespace",
+                     of other users and cannot tell whether an id is in use. When /proc is \
+                     mounted with `hidepid=` and `gid=`, give the helper's unit that group \
+                     (`SupplementaryGroups=` in a drop-in for openseat-helper.service), or \
+                     mount /proc without `hidepid=`; and run the helper in the host's process \
+                     namespace",
                     proc_dir.display()
                 ));
             }
         }
         let mut by_id = HashMap::new();
+        let mut started = HashMap::new();
         let entries = std::fs::read_dir(proc_dir)
             .map_err(|e| format!("the processes of the host cannot be listed: {e}"))?;
         for entry in entries {
@@ -82,6 +115,10 @@ impl Processes {
             let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
                 continue;
             };
+            let Some((_, start)) = stat_of(&entry.path()) else {
+                continue;
+            };
+            started.insert(pid, start);
             for line in status.lines() {
                 let Some(ids) = line
                     .strip_prefix("Uid:")
@@ -99,6 +136,7 @@ impl Processes {
         }
         Ok(Processes {
             by_id,
+            started,
             proc_dir: proc_dir.to_path_buf(),
         })
     }
@@ -113,14 +151,39 @@ impl Processes {
         self.by_id.get(&id).map_or(&[], Vec::as_slice)
     }
 
-    /// The systemd unit whose control group holds process `pid`: the last
-    /// part of its line of the unified hierarchy in `/proc/<pid>/cgroup`
-    /// that names a service. `None` for a process in no service (a
-    /// session, a scope) or one that ended.
-    pub fn unit_of(&self, pid: u32) -> Option<String> {
-        let text =
-            std::fs::read_to_string(self.proc_dir.join(pid.to_string()).join("cgroup")).ok()?;
-        unit_of_cgroup(&text)
+    /// Where listed process `pid` runs now: the systemd unit whose
+    /// control group holds it (the last part of its line of the unified
+    /// hierarchy in `/proc/<pid>/cgroup` that names a service), no unit,
+    /// or gone.
+    ///
+    /// The control group is read after the list, so the process may have
+    /// ended meanwhile, or its pid may have been given to another process.
+    /// Its start time is read before and after the control group, and must
+    /// both times be the one the list saw; otherwise it is gone. A zombie
+    /// (state `Z` or `X`) is gone too: it runs nothing, and the kernel
+    /// keeps showing the control group it ended in until it is reaped.
+    pub fn unit_of(&self, pid: u32) -> Place {
+        let process = self.proc_dir.join(pid.to_string());
+        let Some(&listed) = self.started.get(&pid) else {
+            return Place::Gone;
+        };
+        let same = || {
+            stat_of(&process)
+                .is_some_and(|(state, start)| start == listed && !matches!(state, 'Z' | 'X'))
+        };
+        if !same() {
+            return Place::Gone;
+        }
+        let text = std::fs::read_to_string(process.join("cgroup"));
+        if !same() {
+            return Place::Gone;
+        }
+        // Still the listed process: a control group that cannot be read
+        // is no unit, which refuses.
+        match text.ok().as_deref().and_then(unit_of_cgroup) {
+            Some(unit) => Place::Unit(unit),
+            None => Place::NoUnit,
+        }
     }
 
     /// Every id some process holds.
@@ -206,6 +269,19 @@ pub fn foreign_accounts(getent: &Path, ids: &[u32]) -> Result<BTreeSet<u32>, Str
     Ok(foreign)
 }
 
+/// Whether `leader`, a child of this process, has ended, and if so its
+/// exit status (`None` for a signal), without reaping it: it stays a
+/// zombie, holding its pid and with it its process group's number, until
+/// it is waited for.
+fn leader_ended(leader: rustix::process::Pid) -> std::io::Result<Option<Option<i32>>> {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    match waitid(WaitId::Pid(leader), options)? {
+        Some(status) => Ok(Some(status.exit_status())),
+        None => Ok(None),
+    }
+}
+
 /// Runs `getent <database> <ids>...` and returns what it printed.
 ///
 /// The program runs in a process group of its own. Its answer is read
@@ -250,6 +326,9 @@ fn ask(getent: &Path, database: &str, ids: &[u32], wait: Duration) -> Result<Str
         }
     };
     let group = rustix::process::Pid::from_child(&child);
+    // The group is ended while its leader is not yet reaped: a zombie
+    // keeps its pid, so the group's number cannot have been given to
+    // another process (C124(10)). The leader is reaped last.
     let end = |child: &mut std::process::Child| {
         let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         let _ = child.kill();
@@ -291,11 +370,14 @@ fn ask(getent: &Path, database: &str, ids: &[u32], wait: Duration) -> Result<Str
             }
         }
         if status.is_none() {
-            status = child.try_wait().map_err(|e| failed(e.to_string()))?;
+            status = leader_ended(group).map_err(|e| failed(e.to_string()))?;
         }
-        if let (true, Some(status)) = (closed, status) {
+        if let (true, Some(code)) = (closed, status) {
+            // What else of the group is left goes, then the leader is
+            // reaped.
+            end(&mut child);
             // 0: every key found; 2: some not found.
-            return match status.code() {
+            return match code {
                 Some(0) | Some(2) => Ok(String::from_utf8_lossy(&text).into_owned()),
                 other => Err(failed(format!(
                     "it ended with {other:?}, which is neither \"found\" nor \"not found\""
@@ -357,19 +439,14 @@ mod tests {
     #[test]
     fn a_proc_that_hides_other_users_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let plant = |pid: u32| {
-            std::fs::create_dir_all(dir.path().join(pid.to_string())).unwrap();
-            std::fs::write(
-                dir.path().join(pid.to_string()).join("status"),
-                "Name:\tx\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n",
-            )
-            .unwrap();
-        };
+        let plant = |pid: u32| plant(dir.path(), pid, 0, 'S', 100, None);
         let error = Processes::read(dir.path(), Some(77)).unwrap_err();
         assert!(
             error.contains("process 1") && error.contains("hidepid"),
             "{error}"
         );
+        // What to do where `gid=` names a group (C124(12)).
+        assert!(error.contains("SupplementaryGroups="), "{error}");
         plant(1);
         let error = Processes::read(dir.path(), Some(77)).unwrap_err();
         assert!(error.contains("process 77"), "{error}");
@@ -379,6 +456,111 @@ mod tests {
         // A status without its `Uid:` line, as a hidden one reads.
         std::fs::write(dir.path().join("1/status"), "Name:\tx\n").unwrap();
         assert!(Processes::read(dir.path(), Some(77)).is_err());
+    }
+
+    /// A process in a stand-in `/proc`: its `status` (user `uid`), its
+    /// `stat` (state and start time) and, if given, its control group.
+    fn plant(proc_dir: &Path, pid: u32, uid: u32, state: char, start: u64, unit: Option<&str>) {
+        let dir = proc_dir.join(pid.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("status"),
+            format!("Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t0\t0\t0\t0\n"),
+        )
+        .unwrap();
+        // The name holds a space and a parenthesis, as a name may.
+        std::fs::write(
+            dir.join("stat"),
+            format!("{pid} (a (b) c) {state} 1 {pid} {pid} 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 {start} 0 0\n"),
+        )
+        .unwrap();
+        if let Some(unit) = unit {
+            std::fs::write(dir.join("cgroup"), format!("0::/system.slice/{unit}\n")).unwrap();
+        }
+    }
+
+    /// The control group is read after the list: a process that ended,
+    /// became a zombie or whose pid was given to another process meanwhile
+    /// is gone, not "in no unit" (C124(7)).
+    #[test]
+    fn a_process_that_ends_after_the_list_is_gone_not_in_no_unit() {
+        const UID: u32 = 61184;
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = dir.path();
+        plant(proc_dir, 1, 0, 'S', 1, None);
+        for pid in [10, 11, 12, 13, 14, 15] {
+            plant(
+                proc_dir,
+                pid,
+                UID,
+                'S',
+                500 + u64::from(pid),
+                Some("web.service"),
+            );
+        }
+        plant(proc_dir, 16, UID, 'S', 516, None);
+        let listed = Processes::read(proc_dir, None).unwrap();
+        let mut pids = listed.all_of(UID).to_vec();
+        pids.sort_unstable();
+        assert_eq!(pids, [10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(listed.unit_of(10), Place::Unit("web.service".into()));
+        assert_eq!(listed.unit_of(16), Place::NoUnit);
+        // Ended: nothing of it is left.
+        std::fs::remove_dir_all(proc_dir.join("11")).unwrap();
+        assert_eq!(listed.unit_of(11), Place::Gone);
+        // Ended, and its pid given to a process of another unit.
+        plant(proc_dir, 12, UID, 'S', 9_000, Some("other.service"));
+        assert_eq!(listed.unit_of(12), Place::Gone);
+        // A zombie, whatever its control group shows.
+        plant(proc_dir, 13, UID, 'Z', 513, None);
+        assert_eq!(listed.unit_of(13), Place::Gone);
+        // Its control group gone, its `stat` still there for a moment.
+        std::fs::remove_file(proc_dir.join("14/cgroup")).unwrap();
+        std::fs::remove_file(proc_dir.join("14/stat")).unwrap();
+        assert_eq!(listed.unit_of(14), Place::Gone);
+        // Not listed at all.
+        assert_eq!(listed.unit_of(99), Place::Gone);
+        // A control group that cannot be read, of the same process: no
+        // unit, which refuses.
+        std::fs::remove_file(proc_dir.join("15/cgroup")).unwrap();
+        assert_eq!(listed.unit_of(15), Place::NoUnit);
+    }
+
+    /// A process that ends while its control group is read is gone: the
+    /// text read then is a dead task's, so the start time and state are
+    /// checked again after it (C124(7)). The stand-in `cgroup` is a pipe,
+    /// so the process "ends" between the open and the text.
+    #[test]
+    fn a_process_that_ends_while_its_control_group_is_read_is_gone() {
+        const UID: u32 = 61184;
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = dir.path();
+        plant(proc_dir, 1, 0, 'S', 1, None);
+        plant(proc_dir, 20, UID, 'S', 520, None);
+        let process = proc_dir.join("20");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            process.join("cgroup"),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_bits_truncate(0o600),
+            0,
+        )
+        .unwrap();
+        let listed = Processes::read(proc_dir, None).unwrap();
+        assert_eq!(listed.all_of(UID), [20]);
+        let place = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Opens once the reader has opened it.
+                let mut pipe = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(process.join("cgroup"))
+                    .unwrap();
+                plant(proc_dir, 20, UID, 'Z', 520, None);
+                std::io::Write::write_all(&mut pipe, b"0::/system.slice/web.service\n").unwrap();
+            });
+            listed.unit_of(20)
+        });
+        assert_eq!(place, Place::Gone);
     }
 
     #[test]
@@ -439,6 +621,57 @@ mod tests {
         let error = ask(&getent, "passwd", &[61184], Duration::from_secs(1)).unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(5), "{error}");
         assert!(error.contains("no complete answer"), "{error}");
+        let child = std::fs::read_to_string(&pid_file).unwrap();
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::read_to_string(format!("/proc/{}/stat", child.trim()))
+                .map_or(true, |stat| stat.contains(") Z "))
+        });
+        assert!(gone, "the child {child} of getent still runs");
+    }
+
+    /// The leader of `getent`'s group is seen to end without being reaped,
+    /// so that the group is ended while its number is still the leader's
+    /// (C124(10)).
+    #[test]
+    fn the_end_of_the_leader_is_seen_without_reaping_it() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 3"])
+            .spawn()
+            .unwrap();
+        let pid = rustix::process::Pid::from_child(&child);
+        let mut ended = None;
+        for _ in 0..500 {
+            ended = leader_ended(pid).unwrap();
+            if ended.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(ended, Some(Some(3)));
+        // Asked again: still there to be asked about, a zombie.
+        assert_eq!(leader_ended(pid).unwrap(), Some(Some(3)));
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+        assert!(stat.contains(") Z "), "{stat}");
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+    }
+
+    /// What is left of `getent`'s group when it answered is ended with it.
+    #[test]
+    fn what_getent_leaves_running_is_ended_with_its_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child");
+        let getent = script(
+            dir.path(),
+            &format!(
+                "sleep 60 >/dev/null 2>&1 &\necho $! > '{}'\nexit 2",
+                pid_file.display()
+            ),
+        );
+        assert_eq!(
+            ask(&getent, "passwd", &[61184], Duration::from_secs(10)).unwrap(),
+            ""
+        );
         let child = std::fs::read_to_string(&pid_file).unwrap();
         let gone = (0..100).any(|_| {
             std::thread::sleep(Duration::from_millis(20));

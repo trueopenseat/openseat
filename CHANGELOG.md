@@ -5218,3 +5218,58 @@ These changes follow C122 and C124(8).
   `remove_space` (`set_remove_space_error`). Its check that a directory
   is empty and its preparation refuse while a space is half taken, as
   the helper does.
+
+### Stage 4, piece 4.3-J: changed after its fourth review
+
+- A process the helper listed and that ended before it read its control
+  group no longer refuses as "in no unit" (C124(7)). The helper keeps the
+  start time of each listed process (field 22 of `/proc/<pid>/stat`) and
+  reads it again before and after the control group: a process that is
+  gone, whose pid now belongs to another process, or that is a zombie
+  counts for nothing (`ids::Place::Gone`). What is left decides: the
+  user's own settling units answer `busy`, a foreign process refuses. A
+  zombie is skipped because it runs nothing and the kernel keeps showing
+  the control group it ended in until it is reaped. A process whose
+  control group cannot be read is still "in no unit".
+- The early unit `openseat-helper-accounts.service` has
+  `RemainAfterExit=yes`, so a later transaction that pulls
+  `sysinit.target` does not run it again, and
+  `RequiresMountsFor=/var/lib/openseat`, the packaged data directory; an
+  installation with another `server.data_dir` adds a drop-in. It and the
+  serving helper hold one lock file, `/run/userdb/.openseat-helper.lock`,
+  while they write accounts (`users::lock_accounts`, taken by
+  `Helper::lock` and by `restore-accounts`), and the temporary names of
+  the records carry the process id and a counter. The documentation says
+  what the unit does not cover (a data directory not mounted by
+  `local-fs.target`, services without default dependencies that use
+  dynamic users), that every start checks again, and to start the unit
+  only while the helper is stopped.
+- `getent`'s process group is ended while its leader is still a zombie:
+  the helper sees the leader's end with `waitid(…, WNOWAIT)` and reaps it
+  only after the group was killed (C124(10)). What the group left
+  running when it answered is ended too.
+- The host tests remove what they made also when they fail half way: a
+  guard dropped at the end of each test stops the units it started,
+  removes the unit file, the spaces and the accounts (C124(11)). The
+  early unit's test removes its space and the account it restored also
+  when it passes.
+- `hidepid` (C124(12)): on a host whose `/proc` is mounted with
+  `hidepid=` and `gid=<group>`, the helper (root, without
+  `CAP_SYS_PTRACE`) cannot see other users' processes, and from this stage
+  every start of a space is refused, as moves, new ids and removals were
+  already. Before the upgrade add `SupplementaryGroups=<group>` in a
+  drop-in for `openseat-helper.service` ([upgrade.md](docs/upgrade.md)).
+  With `hidepid=` and no `gid=` nothing changes: the group that sees
+  every process is then 0, the helper's. The refusal says so.
+- Tests:
+  - `a_process_that_ends_after_the_list_is_gone_not_in_no_unit`,
+    `a_process_that_ends_while_its_control_group_is_read_is_gone`,
+    `the_end_of_the_leader_is_seen_without_reaping_it` and
+    `what_getent_leaves_running_is_ended_with_its_answer` (`ids.rs`, on a
+    stand-in `/proc`);
+  - `the_temporary_names_are_this_call_s_own` and
+    `the_lock_on_the_accounts_waits_for_its_holder` (`users.rs`);
+  - `a_zombie_of_the_space_s_id_holds_nothing` and
+    `restoring_the_accounts_waits_for_the_helper_and_the_helper_for_it`
+    (`tests/hostile.rs`);
+  - the early unit's lines in `tests/packaging.rs`.

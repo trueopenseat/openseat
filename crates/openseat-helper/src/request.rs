@@ -312,6 +312,13 @@ pub struct Caller {
     pub pid: Option<i32>,
 }
 
+/// The helper's lock, held until dropped; see [`Helper::lock`].
+pub(crate) struct Locked<'a> {
+    // Dropped first: the file lock goes before the mutex.
+    _accounts: Option<users::AccountsLock>,
+    _guard: std::sync::MutexGuard<'a, ()>,
+}
+
 /// The helper: its policy, systemd, and its log.
 pub struct Helper {
     pub(crate) policy: Policy,
@@ -659,8 +666,30 @@ impl Helper {
         }
     }
 
-    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.files.lock().unwrap_or_else(|e| e.into_inner())
+    /// The helper's lock: its own threads by a mutex, and every other
+    /// process that writes accounts (`restore-accounts`, run by the early
+    /// unit) by the lock file in the records' directory (C124(9)). When
+    /// that file cannot be taken, the failure is logged and the mutex
+    /// alone is held.
+    pub(crate) fn lock(&self) -> Locked<'_> {
+        let guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let accounts = match users::lock_accounts(&self.policy.userdb) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                self.log.write(&Record::new(
+                    Event::Failed,
+                    format!(
+                        "the lock on the accounts in `{}` cannot be taken: {e}",
+                        self.policy.userdb.display()
+                    ),
+                ));
+                None
+            }
+        };
+        Locked {
+            _accounts: accounts,
+            _guard: guard,
+        }
     }
 
     pub(crate) fn data_root(&self) -> Done<OwnedFd> {
@@ -1347,6 +1376,21 @@ impl Helper {
 /// the helper's own trees, by descriptor; needs no systemd. Returns what
 /// could not be done and every collision found.
 pub fn restore_accounts(policy: &Policy) -> Vec<String> {
+    // Not beside a helper that writes or removes accounts (C124(9)).
+    let _lock = match users::lock_accounts(&policy.userdb) {
+        Ok(lock) => lock,
+        Err(e) => {
+            return vec![format!(
+                "the lock on the accounts in `{}` cannot be taken: {e}",
+                policy.userdb.display()
+            )];
+        }
+    };
+    restore_accounts_locked(policy)
+}
+
+/// [`restore_accounts`], with the lock on the accounts held.
+fn restore_accounts_locked(policy: &Policy) -> Vec<String> {
     let data = match files::open_root(policy.layout.data_dir()) {
         Ok(data) => data,
         Err(e) => return vec![Refusal::from(e).message],
@@ -1515,7 +1559,7 @@ impl Helper {
     /// when it starts.
     pub fn restore_accounts(&self) -> Vec<String> {
         let _guard = self.lock();
-        restore_accounts(&self.policy)
+        restore_accounts_locked(&self.policy)
     }
 
     /// Chooses `count` different ids of the range that nothing uses (see
@@ -1941,17 +1985,18 @@ impl Helper {
             .map(|record| record.info.unit)
             .collect();
         for pid in pids {
-            match processes.unit_of(*pid) {
-                Some(unit) if own.contains(&unit) => {}
-                unit => {
-                    return Err(Refusal::refused(format!(
-                        "process {pid} ({}) runs as id {id} of this space and is not one of \
-                         the space's units, so nothing of the space starts as it; \
-                         {where_to_look}",
-                        unit.map_or("in no unit".to_owned(), |unit| format!("unit `{unit}`"))
-                    )));
-                }
-            }
+            // A process that ended since the list counts for nothing
+            // (C124(7)).
+            let held_by = match processes.unit_of(*pid) {
+                ids::Place::Gone => continue,
+                ids::Place::Unit(unit) if own.contains(&unit) => continue,
+                ids::Place::Unit(unit) => format!("unit `{unit}`"),
+                ids::Place::NoUnit => "in no unit".to_owned(),
+            };
+            return Err(Refusal::refused(format!(
+                "process {pid} ({held_by}) runs as id {id} of this space and is not one of \
+                 the space's units, so nothing of the space starts as it; {where_to_look}"
+            )));
         }
         Ok(())
     }
@@ -2059,19 +2104,20 @@ impl Helper {
         let processes = self.processes()?;
         let mut stopping = Vec::new();
         for pid in processes.all_of(user.uid) {
-            match processes.unit_of(*pid) {
-                Some(unit) if known.iter().any(|record| record.info.unit == unit) => {
+            // A process that ended since the list counts for nothing: what
+            // is left decides (C124(7)).
+            let held_by = match processes.unit_of(*pid) {
+                ids::Place::Gone => continue,
+                ids::Place::Unit(unit) if known.iter().any(|record| record.info.unit == unit) => {
                     stopping.push(*pid);
+                    continue;
                 }
-                unit => {
-                    return Err(Refusal::refused(format!(
-                        "process {pid} ({}) runs as this space's user; it must end first",
-                        unit.map_or("in no unit".to_owned(), |unit| format!(
-                            "unit `{unit}`, which is not stopping"
-                        ))
-                    )));
-                }
-            }
+                ids::Place::Unit(unit) => format!("unit `{unit}`, which is not stopping"),
+                ids::Place::NoUnit => "in no unit".to_owned(),
+            };
+            return Err(Refusal::refused(format!(
+                "process {pid} ({held_by}) runs as this space's user; it must end first"
+            )));
         }
         if !known.is_empty() {
             let units: Vec<String> = known
