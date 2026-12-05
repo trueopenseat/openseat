@@ -394,9 +394,7 @@ pub fn check_variants(
         if let Some(why) = VariantName::refused(name.as_str()) {
             return Err(variants_invalid(format!("{at}: the name {why}")));
         }
-        decls
-            .complete(&variant.given())
-            .map_err(|e| variants_invalid(format!("{at}: {}", e.message)))?;
+        typed_values(name, variant, decls)?;
         let job = variant.as_job();
         match job.parsed_schedule() {
             Ok(Some(schedule)) => schedule.check(limits.schedule_firings_per_day)?,
@@ -413,6 +411,41 @@ pub fn check_variants(
     Ok(())
 }
 
+/// The values of the variant `name`, checked against `decls`, each as its
+/// parameter's JSON type. Errors: `variants.invalid`, naming the variant
+/// and the parameter, never a value.
+fn typed_values(
+    name: &VariantName,
+    variant: &VariantSettings,
+    decls: &ParamDecls,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    decls.typed(&variant.given()).map_err(|e| {
+        variants_invalid(format!(
+            "`[variants.{}]`: {}",
+            shown_name(name.as_str()),
+            e.message
+        ))
+    })
+}
+
+/// `settings` with the values of each variant as their parameters' JSON
+/// types, as [`ParamDecls::typed`] makes them: what a deployment or a
+/// rollback writes, after [`check_variants`]. A project file may give
+/// `"2027"` for an integer, as `openseat run --param` may; every reader
+/// after the write reads values by their structure, and the digest the
+/// owner approves is of the typed form.
+///
+/// Errors: `variants.invalid`, as [`check_variants`].
+pub fn with_typed_variants(
+    mut settings: SpaceSettings,
+    decls: &ParamDecls,
+) -> Result<SpaceSettings> {
+    for (name, variant) in &mut settings.variants {
+        variant.params = typed_values(name, variant, decls)?.into_iter().collect();
+    }
+    Ok(settings)
+}
+
 /// Checks that a space's schedules together, the default's and those of
 /// its variants, fire at most `limits.schedule_firings_per_day` times a
 /// day, each counted as one schedule is counted (C7). A schedule that does
@@ -420,20 +453,26 @@ pub fn check_variants(
 ///
 /// Errors: `schedule.too_frequent`.
 pub fn check_schedule_budget(settings: &SpaceSettings, limits: &OperatorLimits) -> Result<()> {
+    crate::schedule::check_total(firings_per_day(settings), limits.schedule_firings_per_day)
+}
+
+/// The firings a day of a space's schedules together, the default's and
+/// its variants'. A schedule that does not parse counts nothing.
+fn firings_per_day(settings: &SpaceSettings) -> u32 {
     let job = std::iter::once(settings.job.clone());
     let variants = settings.variants.values().map(VariantSettings::as_job);
-    let total = job
-        .chain(variants)
+    job.chain(variants)
         .filter_map(|job| job.parsed_schedule().ok().flatten())
-        .fold(0u32, |sum, schedule| sum.saturating_add(schedule.per_day()));
-    crate::schedule::check_total(total, limits.schedule_firings_per_day)
+        .fold(0u32, |sum, schedule| sum.saturating_add(schedule.per_day()))
 }
 
 /// [`check_schedule_budget`] for settings being set over `before`, the
 /// space's settings now: when every schedule, the default's and the
 /// variants', stays as it was, nothing is checked again, so that a space
 /// over a lowered limit keeps its schedules (stage 3a), as it keeps its
-/// variants (C31).
+/// variants (C31). A space that was over the limit already may change
+/// its schedules as long as they do not fire more often than before: it
+/// is refused only a total over the limit and higher than it had.
 ///
 /// Errors: `schedule.too_frequent`.
 pub fn check_schedule_budget_over(
@@ -454,7 +493,12 @@ pub fn check_schedule_budget_over(
     if keys(settings) == keys(before) {
         return Ok(());
     }
-    check_schedule_budget(settings, limits)
+    let limit = limits.schedule_firings_per_day;
+    let (total, was) = (firings_per_day(settings), firings_per_day(before));
+    if was > limit && total <= was {
+        return Ok(());
+    }
+    crate::schedule::check_total(total, limit)
 }
 
 /// The part of a space's address under which a variant's output is
@@ -1389,6 +1433,42 @@ day = { type = "date", default = 2026-01-01 }
         check(&variants(&["a", "b"]), &three, 3).unwrap();
     }
 
+    /// Text for an integer, as `openseat run --param` gives it, is taken
+    /// and written as an integer: what later readers, which read values
+    /// by their structure, can read. Only the given names are written.
+    #[test]
+    fn a_variants_values_are_written_as_their_types() {
+        let mut settings = SpaceSettings::default();
+        settings.variants.insert(
+            VariantName::parse("apac").unwrap(),
+            serde_json::from_value::<VariantSettings>(
+                serde_json::json!({ "params": { "year": "2027", "region": "APAC" } }),
+            )
+            .unwrap(),
+        );
+        let typed = with_typed_variants(settings.clone(), &decls()).unwrap();
+        let apac = typed.variants.values().next().unwrap();
+        assert_eq!(
+            serde_json::to_value(&apac.params).unwrap(),
+            serde_json::json!({ "year": 2027, "region": "APAC" })
+        );
+        assert!(decls().stored(&apac.given()).is_ok());
+        assert!(
+            decls()
+                .stored(&settings.variants.values().next().unwrap().given())
+                .is_err()
+        );
+        // What the check refuses, this refuses, naming the variant and
+        // the parameter and never the value.
+        settings.variants.values_mut().next().unwrap().params =
+            [("year".to_owned(), serde_json::json!("20x7"))].into();
+        let e = with_typed_variants(settings, &decls()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::VariantsInvalid);
+        assert!(e.message.contains("[variants.apac]"), "{e}");
+        assert!(e.message.contains("year"), "{e}");
+        assert!(!e.message.contains("20x7"), "{e}");
+    }
+
     #[test]
     fn a_variant_is_checked_against_the_parameters() {
         let none = BTreeMap::new();
@@ -1526,16 +1606,43 @@ day = { type = "date", default = 2026-01-01 }
         assert!(e.message.contains("72 times a day"), "{e}");
         assert!(e.message.contains("at most 48"), "{e}");
         // Kept as they are, over the limit, they are not checked again;
-        // a change of one of them is.
+        // a change that fires as often, or less, is taken; one that fires
+        // more often is refused.
         check_schedule_budget_over(&s, &s.clone(), &limits).unwrap();
         let mut other = s.clone();
         other.job.schedule = Some("15 * * * *".into());
-        assert_eq!(
-            check_schedule_budget_over(&other, &s, &limits)
-                .unwrap_err()
-                .code,
-            ErrorCode::ScheduleTooFrequent
-        );
+        check_schedule_budget_over(&other, &s, &limits).unwrap();
+        // 72 to 49: still over 48, but lower.
+        let mut lower = s.clone();
+        lower.job.schedule = Some("0 7 * * *".into());
+        assert_eq!(firings_per_day(&lower), 49);
+        check_schedule_budget_over(&lower, &s, &limits).unwrap();
+        // 72 to 73: higher.
+        let mut higher = s.clone();
+        higher.variants.extend([(
+            serde_json::from_value::<VariantName>(serde_json::json!("amer")).unwrap(),
+            serde_json::from_value::<VariantSettings>(
+                serde_json::json!({ "schedule": "0 7 * * *" }),
+            )
+            .unwrap(),
+        )]);
+        assert_eq!(firings_per_day(&higher), 73);
+        let e = check_schedule_budget_over(&higher, &s, &limits).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ScheduleTooFrequent);
+        // 40 to 49: it was within the limit, and is over it now.
+        let mut within = s.clone();
+        within.variants.clear();
+        within.job.schedule = Some("0,30 0-15 * * *".into());
+        within.variants.extend([(
+            serde_json::from_value::<VariantName>(serde_json::json!("apac")).unwrap(),
+            serde_json::from_value::<VariantSettings>(
+                serde_json::json!({ "schedule": "0 0-7 * * *" }),
+            )
+            .unwrap(),
+        )]);
+        assert_eq!(firings_per_day(&within), 40);
+        let e = check_schedule_budget_over(&lower, &within, &limits).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ScheduleTooFrequent);
         // Without the default's schedule the two variants fit.
         s.job.schedule = None;
         check_schedule_budget(&s, &limits).unwrap();

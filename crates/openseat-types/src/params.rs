@@ -722,6 +722,24 @@ impl ParamDecls {
         Ok(values)
     }
 
+    /// The given values, checked as [`Self::complete`] checks them, each
+    /// as its parameter's JSON type: text such as `"7"` for an integer
+    /// becomes `7`. Only the given names, no defaults. Settings hold these,
+    /// so that every later reader, which reads values by their structure,
+    /// reads what was checked. A fault is as [`Self::complete`]'s.
+    pub fn typed(
+        &self,
+        given: &serde_json::Map<String, Json>,
+    ) -> Result<serde_json::Map<String, Json>> {
+        let complete = self.complete(given)?;
+        Ok(complete
+            .0
+            .iter()
+            .filter(|(name, _)| given.contains_key(name.as_str()))
+            .map(|(name, value)| (name.as_str().to_owned(), value.to_json()))
+            .collect())
+    }
+
     /// The complete values stored with a run, read by their structure
     /// only, as [`ParamType::value_stored`] reads a declaration: they were
     /// checked when the run was asked for, and a rule added since leaves

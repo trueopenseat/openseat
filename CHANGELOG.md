@@ -1688,6 +1688,43 @@ Departures from the design, where it was silent or simpler was safer:
   `crates/openseat-hub/tests/integrations.rs`, and the CLI in
   `crates/openseat-cli/tests/cli.rs`.
 
+### Stage 3d, piece 3d.2-A2: changed after its review
+
+- A variant's value given as text for a typed parameter, such as
+  `year = "2027"` for an integer, is taken as `openseat run --param`
+  takes it, and the settings hold it as its type. Before, such a
+  variant was deployed but never refreshed nor published, and its runs
+  got no owner's token. Settings written before keep their text until
+  the next deployment or rollback.
+- A variant that a write of the settings other than an activation
+  removes, such as a deployment as a service, is recorded as removed,
+  with its values. A variant removed with no record that comes back is
+  recorded first, so its output and mail settings return only with the
+  values they were made for.
+- A space keeps the output and mail settings of at most 32 removed
+  variants. An activation that removes more deletes those of the
+  variants removed longest ago, with their files; `variants.purged`
+  says so with the cause `too_many`. Before, a space whose variants were
+  renamed at every deployment used more disk at each one.
+- Floats are read back exactly as they were written (`serde_json`'s
+  `float_roundtrip`), so that a variant whose value is such a float
+  publishes and comes back.
+- A queued run of the same variant, version and values stands in for a
+  refresh only if it waits for no later time, as a retry may.
+- A refresh run does not start while a deployment of its space is under
+  way, when the owner's token is withheld; it starts once the
+  deployment is over.
+- A space over a lowered `limits.schedule_firings_per_day` may change
+  its schedules as long as they do not fire more often than before.
+- The warning of a schedule that could not be looked at names the
+  variant.
+- Tests: `crates/openseat-types/src/settings.rs`,
+  `crates/openseat-store/src/sqlite/variants.rs`,
+  `crates/openseat-store/src/conformance/runs.rs`,
+  `crates/openseat-deploy/tests/variants.rs`,
+  `crates/openseat-deploy/tests/scheduler.rs`,
+  `crates/openseat-hub/tests/integrations.rs`.
+
 ### Stage 3c, piece 3c.2-A: `openseat-pam`, the host-account check
 
 - `openseat-pam`, a new root program, not yet used by the Hub: started by

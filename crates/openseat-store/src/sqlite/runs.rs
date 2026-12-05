@@ -491,6 +491,7 @@ impl RunRepo for SqliteStore {
             gone: moved.gone,
             returned: moved.returned,
             purged: moved.purged,
+            too_many: moved.too_many,
         })
     }
 

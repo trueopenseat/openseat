@@ -3,7 +3,9 @@
 
 use super::runs::{insert_query, present_values};
 use super::{SqliteStore, execute, fetch_list, fetch_opt, get, map_error, parsed};
-use crate::model::{GoneVariant, Millis, PurgedVariant, Run, Space, VARIANT_KEPT_MS};
+use crate::model::{
+    GoneVariant, Millis, PurgedVariant, Run, Space, VARIANT_KEPT_MS, VARIANTS_GONE_KEPT,
+};
 use crate::repo::{StoreResult, VariantRepo};
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::error::ErrorCode;
@@ -16,6 +18,7 @@ pub(super) struct Moved {
     pub gone: Vec<String>,
     pub returned: Vec<String>,
     pub purged: Vec<PurgedVariant>,
+    pub too_many: Vec<PurgedVariant>,
 }
 
 fn gone_from(row: &SqliteRow) -> StoreResult<GoneVariant> {
@@ -38,37 +41,15 @@ pub(super) async fn gone_and_returned(
     before: &Space,
     after: &Space,
 ) -> StoreResult<Moved> {
-    let mut moved = Moved::default();
+    let mut moved = Moved {
+        gone: record_gone(&mut *tx, before, after).await?,
+        ..Moved::default()
+    };
+    // A variant that left by a write that kept no record, such as one of
+    // an older Hub, is recorded now, before any comes back: kept rows
+    // without a record would otherwise come back with any values.
+    record_unrecorded(&mut *tx, before, after.updated_at).await?;
     let space = after.id.to_string();
-    let was_active = before.active_version_id.map(|v| v.to_string());
-    for name in before.settings.variants.keys() {
-        if after.settings.variants.contains_key(name) {
-            continue;
-        }
-        let values = present_values(
-            &mut *tx,
-            &before.settings,
-            was_active.as_deref(),
-            name.as_str(),
-        )
-        .await?
-        .unwrap_or(serde_json::Value::Null);
-        execute(
-            sqlx::query(
-                "INSERT INTO variants_gone (space_id, variant, params, gone_at)
-                 VALUES (?, ?, ?, ?)
-                 ON CONFLICT (space_id, variant)
-                 DO UPDATE SET params = excluded.params, gone_at = excluded.gone_at",
-            )
-            .bind(&space)
-            .bind(name.as_str())
-            .bind(values.to_string())
-            .bind(after.updated_at),
-            &mut *tx,
-        )
-        .await?;
-        moved.gone.push(name.to_string());
-    }
     let active = after.active_version_id.map(|v| v.to_string());
     for name in after.settings.variants.keys() {
         if before.settings.variants.contains_key(name) {
@@ -100,8 +81,80 @@ pub(super) async fn gone_and_returned(
             });
         }
     }
-    record_unrecorded(&mut *tx, after, after.updated_at).await?;
+    moved.too_many = purge_too_many(&mut *tx, after.id).await?;
     Ok(moved)
+}
+
+/// Deletes what is kept of the variants of `space` that left its settings
+/// longest ago, beyond the [`VARIANTS_GONE_KEPT`] most recent: a space
+/// whose variants are renamed at every deployment must not fill the
+/// disk. Returns them.
+async fn purge_too_many(
+    tx: &mut sqlx::SqliteConnection,
+    space: SpaceId,
+) -> StoreResult<Vec<PurgedVariant>> {
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT variant FROM variants_gone WHERE space_id = ?
+         ORDER BY gone_at DESC, variant DESC LIMIT -1 OFFSET ?",
+    )
+    .bind(space.to_string())
+    .bind(i64::from(VARIANTS_GONE_KEPT))
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_error)?;
+    let mut purged = Vec::new();
+    for variant in names {
+        let outputs = purge(&mut *tx, space, &variant).await?;
+        purged.push(PurgedVariant {
+            space_id: space,
+            variant,
+            outputs,
+        });
+    }
+    Ok(purged)
+}
+
+/// Records the variants of `before` that `after` no longer has, with their
+/// complete values then. Returns their names. In the update that writes
+/// `after`, whatever writes it: an activation, or another write of the
+/// space's settings, such as a deployment as a service.
+pub(super) async fn record_gone(
+    tx: &mut sqlx::SqliteConnection,
+    before: &Space,
+    after: &Space,
+) -> StoreResult<Vec<String>> {
+    let mut gone = Vec::new();
+    let space = after.id.to_string();
+    let was_active = before.active_version_id.map(|v| v.to_string());
+    for name in before.settings.variants.keys() {
+        if after.settings.variants.contains_key(name) {
+            continue;
+        }
+        let values = present_values(
+            &mut *tx,
+            &before.settings,
+            was_active.as_deref(),
+            name.as_str(),
+        )
+        .await?
+        .unwrap_or(serde_json::Value::Null);
+        execute(
+            sqlx::query(
+                "INSERT INTO variants_gone (space_id, variant, params, gone_at)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT (space_id, variant)
+                 DO UPDATE SET params = excluded.params, gone_at = excluded.gone_at",
+            )
+            .bind(&space)
+            .bind(name.as_str())
+            .bind(values.to_string())
+            .bind(after.updated_at),
+            &mut *tx,
+        )
+        .await?;
+        gone.push(name.to_string());
+    }
+    Ok(gone)
 }
 
 /// The variants of a space that have outputs or mail settings, though
@@ -267,7 +320,8 @@ pub(super) async fn cancel_other_refresh(
 }
 
 /// Stores each refresh run, unless a queued run of its variant, version
-/// and values is stored already (C18). Returns those stored.
+/// and values is stored already that would start no later: one without a
+/// time to wait for, such as a retry's (C18). Returns those stored.
 pub(super) async fn insert_refresh(
     tx: &mut sqlx::SqliteConnection,
     refresh: &[Run],
@@ -276,12 +330,14 @@ pub(super) async fn insert_refresh(
     for run in refresh {
         let queued: Vec<Option<String>> = sqlx::query_scalar(
             "SELECT params FROM runs
-             WHERE space_id = ? AND variant = ? AND version_id = ? AND state = ?",
+             WHERE space_id = ? AND variant = ? AND version_id = ? AND state = ?
+                AND (not_before IS NULL OR not_before <= ?)",
         )
         .bind(run.space_id.to_string())
         .bind(&run.variant)
         .bind(run.version_id.to_string())
         .bind(RunState::Queued.as_str())
+        .bind(run.created_at)
         .fetch_all(&mut *tx)
         .await
         .map_err(map_error)?;
@@ -378,7 +434,7 @@ impl VariantRepo for SqliteStore {
 mod tests {
     use super::*;
     use crate::conformance::{bundle, space, user, version};
-    use crate::model::SpaceKind;
+    use crate::model::{SpaceKind, User};
     use crate::repo::{DeploymentRepo, RunRepo, SpaceRepo, UserRepo};
     use openseat_types::params::{ParamDecls, VariantName};
     use openseat_types::settings::VariantSettings;
@@ -527,5 +583,273 @@ mod tests {
         assert_eq!(mail_rows(&store, report.id).await, vec![String::new()]);
         // The default's output pointer is not a variant's.
         assert_eq!(store.current_output(report.id, "").await.unwrap(), None);
+    }
+
+    /// A space of `ada`'s, active at a version that declares `region`,
+    /// with the variant `apac` and a mail row for it.
+    async fn with_apac(store: &SqliteStore) -> (Space, crate::model::Version, User) {
+        let ada = user("ada");
+        store.insert_user(&ada).await.unwrap();
+        let mut report = space("report", &ada);
+        report.kind = SpaceKind::Job;
+        report.content_type = "quarto".to_owned();
+        store.insert_space(&report).await.unwrap();
+        let files = bundle(&report, "sha256:aaaa");
+        store.insert_bundle(&files).await.unwrap();
+        let mut one = version(&files);
+        one.params = serde_json::from_value::<ParamDecls>(serde_json::json!({
+            "region": { "type": "string", "default": "EMEA" }
+        }))
+        .unwrap();
+        let one = store.insert_version(&one).await.unwrap();
+        let mut next = report.clone();
+        next.active_version_id = Some(one.id);
+        next.settings
+            .variants
+            .insert(VariantName::parse("apac").unwrap(), region("APAC"));
+        let current = store
+            .activate_job_version_with(&next, None, &[])
+            .await
+            .unwrap()
+            .space;
+        sqlx::query(
+            "INSERT INTO space_mail (space_id, variant, created_at, updated_at, revision,
+                on_success, on_failure, set_by)
+             VALUES (?, 'apac', ?, ?, 1, '[\"readers@example.test\"]', '[]', NULL)",
+        )
+        .bind(report.id.to_string())
+        .bind(T0)
+        .bind(T0)
+        .execute(&store.writer)
+        .await
+        .unwrap();
+        (current, one, ada)
+    }
+
+    fn region(region: &str) -> VariantSettings {
+        VariantSettings {
+            params: [("region".to_owned(), serde_json::json!(region))].into(),
+            ..VariantSettings::default()
+        }
+    }
+
+    /// A variant removed by a write of the settings that is not an
+    /// activation is recorded too; one removed with no record, as an
+    /// older Hub did, and back with other values before the hourly
+    /// clean-up, loses its mail settings (C30).
+    #[tokio::test]
+    async fn a_variant_removed_without_a_record_returns_only_with_its_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("hub.db"), T0)
+            .await
+            .unwrap();
+        let (current, _, _) = with_apac(&store).await;
+        let apac = VariantName::parse("apac").unwrap();
+        // Removed by a plain write of the space: recorded.
+        let mut next = current.clone();
+        next.settings.variants.clear();
+        next.updated_at = T0 + 1;
+        let current = store.update_space(&next).await.unwrap();
+        let gone = store.gone_variants(current.id).await.unwrap();
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].params, serde_json::json!({ "region": "APAC" }));
+        // An older Hub kept no record.
+        forget(
+            &mut store.writer.acquire().await.unwrap(),
+            &current.id.to_string(),
+            "apac",
+        )
+        .await
+        .unwrap();
+        // Back with other values: the old recipients do not get them.
+        let mut next = current.clone();
+        next.settings.variants.insert(apac, region("AMER"));
+        next.updated_at = T0 + 2;
+        let moved = store
+            .activate_job_version_with(&next, None, &[])
+            .await
+            .unwrap();
+        assert_eq!(moved.purged.len(), 1, "{:?}", moved.returned);
+        assert!(mail_rows(&store, current.id).await.is_empty());
+        assert!(store.gone_variants(current.id).await.unwrap().is_empty());
+    }
+
+    /// The refresh is stored unless a queued run of its variant, version
+    /// and values would start no later: a retry that waits does not stand
+    /// in for it.
+    #[tokio::test]
+    async fn a_queued_run_that_waits_does_not_stand_in_for_the_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("hub.db"), T0)
+            .await
+            .unwrap();
+        let (current, one, ada) = with_apac(&store).await;
+        let values = serde_json::json!({ "region": "APAC" }).as_object().cloned();
+        let of_apac = |not_before: Option<Millis>| Run {
+            id: RunId::new(),
+            created_at: T0 + 10,
+            updated_at: T0 + 10,
+            variant: "apac".to_owned(),
+            params: values.clone(),
+            not_before,
+            ..crate::conformance::runs::run(&one, &ada)
+        };
+        let refresh = || Run {
+            trigger: RunTrigger::Refresh,
+            requested_by: None,
+            ..of_apac(None)
+        };
+        // A retry an hour later: the refresh is stored.
+        store
+            .insert_run(&of_apac(Some(T0 + 3_600_000)))
+            .await
+            .unwrap();
+        let mut next = current.clone();
+        next.updated_at = T0 + 10;
+        let activated = store
+            .activate_job_version_with(&next, None, &[refresh()])
+            .await
+            .unwrap();
+        assert_eq!(activated.refresh.len(), 1);
+        // The refresh stored waits for nothing: it stands in for the next.
+        let mut next = activated.space.clone();
+        next.updated_at = T0 + 20;
+        let activated = store
+            .activate_job_version_with(&next, None, &[refresh()])
+            .await
+            .unwrap();
+        assert!(activated.refresh.is_empty());
+    }
+
+    /// Values read back from the database are those written, also floats
+    /// whose text a fast reader gets one unit off: a variant with them
+    /// comes back with its values (C30).
+    #[tokio::test]
+    async fn awkward_floats_come_back_as_they_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("hub.db"), T0)
+            .await
+            .unwrap();
+        let ada = user("ada");
+        store.insert_user(&ada).await.unwrap();
+        let mut report = space("report", &ada);
+        report.kind = SpaceKind::Job;
+        report.content_type = "quarto".to_owned();
+        store.insert_space(&report).await.unwrap();
+        let files = bundle(&report, "sha256:aaaa");
+        store.insert_bundle(&files).await.unwrap();
+        let mut one = version(&files);
+        one.params = serde_json::from_value::<ParamDecls>(serde_json::json!({
+            "share": { "type": "number", "default": 0.5 }
+        }))
+        .unwrap();
+        let one = store.insert_version(&one).await.unwrap();
+        let floats = [
+            0.1 + 0.2,
+            1e-7,
+            5e-324,
+            1.797_693_134_862_315_7e308,
+            994.141_423_472_662_5,
+            2.291_712_365_432_881e-9,
+        ];
+        let mut next = report.clone();
+        next.active_version_id = Some(one.id);
+        for (n, x) in floats.iter().enumerate() {
+            next.settings.variants.insert(
+                VariantName::parse(&format!("v{n}")).unwrap(),
+                VariantSettings {
+                    params: [("share".to_owned(), serde_json::json!(x))].into(),
+                    ..VariantSettings::default()
+                },
+            );
+        }
+        let with = next.settings.clone();
+        next.updated_at = T0 + 1;
+        let current = store
+            .activate_job_version_with(&next, None, &[])
+            .await
+            .unwrap()
+            .space;
+        let mut next = current.clone();
+        next.settings.variants.clear();
+        next.updated_at = T0 + 2;
+        let current = store
+            .activate_job_version_with(&next, None, &[])
+            .await
+            .unwrap()
+            .space;
+        assert_eq!(
+            store.gone_variants(current.id).await.unwrap().len(),
+            floats.len()
+        );
+        let mut next = current.clone();
+        next.settings = with;
+        next.updated_at = T0 + 3;
+        let moved = store
+            .activate_job_version_with(&next, None, &[])
+            .await
+            .unwrap();
+        assert!(moved.purged.is_empty(), "{:?}", moved.returned);
+        assert_eq!(moved.returned.len(), floats.len());
+    }
+
+    /// A space keeps at most [`VARIANTS_GONE_KEPT`] removed variants: an
+    /// activation that removes more deletes what is kept of those that
+    /// left longest ago.
+    #[tokio::test]
+    async fn a_space_keeps_at_most_so_many_removed_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("hub.db"), T0)
+            .await
+            .unwrap();
+        let (current, _, _) = with_apac(&store).await;
+        let named = |prefix: &str, count: u32| {
+            (0..count)
+                .map(|n| {
+                    (
+                        VariantName::parse(&format!("{prefix}{n:02}")).unwrap(),
+                        region("APAC"),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        // `apac` leaves first, then the many.
+        let mut next = current.clone();
+        next.settings.variants = named("b", VARIANTS_GONE_KEPT).into_iter().collect();
+        next.updated_at = T0 + 1;
+        let current = store
+            .activate_job_version_with(&next, None, &[])
+            .await
+            .unwrap();
+        assert_eq!(current.gone, ["apac"]);
+        assert!(current.too_many.is_empty());
+        let mut next = current.space.clone();
+        next.settings.variants = named("c", 1).into_iter().collect();
+        next.updated_at = T0 + 2;
+        let moved = store
+            .activate_job_version_with(&next, None, &[])
+            .await
+            .unwrap();
+        // 33 left: `apac`, the longest gone, is deleted with its mail.
+        assert_eq!(moved.gone.len(), 32);
+        let too_many: Vec<&str> = moved.too_many.iter().map(|p| p.variant.as_str()).collect();
+        assert_eq!(too_many, ["apac"]);
+        assert!(mail_rows(&store, current.space.id).await.is_empty());
+        let gone = store.gone_variants(current.space.id).await.unwrap();
+        assert_eq!(gone.len(), 32);
+        // One more, at the same time as others: by name among them.
+        let mut next = moved.space.clone();
+        next.settings.variants.clear();
+        next.updated_at = T0 + 3;
+        let moved = store
+            .activate_job_version_with(&next, None, &[])
+            .await
+            .unwrap();
+        let too_many: Vec<&str> = moved.too_many.iter().map(|p| p.variant.as_str()).collect();
+        assert_eq!(too_many, ["b00"]);
+        assert_eq!(
+            store.gone_variants(current.space.id).await.unwrap().len(),
+            32
+        );
     }
 }

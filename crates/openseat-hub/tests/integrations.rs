@@ -1401,6 +1401,148 @@ async fn a_run_with_values_is_judged_against_the_owner_of_the_moment() {
     assert_eq!(ask().await.0, 200);
 }
 
+/// A running run of a variant counts as of an unknown state when its
+/// values are no longer those of the variant in the present settings,
+/// which the approval covers (C10, L3 of the review of 3d.2-A2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_variant_run_whose_values_no_longer_hold_withholds_the_owners_token() {
+    use openseat_store::repo::{DeploymentRepo, RunRepo, SpaceRepo};
+    use openseat_types::api::runs::{RunState, RunTrigger};
+    let f = fixture().await;
+    connect(&f, &f.app.integrations, f.admin, "s1").await;
+    let (space, _, _) = owner_job(&f, 0).await;
+    let version = space.active_version_id.unwrap();
+    let bundle = model::Bundle {
+        id: openseat_types::id::BundleId::new(),
+        created_at: now(),
+        space_id: space.id,
+        content_hash: "sha256:aaaa".to_owned(),
+        size: 1,
+        file_count: 1,
+    };
+    f.app.store.insert_bundle(&bundle).await.unwrap();
+    let plan: openseat_types::plan::VersionPlan = serde_json::from_value(serde_json::json!({
+        "kind": "job",
+        "plan_version": 1,
+        "environment": null,
+        "run": {
+            "command": ["{tool:quarto}/quarto", "render", "--output-dir", "{output}"],
+            "env": {},
+            "workdir": "copy",
+            "loopback": false
+        },
+        "outputs": { "index": "index.html" },
+        "run_on_deploy": true
+    }))
+    .unwrap();
+    f.app
+        .store
+        .insert_version(&model::Version {
+            id: version,
+            created_at: now(),
+            space_id: space.id,
+            bundle_id: bundle.id,
+            number: 1,
+            plan,
+            plan_version: openseat_types::plan::PLAN_VERSION,
+            definition_version: String::new(),
+            environment_id: None,
+            interpreter_version: None,
+            interpreter_path: None,
+            settings: Default::default(),
+            params: serde_json::from_value(serde_json::json!({
+                "region": { "type": "string", "default": "EMEA" }
+            }))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    // The variant `north` renders APAC; the owner approves that state.
+    let mut with = f.app.store.space(space.id).await.unwrap().unwrap();
+    with.settings.variants.insert(
+        openseat_types::params::VariantName::parse("north").unwrap(),
+        serde_json::from_value(serde_json::json!({ "params": { "region": "APAC" } })).unwrap(),
+    );
+    with.updated_at = now();
+    let with = f.app.store.update_space(&with).await.unwrap();
+    let approved = openseat_deploy::approval::everything(&with, f.admin, now());
+    f.app
+        .store
+        .set_approved(space.id, &approved, now())
+        .await
+        .unwrap();
+    let dir = f.dir.path().join("variant-unit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let place = openseat_exec::HubSocketPlace {
+        peer_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap()),
+        dir,
+    };
+    let unit = openseat_types::id::InstanceId::new();
+    let socket = f
+        .app
+        .hub_sockets
+        .bind(
+            &place,
+            &unit,
+            space.id,
+            version,
+            Some(openseat_deploy::approval::unit_digest(&with, version)),
+        )
+        .unwrap();
+    let ask = || on_socket(&socket, "/v1/integrations/o2/token", "{}");
+    let run_with = |region: &str| model::Run {
+        id: openseat_types::id::RunId::new(),
+        created_at: now(),
+        updated_at: now(),
+        revision: 1,
+        space_id: space.id,
+        version_id: version,
+        version_number: 1,
+        trigger: RunTrigger::Refresh,
+        retry_of: None,
+        attempt: 1,
+        requested_by: None,
+        state: RunState::Running,
+        not_before: None,
+        exit_code: None,
+        reason: None,
+        message: None,
+        started_at: Some(now()),
+        finished_at: None,
+        instance_id: Some(unit.clone()),
+        time_limit: Some(600_000),
+        node_id: f.app.deployer.config().node_id.clone(),
+        scheduled_for: None,
+        params: serde_json::json!({ "region": region }).as_object().cloned(),
+        params_given: false,
+        variant: "north".to_owned(),
+    };
+    // Its values are the variant's: the token.
+    let holds = run_with("APAC");
+    f.app.store.insert_run(&holds).await.unwrap();
+    let (status, body) = ask().await;
+    assert_eq!(status, 200, "{body}");
+    let over = model::Run {
+        state: RunState::Succeeded,
+        finished_at: Some(now()),
+        updated_at: now(),
+        ..f.app.store.run(holds.id).await.unwrap().unwrap()
+    };
+    f.app
+        .store
+        .update_run(&over, RunState::Running)
+        .await
+        .unwrap();
+    // Its values are no longer the variant's: no token, on any socket.
+    f.app.store.insert_run(&run_with("AMER")).await.unwrap();
+    let (status, body) = ask().await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("integration.owner_approval_needed")),
+        "{body}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn in_host_mode_a_viewers_token_needs_a_custom_domain_at_every_request() {
     use openseat_types::api::hub_socket::AttachedAs;

@@ -19,6 +19,8 @@ enum Purge {
     Expired,
     /// It came back with other complete values (C30).
     OtherValues,
+    /// The space had more removed variants than it keeps.
+    TooMany,
 }
 
 impl Purge {
@@ -26,6 +28,7 @@ impl Purge {
         match self {
             Purge::Expired => "seven_days",
             Purge::OtherValues => "other_values",
+            Purge::TooMany => "too_many",
         }
     }
 }
@@ -38,6 +41,13 @@ impl Purge {
 ///
 /// A run whose values do not hold gets no owner's token (C10, C27): the
 /// settings the owner approved are not those it renders.
+///
+/// C8 fills the present values with the defaults of the space's active
+/// version; this uses the run's version. They differ only for a run of a
+/// version that is not the active one, and such a run is refused both
+/// ways: its output never publishes, and the state it is given names its
+/// own version, which is not the state the owner approved. So the run's
+/// version is enough, and spares the callers a read.
 pub fn variant_values_hold(space: &Space, decls: &ParamDecls, run: &Run) -> bool {
     if run.variant.is_empty() {
         return true;
@@ -108,7 +118,8 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// What follows an activation's update: the refresh runs are known to
     /// the runner and woken, the cancelled ones are over, and what was
-    /// deleted of a variant that came back with other values is removed.
+    /// deleted of a variant that came back with other values, or of one
+    /// beyond the removed variants a space keeps, is removed.
     /// `detail` names the deployment or the change. Events carry names,
     /// never values.
     pub(crate) async fn after_activation(
@@ -145,6 +156,10 @@ impl<S: Store + 'static> Deployer<S> {
         }
         for purged in &activated.purged {
             self.purged(purged, Purge::OtherValues, actor, Some(detail))
+                .await;
+        }
+        for purged in &activated.too_many {
+            self.purged(purged, Purge::TooMany, actor, Some(detail))
                 .await;
         }
         if !activated.refresh.is_empty() {
