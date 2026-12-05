@@ -3982,3 +3982,80 @@ container is started yet, and a `podman` entry is still refused.
   - `SSL_CERT_FILE` and `SSL_CERT_DIR` are not refused: like OpenSSL,
     the system's CAs are read from them when either is set, as
     `PgSettings::ca` says.
+
+### Stage 5, piece 5.1-C2: the Hub on either database
+
+- The Hub runs on PostgreSQL. With `database.kind = "postgres"` every
+  record is kept there, through `HubStore`, which is the SQLite store or
+  the Postgres store and implements every repository of `Store`. A
+  method missing from either store is a compile error. Every part of the
+  Hub that named the SQLite store now takes `HubStore`; what still reads
+  the SQLite file itself is SQLite-only on purpose: `backup`, and
+  `check`'s reads of a SQLite file.
+- A Hub on PostgreSQL opens in the order of C44: it connects and checks
+  the server, migrates a schema only while it has no table, takes the
+  `hub` lease (waiting up to 35 seconds for another Hub's to run out),
+  and only then migrates a schema that has tables. The lease is timed by
+  the database's clock and renewed every 10 seconds for 30. A Hub that
+  could not renew it for 20 seconds starts no new work and answers 503
+  on `/.openseat-hub/ready`; a Hub that serves exits before its lease
+  runs out. A clean stop gives the lease up.
+- `init-admin`, `rotate-keys`, `backend open` and `backend assign` take
+  the lease as well, and refuse with `storage.database_in_use` while a
+  Hub runs.
+- `/ready` pings the database through the background pool. A write
+  whose answer is lost (`storage.database_unavailable` after the server
+  may have committed) is read again where the Hub must know (C41): a
+  run's end every 5 seconds while the process runs; a run's output, a
+  deployment's lock and its activation up to 12 times, 5 seconds apart.
+- Migration 18, on both databases: the table `installation`, which holds
+  the installation's id. The data directory keeps a copy in
+  `installation_id`, written at the first start that finds none. A data
+  directory and a database of two installations refuse the start with
+  the new code `storage.installation_mismatch`. While `database_moved`
+  is in the data directory, a Hub configured for SQLite refuses to start.
+- `openseat-hub check` on PostgreSQL writes its `database:` lines: the
+  server and its version, TLS, the role and its rights, the schema and
+  its version, the timeouts, the `hub` lease and who holds it. It never
+  writes the password. It warns when the schema grants rights to other
+  roles, and when `session_replication_role` is not `origin` for the
+  role. It reads through a store that neither migrates nor takes the
+  lease, so it can run beside a Hub. The facts of the safeguards are
+  read through `HubStore` on either database.
+- `database.pool_size` is at least 3: one connection for requests, one
+  for background work, and one for the lease.
+- `SSL_CERT_FILE` and `SSL_CERT_DIR` are the one part of the environment
+  that reaches the database connection: the documentation says so, and
+  they are not refused.
+- Documentation: `postgres.md` describes the pool, what an unknown
+  outcome means, and two Hubs on one database. `install.md` has a
+  section on keeping the records in PostgreSQL. `troubleshooting.md` has
+  `storage.installation_mismatch`, and `storage.database_unavailable`,
+  `storage.database_in_use`, `storage.database_moved` and
+  `storage.database_unsupported` say what they mean on PostgreSQL.
+- Tests: with `OPENSEAT_TEST_POSTGRES` set, the Hub, deploy and auth
+  tests run on PostgreSQL, each Hub with a role and a schema of its own
+  in the database `openseat_test_hub`. Without it they run on SQLite and
+  say so. `e2e_postgres` starts real Hubs for the lease, a second Hub, a
+  killed Hub, a database stopped for a while, a black-holed connection,
+  `PG*` variables and `check`'s lines. `unknown_outcome` makes the store
+  commit a write and then answer `Unavailable`. CI runs the Postgres
+  part of the Hub's tests on PostgreSQL 19 for every pull request, and
+  on 15 as well on pushes to `main`.
+- Fixed after the review of piece 5.1-B2:
+  - `purge_gone_variants` on Postgres returns the variants it purged even
+    when a later space fails, so their files are still removed. It fails
+    only when it purged nothing.
+  - A run's end on Postgres keeps the end and its mail when its retry
+    cannot be stored, whatever the error, as on SQLite. Before, an error
+    other than a refused key failed the end, and C41 would have retried
+    it for ever.
+  - `lock_space` on Postgres inserts with `ON CONFLICT (id) DO NOTHING`
+    and reads the row back, as on SQLite.
+  - `put_connection` racing the deletion of its integration answers
+    `InUse`, as on SQLite, not `NotFound`.
+  - The race tests count only a wait on a lock that the held first
+    transaction owns, of the kind its guard takes. Another wait lets the
+    first go on, but does not count as the guard's.
+  - A test on PostgreSQL that finds no server says so, and fails when
+    `OPENSEAT_REQUIRE_POSTGRES=1`.
