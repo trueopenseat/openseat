@@ -49,6 +49,12 @@ pub struct LoginArgs {
     /// Ask for the admin scope as well; for users with the admin role.
     #[arg(long)]
     admin: bool,
+    /// Prove who you are again, for what needs a sign-in within the last
+    /// 15 minutes. Through the browser, the page asks for your password or
+    /// sends you to sign in again at your provider. A sign-in with a
+    /// password is always recent.
+    #[arg(long)]
+    fresh: bool,
     /// What the token is for, shown in the list of tokens.
     #[arg(long)]
     label: Option<String>,
@@ -214,7 +220,7 @@ pub fn login(ctx: &Ctx, args: LoginArgs) -> Result<()> {
                  so is what you type on its sign-in page"
             );
         }
-        through_the_browser(&client, args.admin, label)?
+        through_the_browser(&client, args.admin, args.fresh, label)?
     };
 
     file.profiles.insert(
@@ -337,7 +343,12 @@ const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
 /// Sign-in through the browser: shows the code and the page's address,
 /// then waits until the user approves or denies there, or the code
 /// expires.
-fn through_the_browser(client: &Client, admin: bool, label: String) -> Result<SignedIn> {
+fn through_the_browser(
+    client: &Client,
+    admin: bool,
+    fresh: bool,
+    label: String,
+) -> Result<SignedIn> {
     let scopes = admin.then(|| {
         vec![
             TokenScope::Read,
@@ -353,6 +364,7 @@ fn through_the_browser(client: &Client, admin: bool, label: String) -> Result<Si
             Payload::json(&DeviceRequest {
                 label: label.clone(),
                 scopes,
+                fresh,
             })?,
             None,
             Auth::None,
@@ -378,6 +390,8 @@ fn through_the_browser(client: &Client, admin: bool, label: String) -> Result<Si
     );
     if admin {
         eprintln!("The `admin` scope makes the page ask you to sign in again.");
+    } else if fresh {
+        eprintln!("`--fresh` makes the page ask you to sign in again.");
     }
     eprintln!("Waiting for the approval; the code is valid for {minutes} minutes.");
 

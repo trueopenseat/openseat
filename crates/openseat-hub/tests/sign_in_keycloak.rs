@@ -957,6 +957,40 @@ fn a_person_signs_in_through_keycloak_in_a_browser() {
         "{form}"
     );
 
+    // --- `openseat login --fresh`, without the `admin` scope ---
+    let login = CliLogin::start_command(hub.command(
+        one,
+        &[
+            "login",
+            "--server",
+            &hub.origin(),
+            "--fresh",
+            "--label",
+            "fresh laptop",
+        ],
+    ));
+    let device = hub.browse(
+        &keycloak,
+        "device",
+        ANALYST_ONE,
+        json!({ "user_code": login.user_code }),
+    );
+    let asked = device["approval_page_text"].as_str().unwrap();
+    assert!(asked.contains("A recent sign-in"), "{asked}");
+    let request = authn_request(device["request_address"].as_str().unwrap());
+    assert!(request.contains("ForceAuthn=\"true\""), "{request}");
+    let forms = device["keycloak_forms"].as_array().unwrap();
+    assert_eq!(forms.len(), 1, "Keycloak did not ask again: {device}");
+    let done = login.finish();
+    assert_eq!(done.code, 0, "{}", done.all());
+    // Its token makes what needs a recent sign-in.
+    let made = hub.cli(
+        one,
+        &["tokens", "create", "--connect", "--label", "rstudio"],
+        None,
+    );
+    assert_eq!(made.code, 0, "{}", made.all());
+
     // --- a changed response, and replays ---
     let refused_before = hub.refusal_reasons().len();
     let attacks = hub.browse(

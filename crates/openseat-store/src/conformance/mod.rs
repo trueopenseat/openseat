@@ -186,6 +186,8 @@ pub(crate) fn device_code(device_hash: &str, user_hash: &str) -> DeviceCode {
         state: DeviceCodeState::Pending,
         last_polled_at: None,
         decided_at: None,
+        fresh: false,
+        signed_in_at: None,
         expires_at: T0 + 600_000,
     }
 }

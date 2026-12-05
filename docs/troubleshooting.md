@@ -978,11 +978,27 @@ integrations of kind `user`, and a space's Git source must use a `github` or
 
 HTTP 403. Fault: caller.
 
-Setting a space's Git source needs a token from `openseat login` signed in
-within the last 15 minutes. A token made with `openseat tokens create`, such
-as one for automation, is never enough: a stolen automation token must not
-be able to point a space at another repository. Run `openseat login` and try
-again.
+Setting a space's Git source, and the other actions that change where a
+space's code or credentials come from, need a token from `openseat login`
+whose sign-in was within the last 15 minutes. A token made with `openseat
+tokens create`, such as one for automation, is never enough: a stolen
+automation token must not be able to point a space at another repository.
+
+The message says which case it is:
+
+*   "Your sign-in is more than 15 minutes old": sign in again.
+*   "This token carries no recent sign-in": the token was made with
+    `openseat tokens create`, or `openseat login` was approved in a browser
+    whose own sign-in was not recent. A plain "Sign in with ..." at a
+    provider is never recent, nor is a browser session older than 15
+    minutes.
+
+Run `openseat login --fresh` and try again within 15 minutes. The approval
+page asks for your password again, or sends you to sign in again at your
+provider. An account whose only way to sign in is an `oauth2` provider
+cannot prove a recent sign-in; use a local password or an `oidc` or
+`saml` provider. See [When a sign-in must be
+recent](sign-in.md#when-a-sign-in-must-be-recent).
 
 ### `source.invalid`
 

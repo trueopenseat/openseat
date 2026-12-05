@@ -2228,8 +2228,262 @@ fn a_connect_token_from_the_account_page_needs_a_new_provider_sign_in() {
     assert_eq!(form.status, 200, "{}", form.text());
     assert!(form.text().contains("name=\"expires\""), "{}", form.text());
 
-    // An ordinary sign-in at the provider does not ask it to sign in again.
+    // An ordinary sign-in at the provider does not ask it to sign in again,
+    // and is not a recent sign-in, although the provider says it signed
+    // the person in just now: the form asks again.
     let mut other = world.browser();
     assert_eq!(other.sign_in("corp", "sub-ada").status, 303);
     assert_eq!(world.idp.asked("prompt"), None);
+    sign_in_again(&mut other);
+}
+
+/// The start of `openseat login`, or of `openseat login --fresh`.
+fn device_start_fresh(world: &World, fresh: bool) -> (String, String) {
+    let body = format!("{{\"label\":\"build server\",\"fresh\":{fresh}}}");
+    let reply = world.api("POST", "/api/v1/auth/device", None, Some(&body));
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let json = reply.json();
+    (
+        json["device_code"].as_str().unwrap().to_owned(),
+        json["user_code"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// The token of an approved device code, after the polling interval.
+fn device_token(world: &World, device_code: &str) -> String {
+    world.clock.0.fetch_add(6_000, Ordering::Relaxed);
+    let poll = world.device_poll(device_code);
+    assert_eq!(poll.status, 200, "{}", poll.text());
+    poll.json()["token"].as_str().unwrap().to_owned()
+}
+
+/// A token of Posit Connect's form, made with `token` (B14 and §7).
+fn connect_token_with(world: &World, token: &str) -> Reply {
+    world.api(
+        "POST",
+        "/api/v1/tokens",
+        Some(token),
+        Some(r#"{"label":"k","form":"connect"}"#),
+    )
+}
+
+#[test]
+#[cfg(feature = "connect")]
+fn a_device_token_is_recent_only_when_its_approval_proved_a_recent_sign_in() {
+    let world = World::start_with("", |issuer, secret| {
+        format!(
+            "{}[extensions.connect]\nenabled = true\n",
+            oidc_provider("corp", issuer, secret)
+        )
+    });
+    // A space with an integration: attaching it is an action of B14.
+    let made = world.api(
+        "POST",
+        "/api/v1/spaces",
+        Some(&world.admin),
+        Some(r#"{"name":"b14","type":"fastapi"}"#),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let made = world.api(
+        "POST",
+        "/api/v1/integrations",
+        Some(&world.admin),
+        Some(
+            r#"{"name":"gh","template":"github","kind":"user","client_id":"c","client_secret":"a secret of the test","scopes":["repo"]}"#,
+        ),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let attach = |token: &str| {
+        world.api(
+            "PUT",
+            "/api/v1/spaces/b14/integrations/gh",
+            Some(token),
+            Some(r#"{"as":"viewer"}"#),
+        )
+    };
+    let approve = |browser: &mut Browser, user_code: &str, password: Option<&str>| -> Reply {
+        let mut form = vec![("user_code", user_code), ("action", "approve")];
+        if let Some(password) = password {
+            form.push(("password", password));
+        }
+        browser.post("/auth/device", &form)
+    };
+
+    // A browser session signed in with a password 16 minutes ago, as a
+    // session cookie taken from someone's browser would be.
+    world.clock.0.store(-16 * 60_000, Ordering::Relaxed);
+    let mut old = world.browser();
+    assert_eq!(old.sign_in_with_password("admin", PASSWORD).status, 303);
+    world.clock.0.store(0, Ordering::Relaxed);
+    // `openseat login`: approved without a password, but the token does
+    // not count as a recent sign-in.
+    let (device_code, user_code) = device_start_fresh(&world, false);
+    let page = old.post("/auth/device", &[("user_code", &user_code)]);
+    assert!(
+        !page.text().contains("name=\"password\""),
+        "{}",
+        page.text()
+    );
+    let reply = approve(&mut old, &user_code, None);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let token = device_token(&world, &device_code);
+    for (what, reply) in [
+        ("attach", attach(&token)),
+        ("connect token", connect_token_with(&world, &token)),
+    ] {
+        assert_eq!(
+            (reply.status, reply.json()["code"].clone()),
+            (403, serde_json::json!("auth.recent_signin_required")),
+            "{what}: {}",
+            reply.text()
+        );
+        assert!(
+            reply.text().contains("openseat login --fresh"),
+            "{what}: {}",
+            reply.text()
+        );
+    }
+
+    // `openseat login --fresh` from the same browser: the page asks for
+    // the password, and the token is recent.
+    let (device_code, user_code) = device_start_fresh(&world, true);
+    let page = old.post("/auth/device", &[("user_code", &user_code)]);
+    let text = page.text();
+    assert!(text.contains("name=\"password\""), "{text}");
+    assert!(
+        text.contains("A recent sign-in, which this request asks for"),
+        "{text}"
+    );
+    assert_eq!(approve(&mut old, &user_code, None).status, 401);
+    assert_eq!(
+        approve(&mut old, &user_code, Some("not the password!")).status,
+        401
+    );
+    let reply = approve(&mut old, &user_code, Some(PASSWORD));
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let token = device_token(&world, &device_code);
+    let reply = attach(&token);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let reply = connect_token_with(&world, &token);
+    assert_eq!(reply.status, 201, "{}", reply.text());
+
+    // A session signed in just now approves a recent token without more.
+    let mut new = world.browser();
+    assert_eq!(new.sign_in_with_password("admin", PASSWORD).status, 303);
+    let (device_code, user_code) = device_start_fresh(&world, false);
+    assert_eq!(approve(&mut new, &user_code, None).status, 200);
+    let token = device_token(&world, &device_code);
+    let reply = connect_token_with(&world, &token);
+    assert_eq!(reply.status, 201, "{}", reply.text());
+}
+
+#[test]
+#[cfg(feature = "connect")]
+fn login_fresh_signs_in_again_at_the_provider_for_a_recent_token() {
+    let world = World::start_with("", |issuer, secret| {
+        format!(
+            "{}[extensions.connect]\nenabled = true\n",
+            oidc_provider("corp", issuer, secret)
+        )
+    });
+    world.idp.person(ada());
+    let mut browser = world.browser();
+    // An ordinary sign-in, which the provider says it made just now.
+    assert_eq!(browser.sign_in("corp", "sub-ada").status, 303);
+    assert_eq!(world.idp.asked("prompt"), None);
+
+    // `openseat login`: the token is not recent.
+    let (device_code, user_code) = device_start_fresh(&world, false);
+    let reply = browser.post(
+        "/auth/device",
+        &[("user_code", &user_code), ("action", "approve")],
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let token = device_token(&world, &device_code);
+    let reply = connect_token_with(&world, &token);
+    assert_eq!(
+        (reply.status, reply.json()["code"].clone()),
+        (403, serde_json::json!("auth.recent_signin_required")),
+        "{}",
+        reply.text()
+    );
+
+    // `openseat login --fresh`, the real CLI: Approve sends the person to
+    // the provider, which is asked to sign them in again; ada has no
+    // `admin` role.
+    let login = CliLogin::start(
+        &world.dir.path().join("cli").join("ada"),
+        &world.origin(),
+        &["--fresh", "--label", "fresh laptop"],
+    );
+    assert!(
+        login
+            .printed
+            .contains("`--fresh` makes the page ask you to sign in again"),
+        "{}",
+        login.printed
+    );
+    let user_code = login.user_code.clone();
+    let page = browser.post("/auth/device", &[("user_code", &user_code)]);
+    let text = page.text();
+    assert!(
+        text.contains("A recent sign-in, which this request asks for, needs you to sign in again at Example Corp"),
+        "{text}"
+    );
+    let reply = browser.post(
+        "/auth/device",
+        &[("user_code", &user_code), ("action", "approve")],
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let text = reply.text();
+    let (_, rest) = text.split_once("<a class=\"choice\" href=\"").unwrap();
+    let address = rest.split_once('"').unwrap().0.replace("&amp;", "&");
+    // An old sign-in at the provider grants nothing.
+    world.idp.signed_in_seconds_ago(Some(600));
+    let callback = browser.at_provider(&address, "sub-ada");
+    assert_eq!(world.idp.asked("prompt").as_deref(), Some("login"));
+    assert_eq!(world.idp.asked("max_age").as_deref(), Some("0"));
+    refused(&browser.get(&callback), 403, "auth.forbidden");
+    // One made just now does.
+    world.idp.signed_in_seconds_ago(None);
+    let reply = browser.post(
+        "/auth/device",
+        &[("user_code", &user_code), ("action", "approve")],
+    );
+    let text = reply.text();
+    let (_, rest) = text.split_once("<a class=\"choice\" href=\"").unwrap();
+    let address = rest.split_once('"').unwrap().0.replace("&amp;", "&");
+    let callback = browser.at_provider(&address, "sub-ada");
+    let reply = browser.get(&callback);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert!(
+        reply.text().contains("The sign-in is approved"),
+        "{}",
+        reply.text()
+    );
+    let done = login.finish();
+    assert_eq!(done.code, 0, "{}", done.all());
+    // The CLI's token carries the sign-in at the provider.
+    let tokens = world.runtime.block_on(async {
+        let ada = world.app.store.user_by_name("ada").await.unwrap().unwrap();
+        world.app.store.list_tokens(Some(ada.id)).await.unwrap()
+    });
+    let fresh = tokens.iter().find(|t| t.label == "fresh laptop").unwrap();
+    assert!(
+        fresh.interactive && fresh.signed_in_at.is_some(),
+        "{fresh:?}"
+    );
+    let ordinary = tokens.iter().find(|t| t.label == "build server").unwrap();
+    assert!(
+        !ordinary.interactive && ordinary.signed_in_at.is_none(),
+        "{ordinary:?}"
+    );
+    // The browser's session is as before: still not recent.
+    assert_eq!(browser.signed_in_as().as_deref(), Some("ada"));
+    let form = browser.get("/auth/account/connect-tokens/new");
+    assert!(
+        form.text().contains("Sign in again at your provider"),
+        "{}",
+        form.text()
+    );
 }

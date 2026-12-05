@@ -321,6 +321,9 @@ What the Hub does about the weak points of this grant:
     the provider says happened within the last 5 minutes. A provider of
     type `oauth2` cannot say when a sign-in happened, so the `admin` scope
     cannot be approved through one.
+*   `openseat login --fresh` asks for the same proof of presence, from an
+    account of any role, so that the token counts as a recent sign-in
+    (see [When a sign-in must be recent](#when-a-sign-in-must-be-recent)).
 
 ### The risk that remains
 
@@ -340,22 +343,48 @@ address.
 
 ## When a sign-in must be recent
 
-Some actions need a sign-in in person within the last 15 minutes. In the
-CLI that is a token from `openseat login` made in that time; a token made
-with `openseat tokens create` never counts, and a browser's sign-in
-session never counts for the API.
+Some actions need a sign-in in person within the last 15 minutes: in the
+API, setting a space's Git source, attaching or detaching an integration,
+approving a space's use of an integration as its owner and turning on a
+space's own access; and creating a token for Posit Connect's clients. One rule says which sign-ins count,
+for every kind of account:
 
-A sign-in session records when its person signed in, through a provider or
-with a password; renewing the session does not change it. Through a SAML
-provider, only a sign-in that asked for `ForceAuthn` records it (see
-[Recent sign-ins and `ForceAuthn`](#recent-sign-ins-and-forceauthn)).
-The account page's form that creates a token for Posit Connect's clients,
-and only it, takes a session signed in within the last 15 minutes. With an
-older one, or one that does not record it, the page sends the person to
-sign in again and comes back to the form. Sessions made before this
-release do not know when their person signed in, so their person signs in
-again first. The form, like every form of the Hub's pages,
-is refused when it is posted from another site.
+*   **The Hub checked the password just now.** A sign-in with the local
+    password or the password of a host account, in the browser or with
+    `openseat login --password`, is recent.
+*   **A provider was asked to sign the person in again, and says it did.**
+    An `oidc` provider is asked with `prompt=login` and `max_age=0`, a
+    `saml` provider with `ForceAuthn`; the answer must show a sign-in
+    within the last five minutes, or it is refused. An ordinary "Sign in
+    with ..." asks for neither and is never recent, whatever time the
+    provider gives: a provider may answer from its own older session and
+    give the time of its answer. An `oauth2` provider cannot say when a
+    person signed in, so a sign-in through it is never recent.
+*   **A token from `openseat login` through the browser** is recent only
+    if its approval proved a recent sign-in: the page asked for the
+    password again or sent the person to sign in again at the provider,
+    as `--admin` and `--fresh` make it do, or the browser's own session
+    was signed in by one of the two ways above within the last 15
+    minutes. Its sign-in time is that proof's, not the approval's. An
+    approval by an older session, such as a session cookie taken from
+    someone's browser, gives a token that is never recent.
+
+A token made with `openseat tokens create` never counts, and a browser's
+sign-in session never counts for the API. When an action refuses with
+`auth.recent_signin_required`, run `openseat login --fresh` and try again
+within 15 minutes. The page then asks for your password, or sends you to
+sign in again at your provider. A plain `openseat login` asks for nothing
+more than before.
+
+A sign-in session records when its person signed in, by the rule above;
+renewing the session does not change it. The account page's form that
+creates a token for Posit Connect's clients, and only it, takes a session
+signed in within the last 15 minutes. With an older one, or one that does
+not record it, the page sends the person to sign in again and comes back
+to the form. Sessions made before this release do not know when their
+person signed in, so their person signs in again first. The form, like
+every form of the Hub's pages, is refused when it is posted from another
+site.
 
 ## When the provider is down
 
@@ -567,8 +596,8 @@ also while the Hub runs; fetch the provider's current metadata and restart.
 
 ### Recent sign-ins and `ForceAuthn`
 
-The `admin` scope of `openseat login` and the account page's form for
-Posit Connect's tokens need a recent sign-in (see
+The `admin` scope and `--fresh` of `openseat login`, and the account
+page's form for Posit Connect's tokens, need a recent sign-in (see
 [When a sign-in must be recent](#when-a-sign-in-must-be-recent)). With a
 SAML provider, the Hub sends the person to the provider with `ForceAuthn`
 and accepts the answer only if its `AuthnInstant` is within the last five

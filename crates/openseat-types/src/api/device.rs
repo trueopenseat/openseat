@@ -36,6 +36,12 @@ pub struct DeviceRequest {
     /// The scopes asked for. Without it: `read`, `deploy` and `run`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<TokenScope>>,
+    /// Ask for a recent sign-in (`openseat login --fresh`): the approval
+    /// page has the person prove who they are again, and the token then
+    /// counts as a recent sign-in for 15 minutes. Left out when false, so
+    /// that a Hub of before takes an ordinary request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +161,7 @@ mod tests {
             &DeviceRequest {
                 label: "openseat CLI on laptop".into(),
                 scopes: None,
+                fresh: false,
             },
             json!({"label": "openseat CLI on laptop"}),
         );
@@ -162,8 +169,17 @@ mod tests {
             &DeviceRequest {
                 label: "l".into(),
                 scopes: Some(vec![TokenScope::Read, TokenScope::Admin]),
+                fresh: false,
             },
             json!({"label": "l", "scopes": ["read", "admin"]}),
+        );
+        round_trip(
+            &DeviceRequest {
+                label: "l".into(),
+                scopes: None,
+                fresh: true,
+            },
+            json!({"label": "l", "fresh": true}),
         );
         refuses_unknown::<DeviceRequest>(json!({"label": "l"}));
         refuses_unknown::<DeviceTokenRequest>(json!({"device_code": "x"}));

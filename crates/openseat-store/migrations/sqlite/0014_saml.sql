@@ -51,3 +51,13 @@ CREATE TABLE saml_assertions (
 -- When a session must end whatever its use: the `SessionNotOnOrAfter` of
 -- the SAML assertion it was made from. NULL for every other session.
 ALTER TABLE sessions ADD COLUMN not_after INTEGER;
+
+-- A device code's recent sign-in (stage 3c, after the review of 3c.1-C).
+-- `fresh`: the requester asked for one (`openseat login --fresh`), so the
+-- approval proves the person again. `signed_in_at`: when the person who
+-- approved proved who they are, if that was recent at the approval; the
+-- token takes it as its sign-in. NULL for a code decided before, whose
+-- token is then not taken for a recent sign-in.
+ALTER TABLE device_codes ADD COLUMN fresh INTEGER NOT NULL DEFAULT 0
+    CHECK (fresh IN (0, 1));
+ALTER TABLE device_codes ADD COLUMN signed_in_at INTEGER;

@@ -349,6 +349,17 @@ pub struct DeviceCode {
     /// When the code was approved or denied, in a browser by a person
     /// signed in.
     pub decided_at: Option<Millis>,
+    /// The requester asked for a recent sign-in (`openseat login
+    /// --fresh`): the approval proves the person again, as for the `admin`
+    /// scope.
+    pub fresh: bool,
+    /// When the person who approved proved who they are, if that was
+    /// within the 15 minutes before the approval: a password typed for the
+    /// approval or a forced sign-in at the provider (the approval's time),
+    /// or the approving session's own sign-in. The token takes it as its
+    /// sign-in. `None` while pending, and for an approval by a session
+    /// without a recent sign-in.
+    pub signed_in_at: Option<Millis>,
 }
 
 /// The limits a new device code is stored within.

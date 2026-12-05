@@ -1901,6 +1901,36 @@ Departures from the design, where it was silent or simpler was safer:
   sign-in Keycloak answered without the password, asks for the password
   again and then opens).
 
+### Stage 3c: one rule for a recent sign-in
+
+- A token from `openseat login` through the browser counts as a recent
+  sign-in only when its approval proved one: the page asked for the
+  password again or sent the person to sign in again at the provider, or
+  the approving session's own sign-in was within the last 15 minutes. Its
+  sign-in time is that proof's, no longer the time of the approval. An
+  approval by an older session, such as a stolen session cookie, gives a
+  token that never counts. Decision IM-54 changes so.
+- `openseat login --fresh` (field `fresh` of `POST /api/v1/auth/device`,
+  sent only when true): the approval page asks for the same proof as for
+  the `admin` scope, from an account of any role: the local password, the
+  host account's password, or a forced sign-in at an `oidc` or `saml`
+  provider. A plain `openseat login` asks for nothing more.
+- An ordinary sign-in through an `oidc` provider no longer counts as
+  recent from `auth_time` alone: only the forced one (`prompt=login`,
+  `max_age=0`) does, as for SAML's `ForceAuthn`.
+- `auth.recent_signin_required` says which case it is and to run
+  `openseat login --fresh`.
+- The event `device.approved` says whether the approval proved a recent
+  sign-in (`recent_sign_in`).
+- Migration 14 gains the columns `device_codes.fresh` and
+  `device_codes.signed_in_at`.
+- Tests: `openseat-auth` (device tokens from a recent, an old and an
+  unproved session, and with `fresh`); `sign_in` (a session cookie 16
+  minutes old, `openseat login --fresh` with a password and at an `oidc`
+  provider with the real CLI, an ordinary `oidc` sign-in that is not
+  recent); `sign_in_saml` (`fresh` through SAML); `sign_in_keycloak`
+  (`openseat login --fresh` against Keycloak, then a Connect-form token).
+
 ### Stage 3a, milestone 3: following a branch
 
 - A space can follow its Git source: `openseat source set ... --follow`

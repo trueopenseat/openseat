@@ -1371,6 +1371,7 @@ async fn the_admin_scope_is_granted_after_a_new_sign_in_as_the_same_person() {
     let request = DeviceRequest {
         label: "test".to_owned(),
         scopes: Some(vec![TokenScope::Admin]),
+        fresh: false,
     };
     let device = hub
         .app
@@ -1444,6 +1445,107 @@ async fn the_admin_scope_is_granted_after_a_new_sign_in_as_the_same_person() {
     assert_eq!(approved[0]["scopes"][0], "admin");
 }
 
+/// The principal of the token a device code gives, collected by the CLI.
+async fn token_of(hub: &Hub, device_code: &str) -> openseat_auth::Principal {
+    let token = hub
+        .app
+        .auth
+        .device_poll(device_code, client(2))
+        .await
+        .unwrap()
+        .unwrap();
+    hub.app
+        .auth
+        .authenticate_bearer(&token.token, None)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn only_a_login_with_fresh_gives_a_recent_token_through_saml() {
+    let hub = Hub::start(Subject::NameId).await;
+    // An ordinary sign-in: not recent, whatever its `AuthnInstant`.
+    let session = hub.sign_in().await;
+    let principal = hub
+        .app
+        .auth
+        .authenticate_session(&session, Some(client(1)))
+        .await
+        .unwrap();
+    let mut request = DeviceRequest {
+        label: "laptop".to_owned(),
+        scopes: None,
+        fresh: false,
+    };
+    // `openseat login`: approved at once, and the token is not recent.
+    let device = hub
+        .app
+        .auth
+        .device_start(&request, client(2))
+        .await
+        .unwrap();
+    let decision = hub
+        .app
+        .auth
+        .device_decide(&principal, &device.user_code, true, None, client(1))
+        .await
+        .unwrap();
+    assert!(matches!(decision, DeviceDecision::Approved(_)));
+    let token = token_of(&hub, &device.device_code).await;
+    assert_eq!(token.signed_in_at, None);
+    assert_eq!(
+        token.require_recent_sign_in(NOW).unwrap_err().code,
+        ErrorCode::AuthRecentSigninRequired
+    );
+
+    // `openseat login --fresh`: sent to the provider with `ForceAuthn`,
+    // although the account has no `admin` role.
+    request.fresh = true;
+    let device = hub
+        .app
+        .auth
+        .device_start(&request, client(2))
+        .await
+        .unwrap();
+    let decision = hub
+        .app
+        .auth
+        .device_decide(&principal, &device.user_code, true, None, client(1))
+        .await
+        .unwrap();
+    let DeviceDecision::SignInAgain(start) = decision else {
+        panic!("not sent to the provider");
+    };
+    assert!(forces_authn(&start.redirect));
+    let StartCookie::Saml { key, .. } = &start.cookie else {
+        panic!("not a SAML start");
+    };
+    let row = hub.app.store.saml_request(key).await.unwrap().unwrap();
+    let purpose = Purpose {
+        force: true,
+        fresh: false,
+        reauth: Some((row.reauth_device.unwrap(), row.reauth_user.unwrap())),
+    };
+    let waiting = hub.waiting_of(PROVIDER, purpose).await;
+    let answer = hub
+        .post(&hub_case("hub-second-assertion-id"), &waiting, client(1))
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    // The token's sign-in is the provider's `AuthnInstant`, ten seconds
+    // before now.
+    let token = token_of(&hub, &device.device_code).await;
+    assert_eq!(token.signed_in_at, Some(NOW - 10 * SECOND));
+    token.require_recent_sign_in(NOW).unwrap();
+    let recent: Vec<_> = hub
+        .events("device.approved")
+        .await
+        .iter()
+        .map(|e| e["recent_sign_in"].clone())
+        .collect();
+    assert!(recent.contains(&serde_json::json!(true)), "{recent:?}");
+    assert!(recent.contains(&serde_json::json!(false)), "{recent:?}");
+}
+
 /// A device code for the `admin` scope, approved by the account of
 /// `session`, which is sent to sign in again: the waiting sign-in that
 /// names the code and the account.
@@ -1451,6 +1553,7 @@ async fn approval_of(hub: &Hub, session: &str) -> Waiting {
     let request = DeviceRequest {
         label: "test".to_owned(),
         scopes: Some(vec![TokenScope::Admin]),
+        fresh: false,
     };
     let device = hub
         .app

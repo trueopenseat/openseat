@@ -100,29 +100,41 @@ fn approval_body(view: &DeviceRequestView, user: &str) -> String {
              <button type=\"submit\">Approve</button></form>"
         )
     };
+    // What makes the page ask for a new sign-in: the `admin` scope, or a
+    // request for a recent sign-in (`openseat login --fresh`).
+    let admin = view.scopes.contains(&TokenScope::Admin);
+    let needs = if admin {
+        "The <code>admin</code> scope needs"
+    } else {
+        "A recent sign-in, which this request asks for, needs"
+    };
     match &view.admin {
         AdminGrant::NotAsked => body.push_str(&approve("")),
-        AdminGrant::NotAllowed => body.push_str(
+        AdminGrant::NotAllowed if admin => body.push_str(
             "<p class=\"note\" role=\"alert\">This request asks for the <code>admin</code> \
              scope, which your account cannot grant here. You can only deny it.</p>",
         ),
-        AdminGrant::Password => body.push_str(&approve(
-            "<label for=\"password\">The <code>admin</code> scope needs your password \
-             again</label>\
+        AdminGrant::NotAllowed => body.push_str(
+            "<p class=\"note\" role=\"alert\">This request asks for a recent sign-in, which \
+             your account cannot prove here: its provider cannot say when you signed in. You \
+             can only deny it.</p>",
+        ),
+        AdminGrant::Password => body.push_str(&approve(&format!(
+            "<label for=\"password\">{needs} your password again</label>\
              <input id=\"password\" name=\"password\" type=\"password\" \
              autocomplete=\"current-password\" required>",
-        )),
+        ))),
         AdminGrant::HostPassword(name) => body.push_str(&approve(&format!(
-            "<label for=\"password\">The <code>admin</code> scope needs the password of your \
-             host account <code>{}</code> again</label>\
+            "<label for=\"password\">{needs} the password of your host account <code>{}</code> \
+             again</label>\
              <input id=\"password\" name=\"password\" type=\"password\" \
              autocomplete=\"current-password\" required>",
             escape(name)
         ))),
         AdminGrant::Provider(name) => {
             body.push_str(&format!(
-                "<p>The <code>admin</code> scope needs you to sign in again at {}. Approve \
-                 takes you there; the request is granted when you come back.</p>",
+                "<p>{needs} you to sign in again at {}. Approve takes you there; the request \
+                 is granted when you come back.</p>",
                 escape(name)
             ));
             body.push_str(&approve(""));
@@ -259,8 +271,8 @@ pub async fn submit(
             // A link, not a redirect: a browser applies the page's form
             // policy to the redirects that follow a form.
             let body = format!(
-                "<p>Nothing is granted yet. Sign in again at your provider to grant the \
-                 <code>admin</code> scope.</p>\
+                "<p>Nothing is granted yet. Sign in again at your provider to approve the \
+                 request.</p>\
                  <a class=\"choice\" href=\"{}\">Continue to sign in again</a>",
                 escape(&start.redirect)
             );
@@ -290,6 +302,7 @@ mod tests {
             label: "</dd><script>alert(1)</script><form action=\"https://evil.example\">".into(),
             client_addr: "192.0.2.7".parse().unwrap(),
             scopes: vec![TokenScope::Read, TokenScope::Admin],
+            fresh: false,
             admin: AdminGrant::Password,
         };
         let body = approval_body(&view, "ada");
@@ -310,10 +323,34 @@ mod tests {
             label: "ci".to_owned(),
             client_addr: "192.0.2.7".parse().unwrap(),
             scopes: vec![TokenScope::Admin],
+            fresh: false,
             admin: AdminGrant::NotAllowed,
         };
         let body = approval_body(&view, "bob");
         assert!(!body.contains("value=\"approve\""));
         assert!(body.contains("value=\"deny\""));
+    }
+
+    #[test]
+    fn a_request_for_a_recent_sign_in_asks_for_the_password_and_says_why() {
+        let view = DeviceRequestView {
+            user_code: "ABCD2345".to_owned(),
+            label: "laptop".to_owned(),
+            client_addr: "192.0.2.7".parse().unwrap(),
+            scopes: vec![TokenScope::Read],
+            fresh: true,
+            admin: AdminGrant::Password,
+        };
+        let body = approval_body(&view, "ada");
+        assert!(body.contains("A recent sign-in, which this request asks for, needs"));
+        assert!(body.contains("name=\"password\""));
+        assert!(!body.contains("<code>admin</code>"));
+        let view = DeviceRequestView {
+            admin: AdminGrant::Provider("Corp".to_owned()),
+            ..view
+        };
+        let body = approval_body(&view, "ada");
+        assert!(body.contains("you to sign in again at Corp"));
+        assert!(body.contains("value=\"approve\""));
     }
 }

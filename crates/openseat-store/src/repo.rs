@@ -262,11 +262,14 @@ pub trait ProviderRepo: Send + Sync {
     /// scopes granted, or denies it, for `user`. Returns the row as
     /// stored. Of several callers exactly one decides; the others, and a
     /// caller with an unknown, decided or expired code, get `None`.
+    /// `signed_in_at` is the approver's recent sign-in, if any
+    /// ([`DeviceCode::signed_in_at`]); a denial stores none.
     fn decide_device_code(
         &self,
         id: DeviceCodeId,
         user: UserId,
         approved_scopes: Option<&[String]>,
+        signed_in_at: Option<Millis>,
         now: Millis,
     ) -> impl Future<Output = StoreResult<Option<DeviceCode>>> + Send;
     /// One poll with a device code, in one step. A poll sooner than
