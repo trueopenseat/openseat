@@ -244,7 +244,7 @@ pub async fn one_device_code_decided_and_polled_by_many<S: Store + Clone + 'stat
         deciders.push(tokio::spawn(async move {
             let scopes = (n % 2 == 0).then_some(scopes);
             store
-                .decide_device_code(code.id, ada.id, scopes.as_deref(), T0 + 1)
+                .decide_device_code(code.id, ada.id, scopes.as_deref(), None, T0 + 1)
                 .await
                 .unwrap()
         }));
@@ -258,7 +258,7 @@ pub async fn one_device_code_decided_and_polled_by_many<S: Store + Clone + 'stat
     let fresh = device_code("device-2", "user-2");
     store.insert_device_code(&fresh).await.unwrap();
     store
-        .decide_device_code(fresh.id, ada.id, Some(&["read".to_owned()]), T0 + 1)
+        .decide_device_code(fresh.id, ada.id, Some(&["read".to_owned()]), None, T0 + 1)
         .await
         .unwrap()
         .unwrap();

@@ -2637,6 +2637,7 @@ async fn device_starts_are_limited_per_network_of_an_ipv6_address() {
     let request = DeviceRequest {
         label: "laptop".into(),
         scopes: None,
+        fresh: false,
     };
     // Every start from another address of one /64 network.
     for n in 0..STARTS_PER_WINDOW {
@@ -2673,6 +2674,7 @@ async fn whoever_fills_the_places_of_pending_device_codes_does_not_keep_a_newcom
     let request = DeviceRequest {
         label: "laptop".into(),
         scopes: None,
+        fresh: false,
     };
     // One party with many networks takes every place, ten per network,
     // each network in a /48 of its own.
@@ -2728,6 +2730,7 @@ async fn the_networks_of_one_wider_network_have_one_share_of_waiting_device_code
     let request = DeviceRequest {
         label: "laptop".into(),
         scopes: None,
+        fresh: false,
     };
     // Many /64 networks of one /48, each within its own share.
     let nets = MAX_PENDING_PER_PREFIX / MAX_PENDING_PER_NET;
@@ -2783,6 +2786,7 @@ async fn codes_expire_to_make_room_only_so_fast_and_the_operator_is_told_when_th
     let request = DeviceRequest {
         label: "laptop".into(),
         scopes: None,
+        fresh: false,
     };
     for net in 0..MAX_PENDING / MAX_PENDING_PER_NET {
         for n in 0..MAX_PENDING_PER_NET {
@@ -2886,6 +2890,7 @@ async fn deciding_a_device_code_of_ones_own_buys_no_further_guesses() {
     let request = DeviceRequest {
         label: "laptop".into(),
         scopes: None,
+        fresh: false,
     };
     let guess = || hub.auth.device_request(&alice, "ZZZZ-ZZZZ", addr(A));
     for _ in 1..FREE_FAILURES {
@@ -2925,6 +2930,7 @@ async fn a_device_token_was_signed_in_when_its_code_was_approved_not_when_polled
     let request = DeviceRequest {
         label: "laptop".into(),
         scopes: None,
+        fresh: false,
     };
     let started = hub.auth.device_start(&request, addr(B)).await.unwrap();
     let approved_at = hub.now();
@@ -2954,6 +2960,149 @@ async fn a_device_token_was_signed_in_when_its_code_was_approved_not_when_polled
     );
 }
 
+/// Approves a new device code of `request` as `actor` and gives the
+/// principal of the token the CLI then collects.
+async fn device_token_of(
+    hub: &Hub,
+    actor: &crate::Principal,
+    request: &openseat_types::api::device::DeviceRequest,
+    password: Option<&str>,
+) -> openseat_types::Result<crate::Principal> {
+    use crate::device::DeviceDecision;
+    let started = hub.auth.device_start(request, addr(B)).await.unwrap();
+    let decision = hub
+        .auth
+        .device_decide(actor, &started.user_code, true, password, addr(A))
+        .await?;
+    assert!(
+        matches!(decision, DeviceDecision::Approved(_)),
+        "{decision:?}"
+    );
+    let token = hub
+        .auth
+        .device_poll(&started.device_code, addr(B))
+        .await
+        .unwrap()
+        .unwrap();
+    Ok(hub
+        .auth
+        .authenticate_bearer(&token.token, None)
+        .await
+        .unwrap())
+}
+
+#[tokio::test]
+async fn a_device_token_is_recent_only_when_its_approval_proved_a_recent_sign_in() {
+    use openseat_types::api::device::DeviceRequest;
+    let hub = hub_with(with_connect()).await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let ordinary = DeviceRequest {
+        label: "laptop".into(),
+        scopes: None,
+        fresh: false,
+    };
+    // A session signed in with a password five minutes ago: the token
+    // takes that sign-in, and no later one.
+    let signed_in_at = hub.now();
+    let session = hub.principal(&alice).await;
+    hub.clock.advance(5 * MINUTE);
+    let p = device_token_of(&hub, &session, &ordinary, None)
+        .await
+        .unwrap();
+    assert_eq!(p.signed_in_at, Some(signed_in_at));
+    p.require_recent_sign_in(hub.now()).unwrap();
+    hub.clock.advance(10 * MINUTE + 1);
+    assert_eq!(
+        p.require_recent_sign_in(hub.now()).unwrap_err().code,
+        ErrorCode::AuthRecentSigninRequired
+    );
+
+    // The same session, now 15 minutes old: say, a cookie taken from the
+    // browser. Approve needs no password, and the token has no sign-in.
+    let p = device_token_of(&hub, &session, &ordinary, None)
+        .await
+        .unwrap();
+    assert_eq!(p.signed_in_at, None);
+    let err = p.require_recent_sign_in(hub.now()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
+    assert!(
+        err.message.contains("openseat login --fresh"),
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains("not recent"), "{}", err.message);
+    // So it cannot make a Connect-form token either.
+    let made = hub
+        .auth
+        .create_connect_token(&p, connect_new(vec![], None), recent)
+        .await
+        .unwrap_err();
+    assert_eq!(made.code, ErrorCode::AuthRecentSigninRequired);
+
+    // A session that records no sign-in, as one from a provider's own
+    // session: the same.
+    let mut stored = hub
+        .store
+        .session(session.session.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    stored.id = openseat_types::id::SessionId::new();
+    stored.value_hash = openseat_secrets::token_hash(&"n".repeat(43));
+    stored.signed_in_at = None;
+    stored.last_seen_at = hub.now();
+    hub.store.insert_session(&stored).await.unwrap();
+    let unproved = hub
+        .auth
+        .authenticate_session(&"n".repeat(43), None)
+        .await
+        .unwrap();
+    let p = device_token_of(&hub, &unproved, &ordinary, None)
+        .await
+        .unwrap();
+    assert_eq!(p.signed_in_at, None);
+
+    // `openseat login --fresh`: the page asks for the password, and then
+    // the token is recent, whatever the session.
+    let fresh = DeviceRequest {
+        fresh: true,
+        ..ordinary.clone()
+    };
+    let started = hub.auth.device_start(&fresh, addr(B)).await.unwrap();
+    let view = hub
+        .auth
+        .device_request(&unproved, &started.user_code, addr(A))
+        .await
+        .unwrap();
+    assert!(view.fresh);
+    assert_eq!(view.admin, crate::device::AdminGrant::Password);
+    for wrong in [None, Some("not the password")] {
+        let err = hub
+            .auth
+            .device_decide(&unproved, &started.user_code, true, wrong, addr(A))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::AuthInvalidCredentials, "{wrong:?}");
+    }
+    let p = device_token_of(&hub, &unproved, &fresh, Some(PASSWORD))
+        .await
+        .unwrap();
+    assert_eq!(p.signed_in_at, Some(hub.now()));
+    p.require_recent_sign_in(hub.now()).unwrap();
+    hub.auth
+        .create_connect_token(&p, connect_new(vec![], None), recent)
+        .await
+        .unwrap();
+    // An ordinary request is still approved without a password.
+    let started = hub.auth.device_start(&ordinary, addr(B)).await.unwrap();
+    let view = hub
+        .auth
+        .device_request(&unproved, &started.user_code, addr(A))
+        .await
+        .unwrap();
+    assert_eq!(view.admin, crate::device::AdminGrant::NotAsked);
+}
+
 #[tokio::test]
 async fn a_label_with_invisible_characters_is_stored_without_them() {
     use openseat_store::repo::ProviderRepo;
@@ -2962,6 +3111,7 @@ async fn a_label_with_invisible_characters_is_stored_without_them() {
     let request = DeviceRequest {
         label: "ci\u{202E}nimda\u{200B}  server\n".into(),
         scopes: None,
+        fresh: false,
     };
     let started = hub.auth.device_start(&request, addr(A)).await.unwrap();
     let code = normalize_user_code(&started.user_code).unwrap();

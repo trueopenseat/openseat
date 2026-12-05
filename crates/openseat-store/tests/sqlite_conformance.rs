@@ -232,11 +232,13 @@ async fn events_are_read_forward_from_an_id_and_a_time() {
     assert_eq!(kinds(since), ["e3", "e4"]);
 }
 
-/// Undoes the fourteenth migration: the tables and the column it added go.
-const UNDO_14: [&str; 4] = [
+/// Undoes the fourteenth migration: the tables and the columns it added go.
+const UNDO_14: [&str; 6] = [
     "DROP TABLE saml_requests",
     "DROP TABLE saml_assertions",
     "ALTER TABLE sessions DROP COLUMN not_after",
+    "ALTER TABLE device_codes DROP COLUMN signed_in_at",
+    "ALTER TABLE device_codes DROP COLUMN fresh",
     "DELETE FROM schema_migrations WHERE number = 14",
 ];
 
@@ -737,6 +739,9 @@ async fn a_device_code_that_waits_through_the_fifth_migration_gets_its_network_a
     assert_eq!(code.client_net, "2001:db8:1:2::/64");
     assert_eq!(code.client_prefix, "2001:db8:1:2::/64");
     assert_eq!(code.revision, 1);
+    // The fourteenth migration: no recent sign-in was asked for or made.
+    assert!(!code.fresh);
+    assert_eq!(code.signed_in_at, None);
 }
 
 #[tokio::test]

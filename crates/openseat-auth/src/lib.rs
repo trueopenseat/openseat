@@ -228,7 +228,8 @@ impl Principal {
     /// Refuses, with `auth.recent_signin_required`, unless the credential
     /// is a token from `openseat login` whose sign-in was within the last
     /// 15 minutes. A sign-in session's cookie, a token made with `tokens
-    /// create` and a token of an earlier sign-in do not count (B14).
+    /// create`, a token of an earlier sign-in and a token approved by a
+    /// session without a recent sign-in do not count (B14).
     pub fn require_recent_sign_in(&self, now: Millis) -> Result<()> {
         let recent = self
             .signed_in_at
@@ -239,14 +240,15 @@ impl Principal {
         let why = if self.signed_in_at.is_some() {
             "Your sign-in is more than 15 minutes old."
         } else {
-            "This token was not issued by `openseat login` to a person signing in (a token made \
-             with `openseat tokens create` never is)."
+            "This token carries no recent sign-in: it was made with `openseat tokens create`, or \
+             approved in a browser whose own sign-in was not recent."
         };
         Err(Error::new(
             ErrorCode::AuthRecentSigninRequired,
             format!(
                 "{why} This action needs a sign-in in person within the last 15 minutes: run \
-                 `openseat login` and try again."
+                 `openseat login --fresh`, which asks you to prove who you are again, and try \
+                 again."
             ),
         ))
     }

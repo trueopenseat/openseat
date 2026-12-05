@@ -283,8 +283,8 @@ const parts = {
     out.cookies = await cookies(context);
   },
 
-  // The device page: a code of `openseat login --admin`, Approve, and the
-  // sign-in again at Keycloak that the `admin` scope needs.
+  // The device page: a code of `openseat login --admin` or `--fresh`,
+  // Approve, and the sign-in again at Keycloak that both need.
   async device(context, page, out, step) {
     const visited = watchNavigations(page);
     await page.goto(`${input.hub}/auth/device`);

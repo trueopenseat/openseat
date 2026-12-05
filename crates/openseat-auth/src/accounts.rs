@@ -464,7 +464,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 let user = self
                     .account_of(provider, &identity, callback.client_addr)
                     .await?;
-                let proved_now = signed_in_just_now(identity.auth_time, now);
+                // A recent sign-in only from the forced flow (`prompt=login`
+                // and `max_age=0`), as for SAML's `ForceAuthn`: without it
+                // `auth_time` is the provider's word alone, and a provider
+                // may give the time of its answer from its own session.
+                let proved_now = flow.fresh && signed_in_just_now(identity.auth_time, now);
                 let sign_in = self.create_session(user, proved_now).await?;
                 let mut event = Event::new("sign_in.succeeded", self.now())
                     .actor(sign_in.user.id, Some(callback.client_addr));

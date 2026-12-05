@@ -859,16 +859,24 @@ pub async fn device_codes<S: Store>(store: &S) {
     // Approval narrows the scopes; a second decision finds nothing.
     let granted = vec!["read".to_owned()];
     let approved = store
-        .decide_device_code(code.id, ada.id, Some(&granted), T0 + 12_000)
+        .decide_device_code(
+            code.id,
+            ada.id,
+            Some(&granted),
+            Some(T0 + 11_000),
+            T0 + 12_000,
+        )
         .await
         .unwrap()
         .expect("a pending code is decided");
     assert_eq!(approved.state, DeviceCodeState::Approved);
+    assert_eq!(approved.signed_in_at, Some(T0 + 11_000));
+    assert!(!approved.fresh);
     assert_eq!(approved.user_id, Some(ada.id));
     assert_eq!(approved.scopes, granted);
     assert_eq!(
         store
-            .decide_device_code(code.id, ada.id, None, T0 + 12_001)
+            .decide_device_code(code.id, ada.id, None, None, T0 + 12_001)
             .await
             .unwrap(),
         None
@@ -891,6 +899,7 @@ pub async fn device_codes<S: Store>(store: &S) {
             assert_eq!(row.user_id, Some(ada.id));
             assert_eq!(row.scopes, granted);
             assert_eq!(row.state, DeviceCodeState::Used);
+            assert_eq!(row.signed_in_at, Some(T0 + 11_000));
             assert_eq!(store.device_code(code.id).await.unwrap(), Some(*row));
         }
         other => panic!("expected the grant, got {other:?}"),
@@ -905,14 +914,20 @@ pub async fn device_codes<S: Store>(store: &S) {
     );
 
     // Denial.
-    let denied = device_code("device-3", "user-3");
+    let denied = DeviceCode {
+        fresh: true,
+        ..device_code("device-3", "user-3")
+    };
     store.insert_device_code(&denied).await.unwrap();
+    // A denial keeps no sign-in time, whatever it is given.
     let row = store
-        .decide_device_code(denied.id, ada.id, None, T0 + 1)
+        .decide_device_code(denied.id, ada.id, None, Some(T0), T0 + 1)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(row.state, DeviceCodeState::Denied);
+    assert!(row.fresh);
+    assert_eq!(row.signed_in_at, None);
     assert_eq!(row.scopes, denied.scopes);
     assert_eq!(
         store
@@ -927,7 +942,7 @@ pub async fn device_codes<S: Store>(store: &S) {
     store.insert_device_code(&late).await.unwrap();
     assert_eq!(
         store
-            .decide_device_code(late.id, ada.id, Some(&granted), late.expires_at)
+            .decide_device_code(late.id, ada.id, Some(&granted), None, late.expires_at)
             .await
             .unwrap(),
         None
@@ -953,7 +968,7 @@ pub async fn device_codes<S: Store>(store: &S) {
     let last = device_code("device-5", "user-5");
     store.insert_device_code(&last).await.unwrap();
     store
-        .decide_device_code(last.id, ada.id, Some(&granted), T0 + 1)
+        .decide_device_code(last.id, ada.id, Some(&granted), None, T0 + 1)
         .await
         .unwrap()
         .unwrap();

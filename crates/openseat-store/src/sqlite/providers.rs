@@ -64,6 +64,8 @@ fn device_code_from(row: &SqliteRow) -> StoreResult<DeviceCode> {
         last_polled_at: get(row, "last_polled_at")?,
         expires_at: get(row, "expires_at")?,
         decided_at: get(row, "decided_at")?,
+        fresh: get::<i64>(row, "fresh")? != 0,
+        signed_in_at: get(row, "signed_in_at")?,
     })
 }
 
@@ -73,8 +75,8 @@ fn insert_device_code_query(
     sqlx::query(
         "INSERT INTO device_codes (id, created_at, updated_at, revision,
             device_code_hash, user_code_hash, label, client_addr, client_net, client_prefix,
-            scopes, user_id, state, last_polled_at, expires_at, decided_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            scopes, user_id, state, last_polled_at, expires_at, decided_at, fresh, signed_in_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(code.id.to_string())
@@ -93,6 +95,8 @@ fn insert_device_code_query(
     .bind(code.last_polled_at)
     .bind(code.expires_at)
     .bind(code.decided_at)
+    .bind(i64::from(code.fresh))
+    .bind(code.signed_in_at)
 }
 
 fn scopes_text(scopes: &[String]) -> String {
@@ -372,6 +376,7 @@ impl ProviderRepo for SqliteStore {
         id: DeviceCodeId,
         user: UserId,
         approved_scopes: Option<&[String]>,
+        signed_in_at: Option<Millis>,
         now: Millis,
     ) -> StoreResult<Option<DeviceCode>> {
         let state = match approved_scopes {
@@ -383,7 +388,7 @@ impl ProviderRepo for SqliteStore {
         let row = sqlx::query(
             "UPDATE device_codes
              SET updated_at = ?, revision = revision + 1, state = ?, user_id = ?,
-                 scopes = COALESCE(?, scopes), decided_at = ?
+                 scopes = COALESCE(?, scopes), decided_at = ?, signed_in_at = ?
              WHERE id = ? AND state = 'pending' AND expires_at > ?
              RETURNING *",
         )
@@ -392,6 +397,7 @@ impl ProviderRepo for SqliteStore {
         .bind(user.to_string())
         .bind(approved_scopes.map(scopes_text))
         .bind(now)
+        .bind(approved_scopes.and(signed_in_at))
         .bind(id.to_string())
         .bind(now)
         .fetch_optional(&self.writer)

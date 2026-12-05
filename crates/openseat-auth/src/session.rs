@@ -348,10 +348,12 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// Starts a sign-in session for an account that has proved who it is.
     ///
     /// `proved_now` says whether the person proved who they are just now:
-    /// by a password, or at a provider that says so. A provider that signs
-    /// a person in from its own older session proves less, and the session
-    /// then has no time of sign-in, so that what needs a recent one asks
-    /// for it.
+    /// by a password the Hub checked, or at a provider that was asked to
+    /// sign them in again (`prompt=login` and `max_age=0`, or `ForceAuthn`)
+    /// and says it did. Any other sign-in through a provider proves less,
+    /// since the provider may answer from its own older session, and the
+    /// session then has no time of sign-in, so that what needs a recent one
+    /// asks for it.
     pub(crate) async fn create_session(&self, user: User, proved_now: bool) -> Result<SignIn> {
         let sign_in = self.new_session(user, proved_now, None)?;
         self.inner

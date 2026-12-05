@@ -5,6 +5,12 @@
 //! at the machine that asked. So the page shows what is asking, only
 //! Approve grants anything, and the `admin` scope needs a fresh sign-in by
 //! a user who holds the `admin` role.
+//!
+//! The token counts as a recent sign-in (B14) only when the approval
+//! proved one: a password typed again or a forced sign-in at the provider,
+//! as the `admin` scope and `openseat login --fresh` ask for, or a session
+//! whose own sign-in was within the last 15 minutes. Its sign-in time is
+//! then that proof's time; otherwise it has none.
 
 use crate::accounts::ProviderStart;
 use crate::flow::Reauthentication;
@@ -67,14 +73,15 @@ const MAX_SCOPES: usize = 32;
 /// The letters and digits of a user code: none that look alike.
 const USER_CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
-/// How the `admin` scope of a request can be granted by the user who is
-/// looking at it.
+/// How the user who is looking at a request can prove who they are again,
+/// as its `admin` scope and a request with `fresh` need.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdminGrant {
-    /// The request does not ask for it.
+    /// The request asks for neither.
     NotAsked,
     /// The user cannot grant it: they lack the `admin` role, or the Hub
-    /// has no way to see them sign in again.
+    /// has no way to see them sign in again (an account whose only way
+    /// to sign in is an `oauth2` provider).
     NotAllowed,
     /// With the account's local password.
     Password,
@@ -95,6 +102,10 @@ pub struct DeviceRequestView {
     /// The address the request came from.
     pub client_addr: IpAddr,
     pub scopes: Vec<TokenScope>,
+    /// The requester asked for a recent sign-in (`openseat login --fresh`).
+    pub fresh: bool,
+    /// How the approval proves the person again, for the `admin` scope or
+    /// for `fresh`.
     pub admin: AdminGrant,
 }
 
@@ -245,6 +256,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 state: DeviceCodeState::Pending,
                 last_polled_at: None,
                 decided_at: None,
+                fresh: request.fresh,
+                signed_in_at: None,
                 expires_at: now + DEVICE_CODE_LIFE,
             };
             let limit = DeviceStartLimit {
@@ -392,11 +405,17 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
     }
 
-    async fn admin_grant(&self, user: &User, scopes: &[TokenScope]) -> Result<AdminGrant> {
-        if !scopes.contains(&TokenScope::Admin) {
+    async fn admin_grant(
+        &self,
+        user: &User,
+        scopes: &[TokenScope],
+        fresh: bool,
+    ) -> Result<AdminGrant> {
+        let admin = scopes.contains(&TokenScope::Admin);
+        if !admin && !fresh {
             return Ok(AdminGrant::NotAsked);
         }
-        if user.role != ServerRole::Admin {
+        if admin && user.role != ServerRole::Admin {
             return Ok(AdminGrant::NotAllowed);
         }
         if user.password_hash.is_some() && !user.must_change_password {
@@ -424,7 +443,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             user_code,
             label: row.label,
             client_addr: row.client_addr,
-            admin: self.admin_grant(&actor.user, &scopes).await?,
+            admin: self.admin_grant(&actor.user, &scopes, row.fresh).await?,
+            fresh: row.fresh,
             scopes,
         })
     }
@@ -479,7 +499,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         };
         if !approve {
             let denied = store
-                .decide_device_code(row.id, actor.user.id, None, now)
+                .decide_device_code(row.id, actor.user.id, None, None, now)
                 .await
                 .map_err(db)?;
             if denied.is_none() {
@@ -492,30 +512,52 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Ok(DeviceDecision::Denied);
         }
         let scopes = parse_scopes(&row.scopes);
-        match self.admin_grant(&actor.user, &scopes).await? {
-            AdminGrant::NotAsked => {}
-            AdminGrant::NotAllowed => {
+        let admin = scopes.contains(&TokenScope::Admin);
+        let what = if admin {
+            "grant the `admin` scope"
+        } else {
+            "approve a request for a recent sign-in"
+        };
+        // The approver's recent sign-in, which the token takes as its own:
+        // the password typed below, or else the session's own sign-in if it
+        // was within the last 15 minutes. A session from a provider's own
+        // older session has none (see `Auth::create_session`).
+        let signed_in_at = match self.admin_grant(&actor.user, &scopes, row.fresh).await? {
+            AdminGrant::NotAsked => actor
+                .require_recent_session_sign_in(now)
+                .ok()
+                .and(actor.session_signed_in_at),
+            AdminGrant::NotAllowed if admin => {
                 return Err(Error::new(
                     ErrorCode::AuthForbidden,
                     "This request asks for the `admin` scope, which your account cannot grant \
                      here. Deny it, and sign in from the CLI without `--admin`.",
                 ));
             }
+            AdminGrant::NotAllowed => {
+                return Err(Error::new(
+                    ErrorCode::AuthForbidden,
+                    "This request asks for a recent sign-in, which your account cannot prove \
+                     here: its provider cannot say when you signed in. Deny it, and sign in \
+                     from the CLI without `--fresh`.",
+                ));
+            }
             AdminGrant::Password => {
                 let Some(password) = password.filter(|p| !p.is_empty()) else {
                     return Err(Error::new(
                         ErrorCode::AuthInvalidCredentials,
-                        "Type your password again to grant the `admin` scope.",
+                        format!("Type your password again to {what}."),
                     ));
                 };
                 self.check_password(&actor.user.name, password, client_addr)
                     .await?;
+                Some(now)
             }
             AdminGrant::HostPassword(_) => {
                 let Some(password) = password.filter(|p| !p.is_empty()) else {
                     return Err(Error::new(
                         ErrorCode::AuthInvalidCredentials,
-                        "Type the password of your host account again to grant the `admin` scope.",
+                        format!("Type the password of your host account again to {what}."),
                     ));
                 };
                 self.check_host_password_again(
@@ -526,6 +568,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     actor.session,
                 )
                 .await?;
+                Some(now)
             }
             AdminGrant::Provider(_) => {
                 let back = format!("{VERIFICATION_PATH}?user_code={user_code}");
@@ -534,9 +577,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     .await?;
                 return Ok(DeviceDecision::SignInAgain(start));
             }
-        }
+        };
         let approved = self
-            .approve_device_code(&row, actor.user.id, &actor.user.name, client_addr)
+            .approve_device_code(
+                &row,
+                actor.user.id,
+                &actor.user.name,
+                signed_in_at,
+                client_addr,
+            )
             .await?;
         let approved = approved.ok_or_else(gone)?;
         Ok(DeviceDecision::Approved(approved))
@@ -547,13 +596,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
         row: &DeviceCode,
         user: openseat_types::id::UserId,
         user_name: &str,
+        signed_in_at: Option<Millis>,
         client_addr: IpAddr,
     ) -> Result<Option<Approved>> {
         let now = self.now();
         let decided = self
             .inner
             .store
-            .decide_device_code(row.id, user, Some(&row.scopes), now)
+            .decide_device_code(row.id, user, Some(&row.scopes), signed_in_at, now)
             .await
             .map_err(db)?;
         let Some(decided) = decided else {
@@ -563,6 +613,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         event.detail = json!({
             "user": user_name, "label": decided.label,
             "from": decided.client_addr.to_string(), "scopes": decided.scopes,
+            "recent_sign_in": decided.signed_in_at.is_some(),
         });
         self.record(event);
         Ok(Some(Approved {
@@ -573,7 +624,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// The end of a sign-in again at the provider: approves the device
     /// code if the provider says the person signed in within the last five
-    /// minutes, as the account that asked. `signed_in` is that account:
+    /// minutes, as the account that asked. The token's sign-in is then the
+    /// provider's. `signed_in` is that account:
     /// the user of the browser's session for `oidc`, whose callback is a
     /// navigation that carries the session cookie; for `saml`, whose post
     /// from the provider's site does not carry it (`SameSite=Lax`), the
@@ -593,17 +645,21 @@ impl<S: Store + Clone + 'static> Auth<S> {
             ProviderKind::Oidc | ProviderKind::Saml
         ) {
             return Err(refused(
-                "This provider cannot say when you signed in, so the `admin` scope cannot be \
-                 granted through it.",
+                "This provider cannot say when you signed in, so it cannot prove a recent \
+                 sign-in. Nothing was granted.",
             ));
         }
         let now = self.now();
         if !crate::accounts::signed_in_just_now(identity.auth_time, now) {
             return Err(refused(
-                "The provider did not sign you in again just now, so the `admin` scope was not \
-                 granted. Start again from the code page and sign in at the provider when asked.",
+                "The provider did not sign you in again just now, so nothing was granted. \
+                 Start again from the code page and sign in at the provider when asked.",
             ));
         }
+        // Within the last five minutes, and never later than now.
+        let signed_in_at = identity
+            .auth_time
+            .map(|seconds| seconds.saturating_mul(SECOND).min(now));
         let Some(user) = signed_in.filter(|u| !u.disabled) else {
             return Err(refused(
                 "You are not signed in. Sign in and type the code again.",
@@ -616,9 +672,6 @@ impl<S: Store + Clone + 'static> Auth<S> {
                  approving. Nothing was granted.",
             ));
         }
-        if user.role != ServerRole::Admin {
-            return Err(refused("Your account does not have the `admin` role."));
-        }
         let gone = || {
             refused("This sign-in was decided already or has expired. Run `openseat login` again.")
         };
@@ -629,7 +682,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some(row) = row else {
             return Err(gone());
         };
-        self.approve_device_code(&row, user.id, &user.name, client_addr)
+        if parse_scopes(&row.scopes).contains(&TokenScope::Admin) && user.role != ServerRole::Admin
+        {
+            return Err(refused("Your account does not have the `admin` role."));
+        }
+        self.approve_device_code(&row, user.id, &user.name, signed_in_at, client_addr)
             .await?
             .ok_or_else(gone)
     }
@@ -677,12 +734,12 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Ok(Err(DevicePollError::AccessDenied));
         }
         let expires_at = now + DEFAULT_TOKEN_LIFE.min(self.max_token_life());
-        // The person approved the code in a browser, signed in: the token
-        // is interactive, and the approval, not this poll, is its sign-in.
-        // A code approved before the column existed gives a token that is
-        // not interactive.
+        // The token's sign-in is the one the approval proved, if any: it is
+        // then interactive. Without one, as for an approval by a session
+        // whose own sign-in is not recent, the token never counts as a
+        // recent sign-in.
         let issued = self
-            .insert_token(&user, &row.label, scopes, expires_at, row.decided_at)
+            .insert_token(&user, &row.label, scopes, expires_at, row.signed_in_at)
             .await?;
         let event = Event::new("token.created", now)
             .actor(user.id, Some(client_addr))
