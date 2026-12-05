@@ -643,6 +643,20 @@ sudo journalctl -u openseat-hub.service -u openseat-helper.service
 
 The Hub answers on `server.listen`; `GET /api/v1/meta` needs no sign-in.
 
+For a load balancer or a supervisor, two addresses tell how the Hub is.
+They are answered on any host name, so a check may use the Hub's address
+and port; they need no sign-in, leave no log line, and answer a short
+fixed text:
+
+| Address | Answers |
+| --- | --- |
+| `/.openseat-hub/live` | `200` while the process runs |
+| `/.openseat-hub/ready` | `200` while the database answered the Hub's last check, made every 10 seconds, within `access.max_stale`; `503` otherwise |
+
+Neither sends a statement to the database: `ready` reads the time of the
+last check. On a space's own host name these two addresses are the Hub's,
+not the application's. Check the Hub's address, not a space's.
+
 ### 6. Sign in and deploy
 
 On any machine with the client, as an ordinary user:

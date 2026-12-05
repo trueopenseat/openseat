@@ -668,6 +668,7 @@ async fn build_app(
     given: Vec<(String, Arc<dyn KindBackend>)>,
 ) -> Result<Arc<App>, String> {
     refuse_testing_backend(&config, privileges(), present)?;
+    crate::environment::before_opening(&config)?;
     if let Some(problem) = config::extension_problem(&config) {
         return Err(problem);
     }
@@ -914,6 +915,7 @@ pub fn server(app: &Arc<App>) -> Arc<Server> {
     Arc::new(Server {
         router: api::router(Arc::clone(app)),
         proxy,
+        health: listener::health_of(app),
         app: Arc::clone(app),
     })
 }

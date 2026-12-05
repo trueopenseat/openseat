@@ -241,3 +241,37 @@ container entrypoint or a supervisor that leaks descriptors. The test
 `a_child_of_a_running_hub_inherits_nothing_but_its_three_pipes` leaves
 such descriptors out and names them; it was found on a CI runner that
 leaves pipes open to the programs it starts.
+
+## Not read: the `[database]` table and C39's refusals (stage 5, piece 5.1-C1, 2026-12-05)
+
+**Not read by either reading.** Piece 5.1-C1 adds what a Hub checks before
+it opens the database, and refusals of text at the request boundary. A
+reader should look at these points.
+
+*   **The password file** (`database.password_file`, and the same checks
+    for `database.tls_client_key`). The file is opened, following a
+    symbolic link, and the opened file is checked: a regular file, owned by
+    the Hub's user or root, with no permission for group or others, at
+    most 4096 bytes. One trailing `\n` or `\r\n` is removed. The password
+    is held in a type whose `Debug` shows no character of it, and no
+    message names more than the key and the path. A test writes a known
+    password and reads the output of `serve` and `check` for it.
+*   **`PG*` variables.** A Hub configured for PostgreSQL refuses to start
+    while one of thirteen variables is set, naming it, never its value. A
+    Hub on SQLite ignores them: it never starts the PostgreSQL client.
+*   **The `process` backend.** Content there runs as the Hub's user and
+    can read the password file and the client key, as it can read
+    `hub.db` today. `credential_files` lists both, so the refusals of the
+    testing backend count them.
+*   **Text refused at the boundary (C39).** U+0000 is refused in every
+    JSON body of the API and of the Connect layer, in the project file,
+    in a local sign-in name, and in the values a provider's claims bring
+    in; names that land in an indexed column are refused over 1024 bytes.
+    The scan of a JSON body for the escape `\u0000` skips every escape
+    whole, and a test compares it with the parser. What the database
+    already holds is not checked on reading.
+*   **The health addresses** `/.openseat-hub/live` and `/ready` are
+    answered before host routing and before the check of the TLS server
+    name, on any host, without sign-in, with a fixed short text and no
+    log line. They reveal whether the Hub runs and whether its database
+    answered recently, nothing else.

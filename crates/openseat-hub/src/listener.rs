@@ -21,7 +21,7 @@ use openseat_types::{Error, ErrorCode};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -99,6 +99,151 @@ pub struct Server {
     pub app: Arc<App>,
     pub router: Router,
     pub proxy: ProxyService,
+    /// What `/.openseat-hub/live` and `/.openseat-hub/ready` answer.
+    pub health: Arc<Health>,
+}
+
+/// The address that answers while the process runs (C28).
+pub const LIVE_PATH: &str = "/.openseat-hub/live";
+/// The address that answers while the database answered within
+/// `access.max_stale` (C28, C49).
+pub const READY_PATH: &str = "/.openseat-hub/ready";
+/// How often the database is pinged for readiness, in the background.
+pub const PING_EVERY: Duration = Duration::from_secs(10);
+/// The longest one ping may take; a longer one counts as failed.
+const PING_LIMIT: Duration = Duration::from_secs(5);
+
+/// The health addresses. They are answered on any host, before the Hub
+/// routes by host, with no sign-in, no log line and a short fixed text.
+/// No request touches the database: `/ready` reads the time of the last
+/// successful ping, which a background task makes every [`PING_EVERY`].
+pub struct Health {
+    started: Instant,
+    /// Milliseconds after `started` of the last successful ping.
+    answered: AtomicU64,
+    max_stale: Duration,
+    pinger: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl Health {
+    /// Starts pinging with `ping` in the background, from now. The store
+    /// answered when it was opened, so a new Hub is ready at once. Must be
+    /// called inside a tokio runtime for the pings to run.
+    pub fn start<F, Fut>(ping: F, max_stale: Duration) -> Arc<Health>
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = bool> + Send,
+    {
+        let health = Arc::new(Health {
+            started: Instant::now(),
+            answered: AtomicU64::new(0),
+            max_stale,
+            pinger: std::sync::Mutex::new(None),
+        });
+        // Outside a runtime (a test that builds the server by itself)
+        // nothing pings, and `/ready` turns false after `max_stale`.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return health;
+        };
+        let weak = Arc::downgrade(&health);
+        let task = runtime.spawn(async move {
+            // Often enough that a short `access.max_stale` sees pings.
+            let every = PING_EVERY.min(max_stale / 3).max(Duration::from_secs(1));
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The first tick is at once, and the store answered at start.
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let answered = tokio::time::timeout(PING_LIMIT, ping())
+                    .await
+                    .unwrap_or(false);
+                let Some(health) = weak.upgrade() else {
+                    return;
+                };
+                if answered {
+                    health.answered_now();
+                }
+            }
+        });
+        if let Ok(mut pinger) = health.pinger.lock() {
+            *pinger = Some(task.abort_handle());
+        }
+        health
+    }
+
+    fn answered_now(&self) {
+        let millis = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.answered.store(millis, Ordering::SeqCst);
+    }
+
+    /// Whether the last successful ping is at most `access.max_stale` old.
+    pub fn is_ready(&self) -> bool {
+        let last = self.started + Duration::from_millis(self.answered.load(Ordering::SeqCst));
+        last.elapsed() <= self.max_stale
+    }
+
+    /// The answer to a request for a health address; `None` for any other
+    /// path.
+    fn answer<B>(&self, request: &Request<B>) -> Option<Response<Body>> {
+        let path = request.uri().path();
+        let (status, text) = if path == LIVE_PATH {
+            (StatusCode::OK, "live\n")
+        } else if path == READY_PATH {
+            if self.is_ready() {
+                (StatusCode::OK, "ready\n")
+            } else {
+                (StatusCode::SERVICE_UNAVAILABLE, "not ready\n")
+            }
+        } else {
+            return None;
+        };
+        let method = request.method();
+        let (status, text) =
+            if method == axum::http::Method::GET || method == axum::http::Method::HEAD {
+                (status, text)
+            } else {
+                (StatusCode::METHOD_NOT_ALLOWED, "")
+            };
+        let mut response = Response::new(Body::from(text));
+        *response.status_mut() = status;
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        if status == StatusCode::METHOD_NOT_ALLOWED {
+            headers.insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        }
+        Some(response)
+    }
+}
+
+impl Drop for Health {
+    fn drop(&mut self) {
+        if let Ok(mut pinger) = self.pinger.lock()
+            && let Some(task) = pinger.take()
+        {
+            task.abort();
+        }
+    }
+}
+
+/// The health of `app`: its store pinged in the background.
+pub fn health_of(app: &App) -> Arc<Health> {
+    let store = app.store.clone();
+    Health::start(
+        move || {
+            let store = store.clone();
+            async move { store.ping().await }
+        },
+        Duration::from_millis(app.config.access.max_stale.as_millis()),
+    )
 }
 
 /// Chooses the certificate by the server name the client asks for: the
@@ -312,6 +457,11 @@ impl Server {
 
     /// Answers one request, whatever its host.
     pub async fn handle(&self, request: Request<Incoming>, conn: ConnInfo) -> Response<Body> {
+        // Before anything else, on any host: a load balancer often sends
+        // its own address as the host (C49).
+        if let Some(answer) = self.health.answer(&request) {
+            return answer;
+        }
         let trusted = &self.app.config.server.trusted_proxies;
         let (client, https, forwarded_host) =
             client_of(request.headers(), conn.peer, conn.tls, trusted);

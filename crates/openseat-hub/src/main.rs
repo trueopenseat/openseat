@@ -1,7 +1,9 @@
 //! The Hub server binary: `serve`, and the operator's commands.
 
 use clap::{Parser, Subcommand};
-use openseat_hub::{backend_records, backup, check, config, interpreters, rotate_keys, startup};
+use openseat_hub::{
+    backend_records, backup, check, config, environment, interpreters, rotate_keys, startup,
+};
 use openseat_types::api::Timestamp;
 use openseat_types::paths::DEFAULT_CONFIG_FILE;
 use std::path::PathBuf;
@@ -87,8 +89,18 @@ enum BackendCommand {
     },
 }
 
-async fn init_admin(config: ConfigArg, username: &str, email: Option<&str>) -> Result<(), String> {
+/// Reads the configuration of a command that opens the database, and
+/// makes the checks of [`environment::before_opening`] first: on
+/// PostgreSQL, no `PG*` variable and usable files, then the refusal of
+/// this release.
+fn load_to_open(config: &ConfigArg) -> Result<openseat_types::config::HubConfig, String> {
     let config = config::load(&config.config)?;
+    environment::before_opening(&config)?;
+    Ok(config)
+}
+
+async fn init_admin(config: ConfigArg, username: &str, email: Option<&str>) -> Result<(), String> {
+    let config = load_to_open(&config)?;
     // The database belongs to one process. A running Hub holds it.
     let app = startup::build(config, None).await.map_err(|e| {
         format!("{e}\nRun `init-admin` while the Hub service is stopped, then start it.")
@@ -109,8 +121,18 @@ async fn init_admin(config: ConfigArg, username: &str, email: Option<&str>) -> R
 
 async fn run(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
-        Command::Serve(config) => startup::serve(&config.config).await?,
+        Command::Serve(config) => {
+            load_to_open(&config)?;
+            startup::serve(&config.config).await?;
+        }
         Command::Check(config) => {
+            // A configuration that cannot be read is `check`'s to report.
+            if let Ok(loaded) = config::load(&config.config)
+                && let Err(problem) = environment::before_opening(&loaded)
+            {
+                print!("database: REFUSED\n  {problem}\n");
+                return Ok(ExitCode::FAILURE);
+            }
             let (text, ok) = check::run(&config.config).await;
             print!("{text}");
             if !ok {
@@ -124,23 +146,23 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         } => init_admin(config, &username, email.as_deref()).await?,
         Command::DetectInterpreters => print!("{}", interpreters::run_command()),
         Command::Backup { config, dir } => {
-            let config = config::load(&config.config)?;
+            let config = load_to_open(&config)?;
             print!("{}", backup::run(&config, &dir).await?);
         }
         Command::RotateKeys(config) => {
-            let config = config::load(&config.config)?;
+            let config = load_to_open(&config)?;
             print!("{}", rotate_keys::run(&config).await?);
         }
         Command::Backend {
             command: BackendCommand::Open { config, name },
         } => {
-            let config = config::load(&config.config)?;
+            let config = load_to_open(&config)?;
             print!("{}", backend_records::open_offline(&config, &name).await?);
         }
         Command::Backend {
             command: BackendCommand::Assign { config, name },
         } => {
-            let config = config::load(&config.config)?;
+            let config = load_to_open(&config)?;
             print!("{}", backend_records::assign_offline(&config, &name).await?);
         }
         // Handled in `main`, before any thread is started.

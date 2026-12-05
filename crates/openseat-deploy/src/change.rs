@@ -966,6 +966,9 @@ impl<S: Store + 'static> Deployer<S> {
         value: &str,
         force: bool,
     ) -> Result<Change> {
+        // A name neither database could index (C39), whatever else is
+        // wrong with it.
+        openseat_types::text::cap_indexed(name, "secret name")?;
         check_env_name(name)?;
         if value.contains('\0') {
             return Err(Error::new(
@@ -1036,6 +1039,9 @@ impl<S: Store + 'static> Deployer<S> {
             ));
         }
         for (name, value) in set {
+            // A name neither database could index (C39), whatever else is
+            // wrong with it.
+            openseat_types::text::cap_indexed(name, "secret name")?;
             check_env_name(name)?;
             if value.contains('\0') {
                 return Err(Error::new(

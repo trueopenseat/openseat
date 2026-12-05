@@ -998,6 +998,12 @@ without its value. The operator changes the server, the role or the
 environment as the message says: the Hub takes its connection only from
 the `[database]` table and the password file.
 
+In this release the Hub cannot use PostgreSQL yet. With
+`database.kind = "postgres"` it makes the checks of the environment and of
+the password file, then refuses to start with this code and the words
+"cannot use PostgreSQL yet". Remove the `[database]` table to keep the
+records in SQLite in `server.data_dir`.
+
 ## Integrations and Git sources
 
 ### `integration.not_found`

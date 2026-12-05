@@ -193,11 +193,24 @@ pub async fn own(
     Ok(found)
 }
 
+/// Refuses a JSON body that holds U+0000 in a text, which neither
+/// database stores (C39).
+pub fn refuse_nul(body: &[u8]) -> Result<(), ConnectError> {
+    if openseat_types::text::json_holds_nul(body) {
+        return Err(invalid(
+            "The body holds the character U+0000 (NUL) in a text, which the server does not \
+             store. Remove it.",
+        ));
+    }
+    Ok(())
+}
+
 /// The body of a request as a JSON object.
 pub fn object(body: &[u8]) -> Result<Map<String, Value>, ConnectError> {
     if body.is_empty() {
         return Ok(Map::new());
     }
+    refuse_nul(body)?;
     match serde_json::from_slice(body) {
         Ok(Value::Object(map)) => Ok(map),
         _ => Err(invalid("The body must be a JSON object.")),

@@ -117,6 +117,19 @@ fn setup_name_id() -> openseat_auth::saml::Setup {
     })
 }
 
+/// Stage 5 (C39): the assertion id is stored against a replay, and neither
+/// database stores one over 1024 bytes in its index.
+#[test]
+fn an_assertion_id_longer_than_1024_bytes_is_refused() {
+    let refusal = full("hub-long-assertion-id").unwrap_err();
+    assert_eq!(refusal.reason, Reason::Structure);
+    assert!(
+        refusal.detail.contains("assertion id"),
+        "{}",
+        refusal.detail
+    );
+}
+
 #[test]
 fn groups_are_refused_above_the_limits_never_cut() {
     assert_eq!(refused(full("hub-1001-groups")), Reason::Groups);

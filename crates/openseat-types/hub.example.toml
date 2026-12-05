@@ -23,6 +23,31 @@ allow_insecure_cookies = false
 # an http:// or https:// URL. By default they go out directly.
 # outbound_proxy = "http://proxy.example.com:3128"
 
+# The database. Without this table the Hub keeps its records in SQLite,
+# in server.data_dir; with SQLite the table takes no key but `kind`. For
+# PostgreSQL 15 or newer, write the table as below, with the defaults
+# shown. There is no `password` key: the password is
+# read from password_file only, which the Hub's user owns and nobody else
+# can read. See docs/postgres.md. This release reads and checks the table
+# and then refuses to start on PostgreSQL: a later part of stage 5 lets
+# the Hub use it.
+#   [database]
+#   kind = "postgres"
+#   host = "db.example.com"          # or the directory of a Unix socket
+#   port = 5432
+#   name = "openseat"                # the database
+#   user = "openseat_hub"            # the role, which owns the schema
+#   schema = "openseat"              # the role's search_path names it alone
+#   password_file = "/etc/openseat/database.password"
+#   tls = "verify-full"              # "verify-ca", or "disable" for a socket
+#   tls_ca_file = "/etc/openseat/tls/database-ca.pem"
+#   tls_client_cert = "/etc/openseat/tls/database-client.crt"
+#   tls_client_key = "/etc/openseat/tls/database-client.key"
+#   pool_size = 16
+#   connect_timeout = "5s"
+#   statement_timeout = "30s"
+#   lock_timeout = "5s"
+
 [content]
 # "subdomain", "host" or "same-origin". Required.
 # "host" serves every space on one host under a path and needs no wildcard

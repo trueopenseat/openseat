@@ -15,6 +15,7 @@ use openseat_store::repo::{Store, StoreResult};
 use openseat_types::config::{ProviderConfig, ProviderKind};
 use openseat_types::id::UserId;
 use openseat_types::ports::PortFuture;
+use openseat_types::text;
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::{Map, Value};
 use std::net::IpAddr;
@@ -574,7 +575,7 @@ impl External {
                 )));
             }
         };
-        Ok(ExternalIdentity {
+        let identity = ExternalIdentity {
             provider: config.id.clone(),
             subject,
             display_name: text("name"),
@@ -588,7 +589,43 @@ impl External {
                     || matches!(claims.get("email_verified"), Some(Value::String(t)) if t == "true")),
             groups,
             auth_time,
-        })
+        };
+        if let Some(why) = identity.text_problem() {
+            return Err(self.refused(why));
+        }
+        Ok(identity)
+    }
+}
+
+impl ExternalIdentity {
+    /// Why the values of this identity cannot be taken, or `None` (C39):
+    /// U+0000 in any of them, which neither database stores, or a user
+    /// name or a group longer than [`text::MAX_INDEXED_BYTES`]. Names
+    /// what is wrong, never the value.
+    pub fn text_problem(&self) -> Option<String> {
+        let values = [
+            ("the subject", Some(self.subject.as_str())),
+            ("the display name", self.display_name.as_deref()),
+            ("the user name", self.username.as_deref()),
+            ("the email address", self.email.as_deref()),
+        ];
+        for (what, value) in values {
+            if let Some(why) = value.and_then(text::nul_problem) {
+                return Some(format!("{what} {why}"));
+            }
+        }
+        if let Some(why) = self.username.as_deref().and_then(text::indexed_problem) {
+            return Some(format!("the user name {why}"));
+        }
+        if let Some(why) = self
+            .groups
+            .iter()
+            .flatten()
+            .find_map(|group| text::indexed_problem(group))
+        {
+            return Some(format!("a group {why}"));
+        }
+        None
     }
 }
 
@@ -629,4 +666,72 @@ pub(crate) fn url_pairs(pairs: &[(&str, &str)]) -> String {
         .map(|(name, value)| format!("{}={}", url_encode(name), url_encode(value)))
         .collect::<Vec<_>>()
         .join("&")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn corp() -> Arc<External> {
+        let config = serde_json::from_value(json!({
+            "id": "corp", "name": "Example Corp", "type": "oidc",
+            "issuer": "https://idp.example.test", "client_id": "hub",
+            "client_secret_file": "/nonexistent",
+        }))
+        .unwrap();
+        External::build(
+            vec![ProviderSetup {
+                config,
+                client_secret: Ok("secret".to_owned()),
+                metadata: None,
+            }],
+            "https://hub.example.test",
+            0,
+        )
+        .pop()
+        .unwrap()
+    }
+
+    fn claims(value: Value) -> Map<String, Value> {
+        let Value::Object(map) = value else {
+            panic!("an object");
+        };
+        map
+    }
+
+    /// Stage 5 (C39): what a provider's claims bring in is refused with
+    /// the provider's sign-in refusal when it holds U+0000, or when a user
+    /// name or a group is longer than 1024 bytes.
+    #[test]
+    fn claims_neither_database_stores_are_the_providers_refusal() {
+        let corp = corp();
+        let long = "g".repeat(1025);
+        let ok = corp
+            .identity_from(
+                &claims(json!({
+                    "sub": "s-1", "preferred_username": "ada", "email": "ada@example.org",
+                    "name": "Ada", "groups": ["staff", "g".repeat(1024)],
+                })),
+                None,
+            )
+            .unwrap();
+        assert_eq!(ok.subject, "s-1");
+        for claims_of in [
+            json!({ "sub": "s\u{0}1" }),
+            json!({ "sub": "s-1", "preferred_username": "a\u{0}da" }),
+            json!({ "sub": "s-1", "preferred_username": "a".repeat(1025) }),
+            json!({ "sub": "s-1", "email": "a\u{0}@example.org" }),
+            json!({ "sub": "s-1", "name": "A\u{0}" }),
+            json!({ "sub": "s-1", "groups": ["staff", long] }),
+            json!({ "sub": "s-1", "groups": "st\u{0}aff" }),
+        ] {
+            let e = corp
+                .identity_from(&claims(claims_of.clone()), None)
+                .unwrap_err();
+            assert_eq!(e.code, ErrorCode::AuthProviderError, "{claims_of}");
+            assert!(e.message.contains("Example Corp"), "{}", e.message);
+            assert!(!e.message.contains("ggggg"), "{}", e.message);
+        }
+    }
 }
