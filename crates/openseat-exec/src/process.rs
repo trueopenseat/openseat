@@ -17,6 +17,7 @@ use crate::backend::{
     ExitReason, FileWork, HubSocketPlace, InstanceRef, ListedInstance, ListenMode, Location,
     LogSink, Output, ProbeResult, RunRef, Status, Storage, io_error, unknown_instance,
 };
+use crate::connect::{self, Owner};
 use crate::env::{BuildSettings, EnvBuilder, LocalRunner};
 use crate::logs::{self, LogStream};
 use crate::probe;
@@ -24,7 +25,7 @@ use crate::proc::{Liveness, liveness, read_stat, signal_group};
 use crate::runs::{self, OutputLimits};
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{InstanceId, SpaceId};
-use openseat_types::paths::Layout;
+use openseat_types::paths::{Layout, SOCKET_NAME};
 use openseat_types::spec::{
     InstanceMetadata, InstanceSpec, OutputTree, RunEnd, RunFinished, RunSpec, RunStatus,
 };
@@ -371,14 +372,17 @@ impl Backend for ProcessBackend {
     }
 
     async fn probe(&self, instance: &InstanceRef, check: &Check) -> ProbeResult {
-        probe::probe_socket(&self.layout.instance_socket(&instance.instance_id), check).await
+        // Content runs as the Hub's user here, so its socket is the Hub's.
+        let dir = self.run_dir(instance);
+        probe::probe_socket(&dir, SOCKET_NAME, Owner::Own, check).await
     }
 
     async fn connect(&self, instance: &InstanceRef) -> Result<UnixStream> {
-        if !self.run_dir(instance).exists() {
+        let dir = self.run_dir(instance);
+        if !dir.exists() {
             return Err(unknown_instance(instance));
         }
-        UnixStream::connect(self.layout.instance_socket(&instance.instance_id))
+        connect::connect(&dir, SOCKET_NAME, Owner::Own)
             .await
             .map_err(|e| {
                 Error::new(

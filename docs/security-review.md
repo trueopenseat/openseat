@@ -46,6 +46,32 @@ or to the two programs remains for content of a running testing Hub. The
 Hub's tests run as an unprivileged user, so that the in-process tests pass
 through the same refusal.
 
+**Not read by either reading:** connecting to an instance without
+following links (stage 4, piece 4.3-A, C74). Found while designing the
+`podman` backend, from the code, not from an exploit. Every kind reaches
+an instance through the socket `s` in its runtime directory, and the Hub
+connected to it by path. On `systemd` that directory is the Hub's user's
+and the instance's group, mode 1770; the instance binds `s` itself, so it
+may unlink it and leave a symbolic link in its place. The components
+above it (the run directory, `i`, the entry for the instance) are the
+Hub's or root's and not writable by the instance. So an instance could
+redirect the last component only, but that was enough: the Hub followed
+the link and carried users' requests and its readiness checks to any
+socket its user may connect to (another space's instance, the Hub's own
+sockets, a socket of the host that trusts the Hub's user). On `process`
+content is the Hub's user and isolated from nothing anyway. Now
+(`openseat-exec`, `connect.rs`): the runtime directory is opened with
+`O_PATH | O_DIRECTORY | O_NOFOLLOW`, `s` relative to it with
+`O_PATH | O_NOFOLLOW`; the descriptor must be a socket owned by the uid
+the kind gives (the owner of the space's data directory on `systemd`,
+the Hub's own on `process`); the connection is made to
+`/proc/self/fd/<n>` of that descriptor, so the inode checked is the one
+connected to; and the listener's `SO_PEERCRED` uid must be the same.
+What remains trusted: the path down to the runtime directory, as the
+operator configured it. A reader should look at whether any other path
+from the Hub to content is resolved by name in a directory content can
+write.
+
 ## Reading 1: the running code (2026-12-01)
 
 Read and exercised: the API, sign-in, the proxy, bundles and the CLI.
