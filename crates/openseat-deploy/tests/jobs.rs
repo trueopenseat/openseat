@@ -2102,6 +2102,54 @@ async fn a_run_that_was_lost_with_its_host_is_recorded_as_lost() {
     assert_eq!(run.reason, Some(ErrorCode::RunLost));
 }
 
+/// A run is recorded `running` before its backend is asked to start it.
+/// A Hub that stops in between leaves a run that the store says is going
+/// and that nothing started. The next Hub finds no unit and no result: the
+/// run is lost, whatever its time limit, and its message says that the
+/// Hub may have stopped before the start. Seeing a run `running` is not
+/// seeing its script run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_whose_start_a_stopped_hub_cut_off_is_recorded_as_lost() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nrun_timeout = \"3s\"\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    hub.fake.hold_run_starts(true);
+    let going = request(&hub, space.id).await;
+    hub.until("the run to be recorded running", || async {
+        hub.deployer.run(going.id).await.unwrap().state == RunState::Running
+    })
+    .await;
+    // The store says running; the backend was asked for nothing.
+    assert!(hub.fake.running_runs().is_empty());
+    assert!(
+        !hub.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::StartRun { run } if *run == going.id))
+    );
+
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    let report = hub.deployer.resume_runs().await.unwrap();
+    assert_eq!(report.watched, vec![going.id]);
+    hub.deployer.start_runner();
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Lost, "{run:?}");
+    assert_eq!(run.reason, Some(ErrorCode::RunLost));
+    let message = run.message.unwrap_or_default();
+    assert!(
+        message.contains("the Hub stopped before the run's unit was started"),
+        "{message}"
+    );
+    // The run is not started by the Hub that took it up.
+    assert!(hub.fake.running_runs().is_empty());
+    // The task of the Hub that stopped is let go; it is released.
+    hub.fake.hold_run_starts(false);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settings_of_a_job_change_without_a_render() {
     let hub = Hub::new().await;
