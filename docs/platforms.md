@@ -110,6 +110,19 @@ Not run there: R content, Quarto, a check of what instances reach over
 IPv6, a 24-hour run, the host tests, `tests/e2e/install.sh`, and the
 package as it is now, with its own AppArmor profile (see below).
 
+### The image to try the Hub
+
+The image of `packaging/container/` runs the Hub with the `process`
+backend: **TESTING ONLY, content is not isolated**. It is built for x86_64
+only, as the release binaries are.
+
+| Where | How | What ran | Result |
+|---|---|---|---|
+| Docker 29.9, x86_64, cgroup v1, its daemon in a container on another distribution's kernel | `scripts/test-image.sh` (2026-12-05) | Read-only root, no capability, `no-new-privileges`, a memory-backed `/tmp`, a named volume; `check`, the start log, the FastAPI fixture deployed with the client from outside and read, its instance stopped, `/proc` read, `docker stop` | Passes. The network inspected TLS: the site's certificate authority was mounted and `SSL_CERT_FILE` set. |
+| Ubuntu 24.04, x86_64, hosted CI runner | The job `image` of `ci.yml` | The same, with the runner's Docker | Not run yet. |
+
+Not tried: aarch64, Podman, Kubernetes, a host directory as the volume.
+
 ## Differences found, and what the helper does
 
 *   **systemd 252 and 253 do not know `MemoryPressureWatch`**, and systemd

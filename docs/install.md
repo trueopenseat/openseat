@@ -362,6 +362,51 @@ Without any second name, a development machine can use
 *   The deployment fails in `start` with a message about the socket: the data
     directory path is too long. See step 2.
 
+## Trying the Hub in a container
+
+**TESTING ONLY: content is not isolated.** The image to try the Hub runs it
+with the `process` backend, as the quick start above does, so the same
+warning applies: every application runs as the Hub's own user and can read
+its database and keys. Its labels, `openseat-hub check` and the Hub's start
+log say so.
+
+The image runs the Hub as user 10001 with `tini` as its first process. It
+holds Ubuntu 24.04, its Python 3.12, the pinned uv, the Hub and the client.
+It needs a volume at `/var/lib/openseat` and a memory-backed `/tmp`; its
+root filesystem can be read-only. CI builds it as an archive, and the
+release workflow adds that archive to the release's artefacts. It is not
+pushed to any registry. To build it yourself, after the release binaries:
+
+```bash
+cargo build --release --locked -p openseat-hub -p openseat-cli
+scripts/build-image.sh
+scripts/test-image.sh openseat-hub-testing:<version>
+```
+
+Then run it:
+
+```bash
+docker volume create openseat-data
+docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --tmpfs /tmp --volume openseat-data:/var/lib/openseat \
+    openseat-hub-testing:<version> init-admin
+docker run --detach --name openseat --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --tmpfs /tmp \
+    --volume openseat-data:/var/lib/openseat \
+    --publish 127.0.0.1:8080:8080 openseat-hub-testing:<version>
+openseat login --server http://localhost:8080 --username admin
+```
+
+A space is then at `http://localhost:8080/s/<space>/`: the image uses
+[same-origin mode](./configuration.md#same-origin-mode). Where the network
+inspects TLS, give the container the site's certificate authority and
+`SSL_CERT_FILE`, which the Hub passes to builds
+([configuration.md](./configuration.md#environment-variables-of-the-hub-process)).
+
+[packaging/container/README.md](../packaging/container/README.md) says
+what the image holds, what each option does, which owner a mounted
+directory needs, and what to switch off on Kubernetes.
+
 ## Installing on a server
 
 The supported platform is Ubuntu 24.04 on x86_64, normally booted, with
@@ -826,10 +871,16 @@ builds the release binaries and writes to `target/dist/`:
 *   `openseat-<version>-x86_64-unknown-linux-gnu.tar.gz`, the client alone.
 *   A `.sha256` file beside each, and `SHA256SUMS`, which lists both.
 
-The workflow `.github/workflows/release.yml` runs the script when a version
-tag is pushed, builds the client archives for the other five platforms
-("The client on other platforms" below), and puts everything in one
-directory with one `SHA256SUMS`. It publishes nothing and signs nothing.
+`scripts/build-image.sh --out target/dist` then adds
+`openseat-hub-testing_<version>_amd64.image.tar.gz`, the image to try the
+Hub ([Trying the Hub in a container](#trying-the-hub-in-a-container)), with
+its `.sha256` file.
+
+The workflow `.github/workflows/release.yml` runs both scripts when a
+version tag is pushed, tests the image with `scripts/test-image.sh`, builds
+the client archives for the other five platforms ("The client on other
+platforms" below), and puts everything in one directory with one
+`SHA256SUMS`. It publishes nothing and signs nothing.
 
 ### Checking a download
 

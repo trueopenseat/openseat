@@ -1,0 +1,41 @@
+# The configuration of the image to try True Open Seat Hub.
+#
+# TESTING ONLY: content is not isolated. The `process` backend runs every
+# application as the Hub's own user, which can read the database, the keys
+# and every space's secrets. Do not let anyone publish here whom you would
+# not give those, and store no secret of value.
+#
+# It holds no credential of any kind: no sign-in provider, no mail server,
+# no integration. To change it, mount a file of your own over
+# /etc/openseat/hub.toml; see README.md beside this file.
+
+[server]
+# The browser and the client reach the Hub at http://localhost:<port>.
+hub_host = "localhost"
+# Every address of the container, so that a published port reaches it.
+# Publish it on the host's loopback address only (README.md).
+listen = "0.0.0.0:8080"
+# Both on the volume.
+data_dir = "/var/lib/openseat/data"
+keys_dir = "/var/lib/openseat/keys"
+# Plain HTTP.
+allow_insecure_cookies = true
+
+[content]
+# Every space at http://localhost:<port>/s/<space>/, in the Hub's own
+# origin: no second name is needed. For a development machine only.
+mode = "same-origin"
+allow_insecure_same_origin = true
+
+[tools]
+uv = "/usr/lib/openseat/uv"
+
+[[interpreters.python]]
+version = "3.12"
+path = "/usr/bin/python3.12"
+
+# The testing backend, alone.
+[[backends]]
+name = "testing"
+kind = "process"
+default = true
