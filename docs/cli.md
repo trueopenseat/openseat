@@ -705,19 +705,32 @@ kind supports it.
     `giving_back` and `given_back`. Each phase is stored before it begins.
 *   A move that fails is undone: the data goes back to the old backend,
     and the space starts there again. A Hub that stops during a move does
-    the same at its next start, unless the new version was already
-    active; then the move is finished. If the data cannot be given back
-    at once, the space stays stopped, and the Hub tries again without
-    end: after 1, 5, 15 and 60 seconds, then every minute. Meanwhile the
-    rebuild goes on with its other spaces, and a later rebuild may start.
-    Deleting the space ends the attempts and removes its data.
+    the same after its next start, unless the new version was already
+    active; then the move is finished. The Hub holds such a space at once
+    when it starts, and does the work in the background: it does not
+    wait for it before it serves the other spaces.
+*   A step on the data that failed in a way that may have changed
+    something is asked again before the move goes back; the same request
+    finishes what the step left. Only a step refused before it changed
+    anything is passed over. If a step cannot be done at once, the space
+    stays stopped, and the Hub tries again without end: after 1, 5, 15
+    and 60 seconds, then every minute. Meanwhile the rebuild goes on with
+    its other spaces, and a later rebuild may start. The rebuild's row of
+    the space says how often the step was tried, when last, and its
+    error, and `openseat admin status` names the space. See
+    [Troubleshooting](troubleshooting.md#a-space-stays-stopped-after-a-move).
+*   Deleting the space ends the attempts and removes its data on both
+    backends. A step under way ends first; if it takes more than a
+    minute, the deletion is refused with `deploy.in_progress`, the move
+    goes on as before, and the space can be deleted again.
 *   A cancel of the rebuild lets the move under way end as it would have.
     A cancel of the move's deployment undoes the move; an operation on
     the data that has begun ends first.
 *   Outputs, schedules and mail settings stay as they are. Runs follow the
     move: a run queued before or during the move, a firing of the
     schedule included, starts after the move on the new backend, with the
-    version that is active there. No run is cancelled by a move.
+    version that is active there, which its record then names. No run is
+    cancelled by a move, and none fails because of one.
 *   After a move, a project file whose `[backend] name` names the old
     backend is not refused: the deployment's log says in one line that
     the name is not used, and the space deploys on its new backend.

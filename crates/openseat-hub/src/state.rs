@@ -170,10 +170,12 @@ impl App {
     }
 
     /// What an operator is warned about: the configuration's warnings,
-    /// with the backends' own standing warnings first.
+    /// with the backends' own standing warnings first, then each space a
+    /// move holds that could not be finished or undone yet (C119).
     pub fn warnings(&self) -> Vec<String> {
         let mut all = warnings(&self.config, &self.all_capabilities());
         all.extend(self.config_file_warning.get().cloned());
+        all.extend(self.deployer.held_moves());
         all
     }
 

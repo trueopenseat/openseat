@@ -4373,3 +4373,58 @@ Fixes of the root review of the helper's protocol 4 (C117).
   the stranger, and the helper gives the space one of the four ids of the
   test's range, 61186 among them; the entry was then the space's own and
   rightly given. It now names an id of the range that is not the space's.
+
+### Stage 4, piece 4.1-E: changed after its second review
+
+These changes follow C119.
+
+- An operation on the data of a move (hand-over, take, the check that a
+  directory is empty) is stored as done only when it succeeded. On an
+  error the phase stays, and the Hub asks for the same operation again,
+  with the same pauses and without end: the helper finishes on a repeat
+  what it left part way. The undo goes on past a failed operation only
+  when the error says that nothing was changed: a refusal made before
+  anything changed, "not found", or a backend that stopped before the
+  operation began. Every other error, a busy space included, means "it
+  may have changed something", and the operation is asked again. A
+  repeat after a restart follows the same rule. The rule is one function,
+  `openseat_deploy::moving::changed_nothing`. When the old backend
+  refuses to take the data back, its hand-over is asked first and the
+  take again: a hand-over refused at its last check leaves the data with
+  the Hub's user, not yet the Hub's, and a second hand-over finishes it.
+- `openseat_exec::error::Error` has two new marks, `Refused` and
+  `NotFound`, for the helper's answers `refused`, `invalid` and
+  `not_found` to a move. Their code stays `instance.lost`. A backend
+  stopped while it took the data, whose data could not be handed back,
+  answers without a mark. The fake backend can cut a hand-over off part
+  way (`cut_hand_over`), and a second hand-over finishes it; it can
+  refuse such a hand-over after its walk (`refuse_hand_over_at_the_end`);
+  and, as the helper, it does not read a space whose move is not finished
+  as empty.
+- A deletion changes nothing of a move until it holds the space. It waits
+  up to a minute for a step of the move that is under way. If the step
+  takes longer, the deletion answers `409` `deploy.in_progress`, and the
+  move, its hold and its tries go on as before. Once the space is
+  deleted, its tries end without touching data, and its data is removed
+  on both backends and from the neutral place. A second deletion after a
+  failed one still finds the data of the move.
+- At a start, a space whose move has not ended is held at once, before
+  the Hub listens, and its undo or finish runs in the background. The
+  other spaces start without waiting for it. A store error while reading
+  the move leaves the space held and tried again.
+- A run queued with a version of the backend a space left is pointed at
+  the version active on the new backend when it is picked to start, and
+  does not fail with `backend.mismatch`. The end of a move no longer
+  moves queued runs itself.
+- A deployer that has no check of unprotected backends refuses every
+  move with `safeguards.backend_unprotected`. Tests that need moves set
+  `openseat_deploy::allow_unprotected_moves()`.
+- The rebuild's row of a space whose move is tried again names the
+  number of tries, the time of the last and its error. The warnings of
+  `openseat admin status` name each such space. `docs/troubleshooting.md`
+  explains each phase and what the Hub tries again.
+- A move whose activation was stored finishes, and its deployment is
+  recorded as succeeded even when the steps after the activation failed.
+- The drain before the data is handed over asks only for the space's own
+  unfinished runs, with growing pauses. The store has a new method for
+  this, `list_unfinished_runs_of`, in SQLite and in Postgres.
