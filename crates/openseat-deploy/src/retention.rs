@@ -40,6 +40,9 @@ pub struct RetentionReport {
     /// Variants that left their settings seven days ago, whose outputs and
     /// mail settings were deleted (stage 3d).
     pub variants: u64,
+    /// Deleted spaces whose data a deletion could not remove everywhere,
+    /// now removed (C122).
+    pub deleted_data: u64,
     /// What could not be done, as text for the Hub's log. The rest of the
     /// clean-up went on.
     pub errors: Vec<String>,
@@ -274,7 +277,7 @@ impl<S: Store + 'static> Deployer<S> {
         if last > cutoff {
             return Ok(false);
         }
-        self.delete_space_locked(space, None, Box::new(gate), Some(holding))
+        self.delete_space_locked(space, None, Box::new(gate), Some(holding), false)
             .await?;
         Ok(true)
     }
@@ -441,6 +444,11 @@ impl<S: Store + 'static> Deployer<S> {
             "environments",
             self.prune_environments(now).await
         );
+        part!(
+            deleted_data,
+            "what deleted spaces left",
+            self.retry_left_data().await
+        );
 
         let layout = inner.layout.clone();
         let keep = inner.config.retention.logs;
@@ -473,16 +481,25 @@ impl<S: Store + 'static> Deployer<S> {
     pub async fn delete_space(&self, space_id: SpaceId, actor: Option<UserId>) -> Result<()> {
         let inner = &self.inner;
         let Some(space) = inner.store.space(space_id).await? else {
-            return Ok(());
+            // Deleted before: what that deletion could not remove is tried
+            // again, and what is still left is said (C122).
+            self.find_left_of(space_id).await?;
+            return self.retry_left_of(space_id).await.unwrap_or(Ok(()));
         };
         // A deployment in progress would start instances of a space that
-        // is going away.
+        // is going away. A move's own deployment is not cancelled before
+        // the deletion holds the space's gate (C122): it is waited for.
+        let mut moves = Vec::new();
         let running: Vec<_> = locked(&inner.running)
-            .values()
-            .filter(|running| running.space == space_id)
-            .map(|running| {
+            .iter()
+            .filter(|(_, running)| running.space == space_id)
+            .filter_map(|(id, running)| {
+                if running.moving {
+                    moves.push((*id, running.done.clone()));
+                    return None;
+                }
                 let _ = running.cancel.send(true);
-                running.done.clone()
+                Some(running.done.clone())
             })
             .collect();
         for mut done in running {
@@ -501,12 +518,60 @@ impl<S: Store + 'static> Deployer<S> {
                 ));
             }
         }
-        // Its runs are ended, and nothing of it is served any more.
-        self.end_runs_of(space_id).await?;
-        // The backends of a move the store holds a phase for, read while
-        // its rows are there: a deletion repeated after a failed one finds
-        // them still (C119).
-        let stored = self.stored_move_ends(space_id).await?;
+        // The move's deployment ends by itself, or, while it has not
+        // stopped the space yet, the deletion takes the gate and cancels it
+        // then. Neither in time: nothing of the move is changed.
+        let mut own_gate = None;
+        for (id, mut done) in moves {
+            let gate = self.gate(space_id);
+            let mut ending = done.clone();
+            let ended = async move {
+                let _ = ending.wait_for(|done| *done).await;
+            };
+            let guard = tokio::select! {
+                () = ended => None,
+                // Held already: one move at a time, but never twice.
+                () = std::future::ready(()), if own_gate.is_some() => own_gate.take(),
+                guard = gate.lock_owned() => Some(guard),
+                () = inner.clock.sleep(crate::moving::DELETION_WAIT) => {
+                    return Err(Error::new(
+                        ErrorCode::DeployInProgress,
+                        format!(
+                            "space `{}` was not deleted: its move is under way and did not \
+                             reach an end in time; the move goes on as it was. Delete the \
+                             space again",
+                            space.name
+                        ),
+                    ));
+                }
+            };
+            let Some(guard) = guard else {
+                continue;
+            };
+            if let Some(running) = locked(&inner.running).get(&id) {
+                let _ = running.cancel.send(true);
+            }
+            own_gate = Some(guard);
+            let stopped = async move {
+                let _ = done.wait_for(|done| *done).await;
+            };
+            if tokio::time::timeout(Duration::from_secs(60), stopped)
+                .await
+                .is_err()
+            {
+                return Err(Error::new(
+                    ErrorCode::DeployInProgress,
+                    format!(
+                        "the move of space `{}` did not stop; delete the space again",
+                        space.name
+                    ),
+                ));
+            }
+        }
+        // The move and the backends of a move the store holds a phase for,
+        // read while its rows are there: a deletion repeated after a failed
+        // one finds them still (C119).
+        let stored = self.stored_move(space_id).await?;
         // A move changes nothing of the space until the deletion holds its
         // gate (C119): the step under way ends first, and no other begins.
         // When it does not end in time, the move is left as it was.
@@ -516,11 +581,13 @@ impl<S: Store + 'static> Deployer<S> {
                 format!("space `{}` was not deleted: {}", space.name, e.message),
             )
         })?;
-        let gate: Box<dyn Send> = match held_move.as_ref().and_then(|m| m.held.clone()) {
+        let gate: Box<dyn Send> = match (held_move.as_ref().and_then(|m| m.held.clone()), own_gate)
+        {
             // The move holds the gate: the deletion holds it through the
             // move.
-            Some(held) => Box::new(held),
-            None => {
+            (Some(held), _) => Box::new(held),
+            (None, Some(gate)) => Box::new(gate),
+            (None, None) => {
                 let gate = tokio::select! {
                     gate = self.gate(space_id).lock_owned() => gate,
                     () = inner.clock.sleep(crate::moving::DELETION_WAIT) => {
@@ -536,15 +603,32 @@ impl<S: Store + 'static> Deployer<S> {
                 Box::new(gate)
             }
         };
-        let ends = held_move.as_ref().and_then(|m| m.ends.clone()).or(stored);
-        let deleted = self.delete_space_locked(space, actor, gate, None).await;
+        // Its runs are ended, and nothing of it is served any more.
+        self.end_runs_of(space_id).await?;
+        let row = match self.move_row(space_id).await {
+            Some(row) if row.phase.is_some() => Some(row),
+            _ => stored.as_ref().map(|(row, _)| row.clone()),
+        };
+        let ends = held_move
+            .as_ref()
+            .and_then(|m| m.ends.clone())
+            .or(stored.map(|(_, ends)| ends));
+        let recorded = inner.store.space_backend(space_id).await?;
+        let name = space.name.to_string();
+        let deleted = self
+            .delete_space_locked(space, actor, gate, None, ends.is_some())
+            .await;
         // Once the space is gone, the move's tries end, and what it left on
-        // either backend or with the Hub's user goes.
+        // either backend or with the Hub's user goes, or is said (C122).
         if matches!(inner.store.space(space_id).await, Ok(None)) {
             self.end_move_for_deletion(space_id);
             drop(held_move);
-            if let Some(ends) = ends {
-                self.discard_moved_data(space_id, ends).await;
+            if let Some((from, to)) = ends {
+                let mut names = vec![from, to];
+                names.extend(recorded);
+                let left = self.discard_deleted_data(space_id, &name, row, names).await;
+                deleted?;
+                return left;
             }
         }
         deleted
@@ -552,12 +636,19 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// The rest of [`Deployer::delete_space`], under the space's gate.
     /// `holding`, when given, is let go once the records are deleted.
+    ///
+    /// The space's data directory on its recorded backend is removed
+    /// before its records (C122): a removal that fails leaves the space,
+    /// stopped, and the deletion says why; it can be asked again. A space
+    /// whose move the store records (`moved`) has its data removed on both
+    /// of the move's backends after its records, by the caller.
     async fn delete_space_locked(
         &self,
         space: Space,
         actor: Option<UserId>,
         gate: Box<dyn Send>,
         holding: Option<tokio::sync::MutexGuard<'_, ()>>,
+        moved: bool,
     ) -> Result<()> {
         let inner = &self.inner;
         let space_id = space.id;
@@ -609,6 +700,21 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         inner.dispatcher.remove_space(space_id).await;
+        if !moved {
+            // Asked again on `busy` (C124(8)).
+            self.busy_again(|| inner.backends.remove_space_on(backend.as_deref(), space_id))
+                .await
+                .map_err(|e| {
+                    Error::new(
+                        e.code,
+                        format!(
+                            "space `{}` was not deleted: its data directory could not be removed: \
+                             {}. The space stays, stopped; delete it again",
+                            space.name, e.message
+                        ),
+                    )
+                })?;
+        }
         let mut logs = Vec::new();
         let mut before = None;
         loop {
@@ -658,10 +764,6 @@ impl<S: Store + 'static> Deployer<S> {
         drop(gate);
         self.forget_gate(space_id);
 
-        inner
-            .backends
-            .remove_space_on(backend.as_deref(), space_id)
-            .await?;
         let bundles: Option<PathBuf> = inner
             .layout
             .bundle(space_id, openseat_types::id::BundleId::new())

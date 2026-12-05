@@ -585,6 +585,7 @@ impl<S: Store + 'static> Deployer<S> {
                 space: space_id,
                 cancel: cancel_tx,
                 done: done_rx,
+                moving: trigger == DeploymentTrigger::Rebuild && self.is_moving(space_id),
             },
         );
         self.event(
