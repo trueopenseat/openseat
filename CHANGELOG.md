@@ -2675,19 +2675,39 @@ unprivileged user (C64).
 
 Connecting to an instance without following links (C74).
 
-- Security: the Hub no longer follows a symbolic link when it connects
-  to an instance's socket, for requests and for readiness checks. On the
-  `systemd` backend an instance can replace its own socket `s` in its
-  runtime directory; before this change it could leave a link there and
-  have the Hub carry users' requests, and the readiness check, to any
-  other socket the Hub's user may reach: another space's instance, the
-  Hub's own sockets, or a socket of the host that trusts the Hub's user.
-  Now the runtime directory and the socket are opened without following
-  a link, the socket must belong to the space's user (on `process`, to
-  the Hub's user), the connection is made through the descriptor that
-  was checked, and the listening process must run as that user. Anything
-  else leaves the instance unreachable or not ready, with the path and
-  what was found in the Hub's log; clients see the usual "could not be
+- Security: on the `systemd` backend, any publisher who could deploy to
+  a space could use the Hub to reach other spaces' applications. The
+  instance's runtime directory has been writable by the instance since
+  stage 1, and the Hub followed a symbolic link there when it connected
+  to the instance. An application could replace its socket with a link to
+  another space's socket, and the Hub then sent requests meant for the
+  publisher's own application to the other one, with the signed-in
+  visitor's identity headers, and returned the answers. So a publisher
+  could read and act in any other space's application as themselves,
+  without access to that space, and, by switching the link while its own
+  pages run in a visitor's browser, as each user who visits their
+  application. The same reached any service that speaks HTTP on a Unix
+  socket the Hub's user may connect to. The helper, `openseat-pam` and
+  the units' Hub sockets were not reachable this way: they refuse such
+  requests. The `process` backend isolates nothing, so it is not changed
+  by this. No version has been released with the hole: there is no tag
+  and no release.
+  What to do: upgrade. Nothing of the Hub's own (keys, database,
+  passwords) could be read this way, so nothing of the Hub's needs to be
+  replaced. If publishers you do not trust with every other space
+  deployed on a `systemd` Hub built before this change, treat what other
+  spaces' applications show or let their users do as possibly read or
+  done by those publishers. Replace any secret such an application shows
+  to its users, such as tokens on a settings page. If the Hub's user can
+  reach a container runtime's API socket, check that host too. Until you
+  upgrade, trust every publisher with every space, as the
+  [README](./README.md) already asks.
+  Now the Hub opens the runtime directory and the socket without
+  following a link, connects only to a socket of the space's user (on
+  `process`, of the Hub's user) through the descriptor it checked, and
+  requires the listening process to run as that user. Anything else
+  leaves the instance unreachable or not ready, with the path and what
+  was found in the Hub's log. Clients see the usual "could not be
   reached" answer. No configuration changes.
 - `openseat_exec::connect`: `Owner`, `open_socket` and `connect`, the one
   way every kind connects; `probe::probe_socket` takes a directory, a
@@ -2794,3 +2814,24 @@ Connecting to an instance without following links (C74).
   (the owner's token and the API across a move),
   `crates/openseat-types/src/api/hub_socket.rs` and
   `crates/openseat-cli/src/cmd/integrations.rs`.
+
+### Stage 4, piece 4.3-A: changed after its review
+
+- On the `systemd` backend the space's user, whom an instance's socket
+  must belong to, is never root and never the Hub's own user, and its
+  group must be its own, as the helper makes it. Otherwise the instance
+  is not reachable and not ready. The Hub's log and the instance's
+  events say why, for example "the space's data directory ... belongs to
+  root" after a data directory was restored as root. The same holds for
+  the user a unit's Hub socket accepts.
+- An instance whose socket is a link, or anything but a socket of the
+  space's user, is no longer reported running. On `systemd` the status
+  used to follow a link, so it showed whether a path the link named
+  existed. The `process` backend looks the same way.
+- Connecting without `/proc` mounted fails with a message that says so.
+- The space's user is remembered for each instance until it is stopped
+  or ends, instead of being read for every request.
+- Tests: the listener's user is checked without root (the expected user
+  given apart). The guard test now searches every crate of the workspace
+  for more ways of connecting a Unix socket, with an explicit list of
+  the files allowed to connect and why.
