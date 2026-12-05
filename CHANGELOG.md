@@ -6010,3 +6010,31 @@ Builds in place, as decision C129 (1) to (5) says.
   it back after (`in_sealed`), also where it removes the marker and where
   it marks an earlier environment set aside. The tests of `env` pass as
   an unprivileged user.
+
+### Stage 4, piece 4.0-C: changed after its seventh review
+
+Builds in place, as decision C133 (1) and (2) says.
+
+- When a build in place fails or is cancelled, the hold that keeps starts
+  away is now stored for the key before the Hub starts putting the earlier
+  environment back, and only a successful heal lets it go (C133(1)).
+  Before, a cancel, a time limit, a deletion or a stop of the backend
+  during that heal let the hold go with the earlier environment not back,
+  and nothing was logged. Now the key stays held, is logged ("putting back
+  the earlier environment ... was cut off") and is named in
+  `openseat admin status`; the Hub tries again as for any held key. The
+  same holds when the heal after a cancel runs from a task: the key is
+  held before the task waits for the key's lock. A note of another build
+  at the key's place, and a Hub that stops before the task runs, also
+  keep the key held instead of letting it go.
+- Every blocking removal of a key's tree keeps the key's lock until it
+  has ended, also when its caller is dropped (C133(2)): the removal of the
+  key, the removals inside a heal (the unfinished tree, what an earlier
+  removal left, the earlier environment once the new one is finished),
+  and the removal of the earlier environment after a build. A build of
+  the same key waits for them. The lock is shared by the call and each
+  removal it starts (`Lease`), and goes when the last of them ends.
+- Tests (`crates/openseat-exec/src/env/mod.rs`):
+  `a_first_heal_cut_off_after_a_failed_build_in_place_leaves_the_key_held`,
+  `a_cancelled_build_in_place_is_held_before_its_heal_runs` and
+  `a_removal_whose_caller_is_dropped_keeps_the_lock_to_its_end`.

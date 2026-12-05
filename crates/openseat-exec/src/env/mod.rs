@@ -910,7 +910,7 @@ impl EnvBuilder {
         if !is_key(key) {
             return Err(invalid_key(key));
         }
-        let held = self.key_lock(key).lock_owned().await;
+        let lease = Lease::take(&self.key_lock(key)).await;
         if let Some(check) = &still_unused {
             check.run().await?;
         }
@@ -919,7 +919,7 @@ impl EnvBuilder {
             key,
             &env_dir,
             &replaced_path(&env_dir, key),
-            false,
+            Some(&lease),
             |build| runner.discard(key, build),
         )
         .await?;
@@ -934,20 +934,10 @@ impl EnvBuilder {
             _ => {}
         }
         // A large tree: off the runtime's threads, still under the lock,
-        // which goes only when the tree is gone (C129(4)).
-        tokio::task::spawn_blocking(move || {
-            let removed = hub_remove(&doomed);
-            drop(held);
-            removed
-        })
-        .await
-        .map_err(|e| {
-            Error::new(
-                ErrorCode::DeployInterrupted,
-                format!("removing an environment ended early: {e}"),
-            )
-        })?
-        .map_err(|e| io_error("cannot remove the environment", &e))
+        // which goes only when the tree is gone (C129(4), C133(2)).
+        off_runtime(Some(&lease), move || hub_remove(&doomed))
+            .await
+            .map_err(|e| io_error("cannot remove the environment", &e))
     }
 
     /// The lock a build of `key` holds, and its putting right and removal.
@@ -964,14 +954,13 @@ impl EnvBuilder {
         if !is_key(key) {
             return Err(invalid_key(key));
         }
-        let key_lock = self.key_lock(key);
-        let _held = key_lock.lock().await;
+        let lease = Lease::take(&self.key_lock(key)).await;
         let env_dir = self.layout.environment(key);
         heal_at(
             key,
             &env_dir,
             &replaced_path(&env_dir, key),
-            false,
+            Some(&lease),
             |build| runner.discard(key, build),
         )
         .await
@@ -1049,8 +1038,11 @@ impl EnvBuilder {
         // takes the same lock, so the deployment that takes the key up
         // either comes first, and the removal is refused, or finds the key
         // removed and builds it anew (C129(2)).
+        // Shared with every blocking removal of a tree of the key, so that
+        // the lock goes only once the last one has ended, also when this
+        // call is dropped (C133(2)).
         let key_lock = self.key_lock(&spec.key);
-        let _one_build_of_this_key = key_lock.lock().await;
+        let lease = Lease::take(&key_lock).await;
         if let Some(taking_up) = &spec.taking_up {
             taking_up.run().await?;
         }
@@ -1058,7 +1050,7 @@ impl EnvBuilder {
             return Ok(reused(&env_dir));
         }
         let aside = replaced_path(&env_dir, &spec.key);
-        heal_at(&spec.key, &env_dir, &aside, false, |build| {
+        heal_at(&spec.key, &env_dir, &aside, Some(&lease), |build| {
             runner.discard(&spec.key, build)
         })
         .await?;
@@ -1126,12 +1118,14 @@ impl EnvBuilder {
                 let _ = remove_note(&note);
                 // A large tree: off the runtime's threads (C129(4)).
                 let (aside, doomed) = (aside.clone(), removing_path(&env_dir, &spec.key));
-                let _ = off_runtime(false, move || retire(&aside, &doomed)).await;
+                let _ = off_runtime(Some(&lease), move || retire(&aside, &doomed)).await;
             }
             Err(_) => {
                 cut_off.done = true;
-                // When it fails, the key stays held (C129(1)).
-                cut_off.heal_or_hold().await;
+                // The hold is stored before the heal is awaited and let go
+                // only by its success: a drop of this call during the heal
+                // leaves the key held (C133(1)).
+                cut_off.heal_or_hold(&lease).await;
             }
         }
         // When this future is dropped during the build, `cut_off` does
@@ -2005,12 +1999,15 @@ fn hub_remove(path: &Path) -> std::io::Result<()> {
 /// given the id the note names; a note that is not understood leaves
 /// everything as it is and is the error.
 ///
-/// The trees are removed off the runtime's threads, unless `inline`.
+/// The trees are removed off the runtime's threads, each under `lease`,
+/// the key's lock, which goes only once the removal has ended, also when
+/// this future is dropped (C133(2)). Without a lease (a drop that must end
+/// in one poll, under the lock its build still holds), at once.
 async fn heal_at(
     key: &str,
     env_dir: &Path,
     aside: &Path,
-    inline: bool,
+    lease: Option<&Lease>,
     discard: impl FnOnce(BuildId) -> BoxFuture<'static, Result<()>>,
 ) -> Result<()> {
     let note = building_path(env_dir, key);
@@ -2026,7 +2023,7 @@ async fn heal_at(
         };
         discard(build).await?;
         let unfinished = env_dir.to_path_buf();
-        off_runtime(inline, move || hub_remove(&unfinished))
+        off_runtime(lease, move || hub_remove(&unfinished))
             .await
             .map_err(|e| io_error("cannot remove an unfinished environment", &e))?;
     }
@@ -2035,7 +2032,7 @@ async fn heal_at(
         .map_err(|e| io_error("cannot remove the note of a build", &e))?;
     if std::fs::symlink_metadata(&doomed).is_ok() {
         let left = doomed.clone();
-        off_runtime(inline, move || remove_tree(&left))
+        off_runtime(lease, move || remove_tree(&left))
             .await
             .map_err(|e| io_error("cannot remove an environment", &e))?;
     }
@@ -2044,7 +2041,7 @@ async fn heal_at(
     }
     if finished_record(env_dir, key).is_some() {
         let (aside, doomed) = (aside.to_path_buf(), doomed.clone());
-        return off_runtime(inline, move || retire(&aside, &doomed))
+        return off_runtime(lease, move || retire(&aside, &doomed))
             .await
             .map_err(|e| io_error("cannot remove an earlier environment", &e));
     }
@@ -2094,22 +2091,73 @@ impl CutOff {
         }
     }
 
-    /// Called under the key's lock.
-    async fn heal_now(&mut self) -> Result<()> {
+    /// What a note of another build at the key's place means here: this
+    /// build cannot say that the earlier environment is back, so the key
+    /// stays held until a heal of the key does (C133(1)).
+    fn not_own(&self) -> Error {
+        Error::new(
+            ErrorCode::DeployInterrupted,
+            "the note at the key's place names another build; the earlier environment is put \
+             back by the next heal of the key",
+        )
+    }
+
+    /// Stores the hold in the key's `HeldKey` before the heal is awaited,
+    /// so that a drop of the heal leaves the key held (C133(1)). Returns
+    /// where it is kept, for the heal's success to let it go. A hold with
+    /// no such place stays here and goes with the heal.
+    fn keep_while_healing(&mut self) -> Option<Arc<crate::backend::HeldKey>> {
+        let hold = self.hold.take()?;
+        let healing = Error::new(
+            ErrorCode::DeployInterrupted,
+            "the earlier environment is being put back after a build in its place ended; \
+             putting it back was cut off",
+        );
+        match hold.keep_until_healed(&healing) {
+            Ok(held) => Some(held),
+            Err(hold) => {
+                self.hold = Some(hold);
+                None
+            }
+        }
+    }
+
+    /// Called under the key's lock, `lease`.
+    async fn heal_now(&mut self, lease: &Lease) -> Result<()> {
         let discard = self.discard.take();
         if !self.own()? {
-            return Ok(());
+            return Err(self.not_own());
         }
-        heal_at(&self.key, &self.env_dir, &self.aside, false, |_| {
+        heal_at(&self.key, &self.env_dir, &self.aside, Some(lease), |_| {
             discard.unwrap_or_else(|| Box::pin(async { Ok(()) }))
         })
         .await
     }
 
-    /// Puts it right, under the key's lock; on a failure, keeps the hold.
-    async fn heal_or_hold(&mut self) {
-        if let Err(e) = self.heal_now().await {
-            self.failed(&e);
+    /// Puts it right, under the key's lock; the hold is stored first and
+    /// let go only when the heal succeeded. A failure is logged and keeps
+    /// the hold; a drop during the heal is logged and keeps it too.
+    async fn heal_or_hold(&mut self, lease: &Lease) {
+        let kept = self.keep_while_healing();
+        let mut cut = CutShort {
+            key: self.key.clone(),
+            armed: kept.is_some(),
+        };
+        let healed = self.heal_now(lease).await;
+        cut.armed = false;
+        match healed {
+            Ok(()) => {
+                if let Some(kept) = kept {
+                    kept.release();
+                }
+                drop(self.hold.take());
+            }
+            Err(e) => {
+                self.failed(&e);
+                if let Some(kept) = kept {
+                    kept.update(e);
+                }
+            }
         }
     }
 
@@ -2130,13 +2178,39 @@ impl CutOff {
     }
 }
 
+/// Logs, when dropped while armed, that a heal after a build in place was
+/// cut off: the key stays held (C133(1)).
+struct CutShort {
+    key: String,
+    armed: bool,
+}
+
+impl Drop for CutShort {
+    fn drop(&mut self) {
+        if self.armed {
+            tracing::error!(
+                environment = %self.key,
+                "putting back the earlier environment after a build in its place was cut off; \
+                 the key stays held, and the Hub tries again at each use of it and in its \
+                 housekeeping"
+            );
+        }
+    }
+}
+
 impl Drop for CutOff {
     fn drop(&mut self) {
         if self.done {
             return;
         }
-        // Without a runtime, the next call for the key puts it right.
+        // Without a runtime, the next call for the key puts it right; the
+        // key stays held until then (C133(1)).
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            let cut = self.not_own();
+            self.failed(&Error::new(
+                cut.code,
+                "the Hub stopped before the earlier environment was put back",
+            ));
             return;
         };
         // The build that is dropped still holds the key's lock: what can
@@ -2149,13 +2223,13 @@ impl Drop for CutOff {
         {
             self.discard = None;
             let healed = match self.own() {
-                Ok(false) => return,
+                Ok(false) => Err(self.not_own()),
                 Ok(true) => {
                     let mut heal = std::pin::pin!(heal_at(
                         &self.key,
                         &self.env_dir,
                         &self.aside,
-                        true,
+                        None,
                         |_| { Box::pin(std::future::ready(result)) }
                     ));
                     // Nothing else in it waits: it ends in this one poll.
@@ -2184,10 +2258,30 @@ impl Drop for CutOff {
             hold: self.hold.take(),
             done: true,
         };
+        // Held before the task waits for the lock: a task that never runs
+        // (the runtime ends) leaves the key held (C133(1)).
+        let kept = cut_off.keep_while_healing();
         runtime.spawn(async move {
-            let lock = Arc::clone(&cut_off.lock);
-            let _held = lock.lock().await;
-            cut_off.heal_or_hold().await;
+            let lease = Lease::take(&cut_off.lock).await;
+            let mut cut = CutShort {
+                key: cut_off.key.clone(),
+                armed: kept.is_some(),
+            };
+            let healed = cut_off.heal_now(&lease).await;
+            cut.armed = false;
+            match healed {
+                Ok(()) => {
+                    if let Some(kept) = kept {
+                        kept.release();
+                    }
+                }
+                Err(e) => {
+                    cut_off.failed(&e);
+                    if let Some(kept) = kept {
+                        kept.update(e);
+                    }
+                }
+            }
         });
     }
 }
@@ -2255,18 +2349,40 @@ pub(crate) fn remove_tree(path: &Path) -> std::io::Result<()> {
     gone(std::fs::remove_dir(path))
 }
 
-/// Runs a removal off the runtime's threads (C129(4)), or at once when
-/// `inline` (a drop that must end in one poll).
+/// The key's lock, shared by the call that took it and each blocking
+/// removal it starts: the lock goes when the last of them ends, so a
+/// removal whose caller was dropped still keeps it (C133(2)).
+#[derive(Clone)]
+struct Lease {
+    _guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Lease {
+    async fn take(lock: &Arc<tokio::sync::Mutex<()>>) -> Self {
+        Self {
+            _guard: Arc::new(Arc::clone(lock).lock_owned().await),
+        }
+    }
+}
+
+/// Runs a removal off the runtime's threads (C129(4)), keeping `lease`
+/// until it has ended; without a lease, at once (a drop that must end in
+/// one poll, under the lock its build holds).
 async fn off_runtime(
-    inline: bool,
+    lease: Option<&Lease>,
     work: impl FnOnce() -> std::io::Result<()> + Send + 'static,
 ) -> std::io::Result<()> {
-    if inline {
+    let Some(lease) = lease else {
         return work();
-    }
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(std::io::Error::other)?
+    };
+    let lease = lease.clone();
+    tokio::task::spawn_blocking(move || {
+        let done = work();
+        drop(lease);
+        done
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 #[cfg(test)]
@@ -3521,6 +3637,193 @@ mod tests {
         );
         assert!(!building_path(&env, &key).exists());
         assert!(starts.try_read().is_ok(), "the hold went with the heal");
+    }
+
+    /// C133(1), (5): a build in place fails and its first heal is cut off
+    /// (the call is dropped, as by a cancel, a time limit, a deletion or a
+    /// stop of the backend, while the runner's discard waits). The hold
+    /// was stored before the heal was awaited: the key stays held, with
+    /// why, and starts stay refused, until a later heal puts the earlier
+    /// environment back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_first_heal_cut_off_after_a_failed_build_in_place_leaves_the_key_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let builder =
+            EnvBuilder::with_platform(layout.clone(), BuildSettings::default(), platform());
+        let key = "a".repeat(63) + "1";
+        let env = built_for_another_platform(&layout, &key);
+        let aside = replaced_path(&env, &key);
+        let starts = Arc::new(tokio::sync::RwLock::new(()));
+        let held = Arc::new(crate::backend::HeldKey::default());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut spec = in_place_spec(dir.path());
+        spec.key = key.clone();
+        let build = spec.build_id;
+        spec.before_replacing = spec.before_replacing.map(|check| {
+            check.holding(crate::backend::EnvironmentHold::kept_by(
+                Arc::clone(&starts).try_write_owned().unwrap(),
+                Arc::clone(&held),
+                Some("local".into()),
+            ))
+        });
+        let unit = Unit {
+            layout: layout.clone(),
+            ends: Ends::Failing,
+            plants: false,
+            discarded: Arc::new(Mutex::new(Vec::new())),
+            waits: Some((build, Arc::clone(&gate))),
+            failing: None,
+        };
+        let cut = tokio::time::timeout(
+            Duration::from_millis(300),
+            builder.prepare(spec, LogSink::discard(), &unit),
+        )
+        .await;
+        assert!(cut.is_err(), "the heal waited for the discard");
+        assert!(aside.exists(), "the earlier one is not back");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(starts.try_read().is_err(), "starts are still held");
+        let failure = held.failure().expect("the key is held, with why");
+        assert_eq!(failure.backend.as_deref(), Some("local"));
+        assert!(failure.error.message.contains("cut off"), "{failure:?}");
+
+        // A later heal of the key puts it back; the set of backends then
+        // lets the hold go.
+        gate.notify_one();
+        builder.heal(&key, &unit).await.unwrap();
+        assert!(!aside.exists());
+        assert_eq!(
+            std::fs::read_to_string(env.join("lib/earlier")).unwrap(),
+            "earlier"
+        );
+        assert!(held.failure().is_some(), "let go only by the set");
+        held.release();
+        assert!(starts.try_read().is_ok());
+    }
+
+    /// C133(1): a build in place cancelled during its build keeps the key
+    /// held in its `HeldKey` from the moment it is dropped, before the task
+    /// that puts it right runs, and the hold goes once that task has put
+    /// the earlier environment back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_build_in_place_is_held_before_its_heal_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let builder =
+            EnvBuilder::with_platform(layout.clone(), BuildSettings::default(), platform());
+        let key = "a".repeat(63) + "2";
+        let env = built_for_another_platform(&layout, &key);
+        let aside = replaced_path(&env, &key);
+        let starts = Arc::new(tokio::sync::RwLock::new(()));
+        let held = Arc::new(crate::backend::HeldKey::default());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut spec = in_place_spec(dir.path());
+        spec.key = key.clone();
+        let build = spec.build_id;
+        spec.before_replacing = spec.before_replacing.map(|check| {
+            check.holding(crate::backend::EnvironmentHold::kept_by(
+                Arc::clone(&starts).try_write_owned().unwrap(),
+                Arc::clone(&held),
+                Some("local".into()),
+            ))
+        });
+        let unit = Unit {
+            layout: layout.clone(),
+            ends: Ends::Never,
+            plants: false,
+            discarded: Arc::new(Mutex::new(Vec::new())),
+            waits: Some((build, Arc::clone(&gate))),
+            failing: None,
+        };
+        let cut = tokio::time::timeout(
+            Duration::from_millis(200),
+            builder.prepare(spec, LogSink::discard(), &unit),
+        )
+        .await;
+        assert!(cut.is_err());
+        assert!(held.failure().is_some(), "held as soon as it is dropped");
+        assert!(starts.try_read().is_err());
+
+        gate.notify_one();
+        until(|| !aside.exists() && held.failure().is_none()).await;
+        assert!(held.failure().is_none(), "the heal succeeded");
+        assert!(starts.try_read().is_ok());
+        assert_eq!(builder.platform_changed(&key), Some(true));
+    }
+
+    /// A tree of `files` files under `dir/big`, large enough that its
+    /// removal takes a while.
+    fn large_tree(dir: &Path, files: usize) {
+        for n in 0..files {
+            let sub = dir.join("big").join(format!("{}", n / 1000));
+            if n % 1000 == 0 {
+                std::fs::create_dir_all(&sub).unwrap();
+            }
+            std::fs::write(sub.join(format!("{n}")), "").unwrap();
+        }
+    }
+
+    /// C133(2), (5): every blocking removal of a key's tree keeps the key's
+    /// lock until it has ended, also when its caller is dropped: a build of
+    /// the same key waits for it. The removal of a key, and the removal of
+    /// an unfinished tree inside a heal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_whose_caller_is_dropped_keeps_the_lock_to_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let builder = Arc::new(EnvBuilder::with_platform(
+            layout.clone(),
+            BuildSettings::default(),
+            platform(),
+        ));
+
+        // The removal of a key: dropped once the tree was moved aside.
+        let key = "a".repeat(63) + "3";
+        let env = built_here(&layout, &key);
+        in_sealed(&env, || {
+            large_tree(&env, 40_000);
+            Ok(())
+        });
+        let doomed = removing_path(&env, &key);
+        let removal = {
+            let (builder, key) = (Arc::clone(&builder), key.clone());
+            tokio::spawn(async move { builder.remove(&key, None, &LocalRunner).await })
+        };
+        until(|| doomed.exists()).await;
+        removal.abort();
+        let _ = removal.await;
+        assert!(doomed.exists(), "the removal still runs");
+        assert!(
+            builder.key_lock(&key).try_lock().is_err(),
+            "the lock is kept while it runs"
+        );
+        let waited = builder.key_lock(&key);
+        let _build = waited.lock().await;
+        assert!(!doomed.exists(), "the build came after the removal");
+        drop(_build);
+
+        // The removal of an unfinished tree in a heal.
+        let key = "a".repeat(63) + "4";
+        let env = layout.environment(&key);
+        large_tree(&env, 40_000);
+        write_note(&building_path(&env, &key), BuildId::new()).unwrap();
+        let heal = {
+            let (builder, key) = (Arc::clone(&builder), key.clone());
+            tokio::spawn(async move { builder.heal(&key, &LocalRunner).await })
+        };
+        let big = env.join("big");
+        until(|| std::fs::read_dir(&big).map_or(true, |dirs| dirs.count() < 40)).await;
+        heal.abort();
+        let _ = heal.await;
+        assert!(env.exists(), "the removal still runs");
+        assert!(
+            builder.key_lock(&key).try_lock().is_err(),
+            "the lock is kept while it runs"
+        );
+        let waited = builder.key_lock(&key);
+        let _build = waited.lock().await;
+        assert!(!env.exists(), "the build came after the removal");
     }
 
     /// What a build in place left when the Hub stopped, under a key that
