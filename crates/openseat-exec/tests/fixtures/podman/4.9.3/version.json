@@ -15,7 +15,7 @@
       "Content-Type": "application/json",
       "Libpod-Api-Version": "4.9.3",
       "Server": "Libpod/4.9.3 (linux)",
-      "X-Reference-Id": "0xc000292040"
+      "X-Reference-Id": "0xc000418080"
     },
     "body": {
       "Platform": {
@@ -32,7 +32,7 @@
             "Experimental": "false",
             "GitCommit": "",
             "GoVersion": "go1.22.2",
-            "KernelVersion": "7.0.0-1020-azure",
+            "KernelVersion": "recorded-kernel",
             "MinAPIVersion": "4.0.0",
             "Os": "linux"
           }
@@ -59,7 +59,7 @@
       "GoVersion": "go1.22.2",
       "Os": "linux",
       "Arch": "amd64",
-      "KernelVersion": "7.0.0-1020-azure",
+      "KernelVersion": "recorded-kernel",
       "BuildTime": "1970-01-01T00:00:00Z"
     }
   }

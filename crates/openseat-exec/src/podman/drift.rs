@@ -12,13 +12,36 @@
 //! why nothing can; a test walks the body and fails on a field in neither.
 //!
 //! Piece 4.3-F calls it with the container's `inspect` answer, the
-//! runtime's `info` answer, the plan and the runtime service's own limits
-//! ([`ServiceLimits`]), after the create and before the start, and refuses
-//! to start a container for which it reports anything (and deletes it).
-//! Every maintenance container is compared so too, by
+//! runtime's `info` answer, the plan, the runtime service's own limits
+//! ([`ServiceLimits`]) and whether the host has the set-up, after the
+//! create and the `init` and before the start, and refuses to start a
+//! container for which it reports anything (and deletes it). Every
+//! maintenance container is compared so too, by
 //! [`crate::podman::maint::Maint::run`] (C120(1)); its roots' masks are in
-//! `HostConfig.Tmpfs` beside `/tmp` ([`MASK_OPTIONS`] says what is assumed
-//! of them until a maintenance container's answer is recorded).
+//! `HostConfig.Tmpfs` beside `/tmp` ([`MASK_OPTIONS`]).
+//!
+//! # Compared once initialised (C123(1))
+//!
+//! The recording of Podman 4.9.3 (`inspect-created.json`,
+//! `inspect-initialized.json`, `inspect.json`, and the same for a
+//! maintenance container) shows that a container only created is not yet
+//! what will run: `init` adds Podman's two annotations ([`ANNOTATIONS`])
+//! and the variables `HOME` and `HOSTNAME`; from `initialized` to running
+//! only the state changes. So the kind creates, initialises (`init`),
+//! inspects, compares, and only then starts. An answer in another state
+//! than [`COMPARED_STATES`] (a container only created) is never taken as
+//! compared: [`differences`] reports its state alone.
+//!
+//! The set-up's `containers.conf` gives every container the annotation
+//! [`CONF_CANARY_KEY`] from its create on. The kind is told whether the
+//! host has the set-up (`setup`: 4.3-F knows it from the set-up's record,
+//! [`openseat_types::podman::SETUP_FILE`], at the kind's start); then the
+//! canary is required beside Podman's two, and otherwise it is a
+//! difference like any other annotation.
+//!
+//! A mount that `mounts.conf` or an OCI hook adds is not in any inspect
+//! answer, in any state (recorded: `inspect-default-mount-*.json`).
+//! [`UNSEEN`] says what covers that.
 //!
 //! # What an inspect answer cannot show
 //!
@@ -57,20 +80,51 @@ use std::fmt;
 
 use serde_json::{Value, json};
 
+use openseat_types::podman::{CONF_CANARY_KEY, CONF_CANARY_VALUE};
+
 use crate::podman::api::{ContainerInspect, Info};
 use crate::podman::spec::{
     self, CPU_PERIOD, ContainerPlan, DNS_ADDRESS, LABEL_PREFIX, MAINT_CAPABILITIES, Net,
     OCI_RUNTIME, OOM_SCORE_ADJ, ROLE_LABEL, ROOT_MASK_BYTES, ROOTS, Role, SHIM_PATH, SHM_BYTES,
 };
 
-/// The annotations of a container of the Hub's that was started, exactly:
-/// Podman's own two (the stop signal is the body's, 15). A container that
-/// was only created has none yet. Any other comes from `containers.conf`
-/// or a later Podman, and is reported. Podman 4.9 never copies an image's
-/// annotations.
+/// Podman's own annotations of a container of the Hub's once initialised
+/// (recorded: `init` adds them; a container only created has none): the
+/// stop signal is the body's, 15. With the set-up's `containers.conf`, its
+/// canary ([`CONF_CANARY_KEY`]) is there too, from the create on. Any other
+/// comes from another `containers.conf` or a later Podman, and is
+/// reported. Podman 4.9 never copies an image's annotations.
 pub const ANNOTATIONS: [(&str, &str); 2] = [
     ("io.container.manager", "libpod"),
     ("org.opencontainers.image.stopSignal", "15"),
+];
+
+/// The states in which an answer is compared: initialised, and the states
+/// after a start (recorded: nothing but the state changes from
+/// `initialized` on). Any other state, `created` above all, is reported as
+/// a difference of its own: what will run is not complete before `init`.
+pub const COMPARED_STATES: [&str; 3] = ["initialized", "running", "exited"];
+
+/// What adds to a container without showing in any inspect answer, in any
+/// state, with what covers it instead (C123(1)): not fields of the body,
+/// so not in [`NOT_COMPARED`].
+pub const UNSEEN: &[(&str, &str)] = &[
+    (
+        "a default mount (`mounts.conf`)",
+        "recorded: a mount `mounts.conf` adds works in the container and is in no inspect \
+         answer, at `created`, `initialized` or `running` (`inspect-default-mount-*.json`). \
+         Covered by the set-up, which starts the service with `--default-mounts-file` naming \
+         its own empty file (C115(4); the step-0b run shows neither the system's nor the \
+         runtime user's `mounts.conf` is then read), by the service's command line as the \
+         kind's start reads it, and by a probe container's own mount table at the \
+         establishment (4.3-F)",
+    ),
+    (
+        "a mount an OCI hook adds",
+        "a hook runs in the OCI runtime, after Podman wrote what it reports. Covered by the \
+         set-up's `containers.conf`, which names the hooks directories (none), and by a probe \
+         container's own mount table at the establishment (4.3-F)",
+    ),
 ];
 
 /// The SELinux type of a container's processes where SELinux is enforced:
@@ -102,9 +156,25 @@ pub const OMITS_EMPTY: &[&str] = &["4.9."];
 /// none of `rw`, `exec`, `suid`, `dev` or `tmpcopyup`.
 pub const MASK_OPTIONS: [&str; 4] = ["ro", "nosuid", "nodev", "noexec"];
 
-/// The variables Podman 4.9 adds to the body's `PATH` and `LANG`; their
-/// values are its own (the user's home or `/`, the container's host name).
+/// The variables Podman 4.9 adds to the body's `PATH` and `LANG` at
+/// `init`: the user's home ([`home_of`]) and the container's host name,
+/// its short id (recorded).
 pub const ADDED_ENV: [&str; 2] = ["HOME", "HOSTNAME"];
+
+/// The length of the short id Podman gives a container as its host name.
+pub const SHORT_ID: usize = 12;
+
+/// `HOME` as Podman 4.9 gives it for the plan's user, as recorded: `/root`
+/// for the id 0 (the maintenance image's own user database names it); the
+/// working directory for a user the image does not know, which every
+/// other role's is.
+pub fn home_of(plan: &ContainerPlan) -> String {
+    if plan.user.0 == 0 {
+        "/root".to_owned()
+    } else {
+        plan.work_dir.to_string_lossy().into_owned()
+    }
+}
 
 /// Every field of the create body that [`differences`] compares, as a path
 /// of keys in the body (`.` between keys), with what each reports when it
@@ -359,7 +429,13 @@ fn caps(value: &Option<Value>) -> Option<BTreeSet<String>> {
 ///     `unconfined` where it is;
 /// *   the process label: none where SELinux is not enabled, of the type
 ///     [`SELINUX_TYPE`] where it is;
-/// *   the annotations: exactly [`ANNOTATIONS`] once started, none before;
+/// *   the state: one of [`COMPARED_STATES`]; in any other, nothing else is
+///     compared and the state is the one difference;
+/// *   the annotations: exactly [`ANNOTATIONS`], and the set-up's canary
+///     ([`CONF_CANARY_KEY`]) when `setup` says the host has the set-up;
+/// *   the environment: the plan's `PATH` and `LANG`, `HOME` as Podman
+///     gives it for the plan's user ([`home_of`]) and `HOSTNAME` the short
+///     id, and nothing else;
 /// *   the time zone: none; no sysctl.
 ///
 /// What the answer or `info` does not say is a difference, never taken
@@ -371,7 +447,18 @@ pub fn differences(
     info: &Info,
     plan: &ContainerPlan,
     service: &ServiceLimits,
+    setup: bool,
 ) -> Vec<Difference> {
+    let status = container.state.status.as_deref();
+    if !status.is_some_and(|s| COMPARED_STATES.contains(&s)) {
+        return vec![Difference {
+            what: "the state",
+            wanted: "`initialized` (after `init`) or later: a container only created is not \
+                     yet what will run, and is never taken as compared"
+                .into(),
+            found: found(&container.state.status),
+        }];
+    }
     let mut out = Vec::new();
     let mut differ = |what: &'static str, wanted: String, found: String| {
         out.push(Difference {
@@ -441,27 +528,17 @@ pub fn differences(
         ),
     }
 
-    let wanted: BTreeMap<String, String> = ANNOTATIONS
+    let mut wanted: BTreeMap<String, String> = ANNOTATIONS
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
         .collect();
-    // Podman adds its own two when it first starts a container: one that
-    // was only created, which is when the kind compares, has none
-    // (recorded: `inspect-maint.json`).
-    let created = container.state.status.as_deref() == Some("created");
-    let annotations_right = if created {
-        config.annotations.as_ref().is_none_or(BTreeMap::is_empty)
-    } else {
-        config.annotations.as_ref() == Some(&wanted)
-    };
-    if !annotations_right {
+    if setup {
+        wanted.insert(CONF_CANARY_KEY.to_owned(), CONF_CANARY_VALUE.to_owned());
+    }
+    if config.annotations.as_ref() != Some(&wanted) {
         differ(
             "the annotations",
-            if created {
-                "none before the first start".to_owned()
-            } else {
-                shown(&wanted)
-            },
+            shown(&wanted),
             found(&config.annotations),
         );
     }
@@ -502,12 +579,14 @@ pub fn differences(
             format!("{} and {}", found(&config.cmd), found(&container.args)),
         );
     }
-    if !env_right(&config.env, plan) {
+    if !env_right(&config.env, plan, &container.id) {
         differ(
             "the environment",
             format!(
-                "`PATH` and `LANG` of the plan, and only {} added",
-                ADDED_ENV.join(" and ")
+                "`PATH` and `LANG` of the plan, and only {} added (`HOME` {}, `HOSTNAME` the \
+                 short id)",
+                ADDED_ENV.join(" and "),
+                home_of(plan)
             ),
             // Values are not shown: only the names.
             match &config.env {
@@ -868,9 +947,9 @@ fn tmpfs_right(tmpfs: Option<&BTreeMap<String, String>>, plan: &ContainerPlan) -
         })
 }
 
-/// `PATH` and `LANG` exactly the plan's, and no other name than
-/// [`ADDED_ENV`]; each name once.
-fn env_right(env: &Option<Vec<String>>, plan: &ContainerPlan) -> bool {
+/// `PATH` and `LANG` exactly the plan's, `HOME` [`home_of`] and
+/// `HOSTNAME` the short id of `id`, and no other name; each name once.
+fn env_right(env: &Option<Vec<String>>, plan: &ContainerPlan, id: &str) -> bool {
     let Some(env) = env else {
         return false;
     };
@@ -884,8 +963,13 @@ fn env_right(env: &Option<Vec<String>>, plan: &ContainerPlan) -> bool {
         }
     }
     let lang = plan.image_env.lang.as_deref();
+    let home = home_of(plan);
+    let short = id.get(..SHORT_ID);
     seen.get("PATH") == Some(&plan.image_env.path.as_str())
         && seen.get("LANG").copied() == lang
+        && seen.get("HOME") == Some(&home.as_str())
+        && short.is_some()
+        && seen.get("HOSTNAME").copied() == short
         && seen
             .keys()
             .all(|k| *k == "PATH" || *k == "LANG" || ADDED_ENV.contains(k))

@@ -1360,3 +1360,59 @@ fn a_tree_with_more_hard_linked_files_than_the_bound_is_refused() {
         assert_eq!(owner, (giver.uid, giver.gid), "{}", path.display());
     }
 }
+
+/// [C122(6); review N5] A removal's bound counts passes per directory, the
+/// directories it enters and its time, for that removal alone: a tree of
+/// many directories, each with few names, is removed within a bound of
+/// few passes; the count of directories, when it is reached, gives up with
+/// `TimedOut`, and what is left can be removed later.
+#[test]
+fn a_removal_bound_counts_passes_per_directory_and_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    for n in 0..600 {
+        std::fs::create_dir_all(tree.join(format!("d{n}/e"))).unwrap();
+        std::fs::write(tree.join(format!("d{n}/e/f")), b"x").unwrap();
+    }
+    let parent = || {
+        rustix::fs::open(
+            dir.path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap()
+    };
+    // 1201 directories: the tree, 600 `d`, 600 `e`. Two passes over each
+    // are enough; a global count of 1,024 passes was not (review N5).
+    let short = walk::remove_within(
+        parent().as_fd(),
+        OsStr::new("tree"),
+        walk::Bound::within(4, 1200, Duration::from_secs(60)),
+    )
+    .unwrap_err();
+    assert_eq!(short.kind(), std::io::ErrorKind::TimedOut, "{short}");
+    assert!(short.to_string().contains("(directories)"), "{short}");
+    assert!(tree.exists(), "given up, not removed");
+    walk::remove_within(
+        parent().as_fd(),
+        OsStr::new("tree"),
+        walk::Bound::within(4, 1201, Duration::from_secs(60)),
+    )
+    .unwrap();
+    assert!(!tree.exists());
+    // Time, for the removal alone.
+    std::fs::create_dir_all(tree.join("a")).unwrap();
+    let late = walk::empty_dir_within(
+        rustix::fs::open(
+            &tree,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap()
+        .as_fd(),
+        walk::Bound::within(4, 100, Duration::ZERO),
+    )
+    .unwrap_err();
+    assert_eq!(late.kind(), std::io::ErrorKind::TimedOut, "{late}");
+    assert!(late.to_string().contains("(time)"), "{late}");
+}

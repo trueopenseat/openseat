@@ -284,9 +284,10 @@ under `data`, a space's data directory, a run's directory, a bundle
 unpacked from the Hub's archive, an environment made read-only, a
 runtime directory emptied (`shim maint clear`, which removes every entry
 and leaves the directory), and a tree removed. A directory is made only
-after `shim maint check-dir` (read-only) found it absent or not as asked;
-`mkdir` then fails on one with another owner or mode. Each container is
-inspected and compared before it starts. Each runs `shim maint` as
+after `shim maint check-dir` (read-only) found it absent (status 3) or not
+as asked (status 1); `mkdir` then fails on one with another owner or mode.
+A space's trees are removed only when `check-dir` finds them the space's.
+Each container is initialised, inspected and compared before it starts. Each runs `shim maint` as
 its only process, as the runtime user (id 0 of its mapping) with the
 four capabilities `CHOWN`, `DAC_OVERRIDE`, `FOWNER` and `FSETID`, no
 network, and one tree mounted, with at most one of the Hub's operation

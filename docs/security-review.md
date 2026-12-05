@@ -731,11 +731,17 @@ The check is therefore only as strong as the directories it admits.
     self-test get them with piece 4.3-F. Since the review of 4.3-M
     (C120(1)) each maintenance container is inspected before it starts
     and compared by `drift`, masks included; a difference deletes it
-    unstarted. How Podman 4.9.3 reports a mask is assumed
-    (`drift::MASK_OPTIONS`) until `record-podman-fixtures.sh` has
-    recorded `inspect-maint.json`. A link the image holds at a parent of
-    a root (`/var`, `/var/lib`, `/run`) is not covered. Research section
-    F8 (F8-15) tries the masks on a real Podman; it has not run yet.
+    unstarted. Since its second review (C123(1)) the comparison happens
+    after `init`: the recording of Podman 4.9.3 shows that `init` adds
+    Podman's two annotations and `HOME` and `HOSTNAME`, and that nothing
+    but the state changes after it, so a container only created is never
+    taken as compared. The recorded maintenance answers
+    (`inspect-maint-*.json`) show the masks as `drift` expects them. A
+    mount that `mounts.conf` or a hook adds is in no inspect answer, in
+    any state (recorded); the set-up's empty mounts file and 4.3-F's
+    checks cover it (`drift::UNSEEN`). A link the image holds at a parent
+    of a root (`/var`, `/var/lib`, `/run`) is not covered. Research
+    section F8 (F8-15) tries the masks on a real Podman.
 
 ## The `podman` kind's transfer directory (stage 4, pieces 4.3-E and 4.3-M, 2026-12-05)
 
@@ -782,13 +788,22 @@ What piece 4.3-M built (`crates/openseat-exec/src/podman/transfer.rs`):
     held descriptor, after its operation and, for what a stopped Hub
     left, at the next start. Since the review (C120(3)) the Hub first
     gives it mode 0700 through its descriptor, so the runtime user can no
-    longer add to it by name, then removes it within bounded passes and
-    time (`walk::remove_within`): a writer that holds a descriptor of it
-    can still add, and the Hub then gives up, keeps it, counts it and
-    says so (`MaintError::OpDirKept`); housekeeping tries again.
-    `Transfer::clean` reads in batches within a time limit and counts any
-    other entry without keeping its name. Dropping an `OpDir` does
-    constant work only.
+    longer add a name to it, even through a descriptor it holds, then
+    removes it within bounds (`walk::remove_within`): since the second
+    review (C122(6)) a number of passes over each directory, a number of
+    directories and a time, all per operation directory. The runtime user
+    can still add inside a subdirectory it made there during the
+    operation (its own, perhaps 0700), which the Hub cannot empty. Then
+    the Hub gives up, keeps the directory, counts it and says so
+    (`MaintError::OpDirKept`). The housekeeping (and the next start)
+    cleans `transfer` again and hands each directory the Hub still cannot
+    empty to a maintenance container: the Hub opens it to the runtime's
+    group again (0770), and a `shim maint clear` with only that directory
+    mounted, bounded like every operation, empties it; the Hub then
+    removes it. `Transfer::clean` reads in batches within a time limit and
+    counts any other entry without keeping its name. Dropping an `OpDir`
+    does constant work only; a directory it keeps is counted and named
+    for the housekeeping's report (C122(5)).
 *   `to_hub` unpacks only into an empty directory; after a refusal it
     opens what it unpacked to the Hub's user and empties it, and says so
     when it cannot.

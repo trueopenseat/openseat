@@ -23,6 +23,7 @@ use openseat_exec::podman::spec::{
     self, ContainerPlan, DATA_ROOT, DNS_ADDRESS, FIELDS, ImageEnv, Limits, MAINT_CAPABILITIES,
     Mount, Net, PASTA_OPTIONS, RUN_ROOT, Role, SECCOMP_PATH, SHIM_PATH,
 };
+use openseat_types::podman::{CONF_CANARY_KEY, CONF_CANARY_VALUE};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
@@ -46,10 +47,11 @@ fn fixture(name: &str) -> Value {
     read_json(&fixture_dir().join(format!("{name}.json")))
 }
 
-/// The answers of the fifteen calls, the answer to a create naming an
-/// absent image, and the create and inspect of a container with an allowed
-/// network.
-const ANSWERS: [&str; 18] = [
+/// The answers of the sixteen calls, the answer to a create naming an
+/// absent image, the create and inspect of a container with an allowed
+/// network, and the inspect of an instance before its start (created,
+/// initialised).
+const ANSWERS: [&str; 21] = [
     "ping",
     "info",
     "version",
@@ -58,6 +60,9 @@ const ANSWERS: [&str; 18] = [
     "tag",
     "untag",
     "create",
+    "init",
+    "inspect-created",
+    "inspect-initialized",
     "start",
     "stop",
     "kill",
@@ -72,9 +77,14 @@ const ANSWERS: [&str; 18] = [
 
 /// The fixtures that were recorded from a real Podman 4.9.3 by
 /// `tests/research/record-podman-fixtures.sh`, on x86_64, all in one run
-/// with the body of 4.3-C's second review (`oom_score_adj`, `r_limits`);
-/// the last two are a maintenance container's create and inspect, made
-/// from `maint-body.json`. The manifest says the same, file by file.
+/// (the fourth research run; both architectures alike): the calls, an
+/// instance's inspect created, initialised and started (`inspect`); a
+/// maintenance container's create and inspect, made from
+/// `maint-body.json`, created (`inspect-maint`), initialised and after its
+/// run (`-started`), the same under the set-up's `containers.conf`
+/// (`-conf-`), and an instance's under a `mounts.conf` that adds a default
+/// mount (`inspect-default-mount-`). The manifest says the same, file by
+/// file.
 const RECORDED: &[&str] = &[
     "ping",
     "info",
@@ -96,6 +106,17 @@ const RECORDED: &[&str] = &[
     "inspect-network",
     "create-maint",
     "inspect-maint",
+    "init",
+    "inspect-created",
+    "inspect-initialized",
+    "inspect-maint-initialized",
+    "inspect-maint-started",
+    "inspect-maint-conf-created",
+    "inspect-maint-conf-initialized",
+    "inspect-maint-conf-started",
+    "inspect-default-mount-created",
+    "inspect-default-mount-initialized",
+    "inspect-default-mount-started",
 ];
 
 fn is_recorded(name: &str) -> bool {
@@ -112,6 +133,7 @@ fn call_named(name: &str) -> Call {
         "tag" => Call::Tag,
         "untag" => Call::Untag,
         "create" => Call::Create,
+        "init" => Call::Init,
         "start" => Call::Start,
         "stop" => Call::Stop,
         "kill" => Call::Kill,
@@ -622,6 +644,10 @@ async fn invoke(client: &Client, call: Call, args: &Value) -> Result<Outcome, Ap
             }
             Outcome::Created(client.create(&plan).await?)
         }
+        Call::Init => {
+            client.init(arg(args, "id")).await?;
+            Outcome::Done
+        }
         Call::Start => {
             client.start(arg(args, "id")).await?;
             Outcome::Done
@@ -1020,7 +1046,7 @@ async fn the_client_has_exactly_the_paths_of_calls() {
     // No two entries are the same.
     let distinct: BTreeSet<(String, &str)> =
         CALLS.iter().map(|(m, p)| (m.to_string(), *p)).collect();
-    assert_eq!(distinct.len(), 15);
+    assert_eq!(distinct.len(), 16);
 }
 
 /// What bounds the client to `CALLS` is its structure: the functions that
@@ -1106,6 +1132,7 @@ async fn a_hostile_argument_stays_one_segment_of_its_own_call() {
     let client = fake.client(TIMEOUT);
     let mut expected: Vec<(Call, String)> = Vec::new();
     for id in HOSTILE_IDS {
+        let _ = client.init(id).await;
         let _ = client.start(id).await;
         let _ = client.stop(id, Duration::from_secs(1)).await;
         let _ = client.kill(id, 15).await;
@@ -1116,6 +1143,7 @@ async fn a_hostile_argument_stays_one_segment_of_its_own_call() {
         let _ = client.tag(id, id, id).await;
         let _ = client.untag(id, "localhost/openseat/keep", id).await;
         for call in [
+            Call::Init,
             Call::Start,
             Call::Stop,
             Call::Kill,
@@ -3346,20 +3374,23 @@ fn recorded_body(name: &str) -> Value {
     fixture(name)["response"]["body"].clone()
 }
 
-/// The plan each recorded container was made from.
+/// The plan each recorded instance was made from: the instance's body
+/// (`inspect`, `inspect-created`, `inspect-initialized`, and under the
+/// name the recorder gave it, `inspect-default-mount-*`), or with an
+/// allowed network (`inspect-network`).
 fn plan_of(name: &str) -> ContainerPlan {
-    let create = if name == "inspect" {
-        "create"
-    } else {
-        "create-network"
-    };
+    let network = name == "inspect-network";
+    let create = if network { "create-network" } else { "create" };
     let image = fixture(create)["args"]["image"]
         .as_str()
         .unwrap()
         .to_owned();
     let mut plan = instance_plan(&image);
-    if name == "inspect-network" {
+    if network {
         plan.network = Net::Pasta;
+    }
+    if name.starts_with("inspect-default-mount-") {
+        plan.name = recorded_body(name)["Name"].as_str().unwrap().to_owned();
     }
     plan
 }
@@ -3395,7 +3426,7 @@ fn service_of(name: &str) -> drift::ServiceLimits {
 
 fn differs(body: &Value, info: &Info, plan: &ContainerPlan, name: &str) -> Vec<&'static str> {
     let container: ContainerInspect = serde_json::from_value(body.clone()).unwrap();
-    drift::differences(&container, info, plan, &service_of(name))
+    drift::differences(&container, info, plan, &service_of(name), false)
         .iter()
         .map(|d| d.what)
         .collect()
@@ -3410,13 +3441,13 @@ fn the_recorded_containers_do_not_differ_from_their_plans() {
     let info = recorded_info();
     assert_eq!(info.host.security.apparmor_enabled, Some(false));
     assert_eq!(info.host.security.selinux_enabled, Some(false));
-    for name in ["inspect", "inspect-network"] {
+    for name in ["inspect-initialized", "inspect", "inspect-network"] {
         assert!(
             is_recorded(name) && is_recorded("info"),
             "{name}: only a recorded answer can show that nothing differs"
         );
         let container: ContainerInspect = serde_json::from_value(recorded_body(name)).unwrap();
-        let found = drift::differences(&container, &info, &plan_of(name), &service_of(name));
+        let found = drift::differences(&container, &info, &plan_of(name), &service_of(name), false);
         assert_eq!(found, [], "{name}");
     }
 }
@@ -3984,7 +4015,7 @@ fn the_limits_are_the_services_not_merely_equal() {
             processes: u64::MAX,
         },
     ] {
-        let found = drift::differences(&container, &info, &plan, &other);
+        let found = drift::differences(&container, &info, &plan, &other, false);
         let what: Vec<&str> = found.iter().map(|d| d.what).collect();
         assert_eq!(
             what,
@@ -4003,7 +4034,10 @@ fn the_limits_are_the_services_not_merely_equal() {
         open_files: u64::MAX,
         processes: u64::MAX,
     };
-    assert_eq!(drift::differences(&container, &info, &plan, &none), []);
+    assert_eq!(
+        drift::differences(&container, &info, &plan, &none, false),
+        []
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -4058,29 +4092,38 @@ fn maint_plan(image: &str) -> ContainerPlan {
     }
 }
 
-/// The inspect answer of the maintenance container and its plan: the
-/// recording (`inspect-maint.json`) once there is one, else the answer
-/// assumed from the instance's recording ([`assumed_inspect`]: the roots'
-/// masks in `HostConfig.Tmpfs` like `/tmp`, without `tmpcopyup`, and not
-/// in `Mounts`). **Until the recording exists, what this file shows of
-/// the masks rests on that assumption.**
+/// The recorded inspect answer of the maintenance container in the state
+/// the kind compares it in, initialised (`inspect-maint-initialized.json`),
+/// and its plan.
 fn maint_answer() -> (Value, ContainerPlan) {
-    if is_recorded("inspect-maint") {
-        let image = fixture("create-maint")["args"]["image"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        return (recorded_body("inspect-maint"), maint_plan(&image));
-    }
-    let plan = maint_plan(IMAGE);
-    let answer =
-        assumed_inspect::assumed_inspect(&recorded_body("inspect"), &body(&plan), &"c".repeat(64));
-    (answer, plan)
+    maint_answer_of("inspect-maint-initialized")
+}
+
+/// A recorded inspect answer of the maintenance container of
+/// `maint-body.json` (`inspect-maint` created, `-initialized`, `-started`,
+/// and the same under the set-up's `containers.conf`, `-conf-`), and its
+/// plan.
+fn maint_answer_of(name: &str) -> (Value, ContainerPlan) {
+    assert!(is_recorded(name), "{name}");
+    let image = fixture("create-maint")["args"]["image"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (recorded_body(name), maint_plan(&image))
 }
 
 fn maint_differs(answer: &Value, info: &Info, plan: &ContainerPlan) -> Vec<&'static str> {
+    maint_differs_with(answer, info, plan, false)
+}
+
+fn maint_differs_with(
+    answer: &Value,
+    info: &Info,
+    plan: &ContainerPlan,
+    setup: bool,
+) -> Vec<&'static str> {
     let container: ContainerInspect = serde_json::from_value(answer.clone()).unwrap();
-    drift::differences(&container, info, plan, &service_of("inspect"))
+    drift::differences(&container, info, plan, &service_of("inspect"), setup)
         .iter()
         .map(|d| d.what)
         .collect()
@@ -4109,45 +4152,195 @@ fn the_assumed_answer_of_the_instance_is_the_recorded_one() {
     assert_eq!(assumed, recorded);
 }
 
-/// Podman adds its own annotations at the first start: a container that
-/// was only created has none, and one that was started has exactly the
-/// two. Each state with the other's annotations differs.
+/// [C123(1)] The comparison happens once a container is initialised: the
+/// recording shows that `init` adds Podman's two annotations and `HOME` and
+/// `HOSTNAME`, and that nothing but the state changes after. So each
+/// recorded answer in a compared state does not differ, and one only
+/// created is never taken as compared: its state is its one difference.
+/// Mutation caught: `drift` comparing a created answer (it then passes
+/// with no annotations, or reports the annotations and the environment
+/// instead of the state).
 #[test]
-fn the_annotations_are_none_before_the_first_start_and_two_after() {
-    if !is_recorded("inspect-maint") {
-        return;
-    }
-    let (created, plan) = maint_answer();
-    assert_eq!(created["State"]["Status"], "created");
-    assert!(created["Config"]["Annotations"].is_null());
+fn a_container_is_compared_once_initialised_never_only_created() {
     let info = recorded_info();
-    let own = json!({
-        "io.container.manager": "libpod",
-        "org.opencontainers.image.stopSignal": "15",
-    });
-
-    let mut early = created.clone();
-    early["Config"]["Annotations"] = own.clone();
-    assert_eq!(maint_differs(&early, &info, &plan), ["the annotations"]);
-
-    let mut started = created.clone();
-    started["State"]["Status"] = json!("running");
-    assert_eq!(maint_differs(&started, &info, &plan), ["the annotations"]);
-    started["Config"]["Annotations"] = own;
-    assert_eq!(maint_differs(&started, &info, &plan), Vec::<&str>::new());
+    let none = Vec::<&str>::new();
+    // The instance.
+    for (name, wanted) in [
+        ("inspect-created", vec!["the state"]),
+        ("inspect-initialized", none.clone()),
+        ("inspect", none.clone()),
+    ] {
+        let body = recorded_body(name);
+        assert_eq!(
+            differs(&body, &info, &plan_of(name), name),
+            wanted,
+            "{name}"
+        );
+    }
+    // The maintenance container: created, initialised, and after its run.
+    for (name, state, wanted) in [
+        ("inspect-maint", "created", vec!["the state"]),
+        ("inspect-maint-initialized", "initialized", none.clone()),
+        ("inspect-maint-started", "exited", none.clone()),
+    ] {
+        let (answer, plan) = maint_answer_of(name);
+        assert_eq!(answer["State"]["Status"], state, "{name}");
+        assert_eq!(maint_differs(&answer, &info, &plan), wanted, "{name}");
+    }
+    // What `init` adds, as recorded: Podman's two annotations, `HOME`,
+    // and the short id as `HOSTNAME`.
+    let (created, _) = maint_answer_of("inspect-maint");
+    let (initialised, plan) = maint_answer_of("inspect-maint-initialized");
+    assert!(created["Config"]["Annotations"].is_null());
+    assert_eq!(
+        initialised["Config"]["Annotations"],
+        json!(BTreeMap::from(drift::ANNOTATIONS))
+    );
+    let env: Vec<&str> = initialised["Config"]["Env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap())
+        .collect();
+    let id = initialised["Id"].as_str().unwrap();
+    assert!(env.contains(&"HOME=/root"), "{env:?}");
+    assert!(env.contains(&format!("HOSTNAME={}", &id[..drift::SHORT_ID]).as_str()));
+    assert_eq!(drift::home_of(&plan), "/root");
+    // Initialised, a value `init` gives that is not as recorded differs.
+    for (change, what) in [
+        (
+            set(
+                "/Config/Annotations",
+                json!({"io.container.manager": "libpod"}),
+            ),
+            "the annotations",
+        ),
+        (
+            Box::new(|b: &mut Value| {
+                for e in b["Config"]["Env"].as_array_mut().unwrap() {
+                    if e.as_str().unwrap().starts_with("HOSTNAME=") {
+                        *e = json!("HOSTNAME=elsewhere");
+                    }
+                }
+            }) as Change,
+            "the environment",
+        ),
+        (
+            Box::new(|b: &mut Value| {
+                let env = b["Config"]["Env"].as_array_mut().unwrap();
+                env.retain(|e| !e.as_str().unwrap().starts_with("HOME="));
+            }),
+            "the environment",
+        ),
+        (
+            push("/Config/Env", json!("LD_PRELOAD=/x.so")),
+            "the environment",
+        ),
+        (set("/State/Status", json!("configured")), "the state"),
+    ] {
+        let mut answer = initialised.clone();
+        change(&mut answer);
+        assert_eq!(maint_differs(&answer, &info, &plan), [what]);
+    }
 }
 
-/// A maintenance container as planned does not differ; with the recording
-/// it is the real answer, until then the assumed one (see [`maint_answer`]).
+/// [C123(1)] Under the set-up's `containers.conf` every container has its
+/// canary from the create on, and Podman's two from `init` on. Told that
+/// the host has the set-up, the comparison requires the canary; told it
+/// has not, the canary is a difference like any other annotation.
+/// Mutation caught: `drift` ignoring `setup` (one of the two answers below
+/// then passes on the wrong host).
+#[test]
+fn the_set_ups_canary_is_required_exactly_where_the_host_has_the_set_up() {
+    let info = recorded_info();
+    let none = Vec::<&str>::new();
+    let (created, plan) = maint_answer_of("inspect-maint-conf-created");
+    assert_eq!(
+        created["Config"]["Annotations"],
+        json!(BTreeMap::from([(CONF_CANARY_KEY, CONF_CANARY_VALUE)]))
+    );
+    assert_eq!(
+        maint_differs_with(&created, &info, &plan, true),
+        ["the state"]
+    );
+    for name in [
+        "inspect-maint-conf-initialized",
+        "inspect-maint-conf-started",
+    ] {
+        let (answer, plan) = maint_answer_of(name);
+        assert_eq!(
+            maint_differs_with(&answer, &info, &plan, true),
+            none,
+            "{name}"
+        );
+        assert_eq!(
+            maint_differs_with(&answer, &info, &plan, false),
+            ["the annotations"],
+            "{name}"
+        );
+    }
+    let (plain, plan) = maint_answer_of("inspect-maint-initialized");
+    assert_eq!(
+        maint_differs_with(&plain, &info, &plan, true),
+        ["the annotations"]
+    );
+}
+
+/// [C123(1)] A mount that `mounts.conf` adds is in no inspect answer, in
+/// any state: the recorded container with a default mount does not differ
+/// from the instance's plan in anything `drift` compares. This is why the
+/// set-up's empty mounts file and the start check of 4.3-F exist
+/// (`drift::UNSEEN`). A mount the answer does show beyond the plan's, at
+/// `initialized`, is a difference.
+#[test]
+fn a_default_mount_is_in_no_answer_which_is_why_the_start_check_exists() {
+    let info = recorded_info();
+    for name in [
+        "inspect-default-mount-initialized",
+        "inspect-default-mount-started",
+    ] {
+        let body = recorded_body(name);
+        assert_eq!(
+            differs(&body, &info, &plan_of(name), name),
+            Vec::<&str>::new(),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        differs(
+            &recorded_body("inspect-default-mount-created"),
+            &info,
+            &plan_of("inspect-default-mount-created"),
+            "inspect-default-mount-created"
+        ),
+        ["the state"]
+    );
+    assert!(
+        drift::UNSEEN
+            .iter()
+            .any(|(what, _)| what.contains("mounts.conf"))
+    );
+    // Shown, it would differ.
+    let mut body = recorded_body("inspect-default-mount-initialized");
+    body["Mounts"].as_array_mut().unwrap().push(json!({
+        "Type": "bind",
+        "Source": "/usr/share/rhel/secrets",
+        "Destination": "/run/secrets",
+        "Driver": "",
+        "Mode": "",
+        "Options": ["nosuid", "nodev", "rbind"],
+        "RW": true,
+        "Propagation": "rprivate",
+    }));
+    let name = "inspect-default-mount-initialized";
+    assert_eq!(differs(&body, &info, &plan_of(name), name), ["the mounts"]);
+}
+
+/// A maintenance container as planned does not differ: the recorded
+/// answer, initialised (see [`maint_answer`]).
 #[test]
 fn a_maintenance_container_as_planned_does_not_differ() {
     let (answer, plan) = maint_answer();
-    if !is_recorded("inspect-maint") {
-        assert!(
-            !fixture_dir().join("inspect-maint.json").exists(),
-            "inspect-maint.json is there but not marked recorded"
-        );
-    }
     assert_eq!(
         maint_differs(&answer, &recorded_info(), &plan),
         Vec::<&str>::new()
@@ -4347,6 +4540,7 @@ fn a_field_of_another_type_is_a_difference_not_an_unreadable_answer() {
         &info,
         &plan_of("inspect"),
         &service_of("inspect"),
+        false,
     )
     .iter()
     .map(|d| d.what)
@@ -4573,6 +4767,7 @@ fn each_difference_from_the_plan_is_reported() {
         &info,
         &plan_of("inspect"),
         &service_of("inspect"),
+        false,
     );
     let text = found[0].to_string();
     assert!(!text.contains('\n') && !text.contains('\u{1b}'), "{text}");

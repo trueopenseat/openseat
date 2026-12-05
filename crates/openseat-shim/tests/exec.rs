@@ -889,11 +889,13 @@ fn maint_check_dir_and_a_failed_mkdir_leaves_nothing() {
             .code(),
         Some(1)
     );
-    assert_eq!(
-        check(&dir.path().join("absent"), &me_s, &gid_s, "0700")
-            .status
-            .code(),
-        Some(1)
+    // [C122(7)] Nothing there is its own answer, 3: the Hub tells a tree
+    // that is gone from one that is another id's.
+    let absent = check(&dir.path().join("absent"), &me_s, &gid_s, "0700");
+    assert_eq!(absent.status.code(), Some(3), "{absent:?}");
+    assert!(
+        String::from_utf8_lossy(&absent.stderr).contains("there is nothing at"),
+        "{absent:?}"
     );
     assert_eq!(check(&made, "x", &gid_s, "0700").status.code(), Some(1));
 
