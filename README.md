@@ -343,14 +343,20 @@ cargo build -p openseat-hub -p openseat-cli
 The binaries are `target/debug/openseat-hub` and `target/debug/openseat`.
 
 ```bash
-OPENSEAT_SKIP_HOST_TESTS=1 cargo test --workspace
+OPENSEAT_SKIP_HOST_TESTS=1 cargo test --workspace --exclude openseat-helper
+sudo env "PATH=$PATH" OPENSEAT_SKIP_HOST_TESTS=1 cargo test -p openseat-helper
 ```
 
 The tests need:
 
-*   **root**: the helper's tests change the owner of files and plant
-    set-user-id files and links to check that the helper refuses them. They
-    fail as another user.
+*   **an unprivileged user** for every crate but the helper. A Hub with
+    the testing backend (`process`) refuses to start as root, and on a
+    machine where `/run/openseat-helper` or `/run/openseat-pam` exists
+    (see [docs/configuration.md](./docs/configuration.md#what-a-hub-with-the-testing-backend-refuses));
+    the Hub's tests start such Hubs and fail there.
+*   **root** for the helper's tests: they change the owner of files and
+    plant set-user-id files and links to check that the helper refuses
+    them. They fail as another user.
 *   **the network**: the tests of environment builds and the end-to-end
     tests install packages from `pypi.org` with the real uv.
 *   **uv** on the `PATH` and **Python** at `/usr/local/bin/python3`.
@@ -396,7 +402,7 @@ namespaces of one virtual machine, where limits could not be verified; no
 machine has run them with `--on-host`.
 
 The CI workflow in `.github/workflows/ci.yml` sets the variable, installs uv
-and runs the tests as root. The workflow has not run yet, so it is untested.
+and runs the helper's tests as root and all others as the runner's user. The workflow has not run yet, so it is untested.
 
 Two independent readings by an automated reviewer are recorded in
 [docs/security-review.md](./docs/security-review.md). The first, of the code

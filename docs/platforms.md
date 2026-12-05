@@ -44,6 +44,19 @@ skipped without saying so. The R and Quarto parts run where the job has
 the tool, as in the other tests. What the neutral suite showed on each
 platform is not in the table above until a run shows it.
 
+The `process` backend is the testing backend: content runs as the Hub's
+own user with no sandbox, and there is no bubblewrap. A Hub with it
+refuses to start as root, and on a host where the helper or `openseat-pam`
+is set up ([configuration.md](./configuration.md#what-a-hub-with-the-testing-backend-refuses)).
+So every Hub that `scripts/host-tests.sh` starts, on a host where the
+helper runs, is on the `systemd` backend: `e2e_systemd`, `e2e_pam` and the
+neutral suite. The Hub's tests elsewhere run as an unprivileged user: in
+the `check` job of `ci.yml` every crate's tests but those of
+`openseat-helper` run as the runner's own user, and the helper's as root. Running the Hub's tests as root, or on a machine where
+`/run/openseat-helper` or `/run/openseat-pam` exists, fails every test
+that starts a Hub on the testing backend, with the refusal as its
+message.
+
 ### Debian 13 and Rocky Linux 9
 
 Two kinds of runs exist, and they are not the same evidence.

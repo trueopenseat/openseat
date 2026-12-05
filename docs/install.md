@@ -12,11 +12,18 @@ what has not; [platforms.md](./platforms.md) says on which systems.
     and tells you which protections hold there; the Hub refuses deployments
     that need one that does not. "Installing on a server" below is the
     tested path.
-*   **The `process` backend is for testing only.** It runs every
-    application, and every package installation, as the Hub's own user. It
-    gives no isolation between applications, and none between an application
-    and the Hub. The quick start uses it because it needs no root and no
-    systemd.
+*   **The `process` backend, the testing backend, is for testing only.** It
+    runs every application, and every package installation, as the Hub's
+    own user, with no sandbox (no bubblewrap or other confinement). It gives
+    no isolation between applications, and none between an application and
+    the Hub. The quick start uses it because it needs no root and no
+    systemd. A Hub with it refuses to start as root, and on a host where
+    the helper or `openseat-pam` is set up (their directories or sockets
+    under `/run` exist), since both trust the Hub's user
+    ([configuration.md](./configuration.md#what-a-hub-with-the-testing-backend-refuses)).
+    Run it as your own unprivileged user, on a machine without the
+    package's services. Setting up the helper or `openseat-pam` later needs
+    root, and the Hub's next start then refuses.
 
 ## Quick start for evaluation
 
@@ -361,6 +368,11 @@ Without any second name, a development machine can use
     list. See [troubleshooting.md](./troubleshooting.md).
 *   The deployment fails in `start` with a message about the socket: the data
     directory path is too long. See step 2.
+*   ``openseat-hub: the backend `testing` is of kind `process`, the testing
+    backend, ...``: the Hub refuses to start as root, or on a machine where
+    the helper or `openseat-pam` is set up. The message names the cause.
+    Start the Hub as your own user, or try it on a machine without those
+    services.
 
 ## Trying the Hub in a container
 
