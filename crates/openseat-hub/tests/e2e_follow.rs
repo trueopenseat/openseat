@@ -231,7 +231,7 @@ fn start(place: Arc<Place>, follow: bool, first: Option<Carry>) -> World {
          data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\n\
          [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
-         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\
+         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n[safeguards]\nallow_unprotected = true\n\
          [sources]\nfollow = {follow}\npoll_interval = \"1m\"\nfollow_max_idle = \"1d\"\n{1}{2}",
         place.dir.path().display(),
         place.si.hub_config(),

@@ -3276,6 +3276,12 @@ impl HubConfig {
                     .to_owned(),
             );
         }
+        if self.safeguards.allow_unprotected {
+            warnings.push(
+                "[safeguards] allow_unprotected is set: NOT FOR PRODUCTION. The safeguards of a backend whose content runs as the Hub's user are lifted: every publisher gets every external token, and secrets, integrations and connections are stored where any content can read them. Remove it before anything of value is stored."
+                    .to_owned(),
+            );
+        }
         if self.server.allow_insecure_cookies {
             warnings.push(
                 "server.allow_insecure_cookies is true: cookies are set over plain HTTP. For development only."

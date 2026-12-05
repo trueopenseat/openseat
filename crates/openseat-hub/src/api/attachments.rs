@@ -394,11 +394,12 @@ pub async fn approval_out(
     Ok(view)
 }
 
-/// Whether the Hub finds the space's backend unprotected (C50), shown with
-/// the owner's approval. The safeguards decide it (`App::unprotected`);
-/// until they do, nothing is shown as unprotected here.
-fn backend_unprotected(_app: &App, _space: &Space) -> bool {
-    false
+/// Whether the Hub finds the space's backend unprotected (C50) now, by
+/// what it established, shown with the owner's approval. It approves
+/// nothing and withholds nothing by itself: the safeguards do
+/// (`App::safeguards_apply`).
+fn backend_unprotected(app: &App, space: &Space) -> bool {
+    app.backend_unprotected(&app.backend_of(space))
 }
 
 /// The refusal of a state the owner saw that is no longer the space's.

@@ -97,6 +97,37 @@ the integration's own token, or a job owner's token. See
 [hub-socket.md](./hub-socket.md), which also describes consent and how to
 withdraw it.
 
+## On a test installation
+
+A Hub with an *unprotected* backend holds no integration, connection or
+secret, and hands out no token. A backend is unprotected when content on
+it could read what the Hub's user reads: the testing-only `process`
+backend always, and a `systemd` backend whose probe found
+`distinct_identity` missing or partial, or `fs_isolation` missing. The
+container image runs on `process`, so it cannot try integrations.
+
+While a backend is unprotected, creating an integration, replacing its
+client secret, connecting an account (at each of its steps, before
+anything is stored) and every token request at a Hub socket (a viewer's,
+a service's, an owner's, and an owner's in a variant's run) are refused
+with `409`
+[`safeguards.backend_unprotected`](troubleshooting.md#safeguardsbackend_unprotected).
+Deleting an integration or a connection stays allowed. The rule is the
+Hub's, not the space's: content on the unprotected backend can reach any
+unit's Hub socket and the database, so spaces on other backends are
+refused too. `openseat integrations status` and `openseat admin status`
+show which backend is unprotected.
+
+The reason is simple: content there runs as the Hub's user, or can act
+as it, so it could read the sealed tokens and the key that unseals them.
+A refusal at the moment of asking keeps a person from storing what would
+make the Hub refuse to start later (C67).
+
+An operator trying integrations on their own machine sets
+`[safeguards] allow_unprotected = true`, which is accepted only with a
+loopback `server.listen` and `server.hub_host = "localhost"`. With it,
+every publisher gets every external token. Every start logs a warning.
+
 `openseat-hub rotate-keys`, run while the Hub is stopped, adds a secret key
 and encrypts every stored secret again under it: space secrets, client
 secrets and connection tokens. Tokens that do not decrypt are left as they

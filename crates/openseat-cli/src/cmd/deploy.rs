@@ -477,11 +477,20 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
     )?;
     if args.detach {
         ctx.out.emit(&deployment, || {
+            print_warnings(&deployment);
             println!("{}", follow_hint(deployment.id));
         });
         return Ok(());
     }
     follow(ctx, &client, &deployment, had_version)
+}
+
+/// The warnings of a deployment that is not followed (stage 4, C21): its
+/// log says them at the start of the plan phase.
+fn print_warnings(deployment: &Deployment) {
+    for warning in &deployment.warnings {
+        eprintln!("warning: {}", crate::output::clean(warning));
+    }
 }
 
 /// Whether `deploy --from-source` must have the caller confirm the
@@ -633,6 +642,7 @@ fn deploy_from_source(ctx: &Ctx, args: &DeployArgs) -> Result<()> {
     }
     if args.detach {
         ctx.out.emit(&deployment, || {
+            print_warnings(&deployment);
             println!("{}", follow_hint(deployment.id));
         });
         return Ok(());

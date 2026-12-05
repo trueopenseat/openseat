@@ -24,6 +24,7 @@ pub mod interpreters;
 pub mod listener;
 pub mod origin;
 pub mod rotate_keys;
+pub mod safeguards;
 pub mod shutdown;
 pub mod startup;
 pub mod state;

@@ -151,12 +151,11 @@ impl App {
         ))
     }
 
-    /// Whether spaces of this Hub may be `public`. A Hub with a backend
-    /// that does not separate content from the Hub shows nothing to the
-    /// world. Only such a backend declares itself testing only, and it is
-    /// never configured beside another.
+    /// Whether spaces of this Hub may be made `public`. While the
+    /// safeguards apply (C50), a Hub whose content could read what the
+    /// Hub's user reads shows nothing to the world.
     pub fn public_spaces_allowed(&self) -> bool {
-        !self.all_capabilities().iter().any(|caps| caps.testing_only)
+        !self.safeguards_apply()
     }
 
     /// The declarations of every backend, the default first.

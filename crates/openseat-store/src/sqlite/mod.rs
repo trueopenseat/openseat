@@ -16,6 +16,7 @@ mod mail;
 mod providers;
 mod rebuilds;
 mod runs;
+mod safeguards;
 mod saml;
 mod schedules;
 mod schema;
@@ -24,6 +25,7 @@ mod spaces;
 mod variants;
 
 pub use events::EventWriter;
+pub use safeguards::SafeguardFacts;
 
 use crate::model::Millis;
 use crate::repo::{StoreError, StoreResult};

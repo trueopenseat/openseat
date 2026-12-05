@@ -52,12 +52,16 @@ fn behind_proxy(dir: &Path, port: u16, content: &str) -> String {
     )
 }
 
+/// What lifts the safeguards of the `process` backend (C50, C67): the
+/// configurations here name TLS keys and integrations.
+const SAFEGUARDS: &str = "\n[safeguards]\nallow_unprotected = true\n";
+
 /// What every configuration here ends with.
 fn tail() -> String {
     format!(
         "[tools]\nuv = \"{}\"\n\n\
          [[interpreters.python]]\nversion = \"{}\"\npath = \"{PYTHON}\"\n\n\
-         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
+         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n{SAFEGUARDS}",
         find_uv().display(),
         python_version(),
     )
@@ -1234,7 +1238,9 @@ fn check_warns_when_a_listed_suffix_is_also_the_suffix_of_the_hub_host() {
              allow_insecure_cookies = true\ntrusted_proxies = [\"127.0.0.1\"]\n\n\
              [content]\nmode = \"subdomain\"\ndomain = \"{CONTENT_DOMAIN}\"\n\
              custom_domains = [\"example.org\"]\ntls_terminated_upstream = true\n\n{}",
-            tail()
+            // `allow_unprotected` needs a loopback `hub_host`; this one
+            // is not, and names no credential.
+            tail().replace(SAFEGUARDS, "")
         )
     });
     let check = hub.operator(&["check"]);

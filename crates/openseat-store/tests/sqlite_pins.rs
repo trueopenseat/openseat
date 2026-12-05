@@ -178,6 +178,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "71c0e512464c3ac038335a213acd29847ee604704c6901e4ee7d7c61cc15660f",
     ),
     (
+        "src/sqlite/safeguards.rs",
+        5,
+        "c856fbb91f03bb208ada9e5ca020d1bde4407b72c1a753c672ffeefc840687b7",
+    ),
+    (
         "src/sqlite/saml.rs",
         13,
         "665b7774bc36c47a7a0f9692f67cad5e435c506f74d1f34f2fedc5935df85e8d",

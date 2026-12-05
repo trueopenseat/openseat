@@ -600,10 +600,21 @@ fn state_lines(space: &str, seen: &OwnerApproval) -> Vec<String> {
             lines.push(on);
         }
         // A Hub before stage 4, or a space that has no backend yet.
-        None => lines.push(format!(
-            "The state of space `{space}` (its version, settings and secrets) is {}.",
-            seen.current_state
-        )),
+        None => {
+            lines.push(format!(
+                "The state of space `{space}` (its version, settings and secrets) is {}.",
+                seen.current_state
+            ));
+            // A Hub of stage 4 says so for a space on no backend yet too:
+            // the default backend, where it will run, is unprotected.
+            if seen.backend_unprotected {
+                lines.push(
+                    "Its backend is unprotected: no external token is given to content there, \
+                     approved or not."
+                        .to_owned(),
+                );
+            }
+        }
     }
     if seen.changed.is_empty() {
         lines.push("It is the one you approved.".to_owned());
@@ -820,6 +831,14 @@ mod tests {
                 "The state of space `nightly` (its version, settings and secrets) is s1.",
                 "It is the one you approved.",
             ]
+        );
+        // A space on no backend yet, whose default backend is unprotected.
+        let mut waiting = approval(None);
+        waiting.backend_unprotected = true;
+        assert_eq!(
+            state_lines("nightly", &waiting)[1],
+            "Its backend is unprotected: no external token is given to content there, approved \
+             or not."
         );
         let mut moved = approval(Some("b"));
         moved.approved = false;

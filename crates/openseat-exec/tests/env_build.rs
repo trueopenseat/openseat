@@ -150,9 +150,14 @@ async fn an_environment_is_built_from_uv_lock_reused_and_imported_by_an_instance
     assert_eq!(built.path, fixture.layout.environment(&spec.key));
     assert_eq!(backend.env_builder().builds_run(), 1);
 
-    // The build's output reached the sink, the warning first.
+    // The build's output reached the sink. The testing line is not the
+    // kind's to write: every deployment begins its plan phase with it
+    // (stage 4, C21), so a build no longer repeats it.
     let lines = lines.lock().unwrap().clone();
-    assert_eq!(lines[0], TESTING_ONLY_WARNING);
+    assert!(
+        !lines.iter().any(|l| l.contains(TESTING_ONLY_WARNING)),
+        "{lines:?}"
+    );
     assert!(
         lines
             .iter()

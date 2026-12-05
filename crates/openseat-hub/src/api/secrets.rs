@@ -2,6 +2,7 @@
 
 use super::changes::change_out;
 use super::{ApiResult, Caller, Json, Query, Role, accepted, ok, page, space_for};
+use crate::safeguards::Asked;
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
@@ -44,6 +45,9 @@ pub async fn put(
     Json(body): Json<PutSecret>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    // C67: refused before anything is sealed, stored or given to an
+    // instance.
+    app.refuse_unprotected(Some(&granted.space), Asked::Secret)?;
     let change = app
         .deployer
         .set_secret(
@@ -84,6 +88,11 @@ pub async fn batch(
     Json(body): Json<SecretBatch>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    // C67: a batch that sets a secret is refused as a whole; one that
+    // only removes secrets is allowed.
+    if !body.set.is_empty() {
+        app.refuse_unprotected(Some(&granted.space), Asked::Secret)?;
+    }
     let change = app
         .deployer
         .change_secrets(

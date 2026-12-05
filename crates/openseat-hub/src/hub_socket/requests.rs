@@ -1,6 +1,7 @@
 //! The requests of the Hub socket (§5 of the stage 2b design).
 
 use super::{Answer, UnitContext, error_answer, json_answer};
+use crate::safeguards::Asked;
 use crate::state::App;
 use http::{Method, StatusCode};
 use openseat_deploy::approval;
@@ -158,6 +159,10 @@ async fn token(
         .space(context.space)
         .await?
         .ok_or_else(|| not_attached(name))?;
+    // C50: no external token while a backend of the Hub is unprotected,
+    // whichever way the integration is attached (viewer, service, owner,
+    // and the owner's in a variant's run), decided now.
+    app.refuse_unprotected(Some(&space), Asked::Token)?;
     let integration = app
         .store
         .integration_by_name(name)
@@ -191,6 +196,8 @@ async fn token(
             if integration.kind != IntegrationKind::Service {
                 return Err(not_attached(name));
             }
+            // Asked again just before the token leaves the Hub.
+            app.refuse_unprotected(Some(&space), Asked::Token)?;
             let token = app
                 .integrations
                 .service_token(&integration, now)
@@ -339,6 +346,9 @@ async fn hand_out(
     now: i64,
     url: Option<String>,
 ) -> Result<TokenAnswer, Refusal> {
+    // C50, asked again just before the token leaves the Hub: a probe may
+    // have found a backend unprotected since the request began.
+    app.refuse_unprotected(None, Asked::Token)?;
     let token = app
         .integrations
         .access_token(user, integration, now)

@@ -3242,3 +3242,78 @@ Connecting to an instance without following links (C74).
   within `access.max_stale`. No sign-in, no log line, no database statement
   per request, a short fixed text. On a space's host name these two
   addresses are now the Hub's. See `docs/install.md`.
+
+### Stage 4, piece 4.1-D: warnings and safeguards
+
+- A backend is *unprotected* when, for instances or for builds,
+  `distinct_identity` is established missing or partial, or
+  `fs_isolation` missing (C50). `require` plays no part, and a protection
+  still pending makes nothing unprotected (C51). The `process` backend is
+  always unprotected. The answer is read from each backend's
+  declarations when it is asked, so a probe that finds a protection
+  missing on a running Hub counts at once.
+- While a backend is unprotected and `[safeguards] allow_unprotected` is
+  not set, the Hub refuses with `409` `safeguards.backend_unprotected`:
+  setting a secret (one, or several in one change), creating an
+  integration or replacing its client secret, each step of connecting an
+  account, and every token request at a Hub socket (a viewer's, a
+  service's, an owner's, a variant's run's). Nothing is stored or
+  released; deleting stays allowed. The message names the backend and
+  says why. The rule is the Hub's, not the space's; the message names
+  the space's own backend first. A space recorded on a backend that the
+  configuration does not name counts as on an unprotected backend, even
+  when the Hub's own backends are protected, and its record lists all six
+  protections as lacking. A space is
+  made `public` only while the safeguards do not apply.
+- A Hub with a `process` backend does not start while its database holds
+  a secret, an integration or a connection, or while its configuration
+  names a credential file, unless `allow_unprotected` is set. The message
+  names each cause, says the data came from a restored or copied
+  database or from a time when `allow_unprotected` was on, and gives the
+  two ways out. A `systemd` backend never refuses the start: until its
+  probe has run, it withholds nothing.
+- The testing line: every deployment's plan phase begins with the
+  backend's testing line and then a line for each protection it lacks;
+  the deployment's `warnings` are the same lines. The `process` backend
+  no longer writes its own line when it prepares an environment. Every
+  page, the sign-in and consent pages among them, adds "This is a test
+  installation; do not enter real credentials." when a backend declares
+  `testing_only`, and never because of a warning alone (C38).
+- What is recorded: after each establishment the Hub records what each
+  backend established (`protection_checks`), sets the gauge
+  `openseat.backend.unprotected` (attribute `backend`: the count of
+  protections lacked, 6 for `process`), and writes the event
+  `backend.unprotected` at each start for each unprotected backend, and
+  when a probe newly finds one (with an error in the log).
+- The start log has a line for each unprotected backend; with
+  `allow_unprotected` set the configuration's warnings say that every
+  publisher gets every external token. `openseat-hub check` has a
+  `safeguards:` section: each backend, unprotected, pending or not, when
+  its protections were last established, and the start refusal as a
+  problem. `GET /admin/status` fills `backends`; the space's record fills
+  `unprotected`; the owner's approval fills `backend_unprotected`.
+- The CLI: `openseat admin status` lists each backend; `openseat status
+  <space>` shows what the space's backend lacks and the newest
+  deployment's warnings; `openseat deploy` prints the deployment's
+  warnings; `openseat integrations approve` says the backend is
+  unprotected for a space on no backend yet too.
+- Tests: `crates/openseat-hub/tests/safeguards.rs` and
+  `crates/openseat-hub/tests/upgrade_safeguards.rs` (a database at
+  migration 16), with helpers in `tests/common/safeguards_hub.rs`.
+  `tests/common` writes `allow_unprotected = true` for a `process` Hub
+  (C64); a test asks for the safeguards with `Hub::with_safeguards`. The
+  test files that write their own `process` configuration and use
+  secrets, integrations or credential files set it too.
+- Changed tests: `openseat-exec`'s `env_build.rs` now asserts that a
+  build writes no testing line; `e2e_fastapi.rs` makes the space public
+  with `allow_unprotected` set (the refusal is in `safeguards.rs`).
+
+#### Not in this piece
+
+- A fixture on `process` that reads another space's secret file, as a
+  documented limitation (left to this piece by 4.2-A): it needs content
+  run end to end, which this piece did not add.
+- `openseat admin backends` and the backend's line of `openseat status`:
+  piece 4.1-C. `admin backends` can reuse `api::admin::backend_infos`.
+- A SAML key among the credential files: the configuration has no SAML
+  key to name.
