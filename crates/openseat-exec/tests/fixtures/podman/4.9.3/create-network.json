@@ -1,6 +1,6 @@
 {
-  "source": "documentation",
-  "note": "Written from the documentation, not recorded. The answer was recorded from Podman 4.9.3 on x86_64 for the create body before the second review of piece 4.3-C added `oom_score_adj` and `r_limits`; the request body is the current one and has not yet been sent to a real Podman. Run tests/research/record-podman-fixtures.sh to record it again.",
+  "source": "recorded",
+  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
   "call": "create",
   "args": {
     "image": "bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731",
@@ -242,10 +242,10 @@
       "Content-Type": "application/json",
       "Libpod-Api-Version": "4.9.3",
       "Server": "Libpod/4.9.3 (linux)",
-      "X-Reference-Id": "0xc00051e0f0"
+      "X-Reference-Id": "0xc00053e6b8"
     },
     "body": {
-      "Id": "d27859cc049132bb073db8df09b1c5e039d61bafcd1f845dd0d29fbe135aa1b3",
+      "Id": "7ebef01a757ba7b8656589ce38fa2303d0f48dd0567252e66a428b946e8c4492",
       "Warnings": []
     }
   }
