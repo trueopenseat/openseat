@@ -402,6 +402,52 @@ impl Fixture {
         value
     }
 
+    /// The count of token requests on Hub sockets of `space` for
+    /// `integration` (`unknown` when it was not found) with `result`.
+    fn token_requests(&self, space: &str, integration: &str, result: &str) -> u64 {
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+        self.meters.force_flush().unwrap();
+        let mut count = 0;
+        for resource in self.exporter.get_finished_metrics().unwrap() {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    if metric.name() != "openseat.integration.token_requests" {
+                        continue;
+                    }
+                    let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+                        panic!("not a counter");
+                    };
+                    for point in sum.data_points() {
+                        let has = |key: &str, value: &str| {
+                            point
+                                .attributes()
+                                .any(|kv| kv.key.as_str() == key && kv.value.as_str() == value)
+                        };
+                        if has("openseat.space", space)
+                            && has("openseat.integration", integration)
+                            && has("result", result)
+                        {
+                            count = count.max(point.value());
+                        }
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    /// Waits until the backend `default` was asked to establish its
+    /// protections `count` times in all.
+    async fn establishes_become(&self, fake: &FakeBackend, count: usize) {
+        for _ in 0..900 {
+            if establishes(fake) >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the backend was not asked to establish {count} times");
+    }
+
     /// The events of `kind`, oldest first.
     async fn events(&self, kind: &str) -> Vec<openseat_types::event::Event> {
         self.app.events.flush().await;
@@ -417,6 +463,14 @@ impl Fixture {
         events.reverse();
         events
     }
+}
+
+/// How many times `fake` was asked to establish its protections.
+fn establishes(fake: &FakeBackend) -> usize {
+    fake.calls()
+        .iter()
+        .filter(|call| matches!(call, openseat_exec::fake::Call::Establish))
+        .count()
 }
 
 struct Answer {

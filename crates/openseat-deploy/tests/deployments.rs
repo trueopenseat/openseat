@@ -769,6 +769,54 @@ async fn a_first_deployment_that_fails_leaves_the_space_not_deployed() {
     assert_eq!(hub.reload(space.id).await.visibility, Visibility::Public);
 }
 
+/// The refusal a Hub gives where no space may be public (C50).
+fn no_public_here() -> openseat_deploy::PublicCheck {
+    std::sync::Arc::new(|| {
+        Err(Error::new(
+            ErrorCode::IsolationProtectionMissing,
+            "public spaces are not available here",
+        ))
+    })
+}
+
+/// A first deployment whose project file asks for `public` asks the Hub
+/// first: where the Hub refuses, the deployment fails in its plan phase,
+/// before anything is built, and the space stays private. A later
+/// deployment, which applies no `[access]`, is not asked about.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_deployment_makes_its_space_public_only_where_the_hub_allows_it() {
+    let hub = Hub::new().await;
+    hub.deployer.set_public_check(no_public_here());
+    let space = hub.space("sales").await;
+    let public = project("sales", "[access]\nvisibility = \"public\"\n");
+    let begun = hub.begin(space.id, &fastapi_files(&public, MAIN_PY)).await;
+    let ended = hub.finish(begun.id).await;
+    let error = hub
+        .assert_failed(&ended, ErrorCode::IsolationProtectionMissing, Phase::Plan)
+        .await;
+    assert!(error.message.contains("openseat.toml"), "{}", error.message);
+    assert!(
+        error
+            .message
+            .contains("public spaces are not available here"),
+        "{}",
+        error.message
+    );
+    assert_eq!(hub.backend.prepares_begun(), 0);
+    assert_eq!(hub.starts(), 0);
+    let stored = hub.reload(space.id).await;
+    assert_eq!(stored.visibility, Visibility::Private);
+    assert_eq!(stored.active_version_id, None);
+    // `all_users` is not public: it deploys.
+    let all_users = project("sales", "[access]\nvisibility = \"all_users\"\n");
+    hub.deploy(space.id, &fastapi_files(&all_users, MAIN_PY))
+        .await;
+    assert_eq!(hub.reload(space.id).await.visibility, Visibility::AllUsers);
+    // Not the first deployment: `[access]` is ignored, nothing is asked.
+    hub.deploy(space.id, &fastapi_files(&public, MAIN_V2)).await;
+    assert_eq!(hub.reload(space.id).await.visibility, Visibility::AllUsers);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backend_without_a_required_protection_fails_before_anything_is_built_on_it() {
     let first = Hub::new().await;

@@ -82,7 +82,9 @@ pub async fn deployment_out(
 
 /// What the deployment's backend lacks, as its log said it at the start
 /// of the plan phase (C21): the backend of the version it made, else the
-/// space's, else the default, where a first deployment goes. As the
+/// space's. A first deployment that ended before its backend was chosen
+/// and recorded has none: which backend it would have gone to is not
+/// known, so it shows no lines rather than another backend's. As the
 /// backend is now: a probe since may have changed it.
 async fn warnings_of(app: &App, deployment: &model::Deployment) -> ApiResult<Vec<String>> {
     use openseat_store::repo::BackendRepo;
@@ -91,16 +93,14 @@ async fn warnings_of(app: &App, deployment: &model::Deployment) -> ApiResult<Vec
         None => None,
     };
     let name = match recorded {
-        Some(name) => name,
-        None => app
-            .store
-            .space_backend(deployment.space_id)
-            .await?
-            .unwrap_or_else(|| app.backends.default_name().to_owned()),
+        Some(name) => Some(name),
+        None => app.store.space_backend(deployment.space_id).await?,
     };
-    Ok(app
-        .capabilities(&name)
-        .map(|caps| openseat_deploy::deploy_log::backend_lines(&name, &caps))
+    Ok(name
+        .and_then(|name| {
+            app.capabilities(&name)
+                .map(|caps| openseat_deploy::deploy_log::backend_lines(&name, &caps))
+        })
         .unwrap_or_default())
 }
 

@@ -1264,3 +1264,41 @@ async fn a_followed_deployment_is_checked_against_the_follower() {
     );
     let _ = b;
 }
+
+/// A followed push whose project file asks for `public` asks the Hub as an
+/// upload does (C50): where the Hub refuses, the space's first deployment
+/// fails in the plan phase and the space stays private.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followed_push_makes_its_space_public_only_where_the_hub_allows_it() {
+    let f = following().await;
+    f.hub.deployer.set_public_check(Arc::new(|| {
+        Err(openseat_types::error::Error::new(
+            openseat_types::error::ErrorCode::IsolationProtectionMissing,
+            "public spaces are not available here",
+        ))
+    }));
+    let project = project("sales", "[access]\nvisibility = \"public\"\n");
+    f.git.point_at(
+        COMMIT_A,
+        Commit::Files(
+            fastapi_files(&project, MAIN_PY)
+                .into_iter()
+                .map(|(n, c)| (n.to_owned(), c.to_owned()))
+                .collect(),
+        ),
+    );
+    let report = f.next_poll().await;
+    let id = f.deployed(&report).await;
+    let row = f.hub.deployment(id).await;
+    assert_eq!(row.state, DeploymentState::Failed);
+    assert_eq!(
+        f.hub.deployer.deployment_error(&row).map(|e| e.code),
+        Some(openseat_types::error::ErrorCode::IsolationProtectionMissing)
+    );
+    let space = f.hub.reload(f.space.id).await;
+    assert_eq!(
+        space.visibility,
+        openseat_types::project::Visibility::Private
+    );
+    assert_eq!(space.active_version_id, None);
+}

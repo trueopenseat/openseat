@@ -502,6 +502,37 @@ pub async fn one_running_rebuild<S: Store>(store: &S) {
         Err(StoreError::NotFound)
     );
 
+    // A move under way when its rebuild ended stores its phases to its
+    // end (C57); it does not go back to waiting.
+    let cut = RebuildRow {
+        state: RebuildState::Cancelled,
+        ..rebuild(&ada)
+    };
+    let mut moving = rebuild_space(&cut, &b, 0);
+    moving.state = RebuildSpaceState::Deploying;
+    moving.phase = Some("handed_over".to_owned());
+    assert!(store.insert_rebuild(&cut, &[moving.clone()]).await.unwrap());
+    moving.phase = Some("taken".to_owned());
+    store.update_rebuild_space(&moving, T0 + 7).await.unwrap();
+    assert_eq!(
+        store.rebuild(cut.id).await.unwrap().unwrap().1,
+        vec![moving.clone()]
+    );
+    let mut back = moving.clone();
+    back.state = RebuildSpaceState::Waiting;
+    assert_eq!(
+        store.update_rebuild_space(&back, T0 + 7).await,
+        Err(StoreError::Conflict)
+    );
+    moving.state = RebuildSpaceState::Failed;
+    moving.phase = None;
+    store.update_rebuild_space(&moving, T0 + 8).await.unwrap();
+    moving.state = RebuildSpaceState::Deploying;
+    assert_eq!(
+        store.update_rebuild_space(&moving, T0 + 8).await,
+        Err(StoreError::Conflict)
+    );
+
     // `running` is no end.
     assert_eq!(
         store
@@ -805,4 +836,66 @@ pub async fn ending_a_rebuild_with_its_waiting_spaces<S: Store>(store: &S) {
     gone.state = RebuildSpaceState::Skipped;
     store.update_rebuild_space(&gone, T0 + 4).await.unwrap();
     assert_eq!(store.unsettled_rebuilds().await.unwrap(), Vec::new());
+}
+
+/// A move's activation: the active version and the backend change in one
+/// step, or neither does (C57).
+pub async fn a_move_activates_and_changes_the_backend_at_once<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sales = space("sales", &ada);
+    store.insert_space(&sales).await.unwrap();
+    store.record_space_backend(sales.id, "a").await.unwrap();
+    let files = bundle(&sales, "sha256:sales");
+    store.insert_bundle(&files).await.unwrap();
+    let mut on_b = version(&files);
+    on_b.backend = Some("b".to_owned());
+    let on_b = store.insert_version(&on_b).await.unwrap();
+    let stored = store.space(sales.id).await.unwrap().unwrap();
+    let mut active = stored.clone();
+    active.active_version_id = Some(on_b.id);
+    active.title = Some("Sales".to_owned());
+
+    // From another backend than the recorded one: nothing changes.
+    assert_eq!(
+        store.update_space_moved(&active, "c", "b").await,
+        Err(StoreError::Conflict)
+    );
+    // With an old revision: the backend does not change either.
+    let old = Space {
+        revision: stored.revision - 1,
+        ..active.clone()
+    };
+    assert_eq!(
+        store.update_space_moved(&old, "a", "b").await,
+        Err(StoreError::Conflict)
+    );
+    let unchanged = store.space(sales.id).await.unwrap().unwrap();
+    assert_eq!(unchanged.backend.as_deref(), Some("a"));
+    assert_eq!(unchanged.active_version_id, None);
+    assert_eq!(unchanged.revision, stored.revision);
+    assert_eq!(
+        store
+            .update_space_moved(
+                &Space {
+                    id: SpaceId::new(),
+                    ..active.clone()
+                },
+                "a",
+                "b"
+            )
+            .await,
+        Err(StoreError::NotFound)
+    );
+
+    let moved = store.update_space_moved(&active, "a", "b").await.unwrap();
+    assert_eq!(moved.backend.as_deref(), Some("b"));
+    assert_eq!(moved.active_version_id, Some(on_b.id));
+    assert_eq!(moved.revision, stored.revision + 1);
+    let read = store.space(sales.id).await.unwrap().unwrap();
+    assert_eq!(read, moved);
+    assert_eq!(
+        store.space_backend(sales.id).await.unwrap().as_deref(),
+        Some("b")
+    );
 }

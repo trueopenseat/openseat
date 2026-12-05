@@ -212,6 +212,58 @@ async fn revision_to_delete(tx: &mut Tx<'_>, id: &str, revision: i64) -> TxResul
     }
 }
 
+/// `update_space` in the caller's transaction, which holds the space's
+/// guard: the space as stored, which the caller commits. Shared with
+/// `update_space_moved`, as SQLite's `update_space_on`.
+pub(super) async fn update_space_in(tx: &mut Tx<'_>, space: &Space) -> TxResult<Space> {
+    let id = space.id.to_string();
+    // The space as it was, for the variants that leave its settings.
+    let before = tx.optional(sql(SPACE).bind(&id), space_from).await?;
+    if let Some(before) = &before
+        && before.revision == space.revision
+    {
+        check_active_version(tx, space, before.active_version_id).await?;
+    }
+    let changed = tx
+        .execute(
+            sql(UPDATE_SPACE)
+                .bind(space.updated_at)
+                .bind(space.name.as_str())
+                .bind(&space.content_type)
+                .bind(kind_text(space))
+                .bind(&space.title)
+                .bind(space.owner_id.to_string())
+                .bind(visibility_text(space.visibility))
+                .bind(settings_json(space))
+                .bind(space.active_version_id.map(|v| v.to_string()))
+                .bind(space.secrets_revision)
+                .bind(&space.node_id)
+                .bind(&id)
+                .bind(space.revision),
+        )
+        .await?;
+    if changed == 0 {
+        return Err(match before {
+            Some(_) => StoreError::Conflict,
+            None => StoreError::NotFound,
+        }
+        .into());
+    }
+    super::schedules::sync_schedule(tx, space).await?;
+    // A variant that leaves by this write is kept for seven days, as
+    // one that leaves by an activation (C9, C30).
+    if let Some(before) = &before {
+        super::variants::record_gone(tx, before, space).await?;
+    }
+    super::runs::drop_changed_variants(tx, space, space.updated_at).await?;
+    let backend = stored_backend(tx, space.id).await?;
+    Ok(Space {
+        revision: space.revision + 1,
+        backend,
+        ..space.clone()
+    })
+}
+
 impl SpaceRepo for PgStore {
     async fn insert_space(&self, space: &Space) -> StoreResult<()> {
         // A version refers to its space, so none can be stored before it.
@@ -338,51 +390,7 @@ impl SpaceRepo for PgStore {
             // Every write of the active version is under the space's guard,
             // so that the version checked here is not deleted meanwhile.
             tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
-            // The space as it was, for the variants that leave its settings.
-            let before = tx.optional(sql(SPACE).bind(&id), space_from).await?;
-            if let Some(before) = &before
-                && before.revision == space.revision
-            {
-                check_active_version(tx, space, before.active_version_id).await?;
-            }
-            let changed = tx
-                .execute(
-                    sql(UPDATE_SPACE)
-                        .bind(space.updated_at)
-                        .bind(space.name.as_str())
-                        .bind(&space.content_type)
-                        .bind(kind_text(space))
-                        .bind(&space.title)
-                        .bind(space.owner_id.to_string())
-                        .bind(visibility_text(space.visibility))
-                        .bind(settings_json(space))
-                        .bind(space.active_version_id.map(|v| v.to_string()))
-                        .bind(space.secrets_revision)
-                        .bind(&space.node_id)
-                        .bind(&id)
-                        .bind(space.revision),
-                )
-                .await?;
-            if changed == 0 {
-                return Err(match before {
-                    Some(_) => StoreError::Conflict,
-                    None => StoreError::NotFound,
-                }
-                .into());
-            }
-            super::schedules::sync_schedule(tx, space).await?;
-            // A variant that leaves by this write is kept for seven days, as
-            // one that leaves by an activation (C9, C30).
-            if let Some(before) = &before {
-                super::variants::record_gone(tx, before, space).await?;
-            }
-            super::runs::drop_changed_variants(tx, space, space.updated_at).await?;
-            let backend = stored_backend(tx, space.id).await?;
-            Ok(End::Commit(Space {
-                revision: space.revision + 1,
-                backend,
-                ..space.clone()
-            }))
+            Ok(End::Commit(update_space_in(tx, space).await?))
         })
     }
 

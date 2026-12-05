@@ -51,13 +51,45 @@ pub async fn set_state(
 /// order of the configuration, then those the database records and the
 /// configuration no longer has, as `missing`.
 pub async fn backend_infos(app: &App) -> Result<Vec<BackendInfo>, ApiError> {
-    let recorded = app.store.backends().await?;
-    let counts = app.store.space_counts().await?;
+    infos(app, true).await
+}
+
+/// [`backend_infos`] for `admin status`, which is shown also while the
+/// database cannot be read: what the store would say (the state, the
+/// spaces, when the protections were recorded, the backends no longer
+/// configured) is left at nothing, and what the Hub knows itself (kind,
+/// flags, protections, warning) is shown all the same.
+pub async fn status_backend_infos(app: &App) -> Vec<BackendInfo> {
+    infos(app, false).await.unwrap_or_default()
+}
+
+/// A read from the store: its error when `strict`, else `fallback`.
+async fn read<T, E>(
+    strict: bool,
+    fallback: T,
+    read: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, ApiError>
+where
+    ApiError: From<E>,
+{
+    match read.await {
+        Ok(value) => Ok(value),
+        Err(e) if strict => Err(e.into()),
+        Err(_) => Ok(fallback),
+    }
+}
+
+async fn infos(app: &App, strict: bool) -> Result<Vec<BackendInfo>, ApiError> {
+    let recorded = read(strict, Vec::new(), app.store.backends()).await?;
+    let counts = read(strict, Default::default(), app.store.space_counts()).await?;
     let mut infos = Vec::new();
     for entry in openseat_exec::kinds::entries(&app.config) {
         let name = entry.name.clone();
-        let state = app.backends.state_of(&name).await?;
-        let caps = app.capabilities(&name);
+        // A state the store cannot give is shown as not known.
+        let state = read(strict, BackendState::Unknown, app.backends.state_of(&name)).await?;
+        // What the safeguards read: a protection a probe left pending
+        // shows what the last probe that decided it found.
+        let caps = app.protection_caps(&name);
         let required = app.required_protections(&name);
         let protections = caps
             .as_ref()
@@ -78,9 +110,7 @@ pub async fn backend_infos(app: &App) -> Result<Vec<BackendInfo>, ApiError> {
                     .collect()
             })
             .unwrap_or_default();
-        let established_at = app
-            .store
-            .protections(&name)
+        let established_at = read(strict, None, app.store.protections(&name))
             .await?
             .map(|check| Timestamp::from_millis(check.checked_at));
         infos.push(BackendInfo {
@@ -95,7 +125,7 @@ pub async fn backend_infos(app: &App) -> Result<Vec<BackendInfo>, ApiError> {
             protections,
             established_at,
             spaces: counts.get(&name).copied().unwrap_or(0),
-            instances: instances_on(app, &name).await?,
+            instances: read(strict, 0, instances_on(app, &name)).await?,
             publishers: entry.publishers.clone(),
             name,
         });
@@ -106,13 +136,16 @@ pub async fn backend_infos(app: &App) -> Result<Vec<BackendInfo>, ApiError> {
         }
         infos.push(BackendInfo {
             spaces: counts.get(&row.name).copied().unwrap_or(0),
-            instances: instances_on(app, &row.name).await?,
+            instances: read(strict, 0, instances_on(app, &row.name)).await?,
+            // Nothing is established for a backend that is not
+            // configured, so its spaces are never counted as protected:
+            // as the refusals and each space's own record say.
+            unprotected: app.backend_unprotected(&row.name),
             name: row.name,
             kind: row.kind,
             state: BackendState::Missing,
             default: false,
             testing_only: false,
-            unprotected: false,
             warning: Some(
                 "not in the configuration: its spaces are unavailable until its entry is put \
                  back in `[[backends]]`"

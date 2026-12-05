@@ -203,6 +203,18 @@ impl SpaceCore {
             return;
         }
         let spec = Arc::clone(&rollout.spec);
+        // Only the move's own deployment starts an instance of a space a
+        // move holds (C57).
+        if self.ctx.held_back(self.space, spec.version_id) {
+            if let Some(rollout) = self.rollout.take() {
+                let _ = rollout.done.send(Err(ChangeFailure::new(
+                    ErrorCode::DeployInProgress,
+                    "the space is being moved to another backend, and nothing else of it \
+                     starts meanwhile; make the change again once the move has ended",
+                )));
+            }
+            return;
+        }
         let generation = if rollout.committed {
             self.generation
         } else {

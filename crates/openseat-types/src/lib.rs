@@ -27,6 +27,7 @@ pub mod pam_protocol;
 pub mod params;
 pub mod paths;
 pub mod plan;
+pub mod podman;
 pub mod ports;
 pub mod project;
 pub mod requirements;

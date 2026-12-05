@@ -53,7 +53,9 @@ pub async fn status_of(app: &App) -> AdminStatus {
         .find(|entry| entry.name == default)
         .cloned()
         .unwrap_or_else(|| app.config.default_backend().clone());
-    let caps = app.capabilities(&default).unwrap_or_else(|| {
+    // As the safeguards read it: a protection a probe left pending shows
+    // what the last probe that decided it found.
+    let caps = app.protection_caps(&default).unwrap_or_else(|| {
         Capabilities::uniform(&default, &Established::missing("not configured"))
     });
     let required = app.required_protections(&default);
@@ -117,13 +119,35 @@ pub async fn status_of(app: &App) -> AdminStatus {
             max_memory: app.config.limits.host_memory,
         },
         content_mode: app.config.content.mode,
-        warnings: app.warnings(),
+        warnings: {
+            let mut warnings = app.warnings();
+            warnings.extend(held_warnings(app).await);
+            warnings
+        },
         // What the store cannot say is left at nothing: the status is shown
         // also while the database is not reachable.
-        backends: super::backends::backend_infos(app)
-            .await
-            .unwrap_or_default(),
+        backends: super::backends::status_backend_infos(app).await,
     }
+}
+
+/// For each unprotected backend, what the Hub holds that content there
+/// may have read, as `check` and the start log say it: counts and space
+/// names, never a value.
+async fn held_warnings(app: &App) -> Vec<String> {
+    let unprotected = app.unprotected_backends();
+    if unprotected.is_empty() {
+        return Vec::new();
+    }
+    let Ok(exposure) = crate::safeguards::Exposure::of(&app.store).await else {
+        return Vec::new();
+    };
+    let default = app.backends.default_name();
+    unprotected
+        .iter()
+        .map(|name| exposure.sentence(name, default))
+        .filter(|sentence| !sentence.is_empty())
+        .map(|sentence| format!("backend unprotected: {sentence}"))
+        .collect()
 }
 
 pub async fn status(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {

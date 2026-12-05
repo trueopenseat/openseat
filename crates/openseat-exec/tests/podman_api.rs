@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 use openseat_exec::connect::Owner;
 use openseat_exec::podman::api::{
     self, ApiError, CALLS, Call, Client, ContainerInspect, ContainerSummary, Created, ImageInspect,
-    ImageSummary, Info, MAX_BODY, PREFIX, Ping, Version,
+    ImageSummary, Info, MAX_BODY, MAX_LIST_BODY, PREFIX, Ping, Version,
 };
 use openseat_exec::podman::spec::{
-    self, ContainerPlan, FIELDS, ImageEnv, Limits, MAINT_CAPABILITIES, Mount, Net, PASTA_OPTIONS,
-    Role, SECCOMP_PATH, SHIM_PATH,
+    self, ContainerPlan, DATA_ROOT, DNS_ADDRESS, FIELDS, ImageEnv, Limits, MAINT_CAPABILITIES,
+    Mount, Net, PASTA_OPTIONS, RUN_ROOT, Role, SECCOMP_PATH, SHIM_PATH,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -42,9 +42,10 @@ fn fixture(name: &str) -> Value {
     read_json(&fixture_dir().join(format!("{name}.json")))
 }
 
-/// The answers of the fifteen calls, and the answer to a create naming an
-/// absent image.
-const ANSWERS: [&str; 16] = [
+/// The answers of the fifteen calls, the answer to a create naming an
+/// absent image, and the create and inspect of a container with an allowed
+/// network.
+const ANSWERS: [&str; 18] = [
     "ping",
     "info",
     "version",
@@ -61,13 +62,37 @@ const ANSWERS: [&str; 16] = [
     "list",
     "delete",
     "create-absent-image",
+    "create-network",
+    "inspect-network",
 ];
 
 /// The fixtures that were recorded from a real Podman 4.9.3 by
-/// `tests/research/record-podman-fixtures.sh`: all of them, on x86_64. An
-/// answer written from the documentation would be left out here; the
-/// manifest says the same, file by file.
-const RECORDED: &[&str] = &ANSWERS;
+/// `tests/research/record-podman-fixtures.sh`, on x86_64: every answer.
+/// The manifest says the same, file by file.
+const RECORDED: &[&str] = &[
+    "ping",
+    "info",
+    "version",
+    "image-inspect",
+    "images",
+    "tag",
+    "untag",
+    "create",
+    "create-absent-image",
+    "create-network",
+    "start",
+    "stop",
+    "kill",
+    "wait",
+    "inspect",
+    "inspect-network",
+    "list",
+    "delete",
+];
+
+fn is_recorded(name: &str) -> bool {
+    fixture("manifest")["fixtures"][format!("{name}.json")] == "recorded"
+}
 
 fn call_named(name: &str) -> Call {
     match name {
@@ -174,16 +199,29 @@ struct Fake {
     _root: tempfile::TempDir,
     dir: PathBuf,
     seen: Arc<Mutex<Vec<Seen>>>,
+    /// What the client sent that a single plain request does not: bytes
+    /// after it on the connection, or a `Transfer-Encoding` of its own.
+    stray: Arc<Mutex<Vec<String>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Fake {
     fn drop(&mut self) {
         self.task.abort();
+        let stray = self.stray.lock().unwrap().clone();
+        if !stray.is_empty() && !std::thread::panicking() {
+            panic!("the client sent more than one plain request on a connection: {stray:?}");
+        }
     }
 }
 
-async fn read_request(stream: &mut tokio::net::UnixStream) -> Option<Seen> {
+/// Reads one request: its head, then exactly `Content-Length` bytes. A
+/// `Transfer-Encoding` header, or any byte that follows the request within
+/// 50 ms, is put in `stray`, and the fake fails its test when dropped.
+async fn read_request(
+    stream: &mut tokio::net::UnixStream,
+    stray: &Mutex<Vec<String>>,
+) -> Option<Seen> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let head_end = loop {
@@ -203,10 +241,16 @@ async fn read_request(stream: &mut tokio::net::UnixStream) -> Option<Seen> {
     let target = first.next()?.to_owned();
     let mut length = 0usize;
     for line in lines {
-        if let Some((name, value)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            length = value.trim().parse().ok()?;
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().ok()?;
+            }
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                stray
+                    .lock()
+                    .unwrap()
+                    .push(format!("{target}: Transfer-Encoding {}", value.trim()));
+            }
         }
     }
     let mut body = buf[head_end + 4..].to_vec();
@@ -216,6 +260,18 @@ async fn read_request(stream: &mut tokio::net::UnixStream) -> Option<Seen> {
             return None;
         }
         body.extend_from_slice(&chunk[..n]);
+    }
+    let mut extra = body.split_off(length.min(body.len()));
+    if let Ok(Ok(n)) =
+        tokio::time::timeout(Duration::from_millis(50), stream.read(&mut chunk)).await
+    {
+        extra.extend_from_slice(&chunk[..n]);
+    }
+    if !extra.is_empty() {
+        stray
+            .lock()
+            .unwrap()
+            .push(format!("{target}: {} bytes after the request", extra.len()));
     }
     Some(Seen {
         method,
@@ -308,16 +364,19 @@ impl Fake {
         std::fs::create_dir(&dir).unwrap();
         let listener = UnixListener::bind(dir.join("podman.sock")).unwrap();
         let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+        let stray: Arc<Mutex<Vec<String>>> = Arc::default();
         let reply: Replier = Arc::new(reply);
         let log = Arc::clone(&seen);
+        let strays = Arc::clone(&stray);
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
-                let (log, reply) = (Arc::clone(&log), Arc::clone(&reply));
+                let (log, reply, strays) =
+                    (Arc::clone(&log), Arc::clone(&reply), Arc::clone(&strays));
                 tokio::spawn(async move {
-                    let Some(request) = read_request(&mut stream).await else {
+                    let Some(request) = read_request(&mut stream, &strays).await else {
                         return;
                     };
                     log.lock().unwrap().push(request.clone());
@@ -330,6 +389,7 @@ impl Fake {
             _root: root,
             dir,
             seen,
+            stray,
             task,
         }
     }
@@ -547,7 +607,13 @@ async fn invoke(client: &Client, call: Call, args: &Value) -> Result<Outcome, Ap
                 .await?;
             Outcome::Done
         }
-        Call::Create => Outcome::Created(client.create(&instance_plan(arg(args, "image"))).await?),
+        Call::Create => {
+            let mut plan = instance_plan(arg(args, "image"));
+            if args["network"] == "pasta" {
+                plan.network = Net::Pasta;
+            }
+            Outcome::Created(client.create(&plan).await?)
+        }
         Call::Start => {
             client.start(arg(args, "id")).await?;
             Outcome::Done
@@ -664,7 +730,12 @@ fn agrees(outcome: &Outcome, response: &Value) {
             assert_eq!(json!(container.state.running), state["Running"]);
             assert_eq!(json!(container.state.conmon_pid), state["ConmonPid"]);
             assert_eq!(json!(container.state.pid), state["Pid"]);
-            assert_eq!(json!(container.state.exit_code), state["ExitCode"]);
+            // `ExitCode` only for a container that has exited.
+            if state["Status"] == "exited" && state["Running"] == false {
+                assert_eq!(json!(container.state.exit_code), state["ExitCode"]);
+            } else {
+                assert_eq!(container.state.exit_code, None);
+            }
             assert_eq!(json!(container.state.oom_killed), state["OOMKilled"]);
             assert_eq!(
                 container.config.labels,
@@ -748,6 +819,55 @@ fn the_create_fixtures_send_the_instance_body() {
         let fx = fixture(name);
         let image = arg(&fx["args"], "image");
         assert_eq!(fx["request"]["body"], fill(&template, image), "{name}");
+    }
+    // The network's: exactly what `create_body` makes for an instance
+    // with `Net::Pasta`, and differing from the instance's only in the
+    // network's three fields.
+    let fx = fixture("create-network");
+    let image = arg(&fx["args"], "image");
+    let mut plan = instance_plan(image);
+    plan.network = Net::Pasta;
+    assert_eq!(fx["request"]["body"], body(&plan));
+    let mut without = fx["request"]["body"].clone();
+    let instance = fill(&template, image);
+    for field in ["netns", "network_options", "dns_server"] {
+        assert_ne!(without[field], instance[field], "{field}");
+        without[field] = instance[field].clone();
+    }
+    assert_eq!(without, instance);
+}
+
+/// [4.3-C, finding 3] Once the recorder has run, the network's inspect
+/// shows pasta, its DNS server, and pasta started with exactly the body's
+/// options. Written from the documentation, only the client's reading of
+/// it is checked (by `each_call_sends_what_its_fixture_expects…`).
+#[tokio::test]
+async fn an_allowed_network_is_pasta_with_the_bodys_options() {
+    let fx = fixture("inspect-network");
+    let fake = Fake::start({
+        let fx = fx.clone();
+        move |_| Reply::of(&fx)
+    });
+    let container = fake
+        .client(TIMEOUT)
+        .inspect(arg(&fx["args"], "id"))
+        .await
+        .unwrap();
+    assert_eq!(container.id, bare(&fx["response"]["body"]["Id"]));
+    let host = &fx["response"]["body"]["HostConfig"];
+    assert_eq!(host["NetworkMode"], "pasta");
+    assert_eq!(host["Dns"], json!([DNS_ADDRESS]));
+    if is_recorded("inspect-network") {
+        let command = fx["observed"]["pasta_command"]
+            .as_str()
+            .expect("a recorded inspect-network.json holds pasta's command line");
+        let words: Vec<&str> = command.split_whitespace().collect();
+        assert!(
+            words
+                .windows(PASTA_OPTIONS.len())
+                .any(|w| w == PASTA_OPTIONS),
+            "pasta ran without the body's options in order: {command}"
+        );
     }
 }
 
@@ -877,8 +997,13 @@ async fn the_client_has_exactly_the_paths_of_calls() {
     assert_eq!(distinct.len(), 15);
 }
 
-/// The client's source names no path but those of `CALLS` and the prefix,
-/// so no request can be made to another path.
+/// What bounds the client to `CALLS` is its structure: the functions that
+/// make a target and send a request (`target`, `exchange`, `send`) are
+/// private, the path of each comes only from its `Call`, and each public
+/// call names one `Call`. This test cannot prove that; it is a second
+/// line, a scan of the source that fails if a path literal outside `CALLS`
+/// appears, if a forbidden path is named, or if a public call names no
+/// `Call` or more than one. The test above checks the paths on the wire.
 #[test]
 fn the_client_names_no_other_path() {
     let source =
@@ -914,6 +1039,26 @@ fn the_client_names_no_other_path() {
     ] {
         assert!(!code.contains(forbidden), "{forbidden}");
     }
+    // Each public call names exactly one `Call`, its own.
+    let client = code.split("impl Client {").nth(1).unwrap();
+    let client = client.split("\n}\n").next().unwrap();
+    let mut named = BTreeSet::new();
+    for function in client.split("pub async fn ").skip(1) {
+        let name = function.split('(').next().unwrap();
+        let calls: BTreeSet<&str> = function
+            .match_indices("Call::")
+            .map(|(at, _)| {
+                let rest = &function[at + 6..];
+                let end = rest
+                    .find(|c: char| !c.is_ascii_alphanumeric())
+                    .unwrap_or(rest.len());
+                &rest[..end]
+            })
+            .collect();
+        assert_eq!(calls.len(), 1, "{name} names {calls:?}");
+        named.extend(calls);
+    }
+    assert_eq!(named.len(), Call::ALL.len(), "{named:?}");
 }
 
 const HOSTILE_IDS: [&str; 10] = [
@@ -1002,7 +1147,7 @@ async fn a_hostile_argument_stays_one_segment_of_its_own_call() {
 async fn a_hostile_label_value_stays_in_its_filter() {
     let fake = Fake::start(|_| Reply::status(200, json!([])));
     let client = fake.client(TIMEOUT);
-    let value = "x\"],\"id\":[\"y&all=false";
+    let value = "x\"},\"id\":{\"y&all:false,\"";
     assert!(client.list("openseat.hub", value).await.unwrap().is_empty());
     let seen = fake.seen();
     let query = query_of(&seen[0]);
@@ -1210,12 +1355,15 @@ async fn statuses_are_mapped_as_libpod_documents_them() {
             answer["response"]["status"] = json!(code);
             let fake = Fake::start(move |_| Reply::of(&answer));
             match invoke(&fake.client(TIMEOUT), call, &args).await {
+                // 1xx is read by the HTTP layer itself, which then finds
+                // no final answer: still `Decode`, without the code.
                 Err(ApiError::Decode(message)) => {
                     assert!(message.contains(&call.to_string()), "{message}");
-                    assert!(message.contains(&code.to_string()), "{message}");
+                    assert!(
+                        code < 200 || message.contains(&code.to_string()),
+                        "{message}"
+                    );
                 }
-                // 1xx is read by the HTTP layer itself.
-                Err(ApiError::Unavailable(_)) if code < 200 => {}
                 other => panic!("{call} {code}: {other:?}"),
             }
         }
@@ -1380,11 +1528,11 @@ async fn an_answer_that_is_not_libpods_is_an_error_not_a_panic() {
         let err = invoke(&fake.client(TIMEOUT), call, &fx["args"])
             .await
             .expect_err(what);
+        // `Unavailable` is only a socket that cannot be reached: an answer,
+        // however malformed, is `Decode` (a report of a failed removal is
+        // a refusal).
         assert!(
-            matches!(
-                err,
-                ApiError::Decode(_) | ApiError::Unavailable(_) | ApiError::Status { .. }
-            ),
+            matches!(err, ApiError::Decode(_) | ApiError::Status { .. }),
             "{what}: {err:?}"
         );
         let text = err.to_string();
@@ -1396,7 +1544,7 @@ async fn an_answer_that_is_not_libpods_is_an_error_not_a_panic() {
 #[tokio::test]
 async fn missing_values_are_none_never_a_safe_default() {
     let fake = Fake::start(|_| Reply::status(200, json!({"Id": "b".repeat(64)})));
-    let container = fake.client(TIMEOUT).inspect("x").await.unwrap();
+    let container = fake.client(TIMEOUT).inspect(&"b".repeat(64)).await.unwrap();
     assert_eq!(container.state.status, None);
     assert_eq!(container.state.running, None);
     assert_eq!(container.state.conmon_pid, None);
@@ -1492,14 +1640,23 @@ fn every_body_holds_exactly_the_fields() {
             plan.role
         );
     }
-    // What §3's table leaves at the default is absent.
+    // What is left to libpod: the rootless user's own mapping, and fields
+    // whose default is the safe one (finding 8 of the review lists them).
+    // `userns`, `devices` and `privileged` were absent before the review
+    // round; they are now pinned (`the_fields_containers_conf_could_decide_are_pinned`).
     for absent in [
-        "userns",
         "idmappings",
         "annotations",
-        "devices",
-        "privileged",
         "cap_add_all",
+        "volumes",
+        "image_volumes",
+        "overlay_volumes",
+        "secrets",
+        "volumes_from",
+        "pod",
+        "sysctl",
+        "oom_score_adj",
+        "rootfs_propagation",
     ] {
         assert!(!wanted.contains(absent), "{absent}");
     }
@@ -1601,10 +1758,10 @@ fn the_sandbox_is_as_the_table_says() {
         );
         assert_eq!(b["read_only_filesystem"], json!(true), "{role:?}");
         assert_eq!(b["read_only_tmpfs"], json!(false), "{role:?}");
-        assert!(
-            b.get("idmappings").is_none() && b.get("userns").is_none(),
-            "{role:?}"
-        );
+        // The rootless user's own mapping: no `idmappings`, and `userns`
+        // pinned to it rather than left to containers.conf.
+        assert!(b.get("idmappings").is_none(), "{role:?}");
+        assert_eq!(b["userns"], json!({"nsmode": "host"}), "{role:?}");
         assert_eq!(
             b["resource_limits"],
             json!({
@@ -1742,6 +1899,21 @@ fn the_instance_fixture_differs_from_the_reference_only_where_it_must() {
         "portmappings",
         "expose",
         "resource_limits",
+        // Pinned by the review round (finding 8), each at the value the
+        // recorded inspect shows.
+        "privileged",
+        "oci_runtime",
+        "userns",
+        "pidns",
+        "ipcns",
+        "utsns",
+        "cgroupns",
+        "cgroups_mode",
+        "devices",
+        "shm_size",
+        "dns_search",
+        "hostadd",
+        "restart_policy",
     ]);
     for (key, value) in reference {
         if dropped.contains(key.as_str()) {
@@ -1949,8 +2121,8 @@ fn hostile_values_add_nothing() {
             value,
             |p, v| {
                 p.mounts.push(Mount {
-                    source: PathBuf::from(format!("/srv/{v}")),
-                    target: PathBuf::from("/srv/t"),
+                    source: PathBuf::from(format!("{RUN_ROOT}/i/{v}")),
+                    target: PathBuf::from(format!("{RUN_ROOT}/i/{v}")),
                     writable: false,
                 })
             },
@@ -1960,7 +2132,7 @@ fn hostile_values_add_nothing() {
                     mounts[mounts.len() - 2]["source"]
                         .as_str()
                         .unwrap()
-                        .strip_prefix("/srv/")
+                        .strip_prefix(&format!("{RUN_ROOT}/i/"))
                         .unwrap()
                 )
             },
@@ -1971,9 +2143,9 @@ fn hostile_values_add_nothing() {
             value,
             |p, v| {
                 p.mounts.push(Mount {
-                    source: PathBuf::from("/srv/s"),
-                    target: PathBuf::from(format!("/srv/{v}")),
-                    writable: false,
+                    source: PathBuf::from(format!("{DATA_ROOT}/logs/{v}.log")),
+                    target: PathBuf::from(format!("{DATA_ROOT}/logs/{v}.log")),
+                    writable: true,
                 })
             },
             |b, _| {
@@ -1982,7 +2154,9 @@ fn hostile_values_add_nothing() {
                     mounts[mounts.len() - 2]["destination"]
                         .as_str()
                         .unwrap()
-                        .strip_prefix("/srv/")
+                        .strip_prefix(&format!("{DATA_ROOT}/logs/"))
+                        .unwrap()
+                        .strip_suffix(".log")
                         .unwrap()
                 )
             },
@@ -2018,13 +2192,6 @@ fn hostile_values_in_the_plan_are_refused_where_they_could_mean_something() {
         refused("mounts", &|p| {
             p.mounts.push(Mount {
                 source: PathBuf::from(bad),
-                target: PathBuf::from("/srv/y"),
-                writable: false,
-            })
-        });
-        refused("mounts", &|p| {
-            p.mounts.push(Mount {
-                source: PathBuf::from("/x"),
                 target: PathBuf::from(bad),
                 writable: false,
             })
@@ -2047,7 +2214,7 @@ fn hostile_values_in_the_plan_are_refused_where_they_could_mean_something() {
     ] {
         refused("mounts", &|p| {
             p.mounts.push(Mount {
-                source: PathBuf::from("/srv/x"),
+                source: PathBuf::from(target),
                 target: PathBuf::from(target),
                 writable: true,
             })
@@ -2055,8 +2222,8 @@ fn hostile_values_in_the_plan_are_refused_where_they_could_mean_something() {
     }
     refused("mounts", &|p| {
         let m = Mount {
-            source: PathBuf::from("/srv/x"),
-            target: PathBuf::from("/srv/x"),
+            source: PathBuf::from(format!("{RUN_ROOT}/i/x")),
+            target: PathBuf::from(format!("{RUN_ROOT}/i/x")),
             writable: false,
         };
         p.mounts.push(m.clone());
@@ -2171,4 +2338,528 @@ fn the_manifest_says_which_fixtures_are_recorded() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------
+// The review round of 4.3-C: mounts as §3's mount table and C91 give them
+// (finding 1).
+
+fn same(path: &str, writable: bool) -> Mount {
+    Mount {
+        source: p(path),
+        target: p(path),
+        writable,
+    }
+}
+
+fn refused_mount(role: Role, mounts: &[Mount]) -> String {
+    let mut plan = plan(role);
+    plan.mounts.extend_from_slice(mounts);
+    let err = spec::create_body(&plan).expect_err("a mount outside the table was accepted");
+    assert_eq!(err.field, "mounts", "{role:?}: {err}");
+    err.reason
+}
+
+#[test]
+fn the_reviews_probes_are_refused() {
+    let space = format!("{DATA_ROOT}/data/spaces/{SPACE}");
+    for role in Role::ALL {
+        // The runtime's API socket directory, read-write.
+        refused_mount(role, &[same("/run/openseat-podman", true)]);
+        // Podman's storage, and the runtime user's home.
+        refused_mount(
+            role,
+            &[same(
+                "/var/lib/openseat-runtime/.local/share/containers",
+                true,
+            )],
+        );
+        refused_mount(role, &[same("/var/lib/openseat-runtime", false)]);
+        // The root.
+        refused_mount(role, &[same("/", false)]);
+        // The Hub's own trees.
+        refused_mount(role, &[same("/var/lib/openseat", false)]);
+        refused_mount(role, &[same("/run/openseat/h/x", true)]);
+        refused_mount(role, &[same("/etc", false)]);
+    }
+    // A target under the writable space mount.
+    let reason = refused_mount(Role::Instance, &[same(&format!("{space}/sub"), false)]);
+    assert!(reason.contains("maintenance"), "{reason}");
+    // And a source mounted elsewhere than at itself.
+    let reason = refused_mount(
+        Role::Instance,
+        &[Mount {
+            source: p(&format!("{RUN_ROOT}/i/x")),
+            target: p("/srv/x"),
+            writable: true,
+        }],
+    );
+    assert!(reason.contains("same path inside as outside"), "{reason}");
+}
+
+#[test]
+fn sources_are_the_places_of_the_table() {
+    use spec::{Place, place_of};
+    let d = |rest: &str| format!("{DATA_ROOT}/{rest}");
+    let r = |rest: &str| format!("{RUN_ROOT}/{rest}");
+    let cases: Vec<(String, Option<Place>)> = vec![
+        (d("data/bundles/s/b"), Some(Place::Bundle)),
+        (d("data/envs/k"), Some(Place::Env)),
+        (d("data/spaces/s"), Some(Place::SpaceData)),
+        (d("data/runs/r/work"), Some(Place::RunTree)),
+        (d("data/runs/r/output"), Some(Place::RunTree)),
+        (d("logs/instance-x.log"), Some(Place::Log)),
+        (d("transfer/op"), Some(Place::Transfer)),
+        (r("i/x"), Some(Place::RunDir)),
+        (r("h/x"), Some(Place::HubSocketDir)),
+        (r("b/x"), Some(Place::ProxySocketDir)),
+        (d("data/bundles/s"), Some(Place::DataTree)),
+        (d("data/spaces/s/deeper"), Some(Place::DataTree)),
+        (d("data/runs/r"), Some(Place::DataTree)),
+        (DATA_ROOT.into(), None),
+        (d("data"), None),
+        (d("data/spaces"), None),
+        (d("data/other/x"), None),
+        (d("logs"), None),
+        (d("logs/x"), None),
+        (d("logs/.log"), None),
+        (d("logs/a/b.log"), None),
+        (d("transfer"), None),
+        (d("transfer/op/x"), None),
+        (d("other"), None),
+        (RUN_ROOT.into(), None),
+        (r("i"), None),
+        (r("i/x/y"), None),
+        (r("x/y"), None),
+        (format!("{DATA_ROOT}x/data/spaces/s"), None),
+        (format!("{RUN_ROOT}x/i/x"), None),
+        ("/".into(), None),
+    ];
+    for (path, place) in cases {
+        assert_eq!(place_of(&path), place, "{path}");
+    }
+    assert_eq!(DATA_ROOT, "/var/lib/openseat-podman");
+    assert_eq!(RUN_ROOT, "/run/openseat-ctr");
+}
+
+#[test]
+fn read_only_and_role_rules_follow_the_table() {
+    let d = |rest: &str| format!("{DATA_ROOT}/{rest}");
+    for role in Role::ALL {
+        if role == Role::Maint {
+            continue;
+        }
+        // A bundle is read-only.
+        refused_mount(role, &[same(&d("data/bundles/s/other"), true)]);
+        // A transfer directory and any other tree are maintenance's.
+        refused_mount(role, &[same(&d("transfer/op"), true)]);
+        refused_mount(role, &[same(&d("data/spaces/s/deeper"), true)]);
+    }
+    // An environment is read-only but for its own build.
+    for role in [Role::Instance, Role::Run, Role::Probe, Role::SelfTest] {
+        refused_mount(role, &[same(&d("data/envs/other"), true)]);
+    }
+    assert!(spec::check(&plan(Role::Build)).is_ok());
+    // Maintenance: one tree or runtime directory, one transfer, one log.
+    let mut maint = plan(Role::Maint);
+    maint.mounts = vec![
+        same(&d("data/bundles/s/b"), true),
+        same(&d("transfer/op"), true),
+        same(&d("logs/maint-x.log"), true),
+    ];
+    assert_eq!(spec::check(&maint), Ok(()));
+    maint.mounts = vec![same(&d("data/spaces/s/deeper/still"), true)];
+    assert_eq!(spec::check(&maint), Ok(()));
+    maint.mounts = vec![same(&format!("{RUN_ROOT}/i/x"), true)];
+    assert_eq!(spec::check(&maint), Ok(()));
+    refused_mount(Role::Maint, &[same(&d("data/envs/k"), false)]);
+    refused_mount(Role::Maint, &[same(&format!("{RUN_ROOT}/i/x"), true)]);
+    refused_mount(Role::Maint, &[same(&format!("{RUN_ROOT}/h/x"), true)]);
+    let mut two = plan(Role::Maint);
+    two.mounts = vec![same(&d("transfer/a"), true), same(&d("transfer/b"), true)];
+    assert_eq!(spec::check(&two).unwrap_err().field, "mounts");
+    // No mount inside another, the same one twice included.
+    let mut nested = plan(Role::Maint);
+    nested.mounts = vec![
+        same(&d("data/spaces/s"), true),
+        same(&d("transfer/op"), true),
+    ];
+    assert_eq!(spec::check(&nested), Ok(()));
+    let mut twice = plan(Role::Instance);
+    twice.mounts.push(twice.mounts[0].clone());
+    let err = spec::check(&twice).unwrap_err();
+    assert!(err.reason.contains("one inside the other"), "{err}");
+}
+
+// ---------------------------------------------------------------------
+// Total sizes (finding 4).
+
+#[test]
+fn the_totals_are_bounded_as_go_writes_them() {
+    use spec::{
+        MAX_BODY_BYTES, MAX_COMMAND_BYTES, MAX_ENV_BYTES, MAX_LABEL_BYTES, MAX_LISTED_BYTES,
+        MAX_LISTED_CONTAINERS, MAX_MOUNT_BYTES,
+    };
+    // The arithmetic of `list` (also asserted in `spec`).
+    const {
+        assert!(
+            MAX_COMMAND_BYTES + MAX_LABEL_BYTES + MAX_MOUNT_BYTES / 2 + 2048 <= MAX_LISTED_BYTES
+        );
+        assert!(MAX_LISTED_BYTES * MAX_LISTED_CONTAINERS <= MAX_LIST_BODY);
+        assert!(
+            MAX_COMMAND_BYTES + MAX_LABEL_BYTES + MAX_ENV_BYTES + MAX_MOUNT_BYTES + 4096
+                <= MAX_BODY_BYTES
+        );
+    }
+    // The command: many short arguments add up.
+    let mut many = plan(Role::Instance);
+    many.shim_args = vec!["exec".into()];
+    many.shim_args.extend((0..3000).map(|_| "ab".to_owned()));
+    assert_eq!(spec::check(&many).unwrap_err().field, "command");
+    // `<` is 6 bytes in Go's JSON: 1,400 of them are 8,402.
+    let mut angled = plan(Role::Instance);
+    angled.shim_args.push("<".repeat(1400));
+    assert_eq!(spec::check(&angled).unwrap_err().field, "command");
+    angled.shim_args.pop();
+    angled.shim_args.push("a".repeat(1400));
+    assert_eq!(spec::check(&angled), Ok(()));
+    // The labels.
+    let mut labels = plan(Role::Instance);
+    for i in 0..40 {
+        labels
+            .labels
+            .insert(format!("openseat.l{i}"), "v".repeat(100));
+    }
+    assert_eq!(spec::check(&labels).unwrap_err().field, "labels");
+    // The environment.
+    let mut env = plan(Role::Instance);
+    env.image_env.path = "/".repeat(3000);
+    env.image_env.lang = Some("&".repeat(300));
+    assert_eq!(spec::check(&env).unwrap_err().field, "env");
+    // The mounts.
+    let mut mounts = plan(Role::Instance);
+    for i in 0..9 {
+        mounts
+            .mounts
+            .push(same(&format!("{RUN_ROOT}/i/{i}{}", "x".repeat(500)), true));
+    }
+    assert_eq!(spec::check(&mounts).unwrap_err().field, "mounts");
+    // The largest plan `check` accepts still makes a body under the bound,
+    // and its part of `list` stays under `MAX_LISTED_BYTES`.
+    let mut big = plan(Role::Instance);
+    let room = |used: usize, max: usize| (max - used) / 6 - 8;
+    let command = spec::go_json_len("exec") + 3;
+    big.shim_args.truncate(1);
+    big.shim_args
+        .push("<".repeat(room(command, MAX_COMMAND_BYTES)));
+    assert_eq!(spec::check(&big), Ok(()));
+    let b = body(&big);
+    let size = serde_json::to_vec(&b).unwrap().len();
+    assert!(size <= MAX_BODY_BYTES, "{size}");
+}
+
+// ---------------------------------------------------------------------
+// The client's answers (findings 2, 5, 6, 7, 9, 10).
+
+const WARNING: &str = "Your kernel does not support pids limit capabilities or the cgroup is \
+                       not mounted. PIDs limit discarded.";
+
+#[tokio::test]
+async fn a_warning_on_create_deletes_the_container_and_fails() {
+    let created = fixture("create");
+    let deleted = fixture("delete");
+    let id = bare(&created["response"]["body"]["Id"]);
+    let fake = Fake::start(move |seen| {
+        if seen.method == "POST" {
+            let mut answer = created.clone();
+            answer["response"]["status"] = json!(201);
+            answer["response"]["body"]["Warnings"] =
+                json!([format!("{WARNING}\n\u{1b}[31m{}", "w".repeat(1000))]);
+            Reply::of(&answer)
+        } else {
+            Reply::of(&deleted)
+        }
+    });
+    let err = fake
+        .client(TIMEOUT)
+        .create(&instance_plan(IMAGE))
+        .await
+        .unwrap_err();
+    let ApiError::Warning(message) = &err else {
+        panic!("{err:?}");
+    };
+    assert!(message.contains(WARNING), "{message}");
+    assert!(message.contains("it was deleted"), "{message}");
+    assert!(
+        message.contains(&id) && message.contains(IMAGE),
+        "{message}"
+    );
+    assert!(
+        !message.contains('\n') && !message.contains('\u{1b}'),
+        "{message}"
+    );
+    assert!(message.len() < 1000, "cut: {}", message.len());
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 2, "the create and the delete");
+    assert_eq!(seen[1].method, "DELETE");
+    assert_eq!(
+        seen[1].target,
+        format!("{PREFIX}/containers/{id}?force=true"),
+        "the container just made, by its id"
+    );
+    // A delete that fails is said too.
+    let created = fixture("create");
+    let fake = Fake::start(move |seen| {
+        if seen.method == "POST" {
+            let mut answer = created.clone();
+            answer["response"]["status"] = json!(201);
+            answer["response"]["body"]["Warnings"] = json!([WARNING]);
+            Reply::of(&answer)
+        } else {
+            refusal(500)
+        }
+    });
+    let err = fake
+        .client(TIMEOUT)
+        .create(&instance_plan(IMAGE))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ApiError::Warning(m) if m.contains("deleting it failed")),
+        "{err:?}"
+    );
+    // No warning: the container is kept.
+    let created = fixture("create");
+    let fake = Fake::start(move |_| {
+        let mut answer = created.clone();
+        answer["response"]["status"] = json!(201);
+        Reply::of(&answer)
+    });
+    let made = fake
+        .client(TIMEOUT)
+        .create(&instance_plan(IMAGE))
+        .await
+        .unwrap();
+    assert!(made.warnings.is_empty());
+    assert_eq!(fake.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn a_delete_report_with_any_err_is_not_removed() {
+    let full = "a".repeat(64);
+    for err in [
+        json!({}),
+        json!(""),
+        json!("busy"),
+        json!(0),
+        json!(false),
+        json!([]),
+        json!({"msg": "x"}),
+    ] {
+        let reply = json!([{"Id": full, "Err": err}]);
+        let fake = Fake::start(move |_| Reply::status(200, reply.clone()));
+        let result = fake.client(TIMEOUT).delete(&full).await;
+        assert!(
+            matches!(&result, Err(ApiError::Status { code: 200, .. })),
+            "{err}: {result:?}"
+        );
+    }
+    for ok in [json!([{"Id": full}]), json!([{"Id": full, "Err": null}])] {
+        let fake = Fake::start(move |_| Reply::status(200, ok.clone()));
+        fake.client(TIMEOUT).delete(&full).await.unwrap();
+    }
+    // A report about another container.
+    let other = json!([{"Id": "b".repeat(64)}]);
+    let fake = Fake::start(move |_| Reply::status(200, other.clone()));
+    assert!(fake.client(TIMEOUT).delete(&full).await.is_err());
+}
+
+#[tokio::test]
+async fn list_refuses_an_empty_value_and_pattern_characters() {
+    let fake = Fake::start(|_| Reply::status(200, json!([])));
+    let client = fake.client(TIMEOUT);
+    for (key, value) in [
+        ("openseat.hub", ""),
+        ("openseat.*", "x"),
+        ("openseat.h?b", "x"),
+        ("openseat.[h]", "x"),
+        ("openseat.hub=x", "x"),
+        ("openseat.Hub", "x"),
+        ("org.other", "x"),
+        ("openseat.hub", "*"),
+        ("openseat.hub", "a?"),
+        ("openseat.hub", "[a-z]"),
+        ("openseat.hub", "a]"),
+        ("openseat.hub", "a\\b"),
+        ("openseat.hub", "a=b"),
+    ] {
+        assert!(
+            matches!(client.list(key, value).await, Err(ApiError::Argument(_))),
+            "{key} {value}"
+        );
+    }
+    assert!(fake.seen().is_empty(), "nothing was sent");
+    assert!(client.list("openseat.hub", "fixture-hub").await.is_ok());
+}
+
+#[tokio::test]
+async fn a_huge_grace_is_cut_to_a_day_and_a_short_one_is_not_zero() {
+    let fake = Fake::start(|_| Reply::empty(204));
+    let client = fake.client(TIMEOUT);
+    for grace in [
+        Duration::MAX,
+        Duration::from_secs(u64::MAX),
+        Duration::from_secs(90_000),
+    ] {
+        client.stop("x", grace).await.unwrap();
+    }
+    client.stop("x", Duration::from_millis(1)).await.unwrap();
+    client.stop("x", Duration::ZERO).await.unwrap();
+    let timeouts: Vec<String> = fake
+        .seen()
+        .iter()
+        .map(|s| query_of(s)["timeout"].clone())
+        .collect();
+    assert_eq!(timeouts, ["86400", "86400", "86400", "1", "0"]);
+    assert_eq!(api::MAX_STOP_GRACE, Duration::from_secs(86_400));
+}
+
+#[tokio::test]
+async fn inspect_answers_about_the_container_asked_for() {
+    let fx = fixture("inspect");
+    let body = fx["response"]["body"].clone();
+    let id = bare(&body["Id"]);
+    let name = body["Name"].as_str().unwrap().to_owned();
+    let fake = Fake::start(move |_| Reply::status(200, body.clone()));
+    let client = fake.client(TIMEOUT);
+    client.inspect(&id).await.unwrap();
+    client.inspect(&name).await.unwrap();
+    for other in [
+        "b".repeat(64),
+        "openseat-other".to_owned(),
+        id[..12].to_owned(),
+    ] {
+        assert!(
+            matches!(client.inspect(&other).await, Err(ApiError::Decode(_))),
+            "{other}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn wait_passes_on_only_an_exit_status() {
+    for (text, ok) in [
+        ("0", Some(0)),
+        ("137", Some(137)),
+        ("255", Some(255)),
+        ("-1", None),
+        ("256", None),
+        ("-2147483648", None),
+        ("99999999999", None),
+    ] {
+        let fake = Fake::start(move |_| Reply::Answer {
+            status: 200,
+            headers: Vec::new(),
+            body: text.as_bytes().to_vec(),
+        });
+        let result = fake.client(TIMEOUT).wait("x", TIMEOUT).await;
+        match ok {
+            Some(code) => assert_eq!(result, Ok(code), "{text}"),
+            None => assert!(
+                matches!(result, Err(ApiError::Decode(_))),
+                "{text}: {result:?}"
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_exit_code_of_a_container_that_runs_is_none() {
+    let id = "c".repeat(64);
+    let state = |status: &str, running: bool, code: i32| json!({"Id": id, "State": {"Status": status, "Running": running, "ExitCode": code}});
+    for (answer, wanted) in [
+        (state("running", true, 0), None),
+        (state("created", false, 0), None),
+        (state("paused", false, 0), None),
+        (state("exited", true, 0), None),
+        (state("exited", false, 3), Some(3)),
+        (state("stopped", false, 0), Some(0)),
+        (
+            json!({"Id": id, "State": {"Status": "exited", "ExitCode": 1}}),
+            None,
+        ),
+    ] {
+        let reply = answer.clone();
+        let fake = Fake::start(move |_| Reply::status(200, reply.clone()));
+        let container = fake.client(TIMEOUT).inspect(&id).await.unwrap();
+        assert_eq!(container.state.exit_code, wanted, "{answer}");
+    }
+    let listed = json!([
+        {"Id": id, "State": "running", "Exited": false, "ExitCode": 0},
+        {"Id": id, "State": "exited", "Exited": true, "ExitCode": 2},
+        {"Id": id, "State": "created", "ExitCode": 0},
+    ]);
+    let fake = Fake::start(move |_| Reply::status(200, listed.clone()));
+    let codes: Vec<Option<i32>> = fake
+        .client(TIMEOUT)
+        .list("openseat.hub", "h")
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.exit_code)
+        .collect();
+    assert_eq!(codes, [None, Some(2), None]);
+}
+
+#[tokio::test]
+async fn a_malformed_answer_is_decode_and_only_no_socket_is_unavailable() {
+    for raw in [
+        b"SSH-2.0-OpenSSH\r\n\r\n".to_vec(),
+        Vec::new(),
+        b"HTTP/1.1 200 OK\r\nBad Header\r\n\r\n".to_vec(),
+        b"HTTP/1.1 2000 OK\r\n\r\n".to_vec(),
+        format!("HTTP/1.1 200 OK\r\nX: {}\r\n\r\n", "x".repeat(1 << 20)).into_bytes(),
+    ] {
+        let fake = Fake::start(move |_| Reply::Raw(raw.clone()));
+        let err = fake.client(TIMEOUT).info().await.unwrap_err();
+        assert!(
+            matches!(&err, ApiError::Decode(m) if m.contains("`GET /info`")),
+            "{err:?}"
+        );
+    }
+}
+
+/// A list may be as large as the Hub's largest number of containers
+/// makes it: more than `MAX_BODY`, up to `MAX_LIST_BODY`.
+#[tokio::test]
+async fn a_list_may_be_larger_than_other_answers() {
+    assert_eq!(MAX_LIST_BODY, 32 << 20);
+    let entry = json!({"Id": "d".repeat(64), "Labels": {"openseat.x": "y".repeat(4000)}});
+    let many: Vec<Value> = (0..1500).map(|_| entry.clone()).collect();
+    let list = Value::Array(many);
+    assert!(serde_json::to_vec(&list).unwrap().len() > MAX_BODY);
+    let fake = Fake::start(move |_| Reply::status(200, list.clone()));
+    let found = fake
+        .client(TIMEOUT)
+        .list("openseat.hub", "h")
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1500);
+}
+
+/// Bytes after the one request the stand-in expects fail its test.
+#[tokio::test]
+async fn the_stand_in_fails_on_bytes_after_the_request() {
+    let fake = Fake::start(|_| Reply::of(&fixture("ping")));
+    let mut stream = tokio::net::UnixStream::connect(fake.dir.join("podman.sock"))
+        .await
+        .unwrap();
+    stream
+        .write_all(b"GET /v4.0.0/libpod/_ping HTTP/1.1\r\nHost: d\r\n\r\nGET /x HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer).await;
+    assert!(!fake.stray.lock().unwrap().is_empty());
+    fake.stray.lock().unwrap().clear();
 }

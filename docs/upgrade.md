@@ -365,8 +365,16 @@ What happens, and what the test checks:
     keeps them. Run `openseat-hub check` with the new program before the
     upgrade: its `safeguards:` section names each backend that would be
     unprotected. Until the probe has run (the helper is not running yet)
-    nothing is withheld, and the Hub starts in every case. Deleting
-    secrets, integrations and connections stays allowed. A test of the
+    nothing is withheld, and the Hub starts in every case. Stage 3d
+    recorded no probe, so nothing from before the upgrade counts as
+    decided; from the first probe on, what a probe decided is kept until
+    a probe decides it again, also across a restart while the helper is
+    down. Deleting secrets, integrations and connections stays allowed.
+    Secrets, integrations and connections stored before the probe found
+    the backend unprotected are kept, and secrets are still given to
+    instances: content there may have read them. The log, `openseat-hub
+    check` and `openseat admin status` name the spaces that hold secrets
+    and count the integrations and connections; replace them. A test of the
     upgrade shows both cases on a database of migration 16
     (`an_upgrade_keeps_integrations_unless_the_probe_finds_identity_shared`).
 *   **The helper's protocol.** The Hub of stage 2b, milestone 3, speaks
@@ -445,7 +453,9 @@ openseat admin rebuild --all
 The spaces are taken one after another; each is a deployment of its
 active version by the administrator, with the trigger `rebuild`. A space
 whose build fails keeps what it had and is listed as `failed`; the cause
-is in its deployment's log. A space that follows a branch goes on
+is in its deployment's log. An environment built again in its place is
+kept beside it until the new one is finished, and put back if the build
+fails or is cancelled. A space that follows a branch goes on
 following it. A space with an integration attached as `owner` is skipped
 unless `--include-owner-integrations` is given, since its owner must
 approve it again afterwards. See `openseat admin rebuild` in
@@ -485,6 +495,17 @@ not be read", and so does `openseat deploy --follow <id>` for such a
 deployment. A client of stage 4 or later reads a trigger, a state or a
 protection it does not know and shows it as `unknown`, or leaves the
 protection out.
+
+## Containers
+
+An upgrade to a package with the `podman` kind changes nothing for an
+installation without a `podman` backend. The package gains two files,
+`/usr/lib/openseat/shim` and `/usr/lib/openseat/seccomp.json`, and no
+user, group, directory or mode. The host set-up of that backend is a
+separate step that root runs only when it wants the backend
+([podman.md](./podman.md)). When a new release changes the set-up, its
+version (`/etc/openseat/podman-setup`) changes: print the set-up again and
+run it; it keeps what is already right.
 
 ## If the upgrade fails
 

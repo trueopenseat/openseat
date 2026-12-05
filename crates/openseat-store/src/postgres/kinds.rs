@@ -360,6 +360,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(backends::ADD_BACKEND),
     ),
     ("set_backend_state", Kind::R, Guard::None),
+    (
+        "update_space_moved",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
     ("assign_unassigned", Kind::N, Guard::None),
     ("record_space_backend", Kind::R, Guard::None),
     ("set_space_backend", Kind::R, Guard::None),

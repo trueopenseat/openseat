@@ -120,7 +120,12 @@ const RESTRICTED: &[(&str, &[&str])] = &[
 type Allowed = &'static [(&'static str, Option<&'static [&'static str]>)];
 const SOLE_DEPENDENCIES: &[(&str, Allowed)] = &[(
     "openseat-shim",
-    &[("rustix", None), ("nix", Some(&["signal"]))],
+    &[
+        ("rustix", None),
+        // `signal` turns `process` on in nix itself: both are named, so
+        // that the rule says what is compiled in.
+        ("nix", Some(&["signal", "process"])),
+    ],
 )];
 
 /// Features that are for tests only: (crate, feature). A dev-dependency may
@@ -868,12 +873,12 @@ mod tests {
     }
 
     #[test]
-    fn the_shim_depends_on_rustix_and_nix_with_signal_only() {
+    fn the_shim_depends_on_rustix_and_nix_with_signal_and_process_only() {
         let mut g = BTreeMap::new();
         let shim = |list: Vec<Dep>| ("openseat-shim".to_owned(), list);
         let (k, v) = shim(vec![
             dep("rustix", None, &["fs", "process"]),
-            dep("nix", None, &["signal"]),
+            dep("nix", None, &["signal", "process"]),
             dep("tempfile", Some("dev"), &[]),
         ]);
         g.insert(k, v);
@@ -891,7 +896,9 @@ mod tests {
         g.insert(k, v);
         assert_eq!(
             sole_violations(&g),
-            ["crate `openseat-shim` may use `nix` only with the features [\"signal\"], not `user`"]
+            [
+                "crate `openseat-shim` may use `nix` only with the features [\"signal\", \"process\"], not `user`"
+            ]
         );
         let mut with_defaults = dep("nix", None, &["signal"]);
         with_defaults.default_features = true;

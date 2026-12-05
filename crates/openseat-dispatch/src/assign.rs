@@ -108,6 +108,15 @@ impl SpaceCore {
         if let Some(refused) = &self.refused {
             return self.refusal(refused.code, &refused.message);
         }
+        if let Some(spec) = &self.current
+            && self.ctx.held_back(self.space, spec.version_id)
+        {
+            return self.refusal(
+                ErrorCode::SpaceAtCapacity,
+                "the space is being moved to another backend and starts again in a moment; \
+                 try again shortly",
+            );
+        }
         if self.backoff.is_active() {
             return self.refusal(
                 ErrorCode::SpaceCrashLoop,
@@ -273,7 +282,10 @@ impl SpaceCore {
                 .instances
                 .values()
                 .any(|i| i.generation == self.generation && i.state == InstanceState::Starting);
-            if !(on_its_way || self.can_grow()) || (!counted && self.waiting() >= limit) {
+            // A space a move holds starts again in a moment: its page
+            // waits as for a start (C57).
+            let held = self.ctx.held_back(self.space, spec.version_id);
+            if !(on_its_way || held || self.can_grow()) || (!counted && self.waiting() >= limit) {
                 self.page_demand.remove(&key);
                 return done(Acquired::AtCapacity(self.capacity_refusal()));
             }

@@ -150,7 +150,7 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// `backend.not_allowed` unless `user` is a member of one of the
     /// backend's `publishers`, when it has any. Administrators too (C29).
-    async fn check_publishers(&self, name: &str, user: UserId) -> Result<()> {
+    pub(crate) async fn check_publishers(&self, name: &str, user: UserId) -> Result<()> {
         let Some(groups) = self
             .inner
             .config

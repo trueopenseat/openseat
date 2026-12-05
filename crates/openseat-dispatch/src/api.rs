@@ -685,6 +685,40 @@ impl Dispatcher {
         let _ = gone.wait_for(|gone| *gone).await;
     }
 
+    /// Holds the space for a move (C57) until the [`Hold`] is dropped:
+    /// its instances drain, as after a change of spec, and no instance of
+    /// it starts but those of the version [`Hold::allow`] names, the
+    /// move's own deployment's. Requests wait meanwhile, as they wait for
+    /// a start, until their time runs out. A change of spec to another
+    /// version fails with `deploy.in_progress`. A newer hold of the space
+    /// replaces this one.
+    pub fn hold(&self, space: SpaceId) -> Hold {
+        let token = self.ctx.next_hold.fetch_add(1, Ordering::SeqCst);
+        if let Some(shared) = self.find(space) {
+            let mut core = shared.lock();
+            self.ctx.holds().insert(space, (token, None));
+            let now = self.ctx.clock.now();
+            core.cancel_rollout(
+                ErrorCode::DeployInProgress,
+                "the space is being moved to another backend",
+                now,
+            );
+            let ids: Vec<_> = core.instances.keys().cloned().collect();
+            for id in ids {
+                core.drain(&id, "space_moving", now);
+            }
+            drop(core);
+            shared.poke();
+        } else {
+            self.ctx.holds().insert(space, (token, None));
+        }
+        Hold {
+            dispatcher: self.clone(),
+            space,
+            token,
+        }
+    }
+
     /// Asks for a slot.
     ///
     /// A request of an existing session is granted at once. Otherwise a
@@ -938,5 +972,91 @@ impl WaitGuard<'_> {
 impl Drop for WaitGuard<'_> {
     fn drop(&mut self) {
         self.leave();
+    }
+}
+
+/// A space held for a move (C57). Dropping it lets the space start
+/// instances again.
+pub struct Hold {
+    dispatcher: Dispatcher,
+    space: SpaceId,
+    token: u64,
+}
+
+impl fmt::Debug for Hold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hold")
+            .field("space", &self.space)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Hold {
+    pub fn space(&self) -> SpaceId {
+        self.space
+    }
+
+    /// Lets instances of `version` start: the move's own deployment's.
+    /// Instances of any other version still do not.
+    pub fn allow(&self, version: VersionId) {
+        if let Some(held) = self.dispatcher.ctx.holds().get_mut(&self.space)
+            && held.0 == self.token
+        {
+            held.1 = Some(version);
+        }
+        if let Some(shared) = self.dispatcher.find(self.space) {
+            shared.poke();
+        }
+    }
+
+    /// How many instances of the space are left that are not of the
+    /// version allowed: starting, ready, draining or stopping.
+    pub fn others_left(&self) -> usize {
+        let allowed = self
+            .dispatcher
+            .ctx
+            .holds()
+            .get(&self.space)
+            .and_then(|(_, allowed)| *allowed);
+        self.dispatcher.find(self.space).map_or(0, |shared| {
+            shared
+                .lock()
+                .instances
+                .values()
+                .filter(|i| Some(i.version_id) != allowed)
+                .count()
+        })
+    }
+
+    /// Waits until every instance of the space that is not of the version
+    /// allowed has ended: drained, then stopped. A drain ends when the
+    /// instance's sessions end or its drain time runs out.
+    pub async fn drained(&self) {
+        loop {
+            if self.others_left() == 0 {
+                return;
+            }
+            if let Some(shared) = self.dispatcher.find(self.space) {
+                shared.poke();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        {
+            let mut holds = self.dispatcher.ctx.holds();
+            if holds
+                .get(&self.space)
+                .is_some_and(|(t, _)| *t == self.token)
+            {
+                holds.remove(&self.space);
+            }
+        }
+        if let Some(shared) = self.dispatcher.find(self.space) {
+            shared.poke();
+        }
     }
 }

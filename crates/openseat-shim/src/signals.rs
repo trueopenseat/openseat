@@ -7,7 +7,10 @@
 //! the signals of [`PASSED_ON`] as the first thing it does, before it
 //! starts any thread, so that every thread has them blocked. A blocked
 //! signal stays pending, even for the first process; one thread waits for
-//! them (`sigwait`) and sends each to the workload's process group.
+//! them (`sigwait`) and sends each to the workload's process group and its
+//! first process; as the first process of a pid namespace, to every other
+//! process of the namespace as well (`kill(-1, …)`), since a stop of the
+//! container is meant for all of them, whatever group they are in.
 //!
 //! *   A signal that arrives before the command has started stays pending
 //!     and is passed on as soon as it has started.
@@ -77,12 +80,21 @@ impl Group {
         *self.lock() = None;
     }
 
-    /// Sends `signal` to the group, if there still is one. The lock is
-    /// held while it is sent, so that [`Group::clear`] waits for it.
+    /// Sends `signal` to the group and to its first process (which may
+    /// have moved itself into another group), if there still is one; as
+    /// the first process of a pid namespace, to every other process of
+    /// the namespace too: a stop of the container is meant for all of
+    /// them. The lock is held while it is sent, so that [`Group::clear`]
+    /// waits for it.
     pub fn send(&self, signal: Signal) {
         let group = self.lock();
         if let Some(leader) = *group {
-            let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(leader), signal);
+            let pid = nix::unistd::Pid::from_raw(leader);
+            let _ = nix::sys::signal::killpg(pid, signal);
+            let _ = nix::sys::signal::kill(pid, signal);
+            if crate::sweep::is_init() {
+                let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(-1), signal);
+            }
         }
     }
 }
@@ -112,8 +124,8 @@ pub fn pass_on(group: Arc<Group>) -> std::io::Result<()> {
 /// opens afterwards is close-on-exec, so that the command gets only
 /// standard input, output and error. The numbers are read from
 /// `/proc/self/fd`; the descriptor of that listing is closed before the
-/// others are. Without `/proc`, every number below the limit of open
-/// files (at most 65,536) is closed.
+/// others are. Without `/proc`, every number below the hard limit of open
+/// files is closed (a million calls for the usual limit).
 pub fn close_inherited() {
     let listed: Option<Vec<i32>> = std::fs::read_dir("/proc/self/fd").ok().map(|dir| {
         dir.filter_map(Result::ok)
@@ -122,15 +134,23 @@ pub fn close_inherited() {
     });
     // The listing's own descriptor is closed here, when `dir` is dropped;
     // closing its number again fails with EBADF, which is ignored.
-    let numbers = listed.unwrap_or_else(|| {
-        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile)
-            .current
-            .unwrap_or(65_536)
-            .min(65_536);
-        (3..i32::try_from(limit).unwrap_or(65_536)).collect()
-    });
-    for fd in numbers.into_iter().filter(|fd| *fd > 2) {
-        let _ = nix::unistd::close(fd);
+    match listed {
+        Some(numbers) => {
+            for fd in numbers.into_iter().filter(|fd| *fd > 2) {
+                let _ = nix::unistd::close(fd);
+            }
+        }
+        None => {
+            // No descriptor can be at or above the hard limit of open
+            // files, which the kernel caps (`fs.nr_open`).
+            let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile)
+                .maximum
+                .unwrap_or(u64::from(u32::MAX));
+            let limit = i32::try_from(limit).unwrap_or(i32::MAX);
+            for fd in 3..limit {
+                let _ = nix::unistd::close(fd);
+            }
+        }
     }
 }
 

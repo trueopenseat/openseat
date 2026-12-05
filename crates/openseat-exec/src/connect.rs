@@ -526,6 +526,12 @@ mod tests {
             "openseat-helper/src/probe.rs",
             "openseat-helper/src/probe_run.rs",
             "openseat-helper/src/relay.rs",
+            // The shim runs inside a unit or a container, as the user of
+            // the workload, never as the Hub: the relay of a build to its
+            // proxy, which moved here from the helper, and its probe of
+            // what a container can connect to.
+            "openseat-shim/src/relay.rs",
+            "openseat-shim/src/probe.rs",
         ];
         let needles = [
             "UnixStream::connect",

@@ -181,6 +181,9 @@ impl RebuildRepo for PgStore {
             row.state,
             RebuildSpaceState::Succeeded | RebuildSpaceState::Failed | RebuildSpaceState::Skipped
         );
+        // A move under way when its rebuild ended goes on: its phases are
+        // still stored (C57).
+        let goes_on = row.state == RebuildSpaceState::Deploying;
         with_retry!(self, "update_rebuild_space", |tx| {
             // The rebuild's row first: it is locked while the space's row
             // is decided, so the rebuild cannot end in between.
@@ -196,14 +199,15 @@ impl RebuildRepo for PgStore {
                 .await?
                 > 0;
             // A rebuild that is over: only a space that had not ended may
-            // take its end.
+            // take its end, and one that is deploying may stay so.
             let changed = tx
                 .execute(
                     sql(
                         "UPDATE rebuild_spaces SET state = $1, phase = $2, deployment_id = $3,
                             reason = $4
                          WHERE rebuild_id = $5 AND space_id = $6
-                           AND ($7 OR ($8 AND state IN ('waiting', 'deploying')))",
+                           AND ($7 OR ($8 AND state IN ('waiting', 'deploying'))
+                                OR ($9 AND state = 'deploying'))",
                     )
                     .bind(row.state.as_str())
                     .bind(row.phase.clone())
@@ -212,7 +216,8 @@ impl RebuildRepo for PgStore {
                     .bind(&rebuild_id)
                     .bind(&space_id)
                     .bind(running)
-                    .bind(ends),
+                    .bind(ends)
+                    .bind(goes_on),
                 )
                 .await?
                 > 0;

@@ -811,19 +811,23 @@ impl EnvBuilder {
         if !is_key(key) {
             return None;
         }
-        let path = self.layout.environment(key).join(RECORD_FILE);
-        let meta = std::fs::symlink_metadata(&path).ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        let record: EnvRecord = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
-        (record.key == key).then_some(record)
+        read_record(&self.layout.environment(key), key)
     }
 
     /// Whether the environment was built for another platform than this
     /// host's. `None` when there is no finished environment with this key.
+    /// While it is built again in its place, or when a crash cut that build
+    /// off, the earlier one waits beside it: then `Some(true)`, until the
+    /// new one is finished.
     pub fn platform_changed(&self, key: &str) -> Option<bool> {
+        if !is_key(key) {
+            return None;
+        }
         self.record(key)
+            .or_else(|| {
+                let env_dir = self.layout.environment(key);
+                read_record(&replaced_path(&env_dir, key), key)
+            })
             .map(|record| platform_changed(&record, &self.platform))
     }
 
@@ -832,15 +836,39 @@ impl EnvBuilder {
         if !is_key(key) {
             return Err(invalid_key(key));
         }
-        remove_tree(&self.layout.environment(key))
+        let env_dir = self.layout.environment(key);
+        remove_tree(&replaced_path(&env_dir, key))
+            .and_then(|()| remove_tree(&env_dir))
             .map_err(|e| io_error("cannot remove the environment", &e))
+    }
+
+    /// After a crash during a build in place: an earlier environment moved
+    /// aside is put back when the new one was not finished, and removed
+    /// when it was.
+    fn heal_replaced(&self, key: &str, env_dir: &Path, aside: &Path) -> Result<()> {
+        if std::fs::symlink_metadata(aside).is_err() {
+            return Ok(());
+        }
+        if self.record(key).is_some() {
+            return remove_tree(aside)
+                .map_err(|e| io_error("cannot remove an earlier environment", &e));
+        }
+        remove_tree(env_dir)
+            .and_then(|()| std::fs::rename(aside, env_dir))
+            .map_err(|e| io_error("cannot put the earlier environment back", &e))
     }
 
     /// Builds the environment, or returns the finished one with this key.
     /// A finished one whose record names another platform than this
     /// host's is not used: it is built again in its place, which is what
-    /// a rebuild after an upgrade is for. No instance runs from it then,
-    /// as the space's state is `platform_changed`.
+    /// a rebuild after an upgrade is for. The caller makes sure that no
+    /// instance or run uses it then.
+    ///
+    /// An environment holds its own path, so it cannot be built elsewhere
+    /// and moved. The earlier one is moved aside, beside it, while the new
+    /// one is built; it is put back when the build fails or is cancelled,
+    /// and removed when the build succeeded. A crash in between is healed
+    /// by the next call for the key.
     ///
     /// Safe to repeat after a crash or a failure: an unfinished directory
     /// is removed first. Two calls for one key build once.
@@ -871,6 +899,8 @@ impl EnvBuilder {
             Arc::clone(building.entry(spec.key.clone()).or_default())
         };
         let _one_build_of_this_key = key_lock.lock().await;
+        let aside = replaced_path(&env_dir, &spec.key);
+        self.heal_replaced(&spec.key, &env_dir, &aside)?;
         // Another caller may have finished it while this one waited.
         if usable(&spec.key) {
             return Ok(reused(&env_dir));
@@ -879,6 +909,19 @@ impl EnvBuilder {
             self.slots.0.acquire().await.map_err(|_| {
                 Error::new(ErrorCode::DeployInterrupted, "the Hub is shutting down")
             })?;
+
+        // A finished environment for another platform: moved aside until
+        // the new one is finished.
+        let mut put_back = None;
+        if self.record(&spec.key).is_some() {
+            std::fs::rename(&env_dir, &aside)
+                .map_err(|e| io_error("cannot move the earlier environment aside", &e))?;
+            put_back = Some(PutBack {
+                env_dir: env_dir.clone(),
+                aside: aside.clone(),
+                done: false,
+            });
+        }
 
         let build_dir = self.layout.build(spec.build_id);
         let log_path = logs::build_log(&self.layout, spec.build_id);
@@ -890,7 +933,14 @@ impl EnvBuilder {
         let _ = remove_tree(&build_dir);
         if result.is_err() {
             let _ = remove_tree(&env_dir);
+        } else if let Some(put_back) = &mut put_back {
+            // What is left when this fails is removed by the next call.
+            put_back.done = true;
+            let _ = remove_tree(&aside);
         }
+        // On a failure, `put_back` puts the earlier environment back as it
+        // is dropped; also when this future is dropped during the build.
+        drop(put_back);
         result.map(|()| EnvironmentRef {
             key: spec.key.clone(),
             path: env_dir,
@@ -1595,6 +1645,46 @@ fn write_scripts(env_dir: &Path, scripts: &[(String, String)]) -> std::io::Resul
         write_in_env(env_dir, Some(SCRIPT_DIR), name, text.as_bytes())?;
     }
     Ok(())
+}
+
+/// The record of the finished environment in `env_dir`, if it is one.
+fn read_record(env_dir: &Path, key: &str) -> Option<EnvRecord> {
+    if !is_key(key) {
+        return None;
+    }
+    let path = env_dir.join(RECORD_FILE);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let record: EnvRecord = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    (record.key == key).then_some(record)
+}
+
+/// Where an environment built for another platform waits while it is
+/// built again: beside it, under a name that is never a key.
+fn replaced_path(env_dir: &Path, key: &str) -> PathBuf {
+    env_dir.with_file_name(format!(".replaced-{key}"))
+}
+
+/// Puts an environment moved aside back in its place when dropped: after
+/// a failed build, or when the build is cancelled.
+struct PutBack {
+    env_dir: PathBuf,
+    aside: PathBuf,
+    /// The new environment is finished: nothing is put back.
+    done: bool,
+}
+
+impl Drop for PutBack {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        // When this fails, the next call for the key tries again.
+        let _ =
+            remove_tree(&self.env_dir).and_then(|()| std::fs::rename(&self.aside, &self.env_dir));
+    }
 }
 
 /// Marks an environment as finished: writes its record under a temporary

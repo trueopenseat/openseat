@@ -14,13 +14,18 @@
 //!     [`CREATE_TIMEOUT`], a stop its grace plus `api_timeout`, a wait
 //!     the limit its caller gives. The limit covers connecting, sending
 //!     and reading the whole answer.
-//! *   An answer's body is read up to [`MAX_BODY`] and no further: a longer
-//!     one is refused, and so is one that says it is longer.
+//! *   An answer's body is read up to [`MAX_BODY`] ([`MAX_LIST_BODY`] for
+//!     `list`) and no further: a longer one is refused, and so is one that
+//!     says it is longer.
 //! *   Each call accepts the statuses libpod 4.9 documents for it. A
 //!     documented refusal is [`ApiError::Status`] with libpod's message;
 //!     any other status is [`ApiError::Decode`]. An answer that is not
-//!     what libpod sends (not JSON, cut short, a wrong type where the Hub
-//!     relies on the value) is [`ApiError::Decode`], never a panic.
+//!     what libpod sends (not HTTP, not JSON, cut short, a wrong type where
+//!     the Hub relies on the value, another container than the one asked
+//!     for) is [`ApiError::Decode`], never a panic. [`ApiError::Unavailable`]
+//!     is only a socket that cannot be connected to.
+//! *   A create answered with any warning is refused: the container just
+//!     made is deleted and the call fails with [`ApiError::Warning`].
 //! *   Every error names the call. None holds a whole answer: at most a
 //!     cut, escaped part of libpod's own message, and nothing the Hub
 //!     sent.
@@ -56,6 +61,20 @@ pub const PREFIX: &str = "/v4.0.0/libpod";
 
 /// The largest answer read. A longer one is refused without being read.
 pub const MAX_BODY: usize = 4 << 20;
+
+/// The largest answer of `list`, which holds every container of the Hub's:
+/// [`spec::MAX_LISTED_CONTAINERS`] of at most [`spec::MAX_LISTED_BYTES`]
+/// each (the arithmetic is in [`spec`]).
+pub const MAX_LIST_BODY: usize = 32 << 20;
+
+/// The longest grace a stop is sent with; a longer one is cut to it.
+pub const MAX_STOP_GRACE: Duration = spec::MAX_STOP_TIMEOUT;
+
+/// The characters refused in a label filter's key and value: Podman's
+/// label filter splits at the first `=`, and some versions of its
+/// filtering code match a value with `*`, `?` and `[…]` as a pattern
+/// (`\` escapes in a pattern).
+pub const LABEL_FILTER_SPECIAL: [char; 6] = ['=', '*', '?', '[', ']', '\\'];
 
 /// The time limit of the create call.
 pub const CREATE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -184,15 +203,20 @@ impl fmt::Display for Call {
 /// What a call failed with. Every message names the call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiError {
-    /// The socket could not be connected to, or the connection failed
-    /// before an answer came.
+    /// The socket could not be connected to.
     Unavailable(String),
     /// The runtime refused with a status libpod documents for the call;
     /// `message` names the call and holds libpod's message, cut.
     Status { code: u16, message: String },
-    /// The answer is not what libpod sends: an undocumented status, not
-    /// JSON, cut short, too long, or a value of the wrong kind.
+    /// The answer is not what libpod sends: not HTTP, the connection closed
+    /// without a whole answer, an undocumented status, not JSON, cut short,
+    /// too long, a value of the wrong kind, or another container than the
+    /// one asked for.
     Decode(String),
+    /// The runtime made the container but warned. The container was
+    /// deleted (the message says whether that succeeded); the warning is
+    /// in the message, cut and escaped.
+    Warning(String),
     /// No whole answer within the call's time limit.
     Timeout { call: Call, after: Duration },
     /// The client refused to send the call: an argument it cannot place,
@@ -203,9 +227,10 @@ pub enum ApiError {
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ApiError::Unavailable(text) | ApiError::Decode(text) | ApiError::Argument(text) => {
-                f.write_str(text)
-            }
+            ApiError::Unavailable(text)
+            | ApiError::Decode(text)
+            | ApiError::Warning(text)
+            | ApiError::Argument(text) => f.write_str(text),
             ApiError::Status { code, message } => write!(f, "{message} (status {code})"),
             ApiError::Timeout { call, after } => write!(
                 f,
@@ -372,7 +397,12 @@ impl Client {
         body: Option<Vec<u8>>,
         limit: Duration,
     ) -> Result<Answer, ApiError> {
-        match tokio::time::timeout(limit, self.exchange_unlimited(call, target, body)).await {
+        let max = if call == Call::List {
+            MAX_LIST_BODY
+        } else {
+            MAX_BODY
+        };
+        match tokio::time::timeout(limit, self.exchange_unlimited(call, target, body, max)).await {
             Ok(answer) => answer,
             Err(_) => Err(ApiError::Timeout { call, after: limit }),
         }
@@ -383,16 +413,27 @@ impl Client {
         call: Call,
         target: String,
         body: Option<Vec<u8>>,
+        max: usize,
     ) -> Result<Answer, ApiError> {
-        let unavailable = |what: &str, e: &dyn fmt::Display| {
-            ApiError::Unavailable(format!("{call}: {what}: {e}"))
+        let stream = (self.connect)().await.map_err(|e| {
+            ApiError::Unavailable(format!(
+                "{call}: cannot connect to the container runtime's socket: {e}"
+            ))
+        })?;
+        // Connected: from here on, whatever goes wrong is the answer's.
+        let broken = |e: hyper::Error| {
+            let what = if e.is_parse() || e.is_parse_status() {
+                "the answer is not HTTP"
+            } else if e.is_incomplete_message() {
+                "the connection closed before a whole answer"
+            } else {
+                "the connection failed before a whole answer"
+            };
+            ApiError::Decode(format!("{call}: {what}; it is not what libpod 4.9 sends"))
         };
-        let stream = (self.connect)()
-            .await
-            .map_err(|e| unavailable("cannot connect to the container runtime's socket", &e))?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
-            .map_err(|e| unavailable("the connection failed", &e))?;
+            .map_err(broken)?;
         let _driver = AbortOnDrop(tokio::spawn(async move {
             let _ = connection.await;
         }));
@@ -406,21 +447,18 @@ impl Client {
         let request = request
             .body(Full::new(Bytes::from(body.unwrap_or_default())))
             .map_err(|e| ApiError::Argument(format!("{call}: the request cannot be made: {e}")))?;
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|e| unavailable("no answer", &e))?;
+        let response = sender.send_request(request).await.map_err(broken)?;
         let status = response.status().as_u16();
         let headers = response.headers().clone();
         let too_long = || {
             ApiError::Decode(format!(
                 "{call}: the answer is longer than {} MiB and was not read",
-                MAX_BODY >> 20
+                max >> 20
             ))
         };
         if let Some(length) = headers.get(CONTENT_LENGTH) {
             match length.to_str().ok().and_then(|l| l.parse::<u64>().ok()) {
-                Some(length) if length > MAX_BODY as u64 => return Err(too_long()),
+                Some(length) if length > max as u64 => return Err(too_long()),
                 Some(_) => {}
                 None => {
                     return Err(ApiError::Decode(format!(
@@ -429,7 +467,7 @@ impl Client {
                 }
             }
         }
-        let body = Limited::new(response.into_body(), MAX_BODY)
+        let body = Limited::new(response.into_body(), max)
             .collect()
             .await
             .map_err(|e| {
@@ -586,7 +624,9 @@ impl Client {
 
     /// `POST /containers/create` with the body of `plan`
     /// ([`spec::create_body`]): the only body the client sends. A refusal
-    /// names the image.
+    /// names the image. An answer with any warning is refused: the
+    /// container is deleted at once and the call fails with
+    /// [`ApiError::Warning`]; `Created::warnings` is therefore always empty.
     pub async fn create(&self, plan: &ContainerPlan) -> Result<Created, ApiError> {
         let call = Call::Create;
         let body = spec::create_body(plan)
@@ -614,6 +654,23 @@ impl Client {
             .await?;
         let mut created: Created = decode(call, &answer.body)?;
         created.id = container_id(call, &created.id)?;
+        if !created.warnings.is_empty() {
+            let warning = created
+                .warnings
+                .iter()
+                .map(|w| cut(w, MAX_MESSAGE))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let deleted = match self.delete(&created.id).await {
+                Ok(()) => "it was deleted".to_owned(),
+                Err(e) => format!("deleting it failed: {e}"),
+            };
+            return Err(ApiError::Warning(format!(
+                "{call}: the container runtime made the container `{}` of the image `{image}` \
+                 but warned: {warning}; a warning is a refusal, and {deleted}",
+                created.id
+            )));
+        }
         Ok(created)
     }
 
@@ -626,10 +683,12 @@ impl Client {
     }
 
     /// `POST /containers/{id}/stop?timeout=N`: signal 15, then a kill
-    /// after `grace` (whole seconds, rounded up). Its limit is the grace
-    /// plus `api_timeout`. Already stopped is success.
+    /// after `grace` (whole seconds, rounded up; at most [`MAX_STOP_GRACE`],
+    /// a longer grace is cut to it). Its limit is the grace plus
+    /// `api_timeout`. Already stopped is success.
     pub async fn stop(&self, id: &str, grace: Duration) -> Result<(), ApiError> {
         let call = Call::Stop;
+        let grace = grace.min(MAX_STOP_GRACE);
         let seconds = grace.as_secs() + u64::from(grace.subsec_nanos() > 0);
         let seconds_text = seconds.to_string();
         let target = target(call, &[id], &[("timeout", &seconds_text)])?;
@@ -654,7 +713,9 @@ impl Client {
     }
 
     /// `POST /containers/{id}/wait?condition=exited`: the exit code, for
-    /// maintenance and probe containers, within `limit`.
+    /// maintenance and probe containers, within `limit`. An answer outside
+    /// 0 to 255 (libpod's `-1` when it could not tell) is not an exit code:
+    /// [`ApiError::Decode`].
     pub async fn wait(&self, id: &str, limit: Duration) -> Result<i32, ApiError> {
         let call = Call::Wait;
         let target = target(call, &[id], &[("condition", "exited")])?;
@@ -663,10 +724,19 @@ impl Client {
         std::str::from_utf8(&answer.body)
             .ok()
             .and_then(|text| text.trim().parse::<i32>().ok())
-            .ok_or_else(|| ApiError::Decode(format!("{call}: the answer is not an exit code")))
+            .filter(|code| (0..=255).contains(code))
+            .ok_or_else(|| {
+                ApiError::Decode(format!(
+                    "{call}: the answer is not an exit code from 0 to 255"
+                ))
+            })
     }
 
-    /// `GET /containers/{id}/json`.
+    /// `GET /containers/{id}/json`: the container `id` names, a full id or
+    /// a name. An answer about another container (its `Id` is not the full
+    /// id asked for, or its `Name` not the name asked for) is
+    /// [`ApiError::Decode`]. `ExitCode` is kept only for a container that
+    /// has exited ([`ContainerState::exit_code`]).
     pub async fn inspect(&self, id: &str) -> Result<ContainerInspect, ApiError> {
         let call = Call::Inspect;
         let answer = self
@@ -674,18 +744,50 @@ impl Client {
             .await?;
         let mut container: ContainerInspect = decode(call, &answer.body)?;
         container.id = container_id(call, &container.id)?;
+        let asked = if spec::is_image_id(id) {
+            container.id == id
+        } else {
+            container.name.strip_prefix('/').unwrap_or(&container.name) == id
+        };
+        if !asked {
+            return Err(ApiError::Decode(format!(
+                "{call}: the answer is about another container than `{}`",
+                cut(id, 80)
+            )));
+        }
+        let exited = container.state.running == Some(false)
+            && matches!(
+                container.state.status.as_deref(),
+                Some("exited" | "stopped")
+            );
+        if !exited {
+            container.state.exit_code = None;
+        }
         Ok(container)
     }
 
     /// `GET /containers/json?all=true&filters={"label":["<key>=<value>"]}`:
-    /// every container with the label, running or not.
+    /// every container with the label, running or not. The key must be a
+    /// label key of the Hub's ([`spec::is_label_key`]); the value must not
+    /// be empty (Podman would match any value) and must not hold a
+    /// character of [`LABEL_FILTER_SPECIAL`]. `ExitCode` is kept only for a
+    /// container that has exited.
     pub async fn list(&self, key: &str, value: &str) -> Result<Vec<ContainerSummary>, ApiError> {
         let call = Call::List;
         check_argument(call, "label", key)?;
-        if key.contains('=') {
+        check_argument(call, "label value", value)?;
+        if !spec::is_label_key(key) {
             return Err(ApiError::Argument(format!(
-                "{call}: the label `{}` holds `=`; nothing was sent",
+                "{call}: `{}` is not a label key of the Hub's; nothing was sent",
                 cut(key, 80)
+            )));
+        }
+        if value.contains(LABEL_FILTER_SPECIAL) {
+            return Err(ApiError::Argument(format!(
+                "{call}: the label value `{}` holds one of {}, which Podman's filter treats \
+                 specially; nothing was sent",
+                cut(value, 80),
+                LABEL_FILTER_SPECIAL.iter().collect::<String>()
             )));
         }
         let filters = serde_json::json!({ "label": [format!("{key}={value}")] }).to_string();
@@ -696,12 +798,18 @@ impl Client {
         let mut containers: Nullable<Vec<ContainerSummary>> = decode(call, &answer.body)?;
         for container in &mut containers.0 {
             container.id = container_id(call, &container.id)?;
+            let exited = container.exited == Some(true)
+                && matches!(container.state.as_deref(), Some("exited" | "stopped"));
+            if !exited {
+                container.exit_code = None;
+            }
         }
         Ok(containers.0)
     }
 
-    /// `DELETE /containers/{id}?force=true`. A report that names an error
-    /// is a refusal.
+    /// `DELETE /containers/{id}?force=true`. A report whose `Err` is
+    /// anything but absent or `null` is a refusal, and so is a report about
+    /// another container than the full id asked for.
     pub async fn delete(&self, id: &str) -> Result<(), ApiError> {
         let call = Call::Delete;
         let target = target(call, &[id], &[("force", "true")])?;
@@ -711,15 +819,16 @@ impl Client {
         if answer.status == 200 && !answer.body.trim_ascii().is_empty() {
             #[derive(Deserialize)]
             struct Report {
+                #[serde(rename = "Id", default)]
+                id: Option<String>,
                 #[serde(rename = "Err", default)]
                 err: Option<serde_json::Value>,
             }
             let reports: Nullable<Vec<Report>> = decode(call, &answer.body)?;
-            let failed = reports.0.iter().any(|r| match &r.err {
-                None | Some(serde_json::Value::Null) => false,
-                Some(serde_json::Value::String(s)) => !s.is_empty(),
-                Some(serde_json::Value::Object(o)) => !o.is_empty(),
-                Some(_) => true,
+            let full = spec::is_image_id(id);
+            let failed = reports.0.iter().any(|r| {
+                !matches!(r.err, None | Some(serde_json::Value::Null))
+                    || (full && r.id.as_deref().is_some_and(|other| other != id))
             });
             if failed {
                 return Err(ApiError::Status {
@@ -995,6 +1104,8 @@ pub struct ContainerState {
     pub pid: Option<i64>,
     #[serde(rename = "ConmonPid", default)]
     pub conmon_pid: Option<i64>,
+    /// Only for a container whose `Status` is `exited` or `stopped` and
+    /// that does not run; `None` otherwise ([`Client::inspect`]).
     #[serde(rename = "ExitCode", default)]
     pub exit_code: Option<i32>,
     #[serde(rename = "StartedAt", default)]
@@ -1030,6 +1141,8 @@ pub struct ContainerSummary {
     pub state: Option<String>,
     #[serde(rename = "Exited", default)]
     pub exited: Option<bool>,
+    /// Only for a container that has exited; `None` otherwise
+    /// ([`Client::list`]).
     #[serde(rename = "ExitCode", default)]
     pub exit_code: Option<i32>,
     #[serde(rename = "Pid", default)]

@@ -22,7 +22,7 @@ use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::deployments::{
     DeploymentState as ApiState, DeploymentTrigger, PhaseStatus,
 };
-use openseat_types::api::runs::RunTrigger;
+use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::{ErrorBody, LogStream, Phase};
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::OutputId;
@@ -83,6 +83,10 @@ pub struct StartupSpecs {
     /// Spaces on a stopped backend (C59). They are not in `wanted`:
     /// nothing of theirs runs until the backend is opened.
     pub stopped: Vec<SpaceId>,
+    /// Spaces a move held when the Hub stopped (C57). They are not in
+    /// `wanted`: [`Deployer::resume_rebuild`] finishes or undoes the move,
+    /// and starts them where they are then.
+    pub moving: Vec<SpaceId>,
 }
 
 fn api_state(state: DeploymentState) -> ApiState {
@@ -167,6 +171,9 @@ struct Planned {
     /// plan (C28, C29); recorded for the space in the restore phase,
     /// before anything is prepared there (C54).
     backend: String,
+    /// The move this deployment is part of: the backend the space is on,
+    /// and the target, where everything is prepared (C57).
+    moving: Option<crate::moving::MoveEnds>,
 }
 
 impl Planned {
@@ -918,15 +925,30 @@ impl<S: Store + 'static> Deployer<S> {
             return Err(internal("the deployment has no bundle"));
         };
         let bundle_dir = inner.layout.bundle(space.id, bundle_id);
+        // A rebuild's deployment that a move registered is the move's.
+        let moving = if run.row.trigger == DeploymentTrigger::Rebuild {
+            self.move_of(space.id)
+        } else {
+            None
+        };
 
         self.enter(run, DeploymentState::Planning).await?;
         // C21: every deployment says what its backend lacks, first. A
-        // space on no backend yet is told once its backend is chosen,
-        // which the project file decides (`plan_inputs`).
-        if space.backend.is_some() {
-            for line in self.backend_lines(&space) {
-                run.log.hub(&line);
+        // move's deployment runs on the move's target. A space on no
+        // backend yet is told once its backend is chosen, which the
+        // project file decides (`plan_inputs`).
+        match &moving {
+            Some(ends) => {
+                for line in self.backend_lines_of(&ends.to) {
+                    run.log.hub(&line);
+                }
             }
+            None if space.backend.is_some() => {
+                for line in self.backend_lines(&space) {
+                    run.log.hub(&line);
+                }
+            }
+            None => {}
         }
         let planned = step(
             clock,
@@ -954,6 +976,7 @@ impl<S: Store + 'static> Deployer<S> {
                 } else {
                     run.row.user_id
                 },
+                moving.clone(),
             ),
         )
         .await?;
@@ -979,7 +1002,7 @@ impl<S: Store + 'static> Deployer<S> {
         self.enter(run, DeploymentState::Starting).await?;
         // From here to the end nothing else changes what the space runs.
         let gate = self.gate(space.id);
-        let _held = step(
+        let held = step(
             clock,
             &run.cancel,
             timeouts.queue,
@@ -989,7 +1012,7 @@ impl<S: Store + 'static> Deployer<S> {
                     "a change to the space did not end in time; deploy again",
                 )
             },
-            async { Ok(gate.lock().await) },
+            async { Ok(Arc::clone(&gate).lock_owned().await) },
         )
         .await?;
         // A rollback, an upload or a change of the source that came first
@@ -1007,6 +1030,13 @@ impl<S: Store + 'static> Deployer<S> {
         {
             return Err(error);
         }
+        if planned.moving.is_some() {
+            // From here the move holds the gate, to its end (C57).
+            return self
+                .drive_move(run, &space, &planned, &restored, held)
+                .await;
+        }
+        let _held = held;
         let started = self.start(run, &planned, &restored).await?;
 
         self.enter(run, DeploymentState::Activating).await?;
@@ -1025,6 +1055,94 @@ impl<S: Store + 'static> Deployer<S> {
                 .await;
         }
         activated
+    }
+
+    /// The rest of a move's deployment, from the stop of the space to its
+    /// activation on the target, under the space's gate. A failure after
+    /// the stop undoes the move; one while the data goes back leaves the
+    /// space held, for the task that drives rebuilds to try again.
+    async fn drive_move(
+        &self,
+        run: &mut Run,
+        space: &Space,
+        planned: &Planned,
+        restored: &Restored,
+        gate: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<Version> {
+        let clock = self.inner.clock.as_ref();
+        let timeouts = self.inner.config.timeouts;
+        let moved = async {
+            step(
+                clock,
+                &run.cancel,
+                timeouts.queue,
+                || {
+                    Error::new(
+                        ErrorCode::DeployInProgress,
+                        "the space's instances and runs did not end in time; the move is undone",
+                    )
+                },
+                self.move_out(space, run.row.id, gate, &run.log),
+            )
+            .await?;
+            let started = self.start(run, planned, restored).await?;
+            self.enter(run, DeploymentState::Activating).await?;
+            tokio::select! {
+                done = self.activate(run, planned, restored, &started) => done,
+                () = clock.sleep(timeouts.activate) => Err(internal(
+                    "switching the active version took too long and was given up",
+                )),
+            }
+        }
+        .await;
+        match moved {
+            Ok(version) => {
+                self.finish_move(space.id, Some(run.row.id)).await;
+                Ok(version)
+            }
+            Err(error) => {
+                // The record still names the source unless the activation
+                // was stored; the store decides.
+                let mut row = match self.move_row(space.id).await {
+                    Some(row) => row,
+                    None => return Err(error),
+                };
+                let Some(to) = planned.moving.as_ref().map(|m| m.to.clone()) else {
+                    return Err(error);
+                };
+                if row.phase.is_none() {
+                    return Err(error);
+                }
+                let undone = format!(
+                    "the move to `{to}` failed and was undone: {}",
+                    error.message
+                );
+                if self.store_says_moved(space.id, &to).await {
+                    let _ = self.settle_move(&mut row, &to, None).await;
+                    return Err(error);
+                }
+                match self.undo_move(space.id, &undone).await {
+                    Ok(()) => run.log.hub(&format!(
+                        "the move was undone: the space is back on `{}` with its data",
+                        planned.moving.as_ref().map_or("", |m| m.from.as_str())
+                    )),
+                    Err(e) => run.log.hub(&format!(
+                        "the space's data could not be given back yet ({}); the Hub tries again",
+                        e.message
+                    )),
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether the store records the space on `to`: the move's activation
+    /// was stored.
+    async fn store_says_moved(&self, space: SpaceId, to: &str) -> bool {
+        matches!(
+            self.inner.store.space_backend(space).await,
+            Ok(Some(on)) if on == to
+        )
     }
 
     /// What a publisher is told when the definition of an operator's
@@ -1070,6 +1188,7 @@ impl<S: Store + 'static> Deployer<S> {
         from_foreign: bool,
         rebuild: bool,
         user: UserId,
+        moving: Option<crate::moving::MoveEnds>,
     ) -> Result<Planned> {
         let inner = &self.inner;
         let text = std::fs::read_to_string(bundle_dir.join(project::FILE_NAME)).map_err(|e| {
@@ -1082,7 +1201,24 @@ impl<S: Store + 'static> Deployer<S> {
         check_project(space, &project)?;
         // The backend is chosen before anything is planned for it, and
         // nothing falls through to another (C28, C31).
-        let backend = self.choose_backend(space, &project, user).await?;
+        let backend = match &moving {
+            // A move's target was checked for the owner at its turn; the
+            // project file's backend does not apply to a move.
+            Some(ends) => {
+                if let Some(asked) = project.backend.name.as_deref()
+                    && asked != ends.to
+                {
+                    log.hub(&format!(
+                        "`[backend] name = \"{}\"` in the project file is not used: the space \
+                         moves to `{}`",
+                        asked.escape_default(),
+                        ends.to
+                    ));
+                }
+                ends.to.clone()
+            }
+            None => self.choose_backend(space, &project, user).await?,
+        };
         if space.backend.is_none() {
             for line in self.backend_lines_of(&backend) {
                 log.hub(&line);
@@ -1314,6 +1450,25 @@ impl<S: Store + 'static> Deployer<S> {
             Some(asked) if first => asked,
             _ => space.visibility,
         };
+        // A first deployment may not make its space public where the Hub
+        // would refuse that through the API (C50): refused here, in the
+        // plan, before anything is built or the space changes.
+        if first
+            && visibility == Visibility::Public
+            && space.visibility != Visibility::Public
+            && let Some(check) = inner.public_check.get()
+        {
+            check().map_err(|e| {
+                Error::new(
+                    e.code,
+                    format!(
+                        "{}: `[access] visibility = \"public\"` is refused: {}",
+                        project::FILE_NAME,
+                        e.message
+                    ),
+                )
+            })?;
+        }
         crate::change::per_user_needs_sign_in(settings.identity, visibility).map_err(|e| {
             Error::new(
                 ErrorCode::PlanInvalidProjectFile,
@@ -1340,6 +1495,7 @@ impl<S: Store + 'static> Deployer<S> {
             compat_of_bundle: from_foreign,
             params,
             backend,
+            moving,
         })
     }
 
@@ -1473,16 +1629,27 @@ impl<S: Store + 'static> Deployer<S> {
         // it there (C54): its data directory or a private environment. It
         // is the one the plan phase chose; a space recorded on another
         // meanwhile is refused with `backend.mismatch`.
-        let named = inner
-            .backends
-            .choose_for(space.id, &planned.backend)
-            .await?;
+        // A move's target is not recorded until its activation (C57).
+        let named = match &planned.moving {
+            Some(ends) => inner.backends.get(&ends.to).ok_or_else(|| {
+                Error::from(openseat_exec::error::Error::Missing(ends.to.clone()))
+            })?,
+            None => {
+                inner
+                    .backends
+                    .choose_for(space.id, &planned.backend)
+                    .await?
+            }
+        };
         let backend = named.name.clone();
         let Some(env_plan) = planned.plan.environment().cloned() else {
             // A backend that lacks a protection it requires refuses here,
             // in the Restore phase, as it does for content with an
             // environment when the environment is prepared.
-            inner.backends.require_for(space.id).await?;
+            match &planned.moving {
+                Some(ends) => inner.backends.require_on(&ends.to)?,
+                None => inner.backends.require_for(space.id).await?,
+            }
             log.hub("this content needs no environment; nothing is restored");
             return Ok(Restored {
                 backend,
@@ -1583,12 +1750,26 @@ impl<S: Store + 'static> Deployer<S> {
                 .await?;
         }
 
+        // An environment built for another platform is built again in its
+        // place, which takes it from whatever still runs from it.
+        if inner.backends.platform_changed(&spec.key).await? == Some(true) {
+            self.refuse_while_used(row.id, &spec.key).await?;
+        }
+
         let sink = {
             let log = log.clone();
             LogSink::new(move |line| log.line(LogStream::Stdout, line))
         };
         let began = inner.clock.now();
-        let built = inner.backends.prepare(spec.clone(), sink).await;
+        let built = match &planned.moving {
+            Some(ends) => {
+                inner
+                    .backends
+                    .prepare_on(&ends.to, spec.clone(), sink)
+                    .await
+            }
+            None => inner.backends.prepare(spec.clone(), sink).await,
+        };
         let took = Duration::from_millis(inner.clock.now().saturating_sub(began));
         let environment = match built {
             Ok(environment) => environment,
@@ -1653,10 +1834,19 @@ impl<S: Store + 'static> Deployer<S> {
         restored: &Restored,
     ) -> Result<Started> {
         let inner = &self.inner;
-        inner.backends.require_for(run.row.space_id).await?;
         // Read again: a change may have ended while this deployment built.
         let space = planned.typed(self.space(run.row.space_id).await?);
-        inner.backends.prepare_space(space.id).await?;
+        match &planned.moving {
+            // The target took the data, or prepared an empty directory.
+            Some(ends) => {
+                inner.backends.require_on(&ends.to)?;
+                inner.backends.prepare_space_on(&ends.to, space.id).await?;
+            }
+            None => {
+                inner.backends.require_for(space.id).await?;
+                inner.backends.prepare_space(space.id).await?;
+            }
+        }
         // Kept settings are read here, under the space's gate, so that
         // a change that ended meanwhile is kept and not undone.
         let settings = if planned.kept {
@@ -1761,6 +1951,11 @@ impl<S: Store + 'static> Deployer<S> {
         run.log.hub("starting one instance of the new version");
 
         let limit = planned.settings.startup_timeout.as_std() + inner.config.timeouts.start_margin;
+        if planned.moving.is_some() {
+            // The one version whose instances start while the move holds
+            // the space.
+            self.allow_moved_version(space.id, version.id);
+        }
         let change = inner.dispatcher.set_spec(space.id, spec, Gate::Deploy);
         let mut cancel = run.cancel.clone();
         let ended = tokio::select! {
@@ -1984,12 +2179,35 @@ impl<S: Store + 'static> Deployer<S> {
                         activated = Some(done);
                         stored
                     })
+            } else if let Some(ends) = &planned.moving {
+                // The activation and the change of the space's backend in
+                // one step (C57).
+                space.backend = Some(ends.to.clone());
+                inner
+                    .store
+                    .update_space_moved(&space, &ends.from, &ends.to)
+                    .await
             } else {
                 inner.store.update_space(&space).await
             };
             match stored {
                 Ok(_) => {
                     switched = true;
+                    // A script or a document: the record follows its
+                    // activation. A Hub stopped in between finishes this
+                    // at its next start.
+                    if planned.plan.is_job()
+                        && let Some(ends) = &planned.moving
+                    {
+                        match inner
+                            .store
+                            .set_space_backend(space_id, &ends.from, &ends.to)
+                            .await
+                        {
+                            Ok(_) | Err(StoreError::Conflict) => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
                     break;
                 }
                 Err(StoreError::Conflict) => {}
@@ -2295,8 +2513,13 @@ impl<S: Store + 'static> Deployer<S> {
     pub async fn wanted_specs(&self) -> Result<StartupSpecs> {
         let inner = &self.inner;
         let mut specs = StartupSpecs::default();
+        let moving = self.moving_spaces().await?;
         for space in inner.store.list_spaces().await? {
             if space.active_version_id.is_none() {
+                continue;
+            }
+            if moving.contains(&space.id) {
+                specs.moving.push(space.id);
                 continue;
             }
             match self.platform_changed(space.id).await {
@@ -2330,6 +2553,81 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         Ok(specs)
+    }
+
+    /// Refuses to build an environment again in its place while an
+    /// instance or a run on this node uses it. On `process` they use its
+    /// directory as it is; under `systemd` they keep the earlier tree bound
+    /// into their units, but the Hub cannot tell when they end, and spaces
+    /// sharing it could not start until the new one is finished. Only a
+    /// record changed while the Hub ran leaves them running: a Hub that
+    /// starts does not start spaces whose environment was built for
+    /// another platform.
+    async fn refuse_while_used(&self, environment: EnvironmentId, key: &str) -> Result<()> {
+        let inner = &self.inner;
+        let mut users = std::collections::BTreeSet::new();
+        let mut uses = std::collections::HashMap::new();
+        let mut used_by = async |version: VersionId| -> Result<bool> {
+            if let Some(used) = uses.get(&version) {
+                return Ok(*used);
+            }
+            let used = inner
+                .store
+                .version(version)
+                .await?
+                .is_some_and(|v| v.environment_id == Some(environment));
+            uses.insert(version, used);
+            Ok(used)
+        };
+        let mut instances = false;
+        for space in inner.dispatcher.spaces() {
+            let Some(status) = inner.dispatcher.status(space) else {
+                continue;
+            };
+            for instance in status.instances {
+                if !instance.state.is_terminal() && used_by(instance.version_id).await? {
+                    instances = true;
+                    users.insert(space);
+                }
+            }
+        }
+        let mut runs = false;
+        for run in inner.store.list_unfinished_runs().await? {
+            if run.state == RunState::Running && used_by(run.version_id).await? {
+                runs = true;
+                users.insert(run.space_id);
+            }
+        }
+        if users.is_empty() {
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        for space in users {
+            match inner.store.space(space).await? {
+                Some(space) => names.push(space.name.to_string()),
+                None => names.push(space.to_string()),
+            }
+        }
+        let mut ways = Vec::new();
+        if instances {
+            ways.push(
+                "restart the Hub, which does not start spaces whose environment was built for \
+                 another platform",
+            );
+        }
+        if runs {
+            ways.push("cancel their runs under way (`openseat runs cancel`)");
+        }
+        Err(Error::new(
+            ErrorCode::DeployCancelled,
+            format!(
+                "environment {} was built for another platform and must be built again in its \
+                 place, but it is still in use on this node by {}: {}, then deploy again",
+                &key[..key.len().min(12)],
+                names.join(", "),
+                ways.join(", or ")
+            ),
+        ))
     }
 
     /// Whether the space's active version has an environment that was

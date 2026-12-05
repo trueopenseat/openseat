@@ -177,7 +177,32 @@
       "log_configuration": {
         "driver": "none"
       },
-      "remove": false
+      "remove": false,
+      "privileged": false,
+      "oci_runtime": "crun",
+      "userns": {
+        "nsmode": "host"
+      },
+      "pidns": {
+        "nsmode": "private"
+      },
+      "ipcns": {
+        "nsmode": "shareable"
+      },
+      "utsns": {
+        "nsmode": "private"
+      },
+      "cgroupns": {
+        "nsmode": "private"
+      },
+      "cgroups_mode": "enabled",
+      "devices": [],
+      "shm_size": 65536000,
+      "dns_search": [
+        "."
+      ],
+      "hostadd": [],
+      "restart_policy": "no"
     }
   },
   "response": {
@@ -187,10 +212,10 @@
       "Content-Type": "application/json",
       "Libpod-Api-Version": "4.9.3",
       "Server": "Libpod/4.9.3 (linux)",
-      "X-Reference-Id": "0xc000790078"
+      "X-Reference-Id": "0xc000076908"
     },
     "body": {
-      "Id": "c3c2e7a7071a3e66f807c2decc446e7eb18430108a176c7f17fa2b5a321cbaf7",
+      "Id": "cb51221cfee9c36af19eab6f286892fc18c5dc1b00877c32747e1672d2955a86",
       "Warnings": []
     }
   }

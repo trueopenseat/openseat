@@ -509,6 +509,10 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
             // The space has no backend: a conflict, after the statement.
             let _ = store.set_space_backend(sp.id, "a", "b").await;
         }
+        "update_space_moved" => {
+            // The space has no backend: a conflict, after the guard.
+            let _ = store.update_space_moved(&sp, "a", "b").await;
+        }
         "record_protections" => store
             .record_protections(&ProtectionCheck {
                 backend: "local".to_owned(),

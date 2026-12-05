@@ -520,3 +520,34 @@ async fn the_key_of_the_first_start_lets_one_hub_assign() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_space_guards_a_move_against_a_delete() {
+    both_ways(|store, guarded| async move {
+        let (_, space) = owner_and_space(&store).await;
+        store.record_space_backend(space.id, "local").await.unwrap();
+        let space = store.space(space.id).await.unwrap().unwrap();
+        if !guarded {
+            store.without_guard("update_space_moved");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let (moved, id, revision) = (space.clone(), space.id, space.revision);
+        let (x, y, waited) = race(
+            &store,
+            "update_space_moved",
+            Point::BeforeCommit,
+            async move { a.update_space_moved(&moved, "local", "other").await },
+            async move { b.delete_space(id, revision).await },
+        )
+        .await;
+        assert_eq!(x.unwrap().backend.as_deref(), Some("other"));
+        // The delete waited for the move and found another revision. The
+        // move's own write of the row holds the delete back without the
+        // guard too: no anomaly shows (the guard keeps the order of the
+        // space's guard for every write of its settings).
+        assert!(waited);
+        assert_eq!(y, Err(StoreError::Conflict));
+        let _ = guarded;
+    })
+    .await;
+}

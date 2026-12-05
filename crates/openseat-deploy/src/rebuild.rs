@@ -41,11 +41,11 @@ use openseat_types::api::rebuilds::{
 };
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::event::Event;
-use openseat_types::id::{RebuildId, UserId};
+use openseat_types::id::{DeploymentId, RebuildId, SpaceId, UserId};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// What this process knows of rebuilds.
@@ -62,6 +62,12 @@ pub(crate) struct Rebuilds {
     /// with an integration attached as `owner`. One rebuild deployment
     /// at most is under way in this process.
     including: AtomicBool,
+    /// How many times a space's end, or a rebuild's, was stored: the task
+    /// counts the store's failures in a row, from the last progress.
+    progress: AtomicU64,
+    /// The deployment each space's turn made, kept until the space's end
+    /// is stored: a failed write of the row does not lose it.
+    begun: Mutex<HashMap<(RebuildId, SpaceId), DeploymentId>>,
 }
 
 #[derive(Default)]
@@ -70,8 +76,8 @@ struct Driver {
     woken: bool,
 }
 
-/// How often the task tries again after the store failed, and the pause
-/// before each try.
+/// How often the task tries again after the store failed in a row, with
+/// no space's end stored in between, and the pause before each try.
 const PAUSES: [Duration; 4] = [
     Duration::from_secs(1),
     Duration::from_secs(5),
@@ -135,17 +141,22 @@ impl<S: Store + 'static> Deployer<S> {
     /// are skipped come first, each with its reason; the others follow in
     /// the order asked, or by name for `all`.
     ///
+    /// With `to_backend` the spaces are moved there ([`crate::moving`]);
+    /// with `all`, those on it already are left out. A space that may not
+    /// be moved refuses the request, with the refusal of
+    /// [`Deployer::move_refusal`].
+    ///
     /// Errors: `request.invalid` for a request with neither or both of
-    /// `spaces` and `all`, or with `to_backend` or `allow_weaker` (moves
-    /// come later); `request.not_found` for a name that is no space;
-    /// `rebuild.in_progress` while a rebuild runs.
+    /// `spaces` and `all`, or with `allow_weaker` and no `to_backend`;
+    /// `request.not_found` for a name that is no space;
+    /// `rebuild.in_progress` while a rebuild runs; and the refusals of a
+    /// move.
     pub async fn start_rebuild(&self, by: UserId, request: RebuildRequest) -> Result<Rebuild> {
         let store = &self.inner.store;
-        if request.to_backend.is_some() || request.allow_weaker {
+        if request.allow_weaker && request.to_backend.is_none() {
             return Err(Error::new(
                 ErrorCode::RequestInvalid,
-                "moving spaces to another backend needs a kind that supports it, and no kind \
-                 of this release does; leave out `to_backend` and `allow_weaker`",
+                "`allow_weaker` applies only to a move; name the backend with `to_backend`",
             ));
         }
         if request.all == !request.spaces.is_empty() {
@@ -189,12 +200,26 @@ impl<S: Store + 'static> Deployer<S> {
         let mut skipped = Vec::new();
         let mut rebuilt = Vec::new();
         for space in spaces {
+            if let Some(to) = request.to_backend.as_deref()
+                && request.all
+                && store.space_backend(space.id).await?.as_deref() == Some(to)
+            {
+                continue;
+            }
             match self
                 .rebuild_skip_reason(&space, request.include_owner_integrations)
                 .await?
             {
                 Some(reason) => skipped.push((space.id, space.name, Some(reason))),
-                None => rebuilt.push((space.id, space.name, None)),
+                None => {
+                    if let Some(to) = request.to_backend.as_deref()
+                        && let Some(refused) =
+                            self.move_refusal(&space, to, request.allow_weaker).await?
+                    {
+                        return Err(refused);
+                    }
+                    rebuilt.push((space.id, space.name, None));
+                }
             }
         }
         let rows: Vec<RebuildSpaceRow> = skipped
@@ -225,8 +250,8 @@ impl<S: Store + 'static> Deployer<S> {
             revision: 1,
             requested_by: Some(by),
             state: RebuildState::Running,
-            to_backend: None,
-            allow_weaker: false,
+            to_backend: request.to_backend.clone(),
+            allow_weaker: request.allow_weaker,
             include_owner_integrations: request.include_owner_integrations,
         };
         if !store.insert_rebuild(&row, &rows).await? {
@@ -243,6 +268,10 @@ impl<S: Store + 'static> Deployer<S> {
         let mut detail = counts(&rows);
         detail["rebuild"] = json!(id.to_string());
         detail["include_owner_integrations"] = json!(request.include_owner_integrations);
+        if let Some(to) = &request.to_backend {
+            detail["to_backend"] = json!(to);
+            detail["allow_weaker"] = json!(request.allow_weaker);
+        }
         self.rebuild_event("rebuild.started", Some(by), detail);
         // Read before the first space's turn begins: the answer shows the
         // rebuild as it was started.
@@ -379,7 +408,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// is over takes its end; and the running rebuild goes on with the
     /// next space.
     pub async fn resume_rebuild(&self) -> Result<()> {
-        let settled = self.settle_rebuilds().await;
+        let settled = self.settle_rebuilds(true).await;
         // Driven in any case: the task tries again what failed here.
         self.drive_rebuild();
         settled
@@ -410,13 +439,22 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     async fn drive_rebuilds(&self) {
+        let progress = &self.inner.rebuilds.progress;
         let mut failures = 0;
+        let mut seen = progress.load(Ordering::SeqCst);
         loop {
             locked(&self.inner.rebuilds.driver).woken = false;
             match self.drive_rebuilds_once().await {
                 Ok(()) => failures = 0,
                 Err((id, e)) => {
                     tracing::warn!(rebuild = ?id, "the rebuild could not go on: {}", e.message);
+                    // Failures are counted in a row: a pass that stored a
+                    // space's end since the last failure starts again.
+                    let now = progress.load(Ordering::SeqCst);
+                    if now != seen {
+                        seen = now;
+                        failures = 0;
+                    }
                     if let Some(pause) = PAUSES.get(failures) {
                         failures += 1;
                         self.inner.clock.sleep(*pause).await;
@@ -496,10 +534,13 @@ impl<S: Store + 'static> Deployer<S> {
     /// Gives their end to the spaces of rebuilds that are over and still
     /// `waiting` or `deploying`, and records the outcome of a deployment
     /// of the running rebuild that no task waits for.
-    async fn settle_rebuilds(&self) -> Result<()> {
-        self.settle_ended().await?;
+    /// At a Hub's start (`at_start`), a move whose data cannot be given
+    /// back yet does not fail the start: the space stays held, and the
+    /// task tries again.
+    async fn settle_rebuilds(&self, at_start: bool) -> Result<()> {
+        self.settle_ended_with(at_start).await?;
         if let Some((row, _)) = self.inner.store.running_rebuild().await? {
-            self.settle_running(row.id).await?;
+            self.settle_running_with(row.id, at_start).await?;
         }
         Ok(())
     }
@@ -507,13 +548,17 @@ impl<S: Store + 'static> Deployer<S> {
     /// Gives their end to the spaces of rebuilds that are over and still
     /// `waiting` or `deploying`.
     async fn settle_ended(&self) -> Result<()> {
+        self.settle_ended_with(false).await
+    }
+
+    async fn settle_ended_with(&self, at_start: bool) -> Result<()> {
         for (row, rows) in self.inner.store.unsettled_rebuilds().await? {
             for mut space in rows {
                 if matches!(
                     space.state,
                     RebuildSpaceState::Waiting | RebuildSpaceState::Deploying
                 ) {
-                    self.settle_space(&mut space, Some(row.state)).await?;
+                    self.settle_space(&row, &mut space, at_start).await?;
                 }
             }
         }
@@ -523,6 +568,10 @@ impl<S: Store + 'static> Deployer<S> {
     /// Records the outcome of each deployment of a running rebuild that no
     /// turn waits for: the space's turn ended without recording it.
     async fn settle_running(&self, id: RebuildId) -> Result<()> {
+        self.settle_running_with(id, false).await
+    }
+
+    async fn settle_running_with(&self, id: RebuildId, at_start: bool) -> Result<()> {
         let Some((row, rows)) = self.inner.store.rebuild(id).await? else {
             return Ok(());
         };
@@ -533,21 +582,45 @@ impl<S: Store + 'static> Deployer<S> {
             .into_iter()
             .filter(|s| s.state == RebuildSpaceState::Deploying)
         {
-            self.settle_space(&mut space, None).await?;
+            self.settle_space(&row, &mut space, at_start).await?;
         }
         Ok(())
     }
 
     /// Records the end of a space no turn is under way for: one
     /// `deploying` takes its deployment's outcome, waited for if this
-    /// process runs it; one `waiting` in a rebuild that is over (`over`)
-    /// is skipped.
+    /// process runs it; one `waiting` in a rebuild that is over is
+    /// skipped.
     async fn settle_space(
         &self,
+        rebuild: &RebuildRow,
         space: &mut RebuildSpaceRow,
-        over: Option<RebuildState>,
+        at_start: bool,
     ) -> Result<()> {
         let store = &self.inner.store;
+        let over = (rebuild.state != RebuildState::Running).then_some(rebuild.state);
+        // A move a stopped Hub left, or one whose data could not be given
+        // back: it finishes or is undone by its phase (C57).
+        if space.state == RebuildSpaceState::Deploying
+            && let Some(to) = rebuild.to_backend.as_deref()
+            && (space.phase.is_some() || self.is_moving(space.space_id))
+        {
+            // Its deployment ends first, if this process still drives it.
+            if let Some(id) = space.deployment_id
+                && locked(&self.inner.running).contains_key(&id)
+            {
+                let _ = self.wait_deployment(id).await;
+            }
+            match self.settle_move(space, to, rebuild.requested_by).await {
+                Ok(Some(end)) => return self.end_move_row(space, end).await,
+                Ok(None) => self.forget_move(space.space_id),
+                Err(e) if at_start => {
+                    tracing::warn!(space = %space.space_name, "a move the stopped Hub left cannot be settled yet: {}; the Hub tries again", e.message);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
         if space.state == RebuildSpaceState::Waiting {
             if over.is_none() {
                 return Ok(());
@@ -558,6 +631,14 @@ impl<S: Store + 'static> Deployer<S> {
                 _ => "the rebuild ended before the space's turn".to_owned(),
             });
             return self.store_rebuild_space(space).await;
+        }
+        // A deployment whose id could not be stored: kept in memory by this
+        // process, or found by its space, trigger and time.
+        if space.deployment_id.is_none() {
+            space.deployment_id = match self.begun_deployment(rebuild, space.space_id) {
+                Some(id) => Some(id),
+                None => self.rebuild_deployment_of(rebuild, space.space_id).await?,
+            };
         }
         let ended = match space.deployment_id {
             Some(id) if locked(&self.inner.running).contains_key(&id) => {
@@ -592,6 +673,33 @@ impl<S: Store + 'static> Deployer<S> {
         self.store_rebuild_space(space).await
     }
 
+    /// The deployment a space's turn of `rebuild` made, as this process
+    /// keeps it.
+    fn begun_deployment(&self, rebuild: &RebuildRow, space: SpaceId) -> Option<DeploymentId> {
+        locked(&self.inner.rebuilds.begun)
+            .get(&(rebuild.id, space))
+            .copied()
+    }
+
+    /// The deployment of `space` that `rebuild` made, found in the store:
+    /// the newest with the trigger `rebuild` created since the rebuild
+    /// began. One rebuild deploys at a time and a space once, and a space
+    /// is marked before its deployment is created, so no other fits.
+    async fn rebuild_deployment_of(
+        &self,
+        rebuild: &RebuildRow,
+        space: SpaceId,
+    ) -> Result<Option<DeploymentId>> {
+        let deployments = self.inner.store.list_deployments(space, None, 50).await?;
+        Ok(deployments
+            .into_iter()
+            .filter(|d| {
+                d.trigger == DeploymentTrigger::Rebuild && d.created_at >= rebuild.created_at
+            })
+            .max_by_key(|d| (d.created_at, d.id))
+            .map(|d| d.id))
+    }
+
     async fn run_rebuild(&self, id: RebuildId) -> Result<()> {
         let store = &self.inner.store;
         loop {
@@ -615,7 +723,10 @@ impl<S: Store + 'static> Deployer<S> {
                     .finish_rebuild(id, RebuildState::Finished, self.now())
                     .await
                 {
-                    Ok(_) => store.rebuild(id).await?.map(|(_, rows)| rows),
+                    Ok(_) => {
+                        self.inner.rebuilds.progress.fetch_add(1, Ordering::SeqCst);
+                        store.rebuild(id).await?.map(|(_, rows)| rows)
+                    }
                     // Cancelled meanwhile.
                     Err(StoreError::Conflict) => None,
                     Err(e) => return Err(e.into()),
@@ -649,6 +760,7 @@ impl<S: Store + 'static> Deployer<S> {
                     .await
                 {
                     Ok((_, rows)) => {
+                        self.inner.rebuilds.progress.fetch_add(1, Ordering::SeqCst);
                         let mut detail = counts(&rows);
                         detail["rebuild"] = json!(id.to_string());
                         self.rebuild_event("rebuild.finished", row.requested_by, detail);
@@ -703,6 +815,25 @@ impl<S: Store + 'static> Deployer<S> {
                 next.reason = Some(reason);
                 return self.store_rebuild_space(next).await;
             }
+            // A move is checked again: nothing has stopped yet.
+            let from = match rebuild.to_backend.as_deref() {
+                Some(to) => {
+                    if inner.store.space_backend(space.id).await?.as_deref() == Some(to) {
+                        next.state = RebuildSpaceState::Skipped;
+                        next.reason = Some(crate::moving::already_on(to));
+                        return self.store_rebuild_space(next).await;
+                    }
+                    if let Some(refused) =
+                        self.move_refusal(&space, to, rebuild.allow_weaker).await?
+                    {
+                        next.state = RebuildSpaceState::Skipped;
+                        next.reason = Some(refused.message);
+                        return self.store_rebuild_space(next).await;
+                    }
+                    inner.store.space_backend(space.id).await?
+                }
+                None => None,
+            };
             let Some(active) = (match space.active_version_id {
                 Some(version) => inner.store.version(version).await?,
                 None => None,
@@ -725,6 +856,9 @@ impl<S: Store + 'static> Deployer<S> {
                 .rebuilds
                 .including
                 .store(rebuild.include_owner_integrations, Ordering::SeqCst);
+            if let (Some(to), Some(from)) = (rebuild.to_backend.as_deref(), from.as_deref()) {
+                self.begin_move(rebuild.id, next, from, to, by);
+            }
             let created = self
                 .create_deployment_full(
                     space.id,
@@ -739,9 +873,17 @@ impl<S: Store + 'static> Deployer<S> {
             match created {
                 Ok(deployment) => {
                     next.deployment_id = Some(deployment.id);
+                    locked(&inner.rebuilds.begun)
+                        .insert((rebuild.id, next.space_id), deployment.id);
                     // Recorded again with its end: a failure here does not
-                    // leave the deployment unwatched.
-                    if let Err(e) = self.store_rebuild_space(next).await {
+                    // leave the deployment unwatched. A move's row is
+                    // written through the move, which writes its phases.
+                    let recorded = if self.is_moving(space.id) {
+                        self.move_deployment(space.id, deployment.id).await
+                    } else {
+                        self.store_rebuild_space(next).await
+                    };
+                    if let Err(e) = recorded {
                         tracing::warn!(rebuild = %rebuild.id, "a rebuild's deployment could not be recorded: {}", e.message);
                     }
                     break Ok(deployment);
@@ -749,12 +891,19 @@ impl<S: Store + 'static> Deployer<S> {
                 // Another deployment of the space is under way: its end
                 // is waited for, and the active version read again then.
                 Err(e) if e.code == ErrorCode::DeployInProgress && inner.clock.now() < deadline => {
+                    self.forget_move(space.id);
                     drop(step);
                     self.wait_for_space(space.id).await;
                 }
-                Err(e) => break Err(e),
+                Err(e) => {
+                    self.forget_move(space.id);
+                    break Err(e);
+                }
             }
         };
+        if let (Ok(deployment), Some(to)) = (&made, rebuild.to_backend.as_deref()) {
+            return self.end_move_turn(next, deployment.id, to, by).await;
+        }
         match made {
             Ok(deployment) => match self.wait_deployment(deployment.id).await {
                 Ok(ended) if ended.state == DeploymentState::Succeeded => {
@@ -787,13 +936,102 @@ impl<S: Store + 'static> Deployer<S> {
         self.store_rebuild_space(next).await
     }
 
+    /// The end of a move's turn: its deployment is waited for, then the
+    /// move finishes or is undone, and the row takes the outcome.
+    async fn end_move_turn(
+        &self,
+        next: &mut RebuildSpaceRow,
+        deployment: openseat_types::id::DeploymentId,
+        to: &str,
+        by: UserId,
+    ) -> Result<()> {
+        let ended = self.wait_deployment(deployment).await;
+        if let Some(row) = self.move_row(next.space_id).await {
+            *next = row;
+        }
+        let end = self.settle_move(next, to, Some(by)).await?;
+        match end {
+            Some(end) => {
+                // The deployment's own error says best why it was undone.
+                let end = match (&end, &ended) {
+                    (crate::moving::MoveEnd::Undone(_), Ok(ended))
+                        if ended.state != DeploymentState::Succeeded =>
+                    {
+                        crate::moving::MoveEnd::Undone(
+                            self.deployment_error(ended)
+                                .map(|e| format!("the move was undone: {}", e.message))
+                                .unwrap_or_else(|| next.reason.clone().unwrap_or_default()),
+                        )
+                    }
+                    _ => end,
+                };
+                self.end_move_row(next, end).await
+            }
+            None => {
+                self.forget_move(next.space_id);
+                match ended {
+                    Ok(ended) if ended.state == DeploymentState::Succeeded => {
+                        next.state = RebuildSpaceState::Succeeded;
+                    }
+                    Ok(ended) => {
+                        next.state = RebuildSpaceState::Failed;
+                        next.reason = self.deployment_error(&ended).map(|e| e.message);
+                    }
+                    Err(_) if self.inner.store.space(next.space_id).await?.is_none() => {
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        next.state = RebuildSpaceState::Failed;
+                        next.reason = Some(e.message);
+                    }
+                }
+                next.phase = None;
+                self.store_rebuild_space(next).await
+            }
+        }
+    }
+
+    /// Stores how a move ended in its row, which then has no phase, and
+    /// lets the move go.
+    async fn end_move_row(
+        &self,
+        row: &mut RebuildSpaceRow,
+        end: crate::moving::MoveEnd,
+    ) -> Result<()> {
+        match end {
+            crate::moving::MoveEnd::Moved => {
+                row.state = RebuildSpaceState::Succeeded;
+                row.reason = None;
+            }
+            crate::moving::MoveEnd::Undone(reason) => {
+                row.state = RebuildSpaceState::Failed;
+                row.reason = Some(reason);
+            }
+        }
+        row.phase = None;
+        self.store_rebuild_space(row).await?;
+        self.forget_move(row.space_id);
+        Ok(())
+    }
+
     /// Stores a space's row of a rebuild. A row the store keeps as it is
     /// stays so: that of a space deleted meanwhile, which the deletion
     /// marked, and one that had ended in a rebuild that is over.
     async fn store_rebuild_space(&self, row: &RebuildSpaceRow) -> Result<()> {
         let now = self.now();
         match self.inner.store.update_rebuild_space(row, now).await {
-            Ok(()) | Err(StoreError::NotFound | StoreError::Conflict) => Ok(()),
+            Ok(()) | Err(StoreError::NotFound | StoreError::Conflict) => {
+                if matches!(
+                    row.state,
+                    RebuildSpaceState::Succeeded
+                        | RebuildSpaceState::Failed
+                        | RebuildSpaceState::Skipped
+                ) {
+                    locked(&self.inner.rebuilds.begun).remove(&(row.rebuild_id, row.space_id));
+                    self.inner.rebuilds.progress.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }
             Err(e) => Err(e.into()),
         }
     }

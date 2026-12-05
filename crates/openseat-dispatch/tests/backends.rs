@@ -472,3 +472,116 @@ async fn a_change_whose_instance_is_refused_fails_with_the_backend_s_code() {
     assert!(h.events.of("instance.crashed").is_empty());
     assert!(h.events.of("space.crash_loop").is_empty());
 }
+
+/// [4.1-E] While a move holds a space, its instances drain and a request
+/// starts no instance of it on either backend; it waits. A change to
+/// another version fails. Only the version the hold allows, the move's own
+/// deployment's, starts, and the waiting request is served by it.
+#[tokio::test]
+async fn a_held_space_starts_only_the_instances_of_the_moves_own_version() {
+    let two = Two::new();
+    let h = two.hub(FakeClock::new(), DispatchOptions::default());
+    let (app, spec_a) = app_on("a");
+    let change = h.d.set_spec(app.space, spec_a(&app, "h"), Gate::Deploy);
+    h.settle().await;
+    change.wait().await.unwrap();
+    let old = h.in_state(app.space, InstanceState::Ready);
+    assert_eq!(old.len(), 1);
+
+    let hold = h.d.hold(app.space);
+    assert_eq!(hold.space(), app.space);
+    h.settle().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), hold.drained())
+        .await
+        .expect("the old instance drains");
+    assert_eq!(hold.others_left(), 0);
+    assert!(
+        two.a
+            .fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Stop { instance, .. } if *instance == old[0]))
+    );
+    let (starts_a, starts_b) = (starts(&two.a.fake), starts(&two.b.fake));
+
+    // A request waits, and starts nothing anywhere.
+    let d = h.d.clone();
+    let space = app.space;
+    let asked = tokio::spawn(async move { d.acquire(space, Request::held()).await });
+    h.settle().await;
+    h.advance(secs(1)).await;
+    assert!(!asked.is_finished(), "the request waits");
+    assert_eq!(starts(&two.a.fake), starts_a);
+    assert_eq!(starts(&two.b.fake), starts_b);
+
+    // A change to a version the hold does not allow fails.
+    let mut other = spec_a(&app, "other");
+    other.version_id = openseat_types::id::VersionId::new();
+    let refused = h.d.set_spec(app.space, other, Gate::Deploy);
+    h.settle().await;
+    assert_eq!(
+        refused.wait().await.unwrap_err().code,
+        ErrorCode::DeployInProgress
+    );
+    assert_eq!(starts(&two.a.fake), starts_a);
+
+    // The move's own version on `b` starts, and serves the request.
+    let mut moved = spec_a(&app, "moved");
+    moved.backend = "b".to_owned();
+    moved.version_id = openseat_types::id::VersionId::new();
+    hold.allow(moved.version_id);
+    let change = h.d.set_spec(app.space, moved.clone(), Gate::Deploy);
+    h.settle().await;
+    change.wait().await.unwrap();
+    assert_eq!(starts(&two.b.fake), starts_b + 1);
+    assert_eq!(starts(&two.a.fake), starts_a);
+    let lease = asked.await.unwrap().lease().expect("the request is served");
+    assert_eq!(lease.version_id(), moved.version_id);
+    drop(lease);
+    drop(hold);
+    h.settle().await;
+    assert!(h.d.status(app.space).is_some());
+}
+
+/// [4.1-E] A hold of a space the dispatcher does not know yet, such as one
+/// left out at a Hub's start, still keeps its instances from starting
+/// until it is dropped.
+#[tokio::test]
+async fn a_hold_taken_before_the_space_is_known_keeps_it_from_starting() {
+    let two = Two::new();
+    let h = two.hub(FakeClock::new(), DispatchOptions::default());
+    let (app, spec_a) = app_on("a");
+    let hold = h.d.hold(app.space);
+    let change = h.d.set_spec(app.space, spec_a(&app, "h"), Gate::ReadyFirst);
+    h.settle().await;
+    let d = h.d.clone();
+    let space = app.space;
+    let asked = tokio::spawn(async move { d.acquire(space, Request::held()).await });
+    h.settle().await;
+    h.advance(secs(1)).await;
+    assert!(!asked.is_finished(), "the request waits");
+    assert_eq!(starts(&two.a.fake), 0);
+    drop(hold);
+    h.settle().await;
+    // The spec is either kept and starts now, or was refused while held
+    // and is set again, as a resync does.
+    if tokio::time::timeout(std::time::Duration::from_secs(10), change.wait())
+        .await
+        .expect("the change ends")
+        .is_err()
+    {
+        let again = h.d.set_spec(app.space, spec_a(&app, "h"), Gate::ReadyFirst);
+        h.settle().await;
+        again.wait().await.unwrap();
+    }
+    h.settle().await;
+    let served = tokio::time::timeout(std::time::Duration::from_secs(10), asked)
+        .await
+        .expect("the request is answered")
+        .unwrap();
+    assert!(
+        served.lease().is_some(),
+        "the request is served once the hold is gone"
+    );
+    assert_eq!(starts(&two.a.fake), 1);
+}

@@ -391,6 +391,18 @@ pub async fn report(config: &HubConfig) -> (String, bool) {
     }
 }
 
+/// [`report`] with the backends of the `test` kind given, as
+/// [`startup::build_with_backends`] takes them.
+pub async fn report_with_backends(
+    config: &HubConfig,
+    given: Vec<(String, std::sync::Arc<dyn openseat_exec::set::KindBackend>)>,
+) -> (String, bool) {
+    match startup::make_backends(config, &config::layout(config), given) {
+        Ok(made) => report_with(config, &made).await,
+        Err(problem) => (format!("backend: INVALID\n  {problem}\n"), false),
+    }
+}
+
 /// The uid the Hub runs as, for the judgement of who may own a
 /// definition: the owner of the Hub's data directory, which only the
 /// Hub's user holds. `check` is often run by root, who is not the Hub.
@@ -741,8 +753,29 @@ async fn check_safeguards(
         );
     }
     let facts = facts.unwrap_or_default();
-    for (name, caps) in established {
+    let exposure = crate::safeguards::Exposure {
+        secret_spaces: facts.secret_spaces.clone(),
+        integrations: usize::try_from(facts.integrations).unwrap_or(usize::MAX),
+        connections: usize::try_from(facts.connections).unwrap_or(usize::MAX),
+    };
+    for (name, live) in established {
         use openseat_exec::{Established, Protection as Kept};
+        let record = facts.checks.iter().find(|check| check.backend == *name);
+        // As the Hub reads it: what this check's probe left pending keeps
+        // what the last recorded check decided, when the backend is of the
+        // same kind as then.
+        let kind = config
+            .backends
+            .iter()
+            .find(|entry| entry.name == *name)
+            .map(|entry| entry.kind.as_str().to_owned());
+        let last = record
+            .filter(|check| kind.as_deref().is_none_or(|kind| kind == check.kind))
+            .and_then(|check| serde_json::from_str::<Capabilities>(&check.result).ok());
+        let caps = &match &last {
+            Some(last) => crate::safeguards::merged(live, last),
+            None => (*live).clone(),
+        };
         let pending = [Kept::DistinctIdentity, Kept::FsIsolation]
             .into_iter()
             .filter_map(|p| caps.report(p))
@@ -765,7 +798,29 @@ async fn check_safeguards(
             "not unprotected: content cannot read what the Hub's user reads"
         };
         let _ = writeln!(out, "  backend `{name}`: {state}");
-        match facts.checks.iter().find(|check| check.backend == *name) {
+        if caps.unprotected() {
+            let lacking: Vec<&str> = crate::safeguards::missing_or_partial(caps)
+                .iter()
+                .map(|p| p.as_str())
+                .collect();
+            let _ = writeln!(out, "    lacking: {}", lacking.join(", "));
+            if !live.unprotected()
+                && let Some(check) = record
+            {
+                let _ = writeln!(
+                    out,
+                    "    as decided by the probe recorded at {}: this check's probe did not \
+                     decide it again, and the Hub keeps it until a probe does",
+                    openseat_types::api::Timestamp::from_millis(check.checked_at)
+                );
+            }
+            let default = &config.default_backend().name;
+            let held = exposure.sentence(name, default);
+            if !held.is_empty() {
+                let _ = writeln!(out, "    {held}");
+            }
+        }
+        match record {
             Some(check) => {
                 let by = if check.kind_version.is_empty() {
                     String::new()
@@ -782,7 +837,7 @@ async fn check_safeguards(
             None => {
                 let _ = writeln!(
                     out,
-                    "    protections not recorded yet: the Hub records them at its start"
+                    "    protections not recorded yet: the Hub records them once a probe has answered"
                 );
             }
         }
@@ -791,6 +846,11 @@ async fn check_safeguards(
         integrations: usize::try_from(facts.integrations).unwrap_or(usize::MAX),
         connections: usize::try_from(facts.connections).unwrap_or(usize::MAX),
         secrets: usize::try_from(facts.secrets).unwrap_or(usize::MAX),
+        secret_spaces: facts
+            .secret_spaces
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect(),
     };
     if let Err(refusal) = crate::safeguards::start_refusal(config, declared_unprotected, stored) {
         *problems += 1;
@@ -922,10 +982,81 @@ pub async fn run(config_path: &Path) -> (String, bool) {
     match config::load(config_path) {
         Ok(config) => {
             listener::install_crypto_provider();
-            report(&config).await
+            let (mut text, ok) = report(&config).await;
+            // With the other warnings, after them: the testing line stays
+            // the first (C38).
+            if let Some(warning) = writable_config_warning(&config, config_path) {
+                let at = text
+                    .split_inclusive('\n')
+                    .take_while(|line| line.starts_with("warning: "))
+                    .map(str::len)
+                    .sum();
+                text.insert_str(at, &format!("warning: {warning}\n"));
+            }
+            (text, ok)
         }
         Err(problem) => (format!("configuration: INVALID\n  {problem}\n"), false),
     }
+}
+
+/// On a Hub with a `process` backend, whose content runs as the Hub's
+/// user: whether that user can change the configuration file, or replace
+/// it in its directory. Content could then set `[safeguards]
+/// allow_unprotected` for the next start. The Hub's user is the owner of
+/// the data directory ([`hub_uid`]).
+fn writable_config_warning(config: &HubConfig, path: &Path) -> Option<String> {
+    if !openseat_exec::kinds::entries(config)
+        .into_iter()
+        .any(openseat_exec::kinds::runs_as_hub_user)
+    {
+        return None;
+    }
+    let uid = hub_uid(config);
+    let gid = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&config.server.data_dir)
+            .map(|meta| meta.gid())
+            .unwrap_or_else(|_| rustix::process::getegid().as_raw())
+    };
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let file = writable_by(&path, uid, gid, false);
+    let dir = path
+        .parent()
+        .is_some_and(|dir| writable_by(dir, uid, gid, true));
+    if !file && !dir {
+        return None;
+    }
+    Some(format!(
+        "the configuration file {} {} by the Hub's user (uid {uid}), as which content on the \
+         `process` backend runs: content could set `[safeguards] allow_unprotected` for the \
+         next start. Make the file and its directory belong to another user (root), \
+         writable by that user alone",
+        path.display(),
+        if file {
+            "can be changed"
+        } else {
+            "can be replaced in its directory"
+        }
+    ))
+}
+
+/// Whether `uid` (with primary group `gid`) may write `path`, or make it
+/// writable: by its owner and mode. A directory with the sticky bit does not let others
+/// replace what they do not own.
+fn writable_by(path: &Path, uid: u32, gid: u32, directory: bool) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let mode = meta.mode();
+    // Its owner can change its mode, so owning it is enough.
+    if uid == 0 || meta.uid() == uid {
+        return true;
+    }
+    if meta.gid() == gid && mode & 0o020 != 0 {
+        return true;
+    }
+    mode & 0o002 != 0 && !(directory && mode & 0o1000 != 0)
 }
 
 #[cfg(test)]
@@ -945,6 +1076,28 @@ mod tests {
             dir.display()
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn a_process_hubs_configuration_its_own_user_can_change_is_warned_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = process_config(dir.path(), "/nonexistent/python3");
+        let path = dir.path().join("hub.toml");
+        std::fs::write(&path, "").unwrap();
+        // The file is the Hub's user's (the one who runs the test, since
+        // the data directory does not exist yet).
+        let warning = writable_config_warning(&config, &path).unwrap();
+        assert!(
+            warning.contains("can be changed by the Hub's user"),
+            "{warning}"
+        );
+        assert!(warning.contains("allow_unprotected"), "{warning}");
+        // A directory of root's, not writable by others, is not.
+        let uid = rustix::process::geteuid().as_raw();
+        let gid = rustix::process::getegid().as_raw();
+        assert_ne!(uid, 0, "the tests do not run as root");
+        assert!(!writable_by(Path::new("/"), uid, gid, true));
+        assert!(writable_by(dir.path(), uid, gid, true));
     }
 
     #[tokio::test]

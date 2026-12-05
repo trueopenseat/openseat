@@ -149,12 +149,29 @@ if [ -d "$old_source/crates/openseat-pam" ]; then source_has_pam=1; else source_
 if [ "$old_has_pam" = 0 ]; then
     say "$old_version has no openseat-pam: the upgrade must bring it, with its socket neither enabled nor started"
 fi
+# The shim of the `podman` kind (stage 4), by the same rule.
+has_shim() { # has_shim PACKAGE: prints 1 if the package has the shim, else 0
+    if dpkg-deb -c "$1" | awk '$NF == "./usr/lib/openseat/shim" { found = 1 } END { exit !found }'; then
+        echo 1
+    else
+        echo 0
+    fi
+}
+old_has_shim=$(has_shim "$old_package")
+[ "$(has_shim "$new_package")" = 1 ] || fail "$new_package has no /usr/lib/openseat/shim"
+if [ -d "$old_source/crates/openseat-shim" ]; then source_has_shim=1; else source_has_shim=0; fi
+[ "$old_has_shim" = "$source_has_shim" ] ||
+    fail "$old_package does not match its source $old_source: the shim in the package: $old_has_shim, in the source: $source_has_shim"
+if [ "$old_has_shim" = 0 ]; then
+    say "$old_version has no shim: the upgrade must bring it"
+fi
 work=$(mktemp -d)
 
 # ---------------------------------------------------------------------------
 step "1. Install $old_version, start it, deploy (tests/e2e/install.sh --keep)"
 
 OPENSEAT_E2E_WORK=$work/install OPENSEAT_E2E_WITHOUT_PAM=$((1 - old_has_pam)) \
+    OPENSEAT_E2E_WITHOUT_SHIM=$((1 - old_has_shim)) \
     "$repo/tests/e2e/install.sh" --keep "$old_dist"
 # Assigned here, so that every name used below is known to be set.
 port='' hub_url='' content_domain='' space='' project='' instance='' token='' python_path='' client_dir='' admin_password=''
@@ -297,6 +314,8 @@ else
     say "openseat-pam is still installed, and its socket is neither enabled nor started"
 fi
 expect_path /usr/lib/openseat/openseat-pam root:root 755
+if [ "$old_has_shim" = 0 ]; then say "the upgrade brought the shim"; fi
+expect_path /usr/lib/openseat/shim root:root 755
 expect_path /usr/lib/systemd/system/openseat-pam.socket root:root 644
 expect_path /usr/lib/systemd/system/openseat-pam@.service root:root 644
 expect_path /etc/pam.d/openseat root:root 644

@@ -608,7 +608,7 @@ Administration. Needs the admin role and a token from `openseat login
 | `admin integrations update <NAME> [--display-name <TEXT>] [--client-secret-file <FILE>] [--scope <SCOPE>]... [--no-scopes]` | Change what may be changed. New scopes make every user connect again. |
 | `admin integrations delete <NAME> [--yes]` | Remove an integration with its connections and sources; the service is asked to revoke each token. |
 | `admin integrations disconnect <USER> <INTEGRATION>` | Remove a user's connection. |
-| `admin rebuild <SPACE>... \| --all [--include-owner-integrations] [--no-wait]` | Rebuild spaces against the platform the server has now, such as after an upgrade of its host. Below. |
+| `admin rebuild <SPACE>... \| --all [--include-owner-integrations] [--to-backend <BACKEND> [--allow-weaker]] [--no-wait]` | Rebuild spaces against the platform the server has now, such as after an upgrade of its host, or move them to another backend. Below. |
 | `admin rebuilds <ID> [--cancel]` | Show a rebuild, or cancel it after the deployment under way. |
 
 ```bash
@@ -652,14 +652,70 @@ throughout. The deployment is by you, with the trigger `rebuild`.
 *   If you are no longer an enabled administrator, the spaces not yet
     begun are skipped with the reason.
 *   If the Hub cannot record the rebuild (its database fails), it tries
-    again after a pause. After about a minute and a half it ends the
-    rebuild, and the spaces not yet begun are `failed` with the reason.
+    again after a pause. After about a minute and a half of failures in a
+    row it ends the rebuild, and the spaces not yet begun are `failed`
+    with the reason. A failure after a space was recorded counts from the
+    start again. A space whose deployment ended while its end could not
+    be recorded gets that deployment's outcome, also after a restart of
+    the Hub.
 *   A rebuild sends no mail, and like any deployment adds a version; the
     oldest versions beyond those kept go as after any deployment.
 
 ```bash
 openseat admin rebuild --all
 openseat admin rebuild sales-report forecasts --no-wait
+```
+
+**Moving.** `openseat admin rebuild <SPACE>... --to-backend <BACKEND>`
+moves spaces to another backend. No kind of this release supports moves:
+with `systemd` and `process` backends the request is refused with `400`
+`request.invalid` ("moves need a kind that supports them"). Only test
+builds have a kind that moves. What follows is how a move works once a
+kind supports it.
+
+*   A move is a rebuild: each space's active version is deployed again on
+    the target, with the space's settings, one space after another. With
+    `--all`, the spaces on the target already are left out.
+*   It is refused before anything stops when the target is the space's
+    own backend, is not configured (`backend.unknown`), is stopped
+    (`backend.stopped`) or closed (`backend.closed`), or does not admit the
+    space's owner in its `publishers` (`backend.not_allowed`). It is
+    refused with `409` `backend.weaker` when the target lacks a protection
+    the space's backend has, for instances or for builds; `--allow-weaker`
+    accepts that.
+*   The environment is built on the target while the space still serves.
+    Then the space stops. The command prints a notice before that. Its
+    instances drain, and its queued and running runs are cancelled.
+    Requests wait meanwhile, and no instance of the space starts on
+    either backend. A deployment of the space waits until the move has
+    ended.
+*   After the instances have ended, the Hub asks whether the space's data
+    directory is empty. If it is, nothing is handed over. Otherwise the
+    old backend hands the data over and the new backend takes it. Then the
+    new version starts on the target and becomes active. The space's
+    backend changes in the same step.
+*   The command prints each phase of the move: `stopping`, `draining`,
+    `handed_over`, `taken` and `deploying`. Each phase is stored before it
+    begins.
+*   A move that fails is undone: the data goes back to the old backend,
+    and the space starts there again. A Hub that stops during a move does
+    the same at its next start, unless the new version was already
+    active; then the move is finished. If the data cannot be given back
+    at once, the space stays stopped, and the Hub tries again. Looking at
+    the rebuild with `openseat admin rebuilds <id>` makes it try again.
+*   A cancel of the rebuild lets the move under way end as it would have.
+*   Outputs, schedules and mail settings stay as they are. A firing during
+    the move waits. A run that was queued for the old version before the
+    move ended fails with `backend.mismatch`; ask for it again.
+*   A move is your deployment, so it approves nothing for the owner. The
+    owner approves the new backend with `openseat integrations approve`
+    before the owner's account is used again. After a move, a rollback to
+    a version from before it fails with `backend.mismatch`.
+*   The event `space.moved` records the move, with the two backends and
+    whether data was handed over.
+
+```bash
+openseat admin rebuild sales-report --to-backend gpu
 ```
 
 ## `openseat-hub`
@@ -743,6 +799,25 @@ it. Both are recorded as events.
 
 ```bash
 openseat-hub backend open gpu --config /etc/openseat/hub.toml
+```
+
+### `openseat-hub containers setup --print` and `openseat-hub containers recover --print`
+
+Print the scripts that prepare a host for the `podman` backend. The Hub
+never runs them and never changes the host: root reads them and runs
+them. Without `--print` each command refuses and says so. See
+[podman.md](./podman.md).
+
+*   `containers setup --print` prints the set-up.
+*   `containers setup --print --undo` prints its undo.
+*   `containers setup --print --network-rules` prints only the address
+    rules, for this host's addresses of the moment. Run it again when an
+    address of the host changes.
+*   `containers recover --print` prints the command that repairs Podman's
+    state after the runtime user's manager restarted.
+
+```bash
+openseat-hub containers setup --print --config /etc/openseat/hub.toml > podman-setup.sh
 ```
 
 ### `openseat-hub detect-interpreters`

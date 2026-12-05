@@ -8,11 +8,13 @@
   "fixtures": {
     "create-instance.json": "reference",
     "create-absent-image.json": "recorded",
+    "create-network.json": "recorded",
     "create.json": "recorded",
     "delete.json": "recorded",
     "image-inspect.json": "recorded",
     "images.json": "recorded",
     "info.json": "recorded",
+    "inspect-network.json": "recorded",
     "inspect.json": "recorded",
     "kill.json": "recorded",
     "list.json": "recorded",

@@ -259,26 +259,42 @@ async fn scenario(real: Arc<Real>) {
         .key;
     record_another_platform(&real.layout.environment(&key));
     assert!(real.deployer.platform_changed(space.id).await.unwrap());
-    let started = real
-        .deployer
-        .start_rebuild(
-            real.admin,
-            RebuildRequest {
-                spaces: vec!["fixture-api".parse().unwrap()],
-                ..RebuildRequest::default()
-            },
-        )
-        .await
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(600);
-    let rebuilt = loop {
-        let rebuild = real.deployer.rebuild(started.id).await.unwrap().unwrap();
-        if rebuild.state != RebuildState::Running {
-            break rebuild;
+    let rebuild = || async {
+        let started = real
+            .deployer
+            .start_rebuild(
+                real.admin,
+                RebuildRequest {
+                    spaces: vec!["fixture-api".parse().unwrap()],
+                    ..RebuildRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(600);
+        loop {
+            let rebuild = real.deployer.rebuild(started.id).await.unwrap().unwrap();
+            if rebuild.state != RebuildState::Running {
+                break rebuild;
+            }
+            assert!(Instant::now() < deadline, "the rebuild did not end");
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(Instant::now() < deadline, "the rebuild did not end");
-        tokio::time::sleep(Duration::from_millis(100)).await;
     };
+    // The second version still serves from it: it is not built again
+    // under its instance.
+    let refused = rebuild().await;
+    assert_eq!(
+        refused.spaces[0].state,
+        RebuildSpaceState::Failed,
+        "{refused:?}"
+    );
+    assert_eq!(builder.builds_run(), 1);
+    assert_eq!(real.get(&real.ready(space.id)[0]).await["version"], "2");
+    // A Hub that starts does not start a space whose environment was
+    // built for another platform.
+    real.dispatcher.remove_space(space.id).await;
+    let rebuilt = rebuild().await;
     assert_eq!(
         rebuilt.spaces[0].state,
         RebuildSpaceState::Succeeded,

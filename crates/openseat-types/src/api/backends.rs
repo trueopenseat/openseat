@@ -36,7 +36,8 @@ pub enum BackendState {
     /// stored.
     Missing,
     /// A value this program does not know, from a newer Hub: a client
-    /// reads it instead of failing. The Hub never stores or sends it.
+    /// reads it instead of failing. The Hub never stores it, and sends it
+    /// only in `admin status` for a state the database could not give.
     #[serde(other)]
     Unknown,
 }

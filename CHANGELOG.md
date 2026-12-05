@@ -3269,7 +3269,8 @@ Connecting to an instance without following links (C74).
   configuration does not name counts as on an unprotected backend, even
   when the Hub's own backends are protected, and its record lists all six
   protections as lacking. A space is
-  made `public` only while the safeguards do not apply.
+  made `public` only while the safeguards do not apply (a first
+  deployment's `[access]` too, since the review).
 - A Hub with a `process` backend does not start while its database holds
   a secret, an integration or a connection, or while its configuration
   names a credential file, unless `allow_unprotected` is set. The message
@@ -3577,6 +3578,354 @@ This replaces the "Not done" item of the section above: both are done.
   that tells kinds apart. Its one use, in the assignment of piece 4.1-C
   (C60), is a named exception; the lint's messages give each exception's
   reason.
+
+### Stage 4, piece 4.3-C: the review round
+
+Fixes of the security review of the libpod client and the create body.
+
+- Mounts (`spec::check`) follow §3's mount table and C91. A target must
+  equal its source. A source must be a place the table names, under
+  `spec::DATA_ROOT` (`/var/lib/openseat-podman`) or `spec::RUN_ROOT`
+  (`/run/openseat-ctr`): `data/bundles/<space>/<bundle>`,
+  `data/envs/<key>`, `data/spaces/<space>`, `data/runs/<run>/work` and
+  `output`, `logs/<name>.log`, `transfer/<op>`, `i/<id>`, `h/<id>`,
+  `b/<build>` (`spec::place_of`). Anything else is refused: the API
+  socket's directory, Podman's storage, the runtime user's home, `/`, the
+  Hub's own trees. A bundle is read-only, an environment read-only but
+  for its build, a transfer directory and any deeper tree under `data`
+  are for maintenance only; maintenance mounts one tree or runtime
+  directory, at most one transfer directory and one log, and never a
+  socket's directory. No target lies on, over or under another, the
+  shim, `/tmp`, `/proc`, `/sys` or `/dev`. The two roots are constants
+  until piece 4.3-E's layout supplies them.
+- A create answered with any warning is refused: the client deletes the
+  container it just made and returns the new `ApiError::Warning`, which
+  names the warning (cut, escaped) and whether the delete worked.
+- Total sizes, counted as Go's JSON writes them: the command at most
+  8 KiB, the labels 4 KiB, `PATH` and `LANG` 4 KiB, the mounts' paths
+  8 KiB, the whole body 32 KiB. The per-argument limits are gone. One
+  container is then at most 18 KiB of `list`'s answer, and `list` alone
+  may read 32 MiB (`api::MAX_LIST_BODY`): 1,820 containers.
+- The body pins what `containers.conf` could otherwise decide, at the
+  values the recorded inspect shows: `privileged` false, `oci_runtime`
+  `crun`, `userns` `host` (the rootless user's own mapping), `pidns`,
+  `utsns` and `cgroupns` `private`, `ipcns` `shareable`, `cgroups_mode`
+  `enabled`, `devices` empty, `shm_size` 65,536,000, `dns_search` `["."]`
+  (no search domain of the host's), `hostadd` empty and `restart_policy`
+  `no`. `FIELDS`, the reference fixture and its diff test list them.
+  The recorded answers of `create.json` and `create-absent-image.json`
+  were for the earlier body, so both are marked "documentation" until the
+  recorder runs again.
+- The client: a delete report whose `Err` is anything but absent or
+  `null` (`{}` and `""` included), or that names another container, is a
+  refusal. `list` refuses an empty value, a key outside the Hub's label
+  grammar, and `=`, `*`, `?`, `[`, `]` and `\` in the value. `stop` cuts
+  its grace to one day (`api::MAX_STOP_GRACE`) and cannot overflow.
+  `inspect` refuses an answer about another container than the full id or
+  name asked for. `wait` refuses a result outside 0 to 255. `ExitCode` is
+  `None` unless the container has exited. A malformed answer is
+  `Decode`; `Unavailable` is only a socket that cannot be connected to.
+- The recorder also makes, starts, inspects and removes one container
+  with the network allowed (`create-network.json`,
+  `inspect-network.json`, "documentation" until it runs; the inspect
+  keeps pasta's command line from the host's process list). It prints
+  each container's `/etc/resolv.conf`, `/etc/hosts` and the resolver used
+  for a name, in the log only. `--extract` takes only the fixtures' own
+  names, each a plain file, and refuses the whole block otherwise.
+- Tests: the stand-in server fails a test when bytes follow the one
+  request it expects, or when a request is sent in chunks. The test of
+  "no other path" says what it shows: the request functions are private,
+  and its scan, now also of the one `Call` each public call names, is a
+  second line.
+
+### Stage 4, piece 4.1-D: changed after its review
+
+- A first deployment whose project file says `[access] visibility =
+  "public"` is refused in its plan phase with
+  `isolation.protection_missing` while the safeguards apply, as `PUT
+  /access` and space creation are, before anything is built. It was
+  made public at activation without a check. The deployer asks the Hub
+  through a check set when the Hub is built (`Deployer::set_public_check`);
+  every way a first deployment comes (an upload, a followed push, a
+  foreign bundle through the Connect extension) passes the plan. A
+  rollback and a rebuild apply no `[access]`.
+- What a probe decided stays decided until a probe decides it again. A
+  probe that fails, or leaves a protection pending, changes nothing the
+  safeguards, the gauge, `check` and `admin status` read, and is not
+  recorded. At start each backend begins from its last recorded check,
+  when its kind is the same, so a restart while the helper is down keeps
+  a protection found missing; one no probe ever decided is still pending
+  and refuses nothing (C51). Stage 3d recorded no check, so an upgrade
+  starts with nothing decided (C48 unchanged). Deployments still read the
+  backend's own declarations: a required protection left pending refuses
+  them as before.
+- The Hub probes again while `distinct_identity` or `fs_isolation` is
+  undecided, whatever `require` says.
+- When a backend is found unprotected, and at each start while it is,
+  the log, the event `backend.unprotected` (`detail.held`), `openseat-hub
+  check` and the warnings of `admin status` say how many spaces hold
+  secrets, by name, and how many integrations and users' connections the
+  Hub holds, and that they must be treated as readable by any content
+  there and replaced. Counts and names only. What is started does not
+  change: stored secrets are still given to instances and runs.
+- The error logged when a probe finds a backend unprotected says what
+  `allow_unprotected` changes.
+- A backend the configuration does not name is unprotected in the
+  owner's approval and in `admin backends` too, as in the space's record
+  and the refusals.
+- `admin status` keeps its backends when the database cannot be read:
+  only what the store says (state, spaces, instances, when the
+  protections were recorded, backends no longer configured) is left
+  out; the state is `unknown` then.
+- The gauge `openseat.backend.unprotected` keeps the last decided count
+  while protections are pending; 0 means none was ever found missing or
+  partial.
+- `openseat-hub check` warns when a `process` Hub's configuration file
+  can be changed or replaced by the Hub's user, as which content runs.
+- A first deployment that ended before its backend was chosen shows no
+  `warnings`, instead of the default backend's.
+- The start refusal names the spaces that hold secrets and the commands
+  that delete them (`openseat secrets unset NAME --space SPACE --force`,
+  which opens no other secret and tries no instance, and `openseat admin
+  integrations delete NAME --yes`); a test shows them work on a database
+  copied without its keys.
+- Tests: in `safeguards.rs`, a first deployment refused `public`, a
+  protection kept while probes fail and across a restart, a backend never
+  decided, a protection probed again whatever `require` says, the status
+  without a database, the token refused at the second check, the way out,
+  and no warnings before a backend is chosen; in `openseat-deploy`, the
+  same refusal for an upload, a followed push and a foreign bundle;
+  `e2e_fastapi.rs` has the public refusal through the client again, on a
+  Hub with its safeguards in force. The fake backend can fail its probe
+  (`set_establish_error`) and change its declarations after a number of
+  reads (`flip_after_reads`).
+
+### Stage 4, piece 4.1-E: the frame of a move, on fakes
+
+A space can be moved to another backend with `openseat admin rebuild
+<space> --to-backend <backend>` (C57, C78). No kind of this release
+supports moves: the Hub refuses the request with `400` `request.invalid`
+("moves need a kind that supports them") unless both backends implement
+the three operations of a move. Only the `test` kind does. What is built
+is the frame that a real move will use.
+
+- A move is a rebuild with `to_backend`. Each space's turn is a deployment
+  of its active version, with its settings kept, on the target. The
+  administrator starts it, so it approves nothing for the owner (C56).
+- The checks come before anything stops, when the move is asked for and
+  again at the space's turn: the space is on a configured backend that is
+  not stopped; the target is another backend, configured, open and not
+  stopped, and admits the space's owner; both backends move spaces; and
+  the target has every protection the source has, for instances and for
+  builds, unless `allow_weaker` (`409` `backend.weaker`, with the lost
+  protections in its detail). With `all`, the spaces on the target
+  already are left out.
+- The environment is built on the target while the space still serves.
+  Then the deployment takes the space's gate and keeps it to the end of
+  the move. Each phase is stored in the rebuild's row before it begins:
+  `stopping` (the dispatcher holds the space, its instances drain, its
+  queued and running runs are cancelled), `draining` (the old instances
+  and runs end; only then is the source asked whether the data directory
+  is empty), `handed_over`, `taken`, and `deploying`. An empty directory
+  is not handed over: the target prepares an empty one.
+- `Dispatcher::hold(space)` keeps every instance of the space from
+  starting, on either backend, except those of the version the move
+  allows with `Hold::allow`. Requests wait meanwhile; a page request gets
+  the starting page.
+- The activation and the change of `spaces.backend` are one step of the
+  store (`BackendRepo::update_space_moved`). For a script or a document
+  they are two steps (`activate_job_version`, then `set_space_backend`); a
+  Hub stopped in between finishes the second at its next start.
+- A move that fails is undone by its phase: before `handed_over` the space
+  starts again on its source; from `handed_over` on, the data goes back
+  first. A Hub stopped during a move does the same at its next start,
+  unless the space's record names the target, which finishes the move.
+  The spaces of such moves are left out of `wanted_specs`
+  (`StartupSpecs::moving`). If the data cannot be given back, the space
+  stays held with its phase stored; the task that drives rebuilds tries
+  again, and a look at the rebuild wakes it. Such an error does not fail
+  the Hub's start.
+- A cancel of the rebuild lets the move under way end as it would have;
+  the store lets a `deploying` row of an ended rebuild change its phase. A
+  cancel of the move's deployment undoes the move.
+- `space.moved` is written with `from`, `to`, `handed_over`, the
+  deployment and the rebuild, by the administrator.
+- Runs: no run of a moving space starts except the move's own render. A
+  run starts on its version's backend. A run whose version is on another
+  backend than the space's record fails with `backend.mismatch`: a run
+  queued for the old version during a move waits, and then fails. A
+  firing therefore waits, as during a deployment, but runs only if it
+  was queued after the move.
+- The CLI has `--to-backend` and `--allow-weaker`, prints a notice before
+  a space stops, and prints each phase of a move.
+- The `test` fake keeps a space's files, and two fakes share the neutral
+  form of a handed-over space (`FakeBackend::share_moving_with`). A move
+  operation can fail (`set_move_error_of`) or wait
+  (`pause_move_operation`, `waits_in`).
+- `Backends::moves(name)` answers false only when the kind answers
+  `Unsupported`.
+- Changed tests: `exec/tests/set.rs` now writes a file before the
+  hand-over, because a hand-over of nothing fails. In
+  `deploy/tests/rebuild.rs`, a request with `to_backend` is no longer
+  refused as such: a move to the space's own backend is
+  `request.invalid`, and one to a backend the Hub does not have is
+  `backend.unknown`.
+
+### Stage 4, piece 4.0-C: changed after the review of its fixes
+
+- The driver of a rebuild counts failures of the store in a row. Any pass
+  that made progress (the end of a space stored, a rebuild settled)
+  starts the count again; before, only a rebuild that ran to its end did,
+  so five short failures spread over a long rebuild ended it. The pauses
+  of 1, 5, 15 and 60 seconds stay for failures in a row.
+- The id of a deployment that a rebuild started is kept in memory until
+  the end of its space is stored. When the write of the id and the write
+  of the end both failed, the next pass records the deployment's outcome;
+  before, the space was `failed` with "nothing was activated" though the
+  deployment had succeeded. A Hub started meanwhile finds the deployment
+  in the store: the newest one of the space with the trigger `rebuild`,
+  made after the rebuild began.
+- An environment whose record names another platform is no longer
+  removed before it is built again in its place. It is moved aside, to
+  `envs/.replaced-<key>` beside it, while the new one is built (an
+  environment holds its own path, so it cannot be built elsewhere and
+  moved). It is removed once the new one is finished, and put back when
+  the build fails or is cancelled. A crash in between is healed by the
+  next build of the key. While it waits beside it, its record still says
+  `platform_changed`, so a Hub started meanwhile does not take a
+  half-built directory for a new environment.
+- Such a build in place is refused (`deploy.cancelled`) while an instance
+  or a running run on this node uses the environment. On `process` they
+  use its directory as it is. Under `systemd` an instance keeps the
+  earlier tree bound into its unit, but the Hub cannot tell when it ends,
+  and the spaces sharing the environment could not start until the new
+  one is finished. Only a record changed while the Hub ran leaves them
+  running, since a Hub that starts does not start such spaces. The
+  message names the spaces and says what to do: restart the Hub, or
+  cancel their runs, then deploy again.
+- Tests: `separate_short_failures_of_the_store_do_not_end_a_long_rebuild`,
+  `a_deployment_whose_writes_failed_is_recorded_with_its_outcome` and
+  `an_environment_still_in_use_is_not_built_again_in_its_place`
+  (`crates/openseat-deploy/tests/rebuild.rs`);
+  `a_build_in_place_that_fails_or_is_cancelled_leaves_the_earlier_environment`
+  (`crates/openseat-exec/tests/env_build.rs`). The real rebuild in
+  `e2e_process.rs` is first refused while the space serves, then goes
+  through once its instance is stopped, as a start of the Hub stops it.
+
+### Stage 4, piece 4.3-B: changed after its review
+
+The security review of the shim found two high, three medium and several
+low findings. All are fixed; `docs/platforms.md` ("The shim") says what
+holds where.
+
+- A command that left its process group escaped the deadline (high). At
+  the deadline, and when the command's first process ends, the shim now
+  ends every process it can reach: as pid 1 every other process of the
+  container (`kill(-1)`), reaped until none is left; anywhere else the
+  group, its first process and every descendant found in `/proc`, as the
+  reaper of its descendants. Signals passed on as pid 1 reach every
+  process too. New module `src/sweep.rs`.
+- The command could trace the shim and read its memory (high). The shim
+  makes itself not dumpable in `exec`, `relay`, `selftest` and `probe`
+  before any child exists.
+- The command could forge the exit record (medium). The record is
+  written after the sweep, to a new file with a random name from the
+  kernel (`O_CREAT | O_EXCL | O_NOFOLLOW`; a taken name is replaced by
+  another random one), then renamed over `exit`. Not as pid 1, a process
+  that escaped can still overwrite it afterwards (documented).
+- `selftest` could wait without end for a program's leftovers (medium).
+  Its 10 s limit is absolute; at the limit everything the program started
+  is killed and the result is `"ran":false,"error":"did not answer within
+  10 s"`.
+- `probe write` could be answered by the image (medium). It now makes its
+  own file with a random name (`O_CREAT | O_EXCL | O_NOFOLLOW`) in the
+  directory and removes it: `probe write <dir>...`. Every failure gives
+  `errno` and `errno_name`; `open` gives `kind`; `ids` gives `dir_errno`.
+- Low findings: links are given to their owner through a descriptor on
+  the link; the environment file is removed on every path; an early
+  failure writes a record with `status=126` and `failed=log|env|relay|start`;
+  `check` and `remove` refuse mount points (also bind mounts on the same
+  file system); `unpack` refuses a directory that is not empty; finished
+  and given trees lose their ACLs, and a `user.` or `trusted.` extended
+  attribute is refused; without `/proc`, descriptors are closed up to the
+  hard limit; the rule for the shim's `nix` names `process`, which
+  `signal` brought in anyway. An OOM kill of the shim leaves no record
+  (documented: "lost" under C97).
+- Changed test: the maintenance test in `tests/exec.rs` unpacked a second
+  time into the same directory; that is now refused ("is not empty"), and
+  the test expects the refusal. The probe test uses `write` on a
+  directory.
+- New tests, each the attack of the review:
+  `a_command_that_leaves_its_group_is_still_ended_at_the_deadline`,
+  `a_process_that_left_the_group_is_ended_when_the_command_ends`,
+  `the_command_cannot_trace_the_shim_or_read_its_memory`,
+  `a_record_the_command_forged_is_replaced`,
+  `selftest_does_not_wait_past_its_limit_for_what_a_program_left_behind`,
+  `probe_write_says_what_the_kernel_answered` in `tests/exec.rs` (the
+  first, third, fourth and fifth also as pid 1 of a new pid namespace, as
+  root; with `OPENSEAT_TEST_AS_ROOT` set they fail rather than skip
+  where that cannot be made);
+  `a_finished_or_given_tree_loses_its_acls_and_a_user_attribute_is_refused`,
+  `mount_points_are_refused_by_check_and_by_remove` and
+  `an_archive_is_unpacked_only_into_an_empty_directory` in
+  `tests/hostile.rs`.
+- The static shim is now 867,528 bytes (x86_64) and 871,728 (aarch64),
+  about 8 % more than before.
+
+### Stage 4, piece 4.3-E: the host set-up
+
+The scripts that prepare a host for the `podman` backend, its constants,
+and its system-call filter (C70, C88, C89, C92, C98, C101, C105). No
+container is started yet, and a `podman` entry is still refused.
+
+- `openseat_types::podman`: the kind's constants (the socket, the runtime
+  user and group, the two trees `/var/lib/openseat-podman` and
+  `/run/openseat-ctr`, the set-up's file and version, the shim's and the
+  filter's paths, the default id ranges, the subordinate range, the keep
+  tag's prefix, the tested Podman version), `Trees`, and `TREE_MODES`:
+  the nine directories the set-up makes, with owner, group and mode.
+  `paths.rs` and `Layout` are unchanged.
+- `openseat-hub containers setup --print` prints the set-up as a bash
+  script for root: the user `openseat-runtime` in its own group, 65,536
+  subordinate ids, the drop-ins for its manager (`Delegate=`, and the
+  address rules of C92 for the host's addresses of the moment), lingering
+  with a check of the controllers and of swap accounting, the kind's
+  `tmpfiles.d` file, the user manager's environment cleared of another
+  user's variables, the one `containers.conf` Podman reads
+  (`/etc/openseat/podman-containers.conf`, root's, with
+  `base_hosts_file = "none"`) and a drop-in for the runtime user's
+  `podman.service` that sets `CONTAINERS_CONF` to it, with a check of
+  both (C113), the socket of Podman's API, and the set-up's version. `--undo` prints the undo; `--network-rules` prints the
+  address rules alone. `containers recover --print` prints C98's command
+  exactly. Without `--print` each command refuses: the Hub never changes
+  the host.
+- Each script stops at the first step that fails and can be run again.
+  Every value it takes is checked first (a user name, the socket's path,
+  the helper's range, a version) and written once, in quotes, at its top.
+  The subordinate range is the lowest free one at 1,000,000 plus a
+  multiple of 65,536; a range of the user's of another size, or one that
+  overlaps another user's, the helper's ids or an id of the user
+  database, is refused (C105).
+- `packaging/seccomp.json`, installed as `/usr/lib/openseat/seccomp.json`
+  (root's, 0644): Podman 4.9's filter with user namespaces refused (C101).
+  `scripts/seccomp.sh` makes it from the pinned Ubuntu 24.04 package
+  `golang-github-containers-common` 0.57.4+ds1-2ubuntu0.2; the `lint` job
+  checks the file is what it makes. `build-release.sh` installs it and
+  `verify-release.sh` checks it.
+- `scripts/host-tests.sh` applies the package's `tmpfiles.d` file as
+  `postinst` does and fails, naming the path, when a path of the package
+  or of the helper has another owner or mode than before this piece, or
+  when the package's files name anything of the `podman` kind (C88).
+- `tests/research/podman-step0b.sh` builds the Hub and runs its printed
+  set-up (twice), undo (twice), address rules and recovery in place of
+  its own lines. It also checks that the host's Podman filter is the
+  pinned one.
+- New: `docs/podman.md`. `install.md`, `upgrade.md`, `cli.md` and
+  `packaging/README.md` say that the set-up is a separate, optional step.
+- Not done here: the configuration of the kind (`[backends.podman]`,
+  piece 4.3-D; until then the scripts use the defaults), the client's
+  use of these constants in place of its own (4.3-F), and every check
+  the Hub makes of the set-up (4.3-F).
 
 ### Stage 5, piece 5.1-B2: the second half of the Postgres store
 

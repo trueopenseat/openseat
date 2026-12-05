@@ -15,12 +15,17 @@
 #
 #   sudo tests/research/podman-step0b.sh [SECTION...]
 #
-# Sections: V U A Z F8 S8 IMG B1 UNS OOM LOG LIV N6 R3 ZU (default: all,
-# in order).
+# Sections: V U Z A CF F8 S8 IMG B1 UNS OOM LOG LIV N6 R3 ZU (default:
+# all, in order).
 #
-# Z sets the host up exactly as the design's set-up script would: the
-# package's own tmpfiles file first, then the set-up's own file. ZU undoes
-# the set-up and compares every path of the package with what it was.
+# Z applies the package's own tmpfiles file, then runs the set-up script
+# that `openseat-hub containers setup --print` prints, twice. ZU runs the
+# printed undo. Both compare every path of the package with what it was
+# (the set-up's two new files in /etc/openseat aside). CF shows that
+# Podman's API reads the set-up's containers.conf alone (C113).
+# N6 runs the printed `--network-rules`, R3 the printed `recover`. The Hub
+# is built from this checkout with the cargo of the user that ran sudo,
+# unless OPENSEAT_HUB names an openseat-hub to use.
 
 set -u
 export LC_ALL=C
@@ -36,7 +41,6 @@ HUB=openseat
 RT=openseat-runtime
 OTHER=os-other
 SUB_START=1000000
-SUB_COUNT=65536
 SOCKDIR=/run/openseat-podman
 # The design's two trees of the podman kind (C88 onward of the design).
 P=/var/lib/openseat-podman
@@ -52,6 +56,11 @@ FIXTURE=$ROOT/tests/research/fixtures/podman-create.json
 # namespace refused: unshare(2) fails, clone(2) only without
 # CLONE_NEWUSER, clone3(2) answers ENOSYS so that the C library falls back.
 SECCOMP=/usr/lib/os-s0b/seccomp.json
+# The Hub that prints the scripts, and a configuration for it.
+HUBBIN=${OPENSEAT_HUB:-}
+HUBCONF=$WORK/hub.toml
+: > "$HUBCONF"
+chmod 0644 "$HUBCONF"
 
 res() { echo "S0R|$ARCH|$1|$2|$3"; }
 sec() { echo; echo "================ $* ================"; }
@@ -81,14 +90,14 @@ asother() { (cd / && sudo -u "$OTHER" env -i PATH="$CLEAN_PATH" HOME="/home/$OTH
 usys() { env -i PATH="$CLEAN_PATH" systemctl --user -M "$RT@" "$@"; }
 migrate() { pm system migrate >/dev/null 2>&1; }
 rt_up() {
-  local u i
+  local u
   u=$(ruid)
   systemctl start "user-runtime-dir@$u.service" "user@$u.service" >/dev/null 2>&1
-  for i in $(seq 1 30); do [ -S "/run/user/$u/bus" ] && break; sleep 1; done
+  for _ in $(seq 1 30); do [ -S "/run/user/$u/bus" ] && break; sleep 1; done
   migrate
-  # The API service, if it was set up.
-  usys start s0b-podman.service >/dev/null 2>&1
-  for i in $(seq 1 30); do [ -S "$SOCKDIR/podman.sock" ] && break; sleep 1; done
+  # The API's socket, if the set-up was run.
+  usys start podman.socket >/dev/null 2>&1
+  for _ in $(seq 1 30); do [ -S "$SOCKDIR/podman.sock" ] && break; sleep 1; done
 }
 hostuid() { ps -o uid= -p "$1" 2>/dev/null | tr -d ' '; }
 cpid() { pm inspect -f '{{.State.Pid}}' "$1" 2>/dev/null; }
@@ -263,15 +272,19 @@ s_V() {
   res V1 INFO "packages: $(dpkg-query -W -f='${Package}=${Version} ' podman crun conmon passt uidmap systemd acl 2>/dev/null)"
   install -d /usr/lib/os-s0b
   if [ -f /usr/share/containers/seccomp.json ]; then
-    jq '.syscalls |= map(.names |= map(select(. != "unshare" and . != "clone" and . != "clone3")))
-      | .syscalls |= map(select((.names | length) > 0))
-      | .syscalls += [
-          {"names": ["unshare"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1},
-          {"names": ["clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": 38},
-          {"names": ["clone"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 0, "value": 268435456, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ"}]}
-        ]' /usr/share/containers/seccomp.json > "$SECCOMP"
+    # The Hub's filter, made by the script that makes packaging/seccomp.json,
+    # from this host's own copy of Podman's.
+    "$ROOT/scripts/seccomp.sh" --source /usr/share/containers/seccomp.json --out "$SECCOMP"
     chmod 0644 "$SECCOMP"
-    res V3 INFO "Podman's default filter: $(jq -r .defaultAction /usr/share/containers/seccomp.json), $(jq '.syscalls | length' /usr/share/containers/seccomp.json) rules, unshare listed in $(jq '[.syscalls[] | select(.names | index("unshare"))] | length' /usr/share/containers/seccomp.json); the Hub's: $(jq '.syscalls | length' "$SECCOMP") rules"
+    res V3 INFO "Podman's default filter: $(jq -r .defaultAction /usr/share/containers/seccomp.json), $(jq '.syscalls | length' /usr/share/containers/seccomp.json) rules, unshare listed in $(jq '[.syscalls[] | select(.names | index("unshare"))] | length' /usr/share/containers/seccomp.json); the Hub's: $(jq '.syscalls | length' "$SECCOMP") rules; package $(dpkg -S /usr/share/containers/seccomp.json 2>/dev/null | cut -d: -f1) $(dpkg-query -W -f='${Version}' golang-github-containers-common 2>/dev/null)"
+    local host_sum pinned_sum
+    host_sum=$(sha256sum /usr/share/containers/seccomp.json | cut -d' ' -f1)
+    pinned_sum=$("$ROOT/scripts/seccomp.sh" --print-source 2>&1)
+    if [ "$host_sum" = "$pinned_sum" ] && cmp -s "$SECCOMP" "$ROOT/packaging/seccomp.json"; then
+      res V4 PASS "this host's Podman filter is the pinned source of scripts/seccomp.sh ($host_sum), and the filter made from it is packaging/seccomp.json"
+    else
+      res V4 FAIL "this host's Podman filter is $host_sum, the pinned source $pinned_sum; the filter made here $(cmp -s "$SECCOMP" "$ROOT/packaging/seccomp.json" && echo equals || echo differs from) packaging/seccomp.json"
+    fi
   else
     res V3 INFO "no /usr/share/containers/seccomp.json"
   fi
@@ -282,17 +295,33 @@ s_U() {
   sec "U: users, subordinate ids, lingering, images"
   getent passwd "$HUB" >/dev/null || useradd --system --no-create-home --home-dir /var/lib/openseat --shell /usr/sbin/nologin "$HUB"
   getent passwd "$OTHER" >/dev/null || useradd --create-home --shell /bin/bash "$OTHER"
-  # What the set-up script does: a system user with a home of its own,
-  # closed, and one range of subordinate ids.
-  getent passwd "$RT" >/dev/null || useradd --system --create-home --home-dir "/var/lib/$RT" --shell /usr/sbin/nologin "$RT"
-  chmod 0700 "/var/lib/$RT"
-  grep -q "^$RT:" /etc/subuid || usermod --add-subuids "$SUB_START-$((SUB_START + SUB_COUNT - 1))" --add-subgids "$SUB_START-$((SUB_START + SUB_COUNT - 1))" "$RT"
+  # The runner's /etc/environment gives every manager another user's
+  # XDG_RUNTIME_DIR (U0); the set-up only clears it from the manager.
   sed -i -E '/^(XDG_|DBUS_)/d' /etc/environment
-  loginctl enable-linger "$RT"
-  local u i
+  # The runtime user is the set-up's (section Z). Here: the Hub that
+  # prints the scripts.
+  if [ -z "$HUBBIN" ]; then
+    local home cargo
+    home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
+    cargo=$home/.cargo/bin/cargo
+    [ -x "$cargo" ] || cargo=$(command -v cargo || echo cargo)
+    T=2400 H=20 show sudo -u "${SUDO_USER:-root}" -H env PATH="$(dirname "$cargo"):/usr/bin:/bin" CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
+      "$cargo" build -q --locked -p openseat-hub --bin openseat-hub --manifest-path "$ROOT/Cargo.toml"
+    HUBBIN=$ROOT/target/debug/openseat-hub
+  fi
+  res U0 INFO "the Hub that prints the scripts: $("$HUBBIN" --version 2>&1)"
+}
+
+# The Hub's printed scripts: containers setup --print [...], containers recover --print.
+printed() { "$HUBBIN" containers "$@" --config "$HUBCONF"; }
+
+# After the set-up: the runtime user and its images.
+runtime_ready() {
+  local u
   u=$(ruid)
-  for i in $(seq 1 30); do [ -S "/run/user/$u/bus" ] && break; sleep 1; done
   show sh -c "id $HUB; id $RT; id $OTHER; grep -H $RT /etc/subuid /etc/subgid; ls -ld /var/lib/$RT"
+  # The range the set-up chose; container n is SUB_START + n - 1.
+  SUB_START=$(awk -F: -v u="$RT" '$1 == u { print $2; exit }' /etc/subuid)
   res U1 INFO "users: $(id "$HUB" | cut -d' ' -f1) $(id "$RT" | cut -d' ' -f1); runtime home $(stat -c '%a %U' "/var/lib/$RT"); user manager: $(systemctl is-active "user@$u.service")"
   T=300 H=3 show pm pull -q "$ALPINE_TAG"
   T=300 H=3 show pm pull -q "$PYTHON_TAG"
@@ -300,17 +329,72 @@ s_U() {
 }
 
 s_A() {
-  sec "A: the REST socket for the Hub's user (as Step 0 variant 3)"
-  install -d -m 0750 -o "$RT" -g "$HUB" "$SOCKDIR"
-  local d=/var/lib/$RT/.config/systemd/user
-  install -d -o "$RT" -g "$RT" "/var/lib/$RT/.config" "/var/lib/$RT/.config/systemd" "$d"
-  printf '[Unit]\nDescription=Podman API for the Hub\n\n[Service]\nType=exec\nKillMode=process\nDelegate=true\nExecStart=/usr/bin/podman system service --time=0 unix://%s/podman.sock\nExecStartPost=/bin/sh -c "for i in $(seq 1 100); do [ -S %s/podman.sock ] && chmod 0666 %s/podman.sock && exit 0; sleep 0.1; done; exit 1"\n\n[Install]\nWantedBy=default.target\n' "$SOCKDIR" "$SOCKDIR" "$SOCKDIR" > "$d/s0b-podman.service"
-  chown "$RT:$RT" "$d/s0b-podman.service"
-  usys daemon-reload
-  show usys enable --now s0b-podman.service
-  sleep 2
+  sec "A: the REST socket for the Hub's user, as the printed set-up made it"
+  show sh -c "ls -ld $SOCKDIR $SOCKDIR/podman.sock; cat /var/lib/$RT/.config/systemd/user/podman.socket.d/openseat.conf"
   show ashub curl -sS --unix-socket "$SOCKDIR/podman.sock" "http://d/$API/libpod/_ping"
   res A1 INFO "the Hub's user pings the API: $(one 80)"
+}
+
+########################################################################
+# C113: with the set-up's drop-in, the API's Podman reads the set-up's
+# containers.conf alone. A file of the runtime user's own sets a limit, an
+# annotation and a variable; the podman command, which reads it, shows
+# that the file works; a container made through the API must have none.
+CONF=/etc/openseat/podman-containers.conf
+s_CF() {
+  sec "CF (C113): Podman's API reads the set-up's containers.conf alone"
+  local pid info probe
+  show sh -c "stat -c '%n %U:%G %a' $CONF; cat $CONF; cat /var/lib/$RT/.config/systemd/user/podman.service.d/openseat.conf"
+  res CF1 INFO "the file and the drop-in: $(one 400)"
+  show usys show --property=Environment --property=EnvironmentFiles podman.service
+  res CF2 INFO "podman.service: $(one 300)"
+  asrt mkdir -p "/var/lib/$RT/.config/containers"
+  asrt sh -c 'cat > "$HOME/.config/containers/containers.conf"' <<'EOF'
+[containers]
+default_ulimits = ["nofile=1234:1234"]
+annotations = ["s0b.user-file=read"]
+env = ["S0B_USER_FILE=read"]
+EOF
+  probe='{{.HostConfig.Ulimits}} {{.Config.Annotations}} {{.Config.Env}}'
+  # The control: the podman command reads the user's file.
+  pm rm -f s0b-cf-cli s0b-cf-api >/dev/null 2>&1
+  show pm create --name s0b-cf-cli --network=none "$ALPINE_TAG" true
+  show pm inspect -f "$probe" s0b-cf-cli
+  local cli; cli=$(one 600)
+  if echo "$cli" | grep -q 1234 && echo "$cli" | grep -q s0b.user-file && echo "$cli" | grep -q S0B_USER_FILE; then
+    res CF3 PASS "the control: the podman command takes the user's file: $cli"
+  else
+    res CF3 FAIL "the control: the podman command did not take the user's file, so CF4 shows nothing: $cli"
+  fi
+  # The API, started afresh so that it reads its configuration now.
+  usys stop podman.service >/dev/null 2>&1
+  show ashub curl -sS --unix-socket "$SOCKDIR/podman.sock" -H 'Content-Type: application/json' \
+    -d "{\"name\":\"s0b-cf-api\",\"image\":\"$ALPINE_TAG\",\"command\":[\"true\"],\"netns\":{\"nsmode\":\"none\"}}" \
+    "http://d/$API/libpod/containers/create"
+  show pm inspect -f "$probe" s0b-cf-api
+  local api; api=$(one 600)
+  if pm inspect s0b-cf-api >/dev/null 2>&1 && ! echo "$api" | grep -q -e 1234 -e s0b.user-file -e S0B_USER_FILE; then
+    res CF4 PASS "a container made through the API has nothing of the user's file: $api"
+  else
+    res CF4 FAIL "through the API: $api"
+  fi
+  pid=$(usys show --property=MainPID --value podman.service 2>/dev/null)
+  if [ -n "$pid" ] && [ "$pid" != 0 ]; then
+    res CF5 INFO "the API's process: $(tr '\0' '\n' < "/proc/$pid/environ" | grep '^CONTAINERS_CONF' | tr '\n' ' ')"
+  else
+    res CF5 INFO "the API's process had already exited"
+  fi
+  # Does info name the file? (4.3-F would compare it.)
+  info=$(ashub curl -sS --unix-socket "$SOCKDIR/podman.sock" "http://d/$API/libpod/info" 2>&1)
+  echo "$info" > "$WORK/info.json"
+  if grep -q "$CONF" "$WORK/info.json"; then
+    res CF6 INFO "info names $CONF at: $(jq -c "paths(type == \"string\" and . == \"$CONF\")" "$WORK/info.json" 2>&1 | tr '\n' ' ')"
+  else
+    res CF6 INFO "info does not name $CONF; the paths of files it names: $(jq -c '[paths(type == "string" and test("\\.conf$"))]' "$WORK/info.json" 2>&1 | cut -c1-300)"
+  fi
+  pm rm -f s0b-cf-cli s0b-cf-api >/dev/null 2>&1
+  asrt rm -f "/var/lib/$RT/.config/containers/containers.conf"
+
 }
 
 ########################################################################
@@ -321,7 +405,7 @@ snapshot() {
   for p in /etc/openseat /var/lib/openseat /run/openseat /run/openseat-helper /run/openseat-pam /run/openseat-netns /run/userdb /var/lib /run; do
     [ -e "$p" ] || { echo "$p absent"; continue; }
     find "$p" -maxdepth "$([ "$p" = /var/lib ] || [ "$p" = /run ] && echo 0 || echo 6)" -printf '%p %u:%g %m %y\n'
-  done | sort
+  done | grep -v -e '^/etc/openseat/podman-setup ' -e '^/etc/openseat/podman-containers.conf ' | sort
   getfacl -R -p -s /var/lib/openseat /run/openseat 2>/dev/null
 }
 
@@ -341,28 +425,28 @@ s_Z() {
   install -d -m 0700 -o "$HUB" -g "$HUB" /var/lib/openseat/spaces/sysd1
   echo secret > /var/lib/openseat/spaces/sysd1/f; chown "$HUB:$HUB" /var/lib/openseat/spaces/sysd1/f
   snapshot > "$WORK/before"
-  # The set-up script's own tmpfiles file. Nothing in it names a path the
-  # package makes.
-  cat > /etc/tmpfiles.d/openseat-podman.conf <<EOF
-# Made by the podman set-up of True Open Seat; removed by its undo.
-d $P                0711 root     root             -
-d $P/data           0700 $RT      $RT              -
-d $P/transfer       2730 $HUB     $RT              -
-d $P/logs           0710 $HUB     $RT              -
-d $R                0710 $HUB     $RT              -
-d $R/i              0710 $HUB     $RT              -
-d $R/h              0710 $HUB     $RT              -
-d $R/b              0710 $HUB     $RT              -
-EOF
-  show systemd-tmpfiles --create /etc/tmpfiles.d/openseat-podman.conf
-  show sh -c "ls -ld $P $P/* $R $R/*"
+  # The set-up as the Hub prints it, run as the operator would run it, and
+  # then once more: it must be safe to run twice.
+  printed setup --print > "$WORK/setup.sh"
+  H=400 show cat "$WORK/setup.sh"
+  T=600 H=60 show bash "$WORK/setup.sh"
+  local rc1=$?
+  T=600 H=60 show bash "$WORK/setup.sh"
+  local rc2=$?
+  if [ "$rc1" = 0 ] && [ "$rc2" = 0 ]; then
+    res Z3 PASS "the printed set-up ran, and ran again, with exit 0"
+  else
+    res Z3 FAIL "the printed set-up: exit $rc1, then $rc2: $(one 300)"
+  fi
+  show sh -c "ls -ld $P $P/* $R $R/* $SOCKDIR; cat /etc/tmpfiles.d/openseat-podman.conf /etc/openseat/podman-setup; ls /etc/systemd/system/user@$(ruid).service.d"
   snapshot > "$WORK/after"
   if diff "$WORK/before" "$WORK/after" > "$WORK/zdiff"; then
     res Z1 PASS "the set-up changed no path the package or the helper makes (owner, group, mode, ACL compared on $(wc -l < "$WORK/before") lines)"
   else
     res Z1 FAIL "the set-up changed: $(tr '\n' ' ' < "$WORK/zdiff" | cut -c1-300)"
   fi
-  res Z2 INFO "the set-up's tree: $(stat -c '%n %U:%G %a' $P $P/data $P/transfer $P/logs $R $R/i $R/h $R/b | tr '\n' ';')"
+  res Z2 INFO "the set-up's tree: $(stat -c '%n %U:%G %a' $SOCKDIR $P $P/data $P/transfer $P/logs $R $R/i $R/h $R/b | tr '\n' ';')"
+  runtime_ready
 }
 
 ########################################################################
@@ -791,10 +875,10 @@ s_LIV() {
   res LIV3 INFO "after delete with force: workload $(kill -0 "$wp" 2>/dev/null && echo ALIVE || echo dead); scope $( [ -e "/sys/fs/cgroup$scope" ] && tr '\n' ' ' < "/sys/fs/cgroup$scope/cgroup.events" || echo removed)"
   # The API down: a container keeps running, and inspect fails.
   pm run -d --name s0b-liv2 --network=none "$ALPINE_TAG" sleep 600 >/dev/null 2>&1
-  usys stop s0b-podman.service
+  usys stop podman.socket podman.service
   show ashub curl -sS -m 5 --unix-socket "$SOCKDIR/podman.sock" "http://d/$API/libpod/containers/s0b-liv2/json"
   res LIV4 INFO "API stopped: inspect answers $(one 120); the container's process $(kill -0 "$(cpid s0b-liv2)" 2>/dev/null && echo alive || echo dead)"
-  usys start s0b-podman.service; sleep 2
+  usys start podman.socket; sleep 2
   pm rm -f s0b-liv2 >/dev/null 2>&1
 }
 
@@ -849,19 +933,19 @@ EOF
     res "N6-$label" INFO "$(out | grep -E 'REACHED|REFUSED|SKIPPED' | awk '{print $1"="$2}' | tr '\n' ' ')"
     pm rm -f s0b-peer s0b-probe >/dev/null 2>&1
   }
+  # Without the rules: the set-up's drop-in moved away, the manager
+  # restarted.
+  local rules=/etc/systemd/system/user@$u.service.d/openseat-network.conf
+  mv "$rules" "$WORK/network-rules.saved"
+  systemctl daemon-reload; systemctl restart "user@$u.service"; rt_up
   probe_round a
-  # The address rules: link-local of both families and every address of
-  # the host but loopback, on the runtime's whole manager, as the set-up
-  # would write them; the forwarded DNS address allowed.
-  local deny="169.254.0.0/16 fe80::/10"
-  local a
-  for a in $(ip -o addr show | awk '$2 != "lo" {print $4}' | sed 's|/.*||' | grep -v '^fe80'); do
-    case $a in *:*) deny="$deny $a/128" ;; *) deny="$deny $a/32" ;; esac
-  done
-  install -d "/etc/systemd/system/user@$u.service.d"
-  printf '[Service]\nIPAddressDeny=%s\nIPAddressAllow=169.254.1.1/32\n' "$deny" > "/etc/systemd/system/user@$u.service.d/openseat-podman.conf"
-  show cat "/etc/systemd/system/user@$u.service.d/openseat-podman.conf"
-  systemctl daemon-reload
+  # The address rules as the Hub prints them for the host's addresses of
+  # the moment, the dummy interface's included, run as printed.
+  printed setup --print --network-rules > "$WORK/rules.sh"
+  show cat "$WORK/rules.sh"
+  show bash "$WORK/rules.sh"
+  res N6-printed INFO "the printed --network-rules: $(one 200)"
+  show cat "$rules"
   show systemctl show "user@$u.service" -p IPAddressDeny -p IPAddressAllow
   res N6-rules INFO "$(one 400)"
   probe_round b-reload-only
@@ -872,8 +956,7 @@ EOF
   show pm run --rm --network=none -v "$WORK:$WORK:ro" "$PYTHON_TAG" python3 "$WORK/probe.py" $TARGETS
   res N6-deny INFO "network=none: $(out | awk '{print $1"="$2}' | tr '\n' ' ')"
   show sh -c "tail -20 $WORK/listen.log"
-  rm -f "/etc/systemd/system/user@$u.service.d/openseat-podman.conf"; rmdir "/etc/systemd/system/user@$u.service.d" 2>/dev/null
-  systemctl daemon-reload; systemctl restart "user@$u.service"; rt_up
+  # The printed rules stay, as the set-up leaves them.
   kill $lp 2>/dev/null
   ip link del os0b 2>/dev/null
 }
@@ -897,7 +980,10 @@ s_R3() {
     if echo "$rmres" | grep -q 'system migrate'; then
       # The recovery as the design writes it: as the runtime user, under
       # the service manager, with no terminal.
-      show systemd-run --quiet --wait --pipe --uid="$RT" -p "Environment=XDG_RUNTIME_DIR=/run/user/$u" -p "Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$u/bus" -p WorkingDirectory=/ podman system migrate < /dev/null
+      # As the Hub prints it (C98).
+      local rec; rec=$(printed recover --print)
+      echo "  | printed: $rec"
+      show sh -c "$rec"
       local mres; mres="exit $? $(one 100)"
       show pm rm -f s0b-r3
       res R3-recover INFO "systemd-run --uid --pipe --wait (no terminal) podman system migrate: $mres; then delete with force: $(one 120)"
@@ -908,13 +994,23 @@ s_R3() {
 
 ########################################################################
 s_ZU() {
-  sec "ZU: the set-up undone"
+  sec "ZU: the set-up undone, by the printed undo"
+  # The experiments' own containers; and one of the Hub's, by its label,
+  # for the undo to remove.
   pm rm -a -f >/dev/null 2>&1
-  usys disable --now s0b-podman.service >/dev/null 2>&1
-  loginctl disable-linger "$RT"
-  # The undo: the set-up's trees, its tmpfiles file, its socket directory.
-  rm -rf "$P" "$R" "$SOCKDIR"
-  rm -f /etc/tmpfiles.d/openseat-podman.conf
+  pm create --name s0b-hub-left --label openseat.hub=s0b "$ALPINE_TAG" true >/dev/null 2>&1
+  printed setup --print --undo > "$WORK/undo.sh"
+  H=200 show cat "$WORK/undo.sh"
+  T=600 H=40 show bash "$WORK/undo.sh"
+  local rc1=$?
+  T=600 H=40 show bash "$WORK/undo.sh"
+  local rc2=$?
+  if [ "$rc1" = 0 ] && [ "$rc2" = 0 ]; then
+    res ZU2 PASS "the printed undo ran, and ran again, with exit 0: $(one 300)"
+  else
+    res ZU2 FAIL "the printed undo: exit $rc1, then $rc2: $(one 300)"
+  fi
+  # What the experiments left in the Hub's tree, which is not the set-up's.
   rm -f /var/lib/openseat/logs/instances/*.log
   snapshot > "$WORK/undone"
   if diff "$WORK/before" "$WORK/undone" > "$WORK/zudiff"; then
@@ -922,24 +1018,33 @@ s_ZU() {
   else
     res ZU1 FAIL "differs: $(tr '\n' ' ' < "$WORK/zudiff" | cut -c1-300)"
   fi
+  local left
+  left=$(ls -d "$P" "$R" "$SOCKDIR" /etc/tmpfiles.d/openseat-podman.conf /etc/openseat/podman-setup \
+    "/etc/systemd/system/user@$(ruid).service.d" "/var/lib/$RT/.config/systemd/user/podman.socket.d" \
+    "/var/lib/$RT/.config/systemd/user/podman.service.d" /etc/openseat/podman-containers.conf 2>/dev/null | tr '\n' ' ')
+  if [ -z "$left" ] && [ "$(loginctl show-user "$RT" -p Linger --value 2>/dev/null || echo no)" != yes ]; then
+    res ZU3 PASS "nothing the set-up made is left; lingering is off; the user is left: $(id "$RT" 2>&1)"
+  else
+    res ZU3 FAIL "left: $left; linger: $(loginctl show-user "$RT" -p Linger --value 2>&1)"
+  fi
 }
 
 ########################################################################
 cleanup() {
   sec "cleanup"
   pm rm -a -f >/dev/null 2>&1
-  usys stop s0b-podman.service >/dev/null 2>&1
+  usys stop podman.socket podman.service >/dev/null 2>&1
   loginctl disable-linger "$RT" >/dev/null 2>&1
   ip link del os0b 2>/dev/null
   pkill -u "$HUB" -f 'userve.py|proxy.py' 2>/dev/null
-  rm -f /etc/systemd/system/user@*.service.d/openseat-podman.conf
+  [ -x "$HUBBIN" ] && printed setup --print --undo > "$WORK/undo-cleanup.sh" 2>/dev/null && bash "$WORK/undo-cleanup.sh" >/dev/null 2>&1
   rm -rf "$WORK" /usr/lib/os-s0b
 }
 
 LOGF=/tmp/os-s0b-results.log
 exec > >(tee "$LOGF") 2>&1
 sections=("$@")
-[ ${#sections[@]} -gt 0 ] || sections=(V U A Z F8 S8 IMG B1 UNS OOM LOG LIV N6 R3 ZU)
+[ ${#sections[@]} -gt 0 ] || sections=(V U Z A CF F8 S8 IMG B1 UNS OOM LOG LIV N6 R3 ZU)
 for s in "${sections[@]}"; do
   "s_$s"
 done

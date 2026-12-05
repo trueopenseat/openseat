@@ -9,6 +9,15 @@
 //! declarations at the moment it is asked, so a probe that finds a
 //! protection missing on a running Hub counts from then on.
 //!
+//! A protection a probe has decided stays decided until a probe decides
+//! it again ([`Decided`]): a probe that fails, or that does not get to a
+//! protection's attempts, leaves what an earlier one found, and is not
+//! recorded. At start each backend begins from its last recorded check, so
+//! a restart while the helper is down keeps a protection found missing
+//! before; a protection is `Pending` only where no probe ever decided it.
+//! Stage 3d recorded no check (the table comes with stage 4), so nothing
+//! a stage 3d Hub left starts a backend unprotected (C48).
+//!
 //! While a backend of the Hub is unprotected and `[safeguards]
 //! allow_unprotected` is not set ([`App::safeguards_apply`]):
 //!
@@ -76,18 +85,30 @@ impl App {
     /// one is shown lacking all six: it is never counted as protected.
     pub fn unprotected(&self, space: &Space) -> Vec<Protection> {
         let name = self.backend_of(space);
-        match self.capabilities(&name) {
+        match self.protection_caps(&name) {
             Some(caps) => config_protections(&missing_or_partial(&caps)),
             None => Protection::ALL.to_vec(),
         }
     }
 
-    /// Whether the backend `name` is unprotected now (C50), whatever
-    /// `allow_unprotected` says. A name that is not configured is not one
-    /// of the Hub's backends, and runs nothing here.
-    pub fn backend_unprotected(&self, name: &str) -> bool {
+    /// The declarations of the backend `name` as the safeguards read
+    /// them: what it declares now, with each protection it declares
+    /// `Pending` taken from the last probe that decided it ([`Decided`]).
+    /// `None` when the name is not configured.
+    pub fn protection_caps(&self, name: &str) -> Option<Capabilities> {
         self.capabilities(name)
-            .is_some_and(|caps| caps.unprotected())
+            .map(|live| self.safeguards.effective(name, &live))
+    }
+
+    /// Whether the backend `name` is unprotected now (C50), whatever
+    /// `allow_unprotected` says. A name the configuration does not name
+    /// establishes nothing, so a space recorded on it is never counted as
+    /// protected: it is unprotected here too, as in [`App::unprotected`]
+    /// and in the refusals. Such a backend runs nothing, so it does not
+    /// make the safeguards apply ([`App::unprotected_backends`]).
+    pub fn backend_unprotected(&self, name: &str) -> bool {
+        self.protection_caps(name)
+            .is_none_or(|caps| caps.unprotected())
     }
 
     /// The backends of the Hub that are unprotected now, the default first.
@@ -97,7 +118,10 @@ impl App {
         names.sort_by_key(|name| *name != default);
         names
             .into_iter()
-            .filter(|name| self.backend_unprotected(name))
+            .filter(|name| {
+                self.protection_caps(name)
+                    .is_some_and(|caps| caps.unprotected())
+            })
             .map(str::to_owned)
             .collect()
     }
@@ -183,11 +207,13 @@ fn capitalized(text: &str) -> String {
 }
 
 /// What the start refusal counts in the store.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stored {
     pub integrations: usize,
     pub connections: usize,
     pub secrets: usize,
+    /// The names of the spaces that hold the secrets.
+    pub secret_spaces: Vec<String>,
 }
 
 impl Stored {
@@ -197,14 +223,25 @@ impl Stored {
         let why = |e: openseat_store::repo::StoreError| {
             format!("what the database holds cannot be read: {e}")
         };
+        let secrets = store.list_all_secrets().await.map_err(why)?.len();
+        let exposure = if secrets == 0 {
+            Exposure::default()
+        } else {
+            Exposure::of(store).await?
+        };
         Ok(Self {
             integrations: store.list_integrations().await.map_err(why)?.len(),
             connections: store.list_connections().await.map_err(why)?.len(),
-            secrets: store.list_all_secrets().await.map_err(why)?.len(),
+            secrets,
+            secret_spaces: exposure
+                .secret_spaces
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect(),
         })
     }
 
-    fn parts(self) -> Vec<String> {
+    fn parts(&self) -> Vec<String> {
         let count = |n: usize, one: &str, many: &str| match n {
             0 => None,
             1 => Some(format!("1 {one}")),
@@ -270,10 +307,35 @@ pub fn start_refusal(
              from elsewhere: from a restored or copied database, or they were stored while \
              `[safeguards] allow_unprotected` was on. There are two ways out. Delete them: \
              start the Hub once with `[safeguards] allow_unprotected = true`, which needs a \
-             loopback `server.listen` and `server.hub_host = \"localhost\"`, delete the \
-             secrets, integrations and connections, and remove the setting again. Or start \
-             from an empty data directory.",
+             loopback `server.listen` and `server.hub_host = \"localhost\"`, and delete them \
+             as an administrator, who may do so in every space.",
         );
+        if !stored.secret_spaces.is_empty() {
+            const SHOWN: usize = 20;
+            let mut names: Vec<String> = stored
+                .secret_spaces
+                .iter()
+                .take(SHOWN)
+                .map(|name| format!("`{name}`"))
+                .collect();
+            if stored.secret_spaces.len() > SHOWN {
+                names.push(format!("{} more", stored.secret_spaces.len() - SHOWN));
+            }
+            message.push_str(&format!(
+                " The secrets are in the spaces {}: `openseat secrets list --space SPACE` \
+                 names them, and `openseat secrets unset NAME --space SPACE --force` removes \
+                 each without opening the others or trying an instance first, so it works on \
+                 a database whose keys are not there.",
+                names.join(", ")
+            ));
+        }
+        if stored.integrations > 0 || stored.connections > 0 {
+            message.push_str(
+                " `openseat admin integrations delete NAME --yes` removes an integration with \
+                 its users' connections.",
+            );
+        }
+        message.push_str(" Then remove the setting again. Or start from an empty data directory.");
     }
     if !files.is_empty() {
         message.push_str(
@@ -287,10 +349,173 @@ pub fn start_refusal(
     Err(message)
 }
 
+/// The last decided state of each protection, per backend, for instances
+/// and for builds: what the safeguards keep while a later probe leaves a
+/// protection `Pending`. Shared by the [`Observer`], which updates it from
+/// each probe that answered, and the [`App`], which reads it.
+#[derive(Default)]
+pub struct Decided {
+    by_backend: Mutex<HashMap<String, Capabilities>>,
+}
+
+impl Decided {
+    /// What the safeguards read for `name`: `live`, with each protection
+    /// it declares `Pending` taken from the last decided state.
+    pub fn effective(&self, name: &str, live: &Capabilities) -> Capabilities {
+        let decided = self.by_backend.lock().unwrap_or_else(|e| e.into_inner());
+        match decided.get(name) {
+            Some(last) => merged(live, last),
+            None => live.clone(),
+        }
+    }
+
+    /// Takes what a probe that answered established, and returns it with
+    /// what it left `Pending` taken from before.
+    fn take(&self, name: &str, live: &Capabilities) -> Capabilities {
+        let mut decided = self.by_backend.lock().unwrap_or_else(|e| e.into_inner());
+        let merged = match decided.get(name) {
+            Some(last) => merged(live, last),
+            None => live.clone(),
+        };
+        decided.insert(name.to_owned(), merged.clone());
+        merged
+    }
+
+    /// Starts `name` from a recorded check, before anything is probed.
+    fn seed(&self, name: &str, recorded: Capabilities) {
+        self.by_backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_owned(), recorded);
+    }
+}
+
+/// `live`, with each state it declares `Pending` replaced by the one
+/// `last` decided for the same protection, for instances and for builds.
+pub fn merged(live: &Capabilities, last: &Capabilities) -> Capabilities {
+    use openseat_exec::Established;
+    let decided = |state: &Established| !matches!(state, Established::Pending { .. });
+    let mut caps = live.clone();
+    for report in &mut caps.protections {
+        let Some(before) = last.report(report.protection) else {
+            continue;
+        };
+        if !decided(&report.instances) && decided(&before.instances) {
+            report.instances = before.instances.clone();
+        }
+        if !decided(&report.builds) && decided(&before.builds) {
+            report.builds = before.builds.clone();
+        }
+    }
+    caps
+}
+
+/// What content on an unprotected backend may have read already: the
+/// spaces whose secrets the Hub holds, and how many integrations and
+/// users' connections. Names and counts only, never a value or a key's
+/// name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Exposure {
+    /// The spaces that hold secrets, by name, with the backend each is on
+    /// (`None`: none yet).
+    pub secret_spaces: Vec<(String, Option<String>)>,
+    pub integrations: usize,
+    pub connections: usize,
+}
+
+impl Exposure {
+    /// Reads it from the store.
+    pub async fn of(store: &SqliteStore) -> Result<Self, String> {
+        use openseat_store::repo::{IntegrationRepo, SpaceRepo};
+        let why = |e: openseat_store::repo::StoreError| {
+            format!("what the database holds cannot be read: {e}")
+        };
+        let secrets = store.list_all_secrets().await.map_err(why)?;
+        let mut secret_spaces: Vec<(String, Option<String>)> = store
+            .list_spaces()
+            .await
+            .map_err(why)?
+            .into_iter()
+            .filter(|space| secrets.iter().any(|secret| secret.space_id == space.id))
+            .map(|space| (space.name.as_str().to_owned(), space.backend.clone()))
+            .collect();
+        secret_spaces.sort();
+        Ok(Self {
+            secret_spaces,
+            integrations: store.list_integrations().await.map_err(why)?.len(),
+            connections: store.list_connections().await.map_err(why)?.len(),
+        })
+    }
+
+    /// Whether nothing is held.
+    pub fn is_empty(&self) -> bool {
+        self.secret_spaces.is_empty() && self.integrations == 0 && self.connections == 0
+    }
+
+    /// The spaces holding secrets on `backend`, a space on none yet
+    /// counting as on `default`.
+    pub fn spaces_on<'a>(&'a self, backend: &'a str, default: &'a str) -> Vec<&'a str> {
+        self.secret_spaces
+            .iter()
+            .filter(|(_, on)| on.as_deref().unwrap_or(default) == backend)
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    /// One sentence for the log, `check` and `admin status`: what is held
+    /// and that it must be replaced. Empty when nothing is held.
+    pub fn sentence(&self, backend: &str, default: &str) -> String {
+        if self.is_empty() {
+            return String::new();
+        }
+        let on = self.spaces_on(backend, default);
+        let names = |names: &[&str]| -> String {
+            const SHOWN: usize = 20;
+            let mut shown: Vec<String> =
+                names.iter().take(SHOWN).map(|n| format!("`{n}`")).collect();
+            if names.len() > SHOWN {
+                shown.push(format!("{} more", names.len() - SHOWN));
+            }
+            shown.join(", ")
+        };
+        let all: Vec<&str> = self.secret_spaces.iter().map(|(n, _)| n.as_str()).collect();
+        let count = |n: usize, one: &str, many: &str| {
+            if n == 1 {
+                format!("1 {one}")
+            } else {
+                format!("{n} {many}")
+            }
+        };
+        let spaces = if all.is_empty() {
+            "no space secrets".to_owned()
+        } else {
+            format!(
+                "the secrets of {} ({} of them on `{backend}`{}): {}",
+                count(all.len(), "space", "spaces"),
+                on.len(),
+                if on.is_empty() {
+                    ""
+                } else {
+                    ", where other content runs beside them"
+                },
+                names(&all)
+            )
+        };
+        format!(
+            "The Hub holds {spaces}, {} and {}. These must be treated as readable by any \
+             content on `{backend}` and replaced: new values for the secrets, a new client \
+             secret at each provider, and each user connecting again.",
+            count(self.integrations, "integration", "integrations"),
+            count(self.connections, "user's connection", "users' connections"),
+        )
+    }
+}
+
 /// What the Hub learns each time a backend establishes its protections:
 /// it records them (`protection_checks`), sets the gauge, and writes
 /// `backend.unprotected` at start for each unprotected backend and later
-/// when a probe finds one that was not.
+/// when a probe finds one that was not. A probe that did not answer is
+/// not recorded and changes nothing the safeguards read ([`Decided`]).
 pub struct Observer {
     store: SqliteStore,
     events: Arc<dyn EventSink>,
@@ -299,6 +524,11 @@ pub struct Observer {
     kinds: HashMap<String, String>,
     /// Whether each backend was unprotected when last observed.
     seen: Mutex<HashMap<String, bool>>,
+    decided: Arc<Decided>,
+    /// `[safeguards] allow_unprotected`.
+    allow_unprotected: bool,
+    /// The default backend's name, where a space on none yet goes.
+    default: String,
 }
 
 impl Observer {
@@ -307,6 +537,7 @@ impl Observer {
         events: Arc<dyn EventSink>,
         metrics: Option<Metrics>,
         kinds: HashMap<String, String>,
+        config: &HubConfig,
     ) -> Self {
         Self {
             store,
@@ -314,37 +545,82 @@ impl Observer {
             metrics,
             kinds,
             seen: Mutex::default(),
+            decided: Arc::default(),
+            allow_unprotected: config.safeguards.allow_unprotected,
+            default: config.default_backend().name.clone(),
         }
     }
 
-    /// Takes what the backend `name` established. `at_start` writes the
-    /// event for an unprotected backend whatever was seen before.
+    /// The last decided protections, for the [`App`] to read.
+    pub fn decided(&self) -> Arc<Decided> {
+        Arc::clone(&self.decided)
+    }
+
+    /// Starts `name` from its last recorded check, when the backend of
+    /// that name is of the same kind as then. Called once, at start,
+    /// before the backend establishes anything.
+    pub async fn start_from_record(&self, name: &str) {
+        let check = match self.store.protections(name).await {
+            Ok(Some(check)) => check,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(backend = %name, "the last recorded protections cannot be read: {e}");
+                return;
+            }
+        };
+        if self.kinds.get(name).is_some_and(|kind| *kind != check.kind) {
+            return;
+        }
+        match serde_json::from_str::<Capabilities>(&check.result) {
+            Ok(caps) => self.decided.seed(name, caps),
+            Err(e) => tracing::warn!(
+                backend = %name,
+                "the last recorded protections cannot be read: {e}"
+            ),
+        }
+    }
+
+    /// Takes what the backend `name` declares after a probe. `probed`:
+    /// whether the probe answered; one that did not changes nothing and
+    /// is not recorded. `at_start` writes the event for an unprotected
+    /// backend whatever was seen before.
     pub async fn established(
         &self,
         name: &str,
         caps: &Capabilities,
         kind_version: String,
         at_start: bool,
+        probed: bool,
     ) {
         let now = crate::state::now_ms();
-        let missing = missing_or_partial(caps);
+        let caps = if probed {
+            self.decided.take(name, caps)
+        } else {
+            self.decided.effective(name, caps)
+        };
+        let missing = missing_or_partial(&caps);
+        // The count of protections last decided missing or partial: kept
+        // while a probe leaves them pending, 0 only when none was ever
+        // found so.
         if let Some(metrics) = &self.metrics {
             metrics.set_backend_unprotected(name, missing.len() as u64);
         }
-        let check = ProtectionCheck {
-            backend: name.to_owned(),
-            kind: self
-                .kinds
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| caps.kind.clone()),
-            checked_at: now,
-            hub_version: openseat_types::VERSION.to_owned(),
-            kind_version,
-            result: serde_json::to_string(caps).unwrap_or_default(),
-        };
-        if let Err(e) = self.store.record_protections(&check).await {
-            tracing::warn!(backend = %name, "what the backend established cannot be recorded: {e}");
+        if probed {
+            let check = ProtectionCheck {
+                backend: name.to_owned(),
+                kind: self
+                    .kinds
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| caps.kind.clone()),
+                checked_at: now,
+                hub_version: openseat_types::VERSION.to_owned(),
+                kind_version,
+                result: serde_json::to_string(&caps).unwrap_or_default(),
+            };
+            if let Err(e) = self.store.record_protections(&check).await {
+                tracing::warn!(backend = %name, "what the backend established cannot be recorded: {e}");
+            }
         }
         let unprotected = caps.unprotected();
         let was = self
@@ -354,23 +630,158 @@ impl Observer {
             .insert(name.to_owned(), unprotected);
         if unprotected && (at_start || was != Some(true)) {
             let names: Vec<&str> = missing.iter().map(|p| p.as_str()).collect();
+            let exposure = match Exposure::of(&self.store).await {
+                Ok(exposure) => Some(exposure),
+                Err(e) => {
+                    tracing::warn!(backend = %name, "{e}");
+                    None
+                }
+            };
+            let held = exposure
+                .as_ref()
+                .map(|exposure| exposure.sentence(name, &self.default))
+                .unwrap_or_default();
             if !at_start {
                 tracing::error!(
                     backend = %name,
-                    "the backend is now found unprotected: content there could read what the \
-                     Hub's user reads ({}). No external token is given, and no secret, \
-                     integration or connection is stored, until it is protected again. The \
-                     Hub goes on.",
-                    names.join(", ")
+                    "{}",
+                    found_unprotected(&names, self.allow_unprotected, &held)
                 );
+            } else if !held.is_empty() {
+                tracing::error!(backend = %name, "the backend is unprotected. {held}");
             }
-            self.events.record(
-                Event::new("backend.unprotected", now).detail(serde_json::json!({
-                    "backend": name,
-                    "missing": names,
-                    "at_start": at_start,
-                })),
-            );
+            let mut detail = serde_json::json!({
+                "backend": name,
+                "missing": names,
+                "at_start": at_start,
+            });
+            if let Some(exposure) = &exposure {
+                detail["held"] = serde_json::json!({
+                    "spaces_with_secrets": exposure.secret_spaces.len(),
+                    "spaces_with_secrets_here": exposure.spaces_on(name, &self.default).len(),
+                    "spaces": exposure
+                        .secret_spaces
+                        .iter()
+                        .map(|(space, _)| space.as_str())
+                        .collect::<Vec<_>>(),
+                    "integrations": exposure.integrations,
+                    "connections": exposure.connections,
+                });
+            }
+            self.events
+                .record(Event::new("backend.unprotected", now).detail(detail));
         }
+    }
+}
+
+/// The error logged when a probe finds a backend unprotected on a running
+/// Hub: what it lacks, what the Hub does now, which depends on
+/// `allow_unprotected`, and what it holds (`held`, from [`Exposure`]).
+pub fn found_unprotected(lacking: &[&str], allow_unprotected: bool, held: &str) -> String {
+    let then = if allow_unprotected {
+        "`[safeguards] allow_unprotected` is set, so external tokens are still given and \
+         secrets, integrations and connections still stored: every publisher gets every \
+         external token. The Hub goes on."
+    } else {
+        "No external token is given, and no secret, integration or connection is stored, until \
+         it is protected again. The Hub goes on."
+    };
+    let mut line = format!(
+        "the backend is now found unprotected: content there could read what the Hub's user \
+         reads ({}). {then}",
+        lacking.join(", ")
+    );
+    if !held.is_empty() {
+        line.push(' ');
+        line.push_str(held);
+    }
+    line
+}
+
+/// Lets the Hub's deployer ask, before a first deployment makes its space
+/// `public` from the project file, whether spaces may be public here
+/// (C50): the same answer as `PUT /access` gives.
+pub fn connect_deployer(app: &Arc<App>) {
+    let weak = Arc::downgrade(app);
+    app.deployer
+        .set_public_check(Arc::new(move || match weak.upgrade() {
+            Some(app) => crate::api::spaces::public_refusal(&app),
+            None => Ok(()),
+        }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_line_of_a_backend_found_unprotected_says_what_allow_unprotected_changes() {
+        let without = found_unprotected(&["distinct_identity"], false, "");
+        assert!(without.contains("(distinct_identity)"), "{without}");
+        assert!(without.contains("No external token is given"), "{without}");
+        assert!(!without.contains("allow_unprotected"), "{without}");
+        let with = found_unprotected(&["distinct_identity"], true, "");
+        assert!(!with.contains("No external token is given"), "{with}");
+        assert!(with.contains("allow_unprotected` is set"), "{with}");
+        assert!(
+            with.contains("every publisher gets every external token"),
+            "{with}"
+        );
+    }
+
+    #[test]
+    fn what_is_held_is_counted_and_named_never_shown() {
+        let exposure = Exposure {
+            secret_spaces: vec![
+                ("a".to_owned(), Some("default".to_owned())),
+                ("b".to_owned(), None),
+                ("c".to_owned(), Some("other".to_owned())),
+            ],
+            integrations: 1,
+            connections: 2,
+        };
+        let line = exposure.sentence("default", "default");
+        assert!(
+            line.contains("the secrets of 3 spaces (2 of them on `default`"),
+            "{line}"
+        );
+        assert!(line.contains("`a`, `b`, `c`"), "{line}");
+        assert!(
+            line.contains("1 integration and 2 users' connections"),
+            "{line}"
+        );
+        assert!(
+            line.contains("treated as readable by any content on `default` and replaced"),
+            "{line}"
+        );
+        assert_eq!(Exposure::default().sentence("default", "default"), "");
+    }
+
+    #[test]
+    fn a_pending_protection_keeps_what_was_decided_and_a_decided_one_replaces_it() {
+        use openseat_exec::{Established, Protection};
+        let set = |state: Established| {
+            let mut caps = Capabilities::uniform("k", &Established::Tested);
+            let report = caps
+                .protections
+                .iter_mut()
+                .find(|r| r.protection == Protection::DistinctIdentity)
+                .unwrap();
+            report.instances = state.clone();
+            report.builds = state;
+            caps
+        };
+        let decided = Decided::default();
+        // Never decided: pending stays pending.
+        let pending = Capabilities::uniform("k", &Established::pending("no helper"));
+        assert!(!decided.effective("b", &pending).unprotected());
+        // Found missing, then a probe that leaves it pending.
+        let missing = set(Established::missing("one user"));
+        assert!(decided.take("b", &missing).unprotected());
+        assert!(decided.effective("b", &pending).unprotected());
+        assert!(decided.take("b", &pending).unprotected());
+        // Decided again: present.
+        assert!(!decided.take("b", &set(Established::Tested)).unprotected());
+        assert!(!decided.effective("b", &pending).unprotected());
     }
 }

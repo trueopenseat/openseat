@@ -1,0 +1,239 @@
+{
+  "source": "recorded",
+  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
+  "call": "create",
+  "args": {
+    "image": "bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731",
+    "network": "pasta"
+  },
+  "request": {
+    "method": "POST",
+    "target": "/v4.0.0/libpod/containers/create",
+    "body": {
+      "name": "openseat-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
+      "image": "bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731",
+      "entrypoint": [
+        "/usr/lib/openseat/shim"
+      ],
+      "command": [
+        "exec",
+        "--env",
+        "/run/openseat-ctr/i/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f/env",
+        "--log",
+        "/var/lib/openseat-podman/logs/instance-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f.log",
+        "--exit",
+        "/run/openseat-ctr/i/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f/exit",
+        "--",
+        "/bin/sh",
+        "-c",
+        "exec sleep 300"
+      ],
+      "unsetenvall": true,
+      "env": {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "LANG": "C.UTF-8"
+      },
+      "env_host": false,
+      "httpproxy": false,
+      "user": "10001:10001",
+      "work_dir": "/var/lib/openseat-podman/data/bundles/7c9e6679-7425-40de-944b-e07fc1f90ae7/9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+      "stop_signal": 15,
+      "stop_timeout": 10,
+      "image_volume_mode": "ignore",
+      "healthconfig": {
+        "Test": [
+          "NONE"
+        ]
+      },
+      "labels": {
+        "openseat.hub": "fixture-hub",
+        "openseat.role": "instance",
+        "openseat.instance_id": "3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
+        "openseat.space_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+        "openseat.version_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+        "openseat.spec_hash": "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+        "openseat.started_at": "1764936000000",
+        "openseat.container_uid": "10001"
+      },
+      "publish_image_ports": false,
+      "portmappings": [],
+      "expose": {},
+      "use_image_hosts": false,
+      "use_image_resolve_conf": false,
+      "systemd": "false",
+      "init": false,
+      "terminal": false,
+      "stdin": false,
+      "read_only_filesystem": true,
+      "read_only_tmpfs": false,
+      "no_new_privileges": true,
+      "cap_drop": [
+        "ALL"
+      ],
+      "cap_add": [],
+      "seccomp_policy": "default",
+      "seccomp_profile_path": "/usr/lib/openseat/seccomp.json",
+      "umask": "0077",
+      "netns": {
+        "nsmode": "pasta"
+      },
+      "network_options": {
+        "pasta": [
+          "-t",
+          "none",
+          "-u",
+          "none",
+          "-T",
+          "none",
+          "-U",
+          "none",
+          "--no-map-gw",
+          "--dns-forward",
+          "169.254.1.1"
+        ]
+      },
+      "dns_server": [
+        "169.254.1.1"
+      ],
+      "mounts": [
+        {
+          "destination": "/usr/lib/openseat/shim",
+          "type": "bind",
+          "source": "/usr/lib/openseat/shim",
+          "options": [
+            "ro",
+            "nosuid",
+            "nodev"
+          ]
+        },
+        {
+          "destination": "/var/lib/openseat-podman/data/bundles/7c9e6679-7425-40de-944b-e07fc1f90ae7/9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+          "type": "bind",
+          "source": "/var/lib/openseat-podman/data/bundles/7c9e6679-7425-40de-944b-e07fc1f90ae7/9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+          "options": [
+            "ro",
+            "nosuid",
+            "nodev"
+          ]
+        },
+        {
+          "destination": "/var/lib/openseat-podman/data/envs/0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+          "type": "bind",
+          "source": "/var/lib/openseat-podman/data/envs/0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+          "options": [
+            "ro",
+            "nosuid",
+            "nodev"
+          ]
+        },
+        {
+          "destination": "/var/lib/openseat-podman/data/spaces/7c9e6679-7425-40de-944b-e07fc1f90ae7",
+          "type": "bind",
+          "source": "/var/lib/openseat-podman/data/spaces/7c9e6679-7425-40de-944b-e07fc1f90ae7",
+          "options": [
+            "rw",
+            "nosuid",
+            "nodev"
+          ]
+        },
+        {
+          "destination": "/run/openseat-ctr/i/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
+          "type": "bind",
+          "source": "/run/openseat-ctr/i/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
+          "options": [
+            "rw",
+            "nosuid",
+            "nodev"
+          ]
+        },
+        {
+          "destination": "/run/openseat-ctr/h/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
+          "type": "bind",
+          "source": "/run/openseat-ctr/h/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
+          "options": [
+            "rw",
+            "nosuid",
+            "nodev"
+          ]
+        },
+        {
+          "destination": "/var/lib/openseat-podman/logs/instance-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f.log",
+          "type": "bind",
+          "source": "/var/lib/openseat-podman/logs/instance-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f.log",
+          "options": [
+            "rw",
+            "nosuid",
+            "nodev"
+          ]
+        },
+        {
+          "destination": "/tmp",
+          "type": "tmpfs",
+          "source": "tmpfs",
+          "options": [
+            "rw",
+            "nosuid",
+            "nodev",
+            "size=16777216"
+          ]
+        }
+      ],
+      "resource_limits": {
+        "memory": {
+          "limit": 536870912,
+          "swap": 536870912
+        },
+        "cpu": {
+          "quota": 100000,
+          "period": 100000
+        },
+        "pids": {
+          "limit": 256
+        }
+      },
+      "log_configuration": {
+        "driver": "none"
+      },
+      "remove": false,
+      "privileged": false,
+      "oci_runtime": "crun",
+      "userns": {
+        "nsmode": "host"
+      },
+      "pidns": {
+        "nsmode": "private"
+      },
+      "ipcns": {
+        "nsmode": "shareable"
+      },
+      "utsns": {
+        "nsmode": "private"
+      },
+      "cgroupns": {
+        "nsmode": "private"
+      },
+      "cgroups_mode": "enabled",
+      "devices": [],
+      "shm_size": 65536000,
+      "dns_search": [
+        "."
+      ],
+      "hostadd": [],
+      "restart_policy": "no"
+    }
+  },
+  "response": {
+    "status": 201,
+    "headers": {
+      "Api-Version": "1.41",
+      "Content-Type": "application/json",
+      "Libpod-Api-Version": "4.9.3",
+      "Server": "Libpod/4.9.3 (linux)",
+      "X-Reference-Id": "0xc00051e0f0"
+    },
+    "body": {
+      "Id": "d27859cc049132bb073db8df09b1c5e039d61bafcd1f845dd0d29fbe135aa1b3",
+      "Warnings": []
+    }
+  }
+}

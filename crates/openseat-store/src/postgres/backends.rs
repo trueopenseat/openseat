@@ -3,7 +3,9 @@
 
 use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, parsed, parsed_opt, sql, word};
-use crate::model::{AtStart, BackendRow, BackendsAtStart, KindClash, Millis, ProtectionCheck};
+use crate::model::{
+    AtStart, BackendRow, BackendsAtStart, KindClash, Millis, ProtectionCheck, Space,
+};
 use crate::repo::{BackendRepo, StoreError, StoreResult};
 use openseat_types::api::backends::BackendState;
 use openseat_types::event::Event;
@@ -446,6 +448,37 @@ impl BackendRepo for PgStore {
                 .into());
             }
             Ok(End::Commit(()))
+        })
+    }
+
+    async fn update_space_moved(&self, space: &Space, from: &str, to: &str) -> StoreResult<Space> {
+        let id = space.id.to_string();
+        with_retry!(self, "update_space_moved", |tx| {
+            // The space's guard, as every activation and every write of the
+            // space's settings takes it: a deployment's activation, a
+            // second move and a delete of the space (which locks the row
+            // `FOR UPDATE`) wait for this move, or it for them.
+            tx.guard_row(sql(super::spaces::LOCK_SPACE).bind(&id))
+                .await?;
+            let changed = tx
+                .execute(
+                    sql("UPDATE spaces SET backend = $1 WHERE id = $2 AND backend = $3")
+                        .bind(to)
+                        .bind(&id)
+                        .bind(from),
+                )
+                .await?;
+            if changed == 0 {
+                return Err(if super::spaces::space_exists(tx, &id).await? {
+                    StoreError::Conflict
+                } else {
+                    StoreError::NotFound
+                }
+                .into());
+            }
+            // A refusal of the update rolls back the backend's change too.
+            let stored = super::spaces::update_space_in(tx, space).await?;
+            Ok(End::Commit(stored))
         })
     }
 

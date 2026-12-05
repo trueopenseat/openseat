@@ -739,3 +739,91 @@ fn a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart() {
         );
     }
 }
+
+/// [4.1-D] Through the client, on the `process` backend with its
+/// safeguards in force: a project file that asks for a `public` space is
+/// refused with `isolation.protection_missing`, when `openseat deploy`
+/// creates the space and, for a space that exists, in the first
+/// deployment's plan phase, before anything is built; and so is
+/// `openseat access visibility public`. The space stays private.
+#[test]
+fn on_process_the_client_is_refused_a_public_space() {
+    if common::mechanism_only("the testing backend refuses a public space") {
+        return;
+    }
+    let mut hub = Hub::new().with_safeguards();
+    let otp = hub.operator(&["init-admin"]).ok().stdout.trim().to_owned();
+    hub.start();
+    hub.login("admin", "admin", &otp, Some(ADMIN_PASSWORD), true)
+        .ok();
+    let name = "public-fixture";
+    let dir = project(&hub, "fastapi", name);
+    std::fs::write(
+        dir.join("openseat.toml"),
+        format!(
+            "schema_version = 1\n\n[space]\nname = \"{name}\"\ntype = \"fastapi\"\n\n\
+             [access]\nvisibility = \"public\"\n"
+        ),
+    )
+    .unwrap();
+    // A space made `public` when it is created is refused as `PUT
+    // /access` is.
+    let created = hub.cli("admin", Some(&dir), &["deploy"], None);
+    assert_ne!(created.code, 0, "{}", created.all());
+    assert!(
+        created.all().contains("isolation.protection_missing"),
+        "{}",
+        created.all()
+    );
+    // A space that exists, private: its first deployment is refused in
+    // the plan phase.
+    let token = hub.token("admin");
+    let made = common::http(
+        hub.port,
+        "POST",
+        common::HUB_HOST,
+        "/api/v1/spaces",
+        &[
+            ("Authorization", &format!("Bearer {token}")),
+            ("Content-Type", "application/json"),
+        ],
+        Some(format!("{{\"name\":\"{name}\",\"type\":\"fastapi\"}}").as_bytes()),
+    );
+    assert!(made.status < 300, "{}", made.text());
+    let deployed = hub.cli("admin", Some(&dir), &["deploy"], None);
+    assert_ne!(deployed.code, 0, "{}", deployed.all());
+    assert!(
+        deployed.all().contains("isolation.protection_missing"),
+        "{}",
+        deployed.all()
+    );
+    assert!(
+        deployed
+            .all()
+            .contains("visibility = \"public\"` is refused"),
+        "{}",
+        deployed.all()
+    );
+    let public = hub.cli(
+        "admin",
+        None,
+        &["access", "visibility", "public", "--space", name],
+        None,
+    );
+    assert_ne!(public.code, 0, "{}", public.all());
+    assert!(
+        public.stderr.contains("isolation.protection_missing"),
+        "{}",
+        public.stderr
+    );
+    let access = hub
+        .cli(
+            "admin",
+            None,
+            &["--json", "access", "show", "--space", name],
+            None,
+        )
+        .ok();
+    let access: serde_json::Value = serde_json::from_str(&access.stdout).unwrap();
+    assert_eq!(access["visibility"], "private", "{access}");
+}
