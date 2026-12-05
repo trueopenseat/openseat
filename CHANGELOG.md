@@ -2577,3 +2577,53 @@ unprivileged user (C64).
   `crates/openseat-store/src/conformance/backends.rs`,
   `crates/openseat-store/tests/sqlite_conformance.rs` (the migration
   undone, and the upgrade of a stage 3d database).
+
+### Stage 4, piece 4.1-B
+
+- The Hub works on the set of backends. Every configured backend is
+  built from its entry, with its declarations checked, recorded in the
+  store (a name recorded with another kind refuses the start),
+  established and kept up (the probe is tried again per backend). A
+  deployment, an instance, a run, an environment and a space's data
+  directory go to the backend the store records for them, also after a
+  restart. Nothing falls through to another backend: a stopped backend
+  refuses with `503` `backend.stopped`, one that is no longer configured
+  with `503` `backend.missing`, both in the deployment's Restore phase
+  before anything is built; a space's deletion on a missing backend is
+  refused and the space is kept.
+- A first deployment records the default backend on the space before
+  its data directory is prepared, so a deployment that fails later
+  leaves the space on the backend that holds its directory. Versions and
+  environments record the backend they were made on. Databases upgraded
+  to stage 4 keep no backend on their rows until a later piece assigns
+  them; until then a version with none is refused as lost
+  (`instance.lost`), never started on another backend.
+- Protections are required per backend: a space's deployment and its
+  runs are refused when its own backend lacks a protection that backend
+  requires, never because another backend lacks one. The refusal's
+  detail names the backend in a new field `backend`. A deployment that
+  reaches the deployer on such a backend fails in the Restore phase,
+  before an environment is built, where it failed in the Start phase.
+- At start, each backend's instances are adopted on it. A backend that
+  cannot list its instances yet is adopted again until it can. A run is
+  stopped and removed on the backend of its version.
+- Capacity is counted per budget: the host's, or a backend's own when it
+  declares one. A backend with a capacity of its own needs
+  `max_instances`, or the start is refused.
+- Removed environments, space directories and stray runs are removed on
+  their own backend. Retention leaves an environment on a missing
+  backend for later and goes on with the others.
+- `openseat-hub check` reports every backend. On an installation of one
+  `systemd` backend its lines are as before, byte for byte; a test
+  holds the text written by the Hub of piece 4.1-A.
+- Nothing outside the code of a backend kind names a kind:
+  `cargo xtask check-kinds` refuses `ProcessBackend`, `SystemdBackend`,
+  `FakeBackend`, `BackendKind::` and `HELPER_SOCKET` elsewhere, and runs
+  in CI. `check-deps` refuses the feature `test-kind` outside
+  dev-dependencies.
+- For tests: `startup::build_with_backends` builds a Hub with backends of
+  the `test` kind that the test gives; it refuses what every start
+  refuses, and any other kind.
+- Unchanged: environment keys, spec hashes (the backend is not part of
+  the hash), plans, digests, unit names and paths, accepted
+  configuration, and the routes and error codes.
