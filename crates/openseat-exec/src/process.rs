@@ -930,6 +930,8 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+crate::backend::environments_of_backend!(ProcessBackend);
+
 #[cfg(test)]
 mod tests {
     use super::*;

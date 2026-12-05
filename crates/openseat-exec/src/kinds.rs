@@ -33,11 +33,33 @@ pub fn layout(config: &HubConfig) -> Layout {
     let data = &config.server.data_dir;
     let helper = entries(config)
         .iter()
-        .any(|entry| matches!(entry.kind, BackendKind::Systemd));
+        .any(|entry| served_by_helper(entry.kind));
     if helper {
         Layout::new(data, DEFAULT_RUN_DIR)
     } else {
         Layout::new(data, data.join("run"))
+    }
+}
+
+/// Whether the helper serves backends of this kind. Every kind is named:
+/// a new one does not compile until it is placed.
+fn served_by_helper(kind: BackendKind) -> bool {
+    match kind {
+        BackendKind::Systemd => true,
+        BackendKind::Process => false,
+        #[cfg(feature = "test-kind")]
+        BackendKind::Test => false,
+    }
+}
+
+/// Whether the entry's backend is given by the test that configures it
+/// (`startup::build_with_backends`), not built here: the `test` kind of
+/// test builds. Never in a release build.
+pub fn given_by_test(entry: &BackendConfig) -> bool {
+    match entry.kind {
+        BackendKind::Systemd | BackendKind::Process => false,
+        #[cfg(feature = "test-kind")]
+        BackendKind::Test => true,
     }
 }
 
@@ -85,16 +107,6 @@ pub fn make(
             return Err(format!(
                 "the backend `{}` of kind `test` is given by the test that configures it; it \
                  is never built from the configuration",
-                entry.name
-            ));
-        }
-        // The same, where `openseat-types` has the kind and this crate was
-        // built without the feature.
-        #[allow(unreachable_patterns)]
-        other => {
-            return Err(format!(
-                "the backend `{}` of kind `{other:?}` is given by the test that configures it; \
-                 it is never built from the configuration",
                 entry.name
             ));
         }

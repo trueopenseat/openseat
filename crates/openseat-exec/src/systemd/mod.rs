@@ -78,6 +78,8 @@ pub struct SystemdBackend {
     client: Arc<HelperClient>,
     builder: EnvBuilder,
     protections: RwLock<Vec<ProtectionReport>>,
+    /// The attempts of the last probe that answered.
+    attempts: RwLock<Option<Vec<ProbeCheck>>>,
 }
 
 impl SystemdBackend {
@@ -108,6 +110,7 @@ impl SystemdBackend {
             layout,
             client: Arc::new(client),
             protections: RwLock::new(Capabilities::uniform("systemd", &not_checked).protections),
+            attempts: RwLock::new(None),
         }
     }
 
@@ -125,9 +128,11 @@ impl SystemdBackend {
         match self.client.probe().await {
             Ok(checks) => {
                 self.set_protections(protections_from(&checks));
+                *self.attempts.write().unwrap_or_else(|e| e.into_inner()) = Some(checks.clone());
                 Ok(checks)
             }
             Err(e) => {
+                *self.attempts.write().unwrap_or_else(|e| e.into_inner()) = None;
                 let reason = Established::pending(format!("the host could not be probed: {e}"));
                 self.set_protections(Capabilities::uniform("systemd", &reason).protections);
                 Err(e.into())
@@ -366,6 +371,13 @@ impl Backend for SystemdBackend {
     async fn establish(&self) -> Result<Capabilities> {
         SystemdBackend::establish(self).await?;
         Ok(Backend::capabilities(self))
+    }
+
+    fn attempts(&self) -> Option<Vec<ProbeCheck>> {
+        self.attempts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn kind_version(&self) -> String {
@@ -937,6 +949,8 @@ fn explain_lost_build(err: HelperError) -> Error {
         format!("the build's unit could not be followed: {err}. Deploy again"),
     )
 }
+
+crate::backend::environments_of_backend!(SystemdBackend);
 
 #[cfg(test)]
 mod tests {

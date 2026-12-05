@@ -613,11 +613,16 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
     match op {
         // Spanning every configured backend.
         "capabilities" => names(set.names().iter().map(|n| (*n).to_owned()).collect()),
-        "kind_version" => names(
+        "kind_version" | "attempts" => names(
             set.names()
                 .iter()
                 .map(|n| {
-                    let _ = set.get(n).unwrap().backend.kind_version();
+                    let backend = &set.get(n).unwrap().backend;
+                    if op == "attempts" {
+                        let _ = backend.attempts();
+                    } else {
+                        let _ = backend.kind_version();
+                    }
                     (*n).to_owned()
                 })
                 .collect(),
@@ -711,6 +716,7 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
     let spanning = [
         "capabilities",
         "kind_version",
+        "attempts",
         "list",
         "hub_socket_dirs",
         "establish",

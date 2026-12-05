@@ -536,9 +536,37 @@ impl Backends {
     /// backend that is not configured is refused with `Missing`, and can be
     /// asked again once the entry is back.
     pub async fn remove_space(&self, space: SpaceId) -> Result<()> {
+        let name = self.recorded_space(space).await?;
+        self.remove_space_on(name.as_deref(), space).await
+    }
+
+    /// The name of the space's backend, read before its records are
+    /// deleted: `None` when none is recorded. A name that is not
+    /// configured is refused with `Missing`, so that a deletion refuses
+    /// before it deletes what it could not remove.
+    pub async fn recorded_space(&self, space: SpaceId) -> Result<Option<String>> {
         match self.records.space(space).await? {
+            None => Ok(None),
+            Some(name) => Ok(Some(self.named(&name)?.name.clone())),
+        }
+    }
+
+    /// Refuses with `Missing` when a backend that something is recorded on
+    /// is not configured. `None`, recorded on none, passes.
+    pub fn configured(&self, name: Option<&str>) -> Result<()> {
+        match name {
             None => Ok(()),
-            Some(name) => self.named(&name)?.backend.remove_space(space).await,
+            Some(name) => self.named(name).map(|_| ()),
+        }
+    }
+
+    /// Removes a space's data directory on the backend `name`, read with
+    /// [`Backends::recorded_space`] before the records went. `None` removes
+    /// nothing.
+    pub async fn remove_space_on(&self, name: Option<&str>, space: SpaceId) -> Result<()> {
+        match name {
+            None => Ok(()),
+            Some(name) => self.named(name)?.backend.remove_space(space).await,
         }
     }
 
@@ -617,6 +645,24 @@ impl Backends {
         node.forget(&run.instance_id);
         node.dirs.remove(&run.instance_id);
         Ok(())
+    }
+
+    /// Removes what is left of a run, for the sweep of the runs directory.
+    /// A run that is recorded nowhere and that this node did not start
+    /// (its record is gone, or was never written) is on no backend that
+    /// could be named: each backend is asked to remove what it holds of
+    /// it, and each holds nothing of a run that is not its own. Nothing is
+    /// started or served this way.
+    pub async fn remove_left_run(&self, run: &RunRef) -> Result<()> {
+        match self.remove_run(run).await {
+            Err(e) if matches!(BackendError::of(&e), Some(BackendError::Unassigned(_))) => {
+                for named in &self.named {
+                    named.backend.remove_run(run).await?;
+                }
+                Ok(())
+            }
+            other => other,
+        }
     }
 
     /// Every backend's instances, each backend with its own answer. This
@@ -742,10 +788,17 @@ impl Backends {
     /// runtime's threads. An environment with none recorded is removed
     /// nowhere.
     pub async fn remove_environment(&self, key: &str) -> Result<()> {
-        let Some(name) = self.records.environment(key).await? else {
+        let name = self.records.environment(key).await?;
+        self.remove_environment_on(name.as_deref(), key).await
+    }
+
+    /// Removes an environment on the backend `name`, read before its
+    /// record went. `None` removes nothing.
+    pub async fn remove_environment_on(&self, name: Option<&str>, key: &str) -> Result<()> {
+        let Some(name) = name else {
             return Ok(());
         };
-        let backend = Arc::clone(&self.named(&name)?.backend);
+        let backend = Arc::clone(&self.named(name)?.backend);
         let key = key.to_owned();
         tokio::task::spawn_blocking(move || backend.remove(&key))
             .await
