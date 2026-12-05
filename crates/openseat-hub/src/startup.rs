@@ -758,6 +758,14 @@ pub async fn recover(app: &App) -> Result<(), String> {
             }
         });
     }
+    // A rebuild that the last Hub left running goes on with its next
+    // space (stage 4, C41).
+    app.deployer.resume_rebuild().await.map_err(|e| {
+        format!(
+            "taking up the rebuild of the last Hub failed: {}",
+            e.message
+        )
+    })?;
     Ok(())
 }
 
