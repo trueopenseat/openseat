@@ -1,17 +1,36 @@
 //! What the runtime made, compared with the plan (C113(3)).
 //!
 //! The create body pins every field an explicit value can pin
-//! ([`crate::podman::spec`]). What no value of the body can pin comes from
-//! `containers.conf`: the AppArmor profile, SELinux labelling, annotations,
-//! devices and volumes the file adds, limits of other kinds, the time
-//! zone. The set-up writes the only file Podman reads (C113(1), piece
-//! 4.3-E); [`differences`] is the second line. Piece 4.3-F calls it with
-//! the container's `inspect` answer, the runtime's `info` answer and the
-//! plan, after the create and before the start, and refuses to start a
-//! container for which it reports anything (and deletes it).
+//! ([`crate::podman::spec`]). [`differences`] checks, in the container's
+//! `inspect` answer, every field of that body Podman reports back, and
+//! what no value of the body can pin and `containers.conf` could add: the
+//! AppArmor profile, SELinux labelling, annotations, devices and volumes,
+//! the time zone. Libpod drops a body field it does not know without an
+//! error, so a Podman version that reads a field under another name, or a
+//! mistyped field, would otherwise go unseen. [`COMPARED`] and
+//! [`NOT_COMPARED`] name, for every field of the body, what compares it or
+//! why nothing can; a test walks the body and fails on a field in neither.
 //!
-//! What it cannot see, in Podman 4.9:
+//! Piece 4.3-F calls it with the container's `inspect` answer, the
+//! runtime's `info` answer, the plan and the runtime service's own limits
+//! ([`ServiceLimits`]), after the create and before the start, and refuses
+//! to start a container for which it reports anything (and deletes it).
 //!
+//! # What an inspect answer cannot show
+//!
+//! The answer holds what Podman stored from the request, not what the
+//! kernel enforces:
+//!
+//! *   The limits (memory, swap, CPU, processes, the OOM score, open files
+//!     and processes) are the values stored. Where the cgroup controllers
+//!     are not delegated to the runtime user, or a rootless runtime raises
+//!     the OOM score to its own, the answer still matches. The check of
+//!     the cgroups mode (`Cgroups` `default`) covers only a container made
+//!     with no cgroup at all.
+//! *   The seccomp filter's path is not in the answer; only a filter turned
+//!     off from Podman's command line shows (`SecurityOpt`).
+//! *   pasta's options, and whether `/etc/hosts` and `/etc/resolv.conf`
+//!     come from the image, are not in the answer.
 //! *   Sysctls: an inspect answer never holds `containers.conf`'s
 //!     `default_sysctls`. Podman accepts only sysctls of namespaces
 //!     (`net.*`, `fs.mqueue.*`, IPC's `kernel.*`), and every namespace is
@@ -20,12 +39,25 @@
 //! *   Where a mount lands: `Mounts` shows each target as the body wrote
 //!     it, not as resolved in the image's root (see `spec`, "The mount
 //!     check is lexical").
+//!
+//! So piece 4.3-F, once per runtime and kind (and the research recorder,
+//! `tests/research/record-podman-fixtures.sh`, on every recording), reads
+//! from inside a started container what was applied: `memory.max`,
+//! `memory.swap.max`, `pids.max` and `cpu.max` of its cgroup;
+//! `/proc/1/oom_score_adj`; the open-file and process limits in
+//! `/proc/1/limits`, against the service's hard limits; `Seccomp: 2` in
+//! `/proc/1/status`. That check is not here: it needs a running container.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use serde_json::{Value, json};
+
 use crate::podman::api::{ContainerInspect, Info};
-use crate::podman::spec::{CPU_PERIOD, ContainerPlan, OOM_SCORE_ADJ, SHIM_PATH};
+use crate::podman::spec::{
+    self, CPU_PERIOD, ContainerPlan, DNS_ADDRESS, LABEL_PREFIX, MAINT_CAPABILITIES, Net,
+    OCI_RUNTIME, OOM_SCORE_ADJ, ROLE_LABEL, Role, SHIM_PATH, SHM_BYTES,
+};
 
 /// The annotations of a container of the Hub's, exactly: Podman's own two
 /// (the stop signal is the body's, 15). Any other comes from
@@ -44,10 +76,134 @@ pub const SELINUX_TYPE: &str = "container_t";
 /// inspect answer names them.
 pub const ULIMITS: [&str; 2] = ["RLIMIT_NOFILE", "RLIMIT_NPROC"];
 
+/// The variables Podman 4.9 adds to the body's `PATH` and `LANG`; their
+/// values are its own (the user's home or `/`, the container's host name).
+pub const ADDED_ENV: [&str; 2] = ["HOME", "HOSTNAME"];
+
+/// Every field of the create body that [`differences`] compares, as a path
+/// of keys in the body (`.` between keys), with what each reports when it
+/// differs ([`Difference::what`]). A path covers everything under it.
+pub const COMPARED: &[(&str, &[&str])] = &[
+    ("name", &["the name"]),
+    ("image", &["the image"]),
+    ("entrypoint", &["the entrypoint"]),
+    ("command", &["the command"]),
+    ("unsetenvall", &["the environment"]),
+    ("env", &["the environment"]),
+    ("env_host", &["the environment"]),
+    ("httpproxy", &["the environment"]),
+    ("user", &["the user"]),
+    ("work_dir", &["the working directory"]),
+    ("cap_drop", &["the capabilities"]),
+    ("cap_add", &["the capabilities"]),
+    ("privileged", &["privilege"]),
+    ("no_new_privileges", &["the security options"]),
+    ("oci_runtime", &["the OCI runtime"]),
+    ("read_only_filesystem", &["the read-only root"]),
+    ("umask", &["the umask"]),
+    ("userns", &["the user namespace"]),
+    ("pidns", &["the process namespace"]),
+    ("ipcns", &["the IPC namespace"]),
+    ("utsns", &["the host-name namespace"]),
+    ("cgroupns", &["the cgroup namespace"]),
+    ("cgroups_mode", &["the cgroups mode"]),
+    ("devices", &["the devices"]),
+    ("shm_size", &["the shared memory size"]),
+    ("oom_score_adj", &["the OOM score"]),
+    ("r_limits", &["the limits on open files and processes"]),
+    ("netns", &["the network"]),
+    ("dns_server", &["the name servers"]),
+    ("dns_search", &["the search domains"]),
+    ("hostadd", &["the extra hosts"]),
+    ("publish_image_ports", &["the published ports"]),
+    ("portmappings", &["the published ports"]),
+    ("image_volume_mode", &["the mounts"]),
+    ("healthconfig", &["the health check"]),
+    ("init", &["the first process"]),
+    ("terminal", &["the terminal"]),
+    ("stdin", &["standard input"]),
+    ("resource_limits.memory.limit", &["the memory limit"]),
+    (
+        "resource_limits.memory.swap",
+        &["the memory and swap limit"],
+    ),
+    ("resource_limits.cpu.quota", &["the CPU quota"]),
+    ("resource_limits.cpu.period", &["the CPU period"]),
+    ("resource_limits.pids.limit", &["the process limit"]),
+    ("log_configuration", &["the log driver"]),
+    ("labels", &["the labels"]),
+    ("mounts", &["the mounts", "the memory-backed mounts"]),
+    ("stop_signal", &["the stop signal"]),
+    ("stop_timeout", &["the stop timeout"]),
+    ("restart_policy", &["the restart policy"]),
+    ("remove", &["removal"]),
+];
+
+/// Every field of the create body that an inspect answer of Podman 4.9 does
+/// not show, with what stands in for a comparison.
+pub const NOT_COMPARED: &[(&str, &str)] = &[
+    (
+        "seccomp_policy",
+        "not in the answer. Stands in: `SecurityOpt` holds no `seccomp=` (a filter turned off \
+         from the command line); the filter itself is read in the container (`Seccomp: 2` in \
+         /proc/1/status) by 4.3-F and the recorder",
+    ),
+    (
+        "seccomp_profile_path",
+        "not in the answer (the path is in the runtime's own config.json only). Stands in: as \
+         `seccomp_policy`",
+    ),
+    (
+        "read_only_tmpfs",
+        "not in the answer. When true, Podman adds memory-backed mounts at /run, /tmp and \
+         /var/tmp: the check of the memory-backed mounts (only `/tmp`) stands in",
+    ),
+    (
+        "network_options",
+        "pasta's options are not in the answer. Stands in: `NetworkMode`; the recorder keeps \
+         pasta's arguments from the host's process list, and a test compares them",
+    ),
+    (
+        "use_image_hosts",
+        "not in the answer. Stands in: the extra hosts (`ExtraHosts`); the recorder reports \
+         what /etc/hosts holds, as yes, no and counts",
+    ),
+    (
+        "use_image_resolve_conf",
+        "not in the answer. Stands in: the name servers and search domains; the recorder \
+         reports what /etc/resolv.conf holds, as yes and no",
+    ),
+    (
+        "expose",
+        "an exposed port is not shown, and exposing one opens nothing. Stands in: the \
+         published ports (`PortBindings`, `PublishAllPorts`)",
+    ),
+    (
+        "systemd",
+        "not in the answer. Systemd mode would add memory-backed mounts (/run, /run/lock, \
+         /var/log/journal) and the variable `container`: the memory-backed mounts and the \
+         environment stand in",
+    ),
+];
+
+/// The hard limits of the runtime service's own process (the API service
+/// under the runtime user's manager), which a container's open-file and
+/// process limits must equal: the body asks for them as -1, and a rootless
+/// Podman puts the service's hard limit in its place. Piece 4.3-F reads
+/// them from `/proc/<service pid>/limits`, or from what the unit sets.
+/// `u64::MAX` is no limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceLimits {
+    pub open_files: u64,
+    pub processes: u64,
+}
+
 /// One way the container differs from the plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Difference {
-    /// What differs, in words.
+    /// What differs, in words: one of [`COMPARED`]'s, or the AppArmor
+    /// profile, the process label, the annotations, the time zone, the
+    /// sysctls or the container's `HostConfig`.
     pub what: &'static str,
     /// What the plan or the host asks for.
     pub wanted: String,
@@ -84,8 +240,22 @@ fn found<T: fmt::Debug>(value: &Option<T>) -> String {
     }
 }
 
-/// Every way `container` differs from what `plan` asked for and from what
-/// the host enforces as `info` says it; empty when nothing does.
+/// A set of capabilities as the answer gives it: `null` is empty, absent
+/// or not a list of names is `None`.
+fn caps(value: &Option<Value>) -> Option<BTreeSet<String>> {
+    match value.as_ref()? {
+        Value::Null => Some(BTreeSet::new()),
+        Value::Array(items) => items
+            .iter()
+            .map(|c| c.as_str().map(str::to_owned))
+            .collect(),
+        _ => None,
+    }
+}
+
+/// Every way `container` differs from what `plan` asked for, from what the
+/// host enforces as `info` says it, and from the service's limits; empty
+/// when nothing does. See [`COMPARED`] for the body's fields, and:
 ///
 /// *   the AppArmor profile: none where AppArmor is not enabled for the
 ///     runtime (always so for a rootless Podman), a profile other than
@@ -93,21 +263,16 @@ fn found<T: fmt::Debug>(value: &Option<T>) -> String {
 /// *   the process label: none where SELinux is not enabled, of the type
 ///     [`SELINUX_TYPE`] where it is;
 /// *   the annotations: exactly [`ANNOTATIONS`];
-/// *   the time zone: none;
-/// *   the limits: memory and memory with swap, CPU quota and period,
-///     processes, the OOM score, and the limits on open files and
-///     processes ([`ULIMITS`], each soft equal to hard) and no other;
-/// *   no sysctl, no device, not privileged;
-/// *   the mounts: the shim's and the plan's binds and no other, each as
-///     writable as the plan says; `/tmp` alone as memory, of the plan's
-///     size.
+/// *   the time zone: none; no sysctl.
 ///
-/// What `info` does not say (whether AppArmor or SELinux is enabled) is a
-/// difference, never taken as "not enabled".
+/// What the answer or `info` does not say is a difference, never taken
+/// for a match; the one exception is `HostConfig.Init`, which Podman 4.9
+/// leaves out when it is false.
 pub fn differences(
     container: &ContainerInspect,
     info: &Info,
     plan: &ContainerPlan,
+    service: &ServiceLimits,
 ) -> Vec<Difference> {
     let mut out = Vec::new();
     let mut differ = |what: &'static str, wanted: String, found: String| {
@@ -118,7 +283,9 @@ pub fn differences(
         })
     };
     let security = &info.host.security;
+    let config = &container.config;
 
+    // What `containers.conf` could add (C113(3)).
     let profile = container.apparmor_profile.as_deref();
     match security.apparmor_enabled {
         Some(true) => {
@@ -177,24 +344,146 @@ pub fn differences(
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
         .collect();
-    if container.config.annotations.as_ref() != Some(&wanted) {
+    if config.annotations.as_ref() != Some(&wanted) {
         differ(
             "the annotations",
             shown(&wanted),
-            found(&container.config.annotations),
+            found(&config.annotations),
         );
     }
 
-    if container
-        .config
-        .timezone
-        .as_deref()
-        .is_some_and(|z| !z.is_empty())
+    if config.timezone.as_deref().is_some_and(|z| !z.is_empty()) {
+        differ("the time zone", "none".into(), found(&config.timezone));
+    }
+
+    // The body's fields, in its order.
+    if container.name != plan.name {
+        differ("the name", plan.name.clone(), shown(&container.name));
+    }
+    if container.image != plan.image_id {
+        differ("the image", plan.image_id.clone(), shown(&container.image));
+    }
+    let entrypoint_right = match &config.entrypoint {
+        Some(Value::String(e)) => e == SHIM_PATH,
+        Some(Value::Array(e)) => e.as_slice() == [json!(SHIM_PATH)],
+        _ => false,
+    };
+    if !entrypoint_right {
+        differ(
+            "the entrypoint",
+            format!("`{SHIM_PATH}` alone"),
+            found(&config.entrypoint),
+        );
+    }
+    if config.cmd.as_ref() != Some(&plan.shim_args)
+        || container.args.as_ref() != Some(&plan.shim_args)
     {
         differ(
-            "the time zone",
-            "none".into(),
-            found(&container.config.timezone),
+            "the command",
+            shown(&plan.shim_args),
+            format!("{} and {}", found(&config.cmd), found(&container.args)),
+        );
+    }
+    if !env_right(&config.env, plan) {
+        differ(
+            "the environment",
+            format!(
+                "`PATH` and `LANG` of the plan, and only {} added",
+                ADDED_ENV.join(" and ")
+            ),
+            // Values are not shown: only the names.
+            match &config.env {
+                Some(env) => shown(
+                    env.iter()
+                        .map(|e| e.split('=').next().unwrap_or_default())
+                        .collect::<Vec<_>>(),
+                ),
+                None => "nothing".into(),
+            },
+        );
+    }
+    let user = format!("{}:{}", plan.user.0, plan.user.1);
+    if config.user != user {
+        differ("the user", user, shown(&config.user));
+    }
+    let work_dir = plan.work_dir.to_string_lossy();
+    if config.working_dir.as_deref() != Some(&*work_dir) {
+        differ(
+            "the working directory",
+            work_dir.into_owned(),
+            found(&config.working_dir),
+        );
+    }
+    let wanted_caps: BTreeSet<String> = if plan.role == Role::Maint {
+        MAINT_CAPABILITIES
+            .iter()
+            .map(|c| format!("CAP_{c}"))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    if caps(&container.bounding_caps).as_ref() != Some(&wanted_caps)
+        || caps(&container.effective_caps).as_ref() != Some(&wanted_caps)
+    {
+        differ(
+            "the capabilities",
+            format!("exactly {} in both sets", shown(&wanted_caps)),
+            format!(
+                "bounding {}, effective {}",
+                found(&container.bounding_caps),
+                found(&container.effective_caps)
+            ),
+        );
+    }
+    if container.oci_runtime.as_deref() != Some(OCI_RUNTIME) {
+        differ(
+            "the OCI runtime",
+            OCI_RUNTIME.into(),
+            found(&container.oci_runtime),
+        );
+    }
+    if config.umask.as_deref() != Some("0077") {
+        differ("the umask", "0077".into(), found(&config.umask));
+    }
+    if config.healthcheck.as_ref().map(|h| &h["Test"]) != Some(&json!(["NONE"])) {
+        differ(
+            "the health check",
+            "none (`[\"NONE\"]`)".into(),
+            found(&config.healthcheck),
+        );
+    }
+    if config.tty != Some(false) {
+        differ("the terminal", "none".into(), found(&config.tty));
+    }
+    if config.open_stdin != Some(false) {
+        differ("standard input", "closed".into(), found(&config.open_stdin));
+    }
+    let mut wanted_labels = plan.labels.clone();
+    wanted_labels.insert(ROLE_LABEL.into(), plan.role.as_str().into());
+    let labels_right = wanted_labels
+        .iter()
+        .all(|(k, v)| config.labels.get(k) == Some(v))
+        && config
+            .labels
+            .keys()
+            .filter(|k| k.starts_with(LABEL_PREFIX))
+            .all(|k| wanted_labels.contains_key(k));
+    if !labels_right {
+        differ(
+            "the labels",
+            format!("exactly the plan's under `{LABEL_PREFIX}`"),
+            shown(&config.labels),
+        );
+    }
+    if config.stop_signal != Some(json!(15)) {
+        differ("the stop signal", "15".into(), found(&config.stop_signal));
+    }
+    let stop_timeout = spec::stop_timeout_secs(plan);
+    if config.stop_timeout != Some(stop_timeout) {
+        differ(
+            "the stop timeout",
+            stop_timeout.to_string(),
+            found(&config.stop_timeout),
         );
     }
 
@@ -205,6 +494,119 @@ pub fn differences(
             "nothing".into(),
         ),
         Some(host) => {
+            if host.privileged != Some(false) {
+                differ(
+                    "privilege",
+                    "not privileged".into(),
+                    found(&host.privileged),
+                );
+            }
+            let options = host.security_opt.as_deref();
+            if options != Some(&["no-new-privileges".to_owned()][..]) {
+                differ(
+                    "the security options",
+                    "exactly `no-new-privileges`".into(),
+                    found(&host.security_opt),
+                );
+            }
+            if host.readonly_rootfs != Some(true) {
+                differ(
+                    "the read-only root",
+                    "true".into(),
+                    found(&host.readonly_rootfs),
+                );
+            }
+            for (what, wanted, got) in [
+                ("the user namespace", "", &host.userns_mode),
+                ("the process namespace", "private", &host.pid_mode),
+                ("the IPC namespace", "shareable", &host.ipc_mode),
+                ("the host-name namespace", "private", &host.uts_mode),
+                ("the cgroup namespace", "private", &host.cgroup_mode),
+                ("the cgroups mode", "default", &host.cgroups),
+                (
+                    "the network",
+                    match plan.network {
+                        Net::None => "none",
+                        Net::Pasta => "pasta",
+                    },
+                    &host.network_mode,
+                ),
+            ] {
+                if got.as_deref() != Some(wanted) {
+                    differ(what, format!("`{wanted}`"), found(got));
+                }
+            }
+            if host.init.unwrap_or(false) || container.path.as_deref() != Some(SHIM_PATH) {
+                differ(
+                    "the first process",
+                    format!("`{SHIM_PATH}`, with no init"),
+                    format!("{} (init {})", found(&container.path), found(&host.init)),
+                );
+            }
+            if !host
+                .restart_policy
+                .as_ref()
+                .and_then(|r| r.name.as_deref())
+                .is_some_and(|n| n == "no" || n.is_empty())
+            {
+                differ(
+                    "the restart policy",
+                    "`no`".into(),
+                    found(&host.restart_policy),
+                );
+            }
+            if host.auto_remove != Some(false) {
+                differ(
+                    "removal",
+                    "not removed on exit".into(),
+                    found(&host.auto_remove),
+                );
+            }
+            let shm = i64::try_from(SHM_BYTES).unwrap_or(i64::MAX);
+            if host.shm_size != Some(shm) {
+                differ(
+                    "the shared memory size",
+                    shm.to_string(),
+                    found(&host.shm_size),
+                );
+            }
+            if host.log_config.as_ref().and_then(|l| l.kind.as_deref()) != Some("none") {
+                differ("the log driver", "`none`".into(), found(&host.log_config));
+            }
+            let no_bindings = match &host.port_bindings {
+                Some(Value::Null) => true,
+                Some(Value::Object(m)) => m.is_empty(),
+                _ => false,
+            };
+            if !no_bindings || host.publish_all_ports != Some(false) {
+                differ(
+                    "the published ports",
+                    "none".into(),
+                    format!(
+                        "{} (all {})",
+                        found(&host.port_bindings),
+                        found(&host.publish_all_ports)
+                    ),
+                );
+            }
+            let dns: Vec<String> = match plan.network {
+                Net::None => Vec::new(),
+                Net::Pasta => vec![DNS_ADDRESS.to_owned()],
+            };
+            if host.dns.as_ref() != Some(&dns) {
+                differ("the name servers", shown(&dns), found(&host.dns));
+            }
+            if host.dns_search.as_deref() != Some(&[".".to_owned()][..]) {
+                differ(
+                    "the search domains",
+                    "`.` alone".into(),
+                    found(&host.dns_search),
+                );
+            }
+            if host.extra_hosts.as_ref().is_none_or(|h| !h.is_empty()) {
+                differ("the extra hosts", "none".into(), found(&host.extra_hosts));
+            }
+
             let limits = &plan.limits;
             let as_i64 = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
             for (what, wanted, got) in [
@@ -233,18 +635,26 @@ pub fn differences(
                     found(&host.cpu_period),
                 );
             }
+            // Go writes a limit as a signed number: no limit is -1.
+            let signed = |n: u64| i64::try_from(n).unwrap_or(-1);
+            let wanted_ulimits: BTreeMap<&str, i64> = BTreeMap::from([
+                ("RLIMIT_NOFILE", signed(service.open_files)),
+                ("RLIMIT_NPROC", signed(service.processes)),
+            ]);
             let ulimits_right = host.ulimits.as_ref().is_some_and(|list| {
-                let names: BTreeSet<&str> = list.iter().map(|u| u.name.as_str()).collect();
-                list.len() == ULIMITS.len()
-                    && names == ULIMITS.iter().copied().collect()
-                    && list.iter().all(|u| u.soft == u.hard && u.hard != 0)
+                list.len() == wanted_ulimits.len()
+                    && list.iter().all(|u| {
+                        wanted_ulimits
+                            .get(u.name.as_str())
+                            .is_some_and(|&n| u.soft == n && u.hard == n)
+                    })
             });
             if !ulimits_right {
                 differ(
                     "the limits on open files and processes",
                     format!(
-                        "exactly {}, each soft equal to hard (the runtime service's own)",
-                        ULIMITS.join(" and ")
+                        "exactly {} as soft and hard, the runtime service's own",
+                        shown(&wanted_ulimits)
                     ),
                     found(&host.ulimits),
                 );
@@ -255,33 +665,71 @@ pub fn differences(
             if host.devices.as_ref().is_none_or(|d| !d.is_empty()) {
                 differ("the devices", "none".into(), found(&host.devices));
             }
-            if host.privileged != Some(false) {
-                differ(
-                    "privilege",
-                    "not privileged".into(),
-                    found(&host.privileged),
-                );
-            }
             let tmp_right = host.tmpfs.as_ref().is_some_and(|t| {
                 t.len() == 1
                     && t.get("/tmp").is_some_and(|options| {
-                        let sizes: Vec<&str> = options
-                            .split(',')
-                            .filter(|o| o.starts_with("size="))
-                            .collect();
-                        sizes == [format!("size={}", plan.tmp_bytes)]
+                        let options: Vec<&str> = options.split(',').collect();
+                        let sizes: Vec<&&str> =
+                            options.iter().filter(|o| o.starts_with("size=")).collect();
+                        sizes == [&format!("size={}", plan.tmp_bytes).as_str()]
+                            && options.contains(&"nosuid")
+                            && options.contains(&"nodev")
+                            && options.contains(&"rw")
+                            && !options
+                                .iter()
+                                .any(|o| *o == "exec" || *o == "suid" || *o == "dev")
                     })
             });
             if !tmp_right {
                 differ(
                     "the memory-backed mounts",
-                    format!("`/tmp` alone, of {} bytes", plan.tmp_bytes),
+                    format!(
+                        "`/tmp` alone, of {} bytes, `nosuid` and `nodev`",
+                        plan.tmp_bytes
+                    ),
                     found(&host.tmpfs),
                 );
             }
         }
     }
 
+    if let Some(problem) = mounts_differ(container, plan) {
+        differ(
+            "the mounts",
+            "the shim's and the plan's binds alone, each as writable as the plan says, \
+             `nosuid`, `nodev`, `rprivate`"
+                .into(),
+            problem,
+        );
+    }
+    out
+}
+
+/// `PATH` and `LANG` exactly the plan's, and no other name than
+/// [`ADDED_ENV`]; each name once.
+fn env_right(env: &Option<Vec<String>>, plan: &ContainerPlan) -> bool {
+    let Some(env) = env else {
+        return false;
+    };
+    let mut seen = BTreeMap::new();
+    for entry in env {
+        let Some((name, value)) = entry.split_once('=') else {
+            return false;
+        };
+        if seen.insert(name, value).is_some() {
+            return false;
+        }
+    }
+    let lang = plan.image_env.lang.as_deref();
+    seen.get("PATH") == Some(&plan.image_env.path.as_str())
+        && seen.get("LANG").copied() == lang
+        && seen
+            .keys()
+            .all(|k| *k == "PATH" || *k == "LANG" || ADDED_ENV.contains(k))
+}
+
+/// What is wrong with the mounts, if anything.
+fn mounts_differ(container: &ContainerInspect, plan: &ContainerPlan) -> Option<String> {
     type Bind = (String, String, bool);
     let mut wanted: BTreeSet<Bind> = BTreeSet::from([(SHIM_PATH.into(), SHIM_PATH.into(), false)]);
     for mount in &plan.mounts {
@@ -291,38 +739,36 @@ pub fn differences(
             mount.writable,
         ));
     }
-    match &container.mounts {
-        None => differ("the mounts", shown(&wanted), "nothing".into()),
-        Some(mounts) => {
-            let mut made: BTreeSet<Bind> = BTreeSet::new();
-            let mut other = Vec::new();
-            for mount in mounts {
-                match (&mount.kind, &mount.source, &mount.destination, mount.rw) {
-                    (Some(kind), Some(source), Some(target), Some(rw)) if kind == "bind" => {
-                        if !made.insert((source.clone(), target.clone(), rw)) {
-                            other.push(mount);
-                        }
-                    }
-                    _ => other.push(mount),
+    let Some(mounts) = &container.mounts else {
+        return Some("nothing".into());
+    };
+    let mut made: BTreeSet<Bind> = BTreeSet::new();
+    let mut other = Vec::new();
+    for mount in mounts {
+        let options_right = mount.options.as_ref().is_some_and(|o| {
+            o.iter().any(|x| x == "nosuid")
+                && o.iter().any(|x| x == "nodev")
+                && !o.iter().any(|x| x == "suid" || x == "dev" || x == "exec")
+        }) && mount.propagation.as_deref() == Some("rprivate");
+        match (&mount.kind, &mount.source, &mount.destination, mount.rw) {
+            (Some(kind), Some(source), Some(target), Some(rw))
+                if kind == "bind" && options_right =>
+            {
+                if !made.insert((source.clone(), target.clone(), rw)) {
+                    other.push(mount);
                 }
             }
-            let missing: Vec<&Bind> = wanted.difference(&made).collect();
-            let extra: Vec<&Bind> = made.difference(&wanted).collect();
-            if !missing.is_empty() {
-                differ(
-                    "the mounts",
-                    "every bind of the plan, as writable as it says".into(),
-                    format!("these missing: {}", shown(&missing)),
-                );
-            }
-            if !extra.is_empty() || !other.is_empty() {
-                differ(
-                    "the mounts",
-                    "no bind but the shim's and the plan's".into(),
-                    format!("also {}", shown((&extra, &other))),
-                );
-            }
+            _ => other.push(mount),
         }
     }
-    out
+    let missing: Vec<&Bind> = wanted.difference(&made).collect();
+    let extra: Vec<&Bind> = made.difference(&wanted).collect();
+    if missing.is_empty() && extra.is_empty() && other.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "missing {}, also {}",
+        shown(&missing),
+        shown((&extra, &other))
+    ))
 }
