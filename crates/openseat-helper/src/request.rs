@@ -88,9 +88,28 @@ pub struct Policy {
     pub keys_dir: PathBuf,
 }
 
+/// Refuses a configuration with a backend of kind `process`, the testing
+/// backend. Its content runs as the Hub's own user with no sandbox, and
+/// the helper trusts that user: such content could start units as any
+/// space. The Hub refuses to start that backend where the helper's socket
+/// is; this covers a socket the helper was given elsewhere (`--socket`).
+pub fn refuse_testing_backend(config: &HubConfig) -> Result<(), String> {
+    match config.backends.iter().find(|b| b.kind.testing_only()) {
+        None => Ok(()),
+        Some(testing) => Err(format!(
+            "the configuration has the backend `{}` of kind `process`, the testing backend, \
+             whose content runs as the Hub's own user with no sandbox; the helper trusts that \
+             user and does not serve beside it. Use a backend of kind `systemd`, or run the \
+             testing backend on a machine without the helper",
+            testing.name
+        )),
+    }
+}
+
 impl Policy {
     /// Makes the policy from the configuration and the host's accounts.
-    /// Refuses, with a message for the operator, a Hub user that is
+    /// Refuses, with a message for the operator, a configuration with the
+    /// testing backend ([`refuse_testing_backend`]), a Hub user that is
     /// missing or is root, and an id range that includes id 0, the Hub's
     /// user, or an id of an existing account or group.
     pub fn from_config(
@@ -100,6 +119,7 @@ impl Policy {
         hub_user: &str,
         host: Host,
     ) -> Result<Self, String> {
+        refuse_testing_backend(config)?;
         let Some((uid, gid)) = accounts.user(hub_user) else {
             return Err(format!(
                 "there is no user `{hub_user}` in /etc/passwd; install the package's \

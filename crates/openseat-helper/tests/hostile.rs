@@ -1062,6 +1062,65 @@ fn a_range_that_includes_root_or_an_account_is_refused_at_start() {
     assert!(err.contains("is root"), "{err}");
 }
 
+/// `CONFIG` with the testing backend as its only backend.
+fn testing_backend_config(data: &str) -> String {
+    format!(
+        "{}\n[[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
+        CONFIG.replace("DATA", data)
+    )
+}
+
+#[test]
+fn a_configuration_with_the_testing_backend_is_refused_at_start() {
+    let config = HubConfig::parse(&testing_backend_config("/var/lib/openseat")).unwrap();
+    let err = Policy::from_config(
+        &config,
+        Path::new("/run/openseat"),
+        &accounts(),
+        "openseat",
+        host(),
+    )
+    .unwrap_err();
+    assert!(err.contains("backend `testing`"), "{err}");
+    assert!(err.contains("the testing backend"), "{err}");
+    assert!(err.contains("`systemd`"), "{err}");
+    let err = openseat_helper::request::refuse_testing_backend(&config).unwrap_err();
+    assert!(err.contains("kind `process`"), "{err}");
+}
+
+#[test]
+fn serve_refuses_the_testing_backend_whatever_socket_it_is_given() {
+    if !rustix::process::getuid().is_root() {
+        eprintln!(
+            "SKIPPED: the helper serves only as root, and refuses any other user before it reads \
+             its configuration; the refusal itself is shown by \
+             a_configuration_with_the_testing_backend_is_refused_at_start"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("hub.toml");
+    std::fs::write(
+        &config,
+        testing_backend_config(&dir.path().join("data").display().to_string()),
+    )
+    .unwrap();
+    let socket = dir.path().join("helper.sock");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_openseat-helper"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--run-dir")
+        .arg(dir.path().join("run"))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{said}");
+    assert!(said.contains("the testing backend"), "{said}");
+    assert!(!socket.exists(), "the socket was bound");
+}
+
 #[test]
 fn ids_of_other_units_are_refused() {
     let world = World::new();
