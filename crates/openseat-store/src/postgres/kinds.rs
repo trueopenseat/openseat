@@ -6,8 +6,8 @@
 //! fails for a write method that this table leaves out.
 
 use super::{
-    accounts, backends, events, hub_socket, integrations, leases, providers, rebuilds, runs, saml,
-    schedules, sessions, spaces,
+    accounts, backends, events, hub_socket, images, integrations, leases, providers, rebuilds,
+    runs, saml, schedules, sessions, spaces,
 };
 
 /// How a transaction keeps its decision at READ COMMITTED (§1, P8).
@@ -224,8 +224,18 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::K,
         Guard::Advisory(spaces::CONTAINER_UIDS.0),
     ),
+    (
+        "release_container_uid",
+        Kind::R,
+        Guard::First(spaces::RELEASE_UID),
+    ),
     // images.rs
     ("record_image", Kind::R, Guard::None),
+    (
+        "forget_images",
+        Kind::R,
+        Guard::First(images::FORGET_IMAGES),
+    ),
     // addresses.rs
     ("insert_address", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("delete_address", Kind::S, Guard::First(spaces::LOCK_SPACE)),

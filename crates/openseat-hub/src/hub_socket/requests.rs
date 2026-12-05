@@ -606,7 +606,8 @@ async fn own(app: &App, context: &UnitContext, what: Own) -> Result<Answer, Refu
             let owner = space.owner_id;
             json_answer(
                 StatusCode::OK,
-                &crate::api::spaces::space_out(app, space, owner)
+                // The space's own socket is not an administrator's.
+                &crate::api::spaces::space_out(app, space, owner, false)
                     .await
                     .map_err(api)?,
             )

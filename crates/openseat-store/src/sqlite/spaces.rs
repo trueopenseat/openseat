@@ -5,7 +5,8 @@ use super::{
     repeated_insert, word,
 };
 use crate::model::{
-    AccessRule, External, Millis, Principal, Secret, SecretChange, Space, SpaceKind, SpaceRole,
+    AccessRule, BackendFacts, External, Millis, Principal, Secret, SecretChange, Space, SpaceKind,
+    SpaceRole, StoredUid,
 };
 use crate::repo::{AccessRepo, SpaceRepo, StoreError, StoreResult};
 use openseat_types::id::{AddressId, EventId, SpaceId, UserId, VersionId};
@@ -64,23 +65,19 @@ pub(super) fn space_from(row: &SqliteRow) -> StoreResult<Space> {
         secrets_revision: get(row, "secrets_revision")?,
         node_id: get(row, "node_id")?,
         backend: get(row, "backend")?,
-        container_uid: container_uid(get(row, "container_uid")?)?,
     })
 }
 
 /// A stored container-side id, which is never outside `u32`.
-fn container_uid(value: Option<i64>) -> StoreResult<Option<u32>> {
-    value
-        .map(|uid| u32::try_from(uid).map_err(|_| corrupt("container_uid", &uid.to_string())))
-        .transpose()
+fn container_uid(value: i64) -> StoreResult<u32> {
+    u32::try_from(value).map_err(|_| corrupt("container_uids", &value.to_string()))
 }
 
-/// What only the store writes on a space's row: its backend and its
-/// container-side id. A write of the space's own row never changes them,
-/// so the row written is given them back.
+/// What only the store writes on a space's row: its backend. A write of
+/// the space's own row never changes it, so the row written is given it
+/// back.
 pub(super) struct Kept {
     pub backend: Option<String>,
-    pub container_uid: Option<u32>,
 }
 
 /// [`Kept`] as the store records it for a space.
@@ -88,16 +85,14 @@ pub(super) async fn kept_columns(
     tx: &mut sqlx::SqliteConnection,
     id: SpaceId,
 ) -> StoreResult<Kept> {
-    let row: Option<(Option<String>, Option<i64>)> =
-        sqlx::query_as("SELECT backend, container_uid FROM spaces WHERE id = ?")
+    let backend: Option<Option<String>> =
+        sqlx::query_scalar("SELECT backend FROM spaces WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *tx)
             .await
             .map_err(map_error)?;
-    let (backend, uid) = row.unwrap_or_default();
     Ok(Kept {
-        backend,
-        container_uid: container_uid(uid)?,
+        backend: backend.flatten(),
     })
 }
 
@@ -221,7 +216,6 @@ impl SqliteStore {
         Ok(Space {
             revision: space.revision + 1,
             backend: kept.backend,
-            container_uid: kept.container_uid,
             ..space.clone()
         })
     }
@@ -390,6 +384,7 @@ impl SpaceRepo for SqliteStore {
             "DELETE FROM foreign_bundles WHERE space_id = ?",
             "DELETE FROM variant_outputs WHERE space_id = ?",
             "DELETE FROM variants_gone WHERE space_id = ?",
+            RELEASING,
             "DELETE FROM spaces WHERE id = ?",
         ] {
             execute(sqlx::query(sql).bind(id.to_string()), &mut *tx).await?;
@@ -406,13 +401,15 @@ impl SpaceRepo for SqliteStore {
     }
 
     async fn container_uid(&self, space: SpaceId) -> StoreResult<Option<u32>> {
-        let stored: Option<Option<i64>> =
-            sqlx::query_scalar("SELECT container_uid FROM spaces WHERE id = ?")
-                .bind(space.to_string())
-                .fetch_optional(&self.readers)
-                .await
-                .map_err(map_error)?;
-        container_uid(stored.ok_or(StoreError::NotFound)?)
+        let mut conn = self.readers.acquire().await.map_err(map_error)?;
+        let held = held_uid(&mut conn, space).await?;
+        let exists = space_exists(&mut conn, space).await?;
+        match held {
+            // A deleted space's id is read while it is being released.
+            Some((uid, _)) => Ok(Some(uid)),
+            None if exists => Ok(None),
+            None => Err(StoreError::NotFound),
+        }
     }
 
     async fn allocate_container_uid(
@@ -427,16 +424,14 @@ impl SpaceRepo for SqliteStore {
             ));
         }
         // One writer: the read of the lowest free id and the write are
-        // one step, so two allocations at once give two ids.
+        // one step, so two allocations at once give two ids, and two for
+        // one space the same id.
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        let own: Option<Option<i64>> =
-            sqlx::query_scalar("SELECT container_uid FROM spaces WHERE id = ?")
-                .bind(space.to_string())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_error)?;
-        if let Some(uid) = container_uid(own.ok_or(StoreError::NotFound)?)? {
-            return Ok(Some(uid));
+        if !space_exists(&mut tx, space).await? {
+            return Err(StoreError::NotFound);
+        }
+        if let Some((uid, _)) = held_uid(&mut tx, space).await? {
+            return crate::repo::own_uid_in_range(space, uid, first, last).map(Some);
         }
         let lowest: Option<i64> = sqlx::query_scalar(LOWEST_FREE_UID)
             .bind(i64::from(first))
@@ -444,31 +439,189 @@ impl SpaceRepo for SqliteStore {
             .fetch_one(&mut *tx)
             .await
             .map_err(map_error)?;
-        let Some(uid) = container_uid(lowest)? else {
+        let Some(uid) = lowest.map(container_uid).transpose()? else {
             return Ok(None);
         };
         execute(
-            sqlx::query("UPDATE spaces SET container_uid = ? WHERE id = ?")
+            sqlx::query("INSERT INTO container_uids (uid, space_id, state) VALUES (?, ?, ?)")
                 .bind(i64::from(uid))
-                .bind(space.to_string()),
+                .bind(space.to_string())
+                .bind(IN_USE),
             &mut *tx,
         )
         .await?;
         tx.commit().await.map_err(map_error)?;
         Ok(Some(uid))
     }
+
+    async fn release_container_uid(&self, space: SpaceId) -> StoreResult<()> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        if space_exists(&mut tx, space).await? {
+            return Err(StoreError::Invalid(
+                "the space exists: its container-side id is in use",
+            ));
+        }
+        execute(
+            sqlx::query("DELETE FROM container_uids WHERE space_id = ? AND state = ?")
+                .bind(space.to_string())
+                .bind(BEING_RELEASED),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)
+    }
+
+    async fn container_uids(&self) -> StoreResult<Vec<StoredUid>> {
+        let rows: Vec<(i64, String, String)> =
+            sqlx::query_as("SELECT uid, space_id, state FROM container_uids ORDER BY uid")
+                .fetch_all(&self.readers)
+                .await
+                .map_err(map_error)?;
+        rows.into_iter()
+            .map(|(uid, space, state)| stored_uid(uid, &space, &state))
+            .collect()
+    }
 }
 
-/// The lowest id from `?1` to `?2` that no space holds, or NULL: the
-/// first of the range if it is free, else the lowest held id in the
-/// range whose next id is free.
+impl SqliteStore {
+    /// The backends' records of the database at `path`, read-only, for
+    /// `check` (C125(5)): `None` when there is no database. Tables an
+    /// older release left out read as empty.
+    pub async fn read_backend_facts(path: &std::path::Path) -> StoreResult<Option<BackendFacts>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(map_error)?;
+        let read = async {
+            let has = |table: &'static str| {
+                let pool = &pool;
+                async move {
+                    let found: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+                    )
+                    .bind(table)
+                    .fetch_one(pool)
+                    .await
+                    .map_err(map_error)?;
+                    StoreResult::Ok(found > 0)
+                }
+            };
+            let mut facts = BackendFacts::default();
+            let has_backends = has("backends").await?;
+            if has("spaces").await? {
+                let rows: Vec<(String, Option<String>)> = if has_backends {
+                    sqlx::query_as("SELECT id, backend FROM spaces ORDER BY id")
+                        .fetch_all(&pool)
+                        .await
+                } else {
+                    sqlx::query_as("SELECT id, NULL AS backend FROM spaces ORDER BY id")
+                        .fetch_all(&pool)
+                        .await
+                }
+                .map_err(map_error)?;
+                for (id, backend) in rows {
+                    let id = id.parse().map_err(|_| corrupt("spaces.id", &id))?;
+                    facts.spaces.push((id, backend));
+                }
+            }
+            if has_backends {
+                let rows: Vec<(String, String)> =
+                    sqlx::query_as("SELECT name, state FROM backends ORDER BY name")
+                        .fetch_all(&pool)
+                        .await
+                        .map_err(map_error)?;
+                for (name, state) in rows {
+                    let parsed = openseat_types::api::backends::BackendState::parse(&state)
+                        .ok_or_else(|| corrupt("backends.state", &state))?;
+                    facts.states.push((name, parsed));
+                }
+            }
+            facts.has_container_uids = has("container_uids").await?;
+            if facts.has_container_uids {
+                let rows: Vec<(i64, String, String)> =
+                    sqlx::query_as("SELECT uid, space_id, state FROM container_uids ORDER BY uid")
+                        .fetch_all(&pool)
+                        .await
+                        .map_err(map_error)?;
+                for (uid, space, state) in rows {
+                    facts.container_uids.push(stored_uid(uid, &space, &state)?);
+                }
+            }
+            Ok(Some(facts))
+        }
+        .await;
+        pool.close().await;
+        read
+    }
+}
+
+/// The state of an id while its space exists.
+pub(super) const IN_USE: &str = "in_use";
+/// The state of an id from its space's deletion until its release.
+pub(super) const BEING_RELEASED: &str = "releasing";
+
+/// The statement of a space's deletion that moves its id to "being
+/// released", in the same transaction (C125(1)).
+const RELEASING: &str = "UPDATE container_uids SET state = 'releasing' WHERE space_id = ?";
+
+fn stored_uid(uid: i64, space: &str, state: &str) -> StoreResult<StoredUid> {
+    Ok(StoredUid {
+        space: space
+            .parse()
+            .map_err(|_| corrupt("container_uids.space_id", space))?,
+        uid: container_uid(uid)?,
+        releasing: match state {
+            IN_USE => false,
+            BEING_RELEASED => true,
+            other => return Err(corrupt("container_uids.state", other)),
+        },
+    })
+}
+
+async fn space_exists(conn: &mut sqlx::SqliteConnection, space: SpaceId) -> StoreResult<bool> {
+    let found: Option<i64> = sqlx::query_scalar("SELECT 1 FROM spaces WHERE id = ?")
+        .bind(space.to_string())
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    Ok(found.is_some())
+}
+
+/// The id the space holds, with whether it is being released.
+async fn held_uid(
+    conn: &mut sqlx::SqliteConnection,
+    space: SpaceId,
+) -> StoreResult<Option<(u32, bool)>> {
+    let row: Option<(i64, String)> =
+        sqlx::query_as("SELECT uid, state FROM container_uids WHERE space_id = ?")
+            .bind(space.to_string())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_error)?;
+    row.map(|(uid, state)| {
+        let stored = stored_uid(uid, &space.to_string(), &state)?;
+        Ok((stored.uid, stored.releasing))
+    })
+    .transpose()
+}
+
+/// The lowest id from `?1` to `?2` that is held by no space, in use or
+/// being released, or NULL: the first of the range if it is free, else
+/// the lowest held id in the range whose next id is free.
 const LOWEST_FREE_UID: &str = "SELECT MIN(free) FROM (
-        SELECT ?1 AS free WHERE NOT EXISTS (SELECT 1 FROM spaces WHERE container_uid = ?1)
+        SELECT ?1 AS free WHERE NOT EXISTS (SELECT 1 FROM container_uids WHERE uid = ?1)
         UNION ALL
-        SELECT held.container_uid + 1 FROM spaces AS held
-        WHERE held.container_uid >= ?1 AND held.container_uid < ?2
-          AND NOT EXISTS (SELECT 1 FROM spaces AS next
-                          WHERE next.container_uid = held.container_uid + 1)
+        SELECT held.uid + 1 FROM container_uids AS held
+        WHERE held.uid >= ?1 AND held.uid < ?2
+          AND NOT EXISTS (SELECT 1 FROM container_uids AS next WHERE next.uid = held.uid + 1)
     )";
 
 fn principal_columns(principal: Principal) -> (&'static str, String) {
@@ -796,6 +949,7 @@ pub(crate) async fn delete_cascade_in(
         "DELETE FROM versions WHERE space_id = ?",
         "DELETE FROM bundles WHERE space_id = ?",
         "DELETE FROM environments WHERE private_space_id = ?",
+        RELEASING,
         "DELETE FROM spaces WHERE id = ?",
     ] {
         execute(sqlx::query(sql).bind(id), &mut **tx).await?;

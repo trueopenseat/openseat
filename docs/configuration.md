@@ -717,14 +717,27 @@ container-side ids its containers run under. Every key is optional.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `socket` | absolute path | `"/run/openseat-podman/podman.sock"` | The socket of Podman's API. The set-up gives its directory, directly under `/run` and named `openseat-…`, to the runtime user. |
-| `runtime_user` | user name | `"openseat-runtime"` | The user that runs Podman and serves the socket: lower-case letters, digits, `-` and `_`, starting with a letter, at most 32 characters. |
-| `space_uids` | two integers | `[10000, 60000]` | The container-side ids of spaces, first and last, both included. Each space gets the lowest free one the first time anything is prepared for it, keeps it, and frees it when it is deleted. |
+| `socket` | absolute path | `"/run/openseat-podman/podman.sock"` | The socket of Podman's API. The set-up gives its directory, directly under `/run` and named `openseat-…`, to the runtime user. A plain path: no `.` or `..`, no other directory of the system or of the Hub, so rootful Podman's `/run/podman/podman.sock` is refused. |
+| `runtime_user` | user name | `"openseat-runtime"` | The user that runs Podman and serves the socket: lower-case letters, digits, `-` and `_`, starting with a letter or `_`, at most 32 characters. Not `root`, not the Hub's own user `openseat` and not `nobody`. |
+| `space_uids` | two integers | `[10000, 60000]` | The container-side ids of spaces, first and last, both included. Each space gets the lowest free one the first time anything is prepared for it, and keeps it. When the space is deleted its id is being released: it is given to no other space until everything the id owns has been removed from the host, and only then is it free again. |
 | `build_uids` | two integers | `[9000, 9999]` | The container-side ids of running builds, first and last. |
 | `api_timeout` | duration | `"10s"` | The time limit of one call of Podman's API: from 1 second to 10 minutes. |
 | `accept_version` | text | unset | A Podman version outside 4.9.x to run on anyway, exactly as `podman version` writes it. |
 
-Both ranges must lie within 1 to 65,535 and must not overlap. The set-up
+Both ranges must lie within 1,000 to 65,535, must not hold 65,534
+(`nobody` in most images; images give the ids below 1,000 to their own
+system users), and must not overlap. The configuration applies the
+set-up's own rules when the file is read, by the same functions: the
+`socket` and `runtime_user` above, an accepted version as Podman writes
+it, and the Hub's directories (`server.data_dir`, `server.keys_dir` and
+its run directory) apart from the kind's (`/var/lib/openseat-podman`,
+`/run/openseat-ctr`, the socket's directory and the runtime user's home
+`/var/lib/openseat-runtime`). A range may be widened at any time, and the set-up need not
+be run again for it. It may not be changed so that an id the store holds
+falls outside `space_uids` or inside `build_uids`, also an id being
+released: the Hub then refuses to start the backend and names each space,
+and `openseat-hub check` says the same where it can read the data
+directory's database. The set-up
 sizes the kind's runtime directories for at most 50,001 space ids and
 1,000 build ids, so a larger range is refused. The build range must hold
 at least `[builds] concurrent` ids.
@@ -736,10 +749,16 @@ the Hub reads whole: at most 936 containers. The Hub counts
 
 each instance, run and build once, as many again for what a failed
 clean-up may leave until housekeeping removes it, and 32 for the kind's
-maintenance, probe and self-test containers. Of those 32, at most 8 are
+maintenance, probe and self-test containers. Every container the kind
+makes counts under one of these terms: the old and the new instance of a
+replacement are two instances (`limits.host_instances`), a document
+rendered at deployment is a run (`limits.concurrent_runs`), and a
+resolution or a lock takes a build's turn (`builds.concurrent`). Of those 32, at most 8 are
 maintenance containers that could not be removed: while 8 are left, no
 new maintenance starts until housekeeping removes them. The other 24 are
-for maintenance under way, probes and self-tests at once. With the defaults that is
+for maintenance under way, probes and self-tests at once; the checks of
+images at a start run one at a time, so that they take one of these
+places whatever the number of `[[images]]`. With the defaults that is
 2 × (200 + 4 + 2) + 32 = 444. A configuration whose count is above 936 is
 refused at start, with each term in the message; lower
 `limits.host_instances` first.
@@ -747,13 +766,15 @@ refused at start, with each term in the message; lower
 ## `[[images]]`
 
 The images that content of the `podman` backend runs in. A Hub with a
-`podman` entry needs at least one. The Hub never pulls or removes an
+`podman` entry needs at least one, and may have at most 16: at each start
+the kind resolves every reference and examines each new image id, and
+sixteen keep that walk and the administrators' list of images short. The Hub never pulls or removes an
 image: load or pull it yourself, as the runtime user.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `name` | text | none, required | How a project file names it: lower-case letters, digits and single `-`, at most 63 characters, unique. |
-| `reference` | text | none, required | How Podman finds it: a name with a tag, a name with a digest, or an image id. |
+| `reference` | text | none, required | How Podman finds it, in one of three forms: a name with a tag (`localhost/openseat-base:1`, `registry.example.com:5000/team/python:3.12`), a name with a digest (`…@sha256:` and 64 hexadecimal digits), or an image id (64 hexadecimal digits, with or without `sha256:`). A name is an optional registry (a host name with a `.` or a port, or `localhost`) and lower-case path components; a name without a tag, a URL, and a user name or password in the reference are refused. |
 | `python`, `r` | lists of `{ version, path }` | empty | The interpreters inside the image, as in `[[interpreters.python]]`. A path is absolute. |
 | `tools` | table of paths | empty | The tools inside the image, by name: the directory that holds each tool's program, an absolute path. |
 | `r_platform` | text | unset | `repositories.r_platform` for this image. |

@@ -314,7 +314,6 @@ impl<S: Store + 'static> Deployer<S> {
                 secrets_revision: 0,
                 node_id: self.inner.config.node_id.clone(),
                 backend: None,
-                container_uid: None,
             };
             match store.insert_space(&space).await {
                 Ok(()) => {
@@ -1767,6 +1766,9 @@ impl<S: Store + 'static> Deployer<S> {
                     size: None,
                     last_used_at: now,
                     backend: Some(backend.clone()),
+                    // The image the environment is built in, as its key has it
+                    // (C81): the rows of images it refers to are kept.
+                    image_id: spec.image.clone(),
                 };
                 match inner.store.insert_environment(&row).await {
                     Ok(()) => row,

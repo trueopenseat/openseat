@@ -106,20 +106,88 @@ impl<S: Store + 'static> Drop for Working<'_, S> {
 }
 
 impl<S: Store + 'static> Deployer<S> {
-    /// The release of the space's container-side id on `backend` (C125(1),
-    /// C126(7)): called exactly where a row of remains for the space's
-    /// data on that backend is deleted because the data is gone, and
-    /// nowhere else. It does nothing yet: the store's release of the id
-    /// comes with C125(1).
-    pub(crate) fn release_space_id(&self, space: SpaceId, backend: &str) {
-        let _ = (space, backend);
+    /// The release of the space's container-side id (C125(1), C126(7)):
+    /// called exactly where a row of remains for the space's data on
+    /// `backend` ends because the data is gone, before the row is deleted,
+    /// so that a release that fails leaves the row, and the housekeeping
+    /// tries both again.
+    ///
+    /// The store keeps one id per space and does not say which backend's
+    /// range it lies in, so the id is released only once the space is gone
+    /// and no row of remains for its data on another backend is left: the
+    /// last of them releases it. A space that lives keeps its id (the data
+    /// a move left, C126(6)), and so does one whose release the store
+    /// refuses as `Invalid`: both are a quiet "not yet", not an error.
+    pub(crate) async fn release_space_id(&self, space: SpaceId, backend: &str) -> Result<()> {
+        let store = &self.inner.store;
+        if store.space(space).await?.is_some() {
+            return Ok(());
+        }
+        let others = store
+            .remains_of(space)
+            .await?
+            .into_iter()
+            .any(|row| row.kind == RemainKind::Data && row.backend.as_deref() != Some(backend));
+        if others {
+            return Ok(());
+        }
+        match store.release_container_uid(space).await {
+            Ok(()) | Err(StoreError::Invalid(_)) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Releases each id being released whose space is gone and has no row
+    /// of remains for its data left (C125(1)): a deletion that left no
+    /// data row, or whose last one ended without its data being removed
+    /// (a backend no longer configured), would otherwise hold its id for
+    /// good. One that fails is named and tried again in the next pass.
+    async fn release_left_ids(&self, pass: &mut RemainsPass) {
+        let store = &self.inner.store;
+        let held = match store.container_uids().await {
+            Ok(held) => held,
+            Err(e) => {
+                pass.errors
+                    .push(format!("the container-side ids could not be read: {e}"));
+                return;
+            }
+        };
+        for uid in held.iter().filter(|uid| uid.releasing) {
+            let waits = match store.remains_of(uid.space).await {
+                Ok(rows) => rows.iter().any(|row| row.kind == RemainKind::Data),
+                Err(e) => {
+                    pass.errors.push(format!(
+                        "the remains of space {} could not be read: {e}",
+                        uid.space
+                    ));
+                    continue;
+                }
+            };
+            if waits {
+                continue;
+            }
+            match store.release_container_uid(uid.space).await {
+                Ok(()) | Err(StoreError::Invalid(_)) => {}
+                Err(e) => {
+                    tracing::warn!(space = %uid.space, "the container-side id of a deleted space could not be released yet: {e}; the housekeeping tries again");
+                    pass.errors.push(format!(
+                        "the container-side id of deleted space {} could not be released \
+                         yet: {e}",
+                        uid.space
+                    ));
+                }
+            }
+        }
     }
 
     /// One pass of the start or the housekeeping over the rows of remains:
-    /// at most [`PER_PASS`] rows, oldest try first.
+    /// at most [`PER_PASS`] rows, oldest try first, and then the ids of
+    /// deleted spaces nothing of which is left to remove.
     pub async fn remains_pass(&self) -> Result<RemainsPass> {
         let rows = self.inner.store.list_remains(PER_PASS).await?;
-        Ok(self.work_on_remains(&rows).await)
+        let mut pass = self.work_on_remains(&rows).await;
+        self.release_left_ids(&mut pass).await;
+        Ok(pass)
     }
 
     /// Works on each of `rows`, each by itself: one that fails does not
@@ -183,14 +251,31 @@ impl<S: Store + 'static> Deployer<S> {
         };
         match removed {
             Ok(()) => {
+                let released = match (row.kind, row.backend.as_deref()) {
+                    (RemainKind::Data, Some(backend)) => {
+                        self.release_space_id(row.space_id, backend).await
+                    }
+                    _ => Ok(()),
+                };
+                if let Err(e) = released {
+                    // The row stays, with the error: the next pass finds
+                    // the data gone and tries the release again.
+                    tracing::warn!(space = %row.space_name, "the container-side id of the deleted space could not be released yet: {}; the Hub tries again", e.message);
+                    match inner
+                        .store
+                        .note_remain_try(row, self.now(), &e.message)
+                        .await
+                    {
+                        Ok(()) | Err(StoreError::NotFound) => {}
+                        Err(stored) => {
+                            tracing::warn!(space = %row.space_name, "a try of a row of remains could not be noted: {stored}");
+                        }
+                    }
+                    return Outcome::Waits(e.message);
+                }
                 match inner.store.delete_remain(row).await {
                     Ok(_) => {}
                     Err(e) => return Outcome::Waits(Error::from(e).message),
-                }
-                if row.kind == RemainKind::Data
-                    && let Some(backend) = row.backend.as_deref()
-                {
-                    self.release_space_id(row.space_id, backend);
                 }
                 Outcome::Removed
             }
@@ -388,14 +473,15 @@ impl<S: Store + 'static> Deployer<S> {
         let failed = match error {
             Some(error) => error.clone(),
             None => match inner.backends.remove_space_on(Some(backend), space).await {
-                Ok(()) => {
-                    if stored && let Err(e) = inner.store.delete_remain(&row).await {
-                        tracing::warn!(space = %name, backend = %backend, "a row of remains could not be deleted: {e}; the housekeeping deletes it");
+                Ok(()) => match self.release_space_id(space, backend).await {
+                    Ok(()) => {
+                        if stored && let Err(e) = inner.store.delete_remain(&row).await {
+                            tracing::warn!(space = %name, backend = %backend, "a row of remains could not be deleted: {e}; the housekeeping deletes it");
+                        }
                         return;
                     }
-                    self.release_space_id(space, backend);
-                    return;
-                }
+                    Err(e) => e,
+                },
                 Err(e) => e,
             },
         };

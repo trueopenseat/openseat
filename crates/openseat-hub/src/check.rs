@@ -384,17 +384,105 @@ pub fn outbound_proxy_warning(config: &HubConfig) -> Option<String> {
     ))
 }
 
-/// `check` opens no store: the kinds are made over records in memory,
-/// and nothing they keep there outlives the check.
-fn no_records() -> std::sync::Arc<dyn openseat_exec::set::Records> {
-    std::sync::Arc::new(openseat_exec::set::MemoryRecords::new())
+/// The backends' records `check` makes the kinds over (C125(5)): those
+/// of the data directory's database, read-only, copied into memory, so
+/// that the kinds see what a start sees and nothing they keep outlives
+/// the check; empty records where there is no database. With them, the
+/// lines on the stored container-side ids of each `podman` entry, and
+/// whether they pass.
+async fn records_for_check(
+    config: &HubConfig,
+) -> (
+    std::sync::Arc<dyn openseat_exec::set::Records>,
+    String,
+    bool,
+) {
+    use openseat_exec::set::MemoryRecords;
+    let records = MemoryRecords::new();
+    let database = config::layout(config).database();
+    let facts = openseat_store::sqlite::SqliteStore::read_backend_facts(&database).await;
+    if let Ok(Some(facts)) = &facts {
+        for (space, backend) in &facts.spaces {
+            match backend {
+                Some(name) => records.set_space(*space, name),
+                None => records.add_space(*space),
+            }
+        }
+        for (name, state) in &facts.states {
+            records.set_state(name, *state);
+        }
+        for stored in &facts.container_uids {
+            records.set_container_uid(stored);
+        }
+    }
+    let mut out = String::new();
+    let mut ok = true;
+    let podman: Vec<_> = config
+        .backends
+        .iter()
+        .filter_map(|entry| Some((entry.name.as_str(), entry.podman_settings()?)))
+        .collect();
+    if !podman.is_empty() {
+        let _ = writeln!(out, "container-side ids:");
+        match &facts {
+            Err(e) => {
+                ok = false;
+                let _ = writeln!(
+                    out,
+                    "  PROBLEM: the database {} cannot be read ({e}), so the stored ids were not \
+                     checked against the ranges",
+                    database.display()
+                );
+            }
+            Ok(None) => {
+                let _ = writeln!(
+                    out,
+                    "  stored ids were not checked: the data directory has no database ({}); \
+                     a start checks them in the database it uses",
+                    database.display()
+                );
+            }
+            Ok(Some(facts)) if !facts.has_container_uids => {
+                let _ = writeln!(
+                    out,
+                    "  none stored: the database is of an earlier release, which the Hub \
+                     migrates at its start"
+                );
+            }
+            Ok(Some(facts)) => {
+                for (name, settings) in &podman {
+                    match openseat_types::podman::check_stored_uids(
+                        &facts.container_uids,
+                        settings.space_uids,
+                        settings.build_uids,
+                    ) {
+                        Ok(()) => {
+                            let releasing =
+                                facts.container_uids.iter().filter(|s| s.releasing).count();
+                            let _ = writeln!(
+                                out,
+                                "  {name}: {} stored ({releasing} being released), all inside \
+                                 space_uids and outside build_uids",
+                                facts.container_uids.len()
+                            );
+                        }
+                        Err(problem) => {
+                            ok = false;
+                            let _ = writeln!(
+                                out,
+                                "  PROBLEM: {name}: a start refuses this backend: {problem}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (std::sync::Arc::new(records), out, ok)
 }
 
 pub async fn report(config: &HubConfig) -> (String, bool) {
-    match startup::make_backends(config, &config::layout(config), Vec::new(), no_records()) {
-        Ok(made) => report_with(config, &made).await,
-        Err(problem) => (format!("backend: INVALID\n  {problem}\n"), false),
-    }
+    report_with_backends(config, Vec::new()).await
 }
 
 /// [`report`] with the backends of the `test` kind given, as
@@ -403,9 +491,13 @@ pub async fn report_with_backends(
     config: &HubConfig,
     given: Vec<(String, std::sync::Arc<dyn openseat_exec::set::KindBackend>)>,
 ) -> (String, bool) {
-    match startup::make_backends(config, &config::layout(config), given, no_records()) {
-        Ok(made) => report_with(config, &made).await,
-        Err(problem) => (format!("backend: INVALID\n  {problem}\n"), false),
+    let (records, ids, ids_ok) = records_for_check(config).await;
+    match startup::make_backends(config, &config::layout(config), given, records) {
+        Ok(made) => {
+            let (text, ok) = report_with(config, &made).await;
+            (format!("{text}{ids}"), ok && ids_ok)
+        }
+        Err(problem) => (format!("backend: INVALID\n  {problem}\n{ids}"), false),
     }
 }
 
@@ -1071,16 +1163,21 @@ pub async fn run(config_path: &Path) -> (String, bool) {
     match config::load(config_path) {
         Ok(config) => {
             listener::install_crypto_provider();
+            let (records, ids, ids_ok) = records_for_check(&config).await;
             let made = match startup::make_backends(
                 &config,
                 &config::layout(&config),
                 Vec::new(),
-                no_records(),
+                records,
             ) {
                 Ok(made) => made,
-                Err(problem) => return (format!("backend: INVALID\n  {problem}\n"), false),
+                Err(problem) => {
+                    return (format!("backend: INVALID\n  {problem}\n{ids}"), false);
+                }
             };
             let (mut text, ok, identity_missing) = report_and_identity(&config, &made).await;
+            text.push_str(&ids);
+            let ok = ok && ids_ok;
             // With the other warnings, after them: the testing line stays
             // the first (C38).
             if let Some(warning) = writable_config_warning(&config, config_path, &identity_missing)
@@ -1343,6 +1440,69 @@ mod tests {
             dir.display()
         ))
         .unwrap()
+    }
+
+    /// `check` reads the stored container-side ids from the data
+    /// directory's database, read-only, and holds them against the ranges
+    /// as a start does; without a database it says they were not checked
+    /// (C125(5)).
+    #[tokio::test]
+    async fn stored_container_uids_are_checked_where_there_is_a_database() {
+        use openseat_store::repo::{SpaceRepo, UserRepo};
+        let dir = tempfile::tempdir().unwrap();
+        let config = HubConfig::parse(&format!(
+            "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+             data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+             [[backends]]\nname = \"containers\"\nkind = \"podman\"\ndefault = true\n\
+             [[images]]\nname = \"default\"\nreference = \"localhost/openseat-base:1\"\n",
+            dir.path().display()
+        ))
+        .unwrap();
+        let (_, text, ok) = records_for_check(&config).await;
+        assert!(ok, "{text}");
+        assert!(text.contains("stored ids were not checked"), "{text}");
+
+        let database = config::layout(&config).database();
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let store = openseat_store::sqlite::SqliteStore::open(&database, 1)
+            .await
+            .unwrap();
+        let owner = openseat_store::conformance::user("ada");
+        store.insert_user(&owner).await.unwrap();
+        let (inside, outside) = (
+            openseat_store::conformance::space("inside", &owner),
+            openseat_store::conformance::space("outside", &owner),
+        );
+        store.insert_space(&inside).await.unwrap();
+        store.insert_space(&outside).await.unwrap();
+        store
+            .allocate_container_uid(inside.id, 10_000, 10_000)
+            .await
+            .unwrap();
+        let (records, text, ok) = records_for_check(&config).await;
+        assert!(ok, "{text}");
+        assert!(
+            text.contains("containers: 1 stored (0 being released)"),
+            "{text}"
+        );
+        // The records the kinds are made over answer as the store does.
+        assert_eq!(
+            records.container_uid(inside.id).await.unwrap(),
+            Some(10_000)
+        );
+        assert_eq!(records.container_uid(outside.id).await.unwrap(), None);
+
+        store
+            .allocate_container_uid(outside.id, 9_000, 9_000)
+            .await
+            .unwrap();
+        let (_, text, ok) = records_for_check(&config).await;
+        assert!(!ok, "{text}");
+        assert!(text.contains("PROBLEM: containers"), "{text}");
+        assert!(text.contains(&outside.id.to_string()), "{text}");
+        assert!(!text.contains(&inside.id.to_string()), "{text}");
+        drop(store);
     }
 
     #[test]

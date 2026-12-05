@@ -867,6 +867,10 @@ them. Without `--print` each command refuses and says so. See
     address of the host changes.
 *   `containers recover --print` prints the command that repairs Podman's
     state after the runtime user's manager restarted.
+*   `--backend <name>` names the `podman` entry of the configuration the
+    script is for. It is needed when the configuration has more than one:
+    without it the command says which entries there are and prints
+    nothing.
 
 ```bash
 openseat-hub containers setup --print --config /etc/openseat/hub.toml > podman-setup.sh

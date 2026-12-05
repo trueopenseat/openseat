@@ -1,16 +1,17 @@
 //! The `podman` kind's rows (stage 4.3, piece 4.3-D): container-side ids
-//! of spaces (C76) and the images the Hub found (C81).
+//! of spaces (C76, C125(1), C125(2)) and the images the Hub found on each
+//! backend (C81, C125(6)).
 
-use super::{T0, bundle, space, user, version};
-use crate::model::{ImageRow, ImageState};
+use super::{T0, bundle, environment, space, user, version};
+use crate::model::{ImageRow, StoredImageState, StoredUid};
 use crate::repo::{Store, StoreError};
 use openseat_types::id::SpaceId;
 
 const FIRST: u32 = 10_000;
 const LAST: u32 = 10_002;
 
-/// The lowest free id, the space's own on a second call, `None` when the
-/// range is exhausted, and a deleted space's id free again.
+/// The lowest free id, the space's own on a second call and only inside
+/// the range asked for, `None` when the range is exhausted.
 pub async fn container_uids_are_the_lowest_free<S: Store>(store: &S) {
     let owner = user("ada");
     store.insert_user(&owner).await.unwrap();
@@ -25,71 +26,74 @@ pub async fn container_uids_are_the_lowest_free<S: Store>(store: &S) {
     };
     // None until something is prepared for the space.
     assert_eq!(store.container_uid(one.id).await.unwrap(), None);
-    assert_eq!(
-        store.space(one.id).await.unwrap().unwrap().container_uid,
-        None
-    );
+    assert!(store.container_uids().await.unwrap().is_empty());
 
     let alloc = |id: SpaceId| store.allocate_container_uid(id, FIRST, LAST);
     assert_eq!(alloc(one.id).await.unwrap(), Some(FIRST));
     // Stable: a second call gives the space's own id, and takes none.
     assert_eq!(alloc(one.id).await.unwrap(), Some(FIRST));
-    // Also with another range: what is stored is the space's.
+    // Also with another range that holds it.
     assert_eq!(
         store
-            .allocate_container_uid(one.id, 20_000, 20_010)
+            .allocate_container_uid(one.id, FIRST, 20_000)
             .await
             .unwrap(),
         Some(FIRST)
     );
+    // A range that does not hold the space's own id is refused, naming
+    // the space and the id; nothing changes (C125(2)).
+    match store.allocate_container_uid(one.id, 20_000, 20_010).await {
+        Err(StoreError::UidOutsideRange(why)) => {
+            assert!(why.contains(&one.id.to_string()), "{why}");
+            assert!(why.contains(&FIRST.to_string()), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(store.container_uid(one.id).await.unwrap(), Some(FIRST));
     assert_eq!(alloc(two.id).await.unwrap(), Some(FIRST + 1));
     assert_eq!(alloc(three.id).await.unwrap(), Some(FIRST + 2));
     // Exhausted.
     assert_eq!(alloc(four.id).await.unwrap(), None);
     assert_eq!(store.container_uid(four.id).await.unwrap(), None);
-    // Read back with the space, and kept by a write of the space's row,
-    // which never changes it.
-    let stored = store.space(two.id).await.unwrap().unwrap();
-    assert_eq!(stored.container_uid, Some(FIRST + 1));
-    let mut changed = stored.clone();
+    // A write of the space's row leaves its id alone.
+    let mut changed = store.space(two.id).await.unwrap().unwrap();
     changed.title = Some("Two".to_owned());
-    changed.container_uid = None;
-    let written = store.update_space(&changed).await.unwrap();
-    assert_eq!(written.container_uid, Some(FIRST + 1));
+    store.update_space(&changed).await.unwrap();
     assert_eq!(store.container_uid(two.id).await.unwrap(), Some(FIRST + 1));
-    let listed = store.list_spaces().await.unwrap();
-    assert!(
-        listed
-            .iter()
-            .any(|s| s.id == three.id && s.container_uid == Some(FIRST + 2))
+    assert_eq!(
+        store.container_uids().await.unwrap(),
+        [
+            StoredUid {
+                space: one.id,
+                uid: FIRST,
+                releasing: false
+            },
+            StoredUid {
+                space: two.id,
+                uid: FIRST + 1,
+                releasing: false
+            },
+            StoredUid {
+                space: three.id,
+                uid: FIRST + 2,
+                releasing: false
+            },
+        ]
     );
 
-    // A deleted space's id is free again, and the lowest free is taken.
-    let two_now = store.space(two.id).await.unwrap().unwrap();
-    store.delete_space(two.id, two_now.revision).await.unwrap();
-    assert_eq!(alloc(four.id).await.unwrap(), Some(FIRST + 1));
-    let one_now = store.space(one.id).await.unwrap().unwrap();
-    store
-        .delete_space_cascade(one.id, one_now.revision)
-        .await
-        .unwrap();
+    // A range of one id; a range that starts above every held id.
     let five = space("five", &owner);
     store.insert_space(&five).await.unwrap();
-    assert_eq!(alloc(five.id).await.unwrap(), Some(FIRST));
-
-    // A range of one id; a range that starts above every held id.
-    let six = space("six", &owner);
-    store.insert_space(&six).await.unwrap();
     assert_eq!(
         store
-            .allocate_container_uid(six.id, FIRST + 2, FIRST + 2)
+            .allocate_container_uid(five.id, FIRST + 2, FIRST + 2)
             .await
             .unwrap(),
         None
     );
     assert_eq!(
         store
-            .allocate_container_uid(six.id, 30_000, 30_000)
+            .allocate_container_uid(five.id, 30_000, 30_000)
             .await
             .unwrap(),
         Some(30_000)
@@ -107,9 +111,86 @@ pub async fn container_uids_are_the_lowest_free<S: Store>(store: &S) {
         Err(StoreError::NotFound)
     );
     assert!(matches!(
-        store.allocate_container_uid(six.id, LAST, FIRST).await,
+        store.allocate_container_uid(five.id, LAST, FIRST).await,
         Err(StoreError::Invalid(_))
     ));
+}
+
+/// A deleted space's id is being released: it is still the space's, read
+/// for the removal of its trees, and given to nobody until it is released
+/// (C125(1)). Both deletions move it in their own transaction.
+pub async fn a_deleted_space_s_id_is_held_until_it_is_released<S: Store>(store: &S) {
+    let owner = user("ada");
+    store.insert_user(&owner).await.unwrap();
+    let names = ["one", "two", "three", "four"];
+    let mut spaces = Vec::new();
+    for name in names {
+        let made = space(name, &owner);
+        store.insert_space(&made).await.unwrap();
+        spaces.push(made);
+    }
+    let [one, two, three, four] = &spaces[..] else {
+        unreachable!()
+    };
+    let alloc = |id: SpaceId| store.allocate_container_uid(id, FIRST, LAST);
+    assert_eq!(alloc(one.id).await.unwrap(), Some(FIRST));
+    assert_eq!(alloc(two.id).await.unwrap(), Some(FIRST + 1));
+
+    // While the space exists its id cannot be released.
+    assert!(matches!(
+        store.release_container_uid(one.id).await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(store.container_uid(one.id).await.unwrap(), Some(FIRST));
+
+    // Deleted with its cascade: the id is being released, and still read.
+    let at = store.space(one.id).await.unwrap().unwrap().revision;
+    store.delete_space_cascade(one.id, at).await.unwrap();
+    assert_eq!(store.space(one.id).await.unwrap(), None);
+    assert_eq!(store.container_uid(one.id).await.unwrap(), Some(FIRST));
+    // Deleted without it: the same.
+    let at = store.space(two.id).await.unwrap().unwrap().revision;
+    store.delete_space(two.id, at).await.unwrap();
+    assert_eq!(store.container_uid(two.id).await.unwrap(), Some(FIRST + 1));
+    assert_eq!(
+        store.container_uids().await.unwrap(),
+        [
+            StoredUid {
+                space: one.id,
+                uid: FIRST,
+                releasing: true
+            },
+            StoredUid {
+                space: two.id,
+                uid: FIRST + 1,
+                releasing: true
+            },
+        ]
+    );
+    // Nobody else gets them: the next space gets the one after.
+    assert_eq!(alloc(three.id).await.unwrap(), Some(FIRST + 2));
+    assert_eq!(alloc(four.id).await.unwrap(), None);
+    // A deleted space is given nothing new.
+    assert_eq!(alloc(one.id).await, Err(StoreError::NotFound));
+
+    // Released once its trees are gone: free again, and the deleted
+    // space is not known any more.
+    store.release_container_uid(one.id).await.unwrap();
+    assert_eq!(store.container_uid(one.id).await, Err(StoreError::NotFound));
+    assert_eq!(alloc(four.id).await.unwrap(), Some(FIRST));
+    // Releasing again, or a space that never had an id, changes nothing.
+    store.release_container_uid(one.id).await.unwrap();
+    store.release_container_uid(SpaceId::new()).await.unwrap();
+    assert_eq!(store.container_uid(two.id).await.unwrap(), Some(FIRST + 1));
+    // A space without an id is deleted as before.
+    let five = space("five", &owner);
+    store.insert_space(&five).await.unwrap();
+    let at = store.space(five.id).await.unwrap().unwrap().revision;
+    store.delete_space_cascade(five.id, at).await.unwrap();
+    assert_eq!(
+        store.container_uid(five.id).await,
+        Err(StoreError::NotFound)
+    );
 }
 
 /// Spaces allocated at once get distinct ids, the lowest of the range,
@@ -152,11 +233,34 @@ pub async fn container_uids_allocated_at_once_are_distinct<S: Store + Clone + 's
     }
 }
 
-pub fn image(id: &str, name: &str) -> ImageRow {
+/// One space allocated many times at once gets one id, and takes no
+/// other (L8 of the review).
+pub async fn one_space_allocated_at_once_gets_one_id<S: Store + Clone + 'static>(store: &S) {
+    let owner = user("ada");
+    store.insert_user(&owner).await.unwrap();
+    let one = space("one", &owner);
+    store.insert_space(&one).await.unwrap();
+    let mut calls = Vec::new();
+    for _ in 0..8 {
+        let store = store.clone();
+        calls.push(tokio::spawn(async move {
+            store
+                .allocate_container_uid(one.id, FIRST, LAST)
+                .await
+                .unwrap()
+        }));
+    }
+    for call in calls {
+        assert_eq!(call.await.unwrap(), Some(FIRST));
+    }
+    assert_eq!(store.container_uids().await.unwrap().len(), 1);
+}
+
+pub fn image(backend: &str, id: &str, name: &str) -> ImageRow {
     ImageRow {
+        backend: backend.to_owned(),
         image_id: id.to_owned(),
         name: name.to_owned(),
-        backend: "containers".to_owned(),
         first_seen_at: T0,
         checked_at: T0,
         os: "ubuntu".to_owned(),
@@ -166,37 +270,43 @@ pub fn image(id: &str, name: &str) -> ImageRow {
             .to_owned(),
         tools: r#"{"quarto":"/opt/quarto/bin/quarto"}"#.to_owned(),
         r_platform: None,
-        state: ImageState::Usable,
+        state: StoredImageState::Usable,
         reason: None,
     }
 }
 
-/// Images recorded, read back, recorded again (only the check changes),
-/// and counted by the versions that need them.
+/// Images recorded per backend, read back, recorded again (only the check
+/// changes), and counted by the versions that need them.
 pub async fn images_are_recorded_and_counted<S: Store>(store: &S) {
     let a = "a".repeat(64);
     let b = "b".repeat(64);
-    assert_eq!(store.image(&a).await.unwrap(), None);
+    assert_eq!(store.image("containers", &a).await.unwrap(), None);
     assert!(store.images("containers").await.unwrap().is_empty());
-    let first = image(&a, "default");
+    let first = image("containers", &a, "default");
     store.record_image(&first).await.unwrap();
-    assert_eq!(store.image(&a).await.unwrap(), Some(first.clone()));
+    assert_eq!(
+        store.image("containers", &a).await.unwrap(),
+        Some(first.clone())
+    );
     let mut second = ImageRow {
         first_seen_at: T0 + 5,
         checked_at: T0 + 5,
         r_platform: Some("ubuntu-24.04".to_owned()),
-        ..image(&b, "with-r")
+        ..image("containers", &b, "with-r")
     };
     store.record_image(&second).await.unwrap();
-    let mut elsewhere = image(&"c".repeat(64), "default");
-    elsewhere.backend = "other".to_owned();
+    // The same id on another backend is a row of its own (C125(6)).
+    let mut elsewhere = image("other", &a, "default");
+    elsewhere.first_seen_at = T0 + 7;
     store.record_image(&elsewhere).await.unwrap();
     // Ordered by when first seen.
     assert_eq!(
         store.images("containers").await.unwrap(),
         [first.clone(), second.clone()]
     );
-    assert_eq!(store.images("other").await.unwrap(), [elsewhere]);
+    assert_eq!(store.images("other").await.unwrap(), [elsewhere.clone()]);
+    assert_eq!(store.image("other", &a).await.unwrap(), Some(elsewhere));
+    assert_eq!(store.image("other", &b).await.unwrap(), None);
 
     // Recorded again: the first record stays, but for the check.
     let again = ImageRow {
@@ -204,15 +314,15 @@ pub async fn images_are_recorded_and_counted<S: Store>(store: &S) {
         first_seen_at: T0 + 50,
         checked_at: T0 + 50,
         interpreters: "{}".to_owned(),
-        state: ImageState::Unusable,
+        state: StoredImageState::Unusable,
         reason: Some("python3.12 reports 3.12.4".to_owned()),
         ..second.clone()
     };
     store.record_image(&again).await.unwrap();
     second.checked_at = T0 + 50;
-    second.state = ImageState::Unusable;
+    second.state = StoredImageState::Unusable;
     second.reason = Some("python3.12 reports 3.12.4".to_owned());
-    assert_eq!(store.image(&b).await.unwrap(), Some(second.clone()));
+    assert_eq!(store.image("containers", &b).await.unwrap(), Some(second));
 
     // Counted by versions, and by the spaces those are of.
     assert_eq!(store.image_use(&a).await.unwrap(), (0, 0));
@@ -246,4 +356,61 @@ pub async fn images_are_recorded_and_counted<S: Store>(store: &S) {
     assert_eq!(store.image_use(&a).await.unwrap(), (3, 2));
     assert_eq!(store.image_use(&b).await.unwrap(), (1, 1));
     assert_eq!(store.image_use("unknown").await.unwrap(), (0, 0));
+}
+
+/// A row goes once its image is gone from the host and nothing refers to
+/// it; rows of another backend, rows still on the host and rows a version
+/// or an environment needs stay (C125(6)).
+pub async fn images_gone_and_unused_are_forgotten<S: Store>(store: &S) {
+    let id = |c: char| c.to_string().repeat(64);
+    for (backend, c) in [
+        ("containers", 'a'),
+        ("containers", 'b'),
+        ("containers", 'c'),
+        ("containers", 'd'),
+        ("containers", 'e'),
+        ("other", 'a'),
+    ] {
+        store
+            .record_image(&image(backend, &id(c), "x"))
+            .await
+            .unwrap();
+    }
+    // `b` is a version's, `c` an environment's, `d` still on the host.
+    let owner = user("ada");
+    store.insert_user(&owner).await.unwrap();
+    let one = space("one", &owner);
+    store.insert_space(&one).await.unwrap();
+    let files = bundle(&one, "one");
+    store.insert_bundle(&files).await.unwrap();
+    let mut on_b = version(&files);
+    on_b.image_id = Some(id('b'));
+    store.insert_version(&on_b).await.unwrap();
+    let mut built = environment("k-on-c");
+    built.image_id = Some(id('c'));
+    store.insert_environment(&built).await.unwrap();
+    assert_eq!(
+        store.environment(built.id).await.unwrap().unwrap().image_id,
+        Some(id('c'))
+    );
+
+    let gone = store.forget_images("containers", &[id('d')]).await.unwrap();
+    assert_eq!(gone, 2);
+    let left: Vec<String> = store
+        .images("containers")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.image_id)
+        .collect();
+    assert_eq!(left, [id('b'), id('c'), id('d')]);
+    assert_eq!(store.images("other").await.unwrap().len(), 1);
+    // Again: nothing more goes.
+    assert_eq!(
+        store.forget_images("containers", &[id('d')]).await.unwrap(),
+        0
+    );
+    // An entry that left the configuration: every row nothing refers to.
+    assert_eq!(store.forget_images("other", &[]).await.unwrap(), 1);
+    assert!(store.images("other").await.unwrap().is_empty());
 }

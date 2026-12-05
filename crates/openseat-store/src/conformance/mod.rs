@@ -315,11 +315,20 @@ where
     Box::pin(races::one_rebuild_of_many_started_at_once(&open().await)).await;
     Box::pin(races::backends_recorded_at_once(&open().await)).await;
     Box::pin(images::container_uids_are_the_lowest_free(&open().await)).await;
+    Box::pin(images::a_deleted_space_s_id_is_held_until_it_is_released(
+        &open().await,
+    ))
+    .await;
     Box::pin(images::container_uids_allocated_at_once_are_distinct(
         &open().await,
     ))
     .await;
+    Box::pin(images::one_space_allocated_at_once_gets_one_id(
+        &open().await,
+    ))
+    .await;
     Box::pin(images::images_are_recorded_and_counted(&open().await)).await;
+    Box::pin(images::images_gone_and_unused_are_forgotten(&open().await)).await;
     Box::pin(remains::a_deletion_leaves_its_rows_in_one_step(
         &open().await,
     ))
@@ -368,7 +377,6 @@ pub fn space(name: &str, owner: &User) -> Space {
         secrets_revision: 0,
         node_id: "node-1".to_owned(),
         backend: None,
-        container_uid: None,
     }
 }
 
@@ -610,5 +618,6 @@ pub fn environment(key: &str) -> Environment {
         size: None,
         last_used_at: T0,
         backend: None,
+        image_id: None,
     }
 }

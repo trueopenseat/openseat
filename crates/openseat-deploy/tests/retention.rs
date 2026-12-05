@@ -370,6 +370,7 @@ async fn a_failed_removal_of_one_environment_leaves_the_other_things_removed_and
                 size: None,
                 last_used_at: hub.now(),
                 backend: Some(DEFAULT.to_owned()),
+                image_id: None,
             })
             .await
             .unwrap();

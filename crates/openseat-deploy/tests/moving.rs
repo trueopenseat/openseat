@@ -930,6 +930,153 @@ async fn deleting_a_space_whose_move_cannot_be_undone_yet_ends_the_hold() {
     assert!(hub.deployer.remains_warnings().await.is_empty());
 }
 
+/// C125(1), C126(7): the container-side id of a deleted space whose data
+/// on a backend could not be removed is given to no other space while the
+/// row of remains for that data is left, and is free again once the
+/// housekeeping removed the data and ended the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_space_s_container_uid_is_held_until_its_leftover_is_gone() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    assert_eq!(
+        hub.store
+            .allocate_container_uid(space.id, 10_000, 10_000)
+            .await
+            .unwrap(),
+        Some(10_000)
+    );
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    b.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
+    hub.fake.set_move_error_of(
+        "take_space",
+        Some(Error::new(ErrorCode::InstanceLost, "the fake says no")),
+    );
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    hub.until("the move's deployment to end", || async {
+        let (_, rows) = hub.store.rebuild(rebuild.id).await.unwrap().unwrap();
+        match rows[0].deployment_id {
+            Some(id) => hub.deployment(id).await.state.is_terminal(),
+            None => false,
+        }
+    })
+    .await;
+    for _ in 0..20 {
+        hub.breathe().await;
+    }
+    let said = hub
+        .deployer
+        .delete_space(space.id, Some(admin))
+        .await
+        .unwrap();
+    assert_eq!(said.waiting, 1, "{said:?}");
+    assert!(hub.store.space(space.id).await.unwrap().is_none());
+    // A row of remains names the data: the id is still read, and given to
+    // nobody.
+    let rows = hub.store.remains_of(space.id).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!(rows[0].backend.as_deref(), Some("a"));
+    let held = hub.store.container_uids().await.unwrap();
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!((held[0].uid, held[0].releasing), (10_000, true));
+    let next = hub.space("orders").await;
+    assert_eq!(
+        hub.store
+            .allocate_container_uid(next.id, 10_000, 10_000)
+            .await
+            .unwrap(),
+        None
+    );
+    // A pass that still cannot remove it keeps both the row and the id.
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert_eq!(report.remains, 0, "{report:?}");
+    assert_eq!(hub.store.remains_of(space.id).await.unwrap().len(), 1);
+    assert_eq!(hub.store.container_uids().await.unwrap().len(), 1);
+    // The housekeeping removes it: the row ends and the id is free again.
+    hub.fake.set_move_error_of("take_space", None);
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert_eq!(report.remains, 1, "{report:?}");
+    assert!(hub.store.remains_of(space.id).await.unwrap().is_empty());
+    assert_eq!(hub.store.container_uids().await.unwrap(), Vec::new());
+    assert_eq!(
+        hub.store
+            .allocate_container_uid(next.id, 10_000, 10_000)
+            .await
+            .unwrap(),
+        Some(10_000)
+    );
+}
+
+/// C125(1), C126(6), C126(7): the row of remains a move left on its source
+/// for a space that lives on ends once the data there is gone, and the
+/// space keeps its container-side id: it is in use, not released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_living_space_keeps_its_container_uid_when_its_move_remains_are_removed() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    assert_eq!(
+        hub.store
+            .allocate_container_uid(space.id, 10_000, 10_000)
+            .await
+            .unwrap(),
+        Some(10_000)
+    );
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    let old = hub.active_version(space.id).await;
+    hub.fake.set_remove_space_error(Some(Error::new(
+        ErrorCode::InstanceLost,
+        "the helper of `a` does not answer",
+    )));
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    let done = ended(&hub, rebuild.id).await;
+    assert_eq!(done.spaces[0].state, RebuildSpaceState::Succeeded);
+    assert_eq!(hub.store.remains_of(space.id).await.unwrap().len(), 1);
+    hub.fake.set_remove_space_error(None);
+    hub.store.delete_version(old.id, hub.now()).await.unwrap();
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert_eq!(report.remains, 1, "{report:?}");
+    assert!(
+        !report.errors.iter().any(|e| e.contains("container-side")),
+        "{report:?}"
+    );
+    assert!(hub.store.remains_of(space.id).await.unwrap().is_empty());
+    // The id stays the space's, in use, and is given to nobody else.
+    let held = hub.store.container_uids().await.unwrap();
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(
+        (held[0].space, held[0].uid, held[0].releasing),
+        (space.id, 10_000, false)
+    );
+    assert_eq!(
+        hub.store.container_uid(space.id).await.unwrap(),
+        Some(10_000)
+    );
+    let next = hub.space("orders").await;
+    assert_eq!(
+        hub.store
+            .allocate_container_uid(next.id, 10_000, 10_000)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_moved(&hub, &b, space.id, Some(&["notes.txt"])).await;
+}
+
 /// C114(6): a protection still undecided on the source counts as present:
 /// a move to a backend that lacks it is `backend.weaker`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

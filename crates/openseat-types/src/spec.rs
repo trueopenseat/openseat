@@ -191,6 +191,12 @@ pub struct SpecHashInput<'a> {
     /// Variables the Hub provides that are the same for every instance of
     /// the space, such as `OPENSEAT_URL`.
     pub provided_env: &'a BTreeMap<String, String>,
+    /// The image id the instance runs in (stage 4.3, C125(4)), the same as
+    /// the spec's `image`. Left out of the hashed JSON when there is none,
+    /// so that the hash of a spec without an image is what it was before
+    /// images.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<&'a str>,
 }
 
 /// The spec hash: SHA-256, as lower-case hexadecimal, over the canonical
@@ -284,6 +290,7 @@ mod tests {
         provided: BTreeMap<String, String>,
         secrets_revision: u64,
         environment_key: String,
+        image: Option<String>,
     }
 
     type Change = Box<dyn Fn(&mut Parts)>;
@@ -302,6 +309,7 @@ mod tests {
                 provided: BTreeMap::new(),
                 secrets_revision: 0,
                 environment_key: "k1".into(),
+                image: None,
             }
         }
 
@@ -317,6 +325,7 @@ mod tests {
                 environment_key: &self.environment_key,
                 interpreter_path: "/usr/bin/python3.13",
                 provided_env: &self.provided,
+                image: self.image.as_deref(),
             })
         }
     }
@@ -334,6 +343,52 @@ mod tests {
         );
     }
 
+    /// Hashes of specs without an image, computed before the image became
+    /// part of the hash (C125(4)): an upgrade replaces no instance of a
+    /// kind without images.
+    #[test]
+    fn a_spec_without_an_image_hashes_as_before() {
+        let mut other = Parts::new();
+        other.command = Some(vec!["python".into(), "app.py".into()]);
+        other.env.insert("A".into(), "1".into());
+        other
+            .provided
+            .insert("OPENSEAT_URL".into(), "https://a.example".into());
+        other.secrets_revision = 7;
+        other.environment_key = "e".repeat(64);
+        for (parts, pinned) in [
+            (
+                Parts::new(),
+                "6fccdf7322f2a580c9ce947045ea21533657dbfc8e82a512578311c0176e6d1d",
+            ),
+            (
+                other,
+                "fd041c888ed0ccdd08b8a81816bcf9194daba38bd84f8be7e43b1fa674747f5a",
+            ),
+        ] {
+            assert_eq!(parts.hash(), pinned);
+        }
+    }
+
+    /// The image is part of the hash (C125(4)): an instance whose version
+    /// moves to another image is replaced, also when the environment key
+    /// did not change. Two images give two hashes, and an image differs
+    /// from none, also an empty id.
+    #[test]
+    fn the_image_is_part_of_the_hash() {
+        let none = Parts::new().hash();
+        let on = |image: &str| {
+            let mut parts = Parts::new();
+            parts.image = Some(image.to_owned());
+            parts.hash()
+        };
+        let a = on(&"aa".repeat(32));
+        assert_ne!(a, none);
+        assert_ne!(a, on(&"bb".repeat(32)));
+        assert_ne!(on(""), none);
+        assert_eq!(a, on(&"aa".repeat(32)));
+    }
+
     #[test]
     fn each_covered_part_changes_the_hash() {
         let base = Parts::new().hash();
@@ -346,6 +401,7 @@ mod tests {
             Box::new(|p| p.limits.memory = ByteSize::from_gib(4)),
             Box::new(|p| p.secrets_revision = 1),
             Box::new(|p| p.environment_key = "k2".into()),
+            Box::new(|p| p.image = Some("aa".repeat(32))),
             Box::new(|p| {
                 p.provided
                     .insert("OPENSEAT_URL".into(), "https://a.example".into());

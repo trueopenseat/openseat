@@ -17,6 +17,7 @@ use openseat_types::id::{
 };
 use openseat_types::params::ParamDecls;
 use openseat_types::plan::VersionPlan;
+pub use openseat_types::podman::StoredUid;
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
 use openseat_types::{ErrorCode, Fault};
@@ -113,12 +114,6 @@ pub struct Space {
     /// prepared for it. Not covered by `revision`: only
     /// [`crate::repo::BackendRepo`] writes it; `update_space` leaves it alone.
     pub backend: Option<String>,
-    /// The container-side id of the space on a `podman` backend (stage
-    /// 4.3, C76). `None` until the first allocation. Not covered by
-    /// `revision`: only [`crate::repo::SpaceRepo::allocate_container_uid`]
-    /// writes it; `insert_space` and `update_space` leave it alone, and
-    /// it is freed with the space.
-    pub container_uid: Option<u32>,
 }
 
 impl Space {
@@ -828,6 +823,9 @@ pub struct Environment {
     pub last_used_at: Millis,
     /// The backend it was built on (stage 4).
     pub backend: Option<String>,
+    /// The image id it was built in (stage 4.3, C81). Its row in `images`
+    /// is kept while this refers to it (C125(6)).
+    pub image_id: Option<String>,
 }
 
 /// One run of a job-kind space.
@@ -1339,15 +1337,49 @@ pub struct ProtectionCheck {
 }
 
 /// What the Hub found in one image id (stage 4.3, C81): the row of
-/// `images`. The first record of an id is kept: a later record of it
-/// changes only `checked_at`, `state` and `reason`.
+/// The state of an image as the store keeps it (C125(6)): what its
+/// self-test found. A state that is not known, which a client may read
+/// from a newer Hub, has no value here and so is never stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoredImageState {
+    Usable,
+    Unusable,
+}
+
+impl StoredImageState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            StoredImageState::Usable => "usable",
+            StoredImageState::Unusable => "unusable",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<StoredImageState> {
+        [StoredImageState::Usable, StoredImageState::Unusable]
+            .into_iter()
+            .find(|s| s.as_str() == text)
+    }
+}
+
+impl From<StoredImageState> for ImageState {
+    fn from(state: StoredImageState) -> ImageState {
+        match state {
+            StoredImageState::Usable => ImageState::Usable,
+            StoredImageState::Unusable => ImageState::Unusable,
+        }
+    }
+}
+
+/// `images`: one row per backend and image id (C125(6)). The first record
+/// of an id on a backend is kept: a later record of it changes only
+/// `checked_at`, `state` and `reason`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageRow {
+    /// The backend it was found on; with the id, the row's key.
+    pub backend: String,
     pub image_id: String,
     /// The configured name the id was first seen under.
     pub name: String,
-    /// The backend it was found on.
-    pub backend: String,
     pub first_seen_at: Millis,
     pub checked_at: Millis,
     /// The platform of its environments, from the image's self-test.
@@ -1359,7 +1391,7 @@ pub struct ImageRow {
     /// JSON: the tools as configured when the id was first seen.
     pub tools: String,
     pub r_platform: Option<String>,
-    pub state: ImageState,
+    pub state: StoredImageState,
     /// Why it is `unusable`.
     pub reason: Option<String>,
 }
@@ -1466,3 +1498,18 @@ impl Remain {
 /// The reason a running rebuild gives a space deleted before its turn
 /// came or while it was deployed.
 pub const REBUILD_SPACE_DELETED: &str = "the space was deleted";
+
+/// What `check` reads of the backends' records from a database it does
+/// not open as the Hub does (C125(5)): read-only, nothing migrated.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackendFacts {
+    /// Every space, with the backend recorded for it.
+    pub spaces: Vec<(SpaceId, Option<String>)>,
+    /// Each backend's recorded state.
+    pub states: Vec<(String, BackendState)>,
+    /// Every container-side id held, in use or being released, by id.
+    pub container_uids: Vec<StoredUid>,
+    /// Whether the database has the table of container-side ids: one an
+    /// older release left has none until the Hub migrates it.
+    pub has_container_uids: bool,
+}

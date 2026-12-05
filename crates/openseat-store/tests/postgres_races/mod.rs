@@ -564,11 +564,12 @@ async fn the_key_of_container_uids_gives_two_spaces_two_ids() {
             store.without_guard("allocate_container_uid");
         }
         let (a, b) = (store.clone(), store.clone());
-        // Held once the lowest free id is read, before it is written.
+        // Held once the lowest free id is read (after the space's row and
+        // its own id), before it is written.
         let (x, y, waited) = race(
             &store,
             "allocate_container_uid",
-            Point::AfterStatement(2),
+            Point::AfterStatement(3),
             async move { a.allocate_container_uid(one.id, 10_000, 10_009).await },
             async move { b.allocate_container_uid(two.id, 10_000, 10_009).await },
         )

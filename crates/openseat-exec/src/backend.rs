@@ -535,6 +535,10 @@ pub struct FoundImage {
 /// the environment's key, and the interpreters and tools recorded for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageUse {
+    /// The backend whose host has the image (C125(8)): an image is a
+    /// backend's own, and a plan on it for a space on another backend is
+    /// refused.
+    pub backend: String,
     pub id: String,
     pub platform: crate::env::Platform,
     pub interpreters: openseat_types::config::InterpretersConfig,

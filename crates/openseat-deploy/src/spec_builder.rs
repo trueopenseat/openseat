@@ -91,6 +91,9 @@ pub struct SpecInputs {
     /// The secrets, opened.
     pub secrets: Env,
     pub secrets_revision: u64,
+    /// The image id the version runs on (stage 4.3, `versions.image_id`).
+    /// The spec and its hash take it from here alike (C125(4)).
+    pub image: Option<String>,
 }
 
 /// The variables an environment kind needs to work. The first map is part
@@ -207,6 +210,7 @@ struct Template {
     r: Option<String>,
     limits: Limits,
     network: openseat_types::settings::Network,
+    image: Option<String>,
 }
 
 impl SpecTemplate for Template {
@@ -255,7 +259,7 @@ impl SpecTemplate for Template {
                 started_at: 0,
                 user_id: None,
             },
-            image: None,
+            image: self.image.clone(),
         })
     }
 }
@@ -297,6 +301,7 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         environment_key: &inputs.environment_key,
         interpreter_path: &interpreter_text,
         provided_env: &hashed_env,
+        image: inputs.image.as_deref(),
     });
 
     let r = match inputs.plan.environment {
@@ -328,6 +333,7 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         r,
         limits,
         network: effective.network,
+        image: inputs.image,
     };
     Ok(WantedSpec {
         space_name: inputs.space_name,
@@ -683,6 +689,7 @@ mod tests {
             space_data_path: "/data/spaces/s/data".into(),
             secrets: Env::new(),
             secrets_revision: 0,
+            image: None,
         }
     }
 
@@ -858,6 +865,21 @@ mod tests {
         for other in &changed {
             assert_ne!(&unchanged, other);
         }
+    }
+
+    /// The version's image is the spec's and is in its hash, from the one
+    /// input (C125(4)); without one the spec has none.
+    #[test]
+    fn the_version_s_image_is_the_spec_s_and_in_its_hash() {
+        let without = build(inputs(fastapi_plan()), &config(), &layout()).unwrap();
+        let made = without.template.instance_spec(&InstanceId::new()).unwrap();
+        assert_eq!(made.image, None);
+        let mut on = inputs(fastapi_plan());
+        on.image = Some("aa".repeat(32));
+        let with = build(on, &config(), &layout()).unwrap();
+        assert_ne!(with.spec_hash, without.spec_hash);
+        let made = with.template.instance_spec(&InstanceId::new()).unwrap();
+        assert_eq!(made.image, Some("aa".repeat(32)));
     }
 
     #[test]

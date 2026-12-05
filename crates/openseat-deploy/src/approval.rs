@@ -730,7 +730,6 @@ mod tests {
             secrets_revision: 1,
             node_id: "n".into(),
             backend: None,
-            container_uid: None,
         }
     }
 

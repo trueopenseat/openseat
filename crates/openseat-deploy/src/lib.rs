@@ -531,6 +531,7 @@ impl<S: Store + 'static> Deployer<S> {
             space_data_path: inner.layout.space_data(space.id),
             secrets,
             secrets_revision: u64::try_from(secrets_revision).unwrap_or(0),
+            image: version.image_id.clone(),
         };
         spec_builder::build(inputs, &inner.config, &inner.layout)
     }

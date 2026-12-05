@@ -409,6 +409,7 @@ mod tests {
 
         assert!(backend.images().await.unwrap().is_empty());
         let image = ImageUse {
+            backend: "default".into(),
             id: "ab".repeat(32),
             platform: openseat_exec::env::Platform {
                 os: "ubuntu".into(),

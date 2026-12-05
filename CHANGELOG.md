@@ -5085,6 +5085,62 @@ Builds in place, as decision C121(7) says.
   them as unknown now use a name no stage has. The counts of error codes
   (136), routes (91), tables (49) and migrations (18) follow the piece.
 
+### Stage 4, piece 4.3-D: changed after its review
+
+- A container-side id outlives its space's row (C125(1)). Ids have a
+  table of their own, `container_uids` (id, space, state); migration 18 is
+  changed in place on both databases and `spaces.container_uid` is gone.
+  Deleting a space moves its id to "being released" in the same
+  transaction; such an id is given to nobody, and `container_uid` still
+  answers it, until `SpaceRepo::release_container_uid`. It is released
+  where a row of remains for the deleted space's data ends because the
+  data is gone, once no such row of the space is left on any backend
+  (C126(7)); a release that fails keeps the row, and the housekeeping
+  tries both again. A space that lives keeps its id when the data a move
+  left is removed. The housekeeping also releases the id of a deleted
+  space with no row of remains for its data left, such as one whose last
+  row ended because its backend is no longer configured.
+  `SpaceRepo::container_uids` lists every id held. `Records` carries both
+  (`release_container_uid`, `container_uids`), over the store and in
+  memory.
+- An id is returned only inside the range asked for; a space's own id
+  outside it is refused naming the space (`backend.runtime_refused`).
+  `openseat_types::podman::check_stored_uids` is the check the kind makes
+  at start. The ranges may not hold 0 to 999 or 65,534 (C125(2)).
+- One set of rules for a `podman` entry (C125(3)): the configuration and
+  the printed set-up call the same functions of `openseat_types::podman`
+  (`check_settings`, `check_apart_as_written`). A runtime user that is
+  root, `openseat` or `nobody`, a rootful socket, a path with `..` and a
+  Hub directory inside the kind's are refused when the file is read. An
+  image reference must have one of the documented forms and carries no
+  credentials. `containers setup --print` and `containers recover
+  --print` take `--backend <name>`, and ask for it with two `podman`
+  entries.
+- The image is part of the spec hash when a spec has one; a spec without
+  one hashes as before, pinned by a test (C125(4)). An environment built
+  in an image is planned with `EnvBuilder::plan_in_image`, which writes
+  the one id into the key and the spec, and its row records `image_id`.
+  `ImageUse` names its backend, and `Backends::plan_on_image` refuses an
+  image of another backend (`backend.mismatch`).
+- `openseat-hub check` reads the backends' records from the data
+  directory's SQLite database, read-only, and holds the stored ids against
+  the ranges; without a database it says they were not checked.
+  `MemoryRecords` answers as the store does (C125(5)).
+- Image rows are keyed by backend and image id, their state is
+  `StoredImageState` (usable or unusable: an unknown state cannot be
+  stored), they go with their backend's entry, and
+  `ImageRepo::forget_images` removes those nothing refers to once the
+  image is gone from the host. `versions.image_id` and
+  `environments.image_id` are indexed (C125(6)).
+- At most 16 `[[images]]`; every container the kind makes counts in the
+  cap, and the checks of images at start run one at a time (C125(7)).
+- `GET /api/v1/admin/images` answers `501` with the new code
+  `request.not_built`, after the authorisation check; a space's
+  `container_uid` is shown to administrators only; the text of
+  `backend.uids_exhausted` says what to change; the CLI's client has the
+  route's call (C125(8)).
+- Counts: error codes 137, routes 91, tables 51, migrations 19.
+
 ### After the review of the run-state fixes
 
 - The `systemd` backend: a run whose unit failed before it wrote its

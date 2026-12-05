@@ -11,7 +11,9 @@ use openseat_exec::fake::{Behaviour, Call};
 use openseat_exec::set::BackendState;
 use openseat_store::model::EnvironmentState;
 use openseat_store::model::{Deployment, DeploymentState, Space};
-use openseat_store::repo::{BackendRepo, DeploymentRepo, EnvironmentRepo, GroupRepo, SpaceRepo};
+use openseat_store::repo::{
+    BackendRepo, DeploymentRepo, EnvironmentRepo, GroupRepo, RemainsRepo, SpaceRepo,
+};
 use openseat_types::api::Phase;
 use openseat_types::error::ErrorCode;
 use openseat_types::id::SpaceId;
@@ -68,6 +70,45 @@ async fn a_failed_first_deployment_leaves_the_space_on_the_backend_that_prepared
             .any(|c| matches!(c, Call::RemoveSpace { space: s } if *s == space.id)),
         "{:?}",
         hub.fake.calls()
+    );
+}
+
+/// A deleted space's container-side id is held while the row of remains
+/// for its data on its backend is left, and released where that row ends
+/// because the data is gone (C125(1), C126(7)): a space made afterwards
+/// gets it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_space_s_container_uid_is_released_once_its_data_is_removed() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    hub.store
+        .record_space_backend(space.id, DEFAULT)
+        .await
+        .unwrap();
+    assert_eq!(
+        hub.store
+            .allocate_container_uid(space.id, 10_000, 10_001)
+            .await
+            .unwrap(),
+        Some(10_000)
+    );
+    let said = hub.deployer.delete_space(space.id, None).await.unwrap();
+    assert_eq!(said.waiting, 0, "{said:?}");
+    assert!(
+        hub.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::RemoveSpace { space: s } if *s == space.id))
+    );
+    assert!(hub.store.remains_of(space.id).await.unwrap().is_empty());
+    assert_eq!(hub.store.container_uids().await.unwrap(), Vec::new());
+    let next = hub.space("orders").await;
+    assert_eq!(
+        hub.store
+            .allocate_container_uid(next.id, 10_000, 10_001)
+            .await
+            .unwrap(),
+        Some(10_000)
     );
 }
 

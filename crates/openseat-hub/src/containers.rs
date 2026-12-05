@@ -12,10 +12,10 @@
 
 use openseat_types::config::{BackendConfig, HubConfig, PodmanConfig};
 use openseat_types::podman::{
-    CONF_CANARY_KEY, CONF_CANARY_VALUE, CONTAINERS_CONF, DATA_ROOT, DEFAULT_SOCKET, DENIED_RANGES,
-    DNS_ADDRESS, HUB_GROUP, HUB_USER, MOUNTS_FILE, Party, RUN_ROOT, RUN_ROOT_INODES,
-    RUN_ROOT_SIZE_MIB, RUN_ROOT_UNIT, RUN_ROOT_USER_INODES, RUN_ROOT_USER_MIB, RUNTIME_GROUP,
-    RUNTIME_HOME, SETUP_FILE, SETUP_VERSION, SUBID_COUNT, SUBID_FLOOR, TMPFILES_FILE, TREE_MODES,
+    CONF_CANARY_KEY, CONF_CANARY_VALUE, CONTAINERS_CONF, DATA_ROOT, DENIED_RANGES, DNS_ADDRESS,
+    HUB_GROUP, HUB_USER, MOUNTS_FILE, Party, RUN_ROOT, RUN_ROOT_INODES, RUN_ROOT_SIZE_MIB,
+    RUN_ROOT_UNIT, RUN_ROOT_USER_INODES, RUN_ROOT_USER_MIB, RUNTIME_GROUP, RUNTIME_HOME,
+    SETUP_FILE, SETUP_VERSION, SUBID_COUNT, SUBID_FLOOR, TMPFILES_FILE, TREE_MODES,
     check_run_root_mount,
 };
 use std::collections::BTreeSet;
@@ -42,31 +42,9 @@ impl Default for Settings {
     }
 }
 
-/// The paths of the package and of the helper, and the system's own,
-/// that the socket's directory may neither be nor hold nor be inside.
-const NOT_FOR_THE_SOCKET: &[&str] = &[
-    "/etc",
-    "/usr",
-    "/proc",
-    "/sys",
-    "/dev",
-    "/var/lib/openseat",
-    "/run/openseat",
-    "/run/openseat-helper",
-    "/run/openseat-pam",
-    "/run/openseat-netns",
-    "/run/userdb",
-    "/run/user",
-    "/run/systemd",
-    DATA_ROOT,
-    RUN_ROOT,
-    RUNTIME_HOME,
-];
-
-/// The first name of the socket's directory (C115(3)): the set-up gives
-/// that directory to the runtime user, and the undo removes it, so it may
-/// only be one of the Hub's own names.
-pub const SOCKET_DIR_PREFIX: &str = "openseat-";
+/// The first name of the socket's directory (C115(3)), as the
+/// configuration's rules have it.
+pub use openseat_types::podman::SOCKET_DIR_PREFIX;
 
 impl Settings {
     /// The settings of a `podman` entry's `[backends.podman]` table.
@@ -88,109 +66,55 @@ impl Settings {
             .map_or_else(Self::default, |podman| Self::from_config(&podman))
     }
 
-    /// Refuses a value that a script cannot hold safely: a user name that
-    /// is not a plain system name or is root's or the Hub's, a socket that
-    /// is not a plain path in a directory of its own under `/run`, a
-    /// version with anything but version characters.
+    /// The settings of the configuration's `podman` entry named
+    /// `backend`, or of its only one when no name is given; the defaults
+    /// when it has none. With two `podman` entries and no name, it asks
+    /// which (C125(3)): the set-up of one is not the other's.
+    pub fn of_entry(config: &HubConfig, backend: Option<&str>) -> Result<Self, String> {
+        let entries: Vec<(&str, PodmanConfig)> = config
+            .backends
+            .iter()
+            .filter_map(|entry| Some((entry.name.as_str(), entry.podman_settings()?)))
+            .collect();
+        match backend {
+            Some(name) => entries
+                .into_iter()
+                .find(|(entry, _)| *entry == name)
+                .map(|(_, podman)| Self::from_config(&podman))
+                .ok_or_else(|| {
+                    format!(
+                        "the configuration has no `podman` entry named `{name}` in [[backends]]"
+                    )
+                }),
+            None if entries.len() > 1 => Err(format!(
+                "the configuration has {} `podman` entries ({}); say which one to set up with \
+                 `--backend <name>`",
+                entries.len(),
+                entries
+                    .iter()
+                    .map(|(name, _)| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            None => Ok(Self::of_hub(config)),
+        }
+    }
+
+    /// Refuses a value that a script cannot hold safely: the rules of
+    /// [`openseat_types::podman::check_settings`], which the configuration
+    /// applies too when the file is read (C125(3)).
     pub fn check(&self) -> Result<(), String> {
-        check_user_name(&self.runtime_user)?;
-        let socket = plain_path(&self.socket, "the runtime's socket")?;
-        let dir = self.socket_dir();
-        let parts: Vec<_> = dir.components().collect();
-        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        if parts.len() != 3
-            || !dir.starts_with("/run")
-            || !name.starts_with(SOCKET_DIR_PREFIX)
-            || name.len() == SOCKET_DIR_PREFIX.len()
-        {
-            return Err(format!(
-                "the runtime's socket {socket} is not in a directory of its own directly \
-                 under /run whose name starts with `{SOCKET_DIR_PREFIX}`, such as \
-                 {DEFAULT_SOCKET}: the set-up gives that directory to the runtime user, and \
-                 the undo removes it"
-            ));
-        }
-        for other in NOT_FOR_THE_SOCKET {
-            let other = Path::new(other);
-            if dir.starts_with(other) || other.starts_with(dir) {
-                return Err(format!(
-                    "the runtime's socket {socket} is in {}, which is or holds {}; give it a \
-                     directory of its own, such as {DEFAULT_SOCKET}",
-                    dir.display(),
-                    other.display()
-                ));
-            }
-        }
-        if let Some(version) = &self.accept_version {
-            let fine = !version.is_empty()
-                && version.len() <= 40
-                && version.starts_with(|c: char| c.is_ascii_digit())
-                && version
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || ".+~-".contains(c));
-            if !fine {
-                return Err(format!(
-                    "accept_version {version:?} is not a version as Podman writes it"
-                ));
-            }
-        }
-        Ok(())
+        openseat_types::podman::check_settings(
+            &self.socket,
+            &self.runtime_user,
+            self.accept_version.as_deref(),
+        )
     }
 
     /// The socket's directory.
     pub fn socket_dir(&self) -> &Path {
-        self.socket.parent().unwrap_or(Path::new("/"))
+        openseat_types::podman::socket_dir(&self.socket)
     }
-}
-
-/// A user name the set-up may create: a lower-case system name, not
-/// root's and not the Hub's.
-fn check_user_name(name: &str) -> Result<(), String> {
-    let mut chars = name.chars();
-    let first_ok = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase() || c == '_');
-    let rest_ok = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c));
-    if !first_ok || !rest_ok || name.len() > 32 {
-        return Err(format!(
-            "the runtime user {name:?} is not a plain user name: a lower-case letter or `_`, \
-             then letters, digits, `_` and `-`, at most 32 characters"
-        ));
-    }
-    if name == "root" || name == HUB_USER || name == "nobody" {
-        return Err(format!(
-            "the runtime user may not be `{name}`: it must be a user of its own (C70)"
-        ));
-    }
-    Ok(())
-}
-
-/// The path as text, when it is absolute and made of plain names only.
-fn plain_path<'a>(path: &'a Path, what: &str) -> Result<&'a str, String> {
-    let refused = || {
-        format!(
-            "{what} {} is not a plain absolute path: only letters, digits, `.`, `_` and `-` \
-             in each name, no `.` or `..`, no empty name",
-            path.display()
-        )
-    };
-    let text = path.to_str().ok_or_else(refused)?;
-    let Some(rest) = text.strip_prefix('/') else {
-        return Err(refused());
-    };
-    if text.len() > 200
-        || rest.split('/').any(|name| {
-            name.is_empty()
-                || name == "."
-                || name == ".."
-                || !name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-        })
-    {
-        return Err(refused());
-    }
-    Ok(text)
 }
 
 /// A value in single quotes, for the shell. Every value the scripts take
@@ -1753,7 +1677,7 @@ main "$@"
 /// descriptor of root's terminal, or writes escape sequences to it. The
 /// unit reaches no address and ends after [`RUNTIME_MAX_SEC`] (F5).
 pub fn recover_script(runtime_user: &str, uid: u32) -> Result<String, String> {
-    check_user_name(runtime_user)?;
+    openseat_types::podman::check_runtime_user(runtime_user)?;
     if uid == 0 {
         return Err(format!(
             "{runtime_user} has the user id 0; it cannot be the runtime user"
@@ -1892,13 +1816,10 @@ pub fn check_apart(s: &Settings, config: &HubConfig) -> Result<(), String> {
         config.server.keys_dir.as_path(),
         Path::new(openseat_types::paths::DEFAULT_RUN_DIR),
     ];
-    let kind = [
-        Path::new(DATA_ROOT),
-        Path::new(RUN_ROOT),
-        s.socket_dir(),
-        Path::new(RUNTIME_HOME),
-    ];
-    paths_apart(&hub, &kind)
+    // As written, by the configuration's own rule (C125(3)), then as the
+    // host resolves the paths.
+    openseat_types::podman::check_apart_as_written(&hub, &s.socket)?;
+    paths_apart(&hub, &openseat_types::podman::kind_dirs(&s.socket))
 }
 
 /// A path as the kernel resolves it: `..` refused, links followed as far
@@ -1937,12 +1858,7 @@ fn paths_apart(hub: &[&Path], kind: &[&Path]) -> Result<(), String> {
         for k in kind {
             let (rh, rk) = (resolved(h)?, resolved(k)?);
             if h.starts_with(k) || k.starts_with(h) || rh.starts_with(&rk) || rk.starts_with(&rh) {
-                return Err(format!(
-                    "the Hub's directory {} and the podman kind's {} are inside one another; \
-                     move the Hub's (server.data_dir, server.keys_dir) elsewhere",
-                    h.display(),
-                    k.display()
-                ));
+                return Err(openseat_types::podman::apart_refusal(h, k));
             }
         }
     }
@@ -1963,10 +1879,15 @@ fn read_config(path: &Path) -> Result<HubConfig, String> {
     toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// `openseat-hub containers setup --print [--undo | --network-rules]`.
-pub fn print_setup(config_path: &Path, script: Script) -> Result<String, String> {
+/// `openseat-hub containers setup --print [--undo | --network-rules]
+/// [--backend <name>]`.
+pub fn print_setup(
+    config_path: &Path,
+    script: Script,
+    backend: Option<&str>,
+) -> Result<String, String> {
     let config = read_config(config_path)?;
-    let settings = Settings::of_hub(&config);
+    let settings = Settings::of_entry(&config, backend)?;
     check_apart(&settings, &config)?;
     let [first, last] = config.isolation.uid_range;
     match script {
@@ -1978,9 +1899,9 @@ pub fn print_setup(config_path: &Path, script: Script) -> Result<String, String>
 
 /// `openseat-hub containers recover --print`: the runtime user from the
 /// configuration, its id from the user database.
-pub fn print_recover(config_path: &Path) -> Result<String, String> {
+pub fn print_recover(config_path: &Path, backend: Option<&str>) -> Result<String, String> {
     let config = read_config(config_path)?;
-    let settings = Settings::of_hub(&config);
+    let settings = Settings::of_entry(&config, backend)?;
     let passwd = std::fs::read_to_string("/etc/passwd")
         .map_err(|e| format!("cannot read /etc/passwd: {e}"))?;
     let uid = uid_in_passwd(&passwd, &settings.runtime_user).ok_or_else(|| {

@@ -578,6 +578,15 @@ impl Client {
             .parse()
     }
 
+    /// `GET /admin/images` (stage 4.3): the images each backend found, one
+    /// per configured image. A Hub of piece 4.3-D answers `501` with
+    /// `request.not_built` until the route's handler is built (4.3-I),
+    /// which also gives it its command.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn images(&self) -> Result<Vec<api::images::ImageInfo>> {
+        self.get(api::images::LIST.path)
+    }
+
     /// Reads every page of a list. `path` gets the `after` of the page
     /// before and returns the path with its query.
     pub fn list_all<T: DeserializeOwned>(
@@ -692,6 +701,43 @@ mod tests {
         // Other requests are not told so.
         let refused = ureq::Error::ConnectionFailed;
         assert!(!is_cut(&refused));
+    }
+
+    #[test]
+    fn the_image_list_is_read_from_its_route_with_the_token() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() == 1 {
+                head.push(byte[0]);
+            }
+            let body = "[]";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            String::from_utf8(head).unwrap()
+        });
+        let mut client = Client::offline(&format!("http://127.0.0.1:{port}"), "0");
+        client.token = Some("ost_test".into());
+        assert_eq!(client.images().unwrap(), Vec::new());
+        let head = server.join().unwrap();
+        assert!(
+            head.starts_with("GET /api/v1/admin/images HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("authorization: bearer ost_test"),
+            "{head}"
+        );
     }
 
     #[test]

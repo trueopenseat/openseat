@@ -378,6 +378,16 @@ The space, version, deployment, user, group or token does not exist, or you
 may not see it. Check the name. `openseat status --all` lists the spaces you
 may see.
 
+### `request.not_built`
+
+HTTP 501. Fault: hub.
+
+The route exists in this API but its handler belongs to a later part of
+the stage and is not built in this release (`GET /api/v1/admin/images`
+until the image list is built). Only an administrator gets this answer;
+anyone else gets `auth.forbidden` first. Nothing is wrong with the
+request or the Hub: upgrade when the route is needed.
+
 ### `conflict.revision`
 
 HTTP 409. Fault: caller.
@@ -1903,11 +1913,22 @@ should be.
 HTTP 409. Fault: operator.
 
 Every container-side id of the `podman` backend's `space_uids` range is
-held by a space, or every id of `build_uids` by a running build. Delete
-spaces that are no longer needed, or widen the range in
-`[backends.podman]` (at most 50,001 space ids and 1,000 build ids, and
-the two ranges must not overlap), run the set-up again and restart the
-Hub.
+held, or every id of `build_uids` by a running build.
+
+A space's id is held while the space exists and, after it is deleted,
+until everything owned by the id has been removed from the host (the id
+is then "being released"). Deleting spaces frees their ids only once
+their removal has finished; a removal that failed is in the Hub's log
+with the space's name.
+
+To make room, widen the range in `[backends.podman]` and restart the
+Hub: `space_uids` for spaces, `build_uids` for builds, or lower `[builds]
+concurrent`. A range lies within 1,000 to 65,535 without 65,534, holds at
+most 50,001 space ids or 1,000 build ids, and the two ranges must not
+overlap. The set-up need not be run again: it gives the runtime user
+65,536 subordinate ids, which hold every range the configuration
+accepts. Never narrow `space_uids` below an id a space holds: the Hub
+then refuses to start and names the space.
 
 ## Problems without a code
 

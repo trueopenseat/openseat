@@ -4,7 +4,7 @@
 //! by a function that writes down what it would make or remove.
 
 use super::*;
-use openseat_types::podman::DEFAULT_RUNTIME_USER;
+use openseat_types::podman::{DEFAULT_RUNTIME_USER, DEFAULT_SOCKET};
 use std::collections::BTreeSet;
 use std::process::Command;
 
@@ -789,16 +789,16 @@ fn the_scripts_need_only_the_keys_they_take() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hub.toml");
     std::fs::write(&path, "[isolation]\nuid_range = [70000, 70100]\n").unwrap();
-    let script = print_setup(&path, Script::Setup).unwrap();
+    let script = print_setup(&path, Script::Setup, None).unwrap();
     assert!(script.contains("HELPER_FIRST='70000'"));
     assert!(script.contains("HELPER_LAST='70100'"));
-    assert!(print_setup(&path, Script::Undo).is_ok());
+    assert!(print_setup(&path, Script::Undo, None).is_ok());
     std::fs::write(&path, "[isolation]\nuid_range = [70100, 70000]\n").unwrap();
-    assert!(print_setup(&path, Script::Setup).is_err());
+    assert!(print_setup(&path, Script::Setup, None).is_err());
     std::fs::write(&path, "unknown = 1\n").unwrap();
-    assert!(print_setup(&path, Script::Setup).is_err());
+    assert!(print_setup(&path, Script::Setup, None).is_err());
     std::fs::write(&path, "[server]\ndata_dir = \"/var/lib/openseat-podman\"\n").unwrap();
-    assert!(print_setup(&path, Script::Undo).is_err());
+    assert!(print_setup(&path, Script::Undo, None).is_err());
 }
 
 #[test]
@@ -822,12 +822,12 @@ fn the_scripts_take_the_podman_entry_of_the_configuration() {
          runtime_user = \"openseat-ctr\"\naccept_version = \"5.4.2\"\n",
     )
     .unwrap();
-    let script = print_setup(&path, Script::Setup).unwrap();
+    let script = print_setup(&path, Script::Setup, None).unwrap();
     assert!(script.contains("RUNTIME_USER='openseat-ctr'"), "{script}");
     assert!(script.contains("SOCKET='/run/openseat-ctr-api/api.sock'"));
     assert!(script.contains("SOCKET_DIR='/run/openseat-ctr-api'"));
     assert!(script.contains("ACCEPT_VERSION='5.4.2'"));
-    let undo = print_setup(&path, Script::Undo).unwrap();
+    let undo = print_setup(&path, Script::Undo, None).unwrap();
     assert!(undo.contains("RUNTIME_USER='openseat-ctr'"));
     // An entry of the kind without the table: the defaults.
     std::fs::write(
@@ -836,7 +836,7 @@ fn the_scripts_take_the_podman_entry_of_the_configuration() {
          [[backends]]\nname = \"containers\"\nkind = \"podman\"\ndefault = true\n",
     )
     .unwrap();
-    let script = print_setup(&path, Script::Setup).unwrap();
+    let script = print_setup(&path, Script::Setup, None).unwrap();
     assert!(script.contains(&format!(
         "RUNTIME_USER='{}'",
         openseat_types::podman::DEFAULT_RUNTIME_USER
@@ -848,7 +848,69 @@ fn the_scripts_take_the_podman_entry_of_the_configuration() {
          [backends.podman]\nsocket = \"/var/run.sock\"\n",
     )
     .unwrap();
-    assert!(print_setup(&path, Script::Undo).is_err());
+    assert!(print_setup(&path, Script::Undo, None).is_err());
+}
+
+/// With two `podman` entries the printed set-up asks which, and
+/// `--backend` names it (C125(3)).
+#[test]
+fn two_podman_entries_are_set_up_one_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.toml");
+    std::fs::write(
+        &path,
+        "[isolation]\nuid_range = [70000, 70100]\n\n\
+         [[backends]]\nname = \"one\"\nkind = \"podman\"\ndefault = true\n\
+         [backends.podman]\nsocket = \"/run/openseat-one/api.sock\"\nruntime_user = \"openseat-one\"\n\n\
+         [[backends]]\nname = \"two\"\nkind = \"podman\"\n\
+         [backends.podman]\nsocket = \"/run/openseat-two/api.sock\"\nruntime_user = \"openseat-two\"\n",
+    )
+    .unwrap();
+    for script in [Script::Setup, Script::Undo] {
+        let asked = print_setup(&path, script, None).unwrap_err();
+        assert!(asked.contains("--backend"), "{asked}");
+        assert!(
+            asked.contains("`one`") && asked.contains("`two`"),
+            "{asked}"
+        );
+    }
+    assert!(
+        print_recover(&path, None)
+            .unwrap_err()
+            .contains("--backend")
+    );
+    let two = print_setup(&path, Script::Undo, Some("two")).unwrap();
+    assert!(two.contains("RUNTIME_USER='openseat-two'"), "{two}");
+    let one = print_setup(&path, Script::Undo, Some("one")).unwrap();
+    assert!(one.contains("RUNTIME_USER='openseat-one'"), "{one}");
+    let none = print_setup(&path, Script::Undo, Some("three")).unwrap_err();
+    assert!(none.contains("`three`"), "{none}");
+}
+
+/// The set-up's rules are the configuration's (C125(3)): what one refuses
+/// the other refuses, by the same functions.
+#[test]
+fn the_set_up_refuses_what_the_configuration_refuses() {
+    for (socket, user) in [
+        ("/run/podman/podman.sock", "openseat-ctr"),
+        ("/run/openseat-ctr/../x.sock", "openseat-ctr"),
+        ("/run/openseat-ctr/api.sock", "root"),
+        ("/run/openseat-ctr/api.sock", "nobody"),
+        (
+            "/run/openseat-ctr/api.sock",
+            openseat_types::podman::HUB_USER,
+        ),
+    ] {
+        let settings = Settings {
+            socket: socket.into(),
+            runtime_user: user.into(),
+            accept_version: None,
+        };
+        let set_up = settings.check().unwrap_err();
+        let configured =
+            openseat_types::podman::check_settings(Path::new(socket), user, None).unwrap_err();
+        assert_eq!(set_up, configured);
+    }
 }
 
 /// Runs `commands` after the script's functions, sourced, and `prelude`

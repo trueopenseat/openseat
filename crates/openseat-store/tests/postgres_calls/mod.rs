@@ -23,7 +23,7 @@ use openseat_types::api::runs::RunState;
 use openseat_types::api::sources::FollowStop;
 use openseat_types::id::{
     BundleId, ConnectionId, ForeignBundleId, GrantId, InstanceId, IntegrationId, MailId, RebuildId,
-    RunId, VersionId,
+    RunId, SpaceId, VersionId,
 };
 
 /// Drops an answer the test does not look at.
@@ -564,10 +564,12 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                 .await
                 .unwrap(),
         ),
+        "release_container_uid" => store.release_container_uid(SpaceId::new()).await.unwrap(),
         "record_image" => store
-            .record_image(&fx::images::image(&hex(), "default"))
+            .record_image(&fx::images::image("containers", &hex(), "default"))
             .await
             .unwrap(),
+        "forget_images" => ignore(store.forget_images("containers", &[hex()]).await.unwrap()),
         "delete_space_leaving" => {
             store.record(false);
             let other = a_space(store, owner).await;
