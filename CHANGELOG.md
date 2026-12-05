@@ -4198,3 +4198,55 @@ to S8). `docs/platforms.md` ("The shim") says what holds where.
   and `uncovered_addresses`.
 - `research.yml` runs `tests/research/podman-step0b.sh` with all its
   sections, with a timeout of 120 minutes.
+
+### Stage 4, piece 4.3-C: changed after its third review
+
+Fixes of the review of 4.3-C's second fix round, and the fixtures of a
+new recording.
+
+- `podman::drift::differences` now compares every field of the create
+  body that an inspect answer of Podman 4.9 shows: the name, the image,
+  the entrypoint and the first process (no init), the command, the
+  environment (`PATH` and `LANG` the plan's; only `HOME` and `HOSTNAME`
+  added), the user, the working directory, both capability sets, the
+  security options (exactly `no-new-privileges`), the OCI runtime, the
+  read-only root, the umask, each namespace, the cgroups mode, the network
+  mode, name servers, search domains and extra hosts, published ports, the
+  health check, terminal and standard input, the log driver, the Hub's
+  labels, the stop signal and timeout, the restart policy and removal, and
+  the options of every bind (`nosuid`, `nodev`, `rprivate`) and of `/tmp`.
+  `drift::COMPARED` and `drift::NOT_COMPARED` name each field of the body
+  with what compares it, or why nothing can and what stands in. A test
+  walks every body `spec` makes and fails on a field in neither list, and
+  one answer per compared field that differs in just that field gives
+  exactly that difference.
+- `differences` takes a fourth argument, `&drift::ServiceLimits`: the
+  runtime service's own hard limits. The open-file and process limits must
+  equal them, soft and hard; equal soft and hard alone no longer pass. The
+  module says that the answer holds what Podman stored, not what the kernel
+  enforces, and what 4.3-F and the recorder read inside a running
+  container instead.
+- Values only `drift` reads are decoded leniently: one of another type is
+  a difference, and the inspect answer stays readable for liveness.
+- `create`: after an answer that is not libpod's (an undocumented status,
+  a body cut short or too long, a length that is not a number), the
+  container of the plan's name is deleted, as after an answer naming no
+  container. After a timeout, or a connection lost after the request was
+  sent, the call fails with `ApiError::LeftOver` without deleting (the
+  runtime may still be making it). After any error but `LeftOver` no
+  container of that name was made by the call; the module says so.
+- `check_image`: where a key is in both label maps, the value that is
+  longer as Go writes it counts.
+- The recorder keeps only pasta's known option words (others become
+  `<removed>`). It now prints, as yes or no, whether the limits, the OOM
+  score, the seccomp filter and the cgroup limits are applied inside a
+  running container, and whether an image's annotation is copied into a
+  container. It keeps the service's hard limits in
+  `observed.service_limits` of the two inspect fixtures.
+- Fixtures: all 18 answers are from one recording of Podman 4.9.3 with the
+  body of the second round (both creates answered 201 without warnings);
+  `RECORDED` lists all 18 again. The zero-differences test of `drift` runs
+  on the recorded `inspect` and `inspect-network`.
+- Changed tests: `statuses_are_mapped_as_libpod_documents_them` accepts
+  `LeftOver` for an undocumented status of create, where the fake server
+  answers the delete that follows the same way.
