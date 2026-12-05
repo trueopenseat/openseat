@@ -62,6 +62,19 @@ impl Run {
         }
     }
 
+    /// Writes the environment file again, as `new` did: after a file
+    /// system was mounted onto the runtime directory.
+    fn write_env(&self) {
+        let all = BTreeMap::from([
+            ("OUT".to_owned(), self.out.display().to_string()),
+            (
+                "ENVFILE".to_owned(),
+                self.run.join("env").display().to_string(),
+            ),
+        ]);
+        envfile::write(dir_fd(&self.run).as_fd(), "env", &all, 0o600).unwrap();
+    }
+
     fn command(&self, extra: &[&str], command: &[&str]) -> Command {
         let mut c = Command::new(&*SHIM);
         c.arg("exec")
@@ -1333,9 +1346,12 @@ fn probe_write_says_what_the_kernel_answered() {
     std::fs::create_dir(writable.join("sub")).unwrap();
     let link = dir.path().join("link");
     std::os::unix::fs::symlink(&writable, &link).unwrap();
+    // A link above the target: the image's `/srv` leading to another
+    // mount (S3 of the second review).
+    let through = link.join("sub");
     let output = Command::new(&*SHIM)
         .args(["probe", "write"])
-        .args([&writable, &link])
+        .args([&writable, &link, &through])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -1347,7 +1363,267 @@ fn probe_write_says_what_the_kernel_answered() {
         )),
         "{text}"
     );
-    // `O_DIRECTORY | O_NOFOLLOW` on a link: the kernel says ENOTDIR.
-    assert!(text.contains(r#""errno_name":"ENOTDIR""#), "{text}");
+    // A link, as the last component or above it, is refused as one.
+    for target in [&link, &through] {
+        assert!(
+            text.contains(&format!(
+                r#""target":"{}","ok":false,"errno":40,"errno_name":"ELOOP""#,
+                target.display()
+            )),
+            "{text}"
+        );
+    }
+    assert_eq!(text.matches(r#""refused":"link""#).count(), 2, "{text}");
     assert_eq!(std::fs::read_dir(&writable).unwrap().count(), 3, "{text}");
+    assert!(
+        std::fs::read_dir(writable.join("sub"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+
+    // `open` and `ids` the same.
+    std::fs::write(writable.join("file"), b"x").unwrap();
+    let opened = Command::new(&*SHIM)
+        .args(["probe", "open"])
+        .arg(writable.join("file"))
+        .arg(link.join("file"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&opened.stdout);
+    assert!(text.contains(r#""ok":true,"kind":"file""#), "{text}");
+    assert_eq!(text.matches(r#""refused":"link""#).count(), 1, "{text}");
+    let ids = Command::new(&*SHIM)
+        .args(["probe", "ids"])
+        .arg(&through)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&ids.stdout);
+    assert!(
+        text.contains(r#""dir_errno":40"#) && text.contains(r#""dir_refused":"link""#),
+        "{text}"
+    );
+}
+
+// ------------------------------------------- attacks of the second review
+
+/// What the command plants as the record: no deadline, status 0.
+const PLANTED: &str = "status=0\noom_kills=0\ndeadline=false\n";
+
+/// Whether the test may mount file systems: as root. Where not, the test
+/// is skipped by name, unless `OPENSEAT_TEST_AS_ROOT` is set, which makes
+/// it fail.
+fn can_mount(test: &str) -> bool {
+    let root = rustix::process::geteuid().is_root();
+    if !root {
+        assert!(
+            std::env::var_os("OPENSEAT_TEST_AS_ROOT").is_none(),
+            "{test} needs root and OPENSEAT_TEST_AS_ROOT is set"
+        );
+        eprintln!("skipped: {test} needs root to mount a small file system");
+    }
+    root
+}
+
+/// A small `tmpfs` mounted for a test, undone when dropped.
+struct Tmpfs(PathBuf);
+
+impl Tmpfs {
+    fn mount(on: &Path, options: &str) -> Tmpfs {
+        let status = Command::new("mount")
+            .args(["-t", "tmpfs", "-o", options, "tmpfs"])
+            .arg(on)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mount tmpfs on {on:?}");
+        Tmpfs(on.to_path_buf())
+    }
+}
+
+impl Drop for Tmpfs {
+    fn drop(&mut self) {
+        let _ = Command::new("umount").arg("-l").arg(&self.0).status();
+    }
+}
+
+/// The names in `dir` that start with `.exit.`: reserved records.
+fn reserved(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with(".exit."))
+        .collect()
+}
+
+/// Fills the file system of the runtime directory: every block, or every
+/// inode.
+const FILL_BLOCKS: &str = r#"dd if=/dev/zero of="$RUNDIR/fill" bs=4096 2>/dev/null"#;
+const FILL_INODES: &str = r#"i=0; while true > "$RUNDIR/f$i"; do i=$((i+1)); done 2>/dev/null"#;
+
+/// C115, S1 of the second review: the command plants `exit`, then fills
+/// the file system, so that no new record could be written. The record
+/// was reserved before the command started, and is the shim's.
+#[test]
+fn a_planted_record_does_not_stand_when_the_command_fills_the_file_system() {
+    let test = "a_planted_record_does_not_stand_when_the_command_fills_the_file_system";
+    if !can_mount(test) {
+        return;
+    }
+    for (options, fill) in [
+        ("size=128k,nr_inodes=1000", FILL_BLOCKS),
+        ("size=4m,nr_inodes=16", FILL_INODES),
+    ] {
+        let b = Run::new(&[]);
+        let _mounted = Tmpfs::mount(&b.run, options);
+        b.write_env();
+        let script = format!(
+            r#"RUNDIR=$(dirname "$ENVFILE"); printf '{PLANTED}' > "$RUNDIR/exit"; {fill}; exit 7"#
+        );
+        let output = b.sh(&script);
+        assert_eq!(output.status.code(), Some(7), "{options}: {}", b.log());
+        let record = b.record();
+        assert_eq!(
+            record.status,
+            Some(7),
+            "{options}: the planted record stood"
+        );
+        assert!(reserved(&b.run).is_empty(), "{options}");
+    }
+}
+
+/// The file system is full before the shim starts, so that it cannot
+/// reserve the record; the command takes what the environment file left
+/// free again. There is no record, and the planted one is gone.
+#[test]
+fn a_planted_record_is_removed_when_no_record_can_be_reserved() {
+    let test = "a_planted_record_is_removed_when_no_record_can_be_reserved";
+    if !can_mount(test) {
+        return;
+    }
+    let b = Run::new(&[]);
+    let _mounted = Tmpfs::mount(&b.run, "size=64k,nr_inodes=1000");
+    b.write_env();
+    std::fs::write(b.run.join("exit"), PLANTED).unwrap();
+    let full = Command::new("/bin/sh")
+        .args([
+            "-c",
+            &format!(
+                "RUNDIR={}; {FILL_BLOCKS}; {FILL_INODES}; true",
+                b.run.display()
+            ),
+        ])
+        .status()
+        .unwrap();
+    assert!(full.success());
+    let output = b.sh(&format!(
+        r#"RUNDIR=$(dirname "$ENVFILE"); {FILL_BLOCKS}; {FILL_INODES}; exit 7"#
+    ));
+    assert_eq!(output.status.code(), Some(7), "{}", b.log());
+    assert!(
+        std::fs::symlink_metadata(b.run.join("exit")).is_err(),
+        "the planted record stood: {}",
+        b.log()
+    );
+    assert!(b.log().contains("could not be reserved"), "{}", b.log());
+    assert!(reserved(&b.run).is_empty());
+}
+
+/// The command finds the shim's reserved file and puts its own in its
+/// place under the same name, or gives it a second name, or writes into
+/// it. In the first two cases there is no record; in the last the shim's
+/// record is written over what the command wrote.
+#[test]
+fn the_command_cannot_make_the_reserved_record_its_own() {
+    let test = "the_command_cannot_make_the_reserved_record_its_own";
+    let cases = [
+        (r#"rm -f "$f"; printf '{PLANTED}' > "$f""#, false),
+        (r#"ln "$f" "$RUNDIR/held""#, false),
+        (r#"printf '{PLANTED}{PLANTED}{PLANTED}' > "$f""#, true),
+    ];
+    let run = |namespace: bool| {
+        for (attack, kept) in cases {
+            let b = Run::new(&[]);
+            let attack = attack.replace("{PLANTED}", PLANTED);
+            let script = format!(
+                r#"RUNDIR=$(dirname "$ENVFILE"); found=0
+for f in "$RUNDIR"/.exit.*; do [ -f "$f" ] || continue; found=1; {attack}; done
+printf '{PLANTED}' > "$RUNDIR/exit"; [ $found = 1 ] && exit 7; exit 9"#
+            );
+            let shim = b.command(&[], &["/bin/sh", "-c", &script]);
+            let command = if namespace {
+                in_pid_namespace(&shim)
+            } else {
+                shim
+            };
+            let status = status_within(command, Duration::from_secs(20));
+            assert_eq!(status.code(), Some(7), "{attack}: {}", b.log());
+            if kept {
+                assert_eq!(b.record().status, Some(7), "{attack}: {}", b.log());
+            } else {
+                assert!(
+                    std::fs::symlink_metadata(b.run.join("exit")).is_err(),
+                    "{attack}: a record stood: {}",
+                    b.log()
+                );
+                assert!(b.log().contains("cannot be written"), "{}", b.log());
+            }
+            assert!(reserved(&b.run).is_empty(), "{attack}");
+        }
+    };
+    run(false);
+    if pid_namespace(test) {
+        run(true);
+    }
+}
+
+/// S4 of the second review: a pipe at `os-release` (an image layer can
+/// hold one) does not hold `selftest`; a pipe is not a regular file and
+/// is not read. Made in a mount namespace of its own, as root.
+#[test]
+fn selftest_does_not_wait_on_a_pipe_at_os_release() {
+    let test = "selftest_does_not_wait_on_a_pipe_at_os_release";
+    if !can_mount(test) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("fifo");
+    let out = dir.path().join("out");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo,
+        FileType::Fifo,
+        Mode::from_bits_truncate(0o644),
+        0,
+    )
+    .unwrap();
+    // Onto both names; where `/etc/os-release` is a link, the first mount
+    // lands on what it leads to.
+    let script = format!(
+        "for f in /etc/os-release /usr/lib/os-release; do \
+         if [ -e $f ]; then mount --bind {fifo} $f || exit 90; fi; done; \
+         [ -p /usr/lib/os-release ] || [ -p /etc/os-release ] || exit 91; \
+         exec {shim} selftest > {out}",
+        fifo = fifo.display(),
+        shim = *SHIM,
+        out = out.display()
+    );
+    let mut command = Command::new("unshare");
+    command.args([
+        "--mount",
+        "--propagation",
+        "private",
+        "/bin/sh",
+        "-c",
+        &script,
+    ]);
+    let started = Instant::now();
+    let status = status_within(command, Duration::from_secs(20));
+    assert!(status.success(), "{status:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(text.starts_with(r#"{"os_release":{}"#), "{text}");
 }

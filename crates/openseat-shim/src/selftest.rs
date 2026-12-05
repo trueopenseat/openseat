@@ -5,7 +5,8 @@
 //! ```
 //!
 //! Prints one JSON object on standard output: the image's `os-release`
-//! (`/etc/os-release`, else `/usr/lib/os-release`), the architecture, and
+//! (`/etc/os-release`, else `/usr/lib/os-release`; each only as a regular
+//! file, not through a link, and within 10 s), the architecture, and
 //! for each interpreter and tool what `<path> --version` printed (the
 //! first 4 KiB of its output and error, given 10 s) and how it ended.
 //! Ends with 0 when it could look; a path that does not run is a result.
@@ -23,12 +24,13 @@ use crate::json;
 use crate::signals::{self, Group};
 use crate::sweep;
 use nix::sys::signal::Signal;
+use rustix::fs::{FileType, Mode, OFlags};
 use rustix::process::{WaitId, WaitIdOptions};
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::Stdio;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 /// How long a `--version` may take.
@@ -38,16 +40,45 @@ const VERSION_BYTES: u64 = 4096;
 /// The most keys of `os-release` printed.
 const MAX_KEYS: usize = 64;
 
+/// Reads a file of the image only if it is a regular file: opened with
+/// `O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_NOCTTY`, so that a pipe or a
+/// device does not block and a link is not followed, then checked with
+/// `fstat`. At most `max` bytes.
+fn read_regular(path: &str, max: u64) -> Option<String> {
+    let flags =
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(path, flags, Mode::empty()).ok()?;
+    let stat = rustix::fs::fstat(&fd).ok()?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::from(fd)
+        .take(max)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+/// The image's `os-release`: `/etc/os-release`, else
+/// `/usr/lib/os-release`, each only as a regular file and not through a
+/// link (where `/etc/os-release` is the usual link to
+/// `../usr/lib/os-release`, the second is read). Read within the same
+/// limit as a `--version`; past it, nothing.
 fn os_release() -> Vec<(String, String)> {
-    let text = ["/etc/os-release", "/usr/lib/os-release"]
-        .iter()
-        .find_map(|path| {
-            let mut text = String::new();
-            std::fs::File::open(path)
-                .and_then(|f| f.take(64 * 1024).read_to_string(&mut text))
-                .ok()
-                .map(|_| text)
+    let (send, receive) = mpsc::channel();
+    let reader = std::thread::Builder::new()
+        .name("os-release".to_owned())
+        .spawn(move || {
+            let text = ["/etc/os-release", "/usr/lib/os-release"]
+                .iter()
+                .find_map(|path| read_regular(path, 64 * 1024));
+            let _ = send.send(text);
         });
+    let text = match reader {
+        Ok(_) => receive.recv_timeout(VERSION_TIME).ok().flatten(),
+        Err(_) => None,
+    };
     let Some(text) = text else {
         return Vec::new();
     };

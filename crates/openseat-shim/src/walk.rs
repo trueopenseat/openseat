@@ -4,7 +4,7 @@
 //! The rules are the helper's (C77): a tree may hold directories, regular
 //! files and symbolic links, and nothing else. It is refused, naming the
 //! entry, when it holds a socket, a pipe or a device, a file with a
-//! set-user-id or set-group-id bit, a file with more than one hard link, a
+//! set-user-id or set-group-id bit, a file or link with more than one hard link, a
 //! mount point, a name with a control character (a newline among them),
 //! or more levels, entries or bytes than its [`Limits`] allow. A symbolic
 //! link is kept as a link: it is counted, never followed, and what it
@@ -272,6 +272,12 @@ impl Walk<'_> {
                 self.give(Kind::File, parent, &name, &stat, None)
             }
             FileType::Symlink => {
+                // A second name of a link (a hard link to it) may lie
+                // outside the tree; giving the link an owner would change
+                // that one too.
+                if stat.st_nlink != 1 {
+                    return Err(self.refuse("has more than one hard link"));
+                }
                 self.summary.links += 1;
                 self.give(Kind::Link, parent, &name, &stat, None)
             }
@@ -357,6 +363,9 @@ pub(crate) fn chown_link_at(
     let stat = rustix::fs::fstat(&link).map_err(|e| format!("cannot be looked at: {e}"))?;
     if file_type(&stat) != FileType::Symlink || seen.is_some_and(|seen| !same_file(seen, &stat)) {
         return Err("was swapped for something else while the tree was read".to_owned());
+    }
+    if stat.st_nlink != 1 {
+        return Err("has more than one hard link".to_owned());
     }
     rustix::fs::chownat(
         &link,

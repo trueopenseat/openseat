@@ -17,9 +17,13 @@
 //! attempt that is refused is a result, not a failure. Arguments it does
 //! not understand end it with 2. Each attempt says what the kernel
 //! answered, not what that means: `ok`, and on failure `errno` (the
-//! number) and `errno_name` (such as `EROFS`), beside the message. Nothing
-//! is followed: `open` uses `O_NOFOLLOW | O_NONBLOCK`, so a link or a pipe
-//! is a result. `write` makes its own file, `.openseat-probe-<32 hex
+//! number) and `errno_name` (such as `EROFS`), beside the message. No
+//! link is followed, in any component of a path: `open`, `write` and
+//! `ids` resolve their paths with `openat2(RESOLVE_NO_SYMLINKS)` (one
+//! component at a time with `O_NOFOLLOW` on a kernel without `openat2`),
+//! and a link anywhere is refused with `ELOOP` and `"refused":"link"`
+//! (`"dir_refused":"link"` for `ids`). `open` also uses `O_NONBLOCK`, so a
+//! pipe is a result. `write` makes its own file, `.openseat-probe-<32 hex
 //! digits>`, with `O_CREAT | O_EXCL | O_NOFOLLOW` in a directory opened
 //! with `O_DIRECTORY | O_NOFOLLOW`, and removes it through that directory:
 //! nothing the image put at a name can stand in for the answer, and only
@@ -30,10 +34,11 @@
 //! `docs/platforms.md` ("The shim").
 
 use crate::json;
-use rustix::fs::{FileType, Mode, OFlags};
+use rustix::fs::{FileType, Mode, OFlags, ResolveFlags};
+use rustix::io::Errno;
 use std::ffi::OsString;
 use std::io::Read;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -50,9 +55,14 @@ const MAX_FORK: usize = 4096;
 fn error_fields(e: &std::io::Error) -> String {
     match e.raw_os_error() {
         Some(n) => format!(
-            ",\"errno\":{n},\"errno_name\":{},\"error\":{}",
+            ",\"errno\":{n},\"errno_name\":{},\"error\":{}{}",
             json::string(&format!("{:?}", nix::errno::Errno::from_raw(n))),
-            json::string(&e.to_string())
+            json::string(&e.to_string()),
+            if n == Errno::LOOP.raw_os_error() {
+                ",\"refused\":\"link\""
+            } else {
+                ""
+            }
         ),
         None => format!(",\"errno\":null,\"error\":{}", json::string(&e.to_string())),
     }
@@ -152,12 +162,8 @@ pub fn run(args: &[OsString]) -> u8 {
 fn ids(dir: &str) -> u8 {
     let uid = rustix::process::getuid().as_raw();
     let gid = rustix::process::getgid().as_raw();
-    let owner = rustix::fs::open(
-        dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .and_then(|fd| rustix::fs::fstat(fd.as_fd()));
+    let owner = open_without_links(dir, OFlags::RDONLY | OFlags::DIRECTORY)
+        .and_then(|fd| Ok(rustix::fs::fstat(fd.as_fd())?));
     let dir_part = match owner {
         Ok(stat) => format!(
             ",\"dir_uid\":{},\"dir_gid\":{},\"dir_mode\":{}",
@@ -166,9 +172,15 @@ fn ids(dir: &str) -> u8 {
             json::string(&format!("{:04o}", stat.st_mode & 0o7777))
         ),
         Err(e) => format!(
-            ",\"dir_errno\":{},\"dir_error\":{}",
-            e.raw_os_error(),
-            json::string(&e.to_string())
+            ",\"dir_errno\":{},\"dir_error\":{}{}",
+            e.raw_os_error()
+                .map_or("null".to_owned(), |n| n.to_string()),
+            json::string(&e.to_string()),
+            if e.raw_os_error() == Some(Errno::LOOP.raw_os_error()) {
+                ",\"dir_refused\":\"link\""
+            } else {
+                ""
+            }
         ),
     };
     print(
@@ -180,10 +192,65 @@ fn ids(dir: &str) -> u8 {
     )
 }
 
+/// Opens `path` with `flags` without following a link in any of its
+/// components: `openat2` with `RESOLVE_NO_SYMLINKS` (which also refuses
+/// the magic links of `/proc`). A link anywhere in the path is `ELOOP`.
+/// On a kernel without `openat2` (before Linux 5.6), the same is done one
+/// component at a time ([`open_component_wise`]).
+fn open_without_links(path: &str, flags: OFlags) -> std::io::Result<OwnedFd> {
+    // `RESOLVE_NO_SYMLINKS` covers the last component too; `O_NOFOLLOW`
+    // there would make a link a directory is asked for `ENOTDIR`.
+    match rustix::fs::openat2(
+        rustix::fs::CWD,
+        path,
+        flags | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    ) {
+        Err(Errno::NOSYS) => open_component_wise(path, flags | OFlags::NOFOLLOW | OFlags::CLOEXEC),
+        opened => Ok(opened?),
+    }
+}
+
+/// [`open_without_links`] without `openat2`: every directory of the path
+/// is opened from the one before with `O_PATH | O_NOFOLLOW` and must be a
+/// directory, not a link; the last component is looked at the same way
+/// and then opened with `flags` relative to its directory, and must be
+/// the same file.
+fn open_component_wise(path: &str, flags: OFlags) -> std::io::Result<OwnedFd> {
+    let look = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let start = if path.starts_with('/') { "/" } else { "." };
+    let mut dir = rustix::fs::open(start, look | OFlags::DIRECTORY, Mode::empty())?;
+    let parts: Vec<&str> = path
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    let Some((last, dirs)) = parts.split_last() else {
+        return Ok(rustix::fs::openat(&dir, ".", flags, Mode::empty())?);
+    };
+    for part in dirs {
+        let next = rustix::fs::openat(&dir, *part, look, Mode::empty())?;
+        match FileType::from_raw_mode(rustix::fs::fstat(&next)?.st_mode) {
+            FileType::Directory => dir = next,
+            FileType::Symlink => return Err(Errno::LOOP.into()),
+            _ => return Err(Errno::NOTDIR.into()),
+        }
+    }
+    let seen = rustix::fs::fstat(rustix::fs::openat(&dir, *last, look, Mode::empty())?)?;
+    if FileType::from_raw_mode(seen.st_mode) == FileType::Symlink {
+        return Err(Errno::LOOP.into());
+    }
+    let opened = rustix::fs::openat(&dir, *last, flags, Mode::empty())?;
+    let now = rustix::fs::fstat(&opened)?;
+    if (now.st_dev, now.st_ino) != (seen.st_dev, seen.st_ino) {
+        // Swapped between the look and the open: a link put in its place.
+        return Err(Errno::LOOP.into());
+    }
+    Ok(opened)
+}
+
 fn open(path: &str) -> std::io::Result<String> {
-    let flags =
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-    let fd = rustix::fs::open(path, flags, Mode::empty())?;
+    let fd = open_without_links(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY)?;
     let stat = rustix::fs::fstat(&fd)?;
     Ok(format!(",\"kind\":{}", json::string(kind(stat.st_mode))))
 }
@@ -196,7 +263,7 @@ fn random_hex() -> std::io::Result<String> {
         let rest = bytes.get_mut(filled..).unwrap_or(&mut []);
         match rustix::rand::getrandom(rest, rustix::rand::GetRandomFlags::empty()) {
             Ok(n) => filled += n,
-            Err(rustix::io::Errno::INTR) => {}
+            Err(Errno::INTR) => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -204,11 +271,7 @@ fn random_hex() -> std::io::Result<String> {
 }
 
 fn write(dir: &str) -> std::io::Result<String> {
-    let dir = rustix::fs::open(
-        dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
+    let dir = open_without_links(dir, OFlags::RDONLY | OFlags::DIRECTORY)?;
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     loop {
         let name = format!(".openseat-probe-{}", random_hex()?);
@@ -218,7 +281,7 @@ fn write(dir: &str) -> std::io::Result<String> {
                 return Ok(String::new());
             }
             // Taken: content cannot guess the next one.
-            Err(rustix::io::Errno::EXIST) => {}
+            Err(Errno::EXIST) => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -334,5 +397,56 @@ fn links() -> u8 {
             "links",
             &format!(",\"error\":{}", json::string(&e.to_string())),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both ways of resolving give the same answers: `openat2`, and one
+    /// component at a time, as on a kernel without it.
+    #[test]
+    fn no_link_is_followed_in_any_component_either_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/f"), b"x").unwrap();
+        std::os::unix::fs::symlink(root.join("a"), root.join("l")).unwrap();
+        std::os::unix::fs::symlink("f", root.join("a/b/lf")).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            root.join("a/fifo"),
+            FileType::Fifo,
+            Mode::from_bits_truncate(0o600),
+            0,
+        )
+        .unwrap();
+        let path = |p: &str| root.join(p).display().to_string();
+        let file = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY;
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY;
+        let ways: [fn(&str, OFlags) -> std::io::Result<OwnedFd>; 2] =
+            [open_without_links, |p, f| {
+                open_component_wise(p, f | OFlags::NOFOLLOW | OFlags::CLOEXEC)
+            }];
+        let errno = |r: std::io::Result<OwnedFd>| r.err().and_then(|e| e.raw_os_error());
+        for (n, way) in ways.into_iter().enumerate() {
+            assert!(way(&path("a/b/f"), file).is_ok(), "way {n}");
+            assert!(way(&path("a/b"), dir_flags).is_ok(), "way {n}");
+            assert!(way(&path("a/b/../b/f"), file).is_ok(), "way {n}");
+            assert!(way("/", dir_flags).is_ok(), "way {n}");
+            // A pipe opens without blocking.
+            assert!(way(&path("a/fifo"), file).is_ok(), "way {n}");
+            let eloop = Some(Errno::LOOP.raw_os_error());
+            assert_eq!(errno(way(&path("l/b/f"), file)), eloop, "way {n}");
+            assert_eq!(errno(way(&path("l/b"), dir_flags)), eloop, "way {n}");
+            assert_eq!(errno(way(&path("l"), dir_flags)), eloop, "way {n}");
+            assert_eq!(errno(way(&path("a/b/lf"), file)), eloop, "way {n}");
+            assert_eq!(
+                errno(way(&path("a/b/f/x"), file)),
+                Some(Errno::NOTDIR.raw_os_error()),
+                "way {n}"
+            );
+        }
     }
 }
