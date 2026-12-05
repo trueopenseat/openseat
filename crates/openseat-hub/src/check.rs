@@ -1071,7 +1071,12 @@ pub async fn run(config_path: &Path) -> (String, bool) {
     match config::load(config_path) {
         Ok(config) => {
             listener::install_crypto_provider();
-            let made = match startup::make_backends(&config, &config::layout(&config), Vec::new()) {
+            let made = match startup::make_backends(
+                &config,
+                &config::layout(&config),
+                Vec::new(),
+                no_records(),
+            ) {
                 Ok(made) => made,
                 Err(problem) => return (format!("backend: INVALID\n  {problem}\n"), false),
             };
