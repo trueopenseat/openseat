@@ -208,32 +208,7 @@ impl SystemdBackend {
     /// `finish_build`, scratch directories made before `prepare_build`).
     /// Succeeds when there is nothing.
     pub async fn discard_resolution(&self, id: openseat_types::id::BuildId) -> Result<()> {
-        let unit = build_unit(id);
-        // A stop can arrive before the helper has started the unit, which
-        // then runs and makes the removal refuse: stop and remove again, a
-        // few times, before giving up until the next start of the Hub.
-        let mut removed = Ok(());
-        for attempt in 0..4 {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            let _ = self.client.stop(&unit, Duration::ZERO).await;
-            removed = match self
-                .client
-                .perform(Operation::RemoveBuild {
-                    build_id: id,
-                    environment_key: crate::env::resolve_key(id),
-                })
-                .await
-            {
-                Ok(()) => Ok(()),
-                Err(e) if e.is_not_found() => Ok(()),
-                Err(e) => Err(Error::from(e)),
-            };
-            if removed.is_ok() {
-                break;
-            }
-        }
+        let removed = discard_build(&self.client, id, crate::env::resolve_key(id)).await;
         let owned = self.builder.discard_resolution(id);
         removed.and(owned)
     }
@@ -753,6 +728,43 @@ impl Backend for SystemdBackend {
     }
 }
 
+/// Stops the build unit of `id` and has the helper remove what is still
+/// the unit's: its scratch directory and the unfinished tree at `key`'s
+/// place. A tree the helper already handed to the Hub is left to the Hub.
+/// Succeeds when there is nothing.
+async fn discard_build(
+    client: &HelperClient,
+    id: openseat_types::id::BuildId,
+    key: String,
+) -> Result<()> {
+    let unit = build_unit(id);
+    // A stop can arrive before the helper has started the unit, which
+    // then runs and makes the removal refuse: stop and remove again, a
+    // few times, before giving up until the next call.
+    let mut removed = Ok(());
+    for attempt in 0..4 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let _ = client.stop(&unit, Duration::ZERO).await;
+        removed = match client
+            .perform(Operation::RemoveBuild {
+                build_id: id,
+                environment_key: key.clone(),
+            })
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(e) if e.is_not_found() => Ok(()),
+            Err(e) => Err(Error::from(e)),
+        };
+        if removed.is_ok() {
+            break;
+        }
+    }
+    removed
+}
+
 /// Runs a build in a build unit. The helper makes the unit's commands
 /// itself from the procedure's name; the commands in the job are what the
 /// `process` backend runs and are not sent.
@@ -766,6 +778,18 @@ impl BuildRunner for HelperRunner {
     /// the build's runtime directory, which the helper shows to the unit.
     fn proxy_socket(&self, build: openseat_types::id::BuildId) -> Option<PathBuf> {
         Some(self.layout.build_proxy_socket(build))
+    }
+
+    /// A build unit writes as a user of its own: only the helper can
+    /// remove what it left. Its unit is stopped first.
+    fn discard(
+        &self,
+        key: &str,
+        build: openseat_types::id::BuildId,
+    ) -> crate::backend::BoxFuture<'static, Result<()>> {
+        let client = Arc::clone(&self.client);
+        let key = key.to_owned();
+        Box::pin(async move { discard_build(&client, build, key).await })
     }
 
     /// A resolution unit: `prepare_build` makes the scratch and output
@@ -2092,6 +2116,35 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    /// A build whose caller gave up (a backend stop drops it) leaves its
+    /// unit running; `discard` stops that unit and has the helper remove
+    /// what it wrote, before the Hub puts an earlier environment back.
+    #[tokio::test]
+    async fn a_cancelled_build_is_stopped_and_discarded_through_the_helper() {
+        let f = fixture(UnitState::Active);
+        let runner = HelperRunner {
+            client: Arc::new(HelperClient::new(&f.helper.socket)),
+            layout: f.layout.clone(),
+        };
+        let job = job(&f.layout);
+        let cut = tokio::time::timeout(Duration::from_millis(300), runner.run(&job)).await;
+        assert!(cut.is_err(), "the build was still running");
+        assert!(
+            f.units
+                .lock()
+                .unwrap()
+                .contains_key(&build_unit(job.build_id)),
+            "nothing stopped it"
+        );
+        runner
+            .discard(&job.environment_key, job.build_id)
+            .await
+            .unwrap();
+        let operations = f.helper.operations();
+        assert_eq!(operations[operations.len() - 2..], ["stop", "remove_build"]);
+        assert!(f.units.lock().unwrap().is_empty(), "the unit was stopped");
     }
 
     #[tokio::test]

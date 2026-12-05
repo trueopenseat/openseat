@@ -178,6 +178,13 @@ impl Backend for Scripted {
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let mut held = self.hold_prepare.subscribe();
         let _ = held.wait_for(|held| !*held).await;
+        // As the environment builder does, under the key's lock, right
+        // before an environment built for another platform is moved aside.
+        if let Some(check) = &spec.before_replacing
+            && Environments::platform_changed(&*self.envs(), &spec.key) == Some(true)
+        {
+            check.run().await?;
+        }
         Backend::prepare(&self.fake, spec, log).await
     }
     async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
