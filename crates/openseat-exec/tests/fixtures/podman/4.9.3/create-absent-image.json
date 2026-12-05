@@ -1,6 +1,6 @@
 {
-  "source": "recorded",
-  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
+  "source": "documentation",
+  "note": "Written from the documentation, not recorded. The answer was recorded from Podman 4.9.3 on x86_64 for the body before the review round of piece 4.3-C pinned more fields; the request body is the current one and has not yet been sent to a real Podman. Run tests/research/record-podman-fixtures.sh to record it again.",
   "call": "create",
   "args": {
     "image": "0000000000000000000000000000000000000000000000000000000000000000"
@@ -177,7 +177,32 @@
       "log_configuration": {
         "driver": "none"
       },
-      "remove": false
+      "remove": false,
+      "privileged": false,
+      "oci_runtime": "crun",
+      "userns": {
+        "nsmode": "host"
+      },
+      "pidns": {
+        "nsmode": "private"
+      },
+      "ipcns": {
+        "nsmode": "shareable"
+      },
+      "utsns": {
+        "nsmode": "private"
+      },
+      "cgroupns": {
+        "nsmode": "private"
+      },
+      "cgroups_mode": "enabled",
+      "devices": [],
+      "shm_size": 65536000,
+      "dns_search": [
+        "."
+      ],
+      "hostadd": [],
+      "restart_policy": "no"
     }
   },
   "response": {

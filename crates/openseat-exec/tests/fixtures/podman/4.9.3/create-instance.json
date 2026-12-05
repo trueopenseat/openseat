@@ -1,16 +1,27 @@
 {
   "name": "openseat-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
   "image": "@IMAGE@",
-  "entrypoint": ["/usr/lib/openseat/shim"],
+  "entrypoint": [
+    "/usr/lib/openseat/shim"
+  ],
   "command": [
     "exec",
-    "--env", "/run/openseat-ctr/i/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f/env",
-    "--log", "/var/lib/openseat-podman/logs/instance-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f.log",
-    "--exit", "/run/openseat-ctr/i/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f/exit",
-    "--", "/bin/sh", "-c", "exec sleep 300"
+    "--env",
+    "/run/openseat-ctr/i/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f/env",
+    "--log",
+    "/var/lib/openseat-podman/logs/instance-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f.log",
+    "--exit",
+    "/run/openseat-ctr/i/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f/exit",
+    "--",
+    "/bin/sh",
+    "-c",
+    "exec sleep 300"
   ],
   "unsetenvall": true,
-  "env": {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"},
+  "env": {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "LANG": "C.UTF-8"
+  },
   "env_host": false,
   "httpproxy": false,
   "user": "10001:10001",
@@ -18,7 +29,11 @@
   "stop_signal": 15,
   "stop_timeout": 10,
   "image_volume_mode": "ignore",
-  "healthconfig": {"Test": ["NONE"]},
+  "healthconfig": {
+    "Test": [
+      "NONE"
+    ]
+  },
   "labels": {
     "openseat.hub": "fixture-hub",
     "openseat.role": "instance",
@@ -41,29 +56,141 @@
   "read_only_filesystem": true,
   "read_only_tmpfs": false,
   "no_new_privileges": true,
-  "cap_drop": ["ALL"],
+  "cap_drop": [
+    "ALL"
+  ],
   "cap_add": [],
   "seccomp_policy": "default",
   "seccomp_profile_path": "@SECCOMP@",
   "umask": "0077",
-  "netns": {"nsmode": "none"},
+  "netns": {
+    "nsmode": "none"
+  },
   "network_options": {},
   "dns_server": [],
   "mounts": [
-    {"destination": "/usr/lib/openseat/shim", "type": "bind", "source": "@SHIM@", "options": ["ro", "nosuid", "nodev"]},
-    {"destination": "/var/lib/openseat-podman/data/bundles/7c9e6679-7425-40de-944b-e07fc1f90ae7/9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d", "type": "bind", "source": "/var/lib/openseat-podman/data/bundles/7c9e6679-7425-40de-944b-e07fc1f90ae7/9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d", "options": ["ro", "nosuid", "nodev"]},
-    {"destination": "/var/lib/openseat-podman/data/envs/0a1b2c3d4e5f60718293a4b5c6d7e8f9", "type": "bind", "source": "/var/lib/openseat-podman/data/envs/0a1b2c3d4e5f60718293a4b5c6d7e8f9", "options": ["ro", "nosuid", "nodev"]},
-    {"destination": "/var/lib/openseat-podman/data/spaces/7c9e6679-7425-40de-944b-e07fc1f90ae7", "type": "bind", "source": "/var/lib/openseat-podman/data/spaces/7c9e6679-7425-40de-944b-e07fc1f90ae7", "options": ["rw", "nosuid", "nodev"]},
-    {"destination": "/run/openseat-ctr/i/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f", "type": "bind", "source": "/run/openseat-ctr/i/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f", "options": ["rw", "nosuid", "nodev"]},
-    {"destination": "/run/openseat-ctr/h/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f", "type": "bind", "source": "/run/openseat-ctr/h/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f", "options": ["rw", "nosuid", "nodev"]},
-    {"destination": "/var/lib/openseat-podman/logs/instance-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f.log", "type": "bind", "source": "/var/lib/openseat-podman/logs/instance-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f.log", "options": ["rw", "nosuid", "nodev"]},
-    {"destination": "/tmp", "type": "tmpfs", "source": "tmpfs", "options": ["rw", "nosuid", "nodev", "size=16777216"]}
+    {
+      "destination": "/usr/lib/openseat/shim",
+      "type": "bind",
+      "source": "@SHIM@",
+      "options": [
+        "ro",
+        "nosuid",
+        "nodev"
+      ]
+    },
+    {
+      "destination": "/var/lib/openseat-podman/data/bundles/7c9e6679-7425-40de-944b-e07fc1f90ae7/9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+      "type": "bind",
+      "source": "/var/lib/openseat-podman/data/bundles/7c9e6679-7425-40de-944b-e07fc1f90ae7/9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+      "options": [
+        "ro",
+        "nosuid",
+        "nodev"
+      ]
+    },
+    {
+      "destination": "/var/lib/openseat-podman/data/envs/0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+      "type": "bind",
+      "source": "/var/lib/openseat-podman/data/envs/0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+      "options": [
+        "ro",
+        "nosuid",
+        "nodev"
+      ]
+    },
+    {
+      "destination": "/var/lib/openseat-podman/data/spaces/7c9e6679-7425-40de-944b-e07fc1f90ae7",
+      "type": "bind",
+      "source": "/var/lib/openseat-podman/data/spaces/7c9e6679-7425-40de-944b-e07fc1f90ae7",
+      "options": [
+        "rw",
+        "nosuid",
+        "nodev"
+      ]
+    },
+    {
+      "destination": "/run/openseat-ctr/i/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
+      "type": "bind",
+      "source": "/run/openseat-ctr/i/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
+      "options": [
+        "rw",
+        "nosuid",
+        "nodev"
+      ]
+    },
+    {
+      "destination": "/run/openseat-ctr/h/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
+      "type": "bind",
+      "source": "/run/openseat-ctr/h/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
+      "options": [
+        "rw",
+        "nosuid",
+        "nodev"
+      ]
+    },
+    {
+      "destination": "/var/lib/openseat-podman/logs/instance-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f.log",
+      "type": "bind",
+      "source": "/var/lib/openseat-podman/logs/instance-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f.log",
+      "options": [
+        "rw",
+        "nosuid",
+        "nodev"
+      ]
+    },
+    {
+      "destination": "/tmp",
+      "type": "tmpfs",
+      "source": "tmpfs",
+      "options": [
+        "rw",
+        "nosuid",
+        "nodev",
+        "size=16777216"
+      ]
+    }
   ],
   "resource_limits": {
-    "memory": {"limit": 536870912, "swap": 536870912},
-    "cpu": {"quota": 100000, "period": 100000},
-    "pids": {"limit": 256}
+    "memory": {
+      "limit": 536870912,
+      "swap": 536870912
+    },
+    "cpu": {
+      "quota": 100000,
+      "period": 100000
+    },
+    "pids": {
+      "limit": 256
+    }
   },
-  "log_configuration": {"driver": "none"},
-  "remove": false
+  "log_configuration": {
+    "driver": "none"
+  },
+  "remove": false,
+  "privileged": false,
+  "oci_runtime": "crun",
+  "userns": {
+    "nsmode": "host"
+  },
+  "pidns": {
+    "nsmode": "private"
+  },
+  "ipcns": {
+    "nsmode": "shareable"
+  },
+  "utsns": {
+    "nsmode": "private"
+  },
+  "cgroupns": {
+    "nsmode": "private"
+  },
+  "cgroups_mode": "enabled",
+  "devices": [],
+  "shm_size": 65536000,
+  "dns_search": [
+    "."
+  ],
+  "hostadd": [],
+  "restart_policy": "no"
 }
