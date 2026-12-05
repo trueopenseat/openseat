@@ -42,8 +42,10 @@
 //!     `security` namespace are the system's (SELinux labels) and are kept.
 //! *   Only the helper's move of a space asks for more ([`Allow::MOVE`],
 //!     C117): a file with more than one hard link is accepted when the
-//!     tree holds every one of its names, and a socket is given like any
-//!     other entry. Archives, finished trees and maintenance keep the
+//!     tree holds every one of its names (at most
+//!     [`MAX_LINKED_FILES`] such files), and a socket with one name is
+//!     given like any other entry. A link or a socket with a second name
+//!     is refused for every caller (C118(3)). Archives, finished trees and maintenance keep the
 //!     rules above: an archive cannot carry either, and a finished tree
 //!     has no use for them.
 
@@ -161,22 +163,36 @@ pub struct Allow {
     /// A regular file with more than one hard link, the walk accepting
     /// it where the caller checks that every name lies in the tree.
     pub hard_links: bool,
-    /// A socket file, which is given like any other entry. A socket in a
-    /// stopped space's data is never used again; it is not a way out.
+    /// A socket file with one name, which is given like any other entry.
+    /// A socket in a stopped space's data is never used again; it is not
+    /// a way out.
     pub sockets: bool,
+    /// With `hard_links`: how many files with more than one name a tree
+    /// may hold. The walk keeps 32 bytes for each (device, inode, links,
+    /// names seen), so the bound is what bounds its memory.
+    pub max_linked_files: usize,
 }
+
+/// How many files with more than one name a move takes: [`Allow::MOVE`].
+/// A million keep the count of names under about 80 MB, a few times what
+/// the walk's other memory is, and far above what an application's data
+/// holds (a package cache of hard links lies outside the tree anyway, and
+/// is refused for that).
+pub const MAX_LINKED_FILES: usize = 1_000_000;
 
 impl Allow {
     /// The tree rules alone.
     pub const NONE: Allow = Allow {
         hard_links: false,
         sockets: false,
+        max_linked_files: 0,
     };
     /// A move of a space: hard links whose every name lies inside the
-    /// tree, and sockets.
+    /// tree, at most [`MAX_LINKED_FILES`] of them, and sockets.
     pub const MOVE: Allow = Allow {
         hard_links: true,
         sockets: true,
+        max_linked_files: MAX_LINKED_FILES,
     };
 }
 
@@ -330,6 +346,10 @@ impl Walk<'_> {
             FileType::Socket if self.allow.sockets => {
                 if stat.st_mode & 0o6000 != 0 {
                     return Err(self.refuse("has a set-user-id or set-group-id bit"));
+                }
+                // As a link: giving it would change a name outside too.
+                if stat.st_nlink != 1 {
+                    return Err(self.refuse("has more than one hard link"));
                 }
                 self.give(Kind::Socket, parent, &name, &stat, None)
             }
@@ -611,23 +631,42 @@ impl std::fmt::Display for GiveError {
 
 impl std::error::Error for GiveError {}
 
-/// The names of a file with more than one hard link, as a walk counts
-/// them: how many links the file has and how many of its names the tree
-/// holds.
-#[derive(Default)]
+/// The names of the files with more than one hard link, as a walk counts
+/// them: for each (device, inode), how many links the file has and how
+/// many of its names the tree holds. No path is kept: the refusal names
+/// the entry from a second walk ([`Names::first_outside`]).
 struct Names {
-    files: std::collections::HashMap<(u64, u64), (u64, u64, String)>,
+    files: std::collections::HashMap<(u64, u64), (u64, u64)>,
+    bound: usize,
+}
+
+/// How many names a file has. The kernel's count is narrower on some
+/// architectures than on others.
+#[allow(clippy::useless_conversion)]
+fn links_of(stat: &Stat) -> u64 {
+    u64::from(stat.st_nlink)
 }
 
 impl Names {
+    fn new(bound: usize) -> Self {
+        Names {
+            files: std::collections::HashMap::new(),
+            bound,
+        }
+    }
+
     fn count(&mut self, entry: &Entry<'_>) -> Result<(), Refusal> {
         let stat = entry.stat;
         let key = (stat.st_dev, stat.st_ino);
-        let links = stat.st_nlink;
-        let names = self
-            .files
-            .entry(key)
-            .or_insert_with(|| (links, 0, entry.shown()));
+        let links = links_of(stat);
+        if !self.files.contains_key(&key) && self.files.len() >= self.bound {
+            return Err(entry.refuse(format!(
+                "is one file with several hard links more than the {} a move takes; replace \
+                 hard links in the space's data with copies, or remove them",
+                self.bound
+            )));
+        }
+        let names = self.files.entry(key).or_insert((links, 0));
         if names.0 != links {
             return Err(entry.refuse("was given another name while the tree was read"));
         }
@@ -635,27 +674,40 @@ impl Names {
         Ok(())
     }
 
-    /// Refuses a file of which the tree holds fewer names than it has.
-    fn all_inside(&self) -> Result<(), Refusal> {
-        for (links, seen, shown) in self.files.values() {
-            if seen != links {
-                return Err(Refusal::new(
-                    shown.clone(),
-                    "has a hard link whose name lies outside the tree",
-                ));
-            }
-        }
-        Ok(())
+    /// Whether the tree holds every name of every file counted.
+    fn all_inside(&self) -> bool {
+        self.files.values().all(|(links, seen)| seen == links)
     }
 
-    /// Whether the open file, `fstat` saying `stat`, still has exactly the
-    /// names the tree was seen to hold.
+    /// Whether the file `stat` says, with one name or counted with all
+    /// of its names, still has exactly the names the tree was seen to
+    /// hold.
     fn still_inside(&self, stat: &Stat) -> bool {
-        stat.st_nlink == 1
+        let now = links_of(stat);
+        now == 1
             || self
                 .files
                 .get(&(stat.st_dev, stat.st_ino))
-                .is_some_and(|(links, seen, _)| *links == stat.st_nlink && seen == links)
+                .is_some_and(|(links, seen)| *links == now && seen == links)
+    }
+
+    /// The refusal of the first file of the tree with a name outside it,
+    /// found by a walk that changes nothing.
+    fn first_outside(&self, tree: BorrowedFd<'_>, allow: Allow) -> Refusal {
+        let found = visit_allowing(tree, UNLIMITED, allow, &mut |entry| match entry.kind {
+            Kind::File if !self.still_inside(entry.stat) => {
+                Err(entry.refuse("has a hard link whose name lies outside the tree"))
+            }
+            _ => Ok(()),
+        });
+        match found {
+            Err(refusal) => refusal,
+            Ok(_) => Refusal::new(
+                "",
+                "a file with several hard links has a name outside the tree, or the tree \
+                 changed while it was read",
+            ),
+        }
     }
 }
 
@@ -684,7 +736,8 @@ const STOPPED: &str = "\u{0}stopped";
 /// file with more than one hard link when every one of its names lies in
 /// the tree (the names are counted against the link count in a first
 /// pass, and the count is checked again on the open file before it is
-/// given), and a socket, given through a descriptor of the socket itself.
+/// given; at most `allow.max_linked_files` such files), and a socket with
+/// one name, given through a descriptor of the socket itself.
 /// A symbolic link is given as a link, through a descriptor of the link
 /// itself; what it points to is never looked at. POSIX ACLs are removed
 /// from what is given, and an entry with an extended attribute of the
@@ -722,7 +775,7 @@ pub fn give_between(
             Ok(())
         }
     };
-    let mut names = Names::default();
+    let mut names = Names::new(allow.max_linked_files);
     if allow.hard_links {
         visit_allowing(tree, UNLIMITED, allow, &mut |entry| {
             halt(entry)?;
@@ -732,7 +785,9 @@ pub fn give_between(
             }
         })
         .map_err(refused)?;
-        names.all_inside().map_err(GiveError::Refused)?;
+        if !names.all_inside() {
+            return Err(GiveError::Refused(names.first_outside(tree, allow)));
+        }
     }
     let names = &names;
     let open = |entry: &Entry<'_>| -> Result<OwnedFd, Refusal> {
@@ -826,6 +881,9 @@ fn give_socket(entry: &Entry<'_>, from: Option<Ids>, to: Ids) -> Result<(), Refu
     let socket = open_socket(entry)?;
     let stat = rustix::fs::fstat(&socket)
         .map_err(|e| entry.refuse(format!("cannot be looked at: {e}")))?;
+    if stat.st_nlink != 1 {
+        return Err(entry.refuse("has more than one hard link"));
+    }
     if !judge(&stat, from, to).map_err(|why| entry.refuse(why))? {
         return Ok(());
     }
@@ -862,6 +920,10 @@ fn give_link(entry: &Entry<'_>, from: Option<Ids>, to: Ids) -> Result<(), Refusa
         rustix::fs::fstat(&link).map_err(|e| entry.refuse(format!("cannot be looked at: {e}")))?;
     if file_type(&stat) != FileType::Symlink || !same_file(entry.stat, &stat) {
         return Err(entry.refuse("was swapped for something else while the tree was read"));
+    }
+    // A second name made since the walk saw the link may lie outside.
+    if stat.st_nlink != 1 {
+        return Err(entry.refuse("has more than one hard link"));
     }
     if !judge(&stat, from, to).map_err(|why| entry.refuse(why))? {
         return Ok(());
@@ -914,11 +976,63 @@ pub fn is_empty(dir: BorrowedFd<'_>) -> io::Result<bool> {
     Ok(true)
 }
 
+/// How far a removal may go before it gives up: at most `passes` passes
+/// over a directory's names (one pass reads at most 4096 names), and not
+/// after `deadline`. A removal that gives up fails with
+/// [`io::ErrorKind::TimedOut`] and leaves what it did not remove.
+///
+/// The Hub's own removals in a directory the runtime user can write to
+/// are bounded (C120(3)): a writer that keeps adding names would
+/// otherwise keep the removal going for ever. Inside a maintenance
+/// container the container's own time limit bounds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bound {
+    pub passes: u64,
+    pub deadline: Option<std::time::Instant>,
+}
+
+impl Bound {
+    /// No bound but the one against a tree that stops getting smaller.
+    pub const NONE: Bound = Bound {
+        passes: u64::MAX,
+        deadline: None,
+    };
+
+    /// At most `passes` passes and `time` from now.
+    pub fn within(passes: u64, time: std::time::Duration) -> Bound {
+        Bound {
+            passes,
+            deadline: std::time::Instant::now().checked_add(time),
+        }
+    }
+
+    /// Takes one pass, or says why there is none left.
+    fn take(&mut self) -> io::Result<()> {
+        let late = self
+            .deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline);
+        if self.passes == 0 || late {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the removal was given up at its bound (passes or time): the tree is too large, \
+                 or something keeps adding to it",
+            ));
+        }
+        self.passes -= 1;
+        Ok(())
+    }
+}
+
 /// Removes `name` inside `parent` and everything beneath it; a name that
 /// is not there is not an error. Only names are removed: no link is
 /// followed, no file is opened, nothing outside the tree is changed. A
 /// mount point, `name` itself or one inside it, is refused.
 pub fn remove(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
+    remove_within(parent, name, Bound::NONE)
+}
+
+/// [`remove`], giving up at `bound`.
+pub fn remove_within(parent: BorrowedFd<'_>, name: &OsStr, bound: Bound) -> io::Result<()> {
     let bytes = names::os(name);
     if !names::is_single(bytes) {
         return Err(io::Error::new(
@@ -952,7 +1066,8 @@ pub fn remove(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
         )));
     }
     let mut moved = 0u64;
-    empty(top.as_fd(), top.as_fd(), device, 0, &mut moved)?;
+    let mut bound = bound;
+    empty(top.as_fd(), top.as_fd(), device, 0, &mut moved, &mut bound)?;
     match rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR) {
         Ok(()) | Err(Errno::NOENT) => Ok(()),
         Err(e) => Err(failed("remove the directory", bytes, e)),
@@ -961,9 +1076,15 @@ pub fn remove(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
 
 /// Removes everything inside the directory `dir`, and leaves `dir`.
 pub fn empty_dir(dir: BorrowedFd<'_>) -> io::Result<()> {
+    empty_dir_within(dir, Bound::NONE)
+}
+
+/// [`empty_dir`], giving up at `bound`.
+pub fn empty_dir_within(dir: BorrowedFd<'_>, bound: Bound) -> io::Result<()> {
     let device = rustix::fs::fstat(dir)?.st_dev;
     let mut moved = 0u64;
-    empty(dir, dir, device, 0, &mut moved)
+    let mut bound = bound;
+    empty(dir, dir, device, 0, &mut moved, &mut bound)
 }
 
 /// How many names are read from a directory in one pass of a removal.
@@ -994,11 +1115,13 @@ fn empty(
     device: u64,
     depth: usize,
     moved: &mut u64,
+    bound: &mut Bound,
 ) -> io::Result<()> {
     // Passes in a row that removed nothing: a tree that something keeps
     // filling is given up on.
     let mut stalled = 0;
     loop {
+        bound.take()?;
         let names = batch(dir)?;
         if names.is_empty() {
             return Ok(());
@@ -1052,7 +1175,7 @@ fn empty(
                     names::show(bytes)
                 )));
             }
-            empty(child.as_fd(), top, device, depth + 1, moved)?;
+            empty(child.as_fd(), top, device, depth + 1, moved, bound)?;
             match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
                 Ok(()) => progress = true,
                 Err(Errno::NOENT | Errno::NOTDIR | Errno::NOTEMPTY | Errno::EXIST) => {}

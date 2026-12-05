@@ -179,13 +179,13 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/rebuilds.rs",
-        13,
-        "1b8e83600cb4360b952d4a6e308355c912c46890e293b8ffe30b641c2a5213c4",
+        14,
+        "c62d53b4e0e0edf441ffc48eaa8f1709410c130529b74acc5a740bbbfbe62ff5",
     ),
     (
         "src/sqlite/runs.rs",
-        36,
-        "71c0e512464c3ac038335a213acd29847ee604704c6901e4ee7d7c61cc15660f",
+        37,
+        "dc6070fd24ab46d0e80c364295c8adfbb51afd6108637cc1285b0e03a38e7f9f",
     ),
     (
         "src/sqlite/safeguards.rs",

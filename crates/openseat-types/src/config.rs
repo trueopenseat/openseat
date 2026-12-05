@@ -789,7 +789,11 @@ pub const PODMAN_MAX_BUILD_UIDS: u32 = 1_000;
 pub const PODMAN_MAX_CONTAINERS: u32 = 936;
 
 /// Containers of a `podman` backend that no limit of the configuration
-/// counts: maintenance, probe and self-test containers (C116(3)).
+/// counts: maintenance, probe and self-test containers (C116(3)). The
+/// maintenance containers a failed clean-up left are among them: at most
+/// `openseat_exec::podman::maint::MAX_LEFT_OVER` (8) at once (C120(2)),
+/// which a test of that crate compares. The other 24 are for maintenance
+/// under way, probes and self-tests at once.
 pub const PODMAN_OTHER_CONTAINERS: u32 = 32;
 
 /// One `[[images]]` entry (stage 4.3, §4 of the plan): an image a

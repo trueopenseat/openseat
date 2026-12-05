@@ -194,7 +194,7 @@ What the Hub does in this mode:
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `uid_range` | two integers | `[61184, 65519]` | The first and the last user id the helper may give to spaces and builds. The first must be lower than the last and at least 1000. The range must not include 65534, 65535 or 4294967295. |
+| `uid_range` | two integers | `[61184, 65519]` | The first and the last user id the helper may give to spaces and builds. The first must be lower than the last and at least 1000. The range must not include 65534, 65535 or 4294967295. The default is also systemd's range for `DynamicUser=` services: the helper never chooses an id that systemd gave out, that has an account it did not make, or that a process holds. |
 | `require` | list of protections | all six | The protections the backend must report. If one is missing, the Hub starts, serves its API, and refuses every deployment with `isolation.protection_missing`. No name may appear twice. |
 
 The six protections are `fs_isolation`, `distinct_identity`,
@@ -736,7 +736,10 @@ the Hub reads whole: at most 936 containers. The Hub counts
 
 each instance, run and build once, as many again for what a failed
 clean-up may leave until housekeeping removes it, and 32 for the kind's
-maintenance, probe and self-test containers. With the defaults that is
+maintenance, probe and self-test containers. Of those 32, at most 8 are
+maintenance containers that could not be removed: while 8 are left, no
+new maintenance starts until housekeeping removes them. The other 24 are
+for maintenance under way, probes and self-tests at once. With the defaults that is
 2 × (200 + 4 + 2) + 32 = 444. A configuration whose count is above 936 is
 refused at start, with each term in the message; lower
 `limits.host_instances` first.

@@ -506,6 +506,11 @@ pub struct EnvironmentSpec {
     /// The image id the environment is built in, on a kind with images
     /// (stage 4.3, C81); part of the key. `None` elsewhere.
     pub image: Option<String>,
+    /// Made under the key's lock right before a finished environment of
+    /// this key built for another platform is moved aside to be built
+    /// again in its place. An error ends the call with it, and nothing is
+    /// moved.
+    pub before_replacing: Option<ReplaceCheck>,
 }
 
 /// A configured image as a kind with images found it (stage 4.3, C81):
@@ -536,6 +541,36 @@ pub struct ImageUse {
     pub tools: std::collections::BTreeMap<String, PathBuf>,
     pub r_platform: Option<String>,
 }
+
+/// A check that nothing uses an environment that is to be built again in
+/// its place ([`EnvironmentSpec::before_replacing`]).
+#[derive(Clone)]
+pub struct ReplaceCheck(Arc<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync>);
+
+impl ReplaceCheck {
+    pub fn new(check: impl Fn() -> BoxFuture<'static, Result<()>> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(check))
+    }
+
+    pub async fn run(&self) -> Result<()> {
+        (self.0)().await
+    }
+}
+
+impl fmt::Debug for ReplaceCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ReplaceCheck")
+    }
+}
+
+/// Two checks are equal when they are the same check.
+impl PartialEq for ReplaceCheck {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ReplaceCheck {}
 
 /// A finished environment.
 #[derive(Clone, Debug, PartialEq, Eq)]

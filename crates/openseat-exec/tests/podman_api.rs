@@ -27,6 +27,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 
+#[path = "support/assumed_inspect.rs"]
+mod assumed_inspect;
+
 // ---------------------------------------------------------------------
 // Fixtures
 
@@ -68,11 +71,9 @@ const ANSWERS: [&str; 18] = [
 ];
 
 /// The fixtures that were recorded from a real Podman 4.9.3 by
-/// `tests/research/record-podman-fixtures.sh`, on x86_64. The others are
-/// "documentation" until the recorder runs again: the three creates, whose
-/// body the second review of 4.3-C changed (`oom_score_adj`, `r_limits`),
-/// and the two inspects of containers made with the earlier body. The
-/// manifest says the same, file by file.
+/// `tests/research/record-podman-fixtures.sh`, on x86_64, all in one run
+/// with the body of 4.3-C's second review (`oom_score_adj`, `r_limits`).
+/// The manifest says the same, file by file.
 const RECORDED: &[&str] = &[
     "ping",
     "info",
@@ -87,6 +88,11 @@ const RECORDED: &[&str] = &[
     "wait",
     "list",
     "delete",
+    "create",
+    "inspect",
+    "create-absent-image",
+    "create-network",
+    "inspect-network",
 ];
 
 fn is_recorded(name: &str) -> bool {
@@ -877,7 +883,13 @@ async fn an_allowed_network_is_pasta_with_the_bodys_options() {
             if ["-t", "-u", "-T", "-U"].contains(word) {
                 assert_eq!(words.get(i + 1), Some(&"none"), "{words:?}");
             }
-            assert!(!word.contains('/') && *word != "--netns", "{words:?}");
+            // Only the body's own words and `--config-net` are kept: no
+            // address, interface or host name of the runner (third review,
+            // A4).
+            assert!(
+                *word == "--config-net" || *word == "<removed>" || PASTA_OPTIONS.contains(word),
+                "{word}: {words:?}"
+            );
         }
     }
 }
@@ -1377,6 +1389,13 @@ async fn statuses_are_mapped_as_libpod_documents_them() {
                 Err(ApiError::Decode(message) | ApiError::Unavailable(message)) if code < 200 => {
                     assert!(message.contains(&call.to_string()), "{message}");
                 }
+                // A create deletes the container of the plan's name after an
+                // answer that is not libpod's; this server answers that
+                // delete the same way, so the container may be left.
+                Err(ApiError::LeftOver { message, .. }) if call == Call::Create => {
+                    assert!(message.contains(&call.to_string()), "{message}");
+                    assert!(message.contains("may still exist"), "{message}");
+                }
                 other => panic!("{call} {code}: {other:?}"),
             }
         }
@@ -1789,8 +1808,19 @@ fn the_sandbox_is_as_the_table_says() {
 fn the_mounts_are_the_plans_with_the_shim_and_tmp() {
     each_body(|plan, b| {
         let mounts = b["mounts"].as_array().unwrap();
-        assert_eq!(mounts.len(), plan.mounts.len() + 2);
-        for (mount, theirs) in plan.mounts.iter().zip(&mounts[1..]) {
+        // After the shim, the roots' masks where the role has them
+        // (C116(1); maintenance since piece 4.3-M, `podman_maint.rs`).
+        let masks: Vec<Value> = if spec::masks_roots(plan.role) {
+            spec::ROOTS
+                .iter()
+                .map(|root| spec::root_mask(root))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(mounts.len(), plan.mounts.len() + 2 + masks.len());
+        assert_eq!(mounts[1..1 + masks.len()], masks[..], "{:?}", plan.role);
+        for (mount, theirs) in plan.mounts.iter().zip(&mounts[1 + masks.len()..]) {
             assert_eq!(
                 *theirs,
                 json!({
@@ -3301,14 +3331,16 @@ fn the_oom_score_and_the_limits_are_the_bodys() {
 }
 
 // ---------------------------------------------------------------------
-// [N-C2, C113(3)] What the runtime made, compared with the plan.
-
-fn recorded_inspect(name: &str) -> ContainerInspect {
-    serde_json::from_value(fixture(name)["response"]["body"].clone()).unwrap()
-}
+// [N-C2, C113(3); 4.3-C third review A1, A5] What the runtime made,
+// compared with the plan.
 
 fn recorded_info() -> Info {
     serde_json::from_value(fixture("info")["response"]["body"].clone()).unwrap()
+}
+
+/// The answer of a recorded inspect, as JSON.
+fn recorded_body(name: &str) -> Value {
+    fixture(name)["response"]["body"].clone()
 }
 
 /// The plan each recorded container was made from.
@@ -3329,40 +3361,966 @@ fn plan_of(name: &str) -> ContainerPlan {
     plan
 }
 
-/// The two recorded containers differ from their plans only where the
-/// body changed after they were recorded: their OOM score is 0, the
-/// body's is now 500. Once the recorder has run again, they do not differ.
+/// The runtime service's hard limits when the container was recorded: the
+/// recorder keeps them in `observed.service_limits`. A recording made
+/// before it did (the one of 4.3-C's second round) has none; then the
+/// numbers of the answer stand in, and this file's zero-differences test
+/// shows nothing about these two limits (the hostile cases still do).
+fn service_of(name: &str) -> drift::ServiceLimits {
+    let fx = fixture(name);
+    let observed = &fx["observed"]["service_limits"];
+    if observed.is_object() {
+        return drift::ServiceLimits {
+            open_files: observed["open_files"].as_u64().unwrap(),
+            processes: observed["processes"].as_u64().unwrap(),
+        };
+    }
+    let limit = |n: &str| {
+        let list = fx["response"]["body"]["HostConfig"]["Ulimits"]
+            .as_array()
+            .unwrap();
+        let hard = list.iter().find(|u| u["Name"] == n).unwrap()["Hard"]
+            .as_i64()
+            .unwrap();
+        u64::try_from(hard).unwrap_or(u64::MAX)
+    };
+    drift::ServiceLimits {
+        open_files: limit("RLIMIT_NOFILE"),
+        processes: limit("RLIMIT_NPROC"),
+    }
+}
+
+fn differs(body: &Value, info: &Info, plan: &ContainerPlan, name: &str) -> Vec<&'static str> {
+    let container: ContainerInspect = serde_json::from_value(body.clone()).unwrap();
+    drift::differences(&container, info, plan, &service_of(name))
+        .iter()
+        .map(|d| d.what)
+        .collect()
+}
+
+/// The recorded containers, made by Podman 4.9.3 from the current body,
+/// do not differ from their plans in anything `drift` compares. It reads
+/// the fixtures as the manifest marks them: a fixture written from the
+/// documentation cannot show that nothing differs.
 #[test]
-fn the_recorded_containers_differ_only_where_the_body_changed() {
+fn the_recorded_containers_do_not_differ_from_their_plans() {
     let info = recorded_info();
     assert_eq!(info.host.security.apparmor_enabled, Some(false));
     assert_eq!(info.host.security.selinux_enabled, Some(false));
     for name in ["inspect", "inspect-network"] {
-        let found = drift::differences(&recorded_inspect(name), &info, &plan_of(name));
-        if is_recorded(name) {
-            assert_eq!(found, [], "{name}");
-        } else {
-            let what: Vec<&str> = found.iter().map(|d| d.what).collect();
-            assert_eq!(what, ["the OOM score"], "{name}: {found:?}");
-            assert_eq!(found[0].wanted, "500");
-            assert_eq!(found[0].found, "0");
+        assert!(
+            is_recorded(name) && is_recorded("info"),
+            "{name}: only a recorded answer can show that nothing differs"
+        );
+        let container: ContainerInspect = serde_json::from_value(recorded_body(name)).unwrap();
+        let found = drift::differences(&container, &info, &plan_of(name), &service_of(name));
+        assert_eq!(found, [], "{name}");
+    }
+}
+
+/// Every key of every body `spec` makes, walked down to a path that
+/// `drift::COMPARED` or `drift::NOT_COMPARED` names. A field added to the
+/// body later fails here until it is compared or said not comparable.
+#[test]
+fn every_field_of_the_body_is_compared_or_said_not_comparable() {
+    let compared: BTreeSet<&str> = drift::COMPARED.iter().map(|(p, _)| *p).collect();
+    let not: BTreeSet<&str> = drift::NOT_COMPARED.iter().map(|(p, _)| *p).collect();
+    assert_eq!(compared.len(), drift::COMPARED.len(), "a path twice");
+    assert_eq!(not.len(), drift::NOT_COMPARED.len(), "a path twice");
+    assert!(
+        compared.is_disjoint(&not),
+        "{:?}",
+        compared.intersection(&not)
+    );
+    for (path, why) in drift::NOT_COMPARED {
+        assert!(why.len() > 40, "{path}: say why, and what stands in");
+    }
+    // [C120(1), third review C3] Into every array: an array of objects
+    // element by element, each named by its `type` (`mounts[bind]`), or
+    // `*` where it has none; a list of options option by option, each
+    // named by its word before any `=`. An array of anything else is one
+    // value. A listed path covers the object under it, never an array.
+    fn walk(
+        value: &Value,
+        path: String,
+        listed: &BTreeSet<&str>,
+        used: &mut BTreeSet<String>,
+        unlisted: &mut Vec<String>,
+    ) {
+        let mut leaf = |path: String| {
+            if listed.contains(path.as_str()) {
+                used.insert(path);
+            } else {
+                unlisted.push(path);
+            }
+        };
+        match value {
+            Value::Array(items) if !items.is_empty() && items.iter().all(Value::is_object) => {
+                for item in items {
+                    let kind = item["type"].as_str().unwrap_or("*");
+                    walk(item, format!("{path}[{kind}]"), listed, used, unlisted);
+                }
+            }
+            Value::Array(items) if path.ends_with(".options") => {
+                for item in items {
+                    let word = item.as_str().unwrap_or("?");
+                    let word = word.split('=').next().unwrap_or(word);
+                    leaf(format!("{path}[{word}]"));
+                }
+            }
+            _ if listed.contains(path.as_str()) => {
+                used.insert(path);
+            }
+            Value::Object(fields) if !fields.is_empty() => {
+                for (key, value) in fields {
+                    let inner = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    walk(value, inner, listed, used, unlisted);
+                }
+            }
+            _ => leaf(path),
+        }
+    }
+    let listed: BTreeSet<&str> = compared.union(&not).copied().collect();
+    let mut used = BTreeSet::new();
+    for plan in every_plan() {
+        let mut unlisted = Vec::new();
+        walk(
+            &body(&plan),
+            String::new(),
+            &listed,
+            &mut used,
+            &mut unlisted,
+        );
+        assert!(
+            unlisted.is_empty(),
+            "{:?}: fields of the body that `drift` neither compares nor says it cannot: {unlisted:?}",
+            plan.role
+        );
+    }
+    let stale: Vec<&&str> = listed.iter().filter(|p| !used.contains(**p)).collect();
+    assert!(stale.is_empty(), "listed but in no body: {stale:?}");
+}
+
+type Change = Box<dyn Fn(&mut Value)>;
+
+fn set(pointer: &'static str, value: Value) -> Change {
+    Box::new(move |b| *b.pointer_mut(pointer).unwrap() = value.clone())
+}
+
+fn push(pointer: &'static str, value: Value) -> Change {
+    Box::new(move |b| {
+        b.pointer_mut(pointer)
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .push(value.clone())
+    })
+}
+
+/// One answer per compared field that differs from the recorded one in
+/// just that field: (body path, what `drift` reports, the change).
+fn hostile_answers() -> Vec<(&'static str, &'static str, Change)> {
+    let env_path: Change = Box::new(|b| {
+        for e in b["Config"]["Env"].as_array_mut().unwrap() {
+            if e.as_str().unwrap().starts_with("PATH=") {
+                *e = json!("PATH=/tmp:/usr/bin");
+            }
+        }
+    });
+    let volume: Change = Box::new(|b| {
+        let mut volume = b["Mounts"][1].clone();
+        volume["Type"] = json!("volume");
+        volume["Destination"] = json!("/data");
+        b["Mounts"].as_array_mut().unwrap().push(volume);
+    });
+    let no_nosuid: Change = Box::new(|b| b["Mounts"][2]["Options"] = json!(["nodev", "rbind"]));
+    vec![
+        ("name", "the name", set("/Name", json!("openseat-other"))),
+        ("image", "the image", set("/Image", json!("f".repeat(64)))),
+        (
+            "entrypoint",
+            "the entrypoint",
+            set("/Config/Entrypoint", json!("/bin/sh")),
+        ),
+        (
+            "entrypoint",
+            "the entrypoint",
+            set("/Config/Entrypoint", Value::Null),
+        ),
+        (
+            "command",
+            "the command",
+            set("/Config/Cmd", json!(["exec"])),
+        ),
+        (
+            "command",
+            "the command",
+            set("/Args", json!(["exec", "--", "/bin/sh"])),
+        ),
+        (
+            "unsetenvall",
+            "the environment",
+            push("/Config/Env", json!("container=podman")),
+        ),
+        ("env", "the environment", env_path),
+        (
+            "env",
+            "the environment",
+            push("/Config/Env", json!("LANG=C")),
+        ),
+        (
+            "env_host",
+            "the environment",
+            push("/Config/Env", json!("USER=runner")),
+        ),
+        (
+            "httpproxy",
+            "the environment",
+            push("/Config/Env", json!("http_proxy=x")),
+        ),
+        ("user", "the user", set("/Config/User", json!("0:0"))),
+        (
+            "work_dir",
+            "the working directory",
+            set("/Config/WorkingDir", json!("/")),
+        ),
+        (
+            "cap_drop",
+            "the capabilities",
+            set("/BoundingCaps", json!(["CAP_KILL"])),
+        ),
+        (
+            "cap_add",
+            "the capabilities",
+            set("/EffectiveCaps", json!(["CAP_CHOWN"])),
+        ),
+        (
+            "cap_add",
+            "the capabilities",
+            Box::new(|b| {
+                b.as_object_mut().unwrap().remove("EffectiveCaps");
+            }),
+        ),
+        (
+            "privileged",
+            "privilege",
+            set("/HostConfig/Privileged", json!(true)),
+        ),
+        (
+            "no_new_privileges",
+            "the security options",
+            set("/HostConfig/SecurityOpt", json!([])),
+        ),
+        (
+            "no_new_privileges",
+            "the security options",
+            push("/HostConfig/SecurityOpt", json!("seccomp=unconfined")),
+        ),
+        (
+            "oci_runtime",
+            "the OCI runtime",
+            set("/OCIRuntime", json!("runc")),
+        ),
+        (
+            "read_only_filesystem",
+            "the read-only root",
+            set("/HostConfig/ReadonlyRootfs", json!(false)),
+        ),
+        ("umask", "the umask", set("/Config/Umask", json!("0022"))),
+        (
+            "userns",
+            "the user namespace",
+            set("/HostConfig/UsernsMode", json!("private")),
+        ),
+        (
+            "pidns",
+            "the process namespace",
+            set("/HostConfig/PidMode", json!("host")),
+        ),
+        (
+            "ipcns",
+            "the IPC namespace",
+            set("/HostConfig/IpcMode", json!("host")),
+        ),
+        (
+            "utsns",
+            "the host-name namespace",
+            set("/HostConfig/UTSMode", json!("host")),
+        ),
+        (
+            "cgroupns",
+            "the cgroup namespace",
+            set("/HostConfig/CgroupMode", json!("host")),
+        ),
+        (
+            "cgroups_mode",
+            "the cgroups mode",
+            set("/HostConfig/Cgroups", json!("disabled")),
+        ),
+        (
+            "devices",
+            "the devices",
+            set("/HostConfig/Devices", json!([{"PathOnHost": "/dev/fuse"}])),
+        ),
+        (
+            "shm_size",
+            "the shared memory size",
+            set("/HostConfig/ShmSize", json!(1)),
+        ),
+        (
+            "oom_score_adj",
+            "the OOM score",
+            set("/HostConfig/OomScoreAdj", json!(0)),
+        ),
+        (
+            "r_limits[nofile].soft",
+            "the limits on open files and processes",
+            set("/HostConfig/Ulimits/0/Soft", json!(1024)),
+        ),
+        (
+            "r_limits[nofile].hard",
+            "the limits on open files and processes",
+            set("/HostConfig/Ulimits/0/Hard", json!(1024)),
+        ),
+        (
+            "r_limits[nofile].type",
+            "the limits on open files and processes",
+            set("/HostConfig/Ulimits/0/Name", json!("RLIMIT_MEMLOCK")),
+        ),
+        (
+            "r_limits[nproc].soft",
+            "the limits on open files and processes",
+            set("/HostConfig/Ulimits/1/Soft", json!(4096)),
+        ),
+        (
+            "r_limits[nproc].hard",
+            "the limits on open files and processes",
+            set("/HostConfig/Ulimits/1/Hard", json!(4096)),
+        ),
+        (
+            "r_limits[nproc].type",
+            "the limits on open files and processes",
+            set("/HostConfig/Ulimits/1/Name", json!("RLIMIT_NOFILE")),
+        ),
+        (
+            "r_limits[nproc].type",
+            "the limits on open files and processes",
+            push(
+                "/HostConfig/Ulimits",
+                json!({"Name": "RLIMIT_MEMLOCK", "Soft": -1, "Hard": -1}),
+            ),
+        ),
+        (
+            "netns",
+            "the network",
+            set("/HostConfig/NetworkMode", json!("host")),
+        ),
+        (
+            "dns_server",
+            "the name servers",
+            set("/HostConfig/Dns", json!(["192.0.2.1"])),
+        ),
+        (
+            "dns_search",
+            "the search domains",
+            set("/HostConfig/DnsSearch", json!(["corp"])),
+        ),
+        (
+            "hostadd",
+            "the extra hosts",
+            set("/HostConfig/ExtraHosts", json!(["x:192.0.2.1"])),
+        ),
+        (
+            "publish_image_ports",
+            "the published ports",
+            set("/HostConfig/PublishAllPorts", json!(true)),
+        ),
+        (
+            "portmappings",
+            "the published ports",
+            set(
+                "/HostConfig/PortBindings",
+                json!({"80/tcp": [{"HostPort": "8080"}]}),
+            ),
+        ),
+        ("image_volume_mode", "the mounts", volume),
+        (
+            "healthconfig",
+            "the health check",
+            set("/Config/Healthcheck", json!({"Test": ["CMD", "true"]})),
+        ),
+        (
+            "init",
+            "the first process",
+            Box::new(|b| b["HostConfig"]["Init"] = json!(true)),
+        ),
+        (
+            "init",
+            "the first process",
+            set("/Path", json!("/run/podman-init")),
+        ),
+        ("terminal", "the terminal", set("/Config/Tty", json!(true))),
+        (
+            "stdin",
+            "standard input",
+            set("/Config/OpenStdin", json!(true)),
+        ),
+        (
+            "resource_limits.memory.limit",
+            "the memory limit",
+            set("/HostConfig/Memory", json!(0)),
+        ),
+        (
+            "resource_limits.memory.swap",
+            "the memory and swap limit",
+            set("/HostConfig/MemorySwap", json!(-1)),
+        ),
+        (
+            "resource_limits.cpu.quota",
+            "the CPU quota",
+            set("/HostConfig/CpuQuota", json!(0)),
+        ),
+        (
+            "resource_limits.cpu.period",
+            "the CPU period",
+            set("/HostConfig/CpuPeriod", json!(1_000_000)),
+        ),
+        (
+            "resource_limits.pids.limit",
+            "the process limit",
+            set("/HostConfig/PidsLimit", json!(0)),
+        ),
+        (
+            "log_configuration",
+            "the log driver",
+            set("/HostConfig/LogConfig/Type", json!("k8s-file")),
+        ),
+        (
+            "labels",
+            "the labels",
+            Box::new(|b| b["Config"]["Labels"]["openseat.extra"] = json!("x")),
+        ),
+        (
+            "labels",
+            "the labels",
+            set("/Config/Labels/openseat.hub", json!("other-hub")),
+        ),
+        (
+            "mounts[bind].options[ro]",
+            "the mounts",
+            set("/Mounts/1/RW", json!(true)),
+        ),
+        (
+            "mounts[bind].options[rw]",
+            "the mounts",
+            set("/Mounts/3/RW", json!(false)),
+        ),
+        ("mounts[bind].options[nosuid]", "the mounts", no_nosuid),
+        (
+            "mounts[bind].options[nodev]",
+            "the mounts",
+            set("/Mounts/2/Options", json!(["nosuid", "rbind"])),
+        ),
+        (
+            "mounts[bind].type",
+            "the mounts",
+            set("/Mounts/0/Propagation", json!("rshared")),
+        ),
+        (
+            "mounts[bind].type",
+            "the mounts",
+            set("/Mounts/1/Type", json!("volume")),
+        ),
+        (
+            "mounts[bind].destination",
+            "the mounts",
+            set("/Mounts/3/Destination", json!("/var/lib/other")),
+        ),
+        (
+            "mounts[bind].source",
+            "the mounts",
+            set("/Mounts/3/Source", json!("/var/lib/other")),
+        ),
+        (
+            "mounts[tmpfs].options[nosuid]",
+            "the memory-backed mounts",
+            set(
+                "/HostConfig/Tmpfs/~1tmp",
+                json!("rw,nodev,size=16777216,rprivate"),
+            ),
+        ),
+        (
+            "mounts[tmpfs].options[nodev]",
+            "the memory-backed mounts",
+            set(
+                "/HostConfig/Tmpfs/~1tmp",
+                json!("rw,nosuid,size=16777216,rprivate"),
+            ),
+        ),
+        (
+            "mounts[tmpfs].options[rw]",
+            "the memory-backed mounts",
+            set(
+                "/HostConfig/Tmpfs/~1tmp",
+                json!("ro,nosuid,nodev,size=16777216,rprivate"),
+            ),
+        ),
+        (
+            "mounts[tmpfs].options[size]",
+            "the memory-backed mounts",
+            set(
+                "/HostConfig/Tmpfs/~1tmp",
+                json!("rw,nosuid,nodev,size=65536,rprivate"),
+            ),
+        ),
+        (
+            "mounts[tmpfs].destination",
+            "the memory-backed mounts",
+            Box::new(|b| {
+                let tmpfs = b["HostConfig"]["Tmpfs"].as_object_mut().unwrap();
+                let options = tmpfs.remove("/tmp").unwrap();
+                tmpfs.insert("/var/tmp".into(), options);
+            }),
+        ),
+        (
+            "mounts[tmpfs].type",
+            "the memory-backed mounts",
+            set("/HostConfig/Tmpfs", json!({})),
+        ),
+        (
+            "stop_signal",
+            "the stop signal",
+            set("/Config/StopSignal", json!(9)),
+        ),
+        (
+            "stop_timeout",
+            "the stop timeout",
+            set("/Config/StopTimeout", json!(0)),
+        ),
+        (
+            "restart_policy",
+            "the restart policy",
+            set("/HostConfig/RestartPolicy/Name", json!("always")),
+        ),
+        (
+            "remove",
+            "removal",
+            set("/HostConfig/AutoRemove", json!(true)),
+        ),
+    ]
+}
+
+/// Each compared field: an answer that differs from the recorded one in
+/// just that field gives exactly that difference, and every pair of
+/// `drift::COMPARED` has such a case.
+#[test]
+fn an_answer_that_differs_in_one_field_gives_exactly_that_difference() {
+    let info = recorded_info();
+    let cases = hostile_answers();
+    let maint_cases = maint_hostile_answers();
+    let covered: BTreeSet<(&str, &str)> = cases
+        .iter()
+        .chain(&maint_cases)
+        .map(|(p, w, _)| (*p, *w))
+        .collect();
+    for (path, whats) in drift::COMPARED {
+        for what in *whats {
+            assert!(
+                covered.contains(&(*path, *what)),
+                "no hostile case for {path}: {what}"
+            );
+        }
+    }
+    for name in ["inspect", "inspect-network"] {
+        let plan = plan_of(name);
+        let clean = recorded_body(name);
+        assert_eq!(
+            differs(&clean, &info, &plan, name),
+            Vec::<&str>::new(),
+            "{name}"
+        );
+        for (path, what, change) in &cases {
+            let mut body = clean.clone();
+            change(&mut body);
+            assert_ne!(body, clean, "{path}: the change changes nothing");
+            assert_eq!(
+                differs(&body, &info, &plan, name),
+                [*what],
+                "{name}: {path}"
+            );
         }
     }
 }
 
-/// A recorded container as the current body makes it.
-fn current_inspect(name: &str) -> Value {
-    let mut body = fixture(name)["response"]["body"].clone();
-    body["HostConfig"]["OomScoreAdj"] = json!(500);
-    body
+/// [A5] The open-file and process limits are compared with the service's
+/// own hard limits, not soft with hard: a container whose limits are
+/// equal but not the service's (as if `r_limits` had been ignored and
+/// another default applied) differs.
+#[test]
+fn the_limits_are_the_services_not_merely_equal() {
+    let info = recorded_info();
+    let clean = recorded_body("inspect");
+    let plan = plan_of("inspect");
+    let container: ContainerInspect = serde_json::from_value(clean).unwrap();
+    let service = service_of("inspect");
+    for other in [
+        drift::ServiceLimits {
+            open_files: service.open_files + 1,
+            ..service
+        },
+        drift::ServiceLimits {
+            processes: service.processes - 1,
+            ..service
+        },
+        drift::ServiceLimits {
+            open_files: u64::MAX,
+            processes: u64::MAX,
+        },
+    ] {
+        let found = drift::differences(&container, &info, &plan, &other);
+        let what: Vec<&str> = found.iter().map(|d| d.what).collect();
+        assert_eq!(
+            what,
+            ["the limits on open files and processes"],
+            "{other:?}"
+        );
+    }
+    // No limit (`u64::MAX`) is written by Go as -1.
+    let mut body = recorded_body("inspect");
+    for u in body["HostConfig"]["Ulimits"].as_array_mut().unwrap() {
+        u["Soft"] = json!(-1);
+        u["Hard"] = json!(-1);
+    }
+    let container: ContainerInspect = serde_json::from_value(body).unwrap();
+    let none = drift::ServiceLimits {
+        open_files: u64::MAX,
+        processes: u64::MAX,
+    };
+    assert_eq!(drift::differences(&container, &info, &plan, &none), []);
 }
 
-fn differs(body: &Value, info: &Info, plan: &ContainerPlan) -> Vec<&'static str> {
-    let container: ContainerInspect = serde_json::from_value(body.clone()).unwrap();
-    drift::differences(&container, info, plan)
+// ---------------------------------------------------------------------
+// [C120(1); third review M1, M9] A maintenance container, compared.
+
+const MAINT_NAME: &str = "openseat-maint-0123456789abcdef0123456789abcdef";
+
+/// The maintenance container of `maint-body.json`: `shim maint mkdir` of a
+/// space's data directory, with the category `data/spaces` mounted
+/// beneath the masked roots, as `maint::Maint::plan` makes it.
+fn maint_plan(image: &str) -> ContainerPlan {
+    let spaces = format!("{DATA_ROOT}/data/spaces");
+    ContainerPlan {
+        role: Role::Maint,
+        name: MAINT_NAME.into(),
+        image_id: image.into(),
+        user: (0, 0),
+        work_dir: p("/"),
+        image_env: ImageEnv {
+            path: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+            lang: Some("C.UTF-8".into()),
+        },
+        mounts: vec![Mount {
+            source: p(&spaces),
+            target: p(&spaces),
+            writable: true,
+        }],
+        tmp_bytes: 1 << 20,
+        limits: Limits {
+            memory_bytes: 256 << 20,
+            cpu_quota: 100_000,
+            pids: 16,
+        },
+        network: Net::None,
+        labels: BTreeMap::from([
+            ("openseat.hub".into(), "fixture-hub".into()),
+            ("openseat.maint".into(), "mkdir".into()),
+        ]),
+        shim_args: [
+            "maint",
+            "mkdir",
+            &format!("{spaces}/{SPACE}"),
+            "10001",
+            "10001",
+            "0700",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
+        stop_timeout: Duration::from_secs(5),
+        capabilities: MAINT_CAPABILITIES.to_vec(),
+    }
+}
+
+/// The inspect answer of the maintenance container and its plan: the
+/// recording (`inspect-maint.json`) once there is one, else the answer
+/// assumed from the instance's recording ([`assumed_inspect`]: the roots'
+/// masks in `HostConfig.Tmpfs` like `/tmp`, without `tmpcopyup`, and not
+/// in `Mounts`). **Until the recording exists, what this file shows of
+/// the masks rests on that assumption.**
+fn maint_answer() -> (Value, ContainerPlan) {
+    if is_recorded("inspect-maint") {
+        let image = fixture("create-maint")["args"]["image"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        return (recorded_body("inspect-maint"), maint_plan(&image));
+    }
+    let plan = maint_plan(IMAGE);
+    let answer =
+        assumed_inspect::assumed_inspect(&recorded_body("inspect"), &body(&plan), &"c".repeat(64));
+    (answer, plan)
+}
+
+fn maint_differs(answer: &Value, info: &Info, plan: &ContainerPlan) -> Vec<&'static str> {
+    let container: ContainerInspect = serde_json::from_value(answer.clone()).unwrap();
+    drift::differences(&container, info, plan, &service_of("inspect"))
         .iter()
         .map(|d| d.what)
         .collect()
+}
+
+/// The maintenance body is the reference fixture's but for its
+/// placeholders: what the recorder sends.
+#[test]
+fn the_maintenance_body_is_the_fixtures() {
+    let template = fixture("maint-body");
+    assert_eq!(body(&maint_plan(IMAGE)), fill(&template, IMAGE));
+}
+
+/// The rules of [`assumed_inspect`] give back the recorded answer from the
+/// instance's body: what they assume beyond that is the masks alone.
+#[test]
+fn the_assumed_answer_of_the_instance_is_the_recorded_one() {
+    let fx = fixture("create");
+    let image = arg(&fx["args"], "image");
+    let recorded = recorded_body("inspect");
+    let assumed = assumed_inspect::assumed_inspect(
+        &recorded,
+        &fill(&fixture("create-instance"), image),
+        recorded["Id"].as_str().unwrap(),
+    );
+    assert_eq!(assumed, recorded);
+}
+
+/// A maintenance container as planned does not differ; with the recording
+/// it is the real answer, until then the assumed one (see [`maint_answer`]).
+#[test]
+fn a_maintenance_container_as_planned_does_not_differ() {
+    let (answer, plan) = maint_answer();
+    if !is_recorded("inspect-maint") {
+        assert!(
+            !fixture_dir().join("inspect-maint.json").exists(),
+            "inspect-maint.json is there but not marked recorded"
+        );
+    }
+    assert_eq!(
+        maint_differs(&answer, &recorded_info(), &plan),
+        Vec::<&str>::new()
+    );
+    // Both masks are there, read-only, nothing copied up.
+    let tmpfs = answer["HostConfig"]["Tmpfs"].as_object().unwrap();
+    for root in [DATA_ROOT, RUN_ROOT] {
+        let options = tmpfs[root].as_str().unwrap();
+        assert!(options.split(',').any(|o| o == "ro"), "{root}: {options}");
+        assert!(!options.contains("tmpcopyup"), "{root}: {options}");
+    }
+}
+
+/// The maintenance answer's own cases: the masks, one field each.
+fn maint_hostile_answers() -> Vec<(&'static str, &'static str, Change)> {
+    const MASK: &str = "/HostConfig/Tmpfs/~1var~1lib~1openseat-podman";
+    vec![
+        (
+            "mounts[tmpfs].options[ro]",
+            "the memory-backed mounts",
+            set(
+                MASK,
+                json!("rw,nosuid,nodev,noexec,mode=0755,size=65536,rprivate"),
+            ),
+        ),
+        (
+            "mounts[tmpfs].options[noexec]",
+            "the memory-backed mounts",
+            set(MASK, json!("ro,nosuid,nodev,mode=0755,size=65536,rprivate")),
+        ),
+        (
+            "mounts[tmpfs].options[notmpcopyup]",
+            "the memory-backed mounts",
+            set(
+                MASK,
+                json!("ro,nosuid,nodev,noexec,mode=0755,size=65536,rprivate,tmpcopyup"),
+            ),
+        ),
+        (
+            "mounts[tmpfs].options[mode]",
+            "the memory-backed mounts",
+            set(
+                MASK,
+                json!("ro,nosuid,nodev,noexec,mode=1777,size=65536,rprivate"),
+            ),
+        ),
+        (
+            "mounts[tmpfs].options[size]",
+            "the memory-backed mounts",
+            set(MASK, json!("ro,nosuid,nodev,noexec,mode=0755,rprivate")),
+        ),
+        (
+            "mounts[tmpfs].destination",
+            "the memory-backed mounts",
+            Box::new(|b| {
+                b["HostConfig"]["Tmpfs"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("/run/openseat-ctr");
+            }),
+        ),
+        (
+            "mounts[bind].type",
+            "the mounts",
+            push(
+                "/Mounts",
+                json!({"Type": "tmpfs", "Source": "tmpfs", "Destination": "/var/lib/openseat-podman",
+                       "Options": ["nosuid", "nodev"], "RW": false, "Propagation": "rprivate"}),
+            ),
+        ),
+        (
+            "mounts[bind].options[rw]",
+            "the mounts",
+            set("/Mounts/1/RW", json!(false)),
+        ),
+        (
+            "cap_add",
+            "the capabilities",
+            set("/EffectiveCaps", json!(["CAP_CHOWN"])),
+        ),
+        (
+            "user",
+            "the user",
+            set("/Config/User", json!("10001:10001")),
+        ),
+        (
+            "entrypoint",
+            "the entrypoint",
+            set("/Config/Entrypoint", json!("/bin/sh")),
+        ),
+    ]
+}
+
+/// [C120(1)] Each case of the maintenance answer gives exactly its
+/// difference.
+#[test]
+fn a_maintenance_answer_that_differs_in_one_field_gives_exactly_that_difference() {
+    let info = recorded_info();
+    let (clean, plan) = maint_answer();
+    for (path, what, change) in maint_hostile_answers() {
+        let mut answer = clean.clone();
+        change(&mut answer);
+        assert_ne!(answer, clean, "{path}: the change changes nothing");
+        assert_eq!(maint_differs(&answer, &info, &plan), [what], "{path}");
+    }
+}
+
+/// [A1] A maintenance container has exactly the four capabilities in both
+/// sets; an instance has none.
+#[test]
+fn the_capabilities_follow_the_role() {
+    let info = recorded_info();
+    let (mut answer, maint) = maint_answer();
+    let caps: Vec<String> = MAINT_CAPABILITIES
+        .iter()
+        .map(|c| format!("CAP_{c}"))
+        .collect();
+    assert_eq!(answer["BoundingCaps"], json!(caps));
+    assert_eq!(maint_differs(&answer, &info, &maint), Vec::<&str>::new());
+    answer["EffectiveCaps"] = json!(caps[..3]);
+    assert_eq!(maint_differs(&answer, &info, &maint), ["the capabilities"]);
+    answer["EffectiveCaps"] = Value::Null;
+    answer["BoundingCaps"] = Value::Null;
+    assert_eq!(maint_differs(&answer, &info, &maint), ["the capabilities"]);
+    // An instance with the four: refused.
+    let mut body = recorded_body("inspect");
+    body["BoundingCaps"] = json!(caps);
+    body["EffectiveCaps"] = json!(caps);
+    assert_eq!(
+        differs(&body, &info, &plan_of("inspect"), "inspect"),
+        ["the capabilities"]
+    );
+}
+
+/// [C120(6); third review C4] An absent time zone, sysctl list or `Init`
+/// is read as empty only for a version whose recorded answers leave them
+/// out when empty; a restart policy named `""` is never `no`.
+#[test]
+fn an_absent_key_is_empty_only_for_a_version_that_omits_it() {
+    let mut info = recorded_info();
+    assert!(
+        info.version.version.starts_with("4.9."),
+        "{}",
+        info.version.version
+    );
+    let plan = plan_of("inspect");
+    let clean = recorded_body("inspect");
+    assert!(clean["Config"].get("Timezone").is_none());
+    for key in ["Sysctls", "Init"] {
+        assert!(clean["HostConfig"].get(key).is_none(), "{key}");
+    }
+    assert_eq!(differs(&clean, &info, &plan, "inspect"), Vec::<&str>::new());
+    // Written as empty: equal for any version.
+    let mut written = clean.clone();
+    written["Config"]["Timezone"] = json!("");
+    written["HostConfig"]["Sysctls"] = json!({});
+    written["HostConfig"]["Init"] = json!(false);
+    info.version.version = "5.4.0".into();
+    assert_eq!(
+        differs(&written, &info, &plan, "inspect"),
+        Vec::<&str>::new()
+    );
+    // Left out by a version not known to leave them out: each a difference.
+    assert_eq!(
+        differs(&clean, &info, &plan, "inspect"),
+        ["the time zone", "the first process", "the sysctls"]
+    );
+    let info = recorded_info();
+    let mut nameless = clean.clone();
+    nameless["HostConfig"]["RestartPolicy"]["Name"] = json!("");
+    assert_eq!(
+        differs(&nameless, &info, &plan, "inspect"),
+        ["the restart policy"]
+    );
+    nameless["HostConfig"]
+        .as_object_mut()
+        .unwrap()
+        .remove("RestartPolicy");
+    assert_eq!(
+        differs(&nameless, &info, &plan, "inspect"),
+        ["the restart policy"]
+    );
+}
+
+/// [A1] A field of another type than Podman 4.9 writes does not make the
+/// inspect answer unreadable (liveness reads it too); `drift` reports it.
+#[test]
+fn a_field_of_another_type_is_a_difference_not_an_unreadable_answer() {
+    let info = recorded_info();
+    let mut body = recorded_body("inspect");
+    body["HostConfig"]["ReadonlyRootfs"] = json!("yes");
+    body["Config"]["Cmd"] = json!("exec");
+    let container: ContainerInspect = serde_json::from_value(body).unwrap();
+    assert!(container.state.running.is_some());
+    let what: Vec<&str> = drift::differences(
+        &container,
+        &info,
+        &plan_of("inspect"),
+        &service_of("inspect"),
+    )
+    .iter()
+    .map(|d| d.what)
+    .collect();
+    assert_eq!(what, ["the command", "the read-only root"]);
 }
 
 #[test]
@@ -3370,8 +4328,12 @@ fn each_difference_from_the_plan_is_reported() {
     let info = recorded_info();
     for name in ["inspect", "inspect-network"] {
         let plan = plan_of(name);
-        let clean = current_inspect(name);
-        assert_eq!(differs(&clean, &info, &plan), Vec::<&str>::new(), "{name}");
+        let clean = recorded_body(name);
+        assert_eq!(
+            differs(&clean, &info, &plan, name),
+            Vec::<&str>::new(),
+            "{name}"
+        );
         type Change = (&'static str, Box<dyn Fn(&mut Value)>);
         let changes: Vec<Change> = vec![
             (
@@ -3529,14 +4491,14 @@ fn each_difference_from_the_plan_is_reported() {
         for (what, change) in changes {
             let mut body = clean.clone();
             change(&mut body);
-            let found = differs(&body, &info, &plan);
+            let found = differs(&body, &info, &plan, name);
             assert!(found.contains(&what), "{name}: {what}: {found:?}");
         }
         // Where the host enforces AppArmor or SELinux.
         let mut enforced = info.clone();
         enforced.host.security.apparmor_enabled = Some(true);
         enforced.host.security.selinux_enabled = Some(true);
-        let found = differs(&clean, &enforced, &plan);
+        let found = differs(&clean, &enforced, &plan, name);
         assert_eq!(
             found,
             ["the AppArmor profile", "the process label"],
@@ -3545,13 +4507,16 @@ fn each_difference_from_the_plan_is_reported() {
         let mut confined = clean.clone();
         confined["AppArmorProfile"] = json!("containers-default-0.57.4");
         confined["ProcessLabel"] = json!("system_u:system_r:container_t:s0:c1,c2");
-        assert_eq!(differs(&confined, &enforced, &plan), Vec::<&str>::new());
+        assert_eq!(
+            differs(&confined, &enforced, &plan, name),
+            Vec::<&str>::new()
+        );
         // What `info` does not say is a difference, not "not enabled".
         let mut silent = info.clone();
         silent.host.security.apparmor_enabled = None;
         silent.host.security.selinux_enabled = None;
         assert_eq!(
-            differs(&clean, &silent, &plan),
+            differs(&clean, &silent, &plan, name),
             ["the AppArmor profile", "the process label"]
         );
         // Another plan's limits and mounts differ from this container.
@@ -3559,7 +4524,7 @@ fn each_difference_from_the_plan_is_reported() {
         other.limits.pids += 1;
         other.tmp_bytes += 1;
         other.mounts.pop();
-        let found = differs(&clean, &info, &other);
+        let found = differs(&clean, &info, &other, name);
         for what in [
             "the process limit",
             "the memory-backed mounts",
@@ -3569,11 +4534,130 @@ fn each_difference_from_the_plan_is_reported() {
         }
     }
     // What is shown of the answer is escaped and cut.
-    let mut body = current_inspect("inspect");
+    let mut body = recorded_body("inspect");
     body["AppArmorProfile"] = json!(format!("x\n\u{1b}{}", "y".repeat(1000)));
     let container: ContainerInspect = serde_json::from_value(body).unwrap();
-    let found = drift::differences(&container, &info, &plan_of("inspect"));
+    let found = drift::differences(
+        &container,
+        &info,
+        &plan_of("inspect"),
+        &service_of("inspect"),
+    );
     let text = found[0].to_string();
     assert!(!text.contains('\n') && !text.contains('\u{1b}'), "{text}");
     assert!(text.len() < 400, "{}", text.len());
+}
+
+// ---------------------------------------------------------------------
+// [4.3-C third review A2] After a create whose answer is not libpod's,
+// the container of the plan's name is deleted; where the runtime may
+// still be making it, the error says it may exist.
+
+#[tokio::test]
+async fn create_deletes_by_name_after_an_answer_that_is_not_libpods() {
+    let name = format!("openseat-{INSTANCE}");
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "an undocumented status",
+            b"HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+                .to_vec(),
+        ),
+        (
+            "a body cut short",
+            b"HTTP/1.1 201 Created\r\nContent-Length: 100\r\n\r\n{\"Id\":".to_vec(),
+        ),
+        (
+            "a body said to be too long",
+            b"HTTP/1.1 201 Created\r\nContent-Length: 9999999\r\n\r\n{}".to_vec(),
+        ),
+        (
+            "a length that is not a number",
+            b"HTTP/1.1 201 Created\r\nContent-Length: x\r\n\r\n{}".to_vec(),
+        ),
+    ];
+    for (what, raw) in cases {
+        let deleted = fixture("delete");
+        let fake = Fake::start(move |seen| {
+            if seen.method == "POST" {
+                Reply::Raw(raw.clone())
+            } else {
+                Reply::of(&deleted)
+            }
+        });
+        let err = fake
+            .client(TIMEOUT)
+            .create(&instance_plan(IMAGE))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ApiError::Decode(m) if m.contains("was deleted") && m.contains(&name)),
+            "{what}: {err:?}"
+        );
+        let seen = fake.seen();
+        assert_eq!(seen.len(), 2, "{what}");
+        assert_eq!(seen[1].method, "DELETE", "{what}");
+        assert_eq!(
+            seen[1].target,
+            format!("{PREFIX}/containers/{name}?force=true")
+        );
+    }
+}
+
+#[tokio::test]
+async fn create_says_a_container_may_exist_when_the_answer_was_lost() {
+    let name = format!("openseat-{INSTANCE}");
+    // Sent, then the connection closed before an answer: the runtime may
+    // still be making it, so nothing is deleted now.
+    let fake = Fake::start(|_| Reply::Raw(Vec::new()));
+    let err = fake
+        .client(TIMEOUT)
+        .create(&instance_plan(IMAGE))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ApiError::LeftOver { name: n, message }
+            if n == &name && message.contains("look it up")),
+        "{err:?}"
+    );
+    assert_eq!(fake.seen().len(), 1, "nothing but the create");
+    // A documented refusal made nothing; a 409 names another container of
+    // that name, which is not deleted.
+    for code in [404, 409, 500] {
+        let fake = Fake::start(move |_| refusal(code));
+        let err = fake
+            .client(TIMEOUT)
+            .create(&instance_plan(IMAGE))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ApiError::Status { code: c, .. } if c == code),
+            "{err:?}"
+        );
+        assert_eq!(fake.seen().len(), 1, "{code}");
+    }
+    // Nothing connected: nothing was sent, nothing may exist.
+    let absent = tempfile::Builder::new()
+        .prefix("ospod")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let client = Client::new(
+        api::socket_connector(absent.path().to_owned(), "podman.sock".into(), Owner::Own),
+        TIMEOUT,
+    );
+    let err = client.create(&instance_plan(IMAGE)).await.unwrap_err();
+    assert!(matches!(err, ApiError::Unavailable(_)), "{err:?}");
+}
+
+/// [4.3-C third review A3] Where a key is in both label maps, the value
+/// that is longer as Go writes it counts, not the one with more bytes.
+#[test]
+fn check_image_keeps_the_value_longer_as_go_writes_it() {
+    let angled = BTreeMap::from([("org.x".to_owned(), "<".repeat(2800))]);
+    let plain = BTreeMap::from([("org.x".to_owned(), "a".repeat(2801))]);
+    assert!(spec::labels_len(&angled) > spec::MAX_IMAGE_LABEL_BYTES);
+    assert!(spec::labels_len(&plain) < spec::MAX_IMAGE_LABEL_BYTES);
+    for (labels, config) in [(&angled, &plain), (&plain, &angled)] {
+        let err = api::check_image(&image_with(json!(labels), json!(config))).unwrap_err();
+        assert!(matches!(err, ApiError::ImageUnusable(_)), "{err:?}");
+    }
 }

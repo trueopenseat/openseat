@@ -316,8 +316,8 @@ fn random_hex() -> io::Result<String> {
 
 /// Reads the record `name` in `dir` as the Hub does (C94): opened with
 /// `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY`, so that a link is
-/// refused and a pipe returns at once; then only a regular file owned by
-/// `owner`, of at most [`MAX_SIZE`] bytes, is read.
+/// refused and a pipe returns at once; then only a regular file with one
+/// name, owned by `owner`, of at most [`MAX_SIZE`] bytes, is read.
 pub fn read_claims(dir: BorrowedFd<'_>, name: &str, owner: u32) -> io::Result<ExitRecord> {
     single(name)?;
     let flags =
@@ -332,6 +332,14 @@ pub fn read_claims(dir: BorrowedFd<'_>, name: &str, owner: u32) -> io::Result<Ex
     let stat = rustix::fs::fstat(&fd)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return Err(invalid("the exit record is not a regular file"));
+    }
+    // A second name may be anywhere its maker could write, and changed
+    // there (C120(6)): no claim.
+    if stat.st_nlink != 1 {
+        return Err(invalid(format!(
+            "the exit record has {} names; a record has one",
+            stat.st_nlink
+        )));
     }
     if stat.st_uid != owner {
         return Err(invalid(format!(

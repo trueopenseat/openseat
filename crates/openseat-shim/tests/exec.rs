@@ -706,6 +706,13 @@ fn read_claims_refuses_a_link_a_fifo_another_owner_and_a_large_file() {
     std::fs::create_dir(dir.path().join("dir")).unwrap();
     assert!(exit::read_claims(fd.as_fd(), "dir", me).is_err());
     assert!(exit::read_claims(fd.as_fd(), "../good", me).is_err());
+
+    // A record with a second name (C120(6)): no claim, under either name.
+    std::fs::hard_link(dir.path().join("good"), dir.path().join("second")).unwrap();
+    for name in ["good", "second"] {
+        let e = exit::read_claims(fd.as_fd(), name, me).unwrap_err();
+        assert!(e.to_string().contains("2 names"), "{name}: {e}");
+    }
 }
 
 // ------------------------------------------------------------------- relay
@@ -849,6 +856,113 @@ fn maint_packs_unpacks_empties_makes_and_removes() {
     assert!(removed.status.success(), "{removed:?}");
     assert!(!tree.exists());
     assert!(Path::new("/etc/passwd").exists());
+}
+
+/// [C120(6)] `check-dir` says whether a directory has exactly the owner
+/// and mode asked; a `mkdir` that cannot give them leaves no directory.
+#[test]
+fn maint_check_dir_and_a_failed_mkdir_leaves_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let me = rustix::process::geteuid().as_raw();
+    let gid = rustix::process::getegid().as_raw();
+    let (me_s, gid_s) = (me.to_string(), gid.to_string());
+    let made = dir.path().join("made");
+    let mkdir = maint(&[s("mkdir"), &made, s(&me_s), s(&gid_s), s("0700")]);
+    assert!(mkdir.status.success(), "{mkdir:?}");
+    let check = |path: &Path, uid: &str, gid: &str, mode: &str| {
+        maint(&[s("check-dir"), path, s(uid), s(gid), s(mode)])
+    };
+    assert_eq!(check(&made, &me_s, &gid_s, "0700").status.code(), Some(0));
+    let other = (me + 1).to_string();
+    let wrong = check(&made, &other, &gid_s, "0700");
+    assert_eq!(wrong.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&wrong.stderr).contains("with mode 0700, not"),
+        "{wrong:?}"
+    );
+    assert_eq!(check(&made, &me_s, &gid_s, "0750").status.code(), Some(1));
+    std::os::unix::fs::symlink(&made, dir.path().join("link")).unwrap();
+    assert_eq!(
+        check(&dir.path().join("link"), &me_s, &gid_s, "0700")
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        check(&dir.path().join("absent"), &me_s, &gid_s, "0700")
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(check(&made, "x", &gid_s, "0700").status.code(), Some(1));
+
+    // A `mkdir` whose `chown` fails: as a user who may not give a
+    // directory away (the test's own user, or, under root, `nobody`).
+    let open = dir.path().join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&open, PermissionsExt::from_mode(0o777)).unwrap();
+    let target = open.join("d");
+    let mut command = Command::new(&*SHIM);
+    command.arg("maint").arg("mkdir").arg(&target);
+    if me == 0 {
+        use std::os::unix::process::CommandExt;
+        command.uid(65534).gid(65534).args(["0", "0", "0700"]);
+    } else {
+        command.args([&other, &gid_s, "0700"]);
+    }
+    let failed = command.output().unwrap();
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("it was removed"),
+        "{failed:?}"
+    );
+    assert!(!target.exists(), "no directory of the wrong owner is left");
+}
+
+#[test]
+fn maint_clear_empties_a_tree_and_leaves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("kept"), b"kept").unwrap();
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("d/e")).unwrap();
+    std::fs::write(tree.join("d/e/f"), b"x").unwrap();
+    std::fs::write(tree.join("exit"), b"status=0\n").unwrap();
+    std::os::unix::fs::symlink(&outside, tree.join("out")).unwrap();
+    std::os::unix::fs::symlink(&outside, tree.join("d/out")).unwrap();
+    // A directory of another id that no one may enter (mode 0000) is
+    // still emptied (C94), as maintenance does with `DAC_OVERRIDE`. Only a
+    // test under root can make it another id's and still pass it; as
+    // another user the directory stays the test's own, with mode 0700.
+    let me = rustix::process::geteuid().as_raw();
+    if me == 0 {
+        std::os::unix::fs::chown(tree.join("d"), Some(65534), Some(65534)).unwrap();
+        std::fs::set_permissions(
+            tree.join("d"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o000),
+        )
+        .unwrap();
+    } else {
+        std::fs::set_permissions(
+            tree.join("d"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+    }
+    let cleared = maint(&[s("clear"), &tree]);
+    assert!(cleared.status.success(), "{cleared:?}");
+    assert!(tree.is_dir());
+    assert_eq!(std::fs::read_dir(&tree).unwrap().count(), 0);
+    assert_eq!(std::fs::read(outside.join("kept")).unwrap(), b"kept");
+    // The tree itself given as a link is refused, and nothing is removed.
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    assert_eq!(maint(&[s("clear"), &link]).status.code(), Some(1));
+    assert!(outside.join("kept").exists());
+    assert_eq!(maint(&[s("clear")]).status.code(), Some(2));
 }
 
 #[test]

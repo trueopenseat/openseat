@@ -209,32 +209,7 @@ impl SystemdBackend {
     /// `finish_build`, scratch directories made before `prepare_build`).
     /// Succeeds when there is nothing.
     pub async fn discard_resolution(&self, id: openseat_types::id::BuildId) -> Result<()> {
-        let unit = build_unit(id);
-        // A stop can arrive before the helper has started the unit, which
-        // then runs and makes the removal refuse: stop and remove again, a
-        // few times, before giving up until the next start of the Hub.
-        let mut removed = Ok(());
-        for attempt in 0..4 {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            let _ = self.client.stop(&unit, Duration::ZERO).await;
-            removed = match self
-                .client
-                .perform(Operation::RemoveBuild {
-                    build_id: id,
-                    environment_key: crate::env::resolve_key(id),
-                })
-                .await
-            {
-                Ok(()) => Ok(()),
-                Err(e) if e.is_not_found() => Ok(()),
-                Err(e) => Err(Error::from(e)),
-            };
-            if removed.is_ok() {
-                break;
-            }
-        }
+        let removed = discard_build(&self.client, id, crate::env::resolve_key(id)).await;
         let owned = self.builder.discard_resolution(id);
         removed.and(owned)
     }
@@ -787,6 +762,43 @@ impl Backend for SystemdBackend {
     }
 }
 
+/// Stops the build unit of `id` and has the helper remove what is still
+/// the unit's: its scratch directory and the unfinished tree at `key`'s
+/// place. A tree the helper already handed to the Hub is left to the Hub.
+/// Succeeds when there is nothing.
+async fn discard_build(
+    client: &HelperClient,
+    id: openseat_types::id::BuildId,
+    key: String,
+) -> Result<()> {
+    let unit = build_unit(id);
+    // A stop can arrive before the helper has started the unit, which
+    // then runs and makes the removal refuse: stop and remove again, a
+    // few times, before giving up until the next call.
+    let mut removed = Ok(());
+    for attempt in 0..4 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let _ = client.stop(&unit, Duration::ZERO).await;
+        removed = match client
+            .perform(Operation::RemoveBuild {
+                build_id: id,
+                environment_key: key.clone(),
+            })
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(e) if e.is_not_found() => Ok(()),
+            Err(e) => Err(Error::from(e)),
+        };
+        if removed.is_ok() {
+            break;
+        }
+    }
+    removed
+}
+
 /// Runs a build in a build unit. The helper makes the unit's commands
 /// itself from the procedure's name; the commands in the job are what the
 /// `process` backend runs and are not sent.
@@ -800,6 +812,18 @@ impl BuildRunner for HelperRunner {
     /// the build's runtime directory, which the helper shows to the unit.
     fn proxy_socket(&self, build: openseat_types::id::BuildId) -> Option<PathBuf> {
         Some(self.layout.build_proxy_socket(build))
+    }
+
+    /// A build unit writes as a user of its own: only the helper can
+    /// remove what it left. Its unit is stopped first.
+    fn discard(
+        &self,
+        key: &str,
+        build: openseat_types::id::BuildId,
+    ) -> crate::backend::BoxFuture<'static, Result<()>> {
+        let client = Arc::clone(&self.client);
+        let key = key.to_owned();
+        Box::pin(async move { discard_build(&client, build, key).await })
     }
 
     /// A resolution unit: `prepare_build` makes the scratch and output
@@ -1144,7 +1168,22 @@ fn move_error(operation: &str, error: HelperError) -> Error {
         // Asked again by the frame of a move; a refusal by a rule is not.
         crate::error::busy("the space's data", format!("`{operation}`: {error}"))
     } else {
-        error.into()
+        // The helper answers `refused`, `invalid` and `not_found` only
+        // before the request changed anything (C117, C119): the frame of a
+        // move goes on past them. Everything else, a walk stopped part-way
+        // (`failed`) or a helper that did not answer, may have changed
+        // something, and the same request is asked again.
+        match &error {
+            HelperError::Refused {
+                code: protocol::HelperErrorCode::Refused | protocol::HelperErrorCode::Invalid,
+                ..
+            } => crate::error::refused(format!("`{operation}`"), error.to_string()),
+            HelperError::Refused {
+                code: protocol::HelperErrorCode::NotFound,
+                ..
+            } => crate::error::not_found(format!("`{operation}`"), error.to_string()),
+            _ => error.into(),
+        }
     }
 }
 
@@ -1790,7 +1829,11 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::InstanceLost);
         assert!(err.message.contains("is running"), "{}", err.message);
-        assert_eq!(crate::error::Error::of(&err), None);
+        // A refusal by a rule changed nothing (C119).
+        assert_eq!(
+            crate::error::Error::of(&err),
+            Some(crate::error::Error::Refused("`space_data_empty`".into()))
+        );
     }
 
     /// Busy is asked again by the frame of a move; a refusal by a rule is
@@ -1817,6 +1860,9 @@ mod tests {
                 .unwrap_err(),
             Backend::hand_over_space(&backend, space).await.unwrap_err(),
             Backend::take_space(&backend, space).await.unwrap_err(),
+            // Asked while a move works on the space: busy too (J10).
+            Backend::prepare_space(&backend, space).await.unwrap_err(),
+            Backend::remove_space(&backend, space).await.unwrap_err(),
         ] {
             let read = crate::error::Error::of(&err);
             assert!(
@@ -1837,8 +1883,69 @@ mod tests {
             BuildSettings::default(),
         );
         let err = Backend::hand_over_space(&backend, space).await.unwrap_err();
-        assert_eq!(crate::error::Error::of(&err), None);
+        assert_eq!(
+            crate::error::Error::of(&err),
+            Some(crate::error::Error::Refused("`hand_over_space`".into()))
+        );
+        assert!(!crate::error::Error::of(&err).unwrap().retryable());
         assert_ne!(err.code, ErrorCode::DeployInProgress);
+    }
+
+    /// What a move's frame reads of each answer of the helper (C119):
+    /// `not_found`, `refused` and `invalid` changed nothing; `failed`, a
+    /// walk stopped part-way, and a helper that cannot be reached may have
+    /// changed something, and carry no mark.
+    #[tokio::test]
+    async fn the_answers_of_a_move_say_whether_nothing_was_changed() {
+        use crate::error::Error as Marked;
+        let dir = tempfile::Builder::new()
+            .prefix("oss")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let space = SpaceId::new();
+        for (at, code, read) in [
+            (
+                "n",
+                HelperErrorCode::NotFound,
+                Some(Marked::NotFound("`take_space`".into())),
+            ),
+            (
+                "r",
+                HelperErrorCode::Refused,
+                Some(Marked::Refused("`take_space`".into())),
+            ),
+            (
+                "i",
+                HelperErrorCode::Invalid,
+                Some(Marked::Refused("`take_space`".into())),
+            ),
+            ("f", HelperErrorCode::Failed, None),
+        ] {
+            let helper = FakeHelper::start(Arc::new(move |_: &Request| Outcome::Error {
+                code,
+                message: "the helper's words".into(),
+            }));
+            let backend = SystemdBackend::new(
+                Layout::new(dir.path().join(at).join("d"), dir.path().join(at).join("r")),
+                HelperClient::new(&helper.socket),
+                BuildSettings::default(),
+            );
+            let err = Backend::take_space(&backend, space).await.unwrap_err();
+            assert_eq!(crate::error::Error::of(&err), read, "{code:?}");
+            assert!(
+                err.message.contains("the helper's words"),
+                "{}",
+                err.message
+            );
+        }
+        // Nobody answers at all.
+        let backend = SystemdBackend::new(
+            Layout::new(dir.path().join("u/d"), dir.path().join("u/r")),
+            HelperClient::new(dir.path().join("no-socket")),
+            BuildSettings::default(),
+        );
+        let err = Backend::hand_over_space(&backend, space).await.unwrap_err();
+        assert_eq!(crate::error::Error::of(&err), None);
     }
 
     #[tokio::test]
@@ -2343,6 +2450,35 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    /// A build whose caller gave up (a backend stop drops it) leaves its
+    /// unit running; `discard` stops that unit and has the helper remove
+    /// what it wrote, before the Hub puts an earlier environment back.
+    #[tokio::test]
+    async fn a_cancelled_build_is_stopped_and_discarded_through_the_helper() {
+        let f = fixture(UnitState::Active);
+        let runner = HelperRunner {
+            client: Arc::new(HelperClient::new(&f.helper.socket)),
+            layout: f.layout.clone(),
+        };
+        let job = job(&f.layout);
+        let cut = tokio::time::timeout(Duration::from_millis(300), runner.run(&job)).await;
+        assert!(cut.is_err(), "the build was still running");
+        assert!(
+            f.units
+                .lock()
+                .unwrap()
+                .contains_key(&build_unit(job.build_id)),
+            "nothing stopped it"
+        );
+        runner
+            .discard(&job.environment_key, job.build_id)
+            .await
+            .unwrap();
+        let operations = f.helper.operations();
+        assert_eq!(operations[operations.len() - 2..], ["stop", "remove_build"]);
+        assert!(f.units.lock().unwrap().is_empty(), "the unit was stopped");
     }
 
     #[tokio::test]

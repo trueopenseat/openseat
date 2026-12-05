@@ -886,6 +886,13 @@ pub trait RunRepo: Send + Sync {
     /// Every run that is `queued` or `running`, oldest first.
     fn list_unfinished_runs(&self) -> impl Future<Output = StoreResult<Vec<Run>>> + Send;
 
+    /// The runs of one space that are `queued` or `running`, oldest first:
+    /// what a move waits on (C119).
+    fn list_unfinished_runs_of(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Vec<Run>>> + Send;
+
     /// Writes the run if its stored revision is the given one and its
     /// stored state is `expected`. Returns the stored row.
     fn update_run(
@@ -1850,6 +1857,12 @@ pub trait RebuildRepo: Send + Sync {
     fn unsettled_rebuilds(
         &self,
     ) -> impl Future<Output = StoreResult<Vec<(RebuildRow, Vec<RebuildSpaceRow>)>>> + Send;
+    /// The rebuild made next after `rebuild`: the oldest by creation time
+    /// and then by id, without its spaces. `None` when there is none.
+    fn next_rebuild(
+        &self,
+        rebuild: &RebuildRow,
+    ) -> impl Future<Output = StoreResult<Option<RebuildRow>>> + Send;
 }
 
 /// What the Hub found in images (stage 4.3, C81): one row per image id.

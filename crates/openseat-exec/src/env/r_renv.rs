@@ -165,6 +165,7 @@ mod tests {
         EnvironmentSpec {
             steps: Vec::new(),
             bundle: None,
+            before_replacing: None,
             key: "a".repeat(64),
             kind: EnvKind::RRenv,
             lockfile: "/bundle/renv.lock".into(),

@@ -1194,3 +1194,169 @@ fn a_move_gives_inner_hard_links_and_sockets_and_stops_when_asked() {
     }
     scene.untouched();
 }
+
+/// A link or a socket with a second name is refused by a move's walk too,
+/// whether the name is inside the tree or outside, and when the second
+/// name is made after the walk saw the entry (C118(3), J4).
+#[test]
+fn a_link_or_a_socket_with_a_second_name_is_refused_by_a_move() {
+    if skip_unless_root("giving a tree to another user") {
+        return;
+    }
+    let giver = walk::Ids {
+        uid: 61_192,
+        gid: 61_192,
+    };
+    let taker = walk::Ids {
+        uid: 61_193,
+        gid: 61_193,
+    };
+    let never = || false;
+    for kind in ["link", "socket"] {
+        let make = |path: &Path| {
+            if kind == "link" {
+                std::os::unix::fs::symlink("canary", path).unwrap();
+            } else {
+                drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+            }
+            std::os::unix::fs::lchown(path, Some(giver.uid), Some(giver.gid)).unwrap();
+        };
+        // A second name inside the tree, and one outside.
+        for second in ["inside", "outside"] {
+            let scene = Scene::new();
+            make(&scene.tree.join("e"));
+            let other = if second == "inside" {
+                scene.tree.join("e2")
+            } else {
+                scene.outside.join("e2")
+            };
+            std::fs::hard_link(scene.tree.join("e"), &other).unwrap();
+            // The canary's snapshot reads files, and a socket is none.
+            let watched = !(kind == "socket" && second == "outside");
+            let scene = Scene {
+                before: if watched {
+                    snapshot(&scene.outside)
+                } else {
+                    BTreeMap::new()
+                },
+                ..scene
+            };
+            for change in [false, true] {
+                let result = walk::give_between(
+                    scene.tree_fd().as_fd(),
+                    Some(giver),
+                    taker,
+                    change,
+                    walk::Allow::MOVE,
+                    &never,
+                );
+                let Err(walk::GiveError::Refused(refusal)) = result else {
+                    panic!("a {kind} with a second name {second} was given: {result:?}");
+                };
+                assert!(refusal.reason.contains("hard link"), "{refusal}");
+            }
+            assert_eq!(
+                std::fs::symlink_metadata(&other).unwrap().uid(),
+                giver.uid,
+                "{kind} {second}"
+            );
+            if watched {
+                scene.untouched();
+            }
+        }
+        // The second name is made after the walk looked at the entry and
+        // before it gives it: the walk's own question before each entry
+        // is the moment.
+        let scene = Scene::new();
+        make(&scene.tree.join("e"));
+        let (entry, other) = (scene.tree.join("e"), scene.outside.join("late"));
+        let asked = std::cell::Cell::new(0);
+        let late = || {
+            asked.set(asked.get() + 1);
+            // The second question is the change pass's, for `e`.
+            if asked.get() == 2 {
+                std::fs::hard_link(&entry, &other).unwrap();
+            }
+            false
+        };
+        let result = walk::give_between(
+            scene.tree_fd().as_fd(),
+            Some(giver),
+            taker,
+            true,
+            walk::Allow::MOVE,
+            &late,
+        );
+        let Err(walk::GiveError::Refused(refusal)) = result else {
+            panic!("a {kind} given a second name during the walk was given: {result:?}");
+        };
+        assert!(refusal.reason.contains("hard link"), "{refusal}");
+        assert_eq!(
+            std::fs::symlink_metadata(&other).unwrap().uid(),
+            giver.uid,
+            "{kind}"
+        );
+    }
+}
+
+/// The count of names keeps 32 bytes for each file with several names, up
+/// to a bound; a tree just over it is refused before anything changes
+/// (J6).
+#[test]
+fn a_tree_with_more_hard_linked_files_than_the_bound_is_refused() {
+    if skip_unless_root("giving a tree to another user") {
+        return;
+    }
+    let giver = walk::Ids {
+        uid: 61_194,
+        gid: 61_194,
+    };
+    let taker = walk::Ids {
+        uid: 61_195,
+        gid: 61_195,
+    };
+    let bound = walk::Allow {
+        max_linked_files: 3,
+        ..walk::Allow::MOVE
+    };
+    let never = || false;
+    let scene = Scene::new();
+    for n in 0..3 {
+        let one = scene.tree.join(format!("f{n}"));
+        std::fs::write(&one, b"x").unwrap();
+        std::fs::hard_link(&one, scene.tree.join(format!("g{n}"))).unwrap();
+    }
+    for path in owners_beneath(&scene.tree).keys() {
+        std::os::unix::fs::lchown(scene.tree.join(path), Some(giver.uid), Some(giver.gid)).unwrap();
+    }
+    // At the bound: taken.
+    walk::give_between(
+        scene.tree_fd().as_fd(),
+        Some(giver),
+        giver,
+        false,
+        bound,
+        &never,
+    )
+    .unwrap();
+    // One more: refused, and nothing changed.
+    std::fs::write(scene.tree.join("f3"), b"x").unwrap();
+    std::fs::hard_link(scene.tree.join("f3"), scene.tree.join("g3")).unwrap();
+    std::os::unix::fs::lchown(scene.tree.join("f3"), Some(giver.uid), Some(giver.gid)).unwrap();
+    let result = walk::give_between(
+        scene.tree_fd().as_fd(),
+        Some(giver),
+        taker,
+        true,
+        bound,
+        &never,
+    );
+    let Err(walk::GiveError::Refused(refusal)) = result else {
+        panic!("a tree over the bound was given: {result:?}");
+    };
+    assert!(refusal.reason.contains("than the 3"), "{refusal}");
+    assert!(refusal.reason.contains("copies"), "{refusal}");
+    for (path, owner) in owners_beneath(&scene.tree) {
+        assert_eq!(owner, (giver.uid, giver.gid), "{}", path.display());
+    }
+}

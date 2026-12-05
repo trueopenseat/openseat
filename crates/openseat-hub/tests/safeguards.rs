@@ -490,6 +490,7 @@ impl Environments for Planner {
             steps: Vec::new(),
             bundle: None,
             image: None,
+            before_replacing: None,
         })
     }
 

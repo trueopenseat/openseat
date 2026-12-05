@@ -529,7 +529,9 @@ must be built again in its place, but instances or runs on this node still
 use it. Such an environment's record was changed while the Hub ran: a Hub
 that starts does not start spaces whose environment was built for another
 platform. The message names the spaces. Restart the Hub, or cancel their
-runs under way (`openseat runs cancel`), then deploy again.
+runs under way (`openseat runs cancel`), then deploy again. It is checked
+again right before the build: an instance that a request starts meanwhile
+waits for the build, and has the deployment refused the same way.
 
 ## The plan phase
 
@@ -1871,6 +1873,53 @@ the two ranges must not overlap), run the set-up again and restart the
 Hub.
 
 ## Problems without a code
+
+### A space stays stopped after a move
+
+A move stops the space, has its data handed from the old backend to the
+new one, and starts it there. When a step of the move or of its undo
+fails, the space stays stopped, and the Hub tries the step again without
+end: after 1, 5, 15 and 60 seconds, then every minute. It does so also
+after a restart of the Hub. Nothing else waits for it: other spaces
+start, and later rebuilds run.
+
+`openseat admin status` names each such space, with the backends, how
+often the step was tried, when last, and its error.
+`openseat admin rebuilds <id>` shows the space's row of the move: its
+state stays `deploying`, its `phase` says where the move is, and its
+reason says how often and when the step was tried last, with the error.
+
+| Phase | Where the data is | What the Hub tries again |
+|---|---|---|
+| `stopping`, `draining` | On the old backend. | The space starts there again. |
+| `handed_over` | Being handed over: on the old backend, or with the Hub's user. | The hand-over, to its end, then the old backend takes the data back. |
+| `taken` | With the Hub's user, or taken by the new backend. | The take, to its end, then the new backend hands the data back. |
+| `deploying`, `giving_back` | On the new backend. | The new backend hands the data back to the Hub's user. |
+| `given_back` | With the Hub's user. | The old backend takes it. |
+
+A step is repeated when its error does not show that nothing was
+changed: a helper that did not answer, a walk of the data stopped
+part-way, or `busy`. The same request finishes what the step left. A step
+is not repeated when its error shows that nothing was changed: a refusal
+by a rule, nothing found, or a stopped backend. The move then goes on with
+its next step.
+
+What to do depends on the error:
+
+- `backend.stopped`: the old backend was stopped, and it takes no data
+  back while it is stopped. Open it with
+  `openseat admin backends open <name>`; the next try ends the move.
+- `busy`, or a unit or process of the space's user that still runs:
+  this ends by itself.
+- An error of `openseat-helper` on that host: run `openseat-hub check`
+  there, and read the helper's log. The data is safe, with the Hub's user
+  or on one of the two backends. It is never on both.
+
+Deleting the space ends the tries and removes its data on both backends
+and with the Hub's user. If a step is under way, the deletion waits for
+it up to a minute. If the step does not end in that time, the deletion
+is refused with `deploy.in_progress`; the move goes on as before, and the
+space can be deleted again.
 
 ### A variant's address is not found
 

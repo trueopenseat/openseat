@@ -197,6 +197,25 @@ Not tried: aarch64, Podman, Kubernetes, a host directory as the volume.
     and the file of the `rockylinux:9` image lists it. The
     helper now warns at its start when the file does not list it, instead
     of leaving it to the first unit to fail with status 217.
+    The helper writes the account when it chooses an id, and again for
+    every id its data holds when it starts (the records are in `/run`).
+    It does not choose an id that the name service resolves to an
+    account it did not make, that systemd gave to a dynamic user
+    (`/run/systemd/dynamic-uid/`), or that a live process holds; it asks
+    the name service through `getent`. It needs to see the processes of
+    every user: with `/proc` mounted with `hidepid=` or `subset=pid`, moves,
+    new spaces and builds, and removals of spaces are refused with what to
+    change.
+*   **No kernel keyrings for content.** On the `systemd` kind, no unit
+    that runs content (instances, builds, runs and the probe) can use the
+    kernel's keyrings: `keyctl`, `add_key` and `request_key` fail with
+    `EPERM`, as the other refused calls do (`SystemCallFilter=~@keyring`
+    after `@system-service`). The kernel keeps a keyring for each user
+    id, shared by every process of it and outliving its units, and the
+    helper gives a space's id to another space once the first is gone.
+    Software that keeps credentials in a kernel keyring (for example a
+    Kerberos ticket cache of type `KEYRING`) must keep them in a file
+    instead.
 *   **Ubuntu 26.04 confines `pasta` by AppArmor**, and its profile does
     not allow the namespaces of the Hub (above). The package now ships a
     profile of its own, `/etc/apparmor.d/openseat-pasta`: the rules of
@@ -234,6 +253,26 @@ unpacking environments, checking a finished build, removing trees) by
 rules that refuse links leading out, devices, set-id files, hard links and
 trees too deep or too large, naming the entry. `shim selftest` prints what
 an image is; `shim probe` makes the attempts of the protection probes.
+
+**Maintenance containers** (stage 4, piece 4.3-M). The Hub makes them in
+the `podman` kind's trees, where it cannot write itself: the categories
+under `data`, a space's data directory, a run's directory, a bundle
+unpacked from the Hub's archive, an environment made read-only, a
+runtime directory emptied (`shim maint clear`, which removes every entry
+and leaves the directory), and a tree removed. A directory is made only
+after `shim maint check-dir` (read-only) found it absent or not as asked;
+`mkdir` then fails on one with another owner or mode. Each container is
+inspected and compared before it starts. Each runs `shim maint` as
+its only process, as the runtime user (id 0 of its mapping) with the
+four capabilities `CHOWN`, `DAC_OVERRIDE`, `FOWNER` and `FSETID`, no
+network, and one tree mounted, with at most one of the Hub's operation
+directories. Both roots of the kind's trees are first covered by an
+empty, read-only memory file system of the container, so that a link
+the image holds there cannot send a mount elsewhere. The Hub learns how
+it ended only from the exit status (0 done, 1 refused or failed, 2 not
+understood): its log driver is `none`, so the shim's message is not
+kept. A container the Hub could not delete is removed at the Hub's next
+start, with any operation directory a stopped Hub left.
 
 It has to run in images whose C library is unknown, or that have none, so
 it is a static program for musl (`x86_64-unknown-linux-musl`;
@@ -341,9 +380,20 @@ command left is never what remains; a missing record means the instance
 is lost (C97). A directory at `exit` that the shim cannot remove (one
 holding a directory of mode 0000) means no record too.
 
-As pid 1 no process of the command is left when the record is written.
-Anywhere else (only the tests), a process that escaped the sweep could
-replace the record afterwards.
+As pid 1 no process of the command's own container is left when the
+record is written. Anywhere else (only the tests), a process that escaped
+the sweep could replace the record afterwards.
+
+The record is still a claim of the space, not a fact about one container
+(C118). Every container of a space runs under one host id and shares the
+space's data, so a container that still runs can be handed a descriptor
+of another's record and change it after that one's shim has gone. So the
+exit status always comes from Podman's own answer, a kill for memory is
+taken from Podman where Podman reports one, a record saying a time limit
+ended the command is believed only when the Hub's own clock says the
+limit had passed, and nothing that reaches beyond the space rests on a
+record. The record of a maintenance container, which runs no content, is
+the shim's own.
 
 If the log cannot be opened, the environment file cannot be read, the
 relay cannot listen or the command cannot be started, the record says so:

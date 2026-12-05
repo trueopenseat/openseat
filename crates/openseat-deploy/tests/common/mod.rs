@@ -178,6 +178,13 @@ impl Backend for Scripted {
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let mut held = self.hold_prepare.subscribe();
         let _ = held.wait_for(|held| !*held).await;
+        // As the environment builder does, under the key's lock, right
+        // before an environment built for another platform is moved aside.
+        if let Some(check) = &spec.before_replacing
+            && Environments::platform_changed(&*self.envs(), &spec.key) == Some(true)
+        {
+            check.run().await?;
+        }
         Backend::prepare(&self.fake, spec, log).await
     }
     async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
@@ -470,6 +477,30 @@ impl Hub {
         (hub, b)
     }
 
+    /// [`Hub::with_backends_a_and_b`] whose deployer was given no check
+    /// of `public` spaces and of unprotected backends.
+    pub async fn with_backends_a_and_b_unchecked() -> (Self, Scripted) {
+        let mut host = Self::host(Registry::builtin().unwrap()).await;
+        host.allow_public = false;
+        let b = Scripted::new(FakeBackend::new());
+        let hub = Self::on_set(
+            host,
+            config(),
+            build_settings(),
+            platform(),
+            "a",
+            vec![("b", b.clone())],
+        );
+        hub.store
+            .sync_backends(
+                &[("a".into(), "test".into()), ("b".into(), "test".into())],
+                hub.now(),
+            )
+            .await
+            .unwrap();
+        (hub, b)
+    }
+
     /// The next Hub process on the host of a Hub made by
     /// [`Hub::with_backends_a_and_b`], over the same `b`.
     pub fn on_a_and_b(host: Host, config: DeployConfig, b: &Scripted) -> Self {
@@ -640,9 +671,11 @@ impl Hub {
             layout: host.layout.clone(),
             config,
         });
-        // A deployer without a Hub lets every space be public, explicitly.
+        // A deployer without a Hub lets every space be public, and every
+        // space move, explicitly.
         if host.allow_public {
             deployer.set_public_check(openseat_deploy::allow_public());
+            deployer.set_unprotected_check(openseat_deploy::allow_unprotected_moves());
         }
         Self {
             layout: host.layout.clone(),

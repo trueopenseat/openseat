@@ -27,15 +27,17 @@
 //!     or a connection that is closed or reset before the answer's head is
 //!     whole: what a service that stops or restarts does to a call.
 //! *   A create answered with any warning is refused, and so is one whose
-//!     answer names no container: the container just made is deleted and
-//!     the call fails with [`ApiError::Warning`] or [`ApiError::Decode`].
-//!     If that delete fails, the call fails with [`ApiError::LeftOver`],
-//!     which names the container that may still exist.
-//! *   After a create that fails with [`ApiError::Timeout`],
-//!     [`ApiError::Unavailable`] or a [`ApiError::Decode`] that is not
-//!     about the answer's body, the runtime may or may not have made the
-//!     container: the caller looks the plan's name up (`inspect`) and
-//!     deletes what it finds before it creates that name again.
+//!     answer is not what libpod sends (no container named, a body cut
+//!     short or too long, an undocumented status): the container of the
+//!     plan's name is deleted and the call fails with
+//!     [`ApiError::Warning`] or [`ApiError::Decode`]. Where it cannot be
+//!     deleted, or where the runtime may still be making it (no whole
+//!     answer in time, the connection lost after the request was sent),
+//!     the call fails with [`ApiError::LeftOver`], which names it. After
+//!     any other failure of `create` no container of that name was made
+//!     by this call. So: after `LeftOver` the caller looks the name up
+//!     (`inspect`) and deletes what it finds before it makes that name
+//!     again; after any other error it need not.
 //! *   Every error names the call. None holds a whole answer: at most a
 //!     cut, escaped part of libpod's own message, and nothing the Hub
 //!     sent.
@@ -252,10 +254,13 @@ pub enum ApiError {
     /// deleted; the warning is in the message, cut and escaped, with what
     /// the operator changes when the warning is one the Hub knows.
     Warning(String),
-    /// The runtime made a container the client refused (a warning, or an
-    /// answer that names no container), and deleting it failed: a
-    /// container named `name` may still exist, without the limits the plan
-    /// asked for. The caller deletes it before it creates that name again.
+    /// A create after which a container named `name` may exist: the
+    /// runtime made one the client refused (a warning, an answer that is
+    /// not libpod's) and deleting it failed, or the runtime may still be
+    /// making it (no whole answer in time, the connection lost after the
+    /// request was sent). It may lack the limits the plan asked for. The
+    /// caller looks the name up and deletes it before it creates that name
+    /// again.
     LeftOver { name: String, message: String },
     /// An image the Hub must not use (C93, C113(4)): a label under
     /// `openseat.`, or labels that together exceed
@@ -289,6 +294,10 @@ impl fmt::Display for ApiError {
 }
 
 impl std::error::Error for ApiError {}
+
+/// The words of an [`ApiError::Unavailable`] for a socket that could not be
+/// connected to: nothing was sent.
+const NOT_CONNECTED: &str = "cannot connect to the container runtime's socket";
 
 /// The longest part of libpod's message kept in an error.
 const MAX_MESSAGE: usize = 300;
@@ -462,11 +471,9 @@ impl Client {
         body: Option<Vec<u8>>,
         max: usize,
     ) -> Result<Answer, ApiError> {
-        let stream = (self.connect)().await.map_err(|e| {
-            ApiError::Unavailable(format!(
-                "{call}: cannot connect to the container runtime's socket: {e}"
-            ))
-        })?;
+        let stream = (self.connect)()
+            .await
+            .map_err(|e| ApiError::Unavailable(format!("{call}: {NOT_CONNECTED}: {e}")))?;
         // Connected. Until the answer's head is whole, a closed or reset
         // connection is the service going away (a socket-activated service
         // that ends after its idle time, a restart): `Unavailable`. What
@@ -692,7 +699,16 @@ impl Client {
     ///     name: the container may still exist. A delete answered 404
     ///     means it does not.
     ///
-    /// After any other failure the caller does what the module says.
+    /// Where the answer is not libpod's (an undocumented status, a body
+    /// cut short or too long, not HTTP), the runtime may have made the
+    /// container: it is deleted by the plan's name as above, which also
+    /// deletes an older container of that name (the Hub's own: the name is
+    /// the plan's). Where the runtime may still be making it (no whole
+    /// answer within [`CREATE_TIMEOUT`], the connection closed after the
+    /// request was sent), deleting it now could come before it is made:
+    /// [`ApiError::LeftOver`] at once. A documented refusal
+    /// ([`ApiError::Status`]) made nothing, and is never followed by a
+    /// delete: a 409 names another container of that name.
     pub async fn create(&self, plan: &ContainerPlan) -> Result<Created, ApiError> {
         let call = Call::Create;
         let body = spec::create_body(plan)
@@ -700,7 +716,8 @@ impl Client {
         let bytes = serde_json::to_vec(&body)
             .map_err(|e| ApiError::Argument(format!("{call}: the body cannot be written: {e}")))?;
         let image = plan.image_id.as_str();
-        let answer = self
+        let name = plan.name.as_str();
+        let sent = self
             .send(
                 call,
                 target(call, &[], &[])?,
@@ -717,27 +734,31 @@ impl Client {
                     ),
                 },
             )
-            .await?;
-        let name = plan.name.as_str();
+            .await;
+        let answer = match sent {
+            Ok(answer) => answer,
+            Err(e @ (ApiError::Argument(_) | ApiError::Status { .. })) => return Err(e),
+            Err(ApiError::Unavailable(m)) if m.contains(NOT_CONNECTED) => {
+                return Err(ApiError::Unavailable(m));
+            }
+            Err(e @ (ApiError::Timeout { .. } | ApiError::Unavailable(_))) => {
+                return Err(ApiError::LeftOver {
+                    name: name.to_owned(),
+                    message: format!(
+                        "{e}; the request was sent, so the runtime may have made or may still \
+                         make the container `{name}`; look it up and delete it before it is \
+                         made again"
+                    ),
+                });
+            }
+            Err(e) => return Err(self.made_and_refused(name, e).await),
+        };
         let created: Created = match decode::<Created>(call, &answer.body)
             .and_then(|c| container_id(call, &c.id).map(|id| Created { id, ..c }))
         {
             Ok(created) => created,
-            Err(e) => {
-                // Made, but which one is not known: deleted by its name.
-                return Err(match self.remove_made(name).await {
-                    Ok(()) => {
-                        ApiError::Decode(format!("{e}; the container `{name}` it made was deleted"))
-                    }
-                    Err(d) => ApiError::LeftOver {
-                        name: name.to_owned(),
-                        message: format!(
-                            "{e}; the container `{name}` it made could not be deleted ({d}) and \
-                             may still exist; delete it before it is made again"
-                        ),
-                    },
-                });
-            }
+            // Made, but which one is not known: deleted by its name.
+            Err(e) => return Err(self.made_and_refused(name, e).await),
         };
         if !created.warnings.is_empty() {
             let warning = created
@@ -769,6 +790,24 @@ impl Client {
             });
         }
         Ok(created)
+    }
+
+    /// After an answer to create that is not libpod's (`e`): deletes the
+    /// container of the plan's name, which the runtime may have made.
+    /// `Decode` when it is gone, `LeftOver` when it may still exist.
+    async fn made_and_refused(&self, name: &str, e: ApiError) -> ApiError {
+        match self.remove_made(name).await {
+            Ok(()) => ApiError::Decode(format!(
+                "{e}; the container `{name}`, if the runtime made it, was deleted"
+            )),
+            Err(d) => ApiError::LeftOver {
+                name: name.to_owned(),
+                message: format!(
+                    "{e}; the container `{name}` the runtime may have made could not be deleted \
+                     ({d}) and may still exist; delete it before it is made again"
+                ),
+            },
+        }
     }
 
     /// Deletes a container create just made; one that is not there (404)
@@ -982,7 +1021,7 @@ impl Client {
 /// the bound is part of what `list` and `inspect` may hold; an image with
 /// an `openseat.` label could pass for one of the Hub's containers. Both
 /// the image's `Labels` and its configuration's are read; where a key is
-/// in both, the longer value counts. For the piece that admits images
+/// in both, the value that is longer as Go writes it counts. For the piece that admits images
 /// (4.3-G, 4.3-H), which reports [`ApiError::ImageUnusable`] as
 /// `backend.image_unusable`. An image whose inspect answer is longer than
 /// [`MAX_BODY`] never reaches this: `image_inspect` refuses it.
@@ -990,7 +1029,7 @@ pub fn check_image(image: &ImageInspect) -> Result<(), ApiError> {
     let mut labels: BTreeMap<&String, &String> = BTreeMap::new();
     for (key, value) in image.labels.iter().chain(&image.config.labels) {
         let kept = labels.entry(key).or_insert(value);
-        if value.len() > kept.len() {
+        if spec::go_json_len(value) > spec::go_json_len(kept) {
             *kept = value;
         }
     }
@@ -1062,6 +1101,28 @@ where
     T: Deserialize<'de> + Default,
 {
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// A value only [`crate::podman::drift`] reads: one of another type is
+/// `None`, which the comparison reports as a difference, and never makes
+/// the whole inspect answer unreadable (liveness and the exit read the
+/// same answer).
+fn lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// A value that is `null` stays `Some(Value::Null)`; only an absent one
+/// is `None` (with `default`).
+fn present<'de, D>(d: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    serde_json::Value::deserialize(d).map(Some)
 }
 
 /// A whole answer that may be `null`.
@@ -1260,6 +1321,21 @@ pub struct ContainerInspect {
     pub name: String,
     #[serde(rename = "Image", default)]
     pub image: String,
+    /// The first process's program: the shim, unless an init or another
+    /// entrypoint stands before it.
+    #[serde(rename = "Path", default, deserialize_with = "lenient")]
+    pub path: Option<String>,
+    /// The first process's arguments.
+    #[serde(rename = "Args", default, deserialize_with = "lenient")]
+    pub args: Option<Vec<String>>,
+    #[serde(rename = "OCIRuntime", default, deserialize_with = "lenient")]
+    pub oci_runtime: Option<String>,
+    /// `null` when the set is empty; absent is `None`.
+    #[serde(rename = "EffectiveCaps", default, deserialize_with = "present")]
+    pub effective_caps: Option<serde_json::Value>,
+    /// `null` when the set is empty; absent is `None`.
+    #[serde(rename = "BoundingCaps", default, deserialize_with = "present")]
+    pub bounding_caps: Option<serde_json::Value>,
     #[serde(rename = "State", default)]
     pub state: ContainerState,
     #[serde(rename = "Config", default)]
@@ -1287,6 +1363,10 @@ pub struct InspectMount {
     pub destination: Option<String>,
     #[serde(rename = "RW", default)]
     pub rw: Option<bool>,
+    #[serde(rename = "Options", default, deserialize_with = "lenient")]
+    pub options: Option<Vec<String>>,
+    #[serde(rename = "Propagation", default, deserialize_with = "lenient")]
+    pub propagation: Option<String>,
 }
 
 /// What of `HostConfig` the comparison reads.
@@ -1317,6 +1397,63 @@ pub struct HostConfig {
     pub tmpfs: Option<BTreeMap<String, String>>,
     #[serde(rename = "Privileged", default)]
     pub privileged: Option<bool>,
+    #[serde(rename = "SecurityOpt", default, deserialize_with = "lenient")]
+    pub security_opt: Option<Vec<String>>,
+    #[serde(rename = "ReadonlyRootfs", default, deserialize_with = "lenient")]
+    pub readonly_rootfs: Option<bool>,
+    #[serde(rename = "NetworkMode", default, deserialize_with = "lenient")]
+    pub network_mode: Option<String>,
+    #[serde(rename = "PidMode", default, deserialize_with = "lenient")]
+    pub pid_mode: Option<String>,
+    #[serde(rename = "IpcMode", default, deserialize_with = "lenient")]
+    pub ipc_mode: Option<String>,
+    #[serde(rename = "UTSMode", default, deserialize_with = "lenient")]
+    pub uts_mode: Option<String>,
+    /// Empty for the user's own namespace (`userns` `host`).
+    #[serde(rename = "UsernsMode", default, deserialize_with = "lenient")]
+    pub userns_mode: Option<String>,
+    /// The cgroup namespace.
+    #[serde(rename = "CgroupMode", default, deserialize_with = "lenient")]
+    pub cgroup_mode: Option<String>,
+    /// `default`, or `disabled` when the container has no cgroup (and its
+    /// limits would be stored but not applied).
+    #[serde(rename = "Cgroups", default, deserialize_with = "lenient")]
+    pub cgroups: Option<String>,
+    /// Podman 4.9 writes it only when it is true: absent is false.
+    #[serde(rename = "Init", default, deserialize_with = "lenient")]
+    pub init: Option<bool>,
+    #[serde(rename = "RestartPolicy", default, deserialize_with = "lenient")]
+    pub restart_policy: Option<RestartPolicy>,
+    #[serde(rename = "AutoRemove", default, deserialize_with = "lenient")]
+    pub auto_remove: Option<bool>,
+    #[serde(rename = "ShmSize", default, deserialize_with = "lenient")]
+    pub shm_size: Option<i64>,
+    #[serde(rename = "LogConfig", default, deserialize_with = "lenient")]
+    pub log_config: Option<LogConfig>,
+    #[serde(rename = "PortBindings", default, deserialize_with = "lenient")]
+    pub port_bindings: Option<serde_json::Value>,
+    #[serde(rename = "PublishAllPorts", default, deserialize_with = "lenient")]
+    pub publish_all_ports: Option<bool>,
+    #[serde(rename = "Dns", default, deserialize_with = "lenient")]
+    pub dns: Option<Vec<String>>,
+    #[serde(rename = "DnsSearch", default, deserialize_with = "lenient")]
+    pub dns_search: Option<Vec<String>>,
+    #[serde(rename = "ExtraHosts", default, deserialize_with = "lenient")]
+    pub extra_hosts: Option<Vec<String>>,
+}
+
+/// `HostConfig.RestartPolicy`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct RestartPolicy {
+    #[serde(rename = "Name", default)]
+    pub name: Option<String>,
+}
+
+/// `HostConfig.LogConfig`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct LogConfig {
+    #[serde(rename = "Type", default)]
+    pub kind: Option<String>,
 }
 
 /// One limit of `HostConfig.Ulimits`. `-1` is no limit.
@@ -1369,6 +1506,29 @@ pub struct ContainerConfig {
     /// `null` or empty when none was set.
     #[serde(rename = "Timezone", default)]
     pub timezone: Option<String>,
+    /// A string in Podman 4.9 (the entrypoint's words joined by spaces).
+    #[serde(rename = "Entrypoint", default)]
+    pub entrypoint: Option<serde_json::Value>,
+    #[serde(rename = "Cmd", default, deserialize_with = "lenient")]
+    pub cmd: Option<Vec<String>>,
+    /// `NAME=value` each.
+    #[serde(rename = "Env", default, deserialize_with = "lenient")]
+    pub env: Option<Vec<String>>,
+    #[serde(rename = "WorkingDir", default, deserialize_with = "lenient")]
+    pub working_dir: Option<String>,
+    #[serde(rename = "Umask", default, deserialize_with = "lenient")]
+    pub umask: Option<String>,
+    /// A number in Podman 4.9.
+    #[serde(rename = "StopSignal", default)]
+    pub stop_signal: Option<serde_json::Value>,
+    #[serde(rename = "StopTimeout", default, deserialize_with = "lenient")]
+    pub stop_timeout: Option<u64>,
+    #[serde(rename = "Tty", default, deserialize_with = "lenient")]
+    pub tty: Option<bool>,
+    #[serde(rename = "OpenStdin", default, deserialize_with = "lenient")]
+    pub open_stdin: Option<bool>,
+    #[serde(rename = "Healthcheck", default)]
+    pub healthcheck: Option<serde_json::Value>,
 }
 
 /// One container of the list. `id` is checked to be a container id.

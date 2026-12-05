@@ -13,7 +13,9 @@ pub mod lock_hosts;
 pub mod python_uv;
 pub mod r_renv;
 
-use crate::backend::{EnvKind, EnvironmentRef, EnvironmentSpec, Interpreter, LogSink, io_error};
+use crate::backend::{
+    BoxFuture, EnvKind, EnvironmentRef, EnvironmentSpec, Interpreter, LogSink, io_error,
+};
 use crate::build_proxy::{BuildProxy, ProxyReport};
 use crate::logs;
 use crate::proc::KillGroupOnDrop;
@@ -373,6 +375,17 @@ pub trait BuildRunner: Send + Sync {
     /// network and reach the proxy through that socket alone.
     fn proxy_socket(&self, _build: BuildId) -> Option<PathBuf> {
         None
+    }
+
+    /// Discards what a build of `key` left at the key's place that is
+    /// still the build's own: stops the build `build` if it still runs,
+    /// then removes the tree it wrote. The Hub removes the rest itself
+    /// afterwards. The future owns what it needs, as it also runs from a
+    /// task after a cancelled build. Succeeds when there is nothing. A
+    /// runner whose builds write as the Hub's own user has nothing to do.
+    fn discard(&self, key: &str, build: BuildId) -> BoxFuture<'static, Result<()>> {
+        let _ = (key, build);
+        Box::pin(async { Ok(()) })
     }
 
     /// Runs the command of a resolution (stage 3b): `job.steps` is
@@ -804,6 +817,7 @@ impl EnvBuilder {
         Ok(EnvironmentSpec {
             steps: Vec::new(),
             bundle: None,
+            before_replacing: None,
             key,
             kind,
             lockfile,
@@ -817,11 +831,15 @@ impl EnvBuilder {
 
     /// The record of a finished environment, or `None` when there is no
     /// finished environment with this key.
+    ///
+    /// Only what the Hub itself wrote is believed: nothing while the Hub's
+    /// note of a build of the key under way is there, and only a record
+    /// in a tree that the Hub's user owns and no one else may write.
     pub fn record(&self, key: &str) -> Option<EnvRecord> {
         if !is_key(key) {
             return None;
         }
-        read_record(&self.layout.environment(key), key)
+        finished_record(&self.layout.environment(key), key)
     }
 
     /// Whether the environment was built for another platform than this
@@ -848,37 +866,25 @@ impl EnvBuilder {
         }
         let env_dir = self.layout.environment(key);
         remove_tree(&replaced_path(&env_dir, key))
-            .and_then(|()| remove_tree(&env_dir))
+            .and_then(|()| hub_remove(&env_dir))
+            .and_then(|()| remove_note(&building_path(&env_dir, key)))
             .map_err(|e| io_error("cannot remove the environment", &e))
-    }
-
-    /// After a crash during a build in place: an earlier environment moved
-    /// aside is put back when the new one was not finished, and removed
-    /// when it was.
-    fn heal_replaced(&self, key: &str, env_dir: &Path, aside: &Path) -> Result<()> {
-        if std::fs::symlink_metadata(aside).is_err() {
-            return Ok(());
-        }
-        if self.record(key).is_some() {
-            return remove_tree(aside)
-                .map_err(|e| io_error("cannot remove an earlier environment", &e));
-        }
-        remove_tree(env_dir)
-            .and_then(|()| std::fs::rename(aside, env_dir))
-            .map_err(|e| io_error("cannot put the earlier environment back", &e))
     }
 
     /// Builds the environment, or returns the finished one with this key.
     /// A finished one whose record names another platform than this
     /// host's is not used: it is built again in its place, which is what
-    /// a rebuild after an upgrade is for. The caller makes sure that no
-    /// instance or run uses it then.
+    /// a rebuild after an upgrade is for. Under the key's lock, right
+    /// before, `spec.before_replacing` checks that nothing uses it; the
+    /// caller keeps anything from starting on it until the call ends.
     ///
     /// An environment holds its own path, so it cannot be built elsewhere
     /// and moved. The earlier one is moved aside, beside it, while the new
     /// one is built; it is put back when the build fails or is cancelled,
     /// and removed when the build succeeded. A crash in between is healed
-    /// by the next call for the key.
+    /// by the next call for the key. Before anything is put back, the
+    /// runner discards what is still the build's own ([`BuildRunner::discard`]),
+    /// which under `systemd` the Hub cannot remove.
     ///
     /// Safe to repeat after a crash or a failure: an unfinished directory
     /// is removed first. Two calls for one key build once.
@@ -910,7 +916,10 @@ impl EnvBuilder {
         };
         let _one_build_of_this_key = key_lock.lock().await;
         let aside = replaced_path(&env_dir, &spec.key);
-        self.heal_replaced(&spec.key, &env_dir, &aside)?;
+        heal_at(&spec.key, &env_dir, &aside, |build| {
+            runner.discard(&spec.key, build)
+        })
+        .await?;
         // Another caller may have finished it while this one waited.
         if usable(&spec.key) {
             return Ok(reused(&env_dir));
@@ -921,17 +930,29 @@ impl EnvBuilder {
             })?;
 
         // A finished environment for another platform: moved aside until
-        // the new one is finished.
-        let mut put_back = None;
-        if self.record(&spec.key).is_some() {
+        // the new one is finished, once the caller has checked again,
+        // under the key's lock, that nothing uses it.
+        let in_place = self.record(&spec.key).is_some();
+        if in_place {
+            if let Some(check) = &spec.before_replacing {
+                check.run().await?;
+            }
             std::fs::rename(&env_dir, &aside)
                 .map_err(|e| io_error("cannot move the earlier environment aside", &e))?;
-            put_back = Some(PutBack {
-                env_dir: env_dir.clone(),
-                aside: aside.clone(),
-                done: false,
-            });
         }
+        // From here on, what lies at the key's place is not believed to be
+        // finished until the Hub has finished it.
+        let note = building_path(&env_dir, &spec.key);
+        let mut cut_off = CutOff {
+            key: spec.key.clone(),
+            env_dir: env_dir.clone(),
+            aside: aside.clone(),
+            discard: Some(runner.discard(&spec.key, spec.build_id)),
+            lock: Arc::clone(&key_lock),
+            done: false,
+        };
+        write_note(&note, spec.build_id)
+            .map_err(|e| io_error("cannot write the note of a build", &e))?;
 
         let build_dir = self.layout.build(spec.build_id);
         let log_path = logs::build_log(&self.layout, spec.build_id);
@@ -941,16 +962,22 @@ impl EnvBuilder {
         self.builds_run.fetch_add(1, Ordering::Relaxed);
         // The scratch directory and its private cache never outlive a build.
         let _ = remove_tree(&build_dir);
-        if result.is_err() {
-            let _ = remove_tree(&env_dir);
-        } else if let Some(put_back) = &mut put_back {
-            // What is left when this fails is removed by the next call.
-            put_back.done = true;
-            let _ = remove_tree(&aside);
+        match &result {
+            Ok(()) => {
+                cut_off.done = true;
+                // What is left when these fail is removed by the next call.
+                let _ = remove_note(&note);
+                let _ = remove_tree(&aside);
+            }
+            Err(_) => {
+                cut_off.done = true;
+                // What this fails to do, the next call does.
+                let _ = cut_off.heal_now().await;
+            }
         }
-        // On a failure, `put_back` puts the earlier environment back as it
-        // is dropped; also when this future is dropped during the build.
-        drop(put_back);
+        // When this future is dropped during the build, `cut_off` does
+        // the same from a task of its own as it is dropped.
+        drop(cut_off);
         result.map(|()| EnvironmentRef {
             key: spec.key.clone(),
             path: env_dir,
@@ -1657,14 +1684,24 @@ fn write_scripts(env_dir: &Path, scripts: &[(String, String)]) -> std::io::Resul
     Ok(())
 }
 
-/// The record of the finished environment in `env_dir`, if it is one.
+/// The record of the finished environment in `env_dir`, if it is one: a
+/// tree and a record that the Hub's user owns and that no one else may
+/// write, as the Hub leaves them. A record in a tree a build still owns,
+/// which the build could have written, is not believed.
 fn read_record(env_dir: &Path, key: &str) -> Option<EnvRecord> {
+    use std::os::unix::fs::MetadataExt;
     if !is_key(key) {
+        return None;
+    }
+    let hub = rustix::process::geteuid().as_raw();
+    let the_hubs = |meta: &std::fs::Metadata| meta.uid() == hub && meta.mode() & 0o002 == 0;
+    let dir = std::fs::symlink_metadata(env_dir).ok()?;
+    if !dir.is_dir() || !the_hubs(&dir) {
         return None;
     }
     let path = env_dir.join(RECORD_FILE);
     let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() {
+    if !meta.is_file() || !the_hubs(&meta) {
         return None;
     }
     let record: EnvRecord = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
@@ -1677,23 +1714,161 @@ fn replaced_path(env_dir: &Path, key: &str) -> PathBuf {
     env_dir.with_file_name(format!(".replaced-{key}"))
 }
 
-/// Puts an environment moved aside back in its place when dropped: after
-/// a failed build, or when the build is cancelled.
-struct PutBack {
+/// Where the Hub notes the build of a key under way: the build's id,
+/// written before the build begins and removed once the Hub has finished
+/// the environment, or has removed what the build left. While the note is
+/// there, nothing at the key's place is believed finished, whatever
+/// record it holds.
+fn building_path(env_dir: &Path, key: &str) -> PathBuf {
+    env_dir.with_file_name(format!(".building-{key}"))
+}
+
+fn write_note(note: &Path, build: BuildId) -> std::io::Result<()> {
+    // The environments' directory, as a build makes it.
+    if let Some(parent) = note.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    remove_note(note)?;
+    std::fs::write(note, build.to_string())
+}
+
+fn read_note(note: &Path) -> Option<BuildId> {
+    std::fs::read_to_string(note).ok()?.trim().parse().ok()
+}
+
+/// Removes a note. Succeeds when there is none.
+fn remove_note(note: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(note) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The record of a finished environment at `env_dir`, believed only as
+/// the Hub wrote it: no note of a build under way, and a tree the Hub
+/// owns ([`read_record`]).
+fn finished_record(env_dir: &Path, key: &str) -> Option<EnvRecord> {
+    let note = building_path(env_dir, key);
+    if std::fs::symlink_metadata(note).is_ok() {
+        return None;
+    }
+    read_record(env_dir, key)
+}
+
+/// Removes what lies at an environment's place, as the Hub's user. Under
+/// `systemd` a tree that is still a build's cannot be removed this way:
+/// the runner discards it first. Tests mark such a tree with a file named
+/// `owned-by-the-build`.
+fn hub_remove(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if path.join("owned-by-the-build").exists() {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    }
+    remove_tree(path)
+}
+
+/// What a build that was cut off, by a failure, a cancel or a crash, left
+/// at the key's place, put right under the key's lock: the runner
+/// discards what is still the build's (stopping the build first), the
+/// Hub removes the rest and the note, and an earlier environment moved
+/// aside is put back. When the new one was finished, the earlier one is
+/// removed instead. `discard` is given the id the note names.
+async fn heal_at(
+    key: &str,
+    env_dir: &Path,
+    aside: &Path,
+    discard: impl FnOnce(BuildId) -> BoxFuture<'static, Result<()>>,
+) -> Result<()> {
+    let note = building_path(env_dir, key);
+    let unfinished =
+        std::fs::symlink_metadata(env_dir).is_ok() && finished_record(env_dir, key).is_none();
+    if unfinished {
+        // Without a note, a fresh id: the runner then discards by key.
+        let build = read_note(&note).unwrap_or_default();
+        discard(build).await?;
+        hub_remove(env_dir).map_err(|e| io_error("cannot remove an unfinished environment", &e))?;
+    }
+    remove_note(&note).map_err(|e| io_error("cannot remove the note of a build", &e))?;
+    if std::fs::symlink_metadata(aside).is_err() {
+        return Ok(());
+    }
+    if finished_record(env_dir, key).is_some() {
+        return remove_tree(aside)
+            .map_err(|e| io_error("cannot remove an earlier environment", &e));
+    }
+    std::fs::rename(aside, env_dir)
+        .map_err(|e| io_error("cannot put the earlier environment back", &e))
+}
+
+/// A build under way. When it fails, or its future is dropped (a cancel),
+/// what it left is put right ([`heal_at`]): at once after a failure, and
+/// from a task of its own, under the key's lock, after a cancel. With no
+/// runtime left to run that task, the next call for the key does it.
+struct CutOff {
+    key: String,
     env_dir: PathBuf,
     aside: PathBuf,
-    /// The new environment is finished: nothing is put back.
+    /// The runner's discard of this build: it stops the build first.
+    discard: Option<BoxFuture<'static, Result<()>>>,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    /// Nothing is left to put right from the drop.
     done: bool,
 }
 
-impl Drop for PutBack {
+impl CutOff {
+    /// Called under the key's lock.
+    async fn heal_now(&mut self) -> Result<()> {
+        let discard = self.discard.take();
+        heal_at(&self.key, &self.env_dir, &self.aside, |_| {
+            discard.unwrap_or_else(|| Box::pin(async { Ok(()) }))
+        })
+        .await
+    }
+}
+
+impl Drop for CutOff {
     fn drop(&mut self) {
         if self.done {
             return;
         }
-        // When this fails, the next call for the key tries again.
-        let _ =
-            remove_tree(&self.env_dir).and_then(|()| std::fs::rename(&self.aside, &self.env_dir));
+        // Without a runtime, the next call for the key puts it right.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        // The build that is dropped still holds the key's lock: what can
+        // be done at once is done here, under it. A process build's
+        // discard has nothing to wait for, so the earlier environment is
+        // back when the drop returns.
+        let mut waker = std::task::Context::from_waker(std::task::Waker::noop());
+        if let Some(discard) = self.discard.as_mut()
+            && let std::task::Poll::Ready(result) = discard.as_mut().poll(&mut waker)
+        {
+            self.discard = None;
+            let mut heal =
+                std::pin::pin!(heal_at(
+                    &self.key,
+                    &self.env_dir,
+                    &self.aside,
+                    |_| Box::pin(std::future::ready(result))
+                ));
+            // Nothing else in it waits: it ends in this one poll.
+            let _ = heal.as_mut().poll(&mut waker);
+            return;
+        }
+        let mut cut_off = CutOff {
+            key: std::mem::take(&mut self.key),
+            env_dir: std::mem::take(&mut self.env_dir),
+            aside: std::mem::take(&mut self.aside),
+            discard: self.discard.take(),
+            lock: Arc::clone(&self.lock),
+            done: true,
+        };
+        runtime.spawn(async move {
+            let lock = Arc::clone(&cut_off.lock);
+            let _held = lock.lock().await;
+            // What this fails to do, the next call for the key does.
+            let _ = cut_off.heal_now().await;
+        });
     }
 }
 
@@ -1832,6 +2007,7 @@ mod tests {
             steps: Vec::new(),
             bundle: None,
             image: None,
+            before_replacing: None,
         }
     }
 
@@ -2656,5 +2832,245 @@ mod tests {
             !logs::build_log(&layout, hostile.id).exists(),
             "nothing ran"
         );
+    }
+
+    /// How the stand-in of a helper's build ends.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Ends {
+        Never,
+        Failing,
+        Finished,
+    }
+
+    /// A runner whose build writes as a user of its own, as a `systemd`
+    /// build unit does: the Hub cannot remove its tree (`hub_remove`
+    /// refuses a tree marked `owned-by-the-build`), only `discard` can.
+    /// The build may also plant a record of its own with this host's
+    /// platform.
+    struct Unit {
+        layout: Layout,
+        ends: Ends,
+        plants: bool,
+        discarded: Arc<Mutex<Vec<(String, BuildId)>>>,
+    }
+
+    impl BuildRunner for Unit {
+        async fn run(&self, job: &BuildJob) -> Result<BuildOutcome> {
+            let env = self.layout.environment(&job.environment_key);
+            std::fs::create_dir_all(env.join("lib")).unwrap();
+            std::fs::write(env.join("owned-by-the-build"), "").unwrap();
+            if self.plants {
+                let record = EnvRecord {
+                    key: job.environment_key.clone(),
+                    kind: job.kind,
+                    platform: platform(),
+                    interpreter: Interpreter {
+                        version: "3.13".into(),
+                        path: "/usr/bin/python3".into(),
+                    },
+                    private_space_id: None,
+                    built_at: 0,
+                };
+                std::fs::write(env.join(RECORD_FILE), serde_json::to_vec(&record).unwrap())
+                    .unwrap();
+            }
+            match self.ends {
+                Ends::Never => std::future::pending().await,
+                Ends::Failing => Ok(BuildOutcome::Failed {
+                    step: 0,
+                    code: Some(1),
+                }),
+                Ends::Finished => {
+                    // Handed over to the Hub.
+                    std::fs::remove_file(env.join("owned-by-the-build")).unwrap();
+                    Ok(BuildOutcome::Succeeded)
+                }
+            }
+        }
+
+        fn discard(&self, key: &str, build: BuildId) -> BoxFuture<'static, Result<()>> {
+            self.discarded.lock().unwrap().push((key.to_owned(), build));
+            let env = self.layout.environment(key);
+            Box::pin(async move {
+                remove_tree(&env).unwrap();
+                Ok(())
+            })
+        }
+    }
+
+    /// A finished environment of this key, as a Hub of the host before an
+    /// upgrade left it.
+    fn built_for_another_platform(layout: &Layout, key: &str) -> PathBuf {
+        let env = layout.environment(key);
+        std::fs::create_dir_all(env.join("lib")).unwrap();
+        std::fs::write(env.join("lib/earlier"), "earlier").unwrap();
+        let mut before = platform();
+        before.os_version = "22.04".into();
+        let record = EnvRecord {
+            key: key.to_owned(),
+            kind: EnvKind::PythonUvLock,
+            platform: before,
+            interpreter: Interpreter {
+                version: "3.13".into(),
+                path: "/usr/bin/python3".into(),
+            },
+            private_space_id: None,
+            built_at: 0,
+        };
+        finish(&env, &record).unwrap();
+        env
+    }
+
+    fn in_place_spec(dir: &Path) -> EnvironmentSpec {
+        let lockfile = dir.join("uv.lock");
+        std::fs::write(&lockfile, include_str!("../../tests/fixtures/uv/uv.lock")).unwrap();
+        EnvironmentSpec {
+            lockfile,
+            build_id: BuildId::new(),
+            ..shared_spec(SpaceId::new())
+        }
+    }
+
+    /// A build in place whose tree only its runner can remove, as under
+    /// `systemd`: after a failure, a cancel or a crash, the runner is
+    /// asked to discard that tree (with the build's id) before the
+    /// earlier environment is put back, and the key can be built again.
+    /// A record the build planted is never believed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_build_in_place_cut_off_is_discarded_by_its_runner_before_the_earlier_one_is_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let builder =
+            EnvBuilder::with_platform(layout.clone(), BuildSettings::default(), platform());
+        let key = "a".repeat(64);
+        let env = built_for_another_platform(&layout, &key);
+        let aside = replaced_path(&env, &key);
+        let discarded = Arc::new(Mutex::new(Vec::new()));
+        let unit = |ends: Ends| Unit {
+            layout: layout.clone(),
+            ends,
+            plants: true,
+            discarded: Arc::clone(&discarded),
+        };
+        let earlier_is_back = |builder: &EnvBuilder| {
+            assert_eq!(builder.platform_changed(&key), Some(true));
+            assert_eq!(
+                std::fs::read_to_string(env.join("lib/earlier")).unwrap(),
+                "earlier"
+            );
+            assert!(!aside.exists());
+            assert!(!building_path(&env, &key).exists());
+        };
+
+        // A build that fails.
+        let spec = in_place_spec(dir.path());
+        let failed = builder
+            .prepare(spec.clone(), LogSink::discard(), &unit(Ends::Failing))
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(
+            discarded.lock().unwrap().last(),
+            Some(&(key.clone(), spec.build_id))
+        );
+        earlier_is_back(&builder);
+
+        // A build that is cancelled: the task the cancel leaves discards
+        // the tree and puts the earlier one back.
+        let spec = in_place_spec(dir.path());
+        let cut = tokio::time::timeout(
+            Duration::from_millis(200),
+            builder.prepare(spec.clone(), LogSink::discard(), &unit(Ends::Never)),
+        )
+        .await;
+        assert!(cut.is_err(), "the build was still running");
+        // The planted record is not believed meanwhile.
+        assert_eq!(builder.platform_changed(&key), Some(true));
+        for _ in 0..200 {
+            if !aside.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            discarded.lock().unwrap().last(),
+            Some(&(key.clone(), spec.build_id))
+        );
+        earlier_is_back(&builder);
+
+        // A crash during the build: the next call discards the tree of the
+        // build its note names, and puts the earlier one back before it
+        // builds.
+        let crashed = BuildId::new();
+        std::fs::rename(&env, &aside).unwrap();
+        write_note(&building_path(&env, &key), crashed).unwrap();
+        std::fs::create_dir_all(&env).unwrap();
+        std::fs::write(env.join("owned-by-the-build"), "").unwrap();
+        let mut planted = builder.record(&key);
+        assert_eq!(planted, None, "nothing at the key's place is believed");
+        assert_eq!(builder.platform_changed(&key), Some(true));
+        let failed = builder
+            .prepare(
+                in_place_spec(dir.path()),
+                LogSink::discard(),
+                &unit(Ends::Failing),
+            )
+            .await;
+        assert!(failed.is_err());
+        assert!(discarded.lock().unwrap().contains(&(key.clone(), crashed)));
+        earlier_is_back(&builder);
+
+        // And one that succeeds replaces it.
+        let built = builder
+            .prepare(
+                in_place_spec(dir.path()),
+                LogSink::discard(),
+                &unit(Ends::Finished),
+            )
+            .await
+            .unwrap();
+        assert!(!built.reused);
+        assert_eq!(builder.platform_changed(&key), Some(false));
+        assert!(!aside.exists());
+        assert!(!building_path(&env, &key).exists());
+        planted = builder.record(&key);
+        assert_eq!(planted.unwrap().platform, platform());
+    }
+
+    /// A record is believed only in a tree the Hub's user owns and that no
+    /// one else may write, and not while the Hub's note of a build of the
+    /// key is there.
+    #[test]
+    fn a_record_the_hub_did_not_leave_is_not_believed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let builder =
+            EnvBuilder::with_platform(layout.clone(), BuildSettings::default(), platform());
+        let key = "b".repeat(64);
+        let env = built_for_another_platform(&layout, &key);
+        assert!(builder.record(&key).is_some());
+
+        let note = building_path(&env, &key);
+        write_note(&note, BuildId::new()).unwrap();
+        assert!(
+            builder.record(&key).is_none(),
+            "a build of the key is under way"
+        );
+        remove_note(&note).unwrap();
+
+        let mode = std::fs::metadata(&env).unwrap().permissions().mode();
+        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(mode | 0o002)).unwrap();
+        assert!(builder.record(&key).is_none(), "anyone may write the tree");
+        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(builder.record(&key).is_some());
+
+        // A tree another user owns, as a build unit's: only root can make
+        // one here.
+        if rustix::process::geteuid().is_root() {
+            let other = rustix::process::Uid::from_raw(65534);
+            rustix::fs::chown(&env, Some(other), None).unwrap();
+            assert!(builder.record(&key).is_none(), "a build's tree");
+            assert_eq!(builder.platform_changed(&key), None);
+        }
     }
 }

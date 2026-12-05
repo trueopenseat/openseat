@@ -300,6 +300,12 @@ mod tests {
             usize::try_from(openseat_types::config::PODMAN_MAX_CONTAINERS).unwrap(),
             crate::podman::spec::MAX_LISTED_CONTAINERS
         );
+        // C120(2): the maintenance containers that may be left over are
+        // within the reserve the count gives maintenance, probes and
+        // self-tests, with room left for those under way.
+        let reserve = usize::try_from(openseat_types::config::PODMAN_OTHER_CONTAINERS).unwrap();
+        assert_eq!(crate::podman::maint::MAX_LEFT_OVER, 8);
+        assert!(crate::podman::maint::MAX_LEFT_OVER + 24 <= reserve);
     }
 
     #[test]

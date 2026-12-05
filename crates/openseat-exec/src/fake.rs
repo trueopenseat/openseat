@@ -276,13 +276,28 @@ struct Inner {
     /// The neutral form of handed-over spaces: what the Hub's user holds
     /// (C78). Shared with the fakes that a test lets move spaces between
     /// them, as backends of one Hub share its data directory.
-    moving: Arc<Mutex<BTreeMap<SpaceId, Files>>>,
+    moving: Arc<Mutex<Neutral>>,
+    /// The spaces whose next hand-over is cut off part-way, once.
+    cut: std::collections::BTreeSet<SpaceId>,
+    /// Hand-overs refused at their last check, after the walk (C119).
+    refused_at_the_end: std::collections::BTreeSet<SpaceId>,
     /// What plans environments, when a test gave one.
     environments: Option<Arc<dyn Environments>>,
 }
 
 /// The files of a data directory: name and text.
 pub type Files = BTreeMap<String, String>;
+
+/// The neutral form of the spaces handed over, as the helper keeps it in
+/// `moving/<id>`.
+#[derive(Default)]
+struct Neutral {
+    files: BTreeMap<SpaceId, Files>,
+    /// The spaces whose hand-over was cut off part-way: the tree is in
+    /// the neutral place, but its top is not the Hub's user's yet, so no
+    /// backend takes it until a hand-over finishes it.
+    half: std::collections::BTreeSet<SpaceId>,
+}
 
 /// A temporary directory that is removed when dropped.
 struct HubRoot(PathBuf);
@@ -358,7 +373,9 @@ impl FakeBackend {
                 paused: std::collections::BTreeSet::new(),
                 waiting_in: std::collections::BTreeSet::new(),
                 space_files: BTreeMap::new(),
-                moving: Arc::new(Mutex::new(BTreeMap::new())),
+                moving: Arc::new(Mutex::new(Neutral::default())),
+                cut: std::collections::BTreeSet::new(),
+                refused_at_the_end: std::collections::BTreeSet::new(),
                 environments: None,
                 establish_error: None,
                 flip: None,
@@ -486,7 +503,37 @@ impl FakeBackend {
         self.moving_area()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .files
             .contains_key(&space)
+    }
+
+    /// Whether the space's hand-over was cut off part-way and not
+    /// finished yet.
+    pub fn half_handed_over(&self, space: SpaceId) -> bool {
+        self.moving_area()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .half
+            .contains(&space)
+    }
+
+    /// Cuts the next hand-over of the space off part-way, as a helper's
+    /// walk stopped by its time limit or a restart: the tree goes to the
+    /// neutral place, its top stays the space's user's, and the call fails
+    /// with an error that says nothing about what changed. A second
+    /// hand-over finishes it; a take refuses it until then. A call cut off
+    /// waits at `hand_over_space_cut` while that is paused.
+    pub fn cut_hand_over(&self, space: SpaceId) {
+        self.lock().cut.insert(space);
+    }
+
+    /// The next hand-over of the space that finds its tree in the neutral
+    /// place with its top still the space's user's is refused and leaves it
+    /// so, as the helper's check that nothing of the user runs, made again
+    /// before the account goes: a refusal after a change. A later
+    /// hand-over finishes it.
+    pub fn refuse_hand_over_at_the_end(&self, space: SpaceId) {
+        self.lock().refused_at_the_end.insert(space);
     }
 
     /// What the Hub's user holds of a handed-over space.
@@ -494,6 +541,7 @@ impl FakeBackend {
         self.moving_area()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .files
             .get(&space)
             .cloned()
     }
@@ -505,7 +553,7 @@ impl FakeBackend {
         other.lock().moving = area;
     }
 
-    fn moving_area(&self) -> Arc<Mutex<BTreeMap<SpaceId, Files>>> {
+    fn moving_area(&self) -> Arc<Mutex<Neutral>> {
         Arc::clone(&self.lock().moving)
     }
 
@@ -545,13 +593,19 @@ impl FakeBackend {
         let mut inner = self.lock();
         let here = inner.spaces.contains(&space);
         let empty_here = inner.space_files.get(&space).is_none_or(BTreeMap::is_empty);
-        match (moving.contains_key(&space), here) {
-            (true, _) if !empty_here => Err(Error::new(
-                ErrorCode::ConflictNameTaken,
+        match (moving.files.contains_key(&space), here) {
+            // As the helper: a top that is not the Hub's user's yet.
+            (true, _) if moving.half.contains(&space) => Err(crate::error::refused(
+                "`take_space`",
+                "the neutral form of the space does not belong to the Hub's user; it was not \
+                 handed over",
+            )),
+            (true, _) if !empty_here => Err(crate::error::refused(
+                "`take_space`",
                 "the space's data directory here is not empty",
             )),
             (true, _) => {
-                let files = moving.remove(&space).unwrap_or_default();
+                let files = moving.files.remove(&space).unwrap_or_default();
                 if !inner.spaces.contains(&space) {
                     inner.spaces.push(space);
                 }
@@ -559,8 +613,8 @@ impl FakeBackend {
                 Ok(fake_space_data(space))
             }
             (false, true) => Ok(fake_space_data(space)),
-            (false, false) => Err(Error::new(
-                ErrorCode::InstanceLost,
+            (false, false) => Err(crate::error::not_found(
+                "`take_space`",
                 "nothing of the space is handed over to take",
             )),
         }
@@ -612,9 +666,10 @@ impl FakeBackend {
                     .values()
                     .any(|r| r.spec.space_id == space && r.status == RunStatus::Running)
             });
+        // As the helper: a refusal by a rule, before anything changed.
         runs.then(|| {
-            Error::new(
-                ErrorCode::DeployInProgress,
+            crate::error::refused(
+                format!("`{operation}`"),
                 format!("`{operation}` is refused while a unit of the space runs"),
             )
         })
@@ -883,6 +938,16 @@ impl Backend for FakeBackend {
     async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
         while self.lock().held_prepares {
             tokio::task::yield_now().await;
+        }
+        // As the environment builder does, right before a finished
+        // environment built for another platform is built in its place.
+        if let Some(check) = &spec.before_replacing
+            && self
+                .environments()
+                .and_then(|environments| environments.platform_changed(&spec.key))
+                == Some(true)
+        {
+            check.run().await?;
         }
         let mut inner = self.lock();
         inner.calls.push(Call::Prepare {
@@ -1304,6 +1369,20 @@ impl Backend for FakeBackend {
         if let Some(error) = self.move_refusal(Call::SpaceDataEmpty { space }, "space_data_empty") {
             return Err(error);
         }
+        // As the helper: a space whose move is not finished is not read
+        // as empty.
+        let neutral = self
+            .moving_area()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .files
+            .contains_key(&space);
+        if neutral {
+            return Err(crate::error::refused(
+                "`space_data_empty`",
+                "a move of this space is not finished",
+            ));
+        }
         Ok(self
             .lock()
             .space_files
@@ -1320,27 +1399,57 @@ impl Backend for FakeBackend {
         if let Some(error) = self.move_refusal(Call::HandOverSpace { space }, "hand_over_space") {
             return Err(error);
         }
-        let area = self.moving_area();
-        let mut moving = area.lock().unwrap_or_else(|e| e.into_inner());
-        let mut inner = self.lock();
-        let here = inner.spaces.contains(&space);
-        match (here, moving.contains_key(&space)) {
-            (true, false) => {
-                let files = inner.space_files.remove(&space).unwrap_or_default();
-                inner.spaces.retain(|s| *s != space);
-                moving.insert(space, files);
-                Ok(())
+        let cut = {
+            let area = self.moving_area();
+            let mut moving = area.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock();
+            let here = inner.spaces.contains(&space);
+            match (here, moving.files.contains_key(&space)) {
+                (true, false) => {
+                    let files = inner.space_files.remove(&space).unwrap_or_default();
+                    inner.spaces.retain(|s| *s != space);
+                    moving.files.insert(space, files);
+                    // Cut off part-way: the walk did not reach the top.
+                    if inner.cut.remove(&space) {
+                        moving.half.insert(space);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                // Handed over before, or cut off: finished, or confirmed.
+                (false, true) => {
+                    if moving.half.contains(&space) && inner.refused_at_the_end.remove(&space) {
+                        return Err(crate::error::refused(
+                            "`hand_over_space`",
+                            "a process of the space's user runs",
+                        ));
+                    }
+                    moving.half.remove(&space);
+                    false
+                }
+                (true, true) => {
+                    return Err(crate::error::refused(
+                        "`hand_over_space`",
+                        "the space has a data directory here and is handed over already",
+                    ));
+                }
+                (false, false) => {
+                    return Err(crate::error::not_found(
+                        "`hand_over_space`",
+                        "the space has no data directory here to hand over",
+                    ));
+                }
             }
-            (false, true) => Ok(()),
-            (true, true) => Err(Error::new(
-                ErrorCode::ConflictNameTaken,
-                "the space has a data directory here and is handed over already",
-            )),
-            (false, false) => Err(Error::new(
+        };
+        if cut {
+            self.pause_point("hand_over_space_cut", space).await;
+            return Err(Error::new(
                 ErrorCode::InstanceLost,
-                "the space has no data directory here to hand over",
-            )),
+                "the connection to the helper was lost while it handed the space's data over",
+            ));
         }
+        Ok(())
     }
 
     /// The neutral form becomes the space's data directory here, which
@@ -1608,6 +1717,7 @@ mod tests {
         let env = EnvironmentSpec {
             steps: Vec::new(),
             bundle: None,
+            before_replacing: None,
             key: "ab".repeat(32),
             kind: EnvKind::PythonUvLock,
             lockfile: "/b/uv.lock".into(),

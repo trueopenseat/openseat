@@ -210,6 +210,17 @@ impl RunRepo for SqliteStore {
         fetch_list(sqlx::query(&sql), &self.readers, run_from).await
     }
 
+    async fn list_unfinished_runs_of(&self, space: SpaceId) -> StoreResult<Vec<Run>> {
+        let sql =
+            format!("SELECT * FROM runs WHERE space_id = ?1 AND NOT ({RUN_OVER}) ORDER BY id");
+        fetch_list(
+            sqlx::query(&sql).bind(space.to_string()),
+            &self.readers,
+            run_from,
+        )
+        .await
+    }
+
     async fn update_run(&self, run: &Run, expected: RunState) -> StoreResult<Run> {
         let changed = execute(update_query(run, expected), &self.writer).await?;
         if changed == 0 {

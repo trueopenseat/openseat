@@ -536,7 +536,9 @@ impl<S: Store + 'static> Deployer<S> {
     /// of the running rebuild that no task waits for.
     /// A move that cannot be finished or undone yet fails neither the
     /// Hub's start nor a later settle: the space stays held, and a task of
-    /// its own tries again (C114). `at_start` no longer changes that.
+    /// its own tries again (C114). At a Hub's start (`at_start`) a move's
+    /// space is only held, and its undo or finish goes to that task at
+    /// once, so that the start waits for no operation of a move (C119).
     async fn settle_rebuilds(&self, at_start: bool) -> Result<()> {
         self.settle_ended_with(at_start).await?;
         if let Some((row, _)) = self.inner.store.running_rebuild().await? {
@@ -595,7 +597,7 @@ impl<S: Store + 'static> Deployer<S> {
         &self,
         rebuild: &RebuildRow,
         space: &mut RebuildSpaceRow,
-        _at_start: bool,
+        at_start: bool,
     ) -> Result<()> {
         let store = &self.inner.store;
         let over = (rebuild.state != RebuildState::Running).then_some(rebuild.state);
@@ -607,6 +609,13 @@ impl<S: Store + 'static> Deployer<S> {
         {
             // A task of its own tries it again (C114).
             if self.retrying_move(space.space_id) {
+                return Ok(());
+            }
+            // At a start the space is held at once, and every operation of
+            // the move is that task's: the start waits for none (C119).
+            if at_start && space.phase.is_some() {
+                self.hold_move(space, to, rebuild.requested_by).await;
+                self.retry_move(space.clone(), to, rebuild.requested_by, true);
                 return Ok(());
             }
             // Its deployment ends first, if this process still drives it.
@@ -622,7 +631,8 @@ impl<S: Store + 'static> Deployer<S> {
                 // rebuilds do not wait for it (C114).
                 Err(e) => {
                     tracing::warn!(space = %space.space_name, "a move cannot be finished or undone yet: {}; the Hub tries again", e.message);
-                    self.retry_move(space.clone(), to, rebuild.requested_by);
+                    self.note_failed_try(space.space_id, &e).await;
+                    self.retry_move(space.clone(), to, rebuild.requested_by, false);
                     return Ok(());
                 }
             }
@@ -688,22 +698,47 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// The deployment of `space` that `rebuild` made, found in the store:
-    /// the newest with the trigger `rebuild` created since the rebuild
-    /// began. One rebuild deploys at a time and a space once, and a space
-    /// is marked before its deployment is created, so no other fits.
+    /// the first with the trigger `rebuild` created since the rebuild
+    /// began and before the next rebuild was made. One rebuild deploys
+    /// at a time and a space once, and a space is marked before its
+    /// deployment is created, so no other fits; a later rebuild's
+    /// deployment of the space comes after it.
     async fn rebuild_deployment_of(
         &self,
         rebuild: &RebuildRow,
         space: SpaceId,
     ) -> Result<Option<DeploymentId>> {
-        let deployments = self.inner.store.list_deployments(space, None, 50).await?;
-        Ok(deployments
-            .into_iter()
-            .filter(|d| {
-                d.trigger == DeploymentTrigger::Rebuild && d.created_at >= rebuild.created_at
-            })
-            .max_by_key(|d| (d.created_at, d.id))
-            .map(|d| d.id))
+        let store = &self.inner.store;
+        // Made while this rebuild ran: not before it, and not after the
+        // next one was made. One rebuild runs at a time, so the first such
+        // deployment is this rebuild's; a later one is the next one's.
+        let until = store
+            .next_rebuild(rebuild)
+            .await?
+            .map(|next| next.created_at);
+        let mut first = None::<(_, DeploymentId)>;
+        let mut before = None;
+        loop {
+            let page = store.list_deployments(space, before, 50).await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            before = Some(last.id);
+            let older = last.created_at < rebuild.created_at;
+            for d in &page {
+                if d.trigger == DeploymentTrigger::Rebuild
+                    && d.created_at >= rebuild.created_at
+                    && until.is_none_or(|until| d.created_at < until)
+                    && first.is_none_or(|first| (d.created_at, d.id) < first)
+                {
+                    first = Some((d.created_at, d.id));
+                }
+            }
+            if older || page.len() < 50 {
+                break;
+            }
+        }
+        Ok(first.map(|(_, id)| id))
     }
 
     async fn run_rebuild(&self, id: RebuildId) -> Result<()> {
@@ -967,7 +1002,8 @@ impl<S: Store + 'static> Deployer<S> {
             // rebuild goes on with the next space (C114).
             Err(e) => {
                 tracing::warn!(space = %next.space_name, "a move cannot be finished or undone yet: {}; the Hub tries again", e.message);
-                self.retry_move(next.clone(), to, Some(by));
+                self.note_failed_try(next.space_id, &e).await;
+                self.retry_move(next.clone(), to, Some(by), false);
                 return Ok(());
             }
         };

@@ -126,6 +126,7 @@ fn env_spec(space: SpaceId) -> EnvironmentSpec {
         steps: Vec::new(),
         bundle: None,
         image: None,
+        before_replacing: None,
     }
 }
 

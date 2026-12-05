@@ -209,6 +209,10 @@ pub struct Backends {
     /// One per backend: how many times it was stopped on this node. A
     /// build under way watches it, and ends as refused when it changes.
     stops: HashMap<String, tokio::sync::watch::Sender<u64>>,
+    /// One per environment key that has been built again in its place on
+    /// this node: held for writing while it is, and for reading by every
+    /// start of an instance or a run from that environment.
+    environments: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
 }
 
 impl fmt::Debug for Backends {
@@ -252,7 +256,32 @@ impl Backends {
             node: Mutex::new(Node::default()),
             gates,
             stops,
+            environments: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn environment_lock(&self, key: &str) -> Arc<tokio::sync::RwLock<()>> {
+        let mut locks = self.environments.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(locks.entry(key.to_owned()).or_default())
+    }
+
+    /// Keeps every start of an instance or a run from the environment
+    /// `key` on this node waiting until the guard is dropped: the
+    /// environment is built again in its place. Starts under way end
+    /// first, so that a check made once this returns sees them.
+    pub async fn hold_environment(&self, key: &str) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.environment_lock(key).write_owned().await
+    }
+
+    /// Waits while the environment at `env_path` is held
+    /// ([`Backends::hold_environment`]), then keeps it from being held
+    /// until the start has ended.
+    async fn using_environment(
+        &self,
+        env_path: Option<&Path>,
+    ) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        let key = env_path?.file_name()?.to_str()?;
+        Some(self.environment_lock(key).read_owned().await)
     }
 
     pub fn get(&self, name: &str) -> Option<&Named> {
@@ -578,6 +607,8 @@ impl Backends {
     }
 
     async fn start_with(&self, named: &Named, spec: InstanceSpec) -> Result<InstanceRef> {
+        // Before the backend's gate, which a change of its state waits for.
+        let _environment = self.using_environment(Some(&spec.env_path)).await;
         let _starting = self.starting(named).await;
         let id = spec.instance_id.clone();
         if let Err(e) = self.check_starting(named).await {
@@ -646,6 +677,7 @@ impl Backends {
     }
 
     async fn start_run_with(&self, named: &Named, spec: RunSpec) -> Result<RunRef> {
+        let _environment = self.using_environment(spec.env_path.as_deref()).await;
         let _starting = self.starting(named).await;
         self.check_starting(named).await?;
         require(named)?;
@@ -784,7 +816,10 @@ impl Backends {
     /// The gate is held only to check the state: a take copies a whole
     /// tree, and no state change waits for it (C114). The state is read
     /// again after the take; a backend stopped meanwhile hands the data
-    /// back to the Hub's user, and the take answers `Stopped`.
+    /// back to the Hub's user, and the take answers `Stopped`: as before
+    /// the take, nothing is changed. When the data cannot be handed back,
+    /// the answer is the hand-over's error, which does not say that
+    /// nothing was changed (C119).
     pub async fn take_space(&self, name: &str, space: SpaceId) -> Result<PathBuf> {
         let named = self.named(name)?;
         {
@@ -797,14 +832,13 @@ impl Backends {
         {
             return Err(match named.backend.hand_over_space(space).await {
                 Ok(()) => stopped,
-                Err(e) => {
-                    let mut stopped = stopped;
-                    stopped.message = format!(
+                Err(e) => Error::new(
+                    ErrorCode::InstanceLost,
+                    format!(
                         "{}; the data it took could not be handed back: {}",
                         stopped.message, e.message
-                    );
-                    stopped
-                }
+                    ),
+                ),
             });
         }
         Ok(taken)

@@ -184,6 +184,18 @@ pub async fn runs<S: Store>(store: &S) {
     assert_eq!(store.insert_run(&dangling).await, Err(StoreError::InUse));
 
     assert_eq!(store.list_unfinished_runs().await.unwrap(), [retry.clone()]);
+    // Those of one space only (C119).
+    assert_eq!(
+        store.list_unfinished_runs_of(w.report.id).await.unwrap(),
+        [retry.clone()]
+    );
+    assert_eq!(
+        store
+            .list_unfinished_runs_of(openseat_types::id::SpaceId::new())
+            .await
+            .unwrap(),
+        []
+    );
     let listed = store.list_runs(w.report.id, None, 10).await.unwrap();
     assert_eq!(listed, [retry.clone(), failed.clone()]);
     let page = store

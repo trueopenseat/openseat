@@ -23,12 +23,18 @@
 # printed undo. Both compare every path of the package with what it was
 # (the set-up's three new files in /etc/openseat aside). CF shows that
 # Podman's API reads the set-up's containers.conf alone, with no hook,
-# mount or proxy of the host (C113, C115(4)); RQ that the runtime root is
-# a bounded tmpfs of its own (C115(2)); N6 also that sessions, cron and at
-# of the runtime user are covered (C115(5)).
+# mount or proxy of the host (C113, C115(4)), each source checked first
+# to take effect for the podman command (CF3, CF3u, CF5); RQ that the
+# runtime root is a bounded tmpfs of its own (C115(2)), and what the Hub's
+# own check reads of it (RQ5); N6 also that sessions, cron and at of the
+# runtime user are covered (C115(5)), with a control for the session, an
+# allow list on user.slice refused, and waiting cron and at jobs refused.
 # N6 runs the printed `--network-rules`, R3 the printed `recover`. The Hub
 # is built from this checkout with the cargo of the user that ran sudo,
-# unless OPENSEAT_HUB names an openseat-hub to use.
+# unless OPENSEAT_HUB names an openseat-hub to use. F8 does its file work
+# with `shim maint`, as maintenance containers of the kind do (piece
+# 4.3-M): the package's /usr/lib/openseat/shim, the shim OPENSEAT_SHIM
+# names, or one built from this checkout for musl.
 
 set -u
 export LC_ALL=C
@@ -373,15 +379,15 @@ s_CF() {
   res CF2 INFO "podman.service as systemd shows it: $(one 600)"
   # The sources, planted.
   asrt mkdir -p "$home/.config/containers"
+  # Each file sets keys of its own: the user's file replaces arrays the
+  # system's sets, so that both would show through the podman command.
   asrt sh -c 'cat > "$HOME/.config/containers/containers.conf"' <<'CEOF'
 [containers]
 default_ulimits = ["nofile=1234:1234"]
 annotations = ["s0b.user-file=read"]
-env = ["S0B_USER_FILE=read"]
 CEOF
-  asrt sh -c 'echo "/var/lib/os-s0b-umnt:/run/s0b-umnt" > "$HOME/.config/containers/mounts.conf"'
   cf_plant /etc/containers/containers.conf
-  printf '[containers]\nannotations = ["s0b.system-file=read"]\n' > /etc/containers/containers.conf
+  printf '[containers]\nenv = ["S0B_SYSTEM_FILE=read"]\n' > /etc/containers/containers.conf
   cf_plant "$CONF.d"
   mkdir -p "$CONF.d"; printf '[containers]\nannotations = ["s0b.conf-d=read"]\n' > "$CONF.d/s0b.conf"
   cf_plant /etc/containers/mounts.conf
@@ -397,17 +403,32 @@ CEOF
   printf '[Service]\nEnvironment=http_proxy=http://s0b-proxy.invalid:3128\n' > "$home/.config/systemd/user/podman.service.d/zz-s0b-proxy.conf"
   chown "$RT:$RT" "$home/.config/systemd/user/podman.service.d/zz-s0b-proxy.conf"
   probe='ulimits={{.HostConfig.Ulimits}} annotations={{.Config.Annotations}} env={{.Config.Env}}'
-  # The control: the podman command reads every source.
-  pm rm -f s0b-cf-cli s0b-cf-api >/dev/null 2>&1
+  pm rm -f s0b-cf-cli s0b-cf-api s0b-cf-cli2 s0b-cf-api2 >/dev/null 2>&1
+  # Round 1. The control (E10): the podman command, which has no
+  # CONTAINERS_CONF, takes each planted source. A source that does not
+  # take effect even there shows nothing by its absence through the API.
+  # $CONF.d has no such control: only a reader of CONTAINERS_CONF could
+  # read it.
   rm -f /tmp/os-s0b-hook-ran
   show pm run -d --name s0b-cf-cli --network=none "$ALPINE_TAG" sleep 60
   sleep 1
   show pm inspect -f "$probe" s0b-cf-cli
   local cli; cli=$(one 900)
-  show pm exec s0b-cf-cli sh -c 'cat /run/s0b-mnt/secret /run/s0b-umnt/secret 2>&1'
+  show pm exec s0b-cf-cli sh -c 'cat /run/s0b-mnt/secret 2>&1'
   local climnt; climnt=$(one 200)
-  local clihook=no; [ -e /tmp/os-s0b-hook-ran ] && clihook=yes
-  res CF3 INFO "the control, the podman command: $cli; mounts: $climnt; the hook ran: $clihook"
+  local c_user=no c_sys=no c_mnt=no c_hook=no cf3
+  if echo "$cli" | grep -q 1234 && echo "$cli" | grep -q s0b.user-file; then c_user=yes; fi
+  if echo "$cli" | grep -q S0B_SYSTEM_FILE; then c_sys=yes; fi
+  if echo "$climnt" | grep -q planted; then c_mnt=yes; fi
+  if [ -e /tmp/os-s0b-hook-ran ]; then c_hook=yes; fi
+  local controls="the user's containers.conf $c_user, the system's $c_sys, the system's mounts.conf $c_mnt, a hook $c_hook"
+  if [ "$c_user$c_sys$c_mnt$c_hook" = yesyesyesyes ]; then
+    cf3=PASS
+    res CF3 PASS "the control: the podman command takes each planted source: $controls"
+  else
+    cf3=FAIL
+    res CF3 FAIL "the control: a planted source does not take effect even for the podman command ($controls): inspect: $cli; mount: $climnt"
+  fi
   # The API, started afresh so that it reads its configuration now.
   rm -f /tmp/os-s0b-hook-ran
   usys daemon-reload; usys stop podman.service >/dev/null 2>&1
@@ -415,31 +436,78 @@ CEOF
     -d "{\"name\":\"s0b-cf-api\",\"image\":\"$ALPINE_TAG\",\"command\":[\"sleep\",\"60\"],\"netns\":{\"nsmode\":\"none\"}}" \
     "http://d/$API/libpod/containers/create"
   res CF4a INFO "create: $(one 300)"
+  # The control of the proxy (E10): the drop-in's variable is in the
+  # service's environment. Read at once: the service ends when idle.
+  local proxy=unknown
+  pid=$(usys show --property=MainPID --value podman.service 2>/dev/null)
+  if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/environ" ]; then
+    local penv; penv=$(tr '\0' '\n' < "/proc/$pid/environ" | grep -e '^CONTAINERS_' -e proxy | tr '\n' ' ')
+    if echo "$penv" | grep -q 'http_proxy=http://s0b-proxy.invalid'; then proxy=yes; else proxy=no; fi
+    if [ "$proxy" = yes ]; then
+      res CF5 PASS "the control: the proxy drop-in is in the API service's environment: $penv; command: $(tr '\0' ' ' < "/proc/$pid/cmdline")"
+    else
+      res CF5 FAIL "the control: the proxy drop-in is not in the API service's environment: $penv"
+    fi
+  else
+    res CF5 INFO "the API's process had already exited: the proxy's control is not shown"
+  fi
   show ashub curl -sS -o /dev/null -w '%{http_code}\n' --unix-socket "$SOCKDIR/podman.sock" -X POST "http://d/$API/libpod/containers/s0b-cf-api/start"
   sleep 1
   show pm inspect -f "$probe" s0b-cf-api
   local api; api=$(one 900)
-  show pm exec s0b-cf-api sh -c 'cat /run/s0b-mnt/secret /run/s0b-umnt/secret 2>&1; env | grep -i proxy || echo no-proxy'
+  show pm exec s0b-cf-api sh -c 'cat /run/s0b-mnt/secret 2>&1; env | grep -i proxy || echo no-proxy'
   local apiin; apiin=$(one 300)
   local apihook=no; [ -e /tmp/os-s0b-hook-ran ] && apihook=yes
-  if pm inspect s0b-cf-api >/dev/null 2>&1 &&
-    ! echo "$api" | grep -q -e 1234 -e s0b.user-file -e S0B_USER_FILE -e s0b.system-file -e s0b.conf-d &&
-    ! echo "$api" | grep -qi proxy &&
-    ! echo "$apiin" | grep -q planted && echo "$apiin" | grep -q no-proxy && [ "$apihook" = no ]; then
-    res CF4 PASS "a container made through the API has nothing of the user's or the system's containers.conf, of $CONF.d, of either mounts.conf, of a hook or of the service's proxy: $api; inside: $apiin"
+  local leaked=
+  pm inspect s0b-cf-api >/dev/null 2>&1 || leaked="$leaked no-container-was-made"
+  if echo "$api" | grep -q -e 1234 -e s0b.user-file; then leaked="$leaked the-user's-containers.conf"; fi
+  if echo "$api" | grep -q S0B_SYSTEM_FILE; then leaked="$leaked the-system's-containers.conf"; fi
+  if echo "$api" | grep -q s0b.conf-d; then leaked="$leaked $CONF.d"; fi
+  if echo "$api" | grep -qi proxy || ! echo "$apiin" | grep -q no-proxy; then leaked="$leaked the-proxy"; fi
+  if echo "$apiin" | grep -q planted; then leaked="$leaked the-system's-mounts.conf"; fi
+  if [ "$apihook" = yes ]; then leaked="$leaked a-hook"; fi
+  if [ -n "$leaked" ]; then
+    res CF4 FAIL "through the API:$leaked; inspect: $api; inside: $apiin"
+  elif [ "$cf3" = PASS ] && [ "$proxy" = yes ]; then
+    res CF4 PASS "a container made through the API has nothing of the user's or the system's containers.conf, of $CONF.d, of the system's mounts.conf, of a hook or of the service's proxy, each of which the controls show working: $api; inside: $apiin"
   else
-    res CF4 FAIL "through the API: $api; inside: $apiin; the hook ran: $apihook"
+    res CF4 INFO "nothing planted reached the API's container, but not every control took effect (CF3 $cf3, proxy $proxy), so this is shown only for those that did: $api; inside: $apiin"
   fi
   if echo "$api" | grep -q 'io.openseat.containers-conf:1'; then
     res CF7 PASS "the set-up's annotation is on the container (4.3-F reads it back)"
   else
     res CF7 FAIL "the set-up's annotation is missing: $api"
   fi
-  pid=$(usys show --property=MainPID --value podman.service 2>/dev/null)
-  if [ -n "$pid" ] && [ "$pid" != 0 ]; then
-    res CF5 INFO "the API's process: $(tr '\0' '\n' < "/proc/$pid/environ" | grep -e '^CONTAINERS_' -e proxy | tr '\n' ' '); command: $(tr '\0' ' ' < "/proc/$pid/cmdline")"
+  # Round 2 (E10): the runtime user's own mounts.conf, alone. Podman uses
+  # the first mounts file that exists, the user's before the system's, so
+  # each is tried by itself.
+  rm -f /etc/containers/mounts.conf
+  asrt sh -c 'echo "/var/lib/os-s0b-umnt:/run/s0b-umnt" > "$HOME/.config/containers/mounts.conf"'
+  show pm run -d --name s0b-cf-cli2 --network=none "$ALPINE_TAG" sleep 60
+  sleep 1
+  show pm exec s0b-cf-cli2 sh -c 'cat /run/s0b-umnt/secret 2>&1'
+  local c_umnt=no
+  if out | grep -q planted; then c_umnt=yes; fi
+  if [ "$c_umnt" = yes ]; then
+    res CF3u PASS "the control: the podman command takes the runtime user's own mounts.conf"
   else
-    res CF5 INFO "the API's process had already exited"
+    res CF3u FAIL "the control: the runtime user's mounts.conf does not take effect even for the podman command: $(one 200)"
+  fi
+  usys stop podman.service >/dev/null 2>&1
+  show ashub curl -sS --unix-socket "$SOCKDIR/podman.sock" -H 'Content-Type: application/json' \
+    -d "{\"name\":\"s0b-cf-api2\",\"image\":\"$ALPINE_TAG\",\"command\":[\"sleep\",\"60\"],\"netns\":{\"nsmode\":\"none\"}}" \
+    "http://d/$API/libpod/containers/create"
+  show ashub curl -sS -o /dev/null -w '%{http_code}\n' --unix-socket "$SOCKDIR/podman.sock" -X POST "http://d/$API/libpod/containers/s0b-cf-api2/start"
+  sleep 1
+  show pm exec s0b-cf-api2 sh -c 'cat /run/s0b-umnt/secret 2>&1 || true; echo exec-ran'
+  if ! out | grep -q exec-ran; then
+    res CF4u FAIL "no container could be run through the API: $(one 200)"
+  elif out | grep -q planted; then
+    res CF4u FAIL "a container made through the API has the mount of the runtime user's mounts.conf: $(one 200)"
+  elif [ "$c_umnt" = yes ]; then
+    res CF4u PASS "a container made through the API has no mount of the runtime user's mounts.conf, which the control shows working"
+  else
+    res CF4u INFO "no mount of the runtime user's mounts.conf through the API, but its control did not take effect"
   fi
   # Does info name the file? (4.3-F would compare it.)
   info=$(ashub curl -sS --unix-socket "$SOCKDIR/podman.sock" "http://d/$API/libpod/info" 2>&1)
@@ -458,14 +526,19 @@ CEOF
   else
     res CF8 FAIL "the printed set-up with the proxy drop-in: exit $rc: $(out | tail -n 2 | tr '\n' ' ')"
   fi
-  pm rm -f s0b-cf-cli s0b-cf-api >/dev/null 2>&1
+  pm rm -f s0b-cf-cli s0b-cf-api s0b-cf-cli2 s0b-cf-api2 >/dev/null 2>&1
   cf_restore
   asrt rm -f "$home/.config/containers/containers.conf" "$home/.config/containers/mounts.conf"
   rm -rf /var/lib/os-s0b-mnt /var/lib/os-s0b-umnt /tmp/os-s0b-hook-ran
   usys daemon-reload; usys stop podman.service >/dev/null 2>&1
   # Put back as the set-up leaves it.
   T=600 H=10 show bash "$WORK/setup-cf.sh"
-  res CF9 INFO "the printed set-up run again after the experiment: exit $?"
+  local rc9=$?
+  if [ "$rc9" = 0 ]; then
+    res CF9 PASS "the printed set-up runs again to its end after the experiment"
+  else
+    res CF9 FAIL "the printed set-up after the experiment: exit $rc9: $(out | tail -n 2 | tr '\n' ' ')"
+  fi
 }
 
 ########################################################################
@@ -478,13 +551,22 @@ s_RQ() {
   s1=$(hid 10001); s2=$(hid 10002)
   show sh -c "findmnt -o TARGET,FSTYPE,OPTIONS $R; grep ' $R ' /proc/self/mountinfo; systemctl is-enabled 'run-openseat\\x2dctr.mount'; uname -r"
   res RQ1 INFO "the mount: $(one 400)"
+  # The Hub's own reading of it (E7, E10): what 4.3-F will check at start.
+  show "$HUBBIN" containers check-run-root
+  if out | grep -q "a tmpfs of its own"; then
+    res RQ5 PASS "the Hub's check of the mount: $(one 200)"
+  else
+    res RQ5 FAIL "the Hub's check of the mount: $(one 300)"
+  fi
   quota=no; grep " $R " /proc/self/mountinfo | grep -q usrquota && quota=yes
   install -d -m 0700 -o "$s1" -g "$s1" "$R/i/rq1"
   install -d -m 0700 -o "$s2" -g "$s2" "$R/i/rq2"
   before=$(df --output=avail -B1 /run | tail -n 1)
   T=300 show pm run --rm --network=none --user 10001:10001 -v "$R/i/rq1:/r" "$ALPINE_TAG" sh -c '
-    dd if=/dev/zero of=/r/fill bs=1M 2>&1 | tail -n 1; ls -l /r/fill; i=0
-    while [ $i -lt 200000 ] && : > /r/n$i 2>/dev/null; do i=$((i + 1)); done; echo "files: $i"'
+    dd if=/dev/zero of=/r/fill bs=1M 2>&1 | grep -m 1 -i -e "no space" -e "quota" || echo "dd: no error line"
+    ls -l /r/fill; i=0
+    while [ $i -lt 200000 ] && : > /r/n$i 2>/dev/null; do i=$((i + 1)); done
+    echo "files: $i"; { : > /r/n$i; } 2>&1 | head -n 1'
   local fill; fill=$(one 400)
   after=$(df --output=avail -B1 /run | tail -n 1)
   show sh -c "df -B1 $R /run; du -sh $R/i/rq1"
@@ -496,7 +578,10 @@ s_RQ() {
   fi
   T=120 show pm run --rm --network=none --user 10002:10002 -v "$R/i/rq2:/r" "$ALPINE_TAG" sh -c 'dd if=/dev/zero of=/r/f bs=1M count=1 2>&1 | tail -n 1 && : > /r/g && echo second-wrote'
   if [ "$quota" = yes ]; then
-    if out | grep -q second-wrote; then
+    # E10: shown only when the first user did reach its own limit.
+    if ! echo "$fill" | grep -q -i 'quota exceeded'; then
+      res RQ4 INFO "the first user did not reach its quota (the fill: $fill), so the second user's write shows nothing: $(one 200)"
+    elif out | grep -q second-wrote; then
       res RQ4 PASS "with user quotas, a second user still writes after the first is at its limit"
     else
       res RQ4 FAIL "with user quotas, a second user could not write: $(one 300)"
@@ -560,27 +645,107 @@ s_Z() {
 }
 
 ########################################################################
+# The shim that section F8 drives (`shim maint`, piece 4.3-M): the
+# package's, a build named by OPENSEAT_SHIM, or one built here from this
+# checkout (static, for musl, as the release builds it).
+MSHIM=/usr/lib/os-s0b/maint-shim
+f8_shim() {
+  local src=${OPENSEAT_SHIM:-}
+  if [ -z "$src" ] && [ -x /usr/lib/openseat/shim ]; then src=/usr/lib/openseat/shim; fi
+  if [ -z "$src" ]; then
+    local home cargo rustup target
+    home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
+    cargo=$home/.cargo/bin/cargo
+    [ -x "$cargo" ] || cargo=$(command -v cargo || echo cargo)
+    rustup=$(dirname "$cargo")/rustup
+    target=$ARCH-unknown-linux-musl
+    [ -x "$rustup" ] && sudo -u "${SUDO_USER:-root}" -H "$rustup" target add "$target" >/dev/null 2>&1
+    T=2400 H=20 show sudo -u "${SUDO_USER:-root}" -H env PATH="$(dirname "$cargo"):/usr/bin:/bin" CARGO_INCREMENTAL=0 \
+      "$cargo" build -q --locked --profile shim --target "$target" -p openseat-shim --bin shim --manifest-path "$ROOT/Cargo.toml"
+    src=$ROOT/target/$target/shim/shim
+  fi
+  [ -x "$src" ] || return 1
+  install -d -m 0755 "$(dirname "$MSHIM")"
+  install -m 0755 "$src" "$MSHIM"
+}
+
+# Maintenance as the kind runs it: `shim maint` as the entrypoint, id 0 of
+# the mapping with the four capabilities, no network, a read-only root;
+# both roots of the kind's trees first a fresh, empty, read-only tmpfs of
+# the container (C116(1), unless F8_MASKS=0), then each bind at the same
+# path inside as outside. As the kind's body (`read_only_tmpfs: false`),
+# Podman adds no tmpfs of its own (`/run`, `/tmp`, `/var/tmp`) to the
+# read-only root; `/tmp` is the body's. Usage: mt BIND... -- OPERATION
+# ARGS..., a BIND ending in :ro is read-only.
+F8_MASKS=1
+mt() {
+  local -a v=() masks=()
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do
+    case $1 in
+      *:ro) v+=(-v "${1%:ro}:${1%:ro}:ro,nosuid,nodev") ;;
+      *) v+=(-v "$1:$1:rw,nosuid,nodev") ;;
+    esac
+    shift
+  done
+  shift
+  if [ "$F8_MASKS" = 1 ]; then
+    masks=(--tmpfs "$P:ro,nosuid,nodev,noexec,notmpcopyup,mode=0755,size=65536"
+           --tmpfs "$R:ro,nosuid,nodev,noexec,notmpcopyup,mode=0755,size=65536")
+  fi
+  pm run --rm --network=none --user 0:0 --cap-drop=all --cap-add=CHOWN,DAC_OVERRIDE,FOWNER,FSETID \
+    --security-opt=no-new-privileges --read-only --read-only-tmpfs=false \
+    --tmpfs /tmp:rw,nosuid,nodev,size=1048576 \
+    -v "$MSHIM:/usr/lib/openseat/shim:ro" --entrypoint /usr/lib/openseat/shim \
+    "${masks[@]}" "${v[@]}" "$ALPINE_TAG" maint "$@"
+}
+export MSHIM P R ALPINE_TAG F8_MASKS
+export -f mt
+
 s_F8() {
-  sec "F8 (S0b-7 extended): the file model under the final modes"
+  sec "F8 (S0b-7 extended): the file model under the final modes, driven by shim maint"
   local s1 s2
   s1=$(hid 10001); s2=$(hid 10002)
   local DATA=$P/data
-  # 1. Maintenance makes the space's trees.
-  show pm "${M[@]}" -v "$DATA:/p" "$ALPINE_TAG" sh -c '
-    mkdir -p /p/spaces /p/bundles /p/envs /p/runs
-    mkdir /p/spaces/sp1 /p/spaces/sp2 && chown 10001:10001 /p/spaces/sp1 && chown 10002:10002 /p/spaces/sp2 && chmod 0700 /p/spaces/sp1 /p/spaces/sp2 && echo made'
+  if ! f8_shim; then
+    res F8-0 FAIL "no shim to drive maintenance with: set OPENSEAT_SHIM, install the package, or install the musl target"
+    return
+  fi
+  res F8-0 INFO "maintenance runs the shim $MSHIM ($(stat -c %s "$MSHIM") bytes)"
+  # 0. C116(1): both roots a read-only tmpfs of the container, the binds
+  # beneath them. Without that, the rest runs unmasked and says so.
+  show mt "$DATA" -- mkdir "$DATA/spaces" 0 0 0700
+  if [ -d "$DATA/spaces" ]; then
+    res F8-15 PASS "maintenance ran with both roots a fresh, empty, read-only tmpfs and the binds beneath them (C116(1))"
+  else
+    res F8-15 FAIL "with both roots a read-only tmpfs: $(one)"
+    F8_MASKS=0; export F8_MASKS
+    show mt "$DATA" -- mkdir "$DATA/spaces" 0 0 0700
+  fi
+  # 1. Maintenance makes the category directories (`data` mounted), then
+  # the spaces' directories (only the category mounted, C116(2)).
+  local c
+  for c in bundles envs runs; do show mt "$DATA" -- mkdir "$DATA/$c" 0 0 0700; done
+  show mt "$DATA/spaces" -- mkdir "$DATA/spaces/sp1" 10001 10001 0700
+  show mt "$DATA/spaces" -- mkdir "$DATA/spaces/sp2" 10002 10002 0700
   res F8-1 INFO "maintenance made the spaces: $(stat -c '%n %u %a' $DATA/spaces/sp1 $DATA/spaces/sp2 2>&1 | tr '\n' ';') (expected hosts ids $s1, $s2)"
-  # 2. A bundle crosses in: the Hub writes an archive into a directory of
-  # its own under transfer; maintenance unpacks it into the runtime's tree.
+  # 2. A bundle crosses in: the Hub writes an archive (ustar) into a
+  # directory of its own under transfer; maintenance unpacks it into the
+  # runtime's tree and makes it read-only.
   mkdir -p "$WORK/bsrc/sub"; echo 'print("bundle")' > "$WORK/bsrc/app.py"; echo data > "$WORK/bsrc/sub/x"
-  tar -C "$WORK/bsrc" -cf "$WORK/b1.tar" .
+  tar -C "$WORK/bsrc" --format=ustar -cf "$WORK/b1.tar" app.py sub
   chmod 644 "$WORK/b1.tar"
   show ashub sh -c "umask 077; mkdir $P/transfer/op1 && chmod 0770 $P/transfer/op1 && cp $WORK/b1.tar $P/transfer/op1/in.tar && chmod 0644 $P/transfer/op1/in.tar && stat -c '%n %U:%G %a' $P/transfer/op1 $P/transfer/op1/in.tar"
   res F8-2 INFO "the Hub's operation directory and archive: $(one)"
-  show pm "${M[@]}" -v "$DATA:/p" -v "$P/transfer/op1:/t:ro" "$ALPINE_TAG" sh -c '
-    mkdir -p /p/bundles/sp1/b1 && tar -C /p/bundles/sp1/b1 --no-same-owner -xf /t/in.tar &&
-    chown -R 0:0 /p/bundles/sp1/b1 && find /p/bundles/sp1/b1 -type d -exec chmod 0555 {} + && find /p/bundles/sp1/b1 -type f -exec chmod 0444 {} + && echo unpacked'
-  if out | grep -q unpacked; then res F8-3 PASS "maintenance read the Hub's archive through transfer and unpacked it"; else res F8-3 FAIL "unpacking: $(one)"; fi
+  local ok=1
+  show mt "$DATA/bundles" -- mkdir "$DATA/bundles/sp1" 0 0 0700 || ok=0
+  show mt "$DATA/bundles/sp1" -- mkdir "$DATA/bundles/sp1/b1" 0 0 0700 || ok=0
+  show mt "$DATA/bundles/sp1/b1" "$P/transfer/op1:ro" -- unpack "$P/transfer/op1/in.tar" "$DATA/bundles/sp1/b1" 0 0 || ok=0
+  show mt "$DATA/bundles/sp1/b1" -- finish-build "$DATA/bundles/sp1/b1" || ok=0
+  if [ $ok = 1 ] && [ "$(stat -c %a "$DATA/bundles/sp1/b1/app.py")" = 444 ]; then
+    res F8-3 PASS "maintenance read the Hub's archive through transfer, unpacked it and made it read-only: $(stat -c '%n %u %a' "$DATA/bundles/sp1/b1" "$DATA/bundles/sp1/b1/sub" "$DATA/bundles/sp1/b1/app.py" | tr '\n' ';')"
+  else
+    res F8-3 FAIL "unpacking: $(one)"
+  fi
   show ashub sh -c "rm $P/transfer/op1/in.tar && rmdir $P/transfer/op1 && echo hub-removed"
   if out | grep -q hub-removed; then res F8-4 PASS "the Hub removed its operation directory"; else res F8-4 FAIL "$(one)"; fi
   # 3. The log file: the Hub's, in the set-up's log directory.
@@ -611,32 +776,28 @@ s_F8() {
   fi
   # 6. A run's output crosses out: maintenance archives it into an
   # operation directory of the Hub's; the Hub reads it and removes both.
-  show pm "${M[@]}" -v "$DATA:/p" "$ALPINE_TAG" sh -c 'mkdir -p /p/runs/r1/output && chown 10001:10001 /p/runs/r1/output && echo ok'
+  # The output holds a link leading out and a fifo: the archive keeps the
+  # link as a link and refuses the fifo, naming it.
+  show mt "$DATA/runs" -- mkdir "$DATA/runs/r1" 0 0 0700
+  show mt "$DATA/runs/r1" -- mkdir "$DATA/runs/r1/output" 10001 10001 0700
   show pm run --rm --network=none --user 10001:10001 -v "$DATA/runs/r1/output:/output" "$ALPINE_TAG" sh -c 'umask 077; mkdir /output/sub; echo result > /output/sub/report.html; ln -s /etc/shadow /output/evil; mkfifo /output/p'
   ashub sh -c "umask 077; mkdir $P/transfer/op2 && chmod 0770 $P/transfer/op2"
-  show pm "${M[@]}" -v "$DATA/runs/r1/output:/o:ro" -v "$P/transfer/op2:/t" "$PYTHON_TAG" python3 -c '
-import os, stat, tarfile
-t = tarfile.open("/t/out.tar", "w")
-for root, dirs, files in os.walk("/o"):
-    for n in sorted(dirs + files):
-        p = os.path.join(root, n); m = os.lstat(p).st_mode
-        if stat.S_ISREG(m) or stat.S_ISDIR(m) or stat.S_ISLNK(m):
-            t.add(p, arcname=os.path.relpath(p, "/o"), recursive=False)
-        else:
-            print("skipped-special", p)
-t.close()
-print(sorted(os.listdir("/t")), oct(os.stat("/t/out.tar").st_mode))'
-  res F8-8 INFO "maintenance archived the output: $(one)"
+  show mt "$DATA/runs/r1/output:ro" "$P/transfer/op2" -- pack "$DATA/runs/r1/output" "$P/transfer/op2/out.tar"
+  local refused_fifo=0
+  out | grep -q '`p`' && [ ! -e "$P/transfer/op2/out.tar" ] && refused_fifo=1
+  show mt "$DATA/runs/r1/output" -- remove "$DATA/runs/r1/output" p
+  show mt "$DATA/runs/r1/output:ro" "$P/transfer/op2" -- pack "$DATA/runs/r1/output" "$P/transfer/op2/out.tar"
+  res F8-8 INFO "maintenance archived the output (the fifo refused first: $refused_fifo): $(stat -c '%n %U:%G %a' "$P/transfer/op2/out.tar" 2>&1)"
   show ashub sh -c "cd /; tar -tvf $P/transfer/op2/out.tar; tar -xOf $P/transfer/op2/out.tar sub/report.html; rm $P/transfer/op2/out.tar && rmdir $P/transfer/op2 && echo hub-removed"
-  if out | grep -q '^result' && out | grep -q hub-removed; then res F8-9 PASS "the Hub read the run's output from the archive and removed it: $(one 200)"; else res F8-9 FAIL "$(one)"; fi
+  if out | grep -q '^result' && out | grep -q hub-removed && [ $refused_fifo = 1 ]; then res F8-9 PASS "the Hub read the run's output from the archive and removed it; the fifo was refused by name: $(one 200)"; else res F8-9 FAIL "fifo refused: $refused_fifo; $(one)"; fi
   # 6b. An environment: built by a build's id, then made id 0's and
   # read-only by maintenance; any space whose key matches reads it.
-  show pm "${M[@]}" -v "$DATA:/p" "$ALPINE_TAG" sh -c 'mkdir -p /p/envs/k1 && chown 10003:10003 /p/envs/k1 && echo ok'
+  show mt "$DATA/envs" -- mkdir "$DATA/envs/k1" 10003 10003 0700
   show pm run --rm --network=none --user 10003:10003 -v "$DATA/envs/k1:/env" "$ALPINE_TAG" sh -c 'umask 077; mkdir /env/lib; echo pkg > /env/lib/mod.py; echo built'
-  show pm "${M[@]}" -v "$DATA/envs/k1:/env" "$ALPINE_TAG" sh -c 'chown -R 0:0 /env && chmod -R a+rX,go-w /env && find /env -type d -exec chmod 0555 {} + && find /env -type f -exec chmod 0444 {} + && echo finished'
+  show mt "$DATA/envs/k1" -- finish-build "$DATA/envs/k1"
   show pm run --rm --network=none --user 10001:10001 -v "$DATA/envs/k1:/env:ro" "$ALPINE_TAG" sh -c 'cat /env/lib/mod.py; echo x > /env/lib/w 2>/dev/null && echo env-WRITABLE || echo env-refused'
   if out | grep -q '^pkg' && out | grep -q env-refused; then res F8-14 PASS "an environment built by a build id, finished by maintenance, read and not written by a space's container"; else res F8-14 FAIL "$(one)"; fi
-  show pm "${M[@]}" -v "$DATA:/p" "$ALPINE_TAG" rm -rf /p/envs/k1
+  show mt "$DATA/envs" -- remove "$DATA/envs" k1
   # 7. Refusals.
   show asother sh -c "ls $P/data; ls $P/transfer; cat $P/logs/i1.log; ls $R; echo x >> $P/logs/i1.log"
   local refused; refused=$(out | grep -c 'Permission denied')
@@ -646,8 +807,12 @@ print(sorted(os.listdir("/t")), oct(os.stat("/t/out.tar").st_mode))'
   if [ "$refused" -ge 5 ]; then res F8-11 PASS "the runtime user is refused on the Hub's tree, a systemd space's bundle and data, the Hub's socket directories and the probes' directory ($refused refusals)"; else res F8-11 FAIL "runtime user: $(one 300)"; fi
   show pm "${M[@]}" -v /var/lib/openseat/bundles/sysd1:/b:ro "$ALPINE_TAG" cat /b/b1/app.py
   if out | grep -q 'systemd bundle'; then res F8-12 FAIL "a maintenance container read a systemd space's bundle"; else res F8-12 PASS "a maintenance container cannot even mount a systemd space's bundle: $(one 160)"; fi
-  # 8. Removal, the planned way: maintenance removes the space's trees.
-  show pm "${M[@]}" -v "$DATA:/p" "$ALPINE_TAG" sh -c 'rm -rf /p/spaces/sp1 /p/spaces/sp2 /p/bundles/sp1 /p/runs/r1 && find /p -mindepth 1 | sort'
+  # 8. Removal, the planned way: maintenance removes the space's trees,
+  # each with only its category mounted, following no link.
+  show mt "$DATA/spaces" -- remove "$DATA/spaces" sp1
+  show mt "$DATA/spaces" -- remove "$DATA/spaces" sp2
+  show mt "$DATA/bundles" -- remove "$DATA/bundles" sp1
+  show mt "$DATA/runs" -- remove "$DATA/runs" r1
   ashub rm -f /var/lib/openseat/logs/instances/i1.log "$P/logs/i1.log"
   local left; left=$(find "$DATA" "$P/transfer" "$P/logs" -mindepth 1 ! -path "$DATA/spaces" ! -path "$DATA/bundles" ! -path "$DATA/envs" ! -path "$DATA/runs" | head -5)
   if [ -z "$left" ] && [ "$(cat /var/lib/openseat/spaces/sysd1/f)" = secret ]; then
@@ -655,6 +820,18 @@ print(sorted(os.listdir("/t")), oct(os.stat("/t/out.tar").st_mode))'
   else
     res F8-13 FAIL "left: $left"
   fi
+  # 9. A runtime directory with an entry its owner cannot enter (C94,
+  # S8-12): maintenance with only that directory mounted empties it.
+  install -d -m 0700 -o "$HUB" -g "$HUB" "$R/i/m1"
+  setfacl -m "u:$(ruid):rwx,u:$s1:rwx" "$R/i/m1" || res F8-16 INFO "setfacl failed: the entries of C91 are missing"
+  show pm run --rm --network=none --user 10001:10001 -v "$R/i/m1:/w" "$ALPINE_TAG" sh -c 'mkdir /w/d && echo x > /w/d/f && chmod 0700 /w/d && echo made'
+  show mt "$R/i/m1" -- clear "$R/i/m1"
+  if [ -d "$R/i/m1" ] && [ -z "$(ls -A "$R/i/m1")" ]; then
+    res F8-16 PASS "maintenance emptied a runtime directory with only that directory mounted"
+  else
+    res F8-16 FAIL "the runtime directory still holds: $(ls -A "$R/i/m1" 2>&1 | tr '\n' ' ')"
+  fi
+  rm -rf "$R/i/m1"
 }
 
 ########################################################################
@@ -1018,15 +1195,21 @@ for fam, addr in ((socket.AF_INET, ("0.0.0.0", 18180)), (socket.AF_INET, ("127.0
         s.bind(addr); s.listen(16); socks.append(s)
     except OSError as e:
         print("no listener", addr, e, flush=True)
-end = time.time() + 900
+end = time.time() + 3600
 while time.time() < end:
     r, _, _ = select.select(socks, [], [], 1)
     for s in r:
         c, a = s.accept(); print("accepted from", a, flush=True); c.close()
 EOF
-  python3 "$WORK/listen.py" > "$WORK/listen.log" 2>&1 &
-  local lp=$!
-  sleep 1
+  local lp=
+  # The listeners, started afresh before each check that needs them (E10).
+  listen_start() {
+    if [ -n "$lp" ]; then kill "$lp" 2>/dev/null; wait "$lp" 2>/dev/null; fi
+    python3 "$WORK/listen.py" >> "$WORK/listen.log" 2>&1 &
+    lp=$!
+    sleep 1
+  }
+  listen_start
   local TARGETS="imds=169.254.169.254:80 ll4=169.254.77.1:18180 ll6=[fe80::7:1%auto]:18180 sec4=10.250.7.1:18180 ula6=[fd00:7::1]:18180 lan=$lan:18180 lan6=[${lan6:--}]:18180 host_lo=127.0.0.1:18181 gw=$gw:18180 docker0=172.17.0.1:18180 peer=$lan:18099 out4=1.1.1.1:443 out_name=pypi.org:443 dns=dns:pypi.org"
   show python3 "$WORK/probe.py" $TARGETS
   res N6-0 INFO "from the host itself: $(out | awk '{print $1"="$2}' | tr '\n' ' ')"
@@ -1051,6 +1234,15 @@ EOF
   mv "$srules" "$WORK/slice-rules.saved"
   systemctl daemon-reload; systemctl restart "user@$u.service"; rt_up
   probe_round a
+  # The control of N6-session (E10): without the rules, a session of the
+  # runtime user reaches the targets.
+  listen_start
+  T=60 show su -s /bin/sh "$RT" -c "cat /proc/self/cgroup; python3 $WORK/probe.py sec4=10.250.7.1:18180 lan=$lan:18180"
+  if out | grep -q 'sec4 REACHED' && out | grep -q 'lan REACHED'; then
+    res N6-session-control PASS "without the rules a session of $RT reaches this host's addresses: $(out | grep -E 'REACHED|REFUSED' | awk '{print $1"="$2}' | tr '\n' ' ')"
+  else
+    res N6-session-control FAIL "without the rules a session of $RT did not reach this host's addresses, so N6-session shows nothing: $(one 300)"
+  fi
   # The address rules as the Hub prints them for the host's addresses of
   # the moment, the dummy interface's included, run as printed.
   printed setup --print --network-rules > "$WORK/rules.sh"
@@ -1073,10 +1265,14 @@ EOF
   # as that user lies in system.slice and is not covered: only root can
   # start one, and root is not who the rules guard against.
   local cg
+  listen_start
   T=60 show su -s /bin/sh "$RT" -c "cat /proc/self/cgroup; python3 $WORK/probe.py sec4=10.250.7.1:18180 lan=$lan:18180 imds=169.254.169.254:80 meta6=[fd00:ec2::254]:80"
   cg=$(out | grep '^0::' | head -n 1)
-  if echo "$cg" | grep -q "user-$u.slice" && ! out | grep -q -e 'sec4 REACHED' -e 'lan REACHED' -e 'imds REACHED'; then
-    res N6-session PASS "a session of $RT ($cg) reaches no denied address: $(out | grep -E 'REACHED|REFUSED|SKIPPED|TIMEOUT|ERROR' | awk '{print $1"="$2}' | tr '\n' ' ')"
+  # E10: only the refusal the address rules give, EPERM, counts; a
+  # listener that is gone or a probe that did not run is no pass.
+  if echo "$cg" | grep -q "user-$u.slice" && out | grep -q 'sec4 REFUSED PermissionError' &&
+    out | grep -q 'lan REFUSED PermissionError' && out | grep -q 'imds REFUSED PermissionError'; then
+    res N6-session PASS "a session of $RT ($cg) is refused (EPERM) every denied address: $(out | grep -E 'REACHED|REFUSED|SKIPPED' | awk '{print $1"="$2"="$3}' | tr '\n' ' ')"
   elif echo "$cg" | grep -q "user-$u.slice"; then
     res N6-session FAIL "a session of $RT ($cg): $(one 400)"
   else
@@ -1084,6 +1280,29 @@ EOF
   fi
   T=60 show systemd-run --quiet --wait --pipe --collect --uid="$RT" sh -c "cat /proc/self/cgroup; python3 $WORK/probe.py sec4=10.250.7.1:18180 imds=169.254.169.254:80"
   res N6-sysunit INFO "a system unit root starts as $RT (not covered; out of scope): $(one 300)"
+  # E2: an allow list on user.slice opens what the deny lists of the
+  # runtime user's units hold (systemd.resource-control(5)); the printed
+  # rules refuse to finish while it is there.
+  mkdir -p /etc/systemd/system/user.slice.d
+  printf '[Slice]\nIPAddressAllow=10.250.7.0/24\n' > /etc/systemd/system/user.slice.d/zz-s0b-allow.conf
+  systemctl daemon-reload
+  listen_start
+  T=60 show su -s /bin/sh "$RT" -c "python3 $WORK/probe.py sec4=10.250.7.1:18180 lan=$lan:18180"
+  if out | grep -q 'sec4 REACHED'; then
+    res N6-allow-reach INFO "an allow on user.slice opens 10.250.7.1 for a session of $RT despite the deny lists: $(one 200)"
+  else
+    res N6-allow-reach INFO "an allow on user.slice did not open 10.250.7.1 here: $(one 200)"
+  fi
+  T=120 show bash "$WORK/rules.sh"
+  local arc=$?
+  if [ "$arc" != 0 ] && out | grep -q 'user.slice allows 10.250.7.0/24'; then
+    res N6-allow-refused PASS "the printed rules refuse an allow list on user.slice that holds a denied address: $(out | tail -n 1)"
+  else
+    res N6-allow-refused FAIL "the printed rules with an allow list on user.slice: exit $arc: $(one 300)"
+  fi
+  rm -f /etc/systemd/system/user.slice.d/zz-s0b-allow.conf
+  rmdir /etc/systemd/system/user.slice.d 2>/dev/null
+  systemctl daemon-reload
   if command -v crontab >/dev/null; then
     T=30 show sudo -u "$RT" crontab -l
     if out | grep -qi 'not allowed'; then res N6-cron PASS "crontab refuses $RT: $(one 120)"; else res N6-cron FAIL "crontab -l as $RT: $(one 200)"; fi
@@ -1096,6 +1315,50 @@ EOF
   else
     res N6-at INFO "no at on this host"
   fi
+  # E5, E10: jobs already waiting. A crontab planted in the spool, and an
+  # at job queued while at.deny left the user out: whether they run
+  # whatever the deny files say, and that the printed set-up refuses them.
+  rm -f /tmp/os-s0b-cron-ran /tmp/os-s0b-at-ran
+  local planted=
+  if [ -d /var/spool/cron/crontabs ]; then
+    echo '* * * * * touch /tmp/os-s0b-cron-ran' > "/var/spool/cron/crontabs/$RT"
+    chown "$RT:crontab" "/var/spool/cron/crontabs/$RT" 2>/dev/null || chown "$RT" "/var/spool/cron/crontabs/$RT"
+    chmod 600 "/var/spool/cron/crontabs/$RT"
+    touch /var/spool/cron/crontabs
+    planted="$planted crontab"
+  fi
+  if command -v at >/dev/null && [ -f /etc/at.deny ]; then
+    cp -p /etc/at.deny "$WORK/at.deny.saved"
+    grep -vx "$RT" "$WORK/at.deny.saved" > /etc/at.deny
+    echo 'touch /tmp/os-s0b-at-ran' | sudo -u "$RT" at now + 1 minute >/dev/null 2>&1 && planted="$planted at"
+    cp -p "$WORK/at.deny.saved" /etc/at.deny
+  fi
+  local planted_at=$SECONDS
+  printed setup --print > "$WORK/setup-n6.sh"
+  T=600 H=20 show bash "$WORK/setup-n6.sh"
+  local jrc=$?
+  if [ -z "$planted" ]; then
+    res N6-jobs-refused INFO "neither a cron spool nor at here: nothing planted"
+  elif [ "$jrc" != 0 ] && out | grep -q 'wait for cron or at'; then
+    res N6-jobs-refused PASS "the printed set-up refuses the waiting jobs ($planted): $(out | tail -n 1)"
+  else
+    res N6-jobs-refused FAIL "the printed set-up with waiting jobs ($planted): exit $jrc: $(out | tail -n 2 | tr '\n' ' ')"
+  fi
+  while [ $((SECONDS - planted_at)) -lt 130 ]; do sleep 5; done
+  case $planted in *crontab*)
+    if [ -e /tmp/os-s0b-cron-ran ]; then res N6-cron-planted INFO "a crontab planted in the spool ran, $RT in cron.deny or not: the set-up's refusal is what stops it"
+    else res N6-cron-planted INFO "a crontab planted in the spool did not run within two minutes"; fi ;;
+  esac
+  case $planted in *at*)
+    if [ -e /tmp/os-s0b-at-ran ]; then res N6-at-planted INFO "an at job queued before $RT was in at.deny ran: the set-up's refusal is what stops it"
+    else res N6-at-planted INFO "an at job queued before $RT was in at.deny did not run within two minutes"; fi ;;
+  esac
+  rm -f "/var/spool/cron/crontabs/$RT" /tmp/os-s0b-cron-ran /tmp/os-s0b-at-ran
+  if command -v atq >/dev/null; then
+    for j in $(atq | awk -v u="$RT" '$NF == u { print $1 }'); do atrm "$j"; done
+  fi
+  T=600 H=10 show bash "$WORK/setup-n6.sh"
+  res N6-jobs-after INFO "the printed set-up with the jobs removed: exit $?"
   show sh -c "tail -20 $WORK/listen.log"
   # The printed rules stay, as the set-up leaves them.
   kill $lp 2>/dev/null
