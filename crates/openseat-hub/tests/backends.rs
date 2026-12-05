@@ -1297,6 +1297,18 @@ fn a_space_with_a_secret_or_public_does_not_move_onto_an_unprotected_backend() {
         Some(serde_json::json!({ "value": "a value" })),
     );
     assert!(set.status < 300, "{} {}", set.status, set.body);
+    // A secret is stored by its change, after the answer.
+    let change_over = |answer: &Answer| {
+        let path = format!("/api/v1/changes/{}", answer.body["id"].as_str().unwrap());
+        hub.until("the secret's change to end", |hub| {
+            let shown = hub.api(&token, "GET", &path, None);
+            matches!(
+                shown.body["state"].as_str(),
+                Some("succeeded" | "failed" | "cancelled")
+            )
+        });
+    };
+    change_over(&set);
     fakes.b.set_protection(
         Protection::DistinctIdentity,
         Established::missing("not on b"),
@@ -1323,6 +1335,7 @@ fn a_space_with_a_secret_or_public_does_not_move_onto_an_unprotected_backend() {
     // Public, with no secret: refused too.
     let deleted = hub.api(&token, "DELETE", secret, None);
     assert!(deleted.status < 300, "{} {}", deleted.status, deleted.body);
+    change_over(&deleted);
     let mut public = hub.on(hub.app.store.space(space.id)).unwrap().unwrap();
     public.visibility = openseat_types::project::Visibility::Public;
     hub.on(hub.app.store.update_space(&public)).unwrap();
