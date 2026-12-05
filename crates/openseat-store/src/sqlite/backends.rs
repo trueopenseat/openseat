@@ -465,6 +465,33 @@ impl BackendRepo for SqliteStore {
         Ok(stored)
     }
 
+    async fn move_queued_runs(
+        &self,
+        space: SpaceId,
+        to: &str,
+        version: VersionId,
+        number: i64,
+        now: Millis,
+    ) -> StoreResult<u64> {
+        execute(
+            sqlx::query(
+                "UPDATE runs SET version_id = ?, version_number = ?, updated_at = ?,
+                    revision = revision + 1
+                 WHERE space_id = ? AND state = 'queued' AND trigger <> 'deploy'
+                   AND version_id IN (SELECT id FROM versions
+                       WHERE space_id = ? AND (backend IS NULL OR backend <> ?))",
+            )
+            .bind(version.to_string())
+            .bind(number)
+            .bind(now)
+            .bind(space.to_string())
+            .bind(space.to_string())
+            .bind(to.to_owned()),
+            &self.writer,
+        )
+        .await
+    }
+
     async fn spaces_on(&self, name: &str) -> StoreResult<Vec<SpaceId>> {
         fetch_list(
             sqlx::query("SELECT id FROM spaces WHERE backend = ? ORDER BY id")

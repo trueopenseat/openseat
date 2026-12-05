@@ -658,6 +658,15 @@ impl Backends {
     /// ready. An environment that existed before (`reused`) is not removed.
     pub async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
         let named = self.of_space(spec.space_id).await?;
+        self.prepare_with(named, spec, log).await
+    }
+
+    async fn prepare_with(
+        &self,
+        named: &Named,
+        spec: EnvironmentSpec,
+        log: LogSink,
+    ) -> Result<EnvironmentRef> {
         match self
             .build(named, || require(named), named.backend.prepare(spec, log))
             .await
@@ -687,7 +696,8 @@ impl Backends {
 
     /// As [`Backends::prepare`], on the backend `name`: the environment of
     /// a move's deployment is built on its target, which the space's
-    /// record does not name until the move's activation (C57).
+    /// record does not name until the move's activation (C57). It is a
+    /// build like any other: a stop of the target cancels it (C114).
     pub async fn prepare_on(
         &self,
         name: &str,
@@ -695,10 +705,7 @@ impl Backends {
         log: LogSink,
     ) -> Result<EnvironmentRef> {
         let named = self.named(name)?;
-        let _starting = self.starting(named).await;
-        self.check_starting(named).await?;
-        require(named)?;
-        named.backend.prepare(spec, log).await
+        self.prepare_with(named, spec, log).await
     }
 
     /// As [`Backends::prepare_space`], on the backend `name`: a move's
@@ -742,13 +749,35 @@ impl Backends {
     /// Has the backend `name` take the space's handed-over data: a move's
     /// target, or its source when data is given back. Refused on a stopped
     /// backend, which is believed compromised: the data then stays with the
-    /// Hub's user until the backend is opened again. The move's frame
-    /// (4.1-E) and the kinds that move (4.3) may still reshape this.
+    /// Hub's user until the backend is opened again.
+    ///
+    /// The gate is held only to check the state: a take copies a whole
+    /// tree, and no state change waits for it (C114). The state is read
+    /// again after the take; a backend stopped meanwhile hands the data
+    /// back to the Hub's user, and the take answers `Stopped`.
     pub async fn take_space(&self, name: &str, space: SpaceId) -> Result<PathBuf> {
         let named = self.named(name)?;
-        let _starting = self.starting(named).await;
-        self.check_starting(named).await?;
-        named.backend.take_space(space).await
+        {
+            let _starting = self.starting(named).await;
+            self.check_starting(named).await?;
+        }
+        let taken = named.backend.take_space(space).await?;
+        if let Err(stopped) = self.check_starting(named).await
+            && BackendError::of(&stopped).is_some()
+        {
+            return Err(match named.backend.hand_over_space(space).await {
+                Ok(()) => stopped,
+                Err(e) => {
+                    let mut stopped = stopped;
+                    stopped.message = format!(
+                        "{}; the data it took could not be handed back: {}",
+                        stopped.message, e.message
+                    );
+                    stopped
+                }
+            });
+        }
+        Ok(taken)
     }
 
     /// Makes the directory of a unit's Hub socket on the backend the unit

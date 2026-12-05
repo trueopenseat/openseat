@@ -1424,6 +1424,76 @@ async fn a_stop_of_a_backend_cancels_the_build_under_way_and_does_not_wait_for_i
     );
 }
 
+/// C114(5): the environment of a move's deployment, built on its target
+/// by name, is a build like any other: a stop of the target does not wait
+/// for it and cancels it.
+#[tokio::test]
+async fn a_stop_of_a_moves_target_cancels_its_build_and_does_not_wait_for_it() {
+    let two = Two::new();
+    let set = Arc::new(two.set());
+    let (space, _) = two.space_on("a");
+    two.b.hold_prepares(true);
+    let build = {
+        let set = Arc::clone(&set);
+        tokio::spawn(async move {
+            set.prepare_on("b", env_spec(space), LogSink::discard())
+                .await
+        })
+    };
+    building(&two.b).await;
+    let took = change(&set, &two.records, "b", BackendState::Stopped).await;
+    assert!(took < Duration::from_secs(1), "the stop took {took:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(1), build)
+        .await
+        .expect("the build ends at the stop")
+        .unwrap();
+    assert_eq!(refusal(ended), BackendError::Stopped("b".into()));
+    two.b.hold_prepares(false);
+    assert!(
+        !two.b
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Prepare { .. })),
+        "{:?}",
+        two.b.calls()
+    );
+}
+
+/// C114(5): a take of a space's data holds no gate that a state change
+/// waits for. A target stopped while it takes has the data handed back to
+/// the Hub's user, and the take answers `Stopped`.
+#[tokio::test]
+async fn a_take_holds_no_gate_and_a_target_stopped_meanwhile_hands_the_data_back() {
+    let two = Two::new();
+    two.a.share_moving_with(&two.b);
+    let set = Arc::new(two.set());
+    let (space, _) = two.space_on("a");
+    two.a.write_space_file(space, "notes.txt", "kept");
+    set.hand_over_space("a", space).await.unwrap();
+    two.b.pause_move_operation("take_space_done", space, true);
+    let take = {
+        let set = Arc::clone(&set);
+        tokio::spawn(async move { set.take_space("b", space).await })
+    };
+    for _ in 0..200 {
+        if two.b.waits_in("take_space_done", space) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(two.b.waits_in("take_space_done", space));
+    let took = change(&set, &two.records, "b", BackendState::Stopped).await;
+    assert!(took < Duration::from_secs(1), "the stop took {took:?}");
+    two.b.pause_move_operation("take_space_done", space, false);
+    let taken = tokio::time::timeout(Duration::from_secs(1), take)
+        .await
+        .expect("the take ends")
+        .unwrap();
+    assert_eq!(refusal(taken), BackendError::Stopped("b".into()));
+    assert_eq!(two.b.space_files(space), None);
+    assert_eq!(two.a.handed_over_files(space).unwrap()["notes.txt"], "kept");
+}
+
 /// [4.1-B] C3: a build does not hold the backend's gate while it builds. A
 /// start on the same backend goes on beside it, and once the backend is
 /// stopped a start is refused at once.

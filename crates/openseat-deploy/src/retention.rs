@@ -503,8 +503,26 @@ impl<S: Store + 'static> Deployer<S> {
         }
         // Its runs are ended, and nothing of it is served any more.
         self.end_runs_of(space_id).await?;
-        let gate = self.gate(space_id).lock_owned().await;
-        self.delete_space_locked(space, actor, gate, None).await
+        // A move that holds the space lets go of it (C114); one that is
+        // giving the data back at this moment ends its step first.
+        let moved = self.end_move_for_deletion(space_id);
+        let Ok(gate) =
+            tokio::time::timeout(Duration::from_secs(60), self.gate(space_id).lock_owned()).await
+        else {
+            return Err(Error::new(
+                ErrorCode::DeployInProgress,
+                format!(
+                    "a change to space `{}` did not end; delete the space again",
+                    space.name
+                ),
+            ));
+        };
+        self.delete_space_locked(space, actor, gate, None).await?;
+        // What the move left with the Hub's user, or on its other backend.
+        if let Some(ends) = moved {
+            self.discard_moved_data(space_id, ends).await;
+        }
+        Ok(())
     }
 
     /// The rest of [`Deployer::delete_space`], under the space's gate.

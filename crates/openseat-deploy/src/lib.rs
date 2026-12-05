@@ -167,6 +167,9 @@ pub(crate) struct Inner<S> {
     /// in the plan, and again when the deployment becomes active. While
     /// none is set, no deployment makes its space public.
     pub(crate) public_check: std::sync::RwLock<Option<PublicCheck>>,
+    /// Asked before a space moves: whether its target is unprotected while
+    /// the safeguards apply (C50, C114).
+    pub(crate) unprotected_check: std::sync::OnceLock<UnprotectedCheck>,
     /// Set once the task that polls followed sources was started.
     pub(crate) follow_started: std::sync::atomic::AtomicBool,
     pub(crate) follow_state: Mutex<follower::FollowState>,
@@ -209,6 +212,10 @@ pub type PublicCheck = Arc<dyn Fn() -> std::result::Result<(), Error> + Send + S
 pub fn allow_public() -> PublicCheck {
     Arc::new(|| Ok(()))
 }
+
+/// Whether the backend named is unprotected while the safeguards apply:
+/// `[safeguards] allow_unprotected` is not set (C50). The Hub answers it.
+pub type UnprotectedCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Deployments, changes and retention for one Hub. Cheap to clone.
 pub struct Deployer<S> {
@@ -271,6 +278,7 @@ impl<S: Store + 'static> Deployer<S> {
                 outbox_started: std::sync::atomic::AtomicBool::new(false),
                 follow: std::sync::OnceLock::new(),
                 public_check: std::sync::RwLock::new(None),
+                unprotected_check: std::sync::OnceLock::new(),
                 follow_started: std::sync::atomic::AtomicBool::new(false),
                 follow_state: Mutex::new(follower::FollowState::default()),
                 follow_look: tokio::sync::Mutex::new(()),
@@ -322,6 +330,12 @@ impl<S: Store + 'static> Deployer<S> {
                 "no check of public spaces is set on this deployer, so no space is made public",
             )),
         }
+    }
+
+    /// Sets what a move asks of its target: whether it is unprotected
+    /// while the safeguards apply (C114). Only the first call counts.
+    pub fn set_unprotected_check(&self, check: UnprotectedCheck) {
+        let _ = self.inner.unprotected_check.set(check);
     }
 
     /// Uploads and where bundles are on disk.

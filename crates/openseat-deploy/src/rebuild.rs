@@ -78,7 +78,7 @@ struct Driver {
 
 /// How often the task tries again after the store failed in a row, with
 /// no space's end stored in between, and the pause before each try.
-const PAUSES: [Duration; 4] = [
+pub(crate) const PAUSES: [Duration; 4] = [
     Duration::from_secs(1),
     Duration::from_secs(5),
     Duration::from_secs(15),
@@ -534,9 +534,9 @@ impl<S: Store + 'static> Deployer<S> {
     /// Gives their end to the spaces of rebuilds that are over and still
     /// `waiting` or `deploying`, and records the outcome of a deployment
     /// of the running rebuild that no task waits for.
-    /// At a Hub's start (`at_start`), a move whose data cannot be given
-    /// back yet does not fail the start: the space stays held, and the
-    /// task tries again.
+    /// A move that cannot be finished or undone yet fails neither the
+    /// Hub's start nor a later settle: the space stays held, and a task of
+    /// its own tries again (C114). `at_start` no longer changes that.
     async fn settle_rebuilds(&self, at_start: bool) -> Result<()> {
         self.settle_ended_with(at_start).await?;
         if let Some((row, _)) = self.inner.store.running_rebuild().await? {
@@ -595,7 +595,7 @@ impl<S: Store + 'static> Deployer<S> {
         &self,
         rebuild: &RebuildRow,
         space: &mut RebuildSpaceRow,
-        at_start: bool,
+        _at_start: bool,
     ) -> Result<()> {
         let store = &self.inner.store;
         let over = (rebuild.state != RebuildState::Running).then_some(rebuild.state);
@@ -605,6 +605,10 @@ impl<S: Store + 'static> Deployer<S> {
             && let Some(to) = rebuild.to_backend.as_deref()
             && (space.phase.is_some() || self.is_moving(space.space_id))
         {
+            // A task of its own tries it again (C114).
+            if self.retrying_move(space.space_id) {
+                return Ok(());
+            }
             // Its deployment ends first, if this process still drives it.
             if let Some(id) = space.deployment_id
                 && locked(&self.inner.running).contains_key(&id)
@@ -614,11 +618,13 @@ impl<S: Store + 'static> Deployer<S> {
             match self.settle_move(space, to, rebuild.requested_by).await {
                 Ok(Some(end)) => return self.end_move_row(space, end).await,
                 Ok(None) => self.forget_move(space.space_id),
-                Err(e) if at_start => {
-                    tracing::warn!(space = %space.space_name, "a move the stopped Hub left cannot be settled yet: {}; the Hub tries again", e.message);
+                // Tried again without end; the other spaces and later
+                // rebuilds do not wait for it (C114).
+                Err(e) => {
+                    tracing::warn!(space = %space.space_name, "a move cannot be finished or undone yet: {}; the Hub tries again", e.message);
+                    self.retry_move(space.clone(), to, rebuild.requested_by);
                     return Ok(());
                 }
-                Err(e) => return Err(e),
             }
         }
         if space.state == RebuildSpaceState::Waiting {
@@ -815,6 +821,12 @@ impl<S: Store + 'static> Deployer<S> {
                 next.reason = Some(reason);
                 return self.store_rebuild_space(next).await;
             }
+            // An earlier move of the space that is not ended yet holds it.
+            if self.is_moving(space.id) {
+                next.state = RebuildSpaceState::Skipped;
+                next.reason = Some(crate::moving::NOT_ENDED.to_owned());
+                return self.store_rebuild_space(next).await;
+            }
             // A move is checked again: nothing has stopped yet.
             let from = match rebuild.to_backend.as_deref() {
                 Some(to) => {
@@ -857,7 +869,7 @@ impl<S: Store + 'static> Deployer<S> {
                 .including
                 .store(rebuild.include_owner_integrations, Ordering::SeqCst);
             if let (Some(to), Some(from)) = (rebuild.to_backend.as_deref(), from.as_deref()) {
-                self.begin_move(rebuild.id, next, from, to, by);
+                self.begin_move(rebuild.id, next, from, to, by, rebuild.allow_weaker);
             }
             let created = self
                 .create_deployment_full(
@@ -949,7 +961,16 @@ impl<S: Store + 'static> Deployer<S> {
         if let Some(row) = self.move_row(next.space_id).await {
             *next = row;
         }
-        let end = self.settle_move(next, to, Some(by)).await?;
+        let end = match self.settle_move(next, to, Some(by)).await {
+            Ok(end) => end,
+            // The space stays held, and a task of its own tries again; the
+            // rebuild goes on with the next space (C114).
+            Err(e) => {
+                tracing::warn!(space = %next.space_name, "a move cannot be finished or undone yet: {}; the Hub tries again", e.message);
+                self.retry_move(next.clone(), to, Some(by));
+                return Ok(());
+            }
+        };
         match end {
             Some(end) => {
                 // The deployment's own error says best why it was undone.
@@ -993,7 +1014,7 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Stores how a move ended in its row, which then has no phase, and
     /// lets the move go.
-    async fn end_move_row(
+    pub(crate) async fn end_move_row(
         &self,
         row: &mut RebuildSpaceRow,
         end: crate::moving::MoveEnd,

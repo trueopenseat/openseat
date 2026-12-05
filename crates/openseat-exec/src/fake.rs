@@ -522,7 +522,8 @@ impl FakeBackend {
     /// Makes one operation of a move (`space_data_empty`,
     /// `hand_over_space` or `take_space`) of `space` wait before it does
     /// anything, until let go with `false`: for a test that stops a Hub
-    /// at that moment.
+    /// at that moment. `take_space_done` and `prepare_space_done` wait
+    /// after a take or a `prepare_space` has done its work.
     pub fn pause_move_operation(&self, operation: &'static str, space: SpaceId, paused: bool) {
         let mut inner = self.lock();
         if paused {
@@ -535,6 +536,34 @@ impl FakeBackend {
     /// Whether a call of `operation` for `space` waits now, paused.
     pub fn waits_in(&self, operation: &'static str, space: SpaceId) -> bool {
         self.lock().waiting_in.contains(&(operation, space))
+    }
+
+    /// What [`Backend::take_space`] does once it may go ahead.
+    fn take_space_now(&self, space: SpaceId) -> Result<PathBuf> {
+        let area = self.moving_area();
+        let mut moving = area.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock();
+        let here = inner.spaces.contains(&space);
+        let empty_here = inner.space_files.get(&space).is_none_or(BTreeMap::is_empty);
+        match (moving.contains_key(&space), here) {
+            (true, _) if !empty_here => Err(Error::new(
+                ErrorCode::ConflictNameTaken,
+                "the space's data directory here is not empty",
+            )),
+            (true, _) => {
+                let files = moving.remove(&space).unwrap_or_default();
+                if !inner.spaces.contains(&space) {
+                    inner.spaces.push(space);
+                }
+                inner.space_files.insert(space, files);
+                Ok(fake_space_data(space))
+            }
+            (false, true) => Ok(fake_space_data(space)),
+            (false, false) => Err(Error::new(
+                ErrorCode::InstanceLost,
+                "nothing of the space is handed over to take",
+            )),
+        }
     }
 
     async fn pause_point(&self, operation: &'static str, space: SpaceId) {
@@ -1065,11 +1094,14 @@ impl Backend for FakeBackend {
     }
 
     async fn prepare_space(&self, space: SpaceId) -> Result<PathBuf> {
-        let mut inner = self.lock();
-        inner.calls.push(Call::PrepareSpace { space });
-        if !inner.spaces.contains(&space) {
-            inner.spaces.push(space);
+        {
+            let mut inner = self.lock();
+            inner.calls.push(Call::PrepareSpace { space });
+            if !inner.spaces.contains(&space) {
+                inner.spaces.push(space);
+            }
         }
+        self.pause_point("prepare_space_done", space).await;
         Ok(fake_space_data(space))
     }
 
@@ -1319,30 +1351,11 @@ impl Backend for FakeBackend {
         if let Some(error) = self.move_refusal(Call::TakeSpace { space }, "take_space") {
             return Err(error);
         }
-        let area = self.moving_area();
-        let mut moving = area.lock().unwrap_or_else(|e| e.into_inner());
-        let mut inner = self.lock();
-        let here = inner.spaces.contains(&space);
-        let empty_here = inner.space_files.get(&space).is_none_or(BTreeMap::is_empty);
-        match (moving.contains_key(&space), here) {
-            (true, _) if !empty_here => Err(Error::new(
-                ErrorCode::ConflictNameTaken,
-                "the space's data directory here is not empty",
-            )),
-            (true, _) => {
-                let files = moving.remove(&space).unwrap_or_default();
-                if !inner.spaces.contains(&space) {
-                    inner.spaces.push(space);
-                }
-                inner.space_files.insert(space, files);
-                Ok(fake_space_data(space))
-            }
-            (false, true) => Ok(fake_space_data(space)),
-            (false, false) => Err(Error::new(
-                ErrorCode::InstanceLost,
-                "nothing of the space is handed over to take",
-            )),
+        let taken = self.take_space_now(space);
+        if taken.is_ok() {
+            self.pause_point("take_space_done", space).await;
         }
+        taken
     }
 
     async fn establish(&self) -> Result<Capabilities> {

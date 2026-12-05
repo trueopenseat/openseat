@@ -150,6 +150,7 @@ where
         &open().await,
     ))
     .await;
+    Box::pin(backends::queued_runs_follow_a_move(&open().await)).await;
     Box::pin(backends::a_rebuild_locks_a_space_as_a_request_does(
         &open().await,
     ))

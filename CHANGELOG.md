@@ -4262,3 +4262,57 @@ to S8). `docs/platforms.md` ("The shim") says what holds where.
   now expects `check`'s new wording (`as decided by an earlier probe
   (distinct_identity.instances at <time>`). The time is the same as
   before.
+
+### Stage 4, piece 4.1-E: changed after its review
+
+These changes follow C114.
+
+- An undo of a move stores its own progress. Two new phases are stored:
+  `giving_back`, before the new backend hands the data back, and
+  `given_back`, before the old backend takes it. An undo that is repeated
+  starts from the phase stored last.
+- An undo that cannot finish is tried again without end. The pauses are
+  1, 5, 15 and 60 seconds, then one minute each time. The space stays
+  stopped meanwhile. The rebuild goes on with its other spaces, and a later
+  rebuild can start. A space whose earlier move has not ended is skipped
+  by a later rebuild.
+- Whether a space has moved is decided from its active version and its
+  backend together. If either names the new backend, the move is
+  finished. If the store cannot be read, nothing is undone, and the Hub
+  asks again. For a script or a document, a failed write of the space's
+  backend no longer undoes a move whose new version is active.
+- A cancel or a time limit no longer stops an operation on the data part
+  way through. They are checked only between the steps of a move. If a
+  Hub stopped during an operation, the undo first repeats that operation
+  to its end. An undone move of a space with an empty data directory
+  leaves no directory on the new backend.
+- The environment that a move builds on the new backend goes through the
+  same path as every build. Stopping that backend cancels the build and
+  does not wait for it. Taking a space's data holds no lock that a state
+  change waits for. A backend that was stopped while it took the data
+  hands the data back.
+- The safeguards apply to a move. A space that holds secrets or
+  integrations, or is public, does not move to an unprotected backend
+  while `[safeguards] allow_unprotected` is not set. The answer is `409`
+  `safeguards.backend_unprotected`, and `--allow-weaker` does not change
+  it. A protection that was not checked yet on the old backend counts as
+  present when the two backends are compared.
+- No run fails because of a move. Runs are no longer cancelled. A run
+  that is going when the space stops is waited for. Runs queued before or
+  during the move start after it on the new backend, with the version
+  that is active there, and their records name that version. The store
+  has a new method for this, `move_queued_runs`, in SQLite and in
+  Postgres. Runs are held back only from the moment the space stops, not
+  while the move builds.
+- The checks of a move are made again just before the space stops. A
+  backend that was closed meanwhile is seen.
+- After a restart, the old backend is never taken to be the new one. If
+  the old backend cannot be found, nothing is removed.
+- A project file that names the backend a space moved away from is no
+  longer refused. The deployment's log says so in one line, and the space
+  deploys where it is.
+- Deleting a space that a move holds ends the hold. The data that lies
+  with the Hub's user is removed too.
+- The store's contract for `update_space_moved` now says that the backend
+  is checked before the revision, and that the write never runs beside an
+  activation or a delete of the same space. A conformance case states it.
