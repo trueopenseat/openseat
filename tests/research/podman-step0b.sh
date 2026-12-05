@@ -15,8 +15,8 @@
 #
 #   sudo tests/research/podman-step0b.sh [SECTION...]
 #
-# Sections: V U A Z F8 S8 IMG B1 UNS OOM LOG N6 R3 ZU (default: all, in
-# order).
+# Sections: V U A Z F8 S8 IMG B1 UNS OOM LOG LIV N6 R3 ZU (default: all,
+# in order).
 #
 # Z sets the host up exactly as the design's set-up script would: the
 # package's own tmpfiles file first, then the set-up's own file. ZU undoes
@@ -475,18 +475,18 @@ s_S8() {
   # proxy) connects to. The instance's directory is the Hub's, with
   # entries for the runtime and the space's id, and a default entry so
   # that whatever the workload makes there the Hub may use.
-  ashub sh -c "umask 077; mkdir $R/i/i1 && setfacl -m u:$rtu:rwx,u:$s1:rwx $R/i/i1 && setfacl -d -m u::rwx,g::-,o::-,u:$HUB:rwx,m::rwx $R/i/i1 && getfacl -p $R/i/i1"
+  show ashub sh -c "umask 077; mkdir $R/i/i1 && setfacl -m u:$rtu:rwx,u:$s1:rwx $R/i/i1 && setfacl -d -m u::rwx,g::-,o::-,u:$HUB:rwx,m::rwx $R/i/i1 && getfacl -p $R/i/i1"
   res S8-6 INFO "the instance directory's ACL: $(out | grep -vE '^#|^$' | tr '\n' ' ')"
   # The environment file: 0600 with an entry for the space's id.
   ashub sh -c "umask 077; printf 'OPENSEAT_SECRET=s3\n' > $R/i/i1/env && setfacl -m u:$s1:r $R/i/i1/env"
   pm run -d --name s0b-w1 --network=none --user 10001:10001 --cap-drop=all --security-opt=no-new-privileges -v "$R/i/i1:/run/openseat" -v "$WORK:$WORK:ro" "$PYTHON_TAG" sh -c '
-    cat /run/openseat/env && rm /run/openseat/env && echo env-read-and-removed
+    umask 007; { cat /run/openseat/env && rm /run/openseat/env && echo env-read-and-removed; } > /run/openseat/seen 2>&1
     umask 077; mkdir -p /run/openseat/junk/deep && echo j > /run/openseat/junk/deep/f && chmod 0700 /run/openseat/junk/deep
-    python3 '"$WORK"'/userve.py /run/openseat/s 0 &
+    umask 077; python3 '"$WORK"'/userve.py /run/openseat/s 0 &
     umask 007; exec python3 '"$WORK"'/userve.py /run/openseat/s7 0' >/dev/null 2>&1
   sleep 3
   show bash -c "pm logs s0b-w1 2>&1 | head -5; ls -la $R/i/i1; getfacl -p $R/i/i1/s $R/i/i1/s7"
-  res S8-7 INFO "the workload read and removed its environment file: $(pm logs s0b-w1 2>&1 | grep -c env-read-and-removed) time(s); file on the host now: $([ -e "$R/i/i1/env" ] && echo present || echo gone); the socket: $(stat -c '%U %a' "$R/i/i1/s" 2>&1), $(getfacl -p -c "$R/i/i1/s" 2>/dev/null | tr '\n' ' ')"
+  res S8-7 INFO "the workload read and removed its environment file: $(ashub cat "$R/i/i1/seen" 2>&1 | tr '\n' ' '); file on the host now: $([ -e "$R/i/i1/env" ] && echo present || echo gone); the socket: $(stat -c '%U %a' "$R/i/i1/s" 2>&1), $(getfacl -p -c "$R/i/i1/s" 2>/dev/null | tr '\n' ' ')"
   show ashub python3 "$WORK/probe.py" inst="$R/i/i1/s" inst7="$R/i/i1/s7"
   if out | grep -q 'inst REACHED'; then res S8-8 PASS "the Hub reached the instance's socket made under umask 077, by the default entry"
   elif out | grep -q 'inst7 REACHED'; then res S8-8 PASS "the Hub reached the instance's socket made under umask 007 (not under 077: the umask masks the default entry): $(one 160)"
@@ -645,9 +645,9 @@ for name, flags in (("user", os.CLONE_NEWUSER), ("user+net", os.CLONE_NEWUSER | 
     pid = os.fork()
     if pid == 0:
         try:
-            os.unshare(flags); print(name, "CREATED", open("/proc/self/uid_map").read().strip() or "(no map)")
+            os.unshare(flags); print(name, "CREATED", open("/proc/self/uid_map").read().strip() or "(no map)", flush=True)
         except OSError as e:
-            print(name, "REFUSED", e)
+            print(name, "REFUSED", e, flush=True)
         os._exit(0)
     os.waitpid(pid, 0)'
     res "UNS[${f:-default flags}]" INFO "$(one 300)"
@@ -709,6 +709,54 @@ os.write(fd, b"END\n")' >/dev/null 2>&1
   fi
   pm rm -f s0b-log >/dev/null 2>&1
   rm -f /tmp/os-s0b-g*.log; ashub rm -f "$P/logs/r5.log"
+  # Content that does not append: a write at 1 TiB makes a sparse file.
+  ashub sh -c "umask 077; : > $P/logs/r6.log; chmod 0622 $P/logs/r6.log"
+  show pm run --rm --network=none --user 10001:10001 -v "$P/logs/r6.log:/log/out" "$PYTHON_TAG" python3 -c '
+import os
+fd = os.open("/log/out", os.O_WRONLY)
+os.pwrite(fd, b"far\n", 1 << 40)
+print("pwrite-done")'
+  local sz bl
+  sz=$(stat -c %s "$P/logs/r6.log"); bl=$(stat -c %b "$P/logs/r6.log")
+  show ashub python3 -c "
+import os
+fd = os.open('$P/logs/r6.log', os.O_RDONLY)
+d = os.lseek(fd, 0, os.SEEK_DATA)
+print('first data at', d, 'bytes there:', os.pread(fd, 16, d))"
+  local sd; sd=$(one 160)
+  show ashub truncate -s 0 "$P/logs/r6.log"
+  res LOG2 INFO "content wrote at 1 TiB without O_APPEND: size $sz, blocks $bl; the Hub's SEEK_DATA: $sd; truncation by the Hub: exit $(out | head -1)$(stat -c ' size after %s' "$P/logs/r6.log")"
+  ashub rm -f "$P/logs/r6.log"
+}
+
+########################################################################
+s_LIV() {
+  sec "LIV (S0b-3, liveness): what the Hub's user can see of a container, and what removal does"
+  pm rm -f s0b-liv >/dev/null 2>&1
+  pm run -d --name s0b-liv --network=none --user 10001:10001 "$ALPINE_TAG" sleep 600 >/dev/null 2>&1
+  sleep 1
+  local cp wp cg scope
+  cp=$(pm inspect -f '{{.State.ConmonPid}}' s0b-liv 2>/dev/null); wp=$(cpid s0b-liv)
+  cg=$(sed -n 's/^0:://p' "/proc/$wp/cgroup")
+  scope=$cg
+  case $scope in */container) scope=${scope%/container} ;; esac
+  show ashub sh -c "cat /proc/$cp/comm; cut -d' ' -f22 /proc/$cp/stat; cat /sys/fs/cgroup$scope/cgroup.events; cat /sys/fs/cgroup$cg/cgroup.events"
+  res LIV1 INFO "conmon $cp, workload $wp, cgroup $cg; the Hub's user reads: $(one 300)"
+  show sh -c "mount | grep ' /proc ' "
+  res LIV1b INFO "proc mount options: $(one 160)"
+  kill -9 "$cp"
+  sleep 2
+  res LIV2 INFO "conmon killed: workload $(kill -0 "$wp" 2>/dev/null && echo alive || echo dead); podman says $(pm inspect -f '{{.State.Status}}' s0b-liv 2>&1); scope $(tr '\n' ' ' < "/sys/fs/cgroup$scope/cgroup.events" 2>&1)"
+  show pm rm -f s0b-liv
+  sleep 1
+  res LIV3 INFO "after delete with force: workload $(kill -0 "$wp" 2>/dev/null && echo ALIVE || echo dead); scope $( [ -e "/sys/fs/cgroup$scope" ] && tr '\n' ' ' < "/sys/fs/cgroup$scope/cgroup.events" || echo removed)"
+  # The API down: a container keeps running, and inspect fails.
+  pm run -d --name s0b-liv2 --network=none "$ALPINE_TAG" sleep 600 >/dev/null 2>&1
+  usys stop s0b-podman.service
+  show ashub curl -sS -m 5 --unix-socket "$SOCKDIR/podman.sock" "http://d/$API/libpod/containers/s0b-liv2/json"
+  res LIV4 INFO "API stopped: inspect answers $(one 120); the container's process $(kill -0 "$(cpid s0b-liv2)" 2>/dev/null && echo alive || echo dead)"
+  usys start s0b-podman.service; sleep 2
+  pm rm -f s0b-liv2 >/dev/null 2>&1
 }
 
 ########################################################################
@@ -807,6 +855,14 @@ s_R3() {
     show pm rm -f s0b-r3
     local rmres; rmres=$(one 150)
     res "R3[$ev]" INFO "container $alive; delete with force without system migrate: $rmres"
+    if echo "$rmres" | grep -q 'system migrate'; then
+      # The recovery as the design writes it: as the runtime user, under
+      # the service manager, with no terminal.
+      show systemd-run --quiet --wait --pipe --uid="$RT" -p "Environment=XDG_RUNTIME_DIR=/run/user/$u" -p "Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$u/bus" -p WorkingDirectory=/ podman system migrate < /dev/null
+      local mres; mres="exit $? $(one 100)"
+      show pm rm -f s0b-r3
+      res R3-recover INFO "systemd-run --uid --pipe --wait (no terminal) podman system migrate: $mres; then delete with force: $(one 120)"
+    fi
     rt_up
   done
 }
@@ -844,7 +900,7 @@ cleanup() {
 LOGF=/tmp/os-s0b-results.log
 exec > >(tee "$LOGF") 2>&1
 sections=("$@")
-[ ${#sections[@]} -gt 0 ] || sections=(V U A Z F8 S8 IMG B1 UNS OOM LOG N6 R3 ZU)
+[ ${#sections[@]} -gt 0 ] || sections=(V U A Z F8 S8 IMG B1 UNS OOM LOG LIV N6 R3 ZU)
 for s in "${sections[@]}"; do
   "s_$s"
 done
