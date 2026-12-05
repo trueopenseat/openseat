@@ -521,7 +521,7 @@ EOF
 s_N() {
   sec "N: networks (C-E5, H6)"
   local lan gw
-  lan=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+  lan=$(ip -4 -o addr show dev "$(ip -4 route show default | awk '{print $5; exit}')" | awk '{sub("/.*","",$4); print $4; exit}')
   python3 -m http.server 18080 --bind 0.0.0.0 >/dev/null 2>&1 & local p1=$!
   python3 -m http.server 18081 --bind 127.0.0.1 >/dev/null 2>&1 & local p2=$!
   python3 -c '
