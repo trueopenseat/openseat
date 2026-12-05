@@ -897,22 +897,43 @@ fn ids(owner: Owner) -> openseat_shim::walk::Ids {
 /// entries the tree holds beneath its top.
 ///
 /// This is the shim's walk (`openseat_shim::walk::give_between`), the one
-/// set of tree rules for both kinds: `lchown` through a descriptor of each
-/// entry that `fstat` checked, links kept as links and never followed,
-/// POSIX ACLs removed; a socket, pipe or device, a set-user-id or
-/// set-group-id bit, a hard link, a mount point, a name with a control
-/// character, an extended attribute of the `user` or `trusted` namespace
-/// and an entry of any other owner stop it. With `change` false nothing is
-/// changed: the tree is only checked.
+/// set of tree rules for both kinds, with what a move allows beyond them
+/// (`Allow::MOVE`, C117(5)): `lchown` through a descriptor of each entry
+/// that `fstat` checked, links kept as links and never followed, POSIX
+/// ACLs removed, a file with several hard links given when every one of
+/// its names lies in the tree, a socket given like any other entry; a
+/// pipe or device, a set-user-id or set-group-id bit, a hard link with a
+/// name outside the tree, a mount point, a name with a control character,
+/// an extended attribute of the `user` or `trusted` namespace and an
+/// entry of any other owner stop it. With `change` false nothing is
+/// changed: the tree is only checked. `stop` is asked before each entry;
+/// when it says true the walk ends there, and the same walk repeated
+/// finishes it.
 pub fn give_space_tree(
     tree: impl AsFd,
     from: Option<Owner>,
     to: Owner,
     change: bool,
+    stop: &dyn Fn() -> bool,
 ) -> Result<u64> {
-    openseat_shim::walk::give_between(tree.as_fd(), from.map(ids), ids(to), change)
-        .map(|summary| summary.entries)
-        .map_err(|refusal| FileError::Refused(refusal.to_string()))
+    use openseat_shim::walk::{Allow, GiveError};
+    openseat_shim::walk::give_between(
+        tree.as_fd(),
+        from.map(ids),
+        ids(to),
+        change,
+        Allow::MOVE,
+        stop,
+    )
+    .map(|summary| summary.entries)
+    .map_err(|error| match error {
+        GiveError::Refused(refusal) => FileError::Refused(refusal.to_string()),
+        GiveError::Stopped => FileError::Failed(
+            "the walk stopped because the Hub's call ended; the same request asked again \
+             finishes it"
+                .to_owned(),
+        ),
+    })
 }
 
 /// Gives the open directory `top` to `to` if it belongs to `from`, accepts

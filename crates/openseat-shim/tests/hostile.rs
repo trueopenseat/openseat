@@ -1079,3 +1079,118 @@ fn a_link_with_a_second_name_is_refused() {
     assert!(finished.to_string().contains("`l`"), "{finished}");
     scene.untouched();
 }
+
+/// The owner of every entry beneath `dir`, the top left out.
+fn owners_beneath(dir: &Path) -> BTreeMap<PathBuf, (u32, u32)> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        for entry in std::fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                stack.push(path.clone());
+            }
+            out.insert(
+                path.strip_prefix(dir).unwrap().to_path_buf(),
+                (meta.uid(), meta.gid()),
+            );
+        }
+    }
+    out
+}
+
+/// A move of a space (C117): a file whose every name lies in the tree and
+/// a socket are given with [`walk::Allow::MOVE`], and still refused by the
+/// rules alone; a walk stopped on its caller's word is finished by the
+/// same walk repeated.
+#[test]
+fn a_move_gives_inner_hard_links_and_sockets_and_stops_when_asked() {
+    if skip_unless_root("giving a tree to another user") {
+        return;
+    }
+    let giver = walk::Ids {
+        uid: 61_190,
+        gid: 61_190,
+    };
+    let taker = walk::Ids {
+        uid: 61_191,
+        gid: 61_191,
+    };
+    let scene = Scene::new();
+    std::fs::write(scene.tree.join("a"), b"a").unwrap();
+    std::fs::create_dir(scene.tree.join("d")).unwrap();
+    std::fs::hard_link(scene.tree.join("a"), scene.tree.join("d/b")).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(scene.tree.join("s")).unwrap();
+    for path in owners_beneath(&scene.tree).keys() {
+        std::os::unix::fs::lchown(scene.tree.join(path), Some(giver.uid), Some(giver.gid)).unwrap();
+    }
+    let never = || false;
+    let give = |change: bool, allow: walk::Allow, stop: &dyn Fn() -> bool| {
+        walk::give_between(
+            scene.tree_fd().as_fd(),
+            Some(giver),
+            taker,
+            change,
+            allow,
+            stop,
+        )
+    };
+
+    // The rules alone refuse both.
+    let Err(walk::GiveError::Refused(refusal)) = give(false, walk::Allow::NONE, &never) else {
+        panic!("the rules alone accepted a hard link and a socket");
+    };
+    assert!(
+        refusal.reason.contains("hard link") || refusal.reason.contains("socket"),
+        "{refusal}"
+    );
+
+    // Stopped part way, the tree stays as the walk left it, and the walk
+    // repeated finishes it.
+    let asked = std::cell::Cell::new(0);
+    let late = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 7
+    };
+    assert_eq!(
+        give(true, walk::Allow::MOVE, &late),
+        Err(walk::GiveError::Stopped)
+    );
+    assert!(
+        owners_beneath(&scene.tree)
+            .values()
+            .any(|owner| *owner == (giver.uid, giver.gid)),
+        "a stopped walk gave everything"
+    );
+    give(true, walk::Allow::MOVE, &never).unwrap();
+    for (path, owner) in owners_beneath(&scene.tree) {
+        assert_eq!(owner, (taker.uid, taker.gid), "{}", path.display());
+    }
+
+    // A name outside the tree stops the walk, before anything changes.
+    std::fs::hard_link(scene.outside.join("canary"), scene.tree.join("h")).unwrap();
+    std::os::unix::fs::lchown(scene.tree.join("h"), Some(taker.uid), Some(taker.gid)).unwrap();
+    let scene = Scene {
+        before: snapshot(&scene.outside),
+        ..scene
+    };
+    for change in [false, true] {
+        let Err(walk::GiveError::Refused(refusal)) = walk::give_between(
+            scene.tree_fd().as_fd(),
+            Some(taker),
+            giver,
+            change,
+            walk::Allow::MOVE,
+            &never,
+        ) else {
+            panic!("a hard link to a file outside the tree was given");
+        };
+        assert_eq!(refusal.entry, "h", "{refusal}");
+        assert!(refusal.reason.contains("outside the tree"), "{refusal}");
+        for (path, owner) in owners_beneath(&scene.tree) {
+            assert_eq!(owner, (taker.uid, taker.gid), "{}", path.display());
+        }
+    }
+    scene.untouched();
+}

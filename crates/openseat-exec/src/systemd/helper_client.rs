@@ -56,6 +56,19 @@ impl HelperError {
         )
     }
 
+    /// Whether the helper answered that another request works on the
+    /// same space (C117(4)): the same request asked again later can
+    /// succeed. Every other refusal of a move is final.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            HelperError::Refused {
+                code: HelperErrorCode::Busy,
+                ..
+            }
+        )
+    }
+
     pub fn is_not_found(&self) -> bool {
         matches!(
             self,
@@ -721,6 +734,17 @@ mod tests {
             .space_data_empty(SpaceId::new())
             .await
             .unwrap_err();
+        assert!(!err.is_unsupported_version(), "{err}");
+        assert!(!err.is_busy(), "{err}");
+        let busy = FakeHelper::start(Arc::new(|_| Outcome::Error {
+            code: HelperErrorCode::Busy,
+            message: "another request is moving this space's data".into(),
+        }));
+        let err = HelperClient::new(&busy.socket)
+            .space_data_empty(SpaceId::new())
+            .await
+            .unwrap_err();
+        assert!(err.is_busy(), "{err}");
         assert!(!err.is_unsupported_version(), "{err}");
     }
 }

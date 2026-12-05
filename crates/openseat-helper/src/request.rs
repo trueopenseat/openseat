@@ -51,7 +51,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// What the helper holds from its own configuration.
@@ -86,6 +86,10 @@ pub struct Policy {
     /// The Hub's key directory, which no unit may see. Only the probe
     /// uses it, as something to try to list.
     pub keys_dir: PathBuf,
+    /// Where the processes of the host are listed: `/proc`, except in
+    /// tests. A move is refused while any process runs as the space's
+    /// user (C117).
+    pub proc_dir: PathBuf,
 }
 
 /// Refuses a configuration with a backend of kind `process`, the testing
@@ -194,6 +198,7 @@ impl Policy {
             host,
             userdb: users::default_dir(),
             keys_dir: config.server.keys_dir.clone(),
+            proc_dir: PathBuf::from("/proc"),
         })
     }
 
@@ -292,6 +297,22 @@ pub struct Helper {
     /// started while its data moves; see [`Helper::moving`] and
     /// [`Helper::starting`].
     spaces: Mutex<HashMap<SpaceId, SpaceUse>>,
+    /// What tests run at a step of a move; see [`Helper::on_move_step`].
+    move_hook: Mutex<Option<MoveHook>>,
+}
+
+type MoveHook = Arc<dyn Fn(MoveStep, &Helper) + Send + Sync>;
+
+/// A step of a move at which a test can act as a hostile Hub would.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveStep {
+    /// `take_space`, under the lock, right before the neutral form is
+    /// renamed into the space's directory.
+    BeforeTakeRename,
+    /// `hand_over_space`, right after the top of the neutral form became
+    /// the Hub's user's: the moment the space's id is free.
+    HandOverIdFreed,
 }
 
 /// What requests are working on one space.
@@ -408,7 +429,33 @@ impl Helper {
             held: Mutex::new(HashMap::new()),
             busy_runs: Mutex::new(HashSet::new()),
             spaces: Mutex::new(HashMap::new()),
+            move_hook: Mutex::new(None),
         }
+    }
+
+    /// Runs `hook` at each [`MoveStep`]: for tests, which act there as a
+    /// hostile Hub would.
+    #[doc(hidden)]
+    pub fn on_move_step(&self, hook: impl Fn(MoveStep, &Helper) + Send + Sync + 'static) {
+        *self.move_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hook));
+    }
+
+    fn move_step(&self, step: MoveStep) {
+        let hook = self
+            .move_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(step, self);
+        }
+    }
+
+    /// Whether the lock of the helper's files is held now: for tests,
+    /// from a [`MoveStep`].
+    #[doc(hidden)]
+    pub fn files_locked(&self) -> bool {
+        self.files.try_lock().is_err()
     }
 
     pub fn policy(&self) -> &Policy {
@@ -421,6 +468,17 @@ impl Helper {
 
     /// Does one request and writes one record about it.
     pub fn handle(&self, request: &Request, caller: Caller) -> Response {
+        self.handle_until(request, caller, &|| false)
+    }
+
+    /// As [`Helper::handle`]; a move's walk asks `stop` before each entry
+    /// and ends there when it says true: the caller is gone (C117(4)).
+    pub fn handle_until(
+        &self,
+        request: &Request,
+        caller: Caller,
+        stop: &dyn Fn() -> bool,
+    ) -> Response {
         let operation = &request.operation;
         // A request of an earlier version is answered in that version, as
         // before; it cannot name what a later version added.
@@ -446,8 +504,18 @@ impl Helper {
                 request.version
             )))
         } else {
-            self.perform(operation, caller)
+            self.perform(operation, caller, stop)
         };
+        // Busy is an answer of version 4; an earlier request is never
+        // given it.
+        let result = result.map_err(|mut refusal| {
+            if refusal.code == HelperErrorCode::Busy
+                && request.version < openseat_types::helper_protocol::MOVE_PROTOCOL_VERSION
+            {
+                refusal.code = HelperErrorCode::Refused;
+            }
+            refusal
+        });
         let (event, message) = match &result {
             Ok(_) => (Event::Done, String::new()),
             Err(refusal) if refusal.code == HelperErrorCode::Failed => {
@@ -478,7 +546,12 @@ impl Helper {
         }
     }
 
-    fn perform(&self, operation: &Operation, caller: Caller) -> Done<Reply> {
+    fn perform(
+        &self,
+        operation: &Operation,
+        caller: Caller,
+        stop: &dyn Fn() -> bool,
+    ) -> Done<Reply> {
         operation
             .validate(&self.policy.validation())
             .map_err(Refusal::invalid)?;
@@ -536,8 +609,8 @@ impl Helper {
                 instance_id,
             } => self.remove_run(*run_id, instance_id),
             Operation::SpaceDataEmpty { space_id } => self.space_data_empty(*space_id),
-            Operation::HandOverSpace { space_id } => self.hand_over_space(*space_id),
-            Operation::TakeSpace { space_id } => self.take_space(*space_id),
+            Operation::HandOverSpace { space_id } => self.hand_over_space(*space_id, stop),
+            Operation::TakeSpace { space_id } => self.take_space(*space_id, stop),
         }
     }
 
@@ -1203,8 +1276,9 @@ impl Helper {
     }
 
     /// The ids in use: the owners of every space's data directory, of
-    /// every build directory and of every environment, and the users of
-    /// the Hub's units that systemd still knows.
+    /// every build directory and of every environment, of the top of
+    /// every tree in `moving`, and the users of every unit systemd still
+    /// knows, whatever its kind and state (C117).
     fn used_ids(&self, data: &OwnedFd) -> Done<BTreeSet<u32>> {
         let mut used = BTreeSet::new();
         for directory in ["spaces", "builds", "envs"] {
@@ -1238,7 +1312,7 @@ impl Helper {
                 }
             }
         }
-        used.extend(self.systemd.list()?.into_iter().filter_map(|r| r.uid));
+        used.extend(self.systemd.every_unit()?.into_iter().filter_map(|r| r.uid));
         Ok(used)
     }
 
@@ -1305,48 +1379,70 @@ impl Helper {
         let _guard = self.lock();
         let data = self.data_root()?;
         let name = space.to_string();
-        let not_found = || {
-            Refusal::new(
-                HelperErrorCode::NotFound,
-                format!("space {space} has no data directory"),
-            )
-        };
         let spaces = match files::open_dir(&data, OsStr::new("spaces")) {
-            Ok(spaces) => spaces,
-            Err(FileError::NotFound(_)) => return Err(not_found()),
+            Ok(spaces) => Some(spaces),
+            Err(FileError::NotFound(_)) => None,
             Err(e) => return Err(e.into()),
         };
-        // While a unit of the space runs, its id must not become free.
-        if let Ok(home) = files::open_dir(&spaces, OsStr::new(&name))
+        let here = match &spaces {
+            Some(spaces) => files::stat_at(spaces, OsStr::new(&name))?.is_some(),
+            None => false,
+        };
+        // The user of the space's data directory here.
+        let mut users = Vec::new();
+        if let Some(spaces) = &spaces
+            && let Ok(home) = files::open_dir(spaces, OsStr::new(&name))
             && let Some(stat) = files::stat_at(&home, OsStr::new("data"))?
+            && self.policy.in_range(stat.st_uid)
         {
-            let running =
-                self.systemd.list()?.into_iter().any(|record| {
-                    record.uid == Some(stat.st_uid) && self.policy.in_range(stat.st_uid)
-                });
-            if running {
-                return Err(Refusal::refused(
-                    "a unit of this space is still known to systemd; stop the space's \
-                         instances first",
-                ));
-            }
+            users.push(stat.st_uid);
         }
-        // The account of the space's user goes with its directory.
-        let user = files::open_dir(&spaces, OsStr::new(&name))
-            .ok()
-            .and_then(|home| files::stat_at(&home, OsStr::new("data")).ok().flatten())
-            .map(|stat| stat.st_uid)
-            .filter(|uid| self.policy.in_range(*uid));
-        match files::remove_tree(&spaces, OsStr::new(&name))? {
-            Some(removal) => {
-                if let Some(uid) = user {
-                    users::remove_account(&self.policy.userdb, uid);
-                }
-                self.note_removal(&format!("space {space}"), &removal);
-                Ok(Reply::Done)
-            }
-            None => Err(not_found()),
+        // A neutral form whose top is still a user's of the range is half
+        // given: a hand-over that stopped part way. It is the space's, and
+        // goes with it; its id is held only until then (C117(3)). One
+        // whose top is the Hub's user's is the Hub's to remove.
+        let moving = match files::open_dir(&data, OsStr::new("moving")) {
+            Ok(moving) => Some(moving),
+            Err(FileError::NotFound(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let half_given = match &moving {
+            Some(moving) => files::stat_at(moving, OsStr::new(&name))?
+                .filter(|stat| self.policy.in_range(stat.st_uid))
+                .map(|stat| stat.st_uid),
+            None => None,
+        };
+        users.extend(half_given);
+        if !here && half_given.is_none() {
+            return Err(Refusal::new(
+                HelperErrorCode::NotFound,
+                format!("space {space} has no data directory"),
+            ));
         }
+        // While a unit or a process of the space's user is there, its id
+        // must not become free.
+        for uid in &users {
+            self.refuse_while_in_use(Owner {
+                uid: *uid,
+                gid: *uid,
+            })?;
+        }
+        // The account goes first, then the directories that hold the id.
+        for uid in &users {
+            users::remove_account(&self.policy.userdb, *uid);
+        }
+        if let Some(spaces) = &spaces
+            && let Some(removal) = files::remove_tree(spaces, OsStr::new(&name))?
+        {
+            self.note_removal(&format!("space {space}"), &removal);
+        }
+        if let Some(moving) = &moving
+            && half_given.is_some()
+            && let Some(removal) = files::remove_tree(moving, OsStr::new(&name))?
+        {
+            self.note_removal(&format!("the neutral form of space {space}"), &removal);
+        }
+        Ok(Reply::Done)
     }
 
     fn prepare_build(&self, build: BuildId, key: &str) -> Done<Reply> {
@@ -1509,13 +1605,17 @@ impl Helper {
     fn moving(&self, space: SpaceId) -> Done<SpaceTaken<'_>> {
         let mut spaces = self.spaces();
         let entry = spaces.entry(space).or_default();
+        // Both are busy, not refused: the same request asked again once
+        // the other is done can succeed (C117(4)).
         if entry.moving {
-            return Err(Refusal::refused(
+            return Err(Refusal::new(
+                HelperErrorCode::Busy,
                 "another request is moving this space's data; ask again when it is done",
             ));
         }
         if entry.starting > 0 {
-            return Err(Refusal::refused(
+            return Err(Refusal::new(
+                HelperErrorCode::Busy,
                 "a unit of this space is being started; stop the space's instances and runs \
                  first",
             ));
@@ -1555,19 +1655,34 @@ impl Helper {
         Ok(())
     }
 
-    /// Refuses while a unit of the space's user runs, as systemd says.
-    fn refuse_while_running(&self, user: Owner) -> Done<()> {
-        use openseat_types::helper_protocol::UnitState;
-        let running = self.systemd.list()?.into_iter().any(|record| {
-            record.uid == Some(user.uid)
-                && matches!(record.info.state, UnitState::Activating | UnitState::Active)
-        });
-        if running {
-            return Err(Refusal::refused(
-                "a unit of this space is running; stop the space's instances and runs first",
-            ));
+    /// Refuses while systemd knows any unit whose user is the space's,
+    /// whatever its kind and state (an exited unit that remains, a failed
+    /// one), and while any process runs as that user (C117(1)): the
+    /// space's data must not change under a move, and its id must not be
+    /// given to another space.
+    fn refuse_while_in_use(&self, user: Owner) -> Done<()> {
+        if let Some(record) = self
+            .systemd
+            .every_unit()?
+            .into_iter()
+            .find(|record| record.uid == Some(user.uid))
+        {
+            return Err(Refusal::refused(format!(
+                "the unit `{}` of this space's user is known to systemd ({}); stop the \
+                 space's instances and runs and have systemd forget them first",
+                record.info.unit,
+                format!("{:?}", record.info.state).to_lowercase()
+            )));
         }
-        Ok(())
+        match process_of(&self.policy.proc_dir, user.uid) {
+            Ok(None) => Ok(()),
+            Ok(Some(pid)) => Err(Refusal::refused(format!(
+                "process {pid} runs as this space's user; it must end first"
+            ))),
+            Err(e) => Err(Refusal::failed(format!(
+                "the processes of the host cannot be listed: {e}"
+            ))),
+        }
     }
 
     /// The directory `spaces/<space>`, root's, if there is one.
@@ -1630,13 +1745,13 @@ impl Helper {
             Err(e) => return Err(e.into()),
         };
         let user = self.user_of(&dir, "the space's data directory")?;
-        self.refuse_while_running(user)?;
+        self.refuse_while_in_use(user)?;
         Ok(Reply::Empty {
             empty: files::is_empty(&dir)?,
         })
     }
 
-    fn hand_over_space(&self, space: SpaceId) -> Done<Reply> {
+    fn hand_over_space(&self, space: SpaceId, stop: &dyn Fn() -> bool) -> Done<Reply> {
         let _taken = self.moving(space)?;
         let name = space.to_string();
         let hub = self.policy.hub;
@@ -1664,7 +1779,7 @@ impl Helper {
                 (Some(home), true, false) => {
                     let tree = files::open_dir(&home, OsStr::new("data"))?;
                     let user = self.user_of(&tree, "the space's data directory")?;
-                    self.refuse_while_running(user)?;
+                    self.refuse_while_in_use(user)?;
                     (tree, Some(user), true)
                 }
                 (_, _, true) => {
@@ -1673,7 +1788,7 @@ impl Helper {
                     let tree = files::open_dir(&moving, OsStr::new(&name))?;
                     let user = self.mover_of(&tree, "the neutral form of the space")?;
                     if let Some(user) = user {
-                        self.refuse_while_running(user)?;
+                        self.refuse_while_in_use(user)?;
                     }
                     (tree, user, false)
                 }
@@ -1690,7 +1805,7 @@ impl Helper {
             // a refused tree stays the space's, where it was. Without the
             // lock: no unit of the space runs or starts meanwhile, and
             // nobody else can write to the space's directory.
-            files::give_space_tree(&tree, user, hub, false)?;
+            files::give_space_tree(&tree, user, hub, false, stop)?;
             let _guard = self.lock();
             let data = self.data_root()?;
             let moving = self.moving_dir(&data)?;
@@ -1704,18 +1819,22 @@ impl Helper {
                 ));
             }
             if let Some(user) = user {
-                self.refuse_while_running(user)?;
+                self.refuse_while_in_use(user)?;
             }
             files::rename_new(&home, OsStr::new("data"), &moving, OsStr::new(&name))?;
         }
         // The walk: every entry of the space's user becomes the Hub's
         // user's, the top last.
-        files::give_space_tree(&tree, user, hub, true)?;
-        files::give_top(&tree, user, hub)?;
+        files::give_space_tree(&tree, user, hub, true, stop)?;
         let _guard = self.lock();
+        // The account goes before the id is freed, and both under the
+        // lock: the id is free once the top is the Hub's (C117(3)), and a
+        // space given it next must not find this one's account.
         if let Some(user) = user {
             users::remove_account(&self.policy.userdb, user.uid);
         }
+        files::give_top(&tree, user, hub)?;
+        self.move_step(MoveStep::HandOverIdFreed);
         // `spaces/<space>`, root's and now empty, goes too: nothing of the
         // space is left here. `prepare_space` and `take_space` make it.
         let data = self.data_root()?;
@@ -1725,7 +1844,7 @@ impl Helper {
         Ok(reply)
     }
 
-    fn take_space(&self, space: SpaceId) -> Done<Reply> {
+    fn take_space(&self, space: SpaceId, stop: &dyn Fn() -> bool) -> Done<Reply> {
         let _taken = self.moving(space)?;
         let name = space.to_string();
         let hub = self.policy.hub;
@@ -1734,13 +1853,20 @@ impl Helper {
         };
         // Whether there is a neutral form to take, and its tree checked
         // before anything changes: a refused tree stays the Hub's, where
-        // it was.
+        // it was. Nothing is made while it is looked for.
         let neutral = {
             let _guard = self.lock();
             let data = self.data_root()?;
-            let moving = self.moving_dir(&data)?;
-            match files::open_dir(&moving, OsStr::new(&name)) {
-                Ok(tree) => {
+            let moving = match files::open_dir(&data, OsStr::new("moving")) {
+                Ok(moving) => {
+                    self.hub_owned(&moving, "the directory `moving`")?;
+                    Some(moving)
+                }
+                Err(FileError::NotFound(_)) => None,
+                Err(e) => return Err(e.into()),
+            };
+            match moving.map(|moving| files::open_dir(&moving, OsStr::new(&name))) {
+                Some(Ok(tree)) => {
                     if self
                         .mover_of(&tree, "the neutral form of the space")?
                         .is_some()
@@ -1752,27 +1878,27 @@ impl Helper {
                     }
                     Some(tree)
                 }
-                Err(FileError::NotFound(_)) => None,
-                Err(e) => return Err(e.into()),
+                None | Some(Err(FileError::NotFound(_))) => None,
+                Some(Err(e)) => return Err(e.into()),
             }
         };
         if let Some(tree) = &neutral {
             // The user is not known yet: only the Hub's entries pass.
-            files::give_space_tree(tree, None, hub, false)?;
+            files::give_space_tree(tree, None, hub, false, stop)?;
         }
         let (tree, user) = {
             let _guard = self.lock();
             let data = self.data_root()?;
-            let spaces = files::ensure_dir(&data, OsStr::new("spaces"), hub, 0o700)?;
-            let home = files::ensure_dir(&spaces, OsStr::new(&name), Self::ROOT, 0o755)?;
-            Self::root_owned(&home)?;
-            let existing = match files::open_dir(&home, OsStr::new("data")) {
-                Ok(dir) => Some(dir),
-                Err(FileError::NotFound(_)) => None,
-                Err(e) => return Err(e.into()),
-            };
             match neutral {
                 Some(tree) => {
+                    let spaces = files::ensure_dir(&data, OsStr::new("spaces"), hub, 0o700)?;
+                    let home = files::ensure_dir(&spaces, OsStr::new(&name), Self::ROOT, 0o755)?;
+                    Self::root_owned(&home)?;
+                    let existing = match files::open_dir(&home, OsStr::new("data")) {
+                        Ok(dir) => Some(dir),
+                        Err(FileError::NotFound(_)) => None,
+                        Err(e) => return Err(e.into()),
+                    };
                     let moving = self.moving_dir(&data)?;
                     let again = files::open_dir(&moving, OsStr::new(&name))?;
                     if !Self::same_dir(&again, &tree)? {
@@ -1785,7 +1911,7 @@ impl Helper {
                     let user = match existing {
                         Some(dir) => {
                             let user = self.user_of(&dir, "the space's data directory")?;
-                            self.refuse_while_running(user)?;
+                            self.refuse_while_in_use(user)?;
                             if !files::is_empty(&dir)? {
                                 return Err(Refusal::refused(
                                     "the space's data directory here is not empty; a move \
@@ -1797,31 +1923,127 @@ impl Helper {
                         }
                         None => self.free_id(&data, &name)?,
                     };
+                    self.move_step(MoveStep::BeforeTakeRename);
                     files::rename_new(&moving, OsStr::new(&name), &home, OsStr::new("data"))?;
+                    // The Hub's user can rename what is in `moving` at any
+                    // time: what was renamed must be the tree that was
+                    // walked, or it goes back (C117(2)).
+                    let placed = files::open_dir(&home, OsStr::new("data"))?;
+                    if !Self::same_dir(&placed, &tree)? {
+                        let back = files::rename_new(
+                            &home,
+                            OsStr::new("data"),
+                            &moving,
+                            OsStr::new(&name),
+                        );
+                        return Err(match back {
+                            Ok(()) => Refusal::refused(
+                                "the neutral form of the space was replaced meanwhile; what \
+                                 replaced it was put back in `moving`",
+                            ),
+                            Err(e) => Refusal::failed(format!(
+                                "the neutral form of the space was replaced meanwhile, and \
+                                 what replaced it cannot be put back in `moving` ({e}); it \
+                                 is the space's data directory now, the Hub's user's, and \
+                                 must be removed by the operator"
+                            )),
+                        });
+                    }
                     // The top first, under this lock: the id is the
                     // space's from now on, and a second call finds it.
                     files::give_top(&tree, Some(hub), user)?;
                     (tree, user)
                 }
                 None => {
-                    let Some(dir) = existing else {
-                        return Err(Refusal::new(
+                    let not_found = || {
+                        Refusal::new(
                             HelperErrorCode::NotFound,
                             format!("nothing of space {space} is handed over to take"),
-                        ));
+                        )
+                    };
+                    let Some(home) = self.space_home(&data, space)? else {
+                        return Err(not_found());
+                    };
+                    let dir = match files::open_dir(&home, OsStr::new("data")) {
+                        Ok(dir) => dir,
+                        Err(FileError::NotFound(_)) => return Err(not_found()),
+                        Err(e) => return Err(e.into()),
                     };
                     // Taken before, or interrupted: finish or confirm it.
                     let user = match self.mover_of(&dir, "the space's data directory")? {
                         Some(user) => user,
                         None => self.free_id(&data, &name)?,
                     };
-                    self.refuse_while_running(user)?;
+                    self.refuse_while_in_use(user)?;
                     files::give_top(&dir, Some(hub), user)?;
                     (dir, user)
                 }
             }
         };
-        files::give_space_tree(&tree, Some(hub), user, true)?;
+        files::give_space_tree(&tree, Some(hub), user, true, stop)?;
         Ok(reply)
+    }
+}
+
+/// A process that runs as `uid`, read from `<proc_dir>/<pid>/status`: its
+/// real, effective, saved or filesystem user, or the same group (the
+/// group of a space's user has its id). A process that ends while the
+/// list is read is not counted.
+pub(crate) fn process_of(proc_dir: &Path, uid: u32) -> std::io::Result<Option<u32>> {
+    for entry in std::fs::read_dir(proc_dir)? {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
+            continue;
+        };
+        let runs_as = status.lines().any(|line| {
+            line.strip_prefix("Uid:")
+                .or_else(|| line.strip_prefix("Gid:"))
+                .is_some_and(|ids| {
+                    ids.split_whitespace()
+                        .any(|id| id.parse::<u32>() == Ok(uid))
+                })
+        });
+        if runs_as {
+            return Ok(Some(pid));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::process_of;
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+
+    /// The host's own `/proc`: a process started as an unused user is
+    /// found while it runs and not after it ended.
+    #[test]
+    fn a_process_of_a_user_is_found_in_proc() {
+        const NOBODY_HERE: u32 = 65_533;
+        let proc_dir = Path::new("/proc");
+        if !rustix::process::geteuid().is_root() {
+            eprintln!("SKIPPED (needs root): starting a process as another user");
+            return;
+        }
+        assert_eq!(process_of(proc_dir, NOBODY_HERE).unwrap(), None);
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .uid(NOBODY_HERE)
+            .gid(NOBODY_HERE)
+            .spawn()
+            .unwrap();
+        let found = process_of(proc_dir, NOBODY_HERE).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(found, Some(child.id()));
+        assert_eq!(process_of(proc_dir, NOBODY_HERE).unwrap(), None);
     }
 }

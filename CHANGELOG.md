@@ -4316,3 +4316,60 @@ These changes follow C114.
 - The store's contract for `update_space_moved` now says that the backend
   is checked before the revision, and that the write never runs beside an
   activation or a delete of the same space. A conformance case states it.
+
+### Stage 4, piece 4.3-J: changed after its root review
+
+Fixes of the root review of the helper's protocol 4 (C117).
+
+- A move is refused while systemd knows any unit whose user is the
+  space's, whatever its kind and state, and while any process runs as
+  that user (C117(1)). Before, only instance and build units that were
+  activating or active counted, so a run, or an instance that exited and
+  remained with children in its control group, could change the data
+  during a move. The new `Systemd::every_unit` asks systemd for every
+  unit matching `openseat-*.service` (`systemd::UNITS_PATTERN`) in any
+  state, with its user; `list` still asks for instances and builds only
+  (`systemd::LIST_PATTERNS`). The processes are read from
+  `Policy::proc_dir` (`/proc`). The ids in use, and the refusal of
+  `remove_space`, count every such unit too, so a run's id is never given
+  to another space. The Hub must stop the space's units and have systemd
+  forget them before a move (piece 4.3-K).
+- The test stand-in for systemd lists exactly what the real one is asked
+  for: its `list` no longer returns runs, and its `start` panics on a unit
+  that `every_unit` would not find.
+- `take_space` compares what it renamed into the space's directory with
+  the tree it walked (device and inode). When they differ it puts it back
+  in `moving` and refuses (C117(2)).
+- `hand_over_space` removes the space's account and then gives the top,
+  both under the lock: the id is free only once the account is gone.
+  `remove_space` also removes a neutral form whose top is still a user's
+  of the range (a hand-over that stopped part way), with its account.
+  `take_space` with nothing to take makes no directory (C117(3)).
+- `HelperErrorCode::Busy` (`busy`) answers a move of a space that another
+  request works on; every other refusal of a move is final. It is only
+  answered to requests of version 4. The `systemd` kind turns it into the
+  new `openseat_exec::error::Error::Busy` (code `deploy.in_progress`,
+  `retryable()`), through `HelperError::is_busy` and
+  `error::busy` (C117(4)).
+- The helper's server tells the walk of a move when the Hub has closed the
+  connection (`server::caller_gone`, `Helper::handle_until`): the walk
+  stops at the next entry, and the same request asked again finishes it.
+- The shim's `give_between` takes what it allows beyond the tree rules
+  (`walk::Allow`) and a `stop` question, and answers
+  `walk::GiveError::{Refused, Stopped}`. With `Allow::MOVE`, which only
+  the helper's move uses, a file with several hard links is given when
+  every name of it lies in the tree, and a socket is given like any other
+  entry (C117(5)). A pipe, a device, a set-id bit and a hard link with a
+  name outside the tree still stop the walk. Archives, finished trees and
+  maintenance keep `Allow::NONE`.
+- `docs/security-review.md` says that removing an ACL leaves the group's
+  bits as the mask had them and that `fchown` removes file capabilities
+  (C117(6)), and its claims about units during a move and its test list
+  are corrected.
+- Changed tests: a hard link inside the tree no longer stops the walk
+  (it is now moved, in a test of its own), and a failed instance unit
+  still refuses a move until systemd forgets it. The hostile test of an
+  entry of another user failed one run in four: it named user 61186 as
+  the stranger, and the helper gives the space one of the four ids of the
+  test's range, 61186 among them; the entry was then the space's own and
+  rightly given. It now names an id of the range that is not the space's.

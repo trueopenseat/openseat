@@ -49,6 +49,39 @@ pub struct UnitRecord {
 
 pub const SIGTERM: i32 = 15;
 
+/// What `list` asks systemd for: instances and builds.
+pub const LIST_PATTERNS: [&str; 2] = ["openseat-i-*.service", "openseat-b-*.service"];
+
+/// What `every_unit` asks systemd for: every service whose name starts as
+/// the helper names every unit it starts. A unit of a kind added later is
+/// covered without a change here; the test stand-in refuses to start a
+/// unit this does not match, so a kind named otherwise fails every test
+/// that starts it.
+pub const UNITS_PATTERN: &str = "openseat-*.service";
+
+/// Whether `name` matches a systemd unit pattern of the forms used here:
+/// text with `*` standing for any run of characters.
+pub fn matches_pattern(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(first) = parts.next() else {
+        return pattern == name;
+    };
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
+}
+
 /// What the helper needs from systemd.
 pub trait Systemd: Send + Sync {
     /// Starts a transient unit. `handles` are the open files its
@@ -63,8 +96,15 @@ pub trait Systemd: Send + Sync {
     fn reset_failed(&self, unit: &str) -> Result<()>;
     /// One unit, or `None` when systemd does not know it.
     fn status(&self, unit: &str) -> Result<Option<UnitRecord>>;
-    /// The Hub's units, and no other.
+    /// The Hub's instance and build units ([`LIST_PATTERNS`]), and no
+    /// other: what the Hub is answered when it asks for its units.
     fn list(&self) -> Result<Vec<UnitRecord>>;
+    /// Every unit the helper may have started ([`UNITS_PATTERN`]): of any
+    /// kind (instance, build, run, probe, network, and any kind added
+    /// later) and in any state systemd still knows it in, an exited or
+    /// failed one included, each with the user it runs as. What decides
+    /// whether a space's user is in use (C117).
+    fn every_unit(&self) -> Result<Vec<UnitRecord>>;
     /// The control group of a unit, or `None` when systemd does not know
     /// the unit.
     fn control_group(&self, unit: &str) -> Result<Option<String>>;
@@ -615,15 +655,8 @@ impl Systemd for Bus {
     }
 
     fn list(&self) -> Result<Vec<UnitRecord>> {
-        let states: Vec<&str> = Vec::new();
-        let patterns = vec!["openseat-i-*.service", "openseat-b-*.service"];
-        let reply = self.call("ListUnitsByPatterns", &(states, patterns))?;
-        let rows: Vec<Listed> = reply
-            .body()
-            .deserialize()
-            .map_err(|e| SystemdError::Failed(format!("systemd's answer cannot be read: {e}")))?;
         let mut records = Vec::new();
-        for row in rows {
+        for row in self.listed(LIST_PATTERNS.to_vec())? {
             // The pattern is systemd's; the exact form is checked here.
             if is_hub_unit(&row.0) {
                 records.push(self.record(&row.0, &row.6)?);
@@ -631,12 +664,40 @@ impl Systemd for Bus {
         }
         Ok(records)
     }
+
+    fn every_unit(&self) -> Result<Vec<UnitRecord>> {
+        let mut records = Vec::new();
+        for row in self.listed(vec![UNITS_PATTERN])? {
+            match self.record(&row.0, &row.6) {
+                Ok(record) => records.push(record),
+                // Gone between the two questions: no longer known.
+                Err(SystemdError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(records)
+    }
+}
+
+impl Bus {
+    /// The units systemd knows that match `patterns`, in every state.
+    fn listed(&self, patterns: Vec<&str>) -> Result<Vec<Listed>> {
+        let states: Vec<&str> = Vec::new();
+        let reply = self.call("ListUnitsByPatterns", &(states, patterns))?;
+        reply
+            .body()
+            .deserialize()
+            .map_err(|e| SystemdError::Failed(format!("systemd's answer cannot be read: {e}")))
+    }
 }
 
 pub mod fake {
     //! A systemd that records what it is asked and keeps units in memory.
 
-    use super::{Result, SIGTERM, Systemd, SystemdError, UnitRecord};
+    use super::{
+        LIST_PATTERNS, Result, SIGTERM, Systemd, SystemdError, UNITS_PATTERN, UnitRecord,
+        matches_pattern,
+    };
     use crate::unit::{Handles, Unit, Value, render};
     use openseat_types::helper_protocol::{UnitInfo, UnitState};
     use std::collections::BTreeMap;
@@ -765,6 +826,13 @@ pub mod fake {
 
     impl Systemd for FakeSystemd {
         fn start(&self, unit: &Unit, handles: Handles<'_>) -> Result<()> {
+            // A unit `every_unit` would not find could run as a space's
+            // user unseen by a move (C117): no test may start one.
+            assert!(
+                matches_pattern(UNITS_PATTERN, &unit.name),
+                "the unit `{}` is not matched by `UNITS_PATTERN`, so a move would not see it",
+                unit.name
+            );
             // What cannot be rendered could not be sent to a real systemd.
             render(unit, handles).map_err(SystemdError::Failed)?;
             let mut state = self.state();
@@ -891,12 +959,27 @@ pub mod fake {
         }
 
         fn list(&self) -> Result<Vec<UnitRecord>> {
-            // As the real one: instances and builds, never network units.
+            // Exactly what the real one asks systemd for, and keeps.
             Ok(self
                 .state()
                 .units
                 .values()
-                .filter(|record| !record.info.unit.starts_with("openseat-n-"))
+                .filter(|record| {
+                    LIST_PATTERNS
+                        .iter()
+                        .any(|pattern| matches_pattern(pattern, &record.info.unit))
+                        && openseat_types::helper_protocol::is_hub_unit(&record.info.unit)
+                })
+                .cloned()
+                .collect())
+        }
+
+        fn every_unit(&self) -> Result<Vec<UnitRecord>> {
+            Ok(self
+                .state()
+                .units
+                .values()
+                .filter(|record| matches_pattern(UNITS_PATTERN, &record.info.unit))
                 .cloned()
                 .collect())
         }
@@ -943,6 +1026,129 @@ mod tests {
     use super::*;
 
     const UNIT: &str = "openseat-i-abcdefghijkl.service";
+
+    #[test]
+    fn a_pattern_matches_as_systemd_matches_it() {
+        assert!(matches_pattern(
+            "openseat-*.service",
+            "openseat-r-x.service"
+        ));
+        assert!(matches_pattern("openseat-i-*.service", UNIT));
+        assert!(!matches_pattern(
+            "openseat-i-*.service",
+            "openseat-r-x.service"
+        ));
+        assert!(!matches_pattern("openseat-*.service", "openseat-x.socket"));
+        assert!(!matches_pattern(
+            "openseat-*.service",
+            "other-openseat-x.service"
+        ));
+        assert!(matches_pattern("a*b*c", "abc"));
+        assert!(!matches_pattern("a*bc", "abc*"));
+        assert!(matches_pattern("abc", "abc"));
+        assert!(!matches_pattern("abc", "abcd"));
+    }
+
+    /// Every kind of unit the helper starts is among what `every_unit`
+    /// asks systemd for; the fake's `start` holds every other start to
+    /// the same (C117).
+    #[test]
+    fn every_kind_of_unit_is_seen_by_every_unit() {
+        use openseat_types::id::{BuildId, InstanceId};
+        use openseat_types::paths::{build_unit, instance_unit, run_unit};
+        let instance = "abcdefghijkl".parse::<InstanceId>().unwrap();
+        let main = instance_unit(&instance);
+        let names = [
+            main.clone(),
+            build_unit(BuildId::new()),
+            run_unit(&instance),
+            crate::unit::network_unit(&main).unwrap(),
+            "openseat-p-0123456789ab-first.service".to_owned(),
+        ];
+        for name in names {
+            assert!(matches_pattern(UNITS_PATTERN, &name), "{name}");
+        }
+        for name in [instance_unit(&instance), build_unit(BuildId::new())] {
+            assert!(
+                LIST_PATTERNS.iter().any(|p| matches_pattern(p, &name)),
+                "{name}"
+            );
+        }
+        // A run is not among what the Hub is listed, and is among every
+        // unit.
+        assert!(
+            !LIST_PATTERNS
+                .iter()
+                .any(|p| matches_pattern(p, &run_unit(&instance)))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "UNITS_PATTERN")]
+    fn the_fake_refuses_a_unit_every_unit_would_not_see() {
+        let fake = FakeSystemd::new();
+        let unit = crate::unit::Unit {
+            name: "other-x.service".to_owned(),
+            properties: Vec::new(),
+        };
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let _ = fake.start(
+            &unit,
+            crate::unit::Handles {
+                environment: None,
+                log: std::os::fd::AsFd::as_fd(&null),
+                null: std::os::fd::AsFd::as_fd(&null),
+            },
+        );
+    }
+
+    /// The fake lists exactly what the real one asks for: a run is known
+    /// to systemd and is not listed to the Hub; every unit has it, an
+    /// exited one too.
+    #[test]
+    fn the_fake_lists_what_the_real_one_asks_for() {
+        use openseat_types::id::InstanceId;
+        let fake = FakeSystemd::new();
+        let instance = "abcdefghijkl".parse::<InstanceId>().unwrap();
+        let run = openseat_types::paths::run_unit(&instance);
+        for (name, state) in [
+            (UNIT.to_owned(), UnitState::Exited),
+            (run.clone(), UnitState::Active),
+            ("openseat-zz-unknown.service".to_owned(), UnitState::Failed),
+        ] {
+            fake.insert(
+                UnitInfo {
+                    unit: name,
+                    state,
+                    exit_code: None,
+                    signal: None,
+                    oom_killed: false,
+                },
+                Some(61_184),
+            );
+        }
+        let listed: Vec<String> = fake
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.info.unit)
+            .collect();
+        assert_eq!(listed, vec![UNIT.to_owned()]);
+        let mut every: Vec<String> = fake
+            .every_unit()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.info.unit)
+            .collect();
+        every.sort();
+        let mut expected = vec![
+            UNIT.to_owned(),
+            run,
+            "openseat-zz-unknown.service".to_owned(),
+        ];
+        expected.sort();
+        assert_eq!(every, expected);
+    }
     const POLL: Duration = Duration::from_millis(1);
 
     fn active(fake: &FakeSystemd) {

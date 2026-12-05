@@ -1140,6 +1140,9 @@ fn move_error(operation: &str, error: HelperError) -> Error {
             "this backend cannot `{operation}`: openseat-helper is of an earlier release that \
              does not move spaces ({error}). Upgrade openseat-helper to the Hub's release"
         ))
+    } else if error.is_busy() {
+        // Asked again by the frame of a move; a refusal by a rule is not.
+        crate::error::busy("the space's data", format!("`{operation}`: {error}"))
     } else {
         error.into()
     }
@@ -1788,6 +1791,54 @@ mod tests {
         assert_eq!(err.code, ErrorCode::InstanceLost);
         assert!(err.message.contains("is running"), "{}", err.message);
         assert_eq!(crate::error::Error::of(&err), None);
+    }
+
+    /// Busy is asked again by the frame of a move; a refusal by a rule is
+    /// final (C117(4)).
+    #[tokio::test]
+    async fn a_busy_space_is_told_apart_from_a_refusal_by_a_rule() {
+        let dir = tempfile::Builder::new()
+            .prefix("oss")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let busy = FakeHelper::start(Arc::new(|_: &Request| Outcome::Error {
+            code: HelperErrorCode::Busy,
+            message: "another request is moving this space's data".into(),
+        }));
+        let backend = SystemdBackend::new(
+            Layout::new(dir.path().join("data"), dir.path().join("run")),
+            HelperClient::new(&busy.socket),
+            BuildSettings::default(),
+        );
+        let space = SpaceId::new();
+        for err in [
+            Backend::space_data_empty(&backend, space)
+                .await
+                .unwrap_err(),
+            Backend::hand_over_space(&backend, space).await.unwrap_err(),
+            Backend::take_space(&backend, space).await.unwrap_err(),
+        ] {
+            let read = crate::error::Error::of(&err);
+            assert!(
+                matches!(read, Some(crate::error::Error::Busy(_))),
+                "{read:?}"
+            );
+            assert!(read.unwrap().retryable());
+            assert_eq!(err.code, ErrorCode::DeployInProgress);
+            assert!(err.message.contains("another request"), "{}", err.message);
+        }
+        let refused = FakeHelper::start(Arc::new(|_: &Request| Outcome::Error {
+            code: HelperErrorCode::Refused,
+            message: "a unit of this space's user is known to systemd".into(),
+        }));
+        let backend = SystemdBackend::new(
+            Layout::new(dir.path().join("d2"), dir.path().join("r2")),
+            HelperClient::new(&refused.socket),
+            BuildSettings::default(),
+        );
+        let err = Backend::hand_over_space(&backend, space).await.unwrap_err();
+        assert_eq!(crate::error::Error::of(&err), None);
+        assert_ne!(err.code, ErrorCode::DeployInProgress);
     }
 
     #[tokio::test]
