@@ -216,6 +216,15 @@ impl Backend for Scripted {
     async fn remove_space(&self, space: SpaceId) -> Result<()> {
         Backend::remove_space(&self.fake, space).await
     }
+    async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {
+        Backend::space_data_empty(&self.fake, space).await
+    }
+    async fn hand_over_space(&self, space: SpaceId) -> Result<()> {
+        Backend::hand_over_space(&self.fake, space).await
+    }
+    async fn take_space(&self, space: SpaceId) -> Result<PathBuf> {
+        Backend::take_space(&self.fake, space).await
+    }
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
         Backend::start_run(&self.fake, spec).await
     }
@@ -456,6 +465,19 @@ impl Hub {
             .await
             .unwrap();
         (hub, b)
+    }
+
+    /// The next Hub process on the host of a Hub made by
+    /// [`Hub::with_backends_a_and_b`], over the same `b`.
+    pub fn on_a_and_b(host: Host, config: DeployConfig, b: &Scripted) -> Self {
+        Self::on_set(
+            host,
+            config,
+            build_settings(),
+            platform(),
+            "a",
+            vec![("b", b.clone())],
+        )
     }
 
     async fn host(registry: Registry) -> Host {

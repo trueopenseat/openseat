@@ -19,6 +19,7 @@
 //! * [`follower`]: following a branch of a space's Git source.
 //! * [`retention`]: the hourly clean-up, and deleting a space.
 //! * [`rebuild`]: rebuilding spaces against the present platform (stage 4).
+//! * [`moving`]: moving spaces to another backend, as a rebuild (stage 4).
 //!
 //! At start the Hub calls [`Deployer::recover`], then
 //! [`Deployer::wanted_specs`] and hands the result to the dispatcher's
@@ -33,6 +34,7 @@ pub mod deploy_log;
 pub mod deployment;
 pub mod follower;
 pub mod foreign;
+pub mod moving;
 pub mod outbox;
 pub mod output;
 pub mod rebuild;
@@ -183,6 +185,8 @@ pub(crate) struct Inner<S> {
     /// The rebuild this process drives, and the lock of its steps
     /// (stage 4).
     pub(crate) rebuilds: rebuild::Rebuilds,
+    /// The moves this process drives (stage 4, C57).
+    pub(crate) moves: moving::Moves,
 }
 
 /// Deployments, changes and retention for one Hub. Cheap to clone.
@@ -254,6 +258,7 @@ impl<S: Store + 'static> Deployer<S> {
                 claimed: foreign::Counts::default(),
                 held_uploads: foreign::Counts::default(),
                 rebuilds: rebuild::Rebuilds::default(),
+                moves: moving::Moves::default(),
             }),
         }
     }

@@ -370,12 +370,21 @@ async fn requests_that_are_not_a_rebuild_are_refused() {
             },
             ErrorCode::RequestInvalid,
         ),
+        // A move to the backend the space is on already, and one to a
+        // backend this Hub does not have (moves: `moving.rs`).
+        (
+            RebuildRequest {
+                to_backend: Some(DEFAULT.into()),
+                ..named(&["a"])
+            },
+            ErrorCode::RequestInvalid,
+        ),
         (
             RebuildRequest {
                 to_backend: Some("other".into()),
                 ..named(&["a"])
             },
-            ErrorCode::RequestInvalid,
+            ErrorCode::BackendUnknown,
         ),
         (
             RebuildRequest {
