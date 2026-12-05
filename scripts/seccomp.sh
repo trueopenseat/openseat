@@ -155,6 +155,22 @@ check)
     [ -n "$(meaning)" ] || die "cannot read SECCOMP_MEANING in $verify"
     jq -e "$(meaning)" "$target" >/dev/null ||
         die "packaging/seccomp.json does not mean what $verify says it must (SECCOMP_MEANING)"
+    # The check itself (F3): each of these filters, made from the right
+    # one, must fail it.
+    while IFS= read -r bad; do
+        jq "$bad" "$target" >"$work/bad.json" || die "cannot make the bad filter: $bad"
+        if jq -e "$(meaning)" "$work/bad.json" >/dev/null 2>&1; then
+            die "SECCOMP_MEANING takes a filter it must refuse: $bad"
+        fi
+    done <<'BAD'
+.syscalls += [{"name": "unshare", "action": "SCMP_ACT_ALLOW"}]
+.syscalls += [{"name": "clone", "action": "SCMP_ACT_ALLOW"}]
+.syscalls += [{"names": ["unshare"], "action": "SCMP_ACT_ALLOW"}]
+.syscalls += [{"names": ["getpid", "clone"], "action": "SCMP_ACT_ALLOW"}]
+.syscalls |= map(select(.names != ["clone3"]))
+.defaultAction = "SCMP_ACT_ALLOW"
+.archMap += [{"architecture": "SCMP_ARCH_S390X", "subArchitectures": []}]
+BAD
     sha=$(sha256sum "$target" | cut -d' ' -f1)
     [ "$(pinned_sha)" = "$sha" ] ||
         die "scripts/verify-release.sh pins SECCOMP_SHA256=$(pinned_sha), and packaging/seccomp.json has $sha; run scripts/seccomp.sh and commit the result"

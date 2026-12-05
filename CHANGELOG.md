@@ -4643,3 +4643,38 @@ own. Nothing calls it yet: piece 4.3-F starts the kind and uses it.
   Tests that prepare a space on the same helper after a hand-over now
   prepare it before the neutral form arrives, as a target kind does. The
   test of the real `/proc` moved to `ids::tests`.
+
+### Stage 4, piece 4.3-E: changed after the review of its second fixes
+
+- The address rules also deny `fd00:ec2::23` (the AWS EKS Pod Identity
+  Agent, which hands out credentials) and `fd00:a9fe:a9fe::1` (the
+  Akamai/Linode Metadata service), each from its provider's own
+  documentation. Scaleway's `fd00:42::42` is left out: only a third
+  party's documentation names it; `docs/podman.md` says so.
+- The allow-list check fails closed: awk's own status is checked, and
+  its last line must say that it read the whole list.
+- `SECCOMP_MEANING` refuses a filter with any rule written with the
+  singular `name`; `scripts/seccomp.sh --check` also shows that it
+  refuses seven filters it must refuse.
+- `check_run_root_mount` takes the bytes of mountinfo (a mount point
+  elsewhere whose name is not UTF-8 no longer stops it) and refuses a
+  file system that is also mounted at another point, such as a bind of
+  the host's `/run`. Its first argument is now `&[u8]`.
+- Every transient unit the scripts start as the runtime user, and the
+  recovery command, carries `IPAddressDeny=any` and
+  `RuntimeMaxSec=600`; the recovery also `--collect`.
+- The undo stops the manager of every user id whose set-up drop-ins it
+  removes, also when the user is gone.
+- The runtime root's preflight compares the live mount's options with
+  what the set-up wants and refuses a drop-in of the mount unit; step 12
+  prints the options as mounted.
+- `job_package` reads one plain owner from `dpkg-query` or `rpm`, and
+  takes anything else as no package.
+- `check_apart` is public, for the kind's check at start.
+- The research script: RQ5 must agree with the mount about user quotas;
+  N6-session takes "no route" to the metadata address as its own result
+  (new N6-session-noroute); N6-allow-reach and N6-jobs-after are
+  PASS/FAIL.
+- `docs/podman.md`: what a terminal descriptor would give the runtime
+  user (not `TIOCSTI`); on Azure without a local resolver Podman's pulls
+  fail too; an allow list on the manager's own unit opens nothing.

@@ -96,8 +96,8 @@ the way to repair a step.
 | 2 | Gives that user 65,536 subordinate user and group ids, with `usermod --add-subuids --add-subgids` | Each space and each build gets a host id of its own inside that range | Tried (U1, I1) |
 | 3 | `loginctl enable-linger openseat-runtime`, then checks that the user's manager runs with the controllers `cpu`, `memory` and `pids`, and swap accounting | The user gets a manager, and so a control group with limits, without logging in | Tried (U2) |
 | 4 | A drop-in `/etc/systemd/system/user@<uid>.service.d/openseat.conf` with `RequiresMountsFor=/run/openseat-ctr` and `Delegate=cpu memory pids` | Limits on memory, CPU and processes. The runtime user's manager, and so Podman and every container, does not start while the runtime root is not mounted | Tried (U2, C-E9); the mount's requirement is planned |
-| 5 | A drop-in `user@<uid>.service.d/openseat-network.conf`, and the same rules in `/etc/systemd/system/user-<uid>.slice.d/openseat-network.conf`: `IPAddressDeny=` the link-local ranges of both families, the known metadata addresses outside them (below), and every address of this host but loopback; `IPAddressAllow=169.254.1.1/32`. Then `systemctl daemon-reload`, a check that every entry is in force on both units, and a check of the `IPAddressAllow=` lists of the manager's unit, its template's drop-ins and every slice above it up to `-.slice`: one that holds a denied address, or a range that contains one, is refused, naming the unit and the entry | A container with network access reaches no address of this host and no known cloud metadata service, as on the `systemd` backend. The slice also covers the user's processes outside its manager (a session, `su`). An allow list anywhere above overrides the deny lists (systemd.resource-control(5)) | Tried for IPv4 on the manager (N6); the slice and the allow lists are planned (N6-session, N6-allow-refused) |
-| 12 | A tmpfs of its own at `/run/openseat-ctr`: the unit `/etc/systemd/system/run-openseat\x2dctr.mount`, enabled (at every boot) and started. Size 512 MiB, 1,048,576 inodes, `nosuid,nodev,noexec`, mode 0710; where the kernel's tmpfs takes user quotas, also 96 MiB and 196,608 inodes per user. Without quotas it says so (a WARNING). Before any step installs anything, the script refuses a runtime root that is mounted with other options than it would write, and a directory there that is no mount point and holds anything but the empty `i`, `h` and `b` | What containers write at run time cannot fill the host's `/run` | C115(2). Planned; the research script tries it (RQ) |
+| 5 | A drop-in `user@<uid>.service.d/openseat-network.conf`, and the same rules in `/etc/systemd/system/user-<uid>.slice.d/openseat-network.conf`: `IPAddressDeny=` the link-local ranges of both families, the known metadata addresses outside them (below), and every address of this host but loopback; `IPAddressAllow=169.254.1.1/32`. Then `systemctl daemon-reload`, a check that every entry is in force on both units, and a check of the `IPAddressAllow=` lists of the manager's unit, its template's drop-ins and every slice above it up to `-.slice`: one that holds a denied address, or a range that contains one, is refused, naming the unit and the entry | A container with network access reaches no address of this host and no known cloud metadata service, as on the `systemd` backend. The slice also covers the user's processes outside its manager (a session, `su`). An allow list on a slice above overrides the deny lists below it (systemd.resource-control(5)) | Tried for IPv4 on the manager (N6); the slice and the allow lists are planned (N6-session, N6-allow-refused) |
+| 12 | A tmpfs of its own at `/run/openseat-ctr`: the unit `/etc/systemd/system/run-openseat\x2dctr.mount`, enabled (at every boot) and started. Size 512 MiB, 1,048,576 inodes, `nosuid,nodev,noexec`, mode 0710; where the kernel's tmpfs takes user quotas, also 96 MiB and 196,608 inodes per user. Without quotas it says so (a WARNING). Before any step installs anything, the script refuses a drop-in of the mount unit, a runtime root that is mounted otherwise than it would mount it (the unit file, and the options as the kernel shows them), and a directory there that is no mount point and holds anything but the empty `i`, `h` and `b`. After the start it reads the mount again and prints the options as mounted | What containers write at run time cannot fill the host's `/run` | C115(2). Planned; the research script tries it (RQ) |
 | 6 | A drop-in for the user's own `podman.socket`: the socket at `/run/openseat-podman/podman.sock`, mode 0666, no group. Written as that user, in its home | The Hub's user connects to Podman's API. Its directory is the runtime user's and the group `openseat`'s, mode 0750: **every member of the group `openseat` can use Podman's API**, and so start containers as the runtime user. Add no one to that group | Tried (A7, A8) |
 | 7 | Checks the socket's directory: its name starts with `openseat-` and it lies directly under `/run`, and it does not exist yet or is the one this set-up made (named by the set-up's `tmpfiles.d` file). Then writes `/etc/tmpfiles.d/openseat-podman.conf` with the kind's directories (below), and runs `systemd-tmpfiles --create` of that file | The directories exist at every boot, with owners and modes that keep everyone else out. tmpfiles would hand any directory it names to the runtime user, so it may name no one else's | Tried (Z1, F8, A9); the check is C115(3) |
 | 8 | Clears `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` from the user manager's environment when they belong to another user, and names the file that set them | On the runners `/etc/environment` set them, and Podman's service then failed | Tried (U0) |
@@ -132,11 +132,16 @@ refuses to mount over a directory that holds anything else.
 mount.
 
 **A runtime root that is already mounted.** The set-up never remounts it.
-When it is mounted with other options than the set-up would write (an
-older set-up, a kernel that now takes or no longer takes quotas), the
-script stops before it changes anything and says what to do: stop the
-Hub, then `systemctl stop 'run-openseat\x2dctr.mount'` (which stops every
-container that uses it), and run the set-up again.
+When it is mounted otherwise than the set-up would mount it (an older
+set-up, a kernel that now takes or no longer takes quotas, a `mount -o
+remount` done by hand), the script stops before it changes anything,
+names the options as the kernel shows them, and says what to do: stop
+the Hub, then `systemctl stop 'run-openseat\x2dctr.mount'` (which stops
+every container that uses it), and run the set-up again. It compares
+the unit file with the one it writes and the live mount's flags, limits,
+mode and user quotas with the ones it wants. A drop-in of the mount unit
+(`run-openseat\x2dctr.mount.d/`) is refused, mounted or not: it could
+change what the unit mounts.
 
 **The subordinate range.** The range starts at 1,000,000, or 1,000,000
 plus a multiple of 65,536: the lowest such start where it overlaps no
@@ -154,10 +159,13 @@ as read on 2026-12-05:
 | Address | Whose | Source |
 | --- | --- | --- |
 | `fd00:ec2::254` | AWS EC2, the instance metadata service over IPv6 | AWS EC2 user guide, "Instance metadata service" (IPv6 endpoint) |
+| `fd00:ec2::23` | AWS EKS, the Pod Identity Agent, which hands out credentials (its IPv4 address, `169.254.170.23`, is link-local) | Amazon EKS user guide, "Set up the Amazon EKS Pod Identity Agent" |
+| `fd00:a9fe:a9fe::1` | Akamai (Linode), the Metadata service, with a token endpoint and user data (its other IPv6 address, `fe80::a9fe:a9fe`, is link-local) | Akamai TechDocs, "Use the Metadata service API" |
 | `fd20:ce::254` | Google Compute Engine, the metadata server on IPv6-only instances | Google Cloud, "About VM metadata" |
 | `fd00:c1::a9fe:a9fe` | Oracle Cloud, the instance metadata service on IPv6-only VNICs | Oracle Cloud Infrastructure, "Getting Instance Metadata" |
 | `100.100.100.200` | Alibaba Cloud ECS, the metadata service | Alibaba Cloud ECS, "Instance metadata" |
 | `168.63.129.16` | Azure, the WireServer (VM agent, health probes and Azure's DNS) | Microsoft Learn, "What is IP address 168.63.129.16?" |
+| `fd00:42::42` (**not denied**) | Scaleway, the instance metadata service | Seen in a third party's documentation only (cloud-init's Scaleway datasource); no Scaleway page could be read that names it. Its service answers only clients on a privileged source port. Add it yourself on Scaleway (below) |
 
 This is a list of the endpoints known on that date, not a guarantee: a
 provider can add one, and a provider not listed may have its own. Check
@@ -168,15 +176,24 @@ confirm from a provider's documentation are left out.
 On Azure, `168.63.129.16` is also the DNS server. Containers reach DNS
 through pasta, which forwards to the host's resolver. On Ubuntu that is
 systemd-resolved at `127.0.0.53`, and DNS works. On a host whose
-`/etc/resolv.conf` names `168.63.129.16` itself, containers have no DNS:
-point the host at a local resolver.
+`/etc/resolv.conf` names `168.63.129.16` itself (a host without
+systemd-resolved, such as the RHEL family on Azure), every process of the
+runtime user loses name resolution: containers have no DNS, and Podman's
+own API service cannot resolve a registry either, so image pulls fail.
+Point the host at a local resolver. The host's own services (the VM
+agent, DHCP, the resolver) are not the runtime user's and are not
+touched.
 
-**Allow lists.** systemd lets an `IPAddressAllow=` entry override every
-`IPAddressDeny=` entry, also one of a slice below it. The set-up and the
-address-rules script therefore read the `IPAddressAllow=` lists of
+**Allow lists.** systemd lets an `IPAddressAllow=` entry on a slice
+override the `IPAddressDeny=` entries of every unit below it. An allow
+list on the manager's own unit opens nothing while the same rules are
+on its slice, whose own filter still denies; the set-up refuses it
+anyway, which is stricter than needed. The set-up and the address-rules
+script read the `IPAddressAllow=` lists of
 `user@<uid>.service`, of `user-<uid>.slice`, `user.slice` and `-.slice`
 (with the template's drop-ins, as systemd shows them), and refuse to
-finish while one of them allows a denied address. The set-up's own
+finish while one of them allows a denied address. A list that cannot be
+read (its check fails) is refused too. The set-up's own
 `169.254.1.1/32` (pasta's DNS address inside the container's namespace) is
 the one exception. Planned (4.3-F): the Hub reads the same lists before
 it starts a container with network access.
@@ -367,10 +384,19 @@ refusals.
 **What the rules cover.** They are on the runtime user's manager and on
 its slice: everything it starts, and its sessions. Its cron and at jobs
 are refused (step 11). A system unit that root starts as that user
-(`systemd-run --uid`, a unit file with `User=`) is outside both and is
-not covered: only root can make one, and the rules guard against the
-runtime user, not against root. The recovery command below is such a
-unit; it runs only `podman system migrate`, which reaches no network.
+(`systemd-run --uid`, a unit file with `User=`) lies in `system.slice`,
+outside both, and is not covered by them: only root can make one.
+
+The units the scripts themselves start as the runtime user (the undo's
+Podman calls, the set-up's writes in that user's home, and the recovery
+command below) carry rules of their own: `IPAddressDeny=any`, since
+none of them needs an address, and `RuntimeMaxSec=600`, since that
+user can hold Podman's lock and would otherwise make root's script wait
+for ever. Such a process can still read and write what the runtime user
+can: its home with Podman's storage and its configuration, its runtime
+directory `/run/user/<uid>` with its bus, the kind's trees as that user,
+and what the host lets every user read. It can reach Unix sockets that
+user may open. It reaches no address, loopback included.
 
 ## When Podman refuses to work after a restart
 
@@ -387,19 +413,24 @@ openseat-hub containers recover --print
 It prints one line:
 
 ```text
-systemd-run --quiet --wait --pipe --uid=openseat-runtime -p Environment=XDG_RUNTIME_DIR=/run/user/<uid> -p Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus -p Environment=CONTAINERS_CONF=/etc/openseat/podman-containers.conf -p WorkingDirectory=/ /usr/bin/podman --default-mounts-file=/etc/openseat/podman-mounts.conf system migrate </dev/null 2>&1 | tr -cd '[:print:]\n'
+systemd-run --quiet --wait --pipe --collect --uid=openseat-runtime -p IPAddressDeny=any -p RuntimeMaxSec=600 -p Environment=XDG_RUNTIME_DIR=/run/user/<uid> -p Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus -p Environment=CONTAINERS_CONF=/etc/openseat/podman-containers.conf -p WorkingDirectory=/ /usr/bin/podman --default-mounts-file=/etc/openseat/podman-mounts.conf system migrate </dev/null 2>&1 | tr -cd '[:print:]\n'
 ```
 
 It runs Podman as the runtime user, as a service of the system, with the
 same configuration file and mounts file as the API service, so that it
 sees the same store. Whatever that user's configuration says can act only
-as that user. Its standard input is `/dev/null` and its output goes
-through a pipe: with `--pipe`, systemd hands the service the caller's
-descriptors, and a descriptor of root's terminal in a process of the
-runtime user would let that user type into root's shell (`TIOCSTI`) or
-read from it. Through the pipe it holds none; `tr` drops control
-characters, so its output cannot drive root's terminal either. Tried
-(R3-recover), with the earlier form of this line.
+as that user, reaches no address, and ends after ten minutes (see "What
+the rules cover"); `--collect` leaves no failed unit behind. Its
+standard input is `/dev/null` and its output goes through a pipe: with
+`--pipe`, systemd hands the service the caller's descriptors 0, 1 and 2.
+A descriptor of root's terminal in a process of the runtime user would
+let that user read what root types, write to the terminal directly, and
+change its settings. (Typing into root's shell with `TIOCSTI` is not
+the danger: the service has no controlling terminal, and the kernel
+refuses that without `CAP_SYS_ADMIN`.) Through the pipe it holds none;
+`tr` drops control characters, so its output cannot drive root's
+terminal either. The exit status shown is `tr`'s; read Podman's output.
+Tried (R3-recover), with an earlier form of this line.
 
 ## The undo
 
@@ -411,7 +442,10 @@ bash podman-undo.sh
 It removes the Hub's containers (those with the label `openseat.hub`;
 Podman is run with the API service's configuration file and mounts file,
 so that it sees the same store), stops Podman's API service, turns lingering off, stops the runtime
-user's manager and waits until it has no process, then removes the
+user's manager and waits until it has no process (and so for the
+manager of every other user id whose drop-ins of the set-up's it finds,
+also when the user is gone: `userdel -f` leaves a lingering manager and
+its containers running), then removes the
 drop-ins in its home that the set-up wrote and the socket's link, its own
 lines in `/etc/cron.deny` and `/etc/at.deny` (and no other line; the file
 itself only when the set-up made it, as its state file records, and
