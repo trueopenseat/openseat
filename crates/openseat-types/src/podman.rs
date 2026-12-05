@@ -28,7 +28,9 @@ pub const HUB_GROUP: &str = "openseat";
 /// The set-up's record: its version alone, one line (C83).
 pub const SETUP_FILE: &str = "/etc/openseat/podman-setup";
 /// The version of the set-up. A Hub establishes its protections again
-/// when the recorded version differs (C83).
+/// when the recorded version differs (C83). Still 1 although what it
+/// writes has changed since: no set-up has been released. Bump it, with
+/// [`CONF_CANARY_VALUE`], at the first change after a release.
 pub const SETUP_VERSION: u32 = 1;
 /// The one `containers.conf` Podman reads (C113): root's, mode 0644,
 /// written by the set-up. The runtime user's `podman.service` sets
@@ -61,6 +63,13 @@ pub const DNS_ADDRESS: &str = "169.254.1.1/32";
 ///
 /// * `fd00:ec2::254`: AWS, the instance metadata service over IPv6
 ///   (EC2 user guide, "Access instance metadata").
+/// * `fd00:ec2::23`: AWS, the EKS Pod Identity Agent, which hands out
+///   credentials; its IPv4 address 169.254.170.23 is link-local (EKS
+///   user guide, "Set up the Amazon EKS Pod Identity Agent").
+/// * `fd00:a9fe:a9fe::1`: Akamai (Linode), the Metadata service, with a
+///   token endpoint and user data; its other IPv6 address
+///   `fe80::a9fe:a9fe` is link-local (Akamai TechDocs, "Use the Metadata
+///   service API").
 /// * `fd20:ce::254`: Google Cloud, the metadata server on IPv6-only
 ///   instances (Compute Engine, "Query VM metadata").
 /// * `fd00:c1::a9fe:a9fe`: Oracle Cloud, the instance metadata service on
@@ -69,10 +78,16 @@ pub const DNS_ADDRESS: &str = "169.254.1.1/32";
 /// * `168.63.129.16`: Azure, the WireServer (the VM agent's channel, with
 ///   the goal state and extension settings) and Azure's DNS (Azure
 ///   Virtual Network, "What is IP address 168.63.129.16?").
-pub const DENIED_RANGES: [&str; 7] = [
+///
+/// Left out: Scaleway's `fd00:42::42`, which only a third party's
+/// documentation (cloud-init's) names; Scaleway's own pages could not be
+/// read for it (C118(4): a provider's own documentation).
+pub const DENIED_RANGES: [&str; 9] = [
     "169.254.0.0/16",
     "fe80::/10",
     "fd00:ec2::254/128",
+    "fd00:ec2::23/128",
+    "fd00:a9fe:a9fe::1/128",
     "fd20:ce::254/128",
     "fd00:c1::a9fe:a9fe/128",
     "100.100.100.200/32",
@@ -82,9 +97,11 @@ pub const DENIED_RANGES: [&str; 7] = [
 /// (4.3-F): each is inside [`DENIED_RANGES`]. 169.254.169.254 stands for
 /// every provider that uses it (AWS, Azure, Google Cloud, Oracle Cloud and
 /// others).
-pub const METADATA_ADDRESSES: [&str; 6] = [
+pub const METADATA_ADDRESSES: [&str; 8] = [
     "169.254.169.254",
     "fd00:ec2::254",
+    "fd00:ec2::23",
+    "fd00:a9fe:a9fe::1",
     "fd20:ce::254",
     "fd00:c1::a9fe:a9fe",
     "100.100.100.200",
@@ -263,24 +280,31 @@ pub struct RunRootMount {
 }
 
 /// What 4.3-F checks at start (C115(2)): the last mount at `run_root` in
-/// the text of `/proc/self/mountinfo` is a tmpfs of its own (the root of
-/// its file system, not a directory of another mount), `nosuid`, `nodev`
-/// and `noexec`, with a size limit and an inode limit no larger than the
-/// set-up's. Says what is wrong otherwise.
+/// `/proc/self/mountinfo` (its bytes, as read: a mount point elsewhere
+/// whose name is not UTF-8 does not stop the check) is a tmpfs of its
+/// own: the root of its file system, a file system mounted nowhere else
+/// (so not a bind of the whole of another tmpfs, such as the host's
+/// `/run`), `nosuid`, `nodev` and `noexec`, with a size limit and an
+/// inode limit no larger than the set-up's. Says what is wrong otherwise.
 ///
 /// The kernel leaves `size=` and `nr_inodes=` out where they equal its
 /// defaults, half of the memory's pages. A missing one is then taken as
 /// that default, from `meminfo` (the text of `/proc/meminfo`): for the
 /// inodes an upper bound, with pages of 4 KiB, the smallest Linux has.
 pub fn check_run_root_mount(
-    mountinfo: &str,
+    mountinfo: &[u8],
     meminfo: &str,
     run_root: &Path,
 ) -> Result<RunRootMount, String> {
     let root = run_root.to_str().unwrap_or_default();
-    let line = mountinfo
-        .lines()
-        .rfind(|l| l.split(' ').nth(4).map(unescape_mount) == Some(root.to_owned()))
+    let lines: Vec<String> = mountinfo
+        .split(|b| *b == b'\n')
+        .map(|l| String::from_utf8_lossy(l).into_owned())
+        .collect();
+    let point = |l: &str| l.split(' ').nth(4).map(unescape_mount);
+    let line = lines
+        .iter()
+        .rfind(|l| point(l) == Some(root.to_owned()))
         .ok_or_else(|| {
             format!(
                 "{root} is not a mount point: the host's /run would hold what containers write; \
@@ -296,6 +320,20 @@ pub fn check_run_root_mount(
             "{root} is a bind mount of {} of another file system, not a tmpfs of its own \
              ({RUN_ROOT_UNIT})",
             fields.get(3).copied().unwrap_or_default()
+        ));
+    }
+    // F4: the same file system at another mount point is a bind of the
+    // whole of another mount, or bound elsewhere itself.
+    let device = fields.get(2).copied().unwrap_or_default();
+    if let Some(other) = lines
+        .iter()
+        .filter(|l| l.split(' ').nth(2) == Some(device))
+        .filter_map(|l| point(l))
+        .find(|p| p != root)
+    {
+        return Err(format!(
+            "the file system at {root} is also mounted at {other}: not a tmpfs of its own \
+             ({RUN_ROOT_UNIT})"
         ));
     }
     let mount_options = fields.get(5).copied().unwrap_or_default();
@@ -410,10 +448,13 @@ fn parse_size(text: &str) -> Option<u64> {
 /// `denied` is the text of `systemctl show --property=IPAddressDeny
 /// --value` of `user@<uid>.service`; `allowed` that of `IPAddressAllow`
 /// of that unit and of every slice above it, up to `-.slice`, joined
-/// (entries `ADDRESS/PREFIX`, separated by spaces). systemd lets through
-/// what any allow list on the way holds, whatever the deny lists say
-/// (systemd.resource-control(5)), so an address counts as denied only
-/// when a deny entry holds it and no allow entry does. Loopback and
+/// (entries `ADDRESS/PREFIX`, separated by spaces). An allow list on a
+/// slice opens what the deny lists of the units below it hold
+/// (systemd.resource-control(5)). One on the manager's unit alone opens
+/// nothing while the set-up's rules are also on its slice, whose own
+/// filter still denies; counting it too is stricter than needed, and
+/// fails closed. So an address counts as denied only when a deny entry
+/// holds it and no allow entry does. Loopback and
 /// unspecified addresses are left out, as the set-up leaves them out. For
 /// 4.3-F's warning at start, and its refusal before a start with an
 /// allowed network (C92): an address added since the rules were printed,
@@ -584,9 +625,17 @@ mod tests {
         // With the link-local ranges alone, every other one is reachable
         // (C115(5), E1).
         let old = uncovered_addresses("169.254.0.0/16 fe80::/10", "", &probes);
-        assert_eq!(old.len(), 5, "{old:?}");
+        assert_eq!(old.len(), 7, "{old:?}");
         // Each documented endpoint is its own entry.
-        for address in ["fd20:ce::254", "fd00:c1::a9fe:a9fe", "168.63.129.16"] {
+        for address in [
+            "fd00:ec2::254",
+            "fd00:ec2::23",
+            "fd00:a9fe:a9fe::1",
+            "fd20:ce::254",
+            "fd00:c1::a9fe:a9fe",
+            "100.100.100.200",
+            "168.63.129.16",
+        ] {
             let without: Vec<&str> = DENIED_RANGES
                 .iter()
                 .copied()
@@ -627,7 +676,7 @@ mod tests {
             .iter()
             .map(|a| a.parse().unwrap())
             .collect();
-        assert_eq!(uncovered_addresses(&denied, "fd00::/8", &metadata).len(), 3);
+        assert_eq!(uncovered_addresses(&denied, "fd00::/8", &metadata).len(), 5);
         // Loopback and other networks do not touch the rules; a form that
         // cannot be read is refused.
         assert!(allowed_against_rules(&denied, "127.0.0.0/8 ::1/128 192.0.2.0/24").is_empty());
@@ -673,7 +722,7 @@ mod tests {
     #[test]
     fn the_run_root_must_be_a_bounded_tmpfs_of_its_own() {
         let root = Path::new(RUN_ROOT);
-        let got = check_run_root_mount(TMPFS, LARGE, root).unwrap();
+        let got = check_run_root_mount(TMPFS.as_bytes(), LARGE, root).unwrap();
         assert_eq!(
             got,
             RunRootMount {
@@ -688,14 +737,14 @@ mod tests {
         );
         assert_ne!(no_quota, TMPFS);
         assert!(
-            !check_run_root_mount(&no_quota, LARGE, root)
+            !check_run_root_mount(no_quota.as_bytes(), LARGE, root)
                 .unwrap()
                 .user_quota
         );
         // Only /run: the host's file system.
         let only_run = TMPFS.lines().next().unwrap();
         assert!(
-            check_run_root_mount(only_run, LARGE, root)
+            check_run_root_mount(only_run.as_bytes(), LARGE, root)
                 .unwrap_err()
                 .contains("not a mount point")
         );
@@ -707,15 +756,19 @@ mod tests {
         ] {
             let text = TMPFS.replace(from, to);
             assert_ne!(text, TMPFS);
-            assert!(!check_run_root_mount(&text, LARGE, root).unwrap().user_quota);
+            assert!(
+                !check_run_root_mount(text.as_bytes(), LARGE, root)
+                    .unwrap()
+                    .user_quota
+            );
         }
         // A missing limit is the kernel's default: half the memory.
         let defaults = TMPFS.replace("size=524288k,nr_inodes=1048576,", "");
         assert_ne!(defaults, TMPFS);
-        let got = check_run_root_mount(&defaults, SMALL, root).unwrap();
+        let got = check_run_root_mount(defaults.as_bytes(), SMALL, root).unwrap();
         assert_eq!((got.size, got.inodes), (512 << 20, 131_072));
         for (meminfo, said) in [(LARGE, "larger"), ("", "no MemTotal")] {
-            let err = check_run_root_mount(&defaults, meminfo, root).unwrap_err();
+            let err = check_run_root_mount(defaults.as_bytes(), meminfo, root).unwrap_err();
             assert!(err.contains(said), "{said}: {err}");
         }
         for (from, to, said) in [
@@ -749,13 +802,36 @@ mod tests {
         ] {
             let text = TMPFS.replace(from, to);
             assert_ne!(text, TMPFS, "{from}");
-            let err = check_run_root_mount(&text, LARGE, root).unwrap_err();
+            let err = check_run_root_mount(text.as_bytes(), LARGE, root).unwrap_err();
             assert!(err.contains(said), "{said}: {err}");
         }
         // A later mount over it counts, not the first.
         let over =
             format!("{TMPFS}99 90 8:1 / /run/openseat-ctr rw,relatime - ext4 /dev/sda1 rw\n");
-        assert!(check_run_root_mount(&over, LARGE, root).is_err());
+        assert!(check_run_root_mount(over.as_bytes(), LARGE, root).is_err());
+        // F4: a bind of the whole of the host's /run has the root field
+        // `/`, and passes every other test on a small host.
+        let bind_run = TMPFS.replace(
+            "90 36 0:50 / /run/openseat-ctr rw,nosuid,nodev,noexec,relatime shared:40 - tmpfs tmpfs rw,size=524288k,nr_inodes=1048576,mode=710",
+            "90 36 0:32 / /run/openseat-ctr rw,nosuid,nodev,noexec,relatime shared:5 - tmpfs tmpfs rw,size=401096k,mode=755",
+        );
+        assert_ne!(bind_run, TMPFS);
+        let err = check_run_root_mount(bind_run.as_bytes(), SMALL, root).unwrap_err();
+        assert!(err.contains("also mounted at /run"), "{err}");
+        // The runtime root bound elsewhere as a whole is refused too; the
+        // same mount stacked on its own point is not.
+        let elsewhere = format!(
+            "{TMPFS}91 36 0:50 / /mnt/x rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=524288k\n"
+        );
+        assert!(check_run_root_mount(elsewhere.as_bytes(), LARGE, root).is_err());
+        // A mount point elsewhere whose name is not UTF-8 changes nothing.
+        let mut odd = TMPFS.as_bytes().to_vec();
+        odd.extend_from_slice(b"92 36 0:60 / /home/u/\xff\xfe rw,nosuid,nodev - fuse.x x rw\n");
+        assert!(std::str::from_utf8(&odd).is_err());
+        assert_eq!(
+            check_run_root_mount(&odd, LARGE, root).unwrap(),
+            check_run_root_mount(TMPFS.as_bytes(), LARGE, root).unwrap()
+        );
         assert_eq!(unescape_mount("/run/a\\040b"), "/run/a b");
         assert_eq!(parse_size("100663296"), Some(96 << 20));
         assert_eq!(parse_size("64m"), Some(64 << 20));

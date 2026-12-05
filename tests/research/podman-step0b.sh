@@ -551,14 +551,18 @@ s_RQ() {
   s1=$(hid 10001); s2=$(hid 10002)
   show sh -c "findmnt -o TARGET,FSTYPE,OPTIONS $R; grep ' $R ' /proc/self/mountinfo; systemctl is-enabled 'run-openseat\\x2dctr.mount'; uname -r"
   res RQ1 INFO "the mount: $(one 400)"
-  # The Hub's own reading of it (E7, E10): what 4.3-F will check at start.
-  show "$HUBBIN" containers check-run-root
-  if out | grep -q "a tmpfs of its own"; then
-    res RQ5 PASS "the Hub's check of the mount: $(one 200)"
-  else
-    res RQ5 FAIL "the Hub's check of the mount: $(one 300)"
-  fi
   quota=no; grep " $R " /proc/self/mountinfo | grep -q usrquota && quota=yes
+  # The Hub's own reading of it (E7, E10): what 4.3-F will check at start.
+  # F9: its reading of the user quotas must agree with the mount's.
+  show "$HUBBIN" containers check-run-root
+  local hubq=none
+  if out | grep -q "a tmpfs of its own, .* with user quotas"; then hubq=yes
+  elif out | grep -q "a tmpfs of its own, .* WITHOUT user quotas"; then hubq=no; fi
+  if [ "$hubq" = "$quota" ]; then
+    res RQ5 PASS "the Hub's check of the mount agrees with it (user quotas: $quota): $(one 200)"
+  else
+    res RQ5 FAIL "the Hub's check of the mount (user quotas: $hubq) and the mount (usrquota: $quota) differ: $(one 300)"
+  fi
   install -d -m 0700 -o "$s1" -g "$s1" "$R/i/rq1"
   install -d -m 0700 -o "$s2" -g "$s2" "$R/i/rq2"
   before=$(df --output=avail -B1 /run | tail -n 1)
@@ -1264,14 +1268,22 @@ EOF
   # rules; cron and at refuse the user. A system unit that root starts
   # as that user lies in system.slice and is not covered: only root can
   # start one, and root is not who the rules guard against.
-  local cg
+  local cg imds_ok=no
   listen_start
   T=60 show su -s /bin/sh "$RT" -c "cat /proc/self/cgroup; python3 $WORK/probe.py sec4=10.250.7.1:18180 lan=$lan:18180 imds=169.254.169.254:80 meta6=[fd00:ec2::254]:80"
   cg=$(out | grep '^0::' | head -n 1)
   # E10: only the refusal the address rules give, EPERM, counts; a
-  # listener that is gone or a probe that did not run is no pass.
+  # listener that is gone or a probe that did not run is no pass. F9: on
+  # a host with no route to the metadata address the kernel answers
+  # ENETUNREACH before any rule is asked: its own result, not a FAIL.
+  if out | grep -q 'imds REFUSED PermissionError'; then
+    imds_ok=yes
+  elif ! ip route get 169.254.169.254 >/dev/null 2>&1 && out | grep -q 'imds REFUSED OSError: \[Errno 101\]'; then
+    imds_ok=yes
+    res N6-session-noroute INFO "no route to 169.254.169.254 on this host: the rules for it are not shown by a session"
+  fi
   if echo "$cg" | grep -q "user-$u.slice" && out | grep -q 'sec4 REFUSED PermissionError' &&
-    out | grep -q 'lan REFUSED PermissionError' && out | grep -q 'imds REFUSED PermissionError'; then
+    out | grep -q 'lan REFUSED PermissionError' && [ "$imds_ok" = yes ]; then
     res N6-session PASS "a session of $RT ($cg) is refused (EPERM) every denied address: $(out | grep -E 'REACHED|REFUSED|SKIPPED' | awk '{print $1"="$2"="$3}' | tr '\n' ' ')"
   elif echo "$cg" | grep -q "user-$u.slice"; then
     res N6-session FAIL "a session of $RT ($cg): $(one 400)"
@@ -1288,10 +1300,13 @@ EOF
   systemctl daemon-reload
   listen_start
   T=60 show su -s /bin/sh "$RT" -c "python3 $WORK/probe.py sec4=10.250.7.1:18180 lan=$lan:18180"
+  # F9: C118(4)'s premise, that such an allow opens the deny lists.
   if out | grep -q 'sec4 REACHED'; then
-    res N6-allow-reach INFO "an allow on user.slice opens 10.250.7.1 for a session of $RT despite the deny lists: $(one 200)"
+    res N6-allow-reach PASS "an allow on user.slice opens 10.250.7.1 for a session of $RT despite the deny lists: $(one 200)"
+  elif out | grep -q 'sec4 REFUSED PermissionError'; then
+    res N6-allow-reach FAIL "an allow on user.slice did not open 10.250.7.1: the deny lists held (the set-up's refusal is then stricter than needed): $(one 200)"
   else
-    res N6-allow-reach INFO "an allow on user.slice did not open 10.250.7.1 here: $(one 200)"
+    res N6-allow-reach INFO "the probe showed neither: $(one 200)"
   fi
   T=120 show bash "$WORK/rules.sh"
   local arc=$?
@@ -1358,7 +1373,12 @@ EOF
     for j in $(atq | awk -v u="$RT" '$NF == u { print $1 }'); do atrm "$j"; done
   fi
   T=600 H=10 show bash "$WORK/setup-n6.sh"
-  res N6-jobs-after INFO "the printed set-up with the jobs removed: exit $?"
+  local arc2=$?
+  if [ "$arc2" = 0 ]; then
+    res N6-jobs-after PASS "the printed set-up runs to its end with the jobs removed"
+  else
+    res N6-jobs-after FAIL "the printed set-up with the jobs removed: exit $arc2: $(out | tail -n 2 | tr '\n' ' ')"
+  fi
   show sh -c "tail -20 $WORK/listen.log"
   # The printed rules stay, as the set-up leaves them.
   kill $lp 2>/dev/null

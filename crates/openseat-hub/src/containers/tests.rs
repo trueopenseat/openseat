@@ -88,7 +88,8 @@ fn bash_accepts_the_four_scripts() {
 fn the_recovery_is_c98s_text_exactly() {
     assert_eq!(
         recover(),
-        "systemd-run --quiet --wait --pipe --uid=openseat-runtime \
+        "systemd-run --quiet --wait --pipe --collect --uid=openseat-runtime \
+         -p IPAddressDeny=any -p RuntimeMaxSec=600 \
          -p Environment=XDG_RUNTIME_DIR=/run/user/990 \
          -p Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/990/bus \
          -p Environment=CONTAINERS_CONF=/etc/openseat/podman-containers.conf \
@@ -324,7 +325,8 @@ fn the_setup_names_no_path_of_the_package() {
 fn the_address_rules_hold_every_address_but_loopback() {
     let script = rules();
     assert!(script.contains(
-        "ADDRESS_DENY='169.254.0.0/16 fe80::/10 fd00:ec2::254/128 fd20:ce::254/128 \
+        "ADDRESS_DENY='169.254.0.0/16 fe80::/10 fd00:ec2::254/128 fd00:ec2::23/128 \
+         fd00:a9fe:a9fe::1/128 fd20:ce::254/128 \
          fd00:c1::a9fe:a9fe/128 100.100.100.200/32 168.63.129.16/32 \
          192.0.2.10/32 198.51.100.7/32 2001:db8::5/128'"
     ));
@@ -332,7 +334,8 @@ fn the_address_rules_hold_every_address_but_loopback() {
     assert!(script.contains("ADDRESS_COUNT='3'"));
     // The set-up holds the same step, with the same values.
     assert!(setup().contains(
-        "ADDRESS_DENY='169.254.0.0/16 fe80::/10 fd00:ec2::254/128 fd20:ce::254/128 \
+        "ADDRESS_DENY='169.254.0.0/16 fe80::/10 fd00:ec2::254/128 fd00:ec2::23/128 \
+         fd00:a9fe:a9fe::1/128 fd20:ce::254/128 \
          fd00:c1::a9fe:a9fe/128 100.100.100.200/32 168.63.129.16/32 192.0.2.10/32"
     ));
 }
@@ -639,6 +642,9 @@ stat() {
 }
 mountpoint() { return 1; }
 findmnt() { echo tmpfs; }
+run_root_live() { run_root_wanted; }
+check_run_root_dropins() { :; }
+marked_dropin_ids() { echo 990; }
 tmpfs_has_quota() { QUOTA=yes; }
 # The real check reads the host's /run: here, a root that is not there.
 check_run_root() { tmpfs_has_quota; RUN_ROOT_WANTED="$RUN_ROOT_OPTIONS,$RUN_ROOT_QUOTA"; }
@@ -1392,6 +1398,10 @@ systemctl() {{
     }
 }
 
+/// The quota options as the kernel shows them on the runtime root.
+const LIVE_QUOTA: &str =
+    ",usrquota,usrquota_block_hardlimit=100663296,usrquota_inode_hardlimit=196608";
+
 /// C115(2), E4, E14: the runtime root's unit, with quotas where the
 /// kernel has them, the warning where it has not; a root mounted otherwise
 /// is refused before anything is installed, and so is one that holds
@@ -1404,10 +1414,11 @@ fn the_runtime_root_is_a_bounded_tmpfs() {
 tmpfs_has_quota() {{ QUOTA={quota}; }}
 RUN_ROOT=$PWD/root
 mountpoint() {{ false; }}
-findmnt() {{ echo tmpfs; }}
+findmnt() {{ echo "tmpfs rw,nosuid,nodev,noexec,relatime rw,size=524288k,nr_inodes=1048576,mode=710{live_quota}"; }}
 write_file() {{ cat; CHANGED=1; }}
-systemctl() {{ echo "ran systemctl $*"; }}"#,
+systemctl() {{ case $1 in show) : ;; *) echo "ran systemctl $*" ;; esac; }}"#,
             quota = if quota { "yes" } else { "no" },
+            live_quota = if quota { LIVE_QUOTA } else { "" },
         );
         let (ok, out, _dir) = run_in(&setup(), &prelude, "check_run_root\nstep_run_root");
         (ok, out)
@@ -1427,6 +1438,12 @@ systemctl() {{ echo "ran systemctl $*"; }}"#,
         "{out}"
     );
     assert!(!out.contains("WARNING"));
+    // F7: step 12 says what it read of the mount, not what it wanted.
+    assert!(
+        out.contains("step 12: a tmpfs of its own at ")
+            && out.contains("as mounted: tmpfs nosuid=1 nodev=1 noexec=1 size=536870912 inodes=1048576 mode=710 quota=100663296/196608"),
+        "{out}"
+    );
     let (ok, out) = case(false);
     assert!(
         ok && out.contains("Options=mode=0710,nosuid,nodev,noexec,size=512m,nr_inodes=1048576\n"),
@@ -1439,12 +1456,19 @@ systemctl() {{ echo "ran systemctl $*"; }}"#,
     // E4: mounted with the unit as this run writes it, kept; mounted with
     // another unit, or none, refused before anything is installed, also
     // when the script is simply run again.
-    let mounted = |installed: &str| {
+    let mounted_as = |installed: &str, live: &str, dropins: &str| {
         let prelude = format!(
-            "tmpfs_has_quota() {{ QUOTA=yes; }}\nmountpoint() {{ true; }}\nsystemd_dir() {{ echo \"$PWD\"; }}\n{installed}"
+            "tmpfs_has_quota() {{ QUOTA=yes; }}\nmountpoint() {{ true; }}\nsystemd_dir() {{ echo \"$PWD\"; }}\n\
+             findmnt() {{ echo {live}; }}\nsystemctl() {{ echo {dropins}; }}\n{installed}",
+            live = quote(live),
+            dropins = quote(dropins),
         );
         run_in(&setup(), &prelude, "check_run_root\necho kept")
     };
+    let live = format!(
+        "tmpfs rw,nosuid,nodev,noexec,relatime rw,size=524288k,nr_inodes=1048576,mode=710{LIVE_QUOTA}"
+    );
+    let mounted = |installed: &str| mounted_as(installed, &live, "");
     let (ok, out, _dir) = mounted(
         "RUN_ROOT_WANTED=\"$RUN_ROOT_OPTIONS,$RUN_ROOT_QUOTA\"; run_root_unit > \"$RUN_ROOT_UNIT\"",
     );
@@ -1455,11 +1479,38 @@ systemctl() {{ echo "ran systemctl $*"; }}"#,
     assert!(out.contains("would mount it otherwise"), "{out}");
     let (ok, out, _dir) = mounted(":");
     assert!(!ok && out.contains("Stop the Hub"), "{out}");
+    // F7: the unit file as this run writes it, but the mount remounted
+    // larger, or another mode, or no quota: refused, naming what it is.
+    let same =
+        "RUN_ROOT_WANTED=\"$RUN_ROOT_OPTIONS,$RUN_ROOT_QUOTA\"; run_root_unit > \"$RUN_ROOT_UNIT\"";
+    for (from, to) in [
+        ("size=524288k", "size=4g"),
+        ("nr_inodes=1048576", "nr_inodes=2097152"),
+        ("mode=710", "mode=755"),
+        (
+            ",usrquota_inode_hardlimit=196608",
+            ",usrquota_inode_hardlimit=1000000",
+        ),
+        (LIVE_QUOTA, ""),
+        ("noexec,", ""),
+    ] {
+        let changed = live.replace(from, to);
+        assert_ne!(changed, live, "{from}");
+        let (ok, out, _dir) = mounted_as(same, &changed, "");
+        assert!(!ok && out.contains("is mounted as tmpfs"), "{from}: {out}");
+    }
+    // F7: a drop-in of the mount unit, mounted or not.
+    let (ok, out, _dir) = mounted_as(
+        same,
+        &live,
+        "/etc/systemd/system/run-openseat\\x2dctr.mount.d/size.conf",
+    );
+    assert!(!ok && out.contains("has drop-ins"), "{out}");
     // E4: a plain directory under the mount point; the empty directories
     // of tmpfiles alone are no hindrance.
     let plain = |make: &str| {
         let prelude = format!(
-            "tmpfs_has_quota() {{ QUOTA=yes; }}\nmountpoint() {{ false; }}\nRUN_ROOT=$PWD/root\nmkdir -p root\n{make}"
+            "tmpfs_has_quota() {{ QUOTA=yes; }}\nmountpoint() {{ false; }}\nsystemctl() {{ :; }}\nRUN_ROOT=$PWD/root\nmkdir -p root\n{make}"
         );
         run_in(&setup(), &prelude, "check_run_root\necho fine")
     };
@@ -1476,17 +1527,28 @@ systemctl() {{ echo "ran systemctl $*"; }}"#,
     }
     let (ok, out, _dir) = run_in(
         &setup(),
-        "tmpfs_has_quota() { QUOTA=yes; }\nmountpoint() { false; }\nRUN_ROOT=$PWD/root\nln -s / root",
+        "tmpfs_has_quota() { QUOTA=yes; }\nmountpoint() { false; }\nsystemctl() { :; }\nRUN_ROOT=$PWD/root\nln -s / root",
         "check_run_root",
     );
     assert!(!ok && out.contains("is not a directory"), "{out}");
-    // Not a tmpfs after the start.
-    let (ok, out, _dir) = run_in(
-        &setup(),
-        "QUOTA=yes\nRUN_ROOT_WANTED=x\nfindmnt() { echo ext4; }\nwrite_file() { cat >/dev/null; CHANGED=1; }\nsystemctl() { :; }",
-        "step_run_root",
-    );
-    assert!(!ok && out.contains("is not the set-up's tmpfs"), "{out}");
+    // Not a tmpfs after the start, or not with the wanted options.
+    for live in [
+        "ext4 rw rw",
+        "tmpfs rw,nosuid,nodev,noexec rw,size=4g,mode=710",
+    ] {
+        let (ok, out, _dir) = run_in(
+            &setup(),
+            &format!(
+                "QUOTA=no\nRUN_ROOT_WANTED=$RUN_ROOT_OPTIONS\nfindmnt() {{ echo {}; }}\nwrite_file() {{ cat >/dev/null; CHANGED=1; }}\nsystemctl() {{ :; }}",
+                quote(live)
+            ),
+            "step_run_root",
+        );
+        assert!(
+            !ok && out.contains("is not mounted as the set-up mounts it"),
+            "{live}: {out}"
+        );
+    }
     // E14: the probe's own limits are within its size, and a probe mount
     // that cannot be undone stops the script.
     let (ok, out, _dir) = run_in(
@@ -1591,7 +1653,9 @@ fn an_allow_list_may_not_open_the_rules() {
         ),
     );
     assert!(ok, "{out}");
-    let shell: Vec<&str> = out.lines().collect();
+    let mut shell: Vec<&str> = out.lines().collect();
+    // F2: its last line says it read the whole list.
+    assert_eq!(shell.pop(), Some("#checked"), "{out}");
     let hub = openseat_types::podman::allowed_against_rules(&deny, &allowed.join(" "));
     assert_eq!(shell, hub, "the shell and the Hub disagree");
     assert_eq!(
@@ -1617,9 +1681,10 @@ fn an_allow_list_may_not_open_the_rules() {
     // The set-up's check walks from the manager to -.slice, and names the
     // unit and the entry. A site's egress policy on user.slice, with the
     // host's own address in it, is refused.
-    let case = |slice_allow: &str| {
+    let case_with = |slice_allow: &str, more: &str| {
         let prelude = format!(
             r#"
+{more}
 systemctl() {{
   case "$2 $5" in
     "--property=Slice user@990.service") echo user-990.slice ;;
@@ -1638,6 +1703,20 @@ systemctl() {{
         let asked = std::fs::read_to_string(dir.path().join("asked")).unwrap_or_default();
         (ok, out, asked)
     };
+    let case = |slice_allow: &str| case_with(slice_allow, "");
+    // F2: an awk that fails, or that ends before the end of the list,
+    // refuses instead of passing.
+    for awk in [
+        "awk() { return 2; }",
+        "awk() { cat >/dev/null; }",
+        "awk() { cat >/dev/null; echo 10.0.0.0/8; }",
+    ] {
+        let (ok, out, _) = case_with("", awk);
+        assert!(
+            !ok && out.contains("could not check the allow list of user@990.service"),
+            "{awk}: {out}"
+        );
+    }
     let (ok, out, asked) = case("");
     assert!(ok && out.contains("fine"), "{out}");
     for unit in [
@@ -1709,6 +1788,13 @@ MOUNTS_FILE=$PWD/mounts"#;
         lines[1].contains("[-p][Environment=CONTAINERS_CONF="),
         "{out}"
     );
+    // F5: every unit for the runtime user reaches no address and ends.
+    for line in &lines {
+        assert!(
+            line.contains("[-p][IPAddressDeny=any][-p][RuntimeMaxSec=600]"),
+            "{out}"
+        );
+    }
     assert!(
         lines[1].contains("[--][/usr/bin/podman][--default-mounts-file=")
             && lines[1].ends_with("/mounts][ps]"),
@@ -1852,4 +1938,137 @@ mkdir crontabs atjobs"#;
         out.contains("/crontabs/") && out.contains("/atjobs/a0001501a2b3c4"),
         "{out}"
     );
+}
+
+/// F10: the owner of a program, from dpkg-query's or rpm's own output;
+/// anything but one plain owner is no package, and so changes nothing.
+#[test]
+fn the_package_of_a_job_program_is_read_from_the_package_manager() {
+    let case = |tool: &str, output: &str, status: u8| {
+        let prelude = format!(
+            "mkdir bin\nfor t in awk head tr cat; do ln -s \"$(command -v $t)\" bin/$t; done\nPATH=$PWD/bin\n\
+             {tool}() {{ printf '%s' {output}; return {status}; }}",
+            output = quote(output)
+        );
+        let (ok, out, _dir) = run_in(
+            &setup(),
+            &prelude,
+            "echo \"[$(job_package /usr/bin/crontab)]\"",
+        );
+        assert!(ok, "{output}: {out}");
+        out.trim().to_owned()
+    };
+    assert_eq!(case("dpkg-query", "cron: /usr/bin/crontab\n", 0), "[cron]");
+    assert_eq!(case("dpkg-query", "at: /usr/bin/crontab\n", 0), "[at]");
+    // A diversion, two owners, nothing found, another path.
+    for (output, status) in [
+        (
+            "diversion by x from: /usr/bin/crontab\ndiversion by x to: /usr/bin/crontab.real\ncron: /usr/bin/crontab\n",
+            0,
+        ),
+        ("cron, systemd-cron: /usr/bin/crontab\n", 0),
+        ("", 1),
+        ("cron: /usr/bin/crontab.real\n", 0),
+        ("cron: /usr/bin/crontab\nbusybox: /usr/bin/crontab\n", 0),
+    ] {
+        assert_eq!(case("dpkg-query", output, status), "[]", "{output:?}");
+    }
+    assert_eq!(case("rpm", "cronie\n", 0), "[cronie]");
+    for (output, status) in [
+        ("file /usr/bin/crontab is not owned by any package\n", 1),
+        ("cronie\nother\n", 0),
+    ] {
+        assert_eq!(case("rpm", output, status), "[]", "{output:?}");
+    }
+}
+
+/// F10: no call of as_runtime hands root's terminal to the runtime
+/// user: each takes its standard input from /dev/null or a heredoc, or
+/// is in a function every caller of which gives one.
+#[test]
+fn no_command_of_the_runtime_user_reads_roots_terminal() {
+    for script in [setup(), undo(), rules()] {
+        let lines: Vec<&str> = script.lines().collect();
+        let mut calls = 0;
+        for (i, line) in lines.iter().enumerate() {
+            let code = line.trim_start();
+            if code.starts_with('#')
+                || code.starts_with("as_runtime()")
+                || !code.contains("as_runtime ")
+            {
+                continue;
+            }
+            calls += 1;
+            // The statement: to the end of a quoted program given to sh.
+            let end = if line.trim_end().ends_with("-c '") {
+                i + lines[i..]
+                    .iter()
+                    .position(|l| l.trim_start().starts_with("' sh "))
+                    .expect("the end of the program")
+            } else {
+                i
+            };
+            let statement = lines[i..=end].join("\n");
+            let last = lines[end];
+            if last.contains("</dev/null") || last.contains("<<") {
+                continue;
+            }
+            // Otherwise the function hands its own input on: each of its
+            // callers must give one.
+            let function = lines[..i]
+                .iter()
+                .rev()
+                .find_map(|l| l.strip_suffix("() {"))
+                .unwrap_or_else(|| panic!("no function holds {statement}"));
+            let callers: Vec<&&str> = lines
+                .iter()
+                .filter(|l| l.trim_start().starts_with(&format!("{function} ")))
+                .collect();
+            assert!(!callers.is_empty(), "{function} has no caller");
+            for caller in callers {
+                assert!(
+                    caller.contains("<<")
+                        || caller.contains("</dev/null")
+                        || caller.contains("< <("),
+                    "{caller} hands its standard input to {statement}"
+                );
+            }
+        }
+        if script.contains("remove_containers") {
+            assert!(calls >= 4, "{calls}");
+        }
+    }
+}
+
+/// F6: when the runtime user is gone, the undo stops each manager whose
+/// rules it removes, before it removes them and the trees.
+#[test]
+fn the_undo_stops_a_manager_whose_rules_it_removes() {
+    let mark = SETUP_MARK;
+    let prelude = format!(
+        r#"
+systemd_dir() {{ echo "$PWD/sys"; }}
+mkdir -p sys/user@990.service.d sys/user-990.slice.d sys/user@1234.service.d sys/user@77.service.d
+for f in user@990.service.d/openseat.conf user-990.slice.d/openseat-network.conf user@1234.service.d/openseat-network.conf; do
+  printf '%s\n[Service]\n' {mark} > "sys/$f"
+done
+echo other > sys/user@77.service.d/openseat.conf"#,
+        mark = quote(mark)
+    );
+    let (ok, out, _dir) = run_in(&undo(), &prelude, "marked_dropin_ids | tr '\\n' ' '");
+    assert!(ok, "{out}");
+    assert_eq!(out.trim(), "1234 990", "{out}");
+    let script = undo();
+    let main = &script[script.rfind("\nmain() {").unwrap()..];
+    let at = |text: &str| {
+        main.find(text)
+            .unwrap_or_else(|| panic!("{text} is not in the undo's main"))
+    };
+    assert!(main.contains("for id in $(marked_dropin_ids); do\n    [ \"$id\" = \"$uid\" ] || stop_runtime_user \"$id\""));
+    let stop = at("stop_runtime_user \"$id\"");
+    assert!(stop < at("remove_marked_dropins"));
+    assert!(stop < at("remove_tree \"$DATA_ROOT\""));
+    assert!(stop < at("unmount_run_root"));
+    // Not inside the branch for a user that is there.
+    assert!(at("say \"there is no user $RUNTIME_USER\"") < stop);
 }

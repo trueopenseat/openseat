@@ -24,8 +24,9 @@
 #      SHA-256 pinned below (SECCOMP_SHA256): the filter that
 #      scripts/seccomp.sh makes from its pinned source. With jq, also
 #      what it means (SECCOMP_MEANING): it refuses what it does not
-#      allow, it names x86_64 and aarch64 alone, and no rule lets a user
-#      namespace be made. This needs dpkg-deb.
+#      allow, it names x86_64 and aarch64 alone, no rule is written with
+#      the singular "name" (which the check would not see), and no rule
+#      lets a user namespace be made. This needs dpkg-deb.
 #   Where dpkg-deb or jq is missing, the check that needs it is said and
 #   skipped. The pin proves that the packaged filter is the file of the
 #   tree this script comes from; that this file is what seccomp.sh makes
@@ -139,12 +140,13 @@ SECCOMP_SHA256="41219dc03a6451c2cfc1d2820e574bd57f00f9151495ae694bc6cdc81f9b7df9
 # it only with CLONE_NEWUSER (0x10000000) clear in its flags.
 SECCOMP_MEANING='
 .defaultAction == "SCMP_ACT_ERRNO"
+and all(.syscalls[]; has("name") | not)
 and ([.archMap[].architecture] | sort) == ["SCMP_ARCH_AARCH64", "SCMP_ARCH_X86_64"]
-and ([.syscalls[] | select(.names | index("unshare"))]
+and ([.syscalls[] | select((.names // []) | index("unshare"))]
   == [{"names": ["unshare"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1}])
-and ([.syscalls[] | select(.names | index("clone3"))]
+and ([.syscalls[] | select((.names // []) | index("clone3"))]
   == [{"names": ["clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": 38}])
-and ([.syscalls[] | select(.names | index("clone"))]
+and ([.syscalls[] | select((.names // []) | index("clone"))]
   == [{"names": ["clone"], "action": "SCMP_ACT_ALLOW",
        "args": [{"index": 0, "value": 268435456, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ"}]}])
 '
