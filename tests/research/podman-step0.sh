@@ -58,18 +58,21 @@ out() { cat "$WORK/out"; }
 
 ruid() { id -u "$RT"; }
 # As the runtime user, with its user manager's runtime directory and bus.
+# A clean environment each time: a CI runner's own variables (HOME,
+# XDG_*) survive sudo and would send Podman to the runner's files.
+CLEAN_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 asrt() {
   local u
   u=$(ruid)
-  (cd / && sudo -u "$RT" -H env XDG_RUNTIME_DIR="/run/user/$u" \
-    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" "$@")
+  (cd / && sudo -u "$RT" env -i PATH="$CLEAN_PATH" HOME="/var/lib/$RT" USER="$RT" LOGNAME="$RT" \
+    XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" "$@")
 }
 # OS_S0_PODMAN_ARGS: global options for a host that needs them (for
 # example `--runtime runc --cgroup-manager cgroupfs` without systemd).
 # shellcheck disable=SC2086
 pm() { asrt podman ${OS_S0_PODMAN_ARGS:-} "$@"; }
-ashub() { (cd / && sudo -u "$HUB" "$@"); }
-asother() { (cd / && sudo -u "$OTHER" "$@"); }
+ashub() { (cd / && sudo -u "$HUB" env -i PATH="$CLEAN_PATH" HOME=/ "$@"); }
+asother() { (cd / && sudo -u "$OTHER" env -i PATH="$CLEAN_PATH" HOME="/home/$OTHER" "$@"); }
 ms() { date +%s%3N; }
 hostuid() { ps -o uid= -p "$1" 2>/dev/null | tr -d ' '; }
 cpid() { pm inspect -f '{{.State.Pid}}' "$1" 2>/dev/null; }
@@ -78,7 +81,7 @@ usys() { systemctl --user -M "$RT@" "$@"; }
 stats() { sort -n | awk '{a[NR]=$1} END {if (NR==0) {print "none"; exit}
   printf "n=%d min=%d median=%d p90=%d max=%d", NR, a[1], a[int((NR+1)/2)], a[int(NR*0.9+0.5)], a[NR]}'; }
 
-export RT HUB OTHER
+export RT HUB OTHER CLEAN_PATH
 export -f ruid asrt pm ashub asother usys
 # A small Python program for probing addresses from inside a container.
 cat > "$WORK/probe.py" <<'EOF'
@@ -153,7 +156,8 @@ s_U() {
   else
     res U2 FAIL "no user manager bus for $RT after enable-linger"
   fi
-  T=300 show sh -c "sudo -u $RT -H env XDG_RUNTIME_DIR=/run/user/$u DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$u/bus sh -c 'cd /; podman info --format json' | jq -c '{version:.version.Version, rootless:.host.security.rootless, cgroups:.host.cgroupVersion, manager:.host.cgroupManager, controllers:.host.cgroupControllers, runtime:.host.ociRuntime.name, runtime_version:.host.ociRuntime.version, net:.host.networkBackend, rootless_net:.host.rootlessNetworkCmd, driver:.store.graphDriverName, apparmor:.host.security.apparmorEnabled, seccomp:.host.security.seccompEnabled, selinux:.host.security.selinuxEnabled, slirp:.host.slirp4netns.version, pasta:.host.pasta.version, runroot:.store.runRoot, graphroot:.store.graphRoot}'"
+  pm info --format json > "$WORK/info.json" 2>"$WORK/info.err"
+  T=30 show sh -c "jq -c '{version:.version.Version, rootless:.host.security.rootless, cgroups:.host.cgroupVersion, manager:.host.cgroupManager, controllers:.host.cgroupControllers, runtime:.host.ociRuntime.name, runtime_version:.host.ociRuntime.version, net:.host.networkBackend, rootless_net:.host.rootlessNetworkCmd, driver:.store.graphDriverName, apparmor:.host.security.apparmorEnabled, seccomp:.host.security.seccompEnabled, selinux:.host.security.selinuxEnabled, slirp:.host.slirp4netns.version, pasta:.host.pasta.version, runroot:.store.runRoot, graphroot:.store.graphRoot}' $WORK/info.json; cat $WORK/info.err"
   res U3 INFO "podman info as $RT: $(out | grep '^{' | tail -1)"
   T=300 H=3 show pm pull -q "$ALPINE_TAG"
   T=300 H=3 show pm pull -q "$PYTHON_TAG"
@@ -168,13 +172,29 @@ s_A() {
   local u
   u=$(ruid)
   show sudo -u "$RT" -H sh -c 'cd /; podman info --format "rootless={{.Host.Security.Rootless}} manager={{.Host.CgroupManager}} runroot={{.Store.RunRoot}}"; podman run --rm --network=none --memory=64m '"$ALPINE_TAG"' cat /proc/self/cgroup'
-  res A1 INFO "sudo -u $RT without XDG_RUNTIME_DIR and bus: exit $?; $(out | tr '\n' ' ' | cut -c1-300)"
+  res A1 INFO "sudo -u $RT with the caller's environment: exit $?; $(out | tr '\n' ' ' | cut -c1-300)"
+  show sudo -u "$RT" env -i PATH="$CLEAN_PATH" HOME="/var/lib/$RT" sh -c "cd /; podman info --format 'manager={{.Host.CgroupManager}} runroot={{.Store.RunRoot}}'; podman run --rm --network=none --memory=64m $ALPINE_TAG cat /sys/fs/cgroup/memory.max"
+  res A1b INFO "sudo -u $RT with HOME only, no XDG_RUNTIME_DIR and no bus: exit $?; $(out | tr '\n' ' ' | cut -c1-300)"
   show systemd-run --quiet --wait --pipe --uid="$RT" -p "Environment=XDG_RUNTIME_DIR=/run/user/$u" -p "Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$u/bus" -p WorkingDirectory=/ podman run --rm --network=none "$ALPINE_TAG" cat /proc/self/cgroup
   res A2 INFO "systemd-run --uid (a system unit as $RT) running podman: exit $?: $(out | tr '\n' ' ' | cut -c1-300)"
-  show machinectl shell -q "$RT@" /usr/bin/podman run --rm --network=none "$ALPINE_TAG" cat /proc/self/cgroup
-  res A3 INFO "machinectl shell from root: $(out | tr '\n' ' ' | cut -c1-300)"
-  show systemd-run --user -M "$RT@" --quiet --wait -p WorkingDirectory=/ /usr/bin/podman run --rm --network=none "$ALPINE_TAG" true
-  res A4 INFO "systemd-run --user -M $RT@ from root: $(out | tr '\n' ' ' | cut -c1-300)"
+  # Whether a container outlives the transient unit that started it.
+  pm rm -f s0a2 s0a3 s0a4 >/dev/null 2>&1
+  show systemd-run --quiet --wait --uid="$RT" -p "Environment=XDG_RUNTIME_DIR=/run/user/$u" -p "Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$u/bus" -p WorkingDirectory=/ podman run -d --name s0a2 --network=none --memory=64m "$ALPINE_TAG" sleep 60
+  local a2rc=$?
+  sleep 2
+  local p2
+  p2=$(cpid s0a2)
+  res A2b INFO "podman run -d from systemd-run --uid: unit exit $a2rc; after the unit ended the container is $(pm inspect -f '{{.State.Status}}' s0a2 2>&1); its process: ${p2:-none} in cgroup $(cat /proc/"${p2:-0}"/cgroup 2>/dev/null); memory.max there: $(cat /sys/fs/cgroup$(sed 's/^0:://' /proc/"${p2:-0}"/cgroup 2>/dev/null)/memory.max 2>/dev/null)"
+  show machinectl shell -q "$RT@" /usr/bin/podman run -d --name s0a3 --network=none "$ALPINE_TAG" sleep 60
+  local mrc=$?
+  sleep 2
+  res A3 INFO "machinectl shell from root: exit $mrc; container: $(pm inspect -f '{{.State.Status}}' s0a3 2>&1 | head -1); cgroup: $(cat /proc/"$(cpid s0a3 || echo 0)"/cgroup 2>/dev/null)"
+  show systemd-run --user -M "$RT@" --quiet --wait -p WorkingDirectory=/ /usr/bin/podman run -d --name s0a4 --network=none "$ALPINE_TAG" sleep 60
+  local src=$?
+  sleep 2
+  res A4 INFO "systemd-run --user -M $RT@ from root: exit $src; container: $(pm inspect -f '{{.State.Status}}' s0a4 2>&1 | head -1); cgroup: $(cat /proc/"$(cpid s0a4 || echo 0)"/cgroup 2>/dev/null)"
+  show sh -c "journalctl --no-pager -q _UID=$u --since '-1min' | tail -15"
+  pm rm -f -t 0 s0a2 s0a3 s0a4 >/dev/null 2>&1
   show ashub systemd-run --no-ask-password --quiet --wait --uid="$RT" /usr/bin/true
   res A5 INFO "systemd-run --uid from the Hub's unprivileged user: $(out | tr '\n' ' ' | cut -c1-200)"
   show ashub machinectl --no-ask-password shell "$RT@" /usr/bin/true
@@ -201,6 +221,21 @@ s_A() {
   show usys enable --now podman.socket
   show ls -la "$SOCKDIR"
   show ashub curl -sS -i --unix-socket "$SOCKDIR/podman.sock" "http://d/$API/libpod/_ping"
+  if ! out | grep -q '^OK'; then
+    show sh -c "journalctl --no-pager -q _UID=$u --since '-2min' | grep -iE 'podman|socket' | tail -25"
+    res A8a INFO "socket-activated podman.service at $SOCKDIR failed: $(out | grep -iE 'error|fail' | head -3 | tr '\n' ' ' | cut -c1-300)"
+    # Variant 3: a service of its own, without socket activation.
+    usys disable --now podman.socket >/dev/null 2>&1
+    usys stop podman.service >/dev/null 2>&1
+    rm -f "$SOCKDIR/podman.sock"
+    printf '[Unit]\nDescription=Podman API for the Hub\n\n[Service]\nType=exec\nKillMode=process\nDelegate=true\nExecStart=/usr/bin/podman system service --time=0 unix://%s/podman.sock\nExecStartPost=/bin/sh -c "for i in $(seq 1 100); do [ -S %s/podman.sock ] && chmod 0666 %s/podman.sock && exit 0; sleep 0.1; done; exit 1"\n\n[Install]\nWantedBy=default.target\n' "$SOCKDIR" "$SOCKDIR" "$SOCKDIR" > "/var/lib/$RT/.config/systemd/user/s0-podman.service"
+    chown "$RT:$RT" "/var/lib/$RT/.config/systemd/user/s0-podman.service"
+    show usys daemon-reload
+    show usys enable --now s0-podman.service
+    sleep 2
+    show ashub curl -sS -i --unix-socket "$SOCKDIR/podman.sock" "http://d/$API/libpod/_ping"
+    res A8b INFO "variant 3, a user service running podman system service on $SOCKDIR: $(out | head -1 | tr -d '\r')"
+  fi
   if out | grep -q '^OK'; then
     res A8 PASS "the Hub's user reaches the runtime's REST socket through a directory of group $HUB, socket mode 0666; $(out | grep -i 'Libpod-API-Version' | tr -d '\r')"
   else
@@ -575,7 +610,7 @@ s_G() {
   pm tag "$ALPINE_TAG" localhost/s0/moving:1
   show pm run -d --name s0g --network=none localhost/s0/moving:1 sleep 60
   pm tag "$GLIBC_TAG" localhost/s0/moving:1
-  show sh -c "echo container image: \$(sudo -u $RT -H env XDG_RUNTIME_DIR=/run/user/$(ruid) podman inspect -f '{{.Image}} {{.ImageName}} {{.State.Status}}' s0g); echo name now: \$(sudo -u $RT -H env XDG_RUNTIME_DIR=/run/user/$(ruid) podman image inspect -f '{{.Id}}' localhost/s0/moving:1)"
+  show bash -c "echo container image: \$(pm inspect -f '{{.Image}} {{.ImageName}} {{.State.Status}}' s0g); echo name now: \$(pm image inspect -f '{{.Id}}' localhost/s0/moving:1)"
   res G6 INFO "retag while running: $(out | tr '\n' ' ')"
   pm rm -f s0g >/dev/null 2>&1
 }
@@ -716,7 +751,7 @@ s_K() {
   for i in $(seq 1 30); do [ -S "/run/user/$u/bus" ] && break; sleep 1; done
   show pm ps -a --filter label=openseat.s0=left --format '{{.Names}} {{.State}} {{.Status}}'
   res K10 INFO "after lingering again (as after a reboot, /run/user emptied): podman lists $(out | tr '\n' ' ')"
-  show sh -c "sudo -u $RT -H env XDG_RUNTIME_DIR=/run/user/$u podman rm -f \$(sudo -u $RT -H env XDG_RUNTIME_DIR=/run/user/$u podman ps -aq --filter label=openseat.s0=left)"
+  show bash -c 'pm rm -f $(pm ps -aq --filter label=openseat.s0=left)' 
   show pm ps -a --filter label=openseat.s0=left --format '{{.Names}}'
   res K11 INFO "after rm -f of the listed: $(out | wc -l) left"
   usys start podman.socket >/dev/null 2>&1
@@ -731,7 +766,8 @@ s_Q() {
   printf '[Container]\nImage=%s\nExec=sh -c "head -c 200m /dev/zero | tail >/dev/null"\nNetwork=none\nPodmanArgs=--memory=32m --memory-swap=32m\n\n[Service]\nRestart=no\n' "$ALPINE_TAG" > "$d/s0qoom.container"
   chown -R "$RT:$RT" "$d"
   show usys daemon-reload
-  show sh -c "/usr/libexec/podman/quadlet -dryrun -user 2>&1 | head -30"
+  show asrt /usr/libexec/podman/quadlet -dryrun -user
+  show sh -c "ls -la $d; journalctl --no-pager -q _UID=$(ruid) --since '-1min' | grep -i -E 'quadlet|generator' | tail -10"
   show usys start s0q.service
   sleep 3
   show usys show s0q.service -p ActiveState -p Result -p ExecMainStatus -p ExecMainCode
