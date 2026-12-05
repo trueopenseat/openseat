@@ -4,12 +4,31 @@
 //! The body is the container's whole sandbox. Every field of §3's table is
 //! set here, for every role, to the value the table gives. So is every
 //! field the runtime user's or the host's `containers.conf` could
-//! otherwise decide and that matters for the sandbox or for what content
-//! sees (the namespaces, the OCI runtime, cgroups, devices, privilege, the
-//! restart policy, `/dev/shm`, the DNS search list, added hosts).
+//! otherwise decide, that matters for the sandbox or for what content
+//! sees, and that an explicit value overrides in Podman 4.9 (C112(4),
+//! C113(2)): the namespaces, the OCI runtime, cgroups, devices,
+//! privilege, the restart policy, `/dev/shm`, the DNS search list, added
+//! hosts, the OOM score and the limits on open files and processes.
 //! [`FIELDS`] lists the fields a body holds, and a body holds exactly
 //! those. `idmappings` stays absent: the rootless user's own mapping is
 //! used, with `userns` pinned to it (`host`).
+//!
+//! Some of what `containers.conf` decides cannot be overridden by any
+//! value of the body (C113(1), (3)). In Podman 4.9:
+//!
+//! *   `sysctl` and `annotations` are merged with the file's key by key;
+//!     the body can change a key but not remove one the file adds.
+//! *   An empty `timezone` takes the file's `tz`; any other value makes
+//!     Podman rewrite the image's `/etc/localtime` from the host's zone
+//!     files, so no value means "none".
+//! *   An empty `apparmor_profile` or `selinux_opts` takes the file's
+//!     profile or labelling; the right value depends on the host. (A
+//!     rootless Podman never applies an AppArmor profile at all.)
+//! *   `devices` and `volumes` of the file are added to the body's.
+//!
+//! The set-up writes the only file Podman reads (piece 4.3-E), and
+//! [`crate::podman::drift::differences`] compares what the runtime made
+//! with the plan before the start (piece 4.3-F).
 //!
 //! [`check`] refuses a plan before any body is made:
 //!
@@ -19,7 +38,9 @@
 //!     source equals the target; the source lies in one of the kind's
 //!     trees ([`DATA_ROOT`], [`RUN_ROOT`]) at a place the table names;
 //!     read-only where the table says read-only; no target on, over or
-//!     under another mount, the shim or `/tmp`;
+//!     under another mount, the shim or `/tmp`. This check reads the
+//!     paths as text and opens nothing (see "The mount check is lexical"
+//!     below);
 //! *   labels under `openseat.`, with `openseat.hub`;
 //! *   total sizes ([`MAX_COMMAND_BYTES`] and the others), so that every
 //!     container the Hub may make stays small in the runtime's answers.
@@ -31,6 +52,41 @@
 //! mount, a device, a capability or an option. The only option strings
 //! made from a number are the user (`<uid>:<gid>`) and the size of `/tmp`
 //! (`size=<bytes>`).
+//!
+//! # The mount check is lexical
+//!
+//! [`place_of`] and the nesting rules read a path as text. Podman and
+//! crun follow symbolic links: on the host in a bind's source, and in the
+//! image's root along a target. So the check holds only as far as every
+//! component it admits is a directory nobody but the runtime user and
+//! root can change:
+//!
+//! *   On the host, every component of an admitted source down to the
+//!     place itself is a directory of the kind's trees (C89), made by the
+//!     set-up or by maintenance, which content cannot rename or replace.
+//!     What lies below a place (a space's data, a run's working copy, a
+//!     bundle, an environment) is content's, and no source may reach
+//!     below a place: [`Place::DataTree`] admits only
+//!     `data/bundles/<space>` and `data/runs/<run>`, whose entries are the
+//!     runtime user's. This holds only if maintenance (piece 4.3-M) makes
+//!     `bundles/<space>` and `runs/<run>` the runtime user's, with only
+//!     `work` and `output` the space's: if `runs/<run>` were the space's,
+//!     content could replace `work` with a link.
+//! *   In the container, a target equals its source, so it lies under
+//!     `/var/lib/openseat-podman` or `/run/openseat-ctr` in the image's
+//!     root. An image may hold a link there, and crun follows it within
+//!     the root: a bind can then land elsewhere inside that container,
+//!     the directory that holds the shim included. Podman orders mounts
+//!     by the depth of the target as written, so such a bind is made
+//!     after the shim's and hides it: the container would run what that
+//!     mount holds at the shim's path (content's file) in its place. Nothing
+//!     outside that container is reached, and its sandbox (namespaces,
+//!     no capability, the filter, the limits) is unchanged; what is lost
+//!     is the shim's own work. Only an image the operator configured can
+//!     hold such a link (C81: nothing is pulled). Inspect reports targets
+//!     as written, so [`crate::podman::drift`] cannot see it either; see
+//!     `docs/security-review.md`, "The `podman` mount check is lexical",
+//!     for what would close it.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -88,6 +144,28 @@ pub const OCI_RUNTIME: &str = "crun";
 /// `/dev/shm`'s size, in bytes, as the recorded instance had it.
 pub const SHM_BYTES: u64 = 65_536_000;
 
+/// The OOM score every container is given (`oom_score_adj`): content is
+/// ended before the runtime's own processes (its service, conmon, pasta)
+/// when the host runs out of memory. A rootless Podman raises a lower
+/// value to its own score; 500 is above the usual score of a user's
+/// services, so it is normally kept. Without a value in the body,
+/// `containers.conf`'s `oom_score_adj` applies.
+pub const OOM_SCORE_ADJ: i32 = 500;
+
+/// The limits on open files and processes every container is given:
+/// `RLIMIT_NOFILE` and `RLIMIT_NPROC`, soft and hard at the runtime
+/// service's own hard limit, which the set-up's unit decides (4.3-E).
+/// Rootless Podman 4.9 reads the value -1 (sent as this number, which Go
+/// reads into an `int64` as -1) as "the service's own hard limit"; an
+/// explicit limit replaces `containers.conf`'s `default_ulimits` of the
+/// same name. A fixed number could exceed the service's hard limit, and
+/// the start would then fail. The control group's `pids` limit stays the
+/// bound on processes.
+pub const RLIMIT_SERVICE_MAX: u64 = u64::MAX;
+
+/// The limits the body sets, by the names Podman's `r_limits` takes.
+pub const RLIMITS: [&str; 2] = ["nofile", "nproc"];
+
 /// The prefix of every label of the Hub's (C93).
 pub const LABEL_PREFIX: &str = "openseat.";
 
@@ -106,22 +184,38 @@ pub const HUB_LABEL: &str = "openseat.hub";
 // take 6 bytes), so it bounds what the runtime sends back, not only what
 // the Hub sends.
 //
-// One container in `list`: its command (at most 8 KiB), its labels (at
-// most 4 KiB), the destinations of its mounts (the plan's mounts at most
-// 8 KiB for sources and targets together, and a target equals its source,
-// so at most 4 KiB; the shim and `/tmp` add 30 bytes) and the fields of
-// fixed size or bounded by the runtime (the ids, the name of at most 253
-// bytes, the image's name, the state, the times: 560 bytes in the
-// recorded answer, counted as 2 KiB). So one container is at most
-// [`MAX_LISTED_BYTES`], 18 KiB, and `list`'s own cap of 32 MiB
-// (`api::MAX_LIST_BODY`) holds [`MAX_LISTED_CONTAINERS`], 1,820 of them.
-// What the Hub may have at once is `limits.host_instances` (200 by
-// default) instances, `limits.concurrent_runs` (4) runs,
-// `builds.concurrent` (2) builds, a few maintenance, probe and self-test
-// containers, and the stopped ones housekeeping has not yet removed.
-// Nothing in the configuration bounds `host_instances` today, so the
-// configuration must keep all of those under 1,820; see the report of
-// piece 4.3-C's review round.
+// One container in `list`:
+//
+// *   its command, at most 8 KiB;
+// *   its labels: the Hub's, at most 4 KiB as keys and values, plus 130
+//     bytes of `:`, `,` and braces for 64 of them; and the image's, which
+//     Podman copies into every container made from the image, at most
+//     [`MAX_IMAGE_LABEL_BYTES`], 16 KiB, as [`labels_len`] counts them
+//     (C113(4); the image is refused when it is admitted, `api::check_image`);
+// *   the destinations of its mounts: the plan's mounts take at most 8 KiB
+//     for sources and targets together, and a target equals its source, so
+//     at most 4 KiB; the shim, `/tmp` and the commas add less than 200
+//     bytes;
+// *   the fields of fixed size or bounded by the runtime (the ids, the name
+//     of at most 253 bytes, the image's name, the state, the times): 560
+//     bytes in the recorded answer, counted as 2 KiB with the 200 above.
+//
+// That is 34,946 bytes, so one container is at most [`MAX_LISTED_BYTES`],
+// 35 KiB, and `list`'s own cap of 32 MiB (`api::MAX_LIST_BODY`) holds
+// [`MAX_LISTED_CONTAINERS`], 936 of them. What the Hub may have at once is
+// `limits.host_instances` (200 by default) instances,
+// `limits.concurrent_runs` (4) runs, `builds.concurrent` (2) builds, a few
+// maintenance, probe and self-test containers, and the stopped ones
+// housekeeping has not yet removed. The configuration must keep all of
+// those under 936 (C112(3), piece 4.3-D).
+//
+// One container's `inspect` holds more of the same: the command twice
+// (`Args` and `Config.Cmd`), the labels, the environment with `HOME` (the
+// working directory, at most 4,095 bytes), every mount's source and target
+// twice (`Mounts` and `HostConfig.Binds`) with up to 256 bytes of fixed
+// fields each, and the fields of fixed size (about 10 KiB recorded,
+// counted as 64 KiB). [`MAX_INSPECTED_BYTES`] bounds that, well under
+// `api::MAX_BODY`.
 
 /// The command (the shim's arguments), as a JSON array.
 pub const MAX_COMMAND_BYTES: usize = 8 * 1024;
@@ -133,15 +227,44 @@ pub const MAX_ENV_BYTES: usize = 4 * 1024;
 pub const MAX_MOUNT_BYTES: usize = 8 * 1024;
 /// The whole body, as the Hub sends it.
 pub const MAX_BODY_BYTES: usize = 32 * 1024;
+/// An image's labels, as [`labels_len`] counts them (C113(4)).
+pub const MAX_IMAGE_LABEL_BYTES: usize = 16 * 1024;
 /// One container in `list`, at most (see above).
-pub const MAX_LISTED_BYTES: usize = 18 * 1024;
+pub const MAX_LISTED_BYTES: usize = 35 * 1024;
 /// How many containers fit in `list`'s cap.
-pub const MAX_LISTED_CONTAINERS: usize = 1820;
+pub const MAX_LISTED_CONTAINERS: usize = 936;
+/// One container's `inspect`, at most (see above).
+pub const MAX_INSPECTED_BYTES: usize = 256 * 1024;
+
+/// The `:`, `,` and braces of the Hub's labels as JSON, at most.
+const LABEL_PUNCTUATION: usize = 2 + 2 * MAX_LABELS;
+/// Each mount's fixed fields in `inspect`, at most.
+const INSPECT_MOUNT_FIXED: usize = 256;
 
 const _: () = assert!(
-    MAX_COMMAND_BYTES + MAX_LABEL_BYTES + MAX_MOUNT_BYTES / 2 + 2 * 1024 <= MAX_LISTED_BYTES
+    MAX_COMMAND_BYTES
+        + MAX_LABEL_BYTES
+        + LABEL_PUNCTUATION
+        + MAX_IMAGE_LABEL_BYTES
+        + MAX_MOUNT_BYTES / 2
+        + 2 * 1024
+        <= MAX_LISTED_BYTES
 );
 const _: () = assert!(MAX_LISTED_BYTES * MAX_LISTED_CONTAINERS <= super::api::MAX_LIST_BODY);
+const _: () = assert!(MAX_LISTED_BYTES * (MAX_LISTED_CONTAINERS + 1) > super::api::MAX_LIST_BODY);
+const _: () = assert!(
+    2 * MAX_COMMAND_BYTES
+        + MAX_LABEL_BYTES
+        + LABEL_PUNCTUATION
+        + MAX_IMAGE_LABEL_BYTES
+        + MAX_ENV_BYTES
+        + MAX_PATH
+        + 2 * MAX_MOUNT_BYTES
+        + 2 * (MAX_MOUNTS + 2) * INSPECT_MOUNT_FIXED
+        + 64 * 1024
+        <= MAX_INSPECTED_BYTES
+);
+const _: () = assert!(MAX_INSPECTED_BYTES <= super::api::MAX_BODY);
 
 /// The fields a create body holds: every one of them, and no other.
 pub const FIELDS: &[&str] = &[
@@ -173,6 +296,8 @@ pub const FIELDS: &[&str] = &[
     "cgroups_mode",
     "devices",
     "shm_size",
+    "oom_score_adj",
+    "r_limits",
     "netns",
     "network_options",
     "dns_server",
@@ -409,6 +534,18 @@ pub fn go_json_len(value: &str) -> usize {
         .sum::<usize>()
 }
 
+/// The length of `labels` as a JSON object written by Go: braces, and for
+/// each label its key and value ([`go_json_len`]), a `:` and a `,`. Never
+/// less than what Podman writes.
+pub fn labels_len<'a>(labels: impl IntoIterator<Item = (&'a String, &'a String)>) -> usize {
+    labels.into_iter().fold(2usize, |total, (key, value)| {
+        total
+            .saturating_add(go_json_len(key))
+            .saturating_add(go_json_len(value))
+            .saturating_add(2)
+    })
+}
+
 /// A path that is absolute, UTF-8, without control characters, without
 /// an empty, `.` or `..` component and without a trailing `/` (but `/`).
 fn clean_path(path: &Path, field: &'static str) -> Result<String, PlanError> {
@@ -474,8 +611,10 @@ pub enum Place {
     HubSocketDir,
     /// `RUN_ROOT/b/<build>`: a build's proxy socket's directory.
     ProxySocketDir,
-    /// Any deeper or other path under `data/<bundles|envs|spaces|runs>/`:
-    /// a tree maintenance works on, maintenance only.
+    /// `data/bundles/<space>` (every bundle of a space) and `data/runs/<run>`
+    /// (a run's two trees): maintenance only. Nothing deeper, and nothing
+    /// under a place: below it the entries are content's, which may be
+    /// links, and this check reads paths as text.
     DataTree,
 }
 
@@ -491,10 +630,7 @@ impl Place {
             Place::RunDir => "a runtime directory",
             Place::HubSocketDir => "a Hub socket's directory",
             Place::ProxySocketDir => "a build proxy's directory",
-            Place::DataTree => {
-                "a tree under `data` other than a whole bundle, environment, \
-                                space's data or run tree"
-            }
+            Place::DataTree => "a space's bundles or a run's directory",
         }
     }
 }
@@ -502,8 +638,13 @@ impl Place {
 /// The place of a clean, absolute path in the kind's trees, or `None`
 /// when it lies at no place §3's mount table names: anywhere outside
 /// [`DATA_ROOT`] and [`RUN_ROOT`], the roots themselves, `data`,
-/// `transfer`, `logs`, `i`, `h`, `b` and the category directories under
-/// `data`.
+/// `transfer`, `logs`, `i`, `h`, `b`, the category directories under
+/// `data`, and anything below a place.
+///
+/// The path is read as text, nothing is opened (see the module's "The
+/// mount check is lexical"). Every component of a path this admits is a
+/// directory of the kind's trees that only the runtime user and root can
+/// change; a link in it would be theirs.
 pub fn place_of(path: &str) -> Option<Place> {
     let under = |root: &str| {
         path.strip_prefix(root)
@@ -516,7 +657,7 @@ pub fn place_of(path: &str) -> Option<Place> {
             ["data", "envs", _] => Some(Place::Env),
             ["data", "spaces", _] => Some(Place::SpaceData),
             ["data", "runs", _, "work" | "output"] => Some(Place::RunTree),
-            ["data", "bundles" | "envs" | "spaces" | "runs", _, ..] => Some(Place::DataTree),
+            ["data", "bundles" | "runs", _] => Some(Place::DataTree),
             ["logs", name] if name.len() > 4 && name.ends_with(".log") => Some(Place::Log),
             ["transfer", _] => Some(Place::Transfer),
             _ => None,
@@ -951,6 +1092,15 @@ pub fn create_body(plan: &ContainerPlan) -> Result<Value, PlanError> {
         "cgroups_mode": "enabled",
         "devices": [],
         "shm_size": SHM_BYTES,
+        "oom_score_adj": OOM_SCORE_ADJ,
+        "r_limits": RLIMITS
+            .iter()
+            .map(|name| json!({
+                "type": name,
+                "soft": RLIMIT_SERVICE_MAX,
+                "hard": RLIMIT_SERVICE_MAX,
+            }))
+            .collect::<Vec<_>>(),
     });
     // In two parts: one `json!` of every field passes the macro's
     // recursion limit.
@@ -1041,5 +1191,19 @@ mod tests {
         }
         assert_eq!(go_json_len("<"), 8);
         assert_eq!(go_json_len("ab"), 4);
+    }
+
+    #[test]
+    fn labels_len_is_never_less_than_serdes() {
+        let mut labels = BTreeMap::new();
+        assert_eq!(labels_len(&labels), 2);
+        labels.insert("a".to_owned(), "<b>".to_owned());
+        labels.insert("c\"".to_owned(), String::new());
+        let serde = serde_json::to_string(&labels).unwrap().len();
+        assert!(labels_len(&labels) >= serde);
+        // {"a":"<b>","c\"":""} as Go writes it is 30 bytes; one
+        // more is counted for a `,` after the last label.
+        assert_eq!(labels_len(&labels), 2 + (3 + 15 + 2) + (5 + 2 + 2));
+        assert_eq!(labels_len(&labels), 31);
     }
 }

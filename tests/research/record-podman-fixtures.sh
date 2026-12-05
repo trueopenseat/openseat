@@ -200,6 +200,18 @@ else
 fi
 echo "podman $VERSION on $ARCH; image $IMAGE"
 
+# What a container sees, as yes, no or a count; nothing of the files.
+SEEN='
+yn() { if "$@" >/dev/null 2>&1; then echo yes; else echo no; fi; }
+echo "resolv.conf present: $(yn test -e /etc/resolv.conf)"
+echo "nameserver is 169.254.1.1 alone: $(yn sh -c "grep ^nameserver /etc/resolv.conf | grep -qvx \"nameserver 169.254.1.1\" && exit 1; grep -qx \"nameserver 169.254.1.1\" /etc/resolv.conf")"
+echo "search line present: $(yn grep -q ^search /etc/resolv.conf)"
+echo "host.containers.internal in hosts: $(yn grep -q host.containers.internal /etc/hosts)"
+echo "other hosts lines: $(grep -v -e "^#" -e "^$" -e host.containers.internal -e "^127\.0\.0\.1 " -e "^::1 " /etc/hosts 2>/dev/null | wc -l)"
+echo "user: $(id -u):$(id -g)"
+echo "environment names: $(env | sed "s/=.*//" | sort | tr "\n" " ")"
+'
+
 # The create body: the template with its placeholders filled.
 body_for() {
   jq --arg image "$1" --arg shim "$SHIM" --arg seccomp "$SECCOMP" '
@@ -207,6 +219,10 @@ body_for() {
          elif . == "@SECCOMP@" then $seccomp else . end)' "$TEMPLATE"
 }
 body_for "$IMAGE" > "$WORK/create.json"
+# The limits are sent as 18446744073709551615 (Go reads it as -1, the
+# service's own limit). A jq that rounds large numbers would change it.
+grep -q 18446744073709551615 "$WORK/create.json" \
+  || die "jq changed the number of the limits in the create body"
 body_for "$ABSENT" > "$WORK/create-absent.json"
 # The same instance with the network allowed: what `create_body` makes for
 # `Net::Pasta` (C92's options; the test compares the two).
@@ -274,9 +290,10 @@ idargs=$(jq -cn --arg n "$NAME" '{id: $n}')
 record start start "$idargs" POST "$PREFIX/containers/$NAME/start"
 sleep 1
 record inspect inspect "$idargs" GET "$PREFIX/containers/$NAME/json"
-# What content sees of the host's files (finding 8): in the log only.
+# What content sees of the host's files (finding 8), in the log only and
+# only as yes or no: never the runner's hosts lines, resolver or addresses.
 echo "================ /etc/resolv.conf and /etc/hosts, no network ================"
-[ -n "$DRY" ] || pm exec "$NAME" /bin/sh -c 'cat /etc/resolv.conf; echo ---; cat /etc/hosts; echo ---; id; env | sort'
+[ -n "$DRY" ] || pm exec "$NAME" /bin/sh -c "$SEEN"
 filters=$(jq -cn --arg l "openseat.hub=$HUBLABEL" '{label: [$l]}')
 record list list "$(jq -cn --arg v "$HUBLABEL" '{key: "openseat.hub", value: $v}')" \
   GET "$PREFIX/containers/json?all=true&filters=$(enc "$filters")"
@@ -297,13 +314,26 @@ record create-network create "$(jq -cn --arg i "$IMAGE" '{image: $i, network: "p
 ashub curl -sS -o /dev/null -X POST --unix-socket "$SOCK" "http://d$PREFIX/containers/$NAME/start"
 sleep 2
 record inspect-network inspect "$idargs" GET "$PREFIX/containers/$NAME/json"
-# pasta's own command line, as the host's process list has it.
+# pasta's arguments, as the host's process list has them, for the test of
+# the network's options: without the program, without `--netns` and its
+# path, and with any other word that is not a plain option or value
+# replaced, so that no path or address of the runner is kept.
 pasta_command=$(ps -eo args= | grep -E '^(/usr/bin/)?pasta( |$)' | head -n 1)
-echo "pasta: ${pasta_command:-not found}"
-jq --arg c "$pasta_command" '.observed = {pasta_command: (if $c == "" then null else $c end)}' \
+pasta_arguments=$(printf '%s' "$pasta_command" | jq -Rs '
+  if . == "" then null else
+    split(" ") | map(select(length > 0)) | .[1:]
+    | reduce .[] as $w ({out: [], skip: false};
+        if .skip then .skip = false
+        elif $w == "--netns" then .skip = true
+        elif ($w | test("^[A-Za-z0-9.:_-]+$")) then .out += [$w]
+        else .out += ["<removed>"] end)
+    | .out end')
+echo "pasta arguments: $(printf '%s' "$pasta_arguments" | jq -c .)"
+jq --argjson a "$pasta_arguments" '.observed = {pasta_arguments: $a}' \
   "$OUT/inspect-network.json" > "$OUT/inspect-network.tmp" && mv "$OUT/inspect-network.tmp" "$OUT/inspect-network.json"
 echo "================ a name resolved with the network allowed ================"
-[ -n "$DRY" ] || pm exec "$NAME" /bin/sh -c 'cat /etc/resolv.conf; echo ---; nslookup example.com; echo "exit $?"; echo ---; cat /etc/hosts'
+[ -n "$DRY" ] || pm exec "$NAME" /bin/sh -c "$SEEN"'
+echo "a name resolved: $(yn nslookup example.com)"'
 ashub curl -sS -o /dev/null -X DELETE --unix-socket "$SOCK" "http://d$PREFIX/containers/$NAME?force=true"
 
 ########################################################################

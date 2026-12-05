@@ -192,5 +192,18 @@
     "."
   ],
   "hostadd": [],
-  "restart_policy": "no"
+  "restart_policy": "no",
+  "oom_score_adj": 500,
+  "r_limits": [
+    {
+      "type": "nofile",
+      "soft": 18446744073709551615,
+      "hard": 18446744073709551615
+    },
+    {
+      "type": "nproc",
+      "soft": 18446744073709551615,
+      "hard": 18446744073709551615
+    }
+  ]
 }
