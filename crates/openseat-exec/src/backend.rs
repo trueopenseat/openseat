@@ -209,8 +209,8 @@ pub struct Capabilities {
     /// What content runs on: empty for the host itself, or the images.
     #[serde(default)]
     pub platforms: Vec<String>,
-    /// The backend exists for tests and says so wherever it is shown.
-    #[serde(default)]
+    /// The backend exists for tests and says so wherever it is shown. No
+    /// default: a record that does not say is not read as production.
     pub testing_only: bool,
 }
 
@@ -264,31 +264,39 @@ impl Capabilities {
     /// Whether content on the backend can read what the Hub's user reads,
     /// by what was established: `distinct_identity` missing or partial, or
     /// `fs_isolation` missing, for instances or for builds. A protection
-    /// still `Pending` never makes a backend unprotected.
+    /// still `Pending` never makes a backend unprotected. One the
+    /// declaration leaves out counts as `Missing`: nothing says it holds.
     pub fn unprotected(&self) -> bool {
-        self.protections.iter().any(|r| {
-            let states = [&r.instances, &r.builds];
-            match r.protection {
-                Protection::DistinctIdentity => states.iter().any(|s| s.is_missing_or_partial()),
-                Protection::FsIsolation => states
-                    .iter()
-                    .any(|s| matches!(s, Established::Missing { .. })),
-                _ => false,
-            }
-        })
+        let left_out = [Protection::DistinctIdentity, Protection::FsIsolation]
+            .into_iter()
+            .any(|p| self.report(p).is_none());
+        left_out
+            || self.protections.iter().any(|r| {
+                let states = [&r.instances, &r.builds];
+                match r.protection {
+                    Protection::DistinctIdentity => {
+                        states.iter().any(|s| s.is_missing_or_partial())
+                    }
+                    Protection::FsIsolation => states
+                        .iter()
+                        .any(|s| matches!(s, Established::Missing { .. })),
+                    _ => false,
+                }
+            })
     }
 
     /// The required protections that refuse an instance of a version
     /// already deployed: those established `Missing` or `Partial` for
-    /// instances. A `Pending` one does not refuse it, nor does one the
-    /// declaration leaves out. `None` when nothing refuses.
+    /// instances, or left out of the declaration, which counts as
+    /// `Missing`. A `Pending` one does not refuse it. `None` when nothing
+    /// refuses.
     pub fn refuses_instance(&self, required: &[Protection]) -> Option<Vec<Protection>> {
         let refused: Vec<Protection> = required
             .iter()
             .copied()
             .filter(|p| {
                 self.report(*p)
-                    .is_some_and(|r| r.instances.is_missing_or_partial())
+                    .is_none_or(|r| r.instances.is_missing_or_partial())
             })
             .collect();
         (!refused.is_empty()).then_some(refused)
@@ -1089,12 +1097,18 @@ mod tests {
             "file_work",
             "capacity",
             "platforms",
-            "testing_only",
         ] {
             stored.as_object_mut().unwrap().remove(key).unwrap();
         }
-        let read: Capabilities = serde_json::from_value(stored).unwrap();
+        let read: Capabilities = serde_json::from_value(stored.clone()).unwrap();
         assert_eq!(read, Capabilities::uniform("old", &Established::Tested));
+        // Whether it is for testing is never assumed.
+        stored
+            .as_object_mut()
+            .unwrap()
+            .remove("testing_only")
+            .unwrap();
+        assert!(serde_json::from_value::<Capabilities>(stored).is_err());
         assert_eq!(
             serde_json::to_value(ListenMode::Tcp).unwrap(),
             serde_json::json!("tcp")
@@ -1160,6 +1174,23 @@ mod tests {
             Some(vec![Protection::ResourceLimits])
         );
         assert_eq!(caps.refuses_instance(&[]), None);
+
+        // A protection the declaration leaves out reads as missing.
+        for left_out in [Protection::DistinctIdentity, Protection::FsIsolation] {
+            let mut caps = Capabilities::uniform("k", &Established::Tested);
+            caps.protections.retain(|r| r.protection != left_out);
+            assert!(caps.unprotected(), "{left_out:?}");
+            assert_eq!(caps.refuses_instance(&[left_out]), Some(vec![left_out]));
+            assert!(!caps.has(left_out));
+        }
+        let mut caps = Capabilities::uniform("k", &Established::Tested);
+        caps.protections
+            .retain(|r| r.protection != Protection::NetworkPolicy);
+        assert!(!caps.unprotected());
+        assert_eq!(
+            caps.refuses_instance(&[Protection::NetworkPolicy]),
+            Some(vec![Protection::NetworkPolicy])
+        );
     }
 
     #[test]

@@ -348,7 +348,7 @@ if [ "$rehearsal" = 1 ]; then
 else
     checked=$check
 fi
-if grep -E 'MISSING|PARTIAL|NOT PROBED|NOT FOUND|WRONG VERSION|PROBLEM|NOT FIT FOR UNTRUSTED CODE' <<<"$checked"; then
+if grep -E 'MISSING|PARTIAL|PENDING|NOT PROBED|NOT FOUND|WRONG VERSION|PROBLEM|NOT FIT FOR UNTRUSTED CODE' <<<"$checked"; then
     fail "check reports something missing"
 fi
 grep -q "^  python $python_version: found at $python_path " <<<"$check" || fail "check did not find the interpreter"
