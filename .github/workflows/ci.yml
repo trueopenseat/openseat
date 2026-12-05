@@ -156,12 +156,14 @@ jobs:
           echo "OPENSEAT_TEST_PANDOC=/opt/openseat-tools/pandoc-${PANDOC_VERSION}/bin/pandoc" >> "$GITHUB_ENV"
       # The browser tests (acceptance test G-5) fail on a machine without
       # Node, Playwright and its Chromium, so that they are never silently
-      # skipped.
+      # skipped. They run as the runner's user: the browser goes to that
+      # user's cache, only its system packages need root.
       - name: Install Playwright
         run: |
           npm install --global playwright@1.63.0
           echo "NODE_PATH=$(npm root --global)" >> "$GITHUB_ENV"
-          sudo env "PATH=$PATH" npx playwright install --with-deps chromium
+          sudo env "PATH=$PATH" npx playwright install-deps chromium
+          npx playwright install chromium
       # dex, the identity provider of the sign-in tests against a real
       # provider (sign_in_dex.rs): the official image of v2.46.1, pinned
       # by digest, with the configuration in tests/e2e/idp/dex.yaml. The
@@ -187,7 +189,7 @@ jobs:
       - name: Let other users into the checkout
         run: chmod o+rx "$HOME" "$HOME/work" "$HOME/work/openseat" "$GITHUB_WORKSPACE"
       # Built as the runner's user, so that the cache of compiled
-      # dependencies can be saved; run as root below.
+      # dependencies can be saved.
       - name: Build the tests
         run: cargo test --workspace --locked --no-run
       # The neutral suite (C46) fails on a backend it does not know, and
@@ -203,17 +205,30 @@ jobs:
           fi
           grep -q 'OPENSEAT_TEST_BACKEND is `podman`' "$RUNNER_TEMP/unknown-backend.log" \
             || { cat "$RUNNER_TEMP/unknown-backend.log"; exit 1; }
-      # The tests create files owned by other users and start processes in
-      # their own groups, so they run as root. They build real Python and R
-      # environments and need the network.
-      # Only this step runs the tests of the real clients: they fail here,
-      # not skip, when a client is missing.
+      # The tests of every crate but the helper's run as the runner's own
+      # user. A Hub with the testing backend (`process`) refuses to start
+      # as root (C49), and the Hub's tests start such Hubs, so they never
+      # run as root; OPENSEAT_TEST_UNPRIVILEGED makes one of them check
+      # that. They build real Python and R environments and need the
+      # network. Only this step runs the tests of the real clients: they
+      # fail here, not skip, when a client is missing. It runs before any
+      # step as root, so that every file it writes under target belongs to
+      # the runner's user.
       - name: Test
         env:
           OPENSEAT_REQUIRE_CLIENTS: "1"
-        run: sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,OPENSEAT_REQUIRE_CLIENTS,OPENSEAT_TEST_QUARTO,OPENSEAT_TEST_PANDOC,OPENSEAT_TEST_DEX,OPENSEAT_RSCONNECT,OPENSEAT_RSCRIPT,NODE_PATH,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" "$(which cargo)" test --workspace --locked
+          OPENSEAT_TEST_UNPRIVILEGED: "1"
+        run: cargo test --workspace --locked --exclude openseat-helper
       - name: Test the Hub without the Connect extension
-        run: sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" "$(which cargo)" test -p openseat-hub --no-default-features --locked --lib --test in_process --test foreign_bundles
+        env:
+          OPENSEAT_TEST_UNPRIVILEGED: "1"
+        run: cargo test -p openseat-hub --no-default-features --locked --lib --test in_process --test foreign_bundles --test testing_backend
+      # The one crate whose tests need root: the helper's change the owner
+      # of files and plant set-user-id files and links to check that the
+      # helper refuses them, and fail as another user. Last, since what
+      # root writes under target is given back below.
+      - name: Test the helper
+        run: sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" "$(which cargo)" test --locked -p openseat-helper
       - name: dex's log
         if: failure()
         run: docker logs dex 2>&1 | tail -n 100 || true
