@@ -2527,6 +2527,11 @@ async fn a_script_on_a_backend_without_a_required_protection_fails_in_restore() 
 /// stopped (the Hub was down at the stop, or the stop's cancel failed) is
 /// stopped and ended as cancelled, as the stop would have ended it, and as
 /// the instances of that backend are stopped at adoption (C59).
+///
+/// The first Hub's start must be over before the backend is stopped: the
+/// Hub of a test is not a process that ends, and a start still under way
+/// reads the backend's state once more after the backend started the run,
+/// finds it stopped, and ends the run `failed` itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_found_going_on_a_stopped_backend_at_a_start_is_stopped() {
     let hub = Hub::new().await;
@@ -2534,6 +2539,10 @@ async fn a_run_found_going_on_a_stopped_backend_at_a_start_is_stopped() {
     hub.fake.set_run_behaviour(RunBehaviour::Hangs);
     let going = request(&hub, space.id).await;
     until_running(&hub, going.id).await;
+    hub.until("the first Hub's start to be over", || async {
+        hub.backend.looked_at(going.id)
+    })
+    .await;
     hub.store
         .sync_backends(
             &[(common::DEFAULT.to_owned(), "process".to_owned())],
@@ -2564,4 +2573,40 @@ async fn a_run_found_going_on_a_stopped_backend_at_a_start_is_stopped() {
     .await;
     let run = ended(&hub, going.id).await;
     assert_eq!(run.state, RunState::Cancelled, "{run:?}");
+}
+
+/// Whether the backend of a run found going is stopped is read at a
+/// start; when it cannot be read, the start fails with the store's error
+/// instead of taking the run for one on an open backend, where it would
+/// go on with nothing to say so. Read again, the run is taken up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_cannot_read_whether_a_runs_backend_is_stopped_fails() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    hub.until("the first Hub's start to be over", || async {
+        hub.backend.looked_at(going.id)
+    })
+    .await;
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    hub.on_the_database("ALTER TABLE backends RENAME TO backends_away")
+        .await;
+    let error = hub.deployer.resume_runs().await.unwrap_err();
+    assert!(
+        error.message.contains("whether the backend of run")
+            && error.message.contains("cannot be read"),
+        "{}",
+        error.message
+    );
+    hub.on_the_database("ALTER TABLE backends_away RENAME TO backends")
+        .await;
+    let report = hub.deployer.resume_runs().await.unwrap();
+    assert_eq!(report.watched, vec![going.id]);
+    assert!(report.stopped.is_empty());
 }
