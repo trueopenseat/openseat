@@ -3546,3 +3546,34 @@ This replaces the "Not done" item of the section above: both are done.
   `OPENSEAT_TEST_SHIM` runs these tests against another build of the
   shim, such as the static one.
 - The static shim grew by about 32 KB (4 %) on both architectures.
+
+### Stage 4, piece 4.1-B: changed after the review of its fixes
+
+- A change of a backend's state no longer waits for a build. `prepare`
+  and `resolve` hold the backend's gate only to check its state and to
+  register the build, not while they build; the earlier fix held it for
+  the whole build, so `admin backends stop` waited for the longest build,
+  and every start on that backend queued behind the waiting stop (C3 of
+  the review). Now `change_state` writes the state and, when it is
+  `stopped`, cancels the builds under way on that backend on this node
+  (`Backends::cancel_builds`). A cancelled build ends as refused with
+  `backend.stopped`: the deployment fails in its Restore phase and its
+  environment is not recorded as ready; a resolution's files are
+  discarded. A build reads the state again when it ends, for a stop
+  written meanwhile by another node: what it built is removed (unless the
+  environment existed before) and it answers `backend.stopped`. A build
+  on a backend that is only closed goes on (C59). Starts still hold the
+  gate for their short check and start.
+- `Backends::hub_socket_dir` is refused on a stopped backend, as a
+  start is. The Hub does not call it: a unit gets its directory inside
+  its start, from the wrapper of its backend.
+- A run found running at a start of the Hub on a stopped backend is
+  cancelled, as the stop would have cancelled it (the Hub was down at the
+  stop, or the stop's cancel failed), as instances of that backend are
+  stopped at adoption. `ResumeReport::stopped` lists them.
+- `cargo xtask check-kinds` reads a rename or a `type` alias of
+  `BackendKind` across line breaks, refuses an `impl … for BackendKind`
+  outside the kinds' code, and lists `.ran_earlier_stages(` as a method
+  that tells kinds apart. Its one use, in the assignment of piece 4.1-C
+  (C60), is a named exception; the lint's messages give each exception's
+  reason.

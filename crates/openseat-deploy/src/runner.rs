@@ -18,7 +18,7 @@ use crate::util::internal;
 use crate::{Deployer, locked};
 use openseat_dispatch::RunReservation;
 use openseat_exec::RunRef;
-use openseat_exec::set::Budget;
+use openseat_exec::set::{BackendState, Budget};
 use openseat_store::model::{
     EndWrites, EndedRun, Firing, Millis, Output, Run, Space, SpaceKind, StrayUnit, Version,
 };
@@ -117,6 +117,9 @@ pub struct ResumeReport {
     pub abandoned: Vec<RunId>,
     /// Runs that wait, as before.
     pub waiting: usize,
+    /// Runs found going on a stopped backend, which are cancelled now
+    /// (among `watched`, which records how they end).
+    pub stopped: Vec<RunId>,
 }
 
 /// What a sweep of the runs directory did.
@@ -1090,12 +1093,44 @@ impl<S: Store + 'static> Deployer<S> {
                     let reservation = inner.dispatcher.count_run(&backend, memory);
                     self.watch(run.clone(), reservation, false);
                     report.watched.push(run.id);
+                    // A run of a stopped backend is ended as the stop ends
+                    // it (C59), as the instances of that backend are at
+                    // adoption: its cancel may have failed at the stop, or
+                    // the Hub was down then.
+                    if self.on_stopped_backend(&run).await {
+                        match self.cancel_run(run.id, None).await {
+                            Ok(_) => report.stopped.push(run.id),
+                            Err(e) => tracing::warn!(
+                                run = %run.id,
+                                "a run of a stopped backend could not be cancelled: {}",
+                                e.message
+                            ),
+                        }
+                    }
                 }
                 _ => report.waiting += 1,
             }
         }
         inner.jobs.wake.notify_one();
         Ok(report)
+    }
+
+    /// Whether the store records the run's backend, or for a render whose
+    /// version was never stored its space's, as stopped.
+    async fn on_stopped_backend(&self, run: &Run) -> bool {
+        let store = &self.inner.store;
+        let on = match store.run_backend(run.id).await {
+            Ok(Some(on)) => Some(on),
+            Ok(None) => store.space_backend(run.space_id).await.ok().flatten(),
+            Err(_) => None,
+        };
+        match on {
+            Some(name) => matches!(
+                self.inner.backends.state_of(&name).await,
+                Ok(BackendState::Stopped)
+            ),
+            None => false,
+        }
     }
 
     /// One pass of the scheduler: starts waiting runs while the limits

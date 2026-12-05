@@ -999,6 +999,7 @@ pub async fn recover(app: &App) -> Result<(), String> {
             watched = runs.watched.len(),
             abandoned = runs.abandoned.len(),
             waiting = runs.waiting,
+            stopped = runs.stopped.len(),
             "runs of the last Hub were taken up"
         );
     }
