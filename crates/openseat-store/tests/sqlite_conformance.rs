@@ -329,13 +329,15 @@ const UNDO_17: [&str; 12] = [
     "DELETE FROM schema_migrations WHERE number = 17",
 ];
 
-/// Undoes the eighteenth migration: the `podman` kind's table and
-/// columns go, the index before its column.
-const UNDO_18: [&str; 5] = [
+/// Undoes the eighteenth migration: the `podman` kind's tables and
+/// columns go, each index before its column.
+const UNDO_18: [&str; 7] = [
     "DROP TABLE images",
+    "DROP INDEX environments_image_id",
+    "ALTER TABLE environments DROP COLUMN image_id",
+    "DROP INDEX versions_image_id",
     "ALTER TABLE versions DROP COLUMN image_id",
-    "DROP INDEX spaces_container_uid",
-    "ALTER TABLE spaces DROP COLUMN container_uid",
+    "DROP TABLE container_uids",
     "DELETE FROM schema_migrations WHERE number = 18",
 ];
 
@@ -1459,15 +1461,18 @@ async fn the_schema_is_described_and_compared() {
     // The tables of the eighteen migrations and their record. A
     // migration that adds or drops a table changes this number: set it to
     // the new count, and describe the new table below if it holds a flag.
-    // (`images`, of the eighteenth, holds none.)
+    // (`container_uids` and `images`, of the eighteenth, hold none.)
     assert_eq!(
         schema.tables.len(),
-        49,
+        50,
         "the number of tables changed; update it here after a migration: {:?}",
         schema.tables.keys()
     );
     let users = &schema.tables["users"];
     assert_eq!(users.primary_key, ["id"]);
+    // An image row is its backend's (C125(6)); an id is one space's.
+    assert_eq!(schema.tables["images"].primary_key, ["backend", "image_id"]);
+    assert_eq!(schema.tables["container_uids"].primary_key, ["uid"]);
     let name = users.columns.iter().find(|c| c.name == "name").unwrap();
     assert_eq!((&name.kind, name.not_null), (&Kind::Text, true));
     let counts = &schema.tables["mail_counts"];
@@ -1721,7 +1726,6 @@ mod naive {
             secrets_revision: 0,
             node_id: "node-1".to_owned(),
             backend: None,
-            container_uid: None,
         };
         real.insert_space(&space).await.unwrap();
         let options = SqliteConnectOptions::new()

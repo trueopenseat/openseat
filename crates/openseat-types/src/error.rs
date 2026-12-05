@@ -213,6 +213,8 @@ codes! {
     BackendRuntimeUnavailable => "backend.runtime_unavailable", Some(503), Operator;
     BackendRuntimeRefused => "backend.runtime_refused", None, Operator;
     BackendUidsExhausted => "backend.uids_exhausted", Some(409), Operator;
+    // A route of this API that a later piece builds (C125(8)).
+    RequestNotBuilt => "request.not_built", Some(501), Hub;
 }
 
 /// A text that is not one of the known codes.
@@ -301,7 +303,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 136);
+        assert_eq!(seen.len(), 137);
     }
 
     #[test]
@@ -377,6 +379,8 @@ mod tests {
             assert_eq!(code.http_status(), status, "{code}");
             assert_eq!(code.fault(), Fault::Operator, "{code}");
         }
+        assert_eq!(RequestNotBuilt.http_status(), Some(501));
+        assert_eq!(RequestNotBuilt.fault(), Fault::Hub);
     }
 
     #[test]

@@ -443,6 +443,7 @@ fn retention_removes_an_environment_on_its_own_backend_only() {
         size: None,
         last_used_at: 0,
         backend: backend.map(str::to_owned),
+        image_id: None,
     };
     let on_a = unused("a", Some("a"));
     let on_b = unused("b", Some("b"));

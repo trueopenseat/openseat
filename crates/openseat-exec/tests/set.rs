@@ -632,7 +632,12 @@ fn uv_plan() -> EnvironmentPlan {
 }
 
 fn image_use() -> openseat_exec::ImageUse {
+    image_of("a")
+}
+
+fn image_of(backend: &str) -> openseat_exec::ImageUse {
     openseat_exec::ImageUse {
+        backend: backend.into(),
         id: "ab".repeat(32),
         platform: openseat_exec::env::Platform {
             os: "ubuntu".into(),
@@ -1795,4 +1800,155 @@ async fn a_move_reaches_its_target_by_name_while_the_record_names_the_source() {
         !two.a.calls().contains(&Call::SpaceDataEmpty { space }),
         "the probe asks about no real space"
     );
+}
+
+/// An image is its backend's: a plan on it for a space on another backend
+/// is refused before any backend is asked (C125(8)).
+#[tokio::test]
+async fn a_plan_on_an_image_of_another_backend_is_refused() {
+    let two = Two::new();
+    let set = two.set();
+    let (space, _) = two.space_on("a");
+    let plan = |image| {
+        let set = &set;
+        async move {
+            set.plan_on_image(space, &uv_plan(), Path::new("/b"), &[], "bundle", &image)
+                .await
+        }
+    };
+    assert_eq!(
+        refusal(plan(image_of("b")).await),
+        BackendError::Mismatch {
+            recorded: "a".into(),
+            chosen: "b".into()
+        }
+    );
+    // On its own backend the plan reaches the kind, which here has no
+    // images.
+    let own = plan(image_of("a")).await.unwrap_err();
+    assert_ne!(own.code, ErrorCode::BackendMismatch, "{own}");
+    assert_eq!(refusal::<()>(Err(own)), BackendError::Unsupported);
+}
+
+/// The ids in memory answer as the store's do (C125(1), (2), (5)).
+#[tokio::test]
+async fn memory_records_keep_container_uids_as_the_store_does() {
+    let records = MemoryRecords::new();
+    let (one, two, three) = (SpaceId::new(), SpaceId::new(), SpaceId::new());
+    // A space that does not exist: not found, for a read and an allocation.
+    let unknown = records.container_uid(one).await.unwrap_err();
+    assert_eq!(unknown.code, ErrorCode::RequestNotFound);
+    let unknown = records
+        .allocate_container_uid(one, 10, 11)
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code, ErrorCode::RequestNotFound);
+    records.add_space(one);
+    records.set_space(two, "a");
+    records.add_space(three);
+    assert_eq!(records.container_uid(one).await.unwrap(), None);
+    // A range the wrong way round is invalid.
+    let invalid = records
+        .allocate_container_uid(one, 11, 10)
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code, ErrorCode::RequestInvalid);
+    assert_eq!(
+        records.allocate_container_uid(one, 10, 11).await.unwrap(),
+        Some(10)
+    );
+    assert_eq!(
+        records.allocate_container_uid(two, 10, 11).await.unwrap(),
+        Some(11)
+    );
+    assert_eq!(
+        records.allocate_container_uid(three, 10, 11).await.unwrap(),
+        None
+    );
+    // The own id again; outside the range asked for it is refused, naming
+    // the space.
+    assert_eq!(
+        records.allocate_container_uid(one, 10, 11).await.unwrap(),
+        Some(10)
+    );
+    let outside = records
+        .allocate_container_uid(one, 20, 30)
+        .await
+        .unwrap_err();
+    assert_eq!(outside.code, ErrorCode::BackendRuntimeRefused);
+    assert!(outside.message.contains(&one.to_string()), "{outside}");
+    // A space that exists cannot release its id.
+    let in_use = records.release_container_uid(one).await.unwrap_err();
+    assert_eq!(in_use.code, ErrorCode::RequestInvalid);
+    // Deleted, its id is being released: still read, given to nobody.
+    records.delete_space(one);
+    assert_eq!(records.container_uid(one).await.unwrap(), Some(10));
+    assert_eq!(
+        records.allocate_container_uid(three, 10, 11).await.unwrap(),
+        None
+    );
+    let held = records.container_uids().await.unwrap();
+    assert_eq!(
+        held,
+        vec![
+            openseat_exec::set::StoredUid {
+                space: one,
+                uid: 10,
+                releasing: true
+            },
+            openseat_exec::set::StoredUid {
+                space: two,
+                uid: 11,
+                releasing: false
+            },
+        ]
+    );
+    // Released, it is free again, and the deleted space is unknown.
+    records.release_container_uid(one).await.unwrap();
+    records.release_container_uid(one).await.unwrap();
+    assert_eq!(
+        records.container_uid(one).await.unwrap_err().code,
+        ErrorCode::RequestNotFound
+    );
+    assert_eq!(
+        records.allocate_container_uid(three, 10, 11).await.unwrap(),
+        Some(10)
+    );
+}
+
+/// Allocations of one space at once give it one id, and of several
+/// spaces at once distinct ids.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn memory_records_allocated_at_once_agree() {
+    let records = Arc::new(MemoryRecords::new());
+    let space = SpaceId::new();
+    records.add_space(space);
+    let others: Vec<SpaceId> = (0..8).map(|_| SpaceId::new()).collect();
+    for other in &others {
+        records.add_space(*other);
+    }
+    let mut tasks = Vec::new();
+    for _ in 0..16 {
+        let records = records.clone();
+        tasks.push(tokio::spawn(async move {
+            records.allocate_container_uid(space, 100, 199).await
+        }));
+    }
+    for other in others.clone() {
+        let records = records.clone();
+        tasks.push(tokio::spawn(async move {
+            records.allocate_container_uid(other, 100, 199).await
+        }));
+    }
+    let mut given = Vec::new();
+    for task in tasks {
+        given.push(task.await.unwrap().unwrap().unwrap());
+    }
+    let own = records.container_uid(space).await.unwrap().unwrap();
+    assert!(given[..16].iter().all(|uid| *uid == own), "{given:?}");
+    let mut all: Vec<u32> = given[16..].to_vec();
+    all.push(own);
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), others.len() + 1, "{given:?}");
 }

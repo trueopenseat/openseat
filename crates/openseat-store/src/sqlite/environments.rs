@@ -22,6 +22,7 @@ fn environment_from(row: &SqliteRow) -> StoreResult<Environment> {
         size: get(row, "size")?,
         last_used_at: get(row, "last_used_at")?,
         backend: get(row, "backend")?,
+        image_id: get(row, "image_id")?,
     })
 }
 
@@ -45,8 +46,8 @@ impl EnvironmentRepo for SqliteStore {
         let changed = execute(
             sqlx::query(
                 "INSERT INTO environments (id, created_at, updated_at, revision, key, kind,
-                    private_space_id, state, size, last_used_at, backend)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    private_space_id, state, size, last_used_at, backend, image_id)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(environment.id.to_string())
@@ -59,7 +60,8 @@ impl EnvironmentRepo for SqliteStore {
             .bind(environment.state.as_str())
             .bind(environment.size)
             .bind(environment.last_used_at)
-            .bind(&environment.backend),
+            .bind(&environment.backend)
+            .bind(&environment.image_id),
             &self.writer,
         )
         .await?;

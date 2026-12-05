@@ -710,6 +710,30 @@ impl EnvBuilder {
         bundle_dir: &Path,
         space_id: SpaceId,
     ) -> Result<EnvironmentSpec> {
+        self.plan_for(plan, bundle_dir, space_id, None)
+    }
+
+    /// [`EnvBuilder::plan`] for an environment built inside the image
+    /// `image_id` (stage 4.3, C81): the one id is both the key's part
+    /// `platform.image` and the spec's [`EnvironmentSpec::image`], so that
+    /// the two cannot differ (C125(8)).
+    pub fn plan_in_image(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space_id: SpaceId,
+        image_id: &str,
+    ) -> Result<EnvironmentSpec> {
+        self.plan_for(plan, bundle_dir, space_id, Some(image_id))
+    }
+
+    fn plan_for(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space_id: SpaceId,
+        image: Option<&str>,
+    ) -> Result<EnvironmentSpec> {
         let (lockfile_name, wanted, expect_r) = match plan {
             EnvironmentPlan::PythonUv { lockfile, python } => (lockfile, python, false),
             EnvironmentPlan::RRenv { lockfile, r } => (lockfile, r, true),
@@ -812,7 +836,7 @@ impl EnvBuilder {
             repositories: &repositories,
             tool_version: &tool_version,
             private_space_id,
-            image: None,
+            image,
         });
         Ok(EnvironmentSpec {
             steps: Vec::new(),
@@ -825,7 +849,7 @@ impl EnvBuilder {
             build_id: BuildId::new(),
             space_id,
             private_space_id,
-            image: None,
+            image: image.map(str::to_owned),
         })
     }
 
@@ -2798,6 +2822,71 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         script
+    }
+
+    #[test]
+    fn an_environment_in_an_image_has_the_image_in_its_key_and_its_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        let uv = dir.path().join("uv");
+        std::fs::write(&uv, "#!/bin/sh\necho 'uv 0.11.0'\n").unwrap();
+        std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        std::fs::write(
+            bundle.join("uv.lock"),
+            include_str!("../../tests/fixtures/uv/uv.lock"),
+        )
+        .unwrap();
+        let settings = BuildSettings {
+            uv,
+            python: vec![Interpreter {
+                version: "3.13.1".into(),
+                path: "/usr/bin/python3".into(),
+            }],
+            ..BuildSettings::default()
+        };
+        let builder = EnvBuilder::with_platform(
+            Layout::new(dir.path().join("d"), dir.path().join("r")),
+            settings,
+            platform(),
+        );
+        let plan = EnvironmentPlan::PythonUv {
+            lockfile: "uv.lock".into(),
+            python: None,
+        };
+        let space = SpaceId::new();
+        let plain = builder.plan(&plan, &bundle, space).unwrap();
+        assert_eq!(plain.image, None);
+        let id = "ab".repeat(32);
+        let inside = builder.plan_in_image(&plan, &bundle, space, &id).unwrap();
+        assert_eq!(inside.image.as_deref(), Some(id.as_str()));
+        assert_ne!(inside.key, plain.key, "the image is part of the key");
+        let other = builder
+            .plan_in_image(&plan, &bundle, space, &"cd".repeat(32))
+            .unwrap();
+        assert_ne!(other.key, inside.key, "another image, another key");
+        // The key is the one computed with that image's id.
+        let lockfile = hex(&Sha256::digest(
+            include_str!("../../tests/fixtures/uv/uv.lock").as_bytes(),
+        ));
+        let (host, cache) = (platform(), CacheScope::none());
+        let repositories = ["files.pythonhosted.org".to_owned(), "pypi.org".to_owned()];
+        let input = |image| KeyInput {
+            kind: EnvKind::PythonUvLock,
+            procedure_version: PROCEDURE_VERSION,
+            lockfile_sha256: &lockfile,
+            interpreter_version: "3.13.1",
+            interpreter_path: "/usr/bin/python3",
+            platform: &host,
+            backend: "process",
+            cache: &cache,
+            repositories: &repositories,
+            tool_version: "uv 0.11.0",
+            private_space_id: plain.private_space_id,
+            image,
+        };
+        assert_eq!(plain.key, environment_key(&input(None)));
+        assert_eq!(inside.key, environment_key(&input(Some(&id))));
     }
 
     fn resolver(dir: &Path, mode: &str) -> (EnvBuilder, Layout) {

@@ -14,11 +14,13 @@ include!("common/safeguards_hub.rs");
 
 /// Undoes the eighteenth migration (stage 4.3), the index before its
 /// column; then [`UNDO_17`].
-const UNDO_18: [&str; 5] = [
+const UNDO_18: [&str; 7] = [
     "DROP TABLE images",
+    "DROP INDEX environments_image_id",
+    "ALTER TABLE environments DROP COLUMN image_id",
+    "DROP INDEX versions_image_id",
     "ALTER TABLE versions DROP COLUMN image_id",
-    "DROP INDEX spaces_container_uid",
-    "ALTER TABLE spaces DROP COLUMN container_uid",
+    "DROP TABLE container_uids",
     "DELETE FROM schema_migrations WHERE number = 18",
 ];
 

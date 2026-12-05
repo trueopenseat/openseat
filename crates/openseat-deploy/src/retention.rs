@@ -662,6 +662,10 @@ impl<S: Store + 'static> Deployer<S> {
             .backends
             .remove_space_on(backend.as_deref(), space_id)
             .await?;
+        // Nothing of the space is left on its backend: its container-side
+        // id, being released since its rows were deleted, may be given
+        // again (C125(1)). A removal that failed leaves the id held.
+        inner.store.release_container_uid(space_id).await?;
         let bundles: Option<PathBuf> = inner
             .layout
             .bundle(space_id, openseat_types::id::BundleId::new())

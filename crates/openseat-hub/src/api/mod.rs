@@ -257,6 +257,12 @@ impl Caller {
         self.p.user.id
     }
 
+    /// Whether the caller is an administrator whose credential has the
+    /// `admin` scope: what [`Caller::require_admin`] lets through.
+    pub fn is_admin(&self) -> bool {
+        self.require_admin().is_ok()
+    }
+
     /// Only an administrator whose credential has the `admin` scope.
     pub fn require_admin(&self) -> ApiResult<()> {
         if rules::may_administer(&self.p.subject()) && self.p.allows(Needed::Admin, None) {
@@ -646,7 +652,7 @@ async fn not_built(caller: Caller) -> ApiResult<Response> {
     caller.require_admin()?;
     Ok(error_response(
         Error::new(
-            ErrorCode::RequestNotFound,
+            ErrorCode::RequestNotBuilt,
             "This route belongs to a later part of stage 4.3 and is not built in this release \
              yet.",
         )

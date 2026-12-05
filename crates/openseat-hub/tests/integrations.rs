@@ -1031,7 +1031,6 @@ async fn bound_space(
         node_id: f.app.deployer.config().node_id.clone(),
         external: None,
         backend: None,
-        container_uid: None,
     };
     f.app.store.insert_space(&space).await.unwrap();
     // Its active version, stored: the store refuses a space that points at

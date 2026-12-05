@@ -219,7 +219,8 @@ pub struct Space {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_detail: Option<StateDetail>,
     /// The space's container-side id on a `podman` backend (stage 4.3,
-    /// C76). Absent for a space that has none.
+    /// C76). Shown to administrators only (C125(8)); absent for a space
+    /// that has none, and for every other viewer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_uid: Option<u32>,
 }

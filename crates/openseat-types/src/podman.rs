@@ -525,6 +525,557 @@ fn contains(net: IpAddr, prefix: u32, address: IpAddr) -> bool {
     }
 }
 
+/// The paths of the package and of the helper, and the system's own,
+/// that the socket's directory may neither be nor hold nor be inside.
+pub const NOT_FOR_THE_SOCKET: &[&str] = &[
+    "/etc",
+    "/usr",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/var/lib/openseat",
+    "/run/openseat",
+    "/run/openseat-helper",
+    "/run/openseat-pam",
+    "/run/openseat-netns",
+    "/run/userdb",
+    "/run/user",
+    "/run/systemd",
+    DATA_ROOT,
+    RUN_ROOT,
+    RUNTIME_HOME,
+];
+
+/// The first name of the socket's directory (C115(3)): the set-up gives
+/// that directory to the runtime user, and the undo removes it, so it may
+/// only be one of the Hub's own names.
+pub const SOCKET_DIR_PREFIX: &str = "openseat-";
+
+/// The rules of a `podman` entry's settings that the set-up applies, and
+/// the configuration with it when the file is read (C125(3), C123(8)): a
+/// runtime user of its own, a socket in a directory of its own under
+/// `/run`, a version as Podman writes it. The same functions serve the
+/// configuration, the printed set-up and the kind: none of them reads the
+/// host. Says what is wrong.
+pub fn check_settings(
+    socket: &Path,
+    runtime_user: &str,
+    accept_version: Option<&str>,
+) -> Result<(), String> {
+    check_runtime_user(runtime_user)?;
+    check_socket(socket)?;
+    if let Some(version) = accept_version {
+        check_accept_version(version)?;
+    }
+    Ok(())
+}
+
+/// A user name the set-up may create: a lower-case system name, not
+/// root's, not the Hub's and not `nobody` (C70).
+pub fn check_runtime_user(name: &str) -> Result<(), String> {
+    let mut chars = name.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_');
+    let rest_ok = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c));
+    if !first_ok || !rest_ok || name.len() > 32 {
+        return Err(format!(
+            "the runtime user {name:?} is not a plain user name: a lower-case letter or `_`, \
+             then letters, digits, `_` and `-`, at most 32 characters"
+        ));
+    }
+    if name == "root" || name == HUB_USER || name == "nobody" {
+        return Err(format!(
+            "the runtime user may not be `{name}`: it must be a user of its own (C70)"
+        ));
+    }
+    Ok(())
+}
+
+/// The path as text, when it is absolute and made of plain names only:
+/// no `.` or `..`, no empty name, at most 200 bytes.
+pub fn plain_path<'a>(path: &'a Path, what: &str) -> Result<&'a str, String> {
+    let refused = || {
+        format!(
+            "{what} {} is not a plain absolute path: only letters, digits, `.`, `_` and `-` \
+             in each name, no `.` or `..`, no empty name",
+            path.display()
+        )
+    };
+    let text = path.to_str().ok_or_else(refused)?;
+    let Some(rest) = text.strip_prefix('/') else {
+        return Err(refused());
+    };
+    if text.len() > 200
+        || rest.split('/').any(|name| {
+            name.is_empty()
+                || name == "."
+                || name == ".."
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        })
+    {
+        return Err(refused());
+    }
+    Ok(text)
+}
+
+/// The socket's directory: the parent of the socket.
+pub fn socket_dir(socket: &Path) -> &Path {
+    socket.parent().unwrap_or(Path::new("/"))
+}
+
+/// A socket the set-up can give the runtime user: a plain path in a
+/// directory of its own directly under `/run` whose name starts with
+/// [`SOCKET_DIR_PREFIX`], apart from [`NOT_FOR_THE_SOCKET`]. Rootful
+/// Podman's `/run/podman/podman.sock` is refused by the first rule.
+pub fn check_socket(socket: &Path) -> Result<(), String> {
+    let text = plain_path(socket, "the runtime's socket")?;
+    let dir = socket_dir(socket);
+    let parts: Vec<_> = dir.components().collect();
+    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if parts.len() != 3
+        || !dir.starts_with("/run")
+        || !name.starts_with(SOCKET_DIR_PREFIX)
+        || name.len() == SOCKET_DIR_PREFIX.len()
+    {
+        return Err(format!(
+            "the runtime's socket {text} is not in a directory of its own directly under /run \
+             whose name starts with `{SOCKET_DIR_PREFIX}`, such as {DEFAULT_SOCKET}: the set-up \
+             gives that directory to the runtime user, and the undo removes it"
+        ));
+    }
+    for other in NOT_FOR_THE_SOCKET {
+        let other = Path::new(other);
+        if dir.starts_with(other) || other.starts_with(dir) {
+            return Err(format!(
+                "the runtime's socket {text} is in {}, which is or holds {}; give it a \
+                 directory of its own, such as {DEFAULT_SOCKET}",
+                dir.display(),
+                other.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A version as Podman writes it: a digit first, then letters, digits and
+/// `.+~-`, at most 40 characters.
+pub fn check_accept_version(version: &str) -> Result<(), String> {
+    let fine = !version.is_empty()
+        && version.len() <= 40
+        && version.starts_with(|c: char| c.is_ascii_digit())
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".+~-".contains(c));
+    if fine {
+        Ok(())
+    } else {
+        Err(format!(
+            "accept_version {version:?} is not a version as Podman writes it, such as \"5.4.2\""
+        ))
+    }
+}
+
+/// The kind's own directories (C89): its trees, the socket's directory and
+/// the runtime user's home.
+pub fn kind_dirs(socket: &Path) -> [&Path; 4] {
+    [
+        Path::new(DATA_ROOT),
+        Path::new(RUN_ROOT),
+        socket_dir(socket),
+        Path::new(RUNTIME_HOME),
+    ]
+}
+
+/// The rule that keeps the parties apart (C89), as the paths are written:
+/// no directory of the Hub's (its data, its keys, its run directory) is
+/// inside one of the kind's or holds one, and none has `..`. The printed
+/// set-up and the kind also compare the paths as the host resolves them.
+pub fn check_apart_as_written(hub: &[&Path], socket: &Path) -> Result<(), String> {
+    for h in hub {
+        if !h.is_absolute()
+            || h.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "{} is not an absolute path without `..`",
+                h.display()
+            ));
+        }
+        for k in kind_dirs(socket) {
+            if h.starts_with(k) || k.starts_with(h) {
+                return Err(apart_refusal(h, k));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The refusal of two directories inside one another.
+pub fn apart_refusal(hub: &Path, kind: &Path) -> String {
+    format!(
+        "the Hub's directory {} and the podman kind's {} are inside one another; move the \
+         Hub's (server.data_dir, server.keys_dir) elsewhere",
+        hub.display(),
+        kind.display()
+    )
+}
+
+/// Container-side ids no range may hold (C125(2)): those images commonly
+/// give their own system users, and `nobody`'s.
+pub const RESERVED_UIDS_BELOW: u32 = 1000;
+/// `nobody`'s id in most images, which no range may hold (C125(2)).
+pub const NOBODY_UID: u32 = 65534;
+
+/// A range of container-side ids a configuration may give: inside 1000 to
+/// 65535 and without 65534 (C125(2)).
+pub fn check_uid_range(first: u32, last: u32) -> Result<(), String> {
+    if first < RESERVED_UIDS_BELOW || last > 65_535 || first > last {
+        return Err(format!(
+            "[{first}, {last}] must lie within {RESERVED_UIDS_BELOW} to 65535, the first not \
+             greater than the last: images give the ids below {RESERVED_UIDS_BELOW} to their own \
+             system users"
+        ));
+    }
+    if (first..=last).contains(&NOBODY_UID) {
+        return Err(format!(
+            "[{first}, {last}] holds {NOBODY_UID}, `nobody` in most images; end the range \
+             below it"
+        ));
+    }
+    Ok(())
+}
+
+/// A container-side id the store holds for a space, in use or being
+/// released.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredUid {
+    pub space: crate::id::SpaceId,
+    pub uid: u32,
+    /// The space's row is gone and its trees are being removed.
+    pub releasing: bool,
+}
+
+/// The check at the kind's start (C125(2)): every stored id lies inside
+/// `space_uids` and outside `build_uids`, also an id being released, whose
+/// trees may still be on the host. Names each space that is not.
+pub fn check_stored_uids(
+    stored: &[StoredUid],
+    space_uids: (u32, u32),
+    build_uids: (u32, u32),
+) -> Result<(), String> {
+    let wrong: Vec<String> = stored
+        .iter()
+        .filter(|s| {
+            !(space_uids.0..=space_uids.1).contains(&s.uid)
+                || (build_uids.0..=build_uids.1).contains(&s.uid)
+        })
+        .map(|s| {
+            format!(
+                "{} ({}{})",
+                s.space,
+                s.uid,
+                if s.releasing { ", being released" } else { "" }
+            )
+        })
+        .collect();
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the store holds container-side ids outside space_uids [{}, {}] or inside build_uids \
+         [{}, {}] for these spaces: {}. A space keeps its id for as long as anything owned by \
+         it is left; give space_uids back a range that holds them",
+        space_uids.0,
+        space_uids.1,
+        build_uids.0,
+        build_uids.1,
+        wrong.join(", ")
+    ))
+}
+
+/// The most `[[images]]` entries a configuration may have (C125(7)). At
+/// each start the kind resolves every reference and examines each new
+/// image id with one self-test container, one at a time inside the 24
+/// places of the reserve (C116(3)); sixteen keep that walk, and the list of
+/// `admin images`, short.
+pub const MAX_IMAGES: usize = 16;
+
+/// An image's reference as `docs/configuration.md` lists its forms
+/// (C125(3)): a name with a tag (`registry.example/team/python:3.12`), a
+/// name with a digest (`…@sha256:<64 hex>`), or an image id (64 hex, or
+/// `sha256:` and 64 hex). A name is an optional registry (a host name with
+/// a `.` or a port, or `localhost`) and lower-case path components. No
+/// user name or password can be written in one: `@` is only the digest's
+/// and `://` is no part of a name.
+pub fn check_image_reference(reference: &str) -> Result<(), String> {
+    let refused = || {
+        format!(
+            "{:?} is not an image reference of the forms the documentation lists: a name with \
+             a tag, such as \"localhost/openseat/python:2026-11\", a name with a digest \
+             (\"…@sha256:\" and 64 hexadecimal digits), or an image id (64 hexadecimal digits)",
+            reference.escape_default().to_string()
+        )
+    };
+    if reference.is_empty() || reference.len() > 255 {
+        return Err(refused());
+    }
+    let id = reference.strip_prefix("sha256:").unwrap_or(reference);
+    if is_hex64(id) {
+        return Ok(());
+    }
+    let (name, ok) = if let Some((name, digest)) = reference.split_once('@') {
+        let fine = digest.strip_prefix("sha256:").is_some_and(is_hex64);
+        (name, fine)
+    } else {
+        // The tag follows the last `:` after the last `/`; a `:` before it
+        // is a registry's port.
+        let after_slash = reference.rfind('/').map_or(0, |at| at + 1);
+        match reference[after_slash..].rfind(':') {
+            Some(at) => {
+                let at = after_slash + at;
+                (&reference[..at], is_tag(&reference[at + 1..]))
+            }
+            None => (reference, false),
+        }
+    };
+    if ok && is_image_name(name) {
+        Ok(())
+    } else {
+        Err(refused())
+    }
+}
+
+fn is_hex64(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_tag(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(b))
+}
+
+/// A name: an optional registry, then one or more path components of
+/// lower-case letters and digits joined by `.`, `_`, `__` or `-`s.
+fn is_image_name(name: &str) -> bool {
+    let mut parts: Vec<&str> = name.split('/').collect();
+    if parts.len() > 1 {
+        let first = parts[0];
+        if first.contains('.') || first.contains(':') || first == "localhost" {
+            if !is_registry(first) {
+                return false;
+            }
+            parts.remove(0);
+        }
+    }
+    !parts.is_empty() && parts.iter().all(|p| is_path_component(p))
+}
+
+fn is_registry(host: &str) -> bool {
+    let (name, port) = match host.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    let labels_ok = !name.is_empty()
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    let port_ok =
+        port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()));
+    labels_ok && port_ok
+}
+
+fn is_path_component(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_alphanumeric() || bytes[0].is_ascii_uppercase() {
+        return false;
+    }
+    if !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        || bytes[bytes.len() - 1].is_ascii_uppercase()
+    {
+        return false;
+    }
+    let mut previous = b'a';
+    let mut underscores = 0;
+    for &b in bytes {
+        match b {
+            b'a'..=b'z' | b'0'..=b'9' => underscores = 0,
+            b'_' => {
+                underscores += 1;
+                if underscores > 2 || previous == b'.' || previous == b'-' {
+                    return false;
+                }
+            }
+            b'.' => {
+                if !previous.is_ascii_alphanumeric() {
+                    return false;
+                }
+            }
+            b'-' => {
+                if previous == b'.' || previous == b'_' {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        previous = b;
+    }
+    true
+}
+
+#[cfg(test)]
+mod rules_tests {
+    use super::*;
+
+    #[test]
+    fn the_runtime_user_is_a_user_of_its_own() {
+        for fine in ["openseat-runtime", "_podman", "a1-b_c"] {
+            assert_eq!(check_runtime_user(fine), Ok(()), "{fine}");
+        }
+        let long = "a".repeat(33);
+        for refused in ["root", HUB_USER, "nobody", "Bad", "1a", "", long.as_str()] {
+            assert!(check_runtime_user(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_socket_is_in_a_directory_of_its_own_under_run() {
+        assert_eq!(check_socket(Path::new(DEFAULT_SOCKET)), Ok(()));
+        assert_eq!(check_socket(Path::new("/run/openseat-pod/p.sock")), Ok(()));
+        for refused in [
+            // Rootful Podman's socket.
+            "/run/podman/podman.sock",
+            // The Hub's own run directory and the helper's.
+            "/run/openseat/podman.sock",
+            "/run/openseat-helper/podman.sock",
+            "/run/openseat-/podman.sock",
+            "/run/openseat-podman/../podman.sock",
+            "/run/openseat-podman/./podman.sock",
+            "/run/openseat-podman/sub/podman.sock",
+            "/var/lib/openseat-podman/podman.sock",
+            "relative/podman.sock",
+            "/run/openseat-podman/pod man.sock",
+            // The kind's run root.
+            "/run/openseat-ctr/podman.sock",
+        ] {
+            assert!(check_socket(Path::new(refused)).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_hub_s_directories_are_apart_from_the_kind_s() {
+        let socket = Path::new(DEFAULT_SOCKET);
+        let data = Path::new("/var/lib/openseat");
+        assert_eq!(check_apart_as_written(&[data], socket), Ok(()));
+        for hub in [
+            DATA_ROOT,
+            "/var/lib/openseat-podman/hub",
+            "/var/lib",
+            "/run/openseat-podman",
+            RUNTIME_HOME,
+            "/var/lib/openseat/../openseat-podman",
+        ] {
+            assert!(
+                check_apart_as_written(&[data, Path::new(hub)], socket).is_err(),
+                "{hub}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_range_avoids_the_system_ids_and_nobody() {
+        assert_eq!(check_uid_range(1000, 65533), Ok(()));
+        assert_eq!(check_uid_range(65535, 65535), Ok(()));
+        for (first, last) in [
+            (999, 2000),
+            (0, 10),
+            (60000, 65534),
+            (65534, 65535),
+            (2000, 1000),
+        ] {
+            assert!(check_uid_range(first, last).is_err(), "[{first}, {last}]");
+        }
+    }
+
+    #[test]
+    fn stored_ids_outside_the_ranges_name_their_spaces() {
+        let one = crate::id::SpaceId::new();
+        let two = crate::id::SpaceId::new();
+        let stored = |uid: u32, releasing: bool, space| StoredUid {
+            space,
+            uid,
+            releasing,
+        };
+        let fine = [stored(10000, false, one), stored(60000, true, two)];
+        assert_eq!(
+            check_stored_uids(&fine, (10000, 60000), (9000, 9999)),
+            Ok(())
+        );
+        // The operator narrowed space_uids and moved build_uids onto the
+        // first id: both spaces are named, the one being released too.
+        let why = check_stored_uids(&fine, (11000, 59999), (10000, 10999)).unwrap_err();
+        assert!(why.contains(&one.to_string()), "{why}");
+        assert!(
+            why.contains(&format!("{two} (60000, being released)")),
+            "{why}"
+        );
+        // Inside build_uids alone is enough.
+        let why = check_stored_uids(&fine[..1], (9000, 60000), (10000, 10000)).unwrap_err();
+        assert!(why.contains(&one.to_string()), "{why}");
+    }
+
+    #[test]
+    fn an_image_reference_has_the_documented_forms_and_no_credentials() {
+        let hex = "0123456789abcdef".repeat(4);
+        for fine in [
+            "localhost/openseat/python:2026-11".to_owned(),
+            "localhost/openseat-base:1".to_owned(),
+            "registry.example:5000/team/r_base:4.4.1".to_owned(),
+            "docker.io/library/python:3.12-slim".to_owned(),
+            "python:3.12".to_owned(),
+            format!("registry.example/team/python@sha256:{hex}"),
+            hex.clone(),
+            format!("sha256:{hex}"),
+        ] {
+            assert_eq!(check_image_reference(&fine), Ok(()), "{fine}");
+        }
+        for refused in [
+            // No tag, no digest.
+            "localhost/openseat/python".to_owned(),
+            "python".to_owned(),
+            // Credentials, a URL, a short id.
+            "user:secret@registry.example/team/python:1".to_owned(),
+            "https://registry.example/team/python:1".to_owned(),
+            "0123456789ab".to_owned(),
+            // Upper case in a path, an empty tag, a bad digest.
+            "localhost/Team/python:1".to_owned(),
+            "localhost/team/python:".to_owned(),
+            format!("localhost/team/python@sha512:{hex}"),
+            "-python:1".to_owned(),
+            "python:1 2".to_owned(),
+            format!("python:{}", "t".repeat(129)),
+        ] {
+            assert!(check_image_reference(&refused).is_err(), "{refused}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

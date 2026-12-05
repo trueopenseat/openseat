@@ -285,8 +285,109 @@ async fn the_image_list_is_mounted_and_answers_501_until_it_is_built() {
     .await;
     assert!(!answer.unrouted);
     assert_eq!(answer.status, StatusCode::NOT_IMPLEMENTED);
+    // A code of its own, not `request.not_found`: the route exists
+    // (C125(8)).
+    assert_eq!(answer.json()["code"], "request.not_built");
     let anonymous = send(&fixture, "GET", path, None, &[], Body::empty()).await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    // Authorisation comes first: a signed-in user who is not an
+    // administrator is refused, and learns nothing of the route.
+    let made = json(
+        &fixture,
+        "POST",
+        "/api/v1/users",
+        &fixture.admin,
+        serde_json::json!({"name": "carol", "role": "publisher"}),
+    )
+    .await;
+    let otp = made.json()["one_time_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let carol = token_for(&fixture.app, "carol", &otp, false).await;
+    let refused = send(&fixture, "GET", path, Some(&carol), &[], Body::empty()).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(refused.json()["code"], "auth.forbidden");
+    // A rebuild by image is refused, never ignored, until it is built.
+    let by_image = json(
+        &fixture,
+        "POST",
+        openseat_types::api::rebuilds::CREATE.path,
+        &fixture.admin,
+        serde_json::json!({"image": "default"}),
+    )
+    .await;
+    assert_eq!(
+        by_image.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        by_image.json()
+    );
+    assert!(
+        by_image.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("`image`"),
+        "{:?}",
+        by_image.json()
+    );
+}
+
+/// A space's container-side id is an internal identifier: an
+/// administrator sees it, its owner does not (C125(8)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_administrator_sees_a_space_s_container_uid() {
+    use openseat_store::repo::SpaceRepo;
+    let fixture = fixture().await;
+    let made = json(
+        &fixture,
+        "POST",
+        "/api/v1/users",
+        &fixture.admin,
+        serde_json::json!({"name": "carol", "role": "publisher"}),
+    )
+    .await;
+    let otp = made.json()["one_time_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let carol = token_for(&fixture.app, "carol", &otp, false).await;
+    let space = json(
+        &fixture,
+        "POST",
+        "/api/v1/spaces",
+        &carol,
+        serde_json::json!({"name": "carols", "type": "fastapi"}),
+    )
+    .await;
+    assert_eq!(space.status, StatusCode::CREATED, "{:?}", space.json());
+    assert!(space.json().get("container_uid").is_none());
+    let id: openseat_types::id::SpaceId = space.json()["id"].as_str().unwrap().parse().unwrap();
+    fixture
+        .app
+        .store
+        .allocate_container_uid(id, 10_000, 10_000)
+        .await
+        .unwrap();
+    let path = "/api/v1/spaces/carols";
+    let owner = send(&fixture, "GET", path, Some(&carol), &[], Body::empty()).await;
+    assert_eq!(owner.status, StatusCode::OK);
+    assert!(
+        owner.json().get("container_uid").is_none(),
+        "{:?}",
+        owner.json()
+    );
+    let admin = send(
+        &fixture,
+        "GET",
+        path,
+        Some(&fixture.admin),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(admin.status, StatusCode::OK);
+    assert_eq!(admin.json()["container_uid"], 10_000, "{:?}", admin.json());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

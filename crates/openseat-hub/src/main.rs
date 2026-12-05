@@ -111,6 +111,10 @@ enum ContainersCommand {
         /// Only the address rules, for this host's addresses of the moment.
         #[arg(long)]
         network_rules: bool,
+        /// The `podman` entry to set up, by name: needed when the
+        /// configuration has more than one.
+        #[arg(long, value_name = "NAME")]
+        backend: Option<String>,
     },
     /// The command that repairs Podman's state after the runtime user's
     /// manager restarted, for root to run.
@@ -120,6 +124,10 @@ enum ContainersCommand {
         /// Print the command. Required: the Hub does not run it.
         #[arg(long)]
         print: bool,
+        /// The `podman` entry, by name: needed when the configuration has
+        /// more than one.
+        #[arg(long, value_name = "NAME")]
+        backend: Option<String>,
     },
     /// Whether the runtime root is the set-up's bounded tmpfs, as the Hub
     /// will check it (C115(2)). For the research run.
@@ -210,6 +218,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                     print,
                     undo,
                     network_rules,
+                    backend,
                 },
         } => {
             if !print {
@@ -222,15 +231,26 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             } else {
                 containers::Script::Setup
             };
-            print!("{}", containers::print_setup(&config.config, script)?);
+            print!(
+                "{}",
+                containers::print_setup(&config.config, script, backend.as_deref())?
+            );
         }
         Command::Containers {
-            command: ContainersCommand::Recover { config, print },
+            command:
+                ContainersCommand::Recover {
+                    config,
+                    print,
+                    backend,
+                },
         } => {
             if !print {
                 return Err(containers::RECOVER_NOT_RUN.to_owned());
             }
-            print!("{}", containers::print_recover(&config.config)?);
+            print!(
+                "{}",
+                containers::print_recover(&config.config, backend.as_deref())?
+            );
         }
         Command::Containers {
             command: ContainersCommand::CheckRunRoot,

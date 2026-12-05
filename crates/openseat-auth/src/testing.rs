@@ -212,7 +212,6 @@ impl Hub {
             node_id: "node-1".to_owned(),
             external: None,
             backend: None,
-            container_uid: None,
         };
         self.store.insert_space(&space).await.unwrap();
         space

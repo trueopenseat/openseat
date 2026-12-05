@@ -794,6 +794,24 @@ pub const PODMAN_MAX_CONTAINERS: u32 = 936;
 /// `openseat_exec::podman::maint::MAX_LEFT_OVER` (8) at once (C120(2)),
 /// which a test of that crate compares. The other 24 are for maintenance
 /// under way, probes and self-tests at once.
+///
+/// Every container the kind makes counts under one term of the cap
+/// (C125(7)), and the kind keeps to this:
+/// - `limits.host_instances`: each instance's container, also an old and
+///   a new instance of a replacement, which are two instances;
+/// - `limits.concurrent_runs`: each run's container, also a document
+///   rendered at deployment, which is a run;
+/// - `builds.concurrent`: each build's container, also a resolution or a
+///   lock, which takes a build's turn;
+/// - each of these again, doubled: what a failed clean-up leaves until
+///   housekeeping removes it;
+/// - this reserve: maintenance, probes and the self-tests of images. The
+///   checks of images at start run one at a time, so that they take one
+///   of the 24 places at once, whatever the number of `[[images]]`
+///   entries ([`crate::podman::MAX_IMAGES`]).
+///
+/// A container that falls under none of these terms is a change of the
+/// cap.
 pub const PODMAN_OTHER_CONTAINERS: u32 = 32;
 
 /// One `[[images]]` entry (stage 4.3, §4 of the plan): an image a
@@ -1911,6 +1929,11 @@ fn ensure(ok: bool, key: &str, problem: &str) -> Check {
     if ok { Ok(()) } else { Err(fail(key, problem)) }
 }
 
+/// A rule of another module, as a check of `key`.
+fn rule(key: &str, result: Result<(), String>) -> Check {
+    result.map_err(|problem| fail(key, problem))
+}
+
 fn absolute(key: &str, path: &Path) -> Check {
     ensure(
         path.is_absolute(),
@@ -2033,24 +2056,6 @@ fn is_path_segment(text: &str) -> bool {
 
 /// Whether `name` is a plain system user name: lower-case letters, digits,
 /// `-` and `_`, starting with a letter, at most 32 characters.
-fn is_system_user_name(name: &str) -> bool {
-    name.len() <= 32
-        && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-}
-
-/// Whether `version` is a version as Podman writes it: a digit first,
-/// then letters, digits and `.+~-`, at most 40 characters.
-fn is_podman_version(version: &str) -> bool {
-    version.len() <= 40
-        && version.as_bytes().first().is_some_and(u8::is_ascii_digit)
-        && version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".+~-".contains(&b))
-}
-
 /// Whether `name` can name a backend, or an image of one: a label of a
 /// host name in lower case. Lower-case letters, digits and single `-`, at
 /// most 63 bytes, starting with a letter and ending with a letter or a
@@ -3248,6 +3253,15 @@ impl HubConfig {
     /// `[[images]]` (stage 4.3, §4): names, references, interpreters and
     /// tools inside each image.
     fn validate_images(&self) -> Check {
+        let most = crate::podman::MAX_IMAGES;
+        ensure(
+            self.images.len() <= most,
+            "images",
+            &format!(
+                "{} [[images]] entries are given, and at most {most} are allowed: each is resolved at every start and each new image is examined by a container of its own, one at a time",
+                self.images.len()
+            ),
+        )?;
         let mut names: Vec<&str> = Vec::new();
         for image in &self.images {
             let name = image.name.as_str();
@@ -3266,16 +3280,9 @@ impl HubConfig {
             )?;
             names.push(name);
             let key = format!("images[{name}]");
-            let reference = image.reference.as_str();
-            ensure(
-                !reference.is_empty()
-                    && reference.len() <= 255
-                    && !reference.starts_with('-')
-                    && reference
-                        .bytes()
-                        .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\'),
+            rule(
                 &format!("{key}.reference"),
-                "must be an image's name with a tag, such as \"localhost/openseat/python:2026-11\", or its id: at most 255 characters, without spaces or quotes",
+                crate::podman::check_image_reference(&image.reference),
             )?;
             for (field, list) in [("python", &image.python), ("r", &image.r)] {
                 let field = format!("{key}.{field}");
@@ -3355,11 +3362,25 @@ impl HubConfig {
         };
         let settings = entry.podman_settings().unwrap_or_default();
         let key = format!("backends[{}].podman", entry.name);
-        absolute(&format!("{key}.socket"), &settings.socket)?;
-        ensure(
-            is_system_user_name(&settings.runtime_user),
+        // The set-up's own rules, by the same functions (C125(3)).
+        rule(
+            &format!("{key}.socket"),
+            crate::podman::check_socket(&settings.socket),
+        )?;
+        rule(
             &format!("{key}.runtime_user"),
-            "must be a user name of lower-case letters, digits, `-` and `_`, starting with a letter, at most 32 characters, such as \"openseat-runtime\"",
+            crate::podman::check_runtime_user(&settings.runtime_user),
+        )?;
+        rule(
+            "server",
+            crate::podman::check_apart_as_written(
+                &[
+                    self.server.data_dir.as_path(),
+                    self.server.keys_dir.as_path(),
+                    Path::new(crate::paths::DEFAULT_RUN_DIR),
+                ],
+                &settings.socket,
+            ),
         )?;
         ensure(
             settings.api_timeout.as_millis() >= 1000
@@ -3368,10 +3389,9 @@ impl HubConfig {
             "must be from 1s to 10m",
         )?;
         if let Some(version) = &settings.accept_version {
-            ensure(
-                is_podman_version(version),
+            rule(
                 &format!("{key}.accept_version"),
-                "must be a version exactly as `podman version` writes it, such as \"5.4.2\"",
+                crate::podman::check_accept_version(version),
             )?;
         }
         for (field, (first, last), most) in [
@@ -3379,18 +3399,7 @@ impl HubConfig {
             ("build_uids", settings.build_uids, PODMAN_MAX_BUILD_UIDS),
         ] {
             let field = format!("{key}.{field}");
-            ensure(
-                (1..=65_535).contains(&first) && (1..=65_535).contains(&last),
-                &field,
-                &format!(
-                    "[{first}, {last}] must lie within 1 to 65535: the ids of the runtime user's range"
-                ),
-            )?;
-            ensure(
-                first <= last,
-                &field,
-                &format!("[{first}, {last}]: the first id must not be greater than the last"),
-            )?;
+            rule(&field, crate::podman::check_uid_range(first, last))?;
             ensure(
                 last - first < most,
                 &field,
@@ -5910,7 +5919,7 @@ path = "/usr/bin/python3.12"
 
         let config = HubConfig::parse(&podman_with(
             "socket = \"/run/openseat-other/podman.sock\"\nruntime_user = \"ctr\"\n\
-             space_uids = [20000, 20100]\nbuild_uids = [100, 199]\napi_timeout = \"30s\"\n\
+             space_uids = [20000, 20100]\nbuild_uids = [1100, 1199]\napi_timeout = \"30s\"\n\
              accept_version = \"5.4.2\"",
         ))
         .unwrap();
@@ -5920,7 +5929,7 @@ path = "/usr/bin/python3.12"
             .podman_settings()
             .unwrap();
         assert_eq!(settings.space_uids, (20000, 20100));
-        assert_eq!(settings.build_uids, (100, 199));
+        assert_eq!(settings.build_uids, (1100, 1199));
         assert_eq!(settings.api_timeout, Duration::from_secs(30));
         assert_eq!(settings.accept_version.as_deref(), Some("5.4.2"));
     }
@@ -5946,7 +5955,8 @@ path = "/usr/bin/python3.12"
     }
 
     /// The refusals the plan's test of piece 4.3-D names: a second
-    /// `podman` entry, an id range outside 1 to 65,535, overlapping
+    /// `podman` entry, an id range outside 1,000 to 65,535 or holding
+    /// 65,534 (C125(2)), overlapping
     /// ranges, a `podman` entry without an image, and a build cache
     /// strategy other than `none`.
     #[test]
@@ -5959,16 +5969,23 @@ path = "/usr/bin/python3.12"
         );
         for (range, at) in [
             ("space_uids = [0, 100]", "space_uids"),
-            ("space_uids = [65000, 65536]", "space_uids"),
+            ("space_uids = [999, 2000]", "space_uids"),
+            ("space_uids = [65535, 65536]", "space_uids"),
             ("build_uids = [0, 9]", "build_uids"),
             ("build_uids = [65535, 70000]", "build_uids"),
         ] {
             refused(
                 &podman_with(range),
                 &format!("backends[containers].podman.{at}"),
-                "within 1 to 65535",
+                "within 1000 to 65535",
             );
         }
+        // `nobody`'s id in most images (C125(2)).
+        refused(
+            &podman_with("space_uids = [10000, 65534]"),
+            "backends[containers].podman.space_uids",
+            "holds 65534",
+        );
         refused(
             &podman_with("space_uids = [10000, 60000]\nbuild_uids = [59000, 59999]"),
             "backends[containers].podman",
@@ -6010,9 +6027,9 @@ path = "/usr/bin/python3.12"
             "holds 1001 ids, and at most 1000 are allowed",
         );
         refused(
-            &podman_with("space_uids = [100, 50]"),
+            &podman_with("space_uids = [2000, 1500]"),
             "backends[containers].podman.space_uids",
-            "the first id must not be greater than the last",
+            "the first not greater than the last",
         );
         // Two builds run at once by default: two ids.
         refused(
@@ -6067,7 +6084,44 @@ path = "/usr/bin/python3.12"
             (
                 "accept_version = \"v5; rm\"",
                 "accept_version",
-                "podman version",
+                "a version as Podman writes it",
+            ),
+            // What the set-up refuses is refused when the file is read,
+            // by the set-up's own functions (C125(3)).
+            (
+                "runtime_user = \"root\"",
+                "runtime_user",
+                "a user of its own",
+            ),
+            (
+                "runtime_user = \"openseat\"",
+                "runtime_user",
+                "a user of its own",
+            ),
+            (
+                "runtime_user = \"nobody\"",
+                "runtime_user",
+                "a user of its own",
+            ),
+            (
+                "socket = \"/run/podman/podman.sock\"",
+                "socket",
+                "a directory of its own directly under /run",
+            ),
+            (
+                "socket = \"/run/openseat/podman.sock\"",
+                "socket",
+                "a directory of its own directly under /run",
+            ),
+            (
+                "socket = \"/run/openseat-podman/../podman.sock\"",
+                "socket",
+                "no `.` or `..`",
+            ),
+            (
+                "socket = \"/run/openseat-ctr/podman.sock\"",
+                "socket",
+                "is or holds",
             ),
         ] {
             refused(
@@ -6082,6 +6136,18 @@ path = "/usr/bin/python3.12"
                [[backends]]\nname = \"c\"\nkind = \"podman\"\n"
             + &PODMAN[PODMAN.find("[[images]]").unwrap()..];
         refused(&beside, "backends", "must be the only backend");
+        // A name the set-up accepts is accepted here too: one rule.
+        HubConfig::parse(&podman_with("runtime_user = \"_podman\"")).unwrap();
+        // The Hub's data inside the kind's trees, as written.
+        refused(
+            &podman("").replacen(
+                "[server]\n",
+                "[server]\ndata_dir = \"/var/lib/openseat-podman/hub\"\n",
+                1,
+            ),
+            "server",
+            "are inside one another",
+        );
     }
 
     #[test]
@@ -6120,8 +6186,36 @@ path = "/usr/bin/python3.12"
         refused(&twice, "images", "the name `default` is used twice");
         let bad_name = podman("\n[[images]]\nname = \"Big\"\nreference = \"x:1\"\n");
         refused(&bad_name, "images", "lower-case letters");
-        let bad_ref = podman("\n[[images]]\nname = \"two\"\nreference = \"a b\"\n");
-        refused(&bad_ref, "images[two].reference", "without spaces");
+        // The documented forms only, and no credentials (C125(3)).
+        for reference in [
+            "a b",
+            "localhost/openseat/python",
+            "user:secret@registry.example/team/python:1",
+            "https://registry.example/python:1",
+        ] {
+            let bad_ref = podman(&format!(
+                "\n[[images]]\nname = \"two\"\nreference = \"{reference}\"\n"
+            ));
+            refused(
+                &bad_ref,
+                "images[two].reference",
+                "forms the documentation lists",
+            );
+        }
+        // At most sixteen entries (C125(7)).
+        let many = |n: usize| {
+            podman(
+                &(1..n)
+                    .map(|i| format!("\n[[images]]\nname = \"i{i}\"\nreference = \"x:{i}\"\n"))
+                    .collect::<String>(),
+            )
+        };
+        HubConfig::parse(&many(crate::podman::MAX_IMAGES)).unwrap();
+        refused(
+            &many(crate::podman::MAX_IMAGES + 1),
+            "images",
+            "at most 16 are allowed",
+        );
         let bad_version = podman(
             "\n[[images]]\nname = \"two\"\nreference = \"x:1\"\n[[images.python]]\nversion = \"3.x\"\npath = \"/p\"\n",
         );

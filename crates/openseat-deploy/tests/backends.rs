@@ -71,6 +71,42 @@ async fn a_failed_first_deployment_leaves_the_space_on_the_backend_that_prepared
     );
 }
 
+/// A deleted space's container-side id is held while its data is removed
+/// from its backend, and released once that removal succeeded (C125(1)):
+/// a space made afterwards gets it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_space_s_container_uid_is_released_once_its_data_is_removed() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    hub.store
+        .record_space_backend(space.id, DEFAULT)
+        .await
+        .unwrap();
+    assert_eq!(
+        hub.store
+            .allocate_container_uid(space.id, 10_000, 10_001)
+            .await
+            .unwrap(),
+        Some(10_000)
+    );
+    hub.deployer.delete_space(space.id, None).await.unwrap();
+    assert!(
+        hub.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::RemoveSpace { space: s } if *s == space.id))
+    );
+    assert_eq!(hub.store.container_uids().await.unwrap(), Vec::new());
+    let next = hub.space("orders").await;
+    assert_eq!(
+        hub.store
+            .allocate_container_uid(next.id, 10_000, 10_001)
+            .await
+            .unwrap(),
+        Some(10_000)
+    );
+}
+
 /// A deployment records the backend on the version it stores, and the
 /// version's instances start there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

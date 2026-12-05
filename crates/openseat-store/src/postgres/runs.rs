@@ -598,7 +598,6 @@ impl PgStore {
                 space: Space {
                     revision: space.revision + 1,
                     backend: kept.backend,
-                    container_uid: kept.container_uid,
                     ..space.clone()
                 },
                 refresh,

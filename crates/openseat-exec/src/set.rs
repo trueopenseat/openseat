@@ -52,6 +52,8 @@ const FORGOTTEN: usize = 4096;
 
 /// A backend's state as the store records it: the API's own type.
 pub use openseat_types::api::backends::BackendState;
+/// A container-side id as the records hold it.
+pub use openseat_types::podman::StoredUid;
 
 /// What the store records about backends. Implemented over the store by
 /// the deployer; [`MemoryRecords`] keeps it in memory for tests.
@@ -72,8 +74,11 @@ pub trait Records: Send + Sync + 'static {
     /// A backend's state. `None`: not recorded, which is taken as open.
     fn state<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<BackendState>>>;
 
-    /// The space's container-side id (stage 4.3, C76), if it has one.
-    /// Unsupported unless the records keep ids.
+    /// The space's container-side id (stage 4.3, C76, C125(1)), if it has
+    /// one: while the space exists, and after its deletion while the id is
+    /// being released. A request-not-found error when the space does not
+    /// exist and holds no id being released. Unsupported unless the
+    /// records keep ids.
     fn container_uid(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<u32>>> {
         let _ = space;
         Box::pin(async {
@@ -84,10 +89,13 @@ pub trait Records: Send + Sync + 'static {
     }
 
     /// The space's container-side id: its own if it has one, else the
-    /// lowest from `first` to `last` that no space holds, recorded for it
-    /// in one step, so that two spaces at once get two ids. `None` when
-    /// every id of the range is held. Unsupported unless the records keep
-    /// ids.
+    /// lowest from `first` to `last` that is neither in use nor being
+    /// released, recorded for it in one step, so that two spaces at once
+    /// get two ids. `None` when every id of the range is held. Errors as
+    /// the store's: request-not-found for a space that does not exist,
+    /// request-invalid when `first` is greater than `last`, and a refusal
+    /// naming the space when its own id lies outside the range (C125(2)).
+    /// Unsupported unless the records keep ids.
     fn allocate_container_uid(
         &self,
         space: SpaceId,
@@ -95,6 +103,29 @@ pub trait Records: Send + Sync + 'static {
         last: u32,
     ) -> BoxFuture<'_, Result<Option<u32>>> {
         let _ = (space, first, last);
+        Box::pin(async {
+            Err(crate::error::unsupported_here(
+                "these records keep no container-side ids",
+            ))
+        })
+    }
+
+    /// Releases the id of a deleted space once everything it owned is
+    /// removed from the host (C125(1)); succeeds when it holds none.
+    /// Request-invalid while the space exists. Unsupported unless the
+    /// records keep ids.
+    fn release_container_uid(&self, space: SpaceId) -> BoxFuture<'_, Result<()>> {
+        let _ = space;
+        Box::pin(async {
+            Err(crate::error::unsupported_here(
+                "these records keep no container-side ids",
+            ))
+        })
+    }
+
+    /// Every id held, in use or being released, by id: for the kind's
+    /// check at start (C125(2)). Unsupported unless the records keep ids.
+    fn container_uids(&self) -> BoxFuture<'_, Result<Vec<StoredUid>>> {
         Box::pin(async {
             Err(crate::error::unsupported_here(
                 "these records keep no container-side ids",
@@ -1113,7 +1144,9 @@ impl Backends {
     }
 
     /// Plans an environment inside an image on the space's backend (stage
-    /// 4.3). Only a kind with images plans one.
+    /// 4.3). Only a kind with images plans one. The image must be that
+    /// backend's (C125(8)): one of another backend is refused as a
+    /// mismatch, and no backend is asked.
     pub async fn plan_on_image(
         &self,
         space: SpaceId,
@@ -1123,8 +1156,15 @@ impl Backends {
         bundle: &str,
         image: &ImageUse,
     ) -> Result<EnvironmentSpec> {
-        self.of_space(space)
-            .await?
+        let named = self.of_space(space).await?;
+        if image.backend != named.name {
+            return Err(BackendError::Mismatch {
+                recorded: named.name.clone(),
+                chosen: image.backend.clone(),
+            }
+            .into());
+        }
+        named
             .backend
             .plan_on_image(plan, bundle_dir, space, steps, bundle, image)
     }
@@ -1313,7 +1353,10 @@ fn started_then_refused(refusal: &Error, stop: &Error) -> Error {
 }
 
 /// [`Records`] in memory, for tests. A run's backend is its version's, as
-/// in the store.
+/// in the store. Container-side ids answer as the store's do: a space
+/// exists once [`MemoryRecords::add_space`] or
+/// [`MemoryRecords::set_space`] named it, and until
+/// [`MemoryRecords::delete_space`], which moves its id to being released.
 #[derive(Debug, Default)]
 pub struct MemoryRecords {
     inner: Mutex<MemoryInner>,
@@ -1326,7 +1369,10 @@ struct MemoryInner {
     runs: HashMap<RunId, VersionId>,
     environments: HashMap<String, String>,
     states: HashMap<String, BackendState>,
-    container_uids: HashMap<SpaceId, u32>,
+    /// Spaces that exist, with or without a backend.
+    existing: std::collections::HashSet<SpaceId>,
+    /// Each space's id and whether it is being released.
+    container_uids: HashMap<SpaceId, (u32, bool)>,
 }
 
 impl MemoryRecords {
@@ -1340,7 +1386,34 @@ impl MemoryRecords {
 
     /// Records a space's backend, replacing what was there, as a move does.
     pub fn set_space(&self, space: SpaceId, name: &str) {
-        self.lock().spaces.insert(space, name.to_owned());
+        let mut inner = self.lock();
+        inner.existing.insert(space);
+        inner.spaces.insert(space, name.to_owned());
+    }
+
+    /// Records that a space exists, with no backend yet.
+    pub fn add_space(&self, space: SpaceId) {
+        self.lock().existing.insert(space);
+    }
+
+    /// Records an id as the store holds it: for a space that exists, or
+    /// being released for one whose row is gone (`check` copies the
+    /// store's ids this way, C125(5)).
+    pub fn set_container_uid(&self, stored: &StoredUid) {
+        self.lock()
+            .container_uids
+            .insert(stored.space, (stored.uid, stored.releasing));
+    }
+
+    /// Deletes a space as the store does: its backend goes, and its id,
+    /// if any, is being released until [`Records::release_container_uid`].
+    pub fn delete_space(&self, space: SpaceId) {
+        let mut inner = self.lock();
+        inner.existing.remove(&space);
+        inner.spaces.remove(&space);
+        if let Some((_, releasing)) = inner.container_uids.get_mut(&space) {
+            *releasing = true;
+        }
     }
 
     pub fn set_version(&self, version: VersionId, name: &str) {
@@ -1405,8 +1478,13 @@ impl Records for MemoryRecords {
     }
 
     fn container_uid(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<u32>>> {
-        let found = self.lock().container_uids.get(&space).copied();
-        Box::pin(async move { Ok(found) })
+        let inner = self.lock();
+        let found = match inner.container_uids.get(&space) {
+            Some((uid, _)) => Ok(Some(*uid)),
+            None if inner.existing.contains(&space) => Ok(None),
+            None => Err(no_such_space(space)),
+        };
+        Box::pin(async move { found })
     }
 
     fn allocate_container_uid(
@@ -1415,19 +1493,83 @@ impl Records for MemoryRecords {
         first: u32,
         last: u32,
     ) -> BoxFuture<'_, Result<Option<u32>>> {
-        let mut inner = self.lock();
-        let given = match inner.container_uids.get(&space) {
-            Some(own) => Some(*own),
-            None => {
-                let held: std::collections::HashSet<u32> =
-                    inner.container_uids.values().copied().collect();
-                let free = (first..=last).find(|uid| !held.contains(uid));
-                if let Some(uid) = free {
-                    inner.container_uids.insert(space, uid);
-                }
-                free
-            }
-        };
-        Box::pin(async move { Ok(given) })
+        let given = self.allocate(space, first, last);
+        Box::pin(async move { given })
     }
+
+    fn release_container_uid(&self, space: SpaceId) -> BoxFuture<'_, Result<()>> {
+        let mut inner = self.lock();
+        let released = if inner.existing.contains(&space) {
+            Err(Error::new(
+                ErrorCode::RequestInvalid,
+                "the space exists: its container-side id is in use",
+            ))
+        } else {
+            if matches!(inner.container_uids.get(&space), Some((_, true))) {
+                inner.container_uids.remove(&space);
+            }
+            Ok(())
+        };
+        Box::pin(async move { released })
+    }
+
+    fn container_uids(&self) -> BoxFuture<'_, Result<Vec<StoredUid>>> {
+        let mut held: Vec<StoredUid> = self
+            .lock()
+            .container_uids
+            .iter()
+            .map(|(space, (uid, releasing))| StoredUid {
+                space: *space,
+                uid: *uid,
+                releasing: *releasing,
+            })
+            .collect();
+        held.sort_by_key(|stored| stored.uid);
+        Box::pin(async move { Ok(held) })
+    }
+}
+
+impl MemoryRecords {
+    fn allocate(&self, space: SpaceId, first: u32, last: u32) -> Result<Option<u32>> {
+        if first > last {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                "the first id of the range is greater than its last",
+            ));
+        }
+        let mut inner = self.lock();
+        if !inner.existing.contains(&space) {
+            return Err(no_such_space(space));
+        }
+        if let Some((uid, _)) = inner.container_uids.get(&space) {
+            let uid = *uid;
+            return if (first..=last).contains(&uid) {
+                Ok(Some(uid))
+            } else {
+                Err(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    format!(
+                        "the space {space} holds the container-side id {uid}, outside the range \
+                         [{first}, {last}] asked for: a space keeps its id while anything owned \
+                         by it is left"
+                    ),
+                ))
+            };
+        }
+        let held: std::collections::HashSet<u32> =
+            inner.container_uids.values().map(|(uid, _)| *uid).collect();
+        let free = (first..=last).find(|uid| !held.contains(uid));
+        if let Some(uid) = free {
+            inner.container_uids.insert(space, (uid, false));
+        }
+        Ok(free)
+    }
+}
+
+/// The store's answer for a space it does not have.
+fn no_such_space(space: SpaceId) -> Error {
+    Error::new(
+        ErrorCode::RequestNotFound,
+        format!("no space {space} is recorded"),
+    )
 }

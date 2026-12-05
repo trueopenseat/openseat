@@ -496,9 +496,15 @@ cases! {
     races_backends_recorded_at_once => conformance::races::backends_recorded_at_once,
     images_container_uids_are_the_lowest_free =>
         conformance::images::container_uids_are_the_lowest_free,
+    images_a_deleted_space_s_id_is_held_until_it_is_released =>
+        conformance::images::a_deleted_space_s_id_is_held_until_it_is_released,
     images_container_uids_allocated_at_once_are_distinct =>
         conformance::images::container_uids_allocated_at_once_are_distinct,
+    images_one_space_allocated_at_once_gets_one_id =>
+        conformance::images::one_space_allocated_at_once_gets_one_id,
     images_images_are_recorded_and_counted => conformance::images::images_are_recorded_and_counted,
+    images_images_gone_and_unused_are_forgotten =>
+        conformance::images::images_gone_and_unused_are_forgotten,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -583,11 +589,75 @@ fn translated(sqlite: &str) -> String {
 fn migration_18_is_sqlite_s_translated() {
     let sqlite = statements(include_str!("../migrations/sqlite/0018_podman.sql"));
     let postgres = statements(include_str!("../migrations/postgres/0018_podman.sql"));
-    assert_eq!(sqlite.len(), 4, "{sqlite:#?}");
+    assert_eq!(sqlite.len(), 6, "{sqlite:#?}");
     assert!(sqlite.last().unwrap().ends_with(") STRICT"));
     let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
     assert_eq!(postgres, want);
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
+}
+
+/// Undoes migration 18 on Postgres, as `UNDO_18` of the SQLite tests
+/// does there: what the baseline at 17 had is left.
+const UNDO_18: &str = "DROP TABLE images;
+    DROP INDEX environments_image_id;
+    ALTER TABLE environments DROP COLUMN image_id;
+    DROP INDEX versions_image_id;
+    ALTER TABLE versions DROP COLUMN image_id;
+    DROP TABLE container_uids;
+    DELETE FROM schema_migrations WHERE number = 18";
+
+/// A database at 17 with rows in it takes migration 18 (review L9): its
+/// rows are kept, the new columns are empty, and ids are given from the
+/// new table.
+#[tokio::test]
+async fn a_populated_database_at_17_takes_migration_18() {
+    use openseat_store::repo::SpaceRepo;
+    let Some(case) = case().await else { return };
+    let owner = user("owner");
+    let space = conformance::space("kept", &owner);
+    {
+        let store = case.open().await;
+        store.insert_user(&owner).await.unwrap();
+        store.insert_space(&space).await.unwrap();
+        store
+            .insert_environment(&environment(&"e".repeat(64)))
+            .await
+            .unwrap();
+        store.close().await;
+    }
+    let mut conn = case.admin().await;
+    sqlx::raw_sql(UNDO_18).execute(&mut conn).await.unwrap();
+    let at: i64 = sqlx::query_scalar("SELECT max(number) FROM schema_migrations")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(at, 17);
+    let store = case.open().await;
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT number FROM schema_migrations ORDER BY number")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(applied, [17, 18]);
+    assert_eq!(
+        store.space(space.id).await.unwrap().unwrap().name,
+        space.name
+    );
+    let kept = store
+        .environment_by_key(&"e".repeat(64))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.image_id, None);
+    assert_eq!(store.container_uid(space.id).await.unwrap(), None);
+    assert_eq!(
+        store
+            .allocate_container_uid(space.id, 10_000, 10_001)
+            .await
+            .unwrap(),
+        Some(10_000)
+    );
+    assert_eq!(store.container_uids().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1207,7 +1277,9 @@ const WRITE_METHODS: &[&str] = &[
     "finish_rebuild",
     "end_rebuild",
     "allocate_container_uid",
+    "release_container_uid",
     "record_image",
+    "forget_images",
 ];
 
 const POLICY: AttemptPolicy = AttemptPolicy {
@@ -2433,6 +2505,7 @@ fn environment(key: &str) -> Environment {
         size: None,
         last_used_at: NOW,
         backend: None,
+        image_id: None,
     }
 }
 

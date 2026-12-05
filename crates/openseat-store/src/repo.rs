@@ -25,7 +25,7 @@ use crate::model::{
 use crate::model::{Activated, GoneVariant, PurgedVariant};
 use crate::model::{
     AtStart, BackendRow, BackendsAtStart, ImageRow, KindClash, ProtectionCheck, RebuildRow,
-    RebuildSpaceRow,
+    RebuildSpaceRow, StoredUid,
 };
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
@@ -76,6 +76,10 @@ pub enum StoreError {
     /// Another program holds the database: the `hub` lease of a Postgres
     /// database has another holder (stage 5, C44).
     HeldElsewhere(String),
+    /// A space's container-side id lies outside the range asked for
+    /// (C125(2)): the operator changed `space_uids` under a held id. The
+    /// text names the space and the id.
+    UidOutsideRange(String),
 }
 
 impl fmt::Display for StoreError {
@@ -96,6 +100,7 @@ impl fmt::Display for StoreError {
             StoreError::Unavailable(why) => write!(f, "the database is unavailable: {why}"),
             StoreError::Unsupported(why) => write!(f, "the database cannot be used: {why}"),
             StoreError::HeldElsewhere(why) => write!(f, "the database is in use: {why}"),
+            StoreError::UidOutsideRange(why) => f.write_str(why),
         }
     }
 }
@@ -115,12 +120,32 @@ impl From<StoreError> for Error {
             StoreError::Unavailable(_) => ErrorCode::StorageDatabaseUnavailable,
             StoreError::Unsupported(_) => ErrorCode::StorageDatabaseUnsupported,
             StoreError::HeldElsewhere(_) => ErrorCode::StorageDatabaseInUse,
+            StoreError::UidOutsideRange(_) => ErrorCode::BackendRuntimeRefused,
         };
         Error::new(code, e.to_string())
     }
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
+
+/// A space's own container-side id, when it lies in the range asked for;
+/// otherwise the refusal that names the space (C125(2)). Both stores
+/// answer an allocation with it.
+pub(crate) fn own_uid_in_range(
+    space: SpaceId,
+    uid: u32,
+    first: u32,
+    last: u32,
+) -> StoreResult<u32> {
+    if (first..=last).contains(&uid) {
+        Ok(uid)
+    } else {
+        Err(StoreError::UidOutsideRange(format!(
+            "the space {space} holds the container-side id {uid}, outside the range [{first}, \
+             {last}] asked for: a space keeps its id while anything owned by it is left"
+        )))
+    }
+}
 
 /// Accounts.
 pub trait UserRepo: Send + Sync {
@@ -542,26 +567,41 @@ pub trait SpaceRepo: Send + Sync {
         revision: i64,
     ) -> impl Future<Output = StoreResult<()>> + Send;
     /// The space's container-side id on a `podman` backend (stage 4.3,
-    /// C76), if it has one. [`StoreError::NotFound`] when the space does
-    /// not exist.
+    /// C76, C125(1)), if it has one: while the space exists, and after its
+    /// row is deleted for as long as the id is being released, so that the
+    /// removal of its trees can check what the id owns (C122(7)).
+    /// [`StoreError::NotFound`] when the space does not exist and holds no
+    /// id being released.
     fn container_uid(
         &self,
         space: SpaceId,
     ) -> impl Future<Output = StoreResult<Option<u32>>> + Send;
     /// Gives the space a container-side id from `first` to `last`, both
-    /// included, and returns it: the space's own when it has one already,
-    /// whatever the range; otherwise the lowest id of the range that no
-    /// space holds. `None`, and nothing written, when every id of the
-    /// range is held. Two allocations at once for two spaces give two
-    /// ids; an id is free again once its space is deleted.
-    /// [`StoreError::NotFound`] when the space does not exist, and
-    /// [`StoreError::Invalid`] when `first` is greater than `last`.
+    /// included, and returns it: the space's own when it has one already
+    /// and it lies in the range; otherwise the lowest id of the range that
+    /// is neither in use nor being released. `None`, and nothing written,
+    /// when every id of the range is held. Two allocations at once for two
+    /// spaces give two ids, and two for one space give the same id.
+    /// [`StoreError::NotFound`] when the space does not exist;
+    /// [`StoreError::Invalid`] when `first` is greater than `last`, or
+    /// when the space's own id lies outside the range (C125(2)): the
+    /// message names the space and its id, which is never given again
+    /// under another range.
     fn allocate_container_uid(
         &self,
         space: SpaceId,
         first: u32,
         last: u32,
     ) -> impl Future<Output = StoreResult<Option<u32>>> + Send;
+    /// Releases the id of a deleted space once everything it owned is
+    /// removed from the host (C125(1)): the id may then be given again.
+    /// Succeeds when the space holds no id. [`StoreError::Invalid`], and
+    /// nothing changed, while the space still exists: its id is in use.
+    fn release_container_uid(&self, space: SpaceId)
+    -> impl Future<Output = StoreResult<()>> + Send;
+    /// Every container-side id held, in use or being released, by id: for
+    /// the kind's check at start (C125(2)) and for `check`.
+    fn container_uids(&self) -> impl Future<Output = StoreResult<Vec<StoredUid>>> + Send;
 }
 
 /// The addresses of spaces. A space gets its generated address, which is its
@@ -1865,20 +1905,37 @@ pub trait RebuildRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Option<RebuildRow>>> + Send;
 }
 
-/// What the Hub found in images (stage 4.3, C81): one row per image id.
+/// What the Hub found in images (stage 4.3, C81): one row per backend and
+/// image id (C125(6)).
 pub trait ImageRepo: Send + Sync {
-    /// Records an image id. The first record of an id is kept as it is
-    /// but for `checked_at`, `state` and `reason`, which a later record
-    /// replaces: the name, the platform, the interpreters and the tools
-    /// stay as they were when the id was first seen.
+    /// Records an image id found on `image.backend`. The first record of
+    /// an id on a backend is kept as it is but for `checked_at`, `state`
+    /// and `reason`, which a later record replaces: the name, the
+    /// platform, the interpreters and the tools stay as they were when the
+    /// id was first seen there.
     fn record_image(&self, image: &ImageRow) -> impl Future<Output = StoreResult<()>> + Send;
     /// The images found on a backend, in the order they were first seen.
     fn images(&self, backend: &str) -> impl Future<Output = StoreResult<Vec<ImageRow>>> + Send;
-    /// One image id's row.
-    fn image(&self, image_id: &str) -> impl Future<Output = StoreResult<Option<ImageRow>>> + Send;
+    /// One image id's row on a backend.
+    fn image(
+        &self,
+        backend: &str,
+        image_id: &str,
+    ) -> impl Future<Output = StoreResult<Option<ImageRow>>> + Send;
     /// How many versions are on the image id, and how many spaces those
     /// versions belong to.
     fn image_use(&self, image_id: &str) -> impl Future<Output = StoreResult<(u64, u64)>> + Send;
+    /// Removes the rows of `backend` whose image is gone from the host
+    /// (its id is not in `on_host`) and that no version and no
+    /// environment refers to, in one step; answers how many went
+    /// (C125(6)). The kind calls it after it listed the host's images
+    /// (piece 4.3-I); with `on_host` empty, for an entry that left the
+    /// configuration, every row nothing refers to goes with it.
+    fn forget_images(
+        &self,
+        backend: &str,
+        on_host: &[String],
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
 }
 
 /// Everything a database implementation provides.

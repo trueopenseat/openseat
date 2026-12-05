@@ -5,7 +5,7 @@
 //! call; nothing is kept here.
 
 use openseat_exec::BoxFuture;
-use openseat_exec::set::{BackendState, Records};
+use openseat_exec::set::{BackendState, Records, StoredUid};
 use openseat_store::repo::{BackendRepo, DeploymentRepo, RunRepo, SpaceRepo};
 use openseat_types::error::Result;
 use openseat_types::id::{RunId, SpaceId, VersionId};
@@ -70,7 +70,8 @@ impl<S: BackendRepo + DeploymentRepo + RunRepo + SpaceRepo + 'static> Records fo
         Box::pin(async move { Ok(self.store.backend_state(name).await?) })
     }
 
-    /// The space's container-side id, from its row (stage 4.3, C76).
+    /// The space's container-side id, from the store (stage 4.3, C76,
+    /// C125(1)): also a deleted space's while it is being released.
     fn container_uid(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<u32>>> {
         Box::pin(async move { Ok(self.store.container_uid(space).await?) })
     }
@@ -91,6 +92,16 @@ impl<S: BackendRepo + DeploymentRepo + RunRepo + SpaceRepo + 'static> Records fo
                 .await?)
         })
     }
+
+    /// The store's release (`release_container_uid`, C125(1)).
+    fn release_container_uid(&self, space: SpaceId) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move { Ok(self.store.release_container_uid(space).await?) })
+    }
+
+    /// Every id the store holds, in use or being released.
+    fn container_uids(&self) -> BoxFuture<'_, Result<Vec<StoredUid>>> {
+        Box::pin(async move { Ok(self.store.container_uids().await?) })
+    }
 }
 
 #[cfg(test)]
@@ -99,6 +110,7 @@ mod tests {
     use openseat_store::conformance::{space, user};
     use openseat_store::repo::UserRepo;
     use openseat_store::sqlite::SqliteStore;
+    use openseat_types::error::ErrorCode;
 
     #[tokio::test]
     async fn container_uids_are_the_store_s() {
@@ -127,5 +139,43 @@ mod tests {
         assert_eq!(store.container_uid(one.id).await.unwrap(), Some(7));
         // A space the store does not have is the store's `not found`.
         assert!(records.container_uid(SpaceId::new()).await.is_err());
+        // Deleted, its id is being released: read, listed, given to
+        // nobody; released through the records, it is free again.
+        let three = space("three", &owner);
+        store.insert_space(&three).await.unwrap();
+        let invalid = records.release_container_uid(one.id).await.unwrap_err();
+        assert_eq!(invalid.code, ErrorCode::RequestInvalid);
+        store.delete_space(one.id, one.revision).await.unwrap();
+        assert_eq!(records.container_uid(one.id).await.unwrap(), Some(7));
+        assert_eq!(
+            records.container_uids().await.unwrap(),
+            vec![
+                StoredUid {
+                    space: one.id,
+                    uid: 7,
+                    releasing: true
+                },
+                StoredUid {
+                    space: two.id,
+                    uid: 8,
+                    releasing: false
+                },
+            ]
+        );
+        assert_eq!(
+            records
+                .allocate_container_uid(three.id, 7, 8)
+                .await
+                .unwrap(),
+            None
+        );
+        records.release_container_uid(one.id).await.unwrap();
+        assert_eq!(
+            records
+                .allocate_container_uid(three.id, 7, 8)
+                .await
+                .unwrap(),
+            Some(7)
+        );
     }
 }
