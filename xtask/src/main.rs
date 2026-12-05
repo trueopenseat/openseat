@@ -112,6 +112,7 @@ const RESTRICTED: &[(&str, &[&str])] = &[
 /// turn them on; a normal or build dependency may not.
 const TEST_ONLY_FEATURES: &[(&str, &str)] = &[
     ("openseat-auth", "testing"),
+    ("openseat-store", "race-hooks"),
     // The `test` kind of backend: a release build does not know it.
     ("openseat-exec", "test-kind"),
     ("openseat-types", "test-kind"),

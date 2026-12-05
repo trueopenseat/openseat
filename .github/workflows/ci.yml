@@ -247,6 +247,91 @@ jobs:
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" target "$HOME/.cargo" || true
 
+  # The Postgres store (stage 5, piece 5.1-B1) on the oldest supported
+  # PostgreSQL and the newest: the official images of 15 and 19, pinned by
+  # digest. The server's certificate and a throwaway password are made in
+  # the job and never leave the runner; the tests connect with verify-full.
+  # OPENSEAT_REQUIRE_POSTGRES makes the tests fail, not skip, when the
+  # server is missing; elsewhere, without OPENSEAT_TEST_POSTGRES, they skip
+  # and say so.
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: "15"
+            image: postgres:15-alpine@sha256:71280c83ff4f237f613c69f706729310e1ab65f70f6c06824bc53ba6b7480875
+          - version: "19"
+            image: postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+    env:
+      OPENSEAT_REQUIRE_POSTGRES: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: postgres
+      # A CA and a certificate for `localhost` alone, so that the test of
+      # another name (127.0.0.1) is refused. The key belongs to the image's
+      # postgres user (uid 70), as the server requires.
+      - name: Make the certificate and the password
+        run: |
+          dir="$RUNNER_TEMP/pg"
+          mkdir -p "$dir/tls"
+          cd "$dir/tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=openseat test CA" \
+            -keyout ca.key -out ca.crt
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout server.key -out server.csr
+          printf 'subjectAltName=DNS:localhost\n' > san.ext
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 \
+            -extfile san.ext -out server.crt
+          rm ca.key server.csr
+          sudo chown 70:70 server.key server.crt
+          sudo chmod 600 server.key
+          openssl rand -hex 24 > "$dir/password"
+          chmod 644 "$dir/password"
+          {
+            echo "host = localhost"
+            echo "port = 5432"
+            echo "admin_user = postgres"
+            echo "admin_password_file = $dir/password"
+            echo "admin_database = postgres"
+            echo "tls = verify-full"
+            echo "tls_ca_file = $dir/tls/ca.crt"
+            echo "other_name = 127.0.0.1"
+          } > "$dir/server.conf"
+          echo "OPENSEAT_TEST_POSTGRES=$dir/server.conf" >> "$GITHUB_ENV"
+      - name: Start PostgreSQL ${{ matrix.version }}
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          dir="$RUNNER_TEMP/pg"
+          docker run -d --name pg -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_PASSWORD_FILE=/run/pg/password \
+            -v "$dir/password:/run/pg/password:ro" -v "$dir/tls:/run/pg/tls:ro" \
+            "$IMAGE" \
+            -c ssl=on -c ssl_cert_file=/run/pg/tls/server.crt -c ssl_key_file=/run/pg/tls/server.key \
+            -c max_connections=500
+      # Built while the server starts.
+      - name: Build the tests
+        run: cargo test -p openseat-store --test postgres_conformance --locked --no-run
+      # The image's first start runs a server on its socket alone; the
+      # server is ready when it answers on TCP.
+      - name: Wait for the server
+        run: |
+          for _ in $(seq 60); do
+            if docker exec pg pg_isready -h 127.0.0.1 -U postgres; then exit 0; fi
+            sleep 1
+          done
+          docker logs pg
+          exit 1
+      - name: Test the Postgres store
+        run: cargo test -p openseat-store --test postgres_conformance --locked
+      - name: The server's log
+        if: failure()
+        run: docker logs pg
+
   # Sign-in through a real SAML identity provider (stage 3c, 3c.1-C):
   # Keycloak's official image of 26.8.2, pinned by digest, with the realms
   # of tests/e2e/idp/keycloak/, and a real Chromium through it

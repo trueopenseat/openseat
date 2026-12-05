@@ -1,0 +1,377 @@
+//! Pins SQLite's SQL as it was when the Postgres store was written beside
+//! it (stage 5): the SHA-256 of every migration in `migrations/sqlite`, and
+//! of the SQL texts of every file of `src/sqlite`. A change to SQLite's SQL
+//! fails here, so that it is made on purpose and in both stores.
+//!
+//! After a deliberate change, run this test, check that the change is the
+//! one intended, and copy the printed table into `PINS`.
+
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
+use std::path::Path;
+
+/// File, number of SQL texts (0 for a migration), and SHA-256.
+const PINS: &[(&str, usize, &str)] = &[
+    (
+        "migrations/sqlite/0001_initial.sql",
+        0,
+        "ea54e0b75167e3b8aaf15abe45e4464b4b7867ab7a2ca27c7d809d350809b7f1",
+    ),
+    (
+        "migrations/sqlite/0002_stage_2a.sql",
+        0,
+        "94472246caa413bfc7ed4e11be3cc9cd383d15363609536ad478b463a064b31e",
+    ),
+    (
+        "migrations/sqlite/0003_jobs.sql",
+        0,
+        "65895f4c388e69f9d38b57b3bfe2858e7c81920bc296a89d4604dac9f691a27e",
+    ),
+    (
+        "migrations/sqlite/0004_addresses.sql",
+        0,
+        "8f3f99361703a3320d7c4acd2bbb90d172bad94beeb18bfbbbbd20a23656ed50",
+    ),
+    (
+        "migrations/sqlite/0005_device_prefix.sql",
+        0,
+        "9028a08261f315a0a6b63cef93b9548e8c9ecc1f97e6b49f2d0056b67258ec50",
+    ),
+    (
+        "migrations/sqlite/0006_custom_domains.sql",
+        0,
+        "68ec36f9be5d5df887443abde5157e7c98a8001c84a3667e3216ac26e61e600f",
+    ),
+    (
+        "migrations/sqlite/0007_integrations.sql",
+        0,
+        "f66148e5a0b78701cc84e752152320347ca2d1c60ea58efa93cdf85c27b8d8c3",
+    ),
+    (
+        "migrations/sqlite/0008_hub_socket.sql",
+        0,
+        "5b40427a1fae64ad27623e67a0ffae443dcc4fed7f261f81c5083dbf894a5d84",
+    ),
+    (
+        "migrations/sqlite/0009_scheduler.sql",
+        0,
+        "ccaeac7d28296b85a74d6fc7bcaee76895d24a1c01be6568fbb5386ddc108505",
+    ),
+    (
+        "migrations/sqlite/0010_mail.sql",
+        0,
+        "0587a7779b7bfa8d2aac6b8a7e7090036e82ab3b39b7ed261b4f8dcc7da82452",
+    ),
+    (
+        "migrations/sqlite/0011_follow.sql",
+        0,
+        "7d557270c661384a3aaadf14ab90185e788a05a1182437a2018929bbc3b2f1eb",
+    ),
+    (
+        "migrations/sqlite/0012_foreign_bundles.sql",
+        0,
+        "14792f10b1d3316337e752f638c1991accadd3cdc6ae195e3ee7b21a54d22fde",
+    ),
+    (
+        "migrations/sqlite/0013_connect_tokens.sql",
+        0,
+        "1a4a8925d0dfcf4ae3b20213923d57acd7db133c82ad89c2084a9e62c7f51d00",
+    ),
+    (
+        "migrations/sqlite/0014_saml.sql",
+        0,
+        "06359d89366f806c69743a5e182f94311292f60778c9b4a6a8cb4b3da1b2d1c3",
+    ),
+    (
+        "migrations/sqlite/0015_params.sql",
+        0,
+        "0d0621c2c0b7ffdee4a059041b44f9f6934f92cb052a71048915f349e9d46a43",
+    ),
+    (
+        "migrations/sqlite/0016_variants.sql",
+        0,
+        "587e00b29dd73850c822c7e85e43910143a2555385b65876e3bb9c1aaefbfe5b",
+    ),
+    (
+        "migrations/sqlite/0017_backends.sql",
+        0,
+        "fe6e91c6325b0dac26b90142e337f4d8d548e4308b8d372b2fceed23af3b825f",
+    ),
+    (
+        "src/sqlite/accounts.rs",
+        57,
+        "bd3f8099d03527a1f35a503b1636f84f8fca00a0548008f373a28e6ae3fcaa9e",
+    ),
+    (
+        "src/sqlite/addresses.rs",
+        15,
+        "c4554d4aa77c21a9dafaee1151b21e643aa49ca6a36127a8c6196989861dd9fc",
+    ),
+    (
+        "src/sqlite/backends.rs",
+        23,
+        "d0b22dadf15ef46a3266bd8b7a9e8a080a10cb3dda2cdc402ee369481f8ee95b",
+    ),
+    (
+        "src/sqlite/deploys.rs",
+        23,
+        "d92d4b77261fcfc6050b4981a1c2857ffab81d85fe93473144fb9cdcdfaef127",
+    ),
+    (
+        "src/sqlite/environments.rs",
+        8,
+        "55419c8b92936bfdaa83e692b660349c643010e1a4ab10fba701d447cd5e5782",
+    ),
+    (
+        "src/sqlite/events.rs",
+        4,
+        "6849eca8314e75559eadeb6b47c530394a687b6969c9bc2a7c230ab4a9449bf0",
+    ),
+    (
+        "src/sqlite/foreign.rs",
+        9,
+        "3833468a79769636da187a14c058abb46cdfc1694fd480a3a27432583dbfd8af",
+    ),
+    (
+        "src/sqlite/host_accounts.rs",
+        3,
+        "7584c1a46d368c9c598a1b3a7d8828a78af65f0d41f50f40f3b2acf87e3f1188",
+    ),
+    (
+        "src/sqlite/hub_socket.rs",
+        26,
+        "c30bc937b6ac29333ba86ef9f70152017fa7aac233d4a48dbdd384119a4e7afe",
+    ),
+    (
+        "src/sqlite/integrations.rs",
+        49,
+        "64a0c8a33245a0917cd0e4181d13bacd10e72f50b79f7973328d90a4dbda0857",
+    ),
+    (
+        "src/sqlite/leases.rs",
+        2,
+        "3c4c3778751508222de84e068fea222e0e93d8fe05bd11912a4875799ef07e0c",
+    ),
+    (
+        "src/sqlite/mail.rs",
+        22,
+        "25a19381163f48dc814dffe162b0ed67c6f186348bfd7872a0b1a9dd200137b6",
+    ),
+    (
+        "src/sqlite/mod.rs",
+        16,
+        "4a3642f82d6afec88249a5ebfcd1909f148009ee2c3a17be4ee474e5badb1858",
+    ),
+    (
+        "src/sqlite/providers.rs",
+        22,
+        "ecf52883d7727f98258b6b235519f19f6220f7b49c6043dfcbf9ff1569457f1e",
+    ),
+    (
+        "src/sqlite/rebuilds.rs",
+        10,
+        "57f945a87b6328abff344fd56cfd84a357cf39f0a167687f7131b89645de71d5",
+    ),
+    (
+        "src/sqlite/runs.rs",
+        36,
+        "71c0e512464c3ac038335a213acd29847ee604704c6901e4ee7d7c61cc15660f",
+    ),
+    (
+        "src/sqlite/saml.rs",
+        13,
+        "665b7774bc36c47a7a0f9692f67cad5e435c506f74d1f34f2fedc5935df85e8d",
+    ),
+    (
+        "src/sqlite/schedules.rs",
+        13,
+        "0cd49c53136a746afd63db9195bf9388e231a2c10b0d7992c0d20d0dd75c96a3",
+    ),
+    (
+        "src/sqlite/schema.rs",
+        12,
+        "cc9baf618a54561314f23ea8427a95f920b545c7a4536159967fc6e6b107c00d",
+    ),
+    (
+        "src/sqlite/sessions.rs",
+        17,
+        "8cbec65fdb34e98286f642a48f3320d096ad353717d1785de1a3a209556b63f5",
+    ),
+    (
+        "src/sqlite/spaces.rs",
+        66,
+        "282ac185227aef823e1a506fc4449f8b2b5006de67e86f5c99cb888e8501ff20",
+    ),
+    (
+        "src/sqlite/variants.rs",
+        23,
+        "431133837a07f0dbedb1336b5c59e190b1eb40cc9b536a985f596a229cb10b2c",
+    ),
+];
+
+/// The words that make a text of the source SQL.
+const SQL_WORDS: &[&str] = &[
+    "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "PRAGMA", "BEGIN", "COMMIT",
+    "ROLLBACK", "REPLACE", "VACUUM", "WITH",
+];
+
+/// The string literals of a Rust source, in order, as written between their
+/// quotes. Comments and character literals are skipped.
+fn literals(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 2;
+            }
+            b'\'' => {
+                // A character literal, or a lifetime.
+                if bytes.get(i + 1) == Some(&b'\\') {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\'' {
+                        i += 1;
+                    }
+                    i += 1;
+                } else if bytes.get(i + 2) == Some(&b'\'') {
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            b'r' if matches!(bytes.get(i + 1), Some(b'"' | b'#'))
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) =>
+            {
+                let mut j = i + 1;
+                let mut hashes = 0;
+                while bytes.get(j) == Some(&b'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if bytes.get(j) != Some(&b'"') {
+                    i += 1;
+                    continue;
+                }
+                let start = j + 1;
+                let close = format!("\"{}", "#".repeat(hashes));
+                let end = start + source[start..].find(&close).expect("a closed raw text");
+                found.push(source[start..end].to_owned());
+                i = end + close.len();
+            }
+            b'"' => {
+                let start = i + 1;
+                let mut j = start;
+                while bytes[j] != b'"' {
+                    j += if bytes[j] == b'\\' { 2 } else { 1 };
+                }
+                found.push(source[start..j].to_owned());
+                i = j + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    found
+}
+
+/// Whether a text names one of the SQL words as a whole word.
+fn is_sql(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphabetic())
+        .any(|word| SQL_WORDS.contains(&word))
+}
+
+fn hex(digest: &[u8]) -> String {
+    digest.iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
+}
+
+/// Every pinned file, with its count of SQL texts and its hash, in order.
+fn measured(root: &Path) -> Vec<(String, usize, String)> {
+    let mut rows = Vec::new();
+    for (dir, extension) in [("migrations/sqlite", "sql"), ("src/sqlite", "rs")] {
+        let mut files: Vec<_> = std::fs::read_dir(root.join(dir))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == extension))
+            .collect();
+        files.sort();
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let name = format!("{dir}/{}", file.file_name().unwrap().to_string_lossy());
+            if extension == "sql" {
+                rows.push((name, 0, hex(&Sha256::digest(text.as_bytes()))));
+                continue;
+            }
+            let mut hasher = Sha256::new();
+            let mut count = 0;
+            for literal in literals(&text).iter().filter(|l| is_sql(l)) {
+                // Each text with its length, so that two cannot run together.
+                hasher.update((literal.len() as u64).to_be_bytes());
+                hasher.update(literal.as_bytes());
+                count += 1;
+            }
+            rows.push((name, count, hex(&hasher.finalize())));
+        }
+    }
+    rows
+}
+
+#[test]
+fn literals_are_read_as_written() {
+    let source = r##"
+        // "not this"
+        const A: &str = "SELECT a FROM t WHERE b = \"x\"";
+        /* "nor this" */
+        let c = '"';
+        fn f<'a>(x: &'a str) {}
+        const B: &str = r#"DELETE FROM "t""#;
+    "##;
+    let found = literals(source);
+    assert_eq!(
+        found,
+        [r#"SELECT a FROM t WHERE b = \"x\""#, r#"DELETE FROM "t""#]
+    );
+    assert!(is_sql(&found[0]) && !is_sql("selected"));
+}
+
+#[test]
+fn sqlite_sql_is_as_pinned() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let now = measured(root);
+    let pinned: Vec<(String, usize, String)> = PINS
+        .iter()
+        .map(|(f, n, h)| ((*f).to_owned(), *n, (*h).to_owned()))
+        .collect();
+    if now != pinned {
+        let mut table = String::new();
+        for (file, count, hash) in &now {
+            let _ = writeln!(table, "    (\"{file}\", {count}, \"{hash}\"),");
+        }
+        let changed: Vec<&str> = now
+            .iter()
+            .filter(|row| !pinned.contains(row))
+            .map(|(f, _, _)| f.as_str())
+            .chain(
+                pinned
+                    .iter()
+                    .filter(|(f, _, _)| !now.iter().any(|(g, _, _)| g == f))
+                    .map(|(f, _, _)| f.as_str()),
+            )
+            .collect();
+        panic!(
+            "SQLite's SQL changed in {changed:?}. If that is intended, make the same change \
+             in the Postgres store and pin the new table:\n{table}"
+        );
+    }
+}

@@ -10,14 +10,28 @@ publish.workspace = true
 
 [dependencies]
 openseat-types.workspace = true
+log = { version = "0.4", optional = true }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
 sqlx.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 
+[features]
+default = ["postgres"]
+# Postgres (stage 5, C21): on by default, so that one binary serves both
+# databases.
+postgres = ["sqlx/postgres", "sqlx/tls-rustls-ring-native-roots", "dep:log", "dep:sha2"]
+# For tests only: pauses a transaction of a named method at a point, takes
+# a guard out, and records the statements sent (stage 5, C37).
+race-hooks = ["postgres"]
+
 [dev-dependencies]
+# The store's own tests pause transactions and record statements.
+openseat-store = { path = ".", features = ["race-hooks"] }
 tempfile.workspace = true
+sha2.workspace = true
 sqlx.workspace = true
 
 [lints]

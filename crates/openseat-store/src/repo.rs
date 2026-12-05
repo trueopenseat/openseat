@@ -66,6 +66,13 @@ pub enum StoreError {
     /// The database cannot be used: it is unreachable, damaged, newer than
     /// this program, or in use by another process.
     Unavailable(String),
+    /// The database is not one the store may use, found when it opens it:
+    /// its version, its settings, the rights of the role, or connection
+    /// settings in the environment (stage 5). The reason names no secret.
+    Unsupported(String),
+    /// Another program holds the database: the `hub` lease of a Postgres
+    /// database has another holder (stage 5, C44).
+    HeldElsewhere(String),
 }
 
 impl fmt::Display for StoreError {
@@ -84,6 +91,8 @@ impl fmt::Display for StoreError {
             StoreError::NoSpace => f.write_str("the disk is full"),
             StoreError::Invalid(why) => write!(f, "the value cannot be stored: {why}"),
             StoreError::Unavailable(why) => write!(f, "the database is unavailable: {why}"),
+            StoreError::Unsupported(why) => write!(f, "the database cannot be used: {why}"),
+            StoreError::HeldElsewhere(why) => write!(f, "the database is in use: {why}"),
         }
     }
 }
@@ -101,6 +110,8 @@ impl From<StoreError> for Error {
             StoreError::NoSpace => ErrorCode::StorageNoSpace,
             StoreError::Invalid(_) => ErrorCode::RequestInvalid,
             StoreError::Unavailable(_) => ErrorCode::StorageDatabaseUnavailable,
+            StoreError::Unsupported(_) => ErrorCode::StorageDatabaseUnsupported,
+            StoreError::HeldElsewhere(_) => ErrorCode::StorageDatabaseInUse,
         };
         Error::new(code, e.to_string())
     }
@@ -1787,6 +1798,16 @@ impl<T> Store for T where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_database_that_cannot_be_used_or_is_held_has_its_own_code() {
+        let e = Error::from(StoreError::Unsupported(
+            "the server is version 14".to_owned(),
+        ));
+        assert_eq!(e.code, ErrorCode::StorageDatabaseUnsupported);
+        let e = Error::from(StoreError::HeldElsewhere("the hub lease".to_owned()));
+        assert_eq!(e.code, ErrorCode::StorageDatabaseInUse);
+    }
 
     #[test]
     fn an_invalid_value_is_the_caller_s_bad_request() {
