@@ -212,6 +212,48 @@ echo "user: $(id -u):$(id -g)"
 echo "environment names: $(env | sed "s/=.*//" | sort | tr "\n" " ")"
 '
 
+# What was applied to a running container, compared on the host and
+# printed as yes or no only (4.3-C's third review, A5): the limits the
+# inspect answer shows are what Podman stored, not what the kernel
+# enforces. $1 is the container's name.
+yesno() { if [ "$1" = "$2" ] && [ -n "$1" ]; then echo yes; else echo no; fi; }
+service_limit() { # $1: the line's start in /proc/<pid>/limits; prints the hard limit
+  local pid
+  pid=$(usys show -p MainPID --value os-rec-podman.service 2>/dev/null)
+  [ -n "$pid" ] && [ "$pid" != 0 ] || return 0
+  awk -v k="$1" 'index($0, k) == 1 { n = split(substr($0, length(k) + 1), w, " ");
+    print (w[2] == "unlimited" ? "18446744073709551615" : w[2]) }' "/proc/$pid/limits"
+}
+container_limit() { # $1: container, $2: the line's start; prints "soft hard"
+  pm exec "$1" cat /proc/1/limits 2>/dev/null | awk -v k="$2" 'index($0, k) == 1 {
+    n = split(substr($0, length(k) + 1), w, " ");
+    for (i = 1; i <= 2; i++) if (w[i] == "unlimited") w[i] = "18446744073709551615";
+    print w[1] " " w[2] }'
+}
+applied() {
+  local c=$1 nofile nproc
+  nofile=$(service_limit "Max open files")
+  nproc=$(service_limit "Max processes")
+  echo "open files limit of the first process is the service's hard limit: $(yesno "$(container_limit "$c" "Max open files")" "$nofile $nofile")"
+  echo "process limit of the first process is the service's hard limit: $(yesno "$(container_limit "$c" "Max processes")" "$nproc $nproc")"
+  echo "OOM score of the first process is 500: $(yesno "$(pm exec "$c" cat /proc/1/oom_score_adj 2>/dev/null)" "$(jq -r .oom_score_adj "$TEMPLATE")")"
+  echo "seccomp filter on the first process: $(yesno "$(pm exec "$c" grep -c '^Seccomp:[[:space:]]*2$' /proc/1/status 2>/dev/null)" 1)"
+  echo "memory.max is the plan's: $(yesno "$(pm exec "$c" cat /sys/fs/cgroup/memory.max 2>/dev/null)" "$(jq -r .resource_limits.memory.limit "$TEMPLATE")")"
+  echo "memory.swap.max is 0 (no swap beyond the memory): $(yesno "$(pm exec "$c" cat /sys/fs/cgroup/memory.swap.max 2>/dev/null)" 0)"
+  echo "pids.max is the plan's: $(yesno "$(pm exec "$c" cat /sys/fs/cgroup/pids.max 2>/dev/null)" "$(jq -r .resource_limits.pids.limit "$TEMPLATE")")"
+  echo "cpu.max is the plan's: $(yesno "$(pm exec "$c" cat /sys/fs/cgroup/cpu.max 2>/dev/null)" "$(jq -r '"\(.resource_limits.cpu.quota) \(.resource_limits.cpu.period)"' "$TEMPLATE")")"
+}
+# The service's hard limits, kept in an inspect fixture for `drift`'s test
+# (`observed.service_limits`): two numbers, nothing of the runner's name.
+keep_service_limits() {
+  local file=$OUT/$1.json nofile nproc
+  nofile=$(service_limit "Max open files")
+  nproc=$(service_limit "Max processes")
+  [ -n "$nofile" ] && [ -n "$nproc" ] || { echo "service limits: not read"; return 0; }
+  jq --argjson f "$nofile" --argjson p "$nproc" '.observed.service_limits = {open_files: $f, processes: $p}' \
+    "$file" > "$file.tmp" && mv "$file.tmp" "$file"
+}
+
 # The create body: the template with its placeholders filled.
 body_for() {
   jq --arg image "$1" --arg shim "$SHIM" --arg seccomp "$SECCOMP" '
@@ -294,6 +336,8 @@ record inspect inspect "$idargs" GET "$PREFIX/containers/$NAME/json"
 # only as yes or no: never the runner's hosts lines, resolver or addresses.
 echo "================ /etc/resolv.conf and /etc/hosts, no network ================"
 [ -n "$DRY" ] || pm exec "$NAME" /bin/sh -c "$SEEN"
+echo "================ what was applied, no network ================"
+[ -n "$DRY" ] || { applied "$NAME"; keep_service_limits inspect; }
 filters=$(jq -cn --arg l "openseat.hub=$HUBLABEL" '{label: [$l]}')
 record list list "$(jq -cn --arg v "$HUBLABEL" '{key: "openseat.hub", value: $v}')" \
   GET "$PREFIX/containers/json?all=true&filters=$(enc "$filters")"
@@ -316,25 +360,53 @@ sleep 2
 record inspect-network inspect "$idargs" GET "$PREFIX/containers/$NAME/json"
 # pasta's arguments, as the host's process list has them, for the test of
 # the network's options: without the program, without `--netns` and its
-# path, and with any other word that is not a plain option or value
-# replaced, so that no path or address of the runner is kept.
+# path. Only the words of the body's options (`spec::PASTA_OPTIONS`) and
+# `--config-net` are kept; any other word (an address, an interface or
+# host name, a path) becomes `<removed>`, so nothing of the runner is kept.
 pasta_command=$(ps -eo args= | grep -E '^(/usr/bin/)?pasta( |$)' | head -n 1)
 pasta_arguments=$(printf '%s' "$pasta_command" | jq -Rs '
-  if . == "" then null else
+  ["--config-net", "-t", "-u", "-T", "-U", "none", "--no-map-gw", "--dns-forward", "169.254.1.1"]
+    as $known
+  | if . == "" then null else
     split(" ") | map(select(length > 0)) | .[1:]
     | reduce .[] as $w ({out: [], skip: false};
         if .skip then .skip = false
         elif $w == "--netns" then .skip = true
-        elif ($w | test("^[A-Za-z0-9.:_-]+$")) then .out += [$w]
+        elif ($known | index([$w])) then .out += [$w]
         else .out += ["<removed>"] end)
     | .out end')
 echo "pasta arguments: $(printf '%s' "$pasta_arguments" | jq -c .)"
-jq --argjson a "$pasta_arguments" '.observed = {pasta_arguments: $a}' \
+jq --argjson a "$pasta_arguments" '.observed.pasta_arguments = $a' \
   "$OUT/inspect-network.json" > "$OUT/inspect-network.tmp" && mv "$OUT/inspect-network.tmp" "$OUT/inspect-network.json"
 echo "================ a name resolved with the network allowed ================"
 [ -n "$DRY" ] || pm exec "$NAME" /bin/sh -c "$SEEN"'
 echo "a name resolved: $(yn nslookup example.com)"'
+echo "================ what was applied, network allowed ================"
+[ -n "$DRY" ] || { applied "$NAME"; keep_service_limits inspect-network; }
 ashub curl -sS -o /dev/null -X DELETE --unix-socket "$SOCK" "http://d$PREFIX/containers/$NAME?force=true"
+
+# Whether Podman copies an image's annotations into a container: an image
+# made from the same one with one annotation, a container of the Hub's
+# body made from it, and its inspect answer. Yes or no only.
+echo "================ an image's annotations ================"
+if [ -z "$DRY" ]; then
+  mkdir -p "$WORK/annotated" && printf 'FROM %s\n' "$IMAGE" > "$WORK/annotated/Containerfile"
+  chmod -R a+rX "$WORK/annotated"
+  annotated=$(pm build -q --pull=never --annotation org.openseat.check=copied \
+    -f "$WORK/annotated/Containerfile" "$WORK/annotated" 2>/dev/null | tail -n 1)
+  annotated=${annotated#sha256:}
+  echo "the image was made: $(yesno "${#annotated}" 64)"
+  echo "the image carries the annotation: $(yesno "$(pm image inspect -f '{{index .Annotations "org.openseat.check"}}' "$annotated" 2>/dev/null)" copied)"
+  body_for "$annotated" > "$WORK/create-annotated.json"
+  chmod 0644 "$WORK/create-annotated.json"
+  ashub curl -sS -o /dev/null -X POST --unix-socket "$SOCK" -H 'Content-Type: application/json' \
+    --data-binary "@$WORK/create-annotated.json" "http://d$PREFIX/containers/create"
+  copied=$(ashub curl -sS --unix-socket "$SOCK" "http://d$PREFIX/containers/$NAME/json" \
+    | jq -r '.Config.Annotations["org.openseat.check"] // empty')
+  echo "the image's annotation is in the container: $(yesno "$copied" copied)"
+  ashub curl -sS -o /dev/null -X DELETE --unix-socket "$SOCK" "http://d$PREFIX/containers/$NAME?force=true"
+  pm rmi -f "$annotated" >/dev/null 2>&1
+fi
 
 ########################################################################
 # The manifest: every answer recorded; the template stays the reference.
