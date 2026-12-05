@@ -536,6 +536,14 @@ async fn report_with(config: &HubConfig, handle: &BackendHandle) -> (String, boo
         problems += 1;
         let _ = writeln!(out, "  PROBLEM: {problem}");
     }
+    // What `startup::build` refuses, said here, so that `check` and a
+    // start agree.
+    if let Err(problem) =
+        startup::refuse_testing_backend(config, startup::hub_uid(), startup::present)
+    {
+        problems += 1;
+        let _ = writeln!(out, "  PROBLEM: the Hub refuses to start: {problem}");
+    }
 
     let _ = writeln!(out, "listener:");
     let listed = std::sync::Arc::new(crate::certs::Certificates::read(config));

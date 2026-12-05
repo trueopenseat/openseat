@@ -109,6 +109,115 @@ fn private_file(path: &Path, content: &[u8]) -> Result<(), String> {
     }
 }
 
+/// The directory of the helper's socket, as the package makes it.
+pub const HELPER_DIR: &str = "/run/openseat-helper";
+/// The directory of `openseat-pam`'s socket, as the package makes it.
+pub const PAM_DIR: &str = "/run/openseat-pam";
+
+/// Whether something is at `path`, for [`refuse_testing_backend`]. Only
+/// "not found" is absence: a link to nothing is present, and so is a path
+/// that cannot be examined, below a directory this user may not search.
+/// `Path::exists` is false for both.
+pub fn present(path: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// The user id that [`refuse_testing_backend`] judges the Hub by: 0 when
+/// either the real or the effective user id is root, since a process with
+/// either can become root again.
+pub fn hub_uid() -> u32 {
+    let real = rustix::process::getuid();
+    let effective = rustix::process::geteuid();
+    if real.is_root() || effective.is_root() {
+        0
+    } else {
+        effective.as_raw()
+    }
+}
+
+/// Refuses a Hub with a `process` backend, the testing backend, where its
+/// content could act with more than the Hub's own rights: content there
+/// runs as the Hub's user, with no sandbox. As user id 0 it would be root.
+/// The helper and `openseat-pam` trust the Hub's user, so on a host where
+/// either is set up, content could start units as any space, or try the
+/// host's passwords past the Hub's throttles. Their presence is asked of
+/// `present` (see [`present`]): the directories of both sockets, the
+/// sockets themselves, and the socket of every configured `pam` provider.
+///
+/// Nothing lifts these refusals. A `process` entry beside another backend
+/// is refused when the configuration is read (`[[backends]]`), so that
+/// refusal is not repeated here. Every `build*` calls this first: `serve`,
+/// `init-admin` and the in-process tests; `check` reports it.
+pub fn refuse_testing_backend(
+    config: &HubConfig,
+    uid: u32,
+    present: impl Fn(&Path) -> bool,
+) -> Result<(), String> {
+    let Some(testing) = config.backends.iter().find(|b| b.kind.testing_only()) else {
+        return Ok(());
+    };
+    let start = format!(
+        "the backend `{}` is of kind `process`, the testing backend, whose content runs as the \
+         Hub's own user with no sandbox",
+        testing.name
+    );
+    if uid == 0 {
+        return Err(format!(
+            "{start}, and the Hub runs as root (user id 0), so that content would run as root. \
+             Run the Hub as an unprivileged user that owns its data directory, or use a backend \
+             of kind `systemd`."
+        ));
+    }
+    let mut paths: Vec<(PathBuf, String)> = vec![
+        (
+            PathBuf::from(HELPER_DIR),
+            "the directory of the socket of openseat-helper".to_owned(),
+        ),
+        (
+            PathBuf::from(HELPER_SOCKET),
+            "the socket of openseat-helper".to_owned(),
+        ),
+        (
+            PathBuf::from(PAM_DIR),
+            "the directory of the socket of openseat-pam".to_owned(),
+        ),
+        (
+            PathBuf::from(openseat_types::pam_protocol::PAM_SOCKET),
+            "the socket of openseat-pam".to_owned(),
+        ),
+    ];
+    for provider in &config.auth.providers {
+        if let Some(socket) = &provider.socket
+            && !paths.iter().any(|(path, _)| path == socket)
+        {
+            paths.push((
+                socket.clone(),
+                format!(
+                    "the socket of openseat-pam that the `pam` provider `{}` names",
+                    provider.id
+                ),
+            ));
+        }
+    }
+    for (path, what) in paths {
+        if present(&path) {
+            return Err(format!(
+                "{start}, and {} is present ({what}; a link to nothing, or a path that cannot be \
+                 examined, counts as present). openseat-helper and openseat-pam trust the Hub's \
+                 user, so content on the testing backend could start units as any space or try \
+                 the host's passwords. On a host with the helper or openseat-pam, use a backend \
+                 of kind `systemd`; run the testing backend only on a machine where neither is \
+                 set up.",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Has the systemd backend test, through the helper's probe units, which
 /// protections this host really provides. Until that has succeeded the
 /// backend declares every protection missing. Returns the single attempts,
@@ -332,6 +441,7 @@ pub async fn build_with_clocks(
     checker: crate::eval_child::Checker,
     clock: Arc<dyn Clock>,
 ) -> Result<Arc<App>, String> {
+    refuse_testing_backend(&config, hub_uid(), present)?;
     if let Some(problem) = config::extension_problem(&config) {
         return Err(problem);
     }

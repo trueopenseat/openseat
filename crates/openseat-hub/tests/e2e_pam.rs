@@ -11,6 +11,12 @@
 //! `OPENSEAT_SKIP_HOST_TESTS=1` asks for the skip by name: a security test
 //! that skips itself silently looks like one that passed.
 //!
+//! The Hub runs on the systemd backend over the helper that
+//! `scripts/host-tests.sh` starts, with `common`'s configuration for it
+//! (`OPENSEAT_HOST_CONFIG`), since a Hub with the testing backend refuses
+//! to start beside the helper and `openseat-pam`. Each test empties the
+//! helper's data directory first, as the neutral suite does.
+//!
 //! The Hub of these tests serves plain HTTP on 127.0.0.1 with the host name
 //! `localhost`, and the requests come from 127.0.0.1 with no forwarding
 //! header: the one way a host password may reach a Hub over plain HTTP.
@@ -69,22 +75,16 @@ fn host() -> Option<Host> {
 }
 
 /// A stopped Hub with the provider `host` on `socket`, and its first
-/// administrator, whose one-time password is replaced.
+/// administrator, whose one-time password is replaced. Its backend is
+/// the helper's systemd backend: the helper's socket is present on the
+/// host, and a Hub with the `process` backend refuses to start there.
 fn hub(socket: &Path) -> Hub {
-    let mut hub = Hub::with_config(|dir, port| {
-        format!(
-            "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:{port}\"\n\
-             data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
-             [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
-             [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
-             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\
-             [[auth.providers]]\nid = \"host\"\nname = \"This server\"\ntype = \"pam\"\n\
-             socket = \"{1}\"\ncreate_accounts = [\"ostest-analysts\"]\n\
-             [auth.providers.group_map]\n\"ostest-analysts\" = \"analysts\"\n",
-            dir.display(),
-            socket.display()
-        )
-    });
+    let mut hub = Hub::on_systemd(&format!(
+        "\n[[auth.providers]]\nid = \"host\"\nname = \"This server\"\ntype = \"pam\"\n\
+         socket = \"{}\"\ncreate_accounts = [\"ostest-analysts\"]\n\
+         [auth.providers.group_map]\n\"ostest-analysts\" = \"analysts\"\n",
+        socket.display()
+    ));
     let made = hub.operator(&["init-admin"]).ok();
     hub.start();
     hub.login(

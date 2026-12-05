@@ -177,10 +177,14 @@ impl World {
              trusted_proxies = [\"127.0.0.1\"]\n\
              [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
              [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
-             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\
+             [[backends]]\nname = \"host\"\nkind = \"systemd\"\ndefault = true\n\
              [auth]\n{provider}",
             dir.path().display()
         );
+        // A `process` Hub refuses to start where the socket of a `pam`
+        // provider is present, as the stand-in's is. These tests deploy
+        // nothing, so the backend is one of kind `systemd` with no helper
+        // here: it is never asked to start anything.
         let config = HubConfig::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
         let meters = opentelemetry_sdk::metrics::SdkMeterProvider::builder()

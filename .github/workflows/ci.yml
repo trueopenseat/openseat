@@ -467,7 +467,16 @@ jobs:
       - name: Upgrade from stage 1 and roll back
         run: OPENSEAT_E2E_OLD_SOURCE="$GITHUB_WORKSPACE/../openseat-stage-1" tests/e2e/upgrade.sh target/dist-stage-1 target/dist-next
       # The `openseat` client of stage 1, built from its last commit, against
-      # this Hub: sign in, deploy, status, logs, delete.
+      # this Hub: sign in, deploy, status, logs, delete. Its Hub runs on the
+      # testing backend (`process`), which refuses to start where the
+      # directories of the helper's and openseat-pam's sockets are. The
+      # package made them through tmpfiles, and they stay in /run after
+      # it is removed; they go first.
+      - name: Clear the runtime directories the package left
+        run: |
+          sudo dpkg --purge openseat-hub || true
+          sudo rm -rf /run/openseat-helper /run/openseat-pam
+          test ! -e /run/openseat-helper && test ! -e /run/openseat-pam
       - name: The client of stage 1 against this Hub
         run: tests/e2e/stage1-client.sh
 

@@ -16,8 +16,11 @@
 # Needs git with the history of STAGE1 (a shallow clone fetches it), cargo,
 # uv on the PATH, a Python 3 (OPENSEAT_E2E_PYTHON, default
 # /usr/local/bin/python3, else the python3 of the PATH), and a network that
-# reaches pypi.org. It changes nothing outside its work directory. It stops
-# at the first step that does not work, prints the Hub's log and exits 1.
+# reaches pypi.org. It runs as an unprivileged user, on a machine where
+# neither the helper nor openseat-pam is set up: a Hub on the testing
+# backend refuses to start otherwise. It changes nothing outside its work
+# directory. It stops at the first step that does not work, prints the
+# Hub's log and exits 1.
 #
 # Environment:
 #   OPENSEAT_E2E_WORK   the work directory; it must not exist yet. Default:

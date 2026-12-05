@@ -918,6 +918,33 @@ impl Hub {
         }
     }
 
+    /// A Hub on the systemd backend of a host that `scripts/host-tests.sh`
+    /// set up, whatever `OPENSEAT_TEST_BACKEND` says: the configuration of
+    /// [`fresh_systemd_config`], with `more` added at its end. For a host
+    /// test whose host has the helper, where a `process` Hub refuses to
+    /// start. Nothing runs yet.
+    pub fn on_systemd(more: &str) -> Hub {
+        let dir = tempfile::Builder::new()
+            .prefix("osh")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let port = free_port();
+        let config = format!(
+            "{}{more}",
+            fresh_systemd_config(
+                port,
+                &format!("mode = \"subdomain\"\ndomain = \"{CONTENT_DOMAIN}\"\n")
+            )
+        );
+        std::fs::write(dir.path().join("hub.toml"), config).unwrap();
+        Hub {
+            dir,
+            port,
+            child: None,
+            host_data: Some(host_config().server.data_dir),
+        }
+    }
+
     /// A Hub whose whole configuration the test writes itself, from the
     /// Hub's directory and port. Nothing runs yet.
     pub fn with_config(config: impl FnOnce(&Path, u16) -> String) -> Hub {

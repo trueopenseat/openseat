@@ -44,7 +44,10 @@
 #      units as openseat-test-pam.socket and openseat-test-pam@.service,
 #      listening on /run/openseat-pam/test.sock;
 #   5. runs the host tests of the helper and of openseat-pam as root and the
-#      others as `openseat`; then the neutral suite as `openseat`;
+#      others as `openseat`; then the neutral suite as `openseat`. No Hub
+#      here runs on the testing backend (`process`): with the helper's
+#      socket present it refuses to start, so e2e_pam and the neutral suite
+#      run on the systemd backend with the helper's configuration;
 #   6. stops the helpers and the units they started, and removes what step 4
 #      made.
 #
@@ -381,10 +384,12 @@ TOML
     name=$(basename "$binary")
     if [ -n "$filter" ] && [[ "$name" != *"$filter"* ]] && [ "$filter" != "$suite" ]; then continue; fi
     ran=$((ran + 1))
-    # The neutral suite runs on the systemd backend; the host tests name
-    # theirs.
+    # The neutral suite runs on the systemd backend, and so does e2e_pam:
+    # with the helper's socket present a Hub on the testing backend
+    # refuses to start. The other host tests name theirs.
     backend=
     if [ "$suite" = neutral ]; then backend=systemd; fi
+    case "$name" in e2e_pam-*) backend=systemd ;; esac
     say "running $name as $who${backend:+ on the backend $backend}"
     since=$(date '+%Y-%m-%d %H:%M:%S')
     if [ "$who" = root ]; then
