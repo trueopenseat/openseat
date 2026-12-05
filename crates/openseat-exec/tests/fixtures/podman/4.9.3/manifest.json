@@ -6,13 +6,15 @@
     "reference": "the create body of an instance, from tests/research/fixtures/podman-create.json (IMG); not an answer"
   },
   "fixtures": {
+    "create-absent-image.json": "documentation",
     "create-instance.json": "reference",
-    "create-absent-image.json": "recorded",
-    "create.json": "recorded",
+    "create-network.json": "documentation",
+    "create.json": "documentation",
     "delete.json": "recorded",
     "image-inspect.json": "recorded",
     "images.json": "recorded",
     "info.json": "recorded",
+    "inspect-network.json": "documentation",
     "inspect.json": "recorded",
     "kill.json": "recorded",
     "list.json": "recorded",

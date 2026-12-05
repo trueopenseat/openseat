@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Records the answers of Podman's API that the libpod client's tests read
-# (piece 4.3-C, C72): the fifteen calls of the client, and the answer to a
-# create naming an absent image. Not a test of the Hub: nothing of the Hub
+# (piece 4.3-C, C72): the fifteen calls of the client, the answer to a
+# create naming an absent image, and the create and inspect of a container
+# whose network is allowed (pasta). Not a test of the Hub: nothing of the Hub
 # is built or run. The requests are made with curl, as the Hub's user,
 # over the runtime's socket set up as in Step 0b, and are exactly the
 # requests the client makes, so that its tests can compare them.
@@ -20,24 +21,56 @@
 #
 #   tests/research/record-podman-fixtures.sh --extract <job log> <dir>
 #       Takes the tar.gz block out of a saved job log (the timestamps a
-#       GitHub log puts before each line are removed) and unpacks it into
-#       <dir>, normally crates/openseat-exec/tests/fixtures/podman/4.9.3.
+#       GitHub log puts before each line are removed) and copies its files
+#       into <dir>, normally crates/openseat-exec/tests/fixtures/podman/4.9.3.
+#       Only the names of ACCEPTED, each a plain file, are taken; any other
+#       member (another name, a directory but the archive's own `./`, a
+#       link, a device) refuses the whole block and nothing is copied.
 #       Then list the recorded names in `RECORDED` of
 #       crates/openseat-exec/tests/podman_api.rs.
 
 set -u
 export LC_ALL=C
 
+# The files the recorder writes, and the only ones --extract takes.
+ACCEPTED="ping.json info.json version.json image-inspect.json images.json tag.json untag.json
+  create.json start.json stop.json kill.json wait.json inspect.json list.json delete.json
+  create-absent-image.json create-network.json inspect-network.json manifest.json"
+
 if [ "${1:-}" = "--extract" ]; then
   [ $# -eq 3 ] || { echo "usage: $0 --extract <job log> <dir>" >&2; exit 2; }
   log=$2; dir=$3
   [ -d "$dir" ] || { echo "$dir is not a directory" >&2; exit 2; }
+  tmp=$(mktemp -d) || exit 1
+  trap 'rm -rf "$tmp"' EXIT
   sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //' "$log" \
     | sed -n '/^===== FIXTURES BASE64 BEGIN$/,/^===== FIXTURES BASE64 END$/p' \
-    | sed '1d;$d' | base64 -d | tar -xzf - -C "$dir" --no-same-owner --no-same-permissions \
+    | sed '1d;$d' | base64 -d > "$tmp/block.tgz" && tar -tzf "$tmp/block.tgz" > "$tmp/names" \
+    && tar -tvzf "$tmp/block.tgz" > "$tmp/long" \
     || { echo "no complete block of fixtures in $log" >&2; exit 1; }
-  echo "unpacked into $dir:"
-  ls -l "$dir"
+  [ "$(wc -l < "$tmp/names")" = "$(wc -l < "$tmp/long")" ] || { echo "a member's name holds a new line" >&2; exit 1; }
+  take=()
+  while IFS= read -r name <&3 && IFS= read -r long <&4; do
+    type=${long:0:1}
+    if [ "$name" = ./ ] && [ "$type" = d ]; then continue; fi
+    bare=${name#./}
+    known=
+    for accepted in $ACCEPTED; do [ "$bare" = "$accepted" ] && known=1; done
+    [ -n "$known" ] || { echo "refused: the block holds \`$name\`, which is not a fixture's name" >&2; exit 1; }
+    [ "$type" = - ] || { echo "refused: \`$name\` is not a plain file" >&2; exit 1; }
+    take+=("$name")
+  done 3< "$tmp/names" 4< "$tmp/long"
+  [ ${#take[@]} -gt 0 ] || { echo "the block holds no fixture" >&2; exit 1; }
+  mkdir "$tmp/x"
+  tar -xzf "$tmp/block.tgz" -C "$tmp/x" --no-same-owner --no-same-permissions -- "${take[@]}" \
+    || { echo "the block cannot be unpacked" >&2; exit 1; }
+  for name in "${take[@]}"; do
+    f=$tmp/x/${name#./}
+    [ -f "$f" ] && [ ! -L "$f" ] || { echo "refused: \`$name\` did not unpack as a plain file" >&2; exit 1; }
+  done
+  for name in "${take[@]}"; do cp -- "$tmp/x/${name#./}" "$dir/${name#./}"; done
+  echo "copied into $dir:"
+  for name in "${take[@]}"; do echo "  ${name#./}"; done
   exit 0
 fi
 
@@ -175,6 +208,11 @@ body_for() {
 }
 body_for "$IMAGE" > "$WORK/create.json"
 body_for "$ABSENT" > "$WORK/create-absent.json"
+# The same instance with the network allowed: what `create_body` makes for
+# `Net::Pasta` (C92's options; the test compares the two).
+body_for "$IMAGE" | jq '.netns = {nsmode: "pasta"}
+  | .network_options = {pasta: ["-t","none","-u","none","-T","none","-U","none","--no-map-gw","--dns-forward","169.254.1.1"]}
+  | .dns_server = ["169.254.1.1"]' > "$WORK/create-network.json"
 mkdir -p "$WORK/raw"
 [ -n "$DRY" ] || chown "$HUB" "$WORK/raw"
 chmod 0644 "$WORK"/*.json
@@ -236,6 +274,9 @@ idargs=$(jq -cn --arg n "$NAME" '{id: $n}')
 record start start "$idargs" POST "$PREFIX/containers/$NAME/start"
 sleep 1
 record inspect inspect "$idargs" GET "$PREFIX/containers/$NAME/json"
+# What content sees of the host's files (finding 8): in the log only.
+echo "================ /etc/resolv.conf and /etc/hosts, no network ================"
+[ -n "$DRY" ] || pm exec "$NAME" /bin/sh -c 'cat /etc/resolv.conf; echo ---; cat /etc/hosts; echo ---; id; env | sort'
 filters=$(jq -cn --arg l "openseat.hub=$HUBLABEL" '{label: [$l]}')
 record list list "$(jq -cn --arg v "$HUBLABEL" '{key: "openseat.hub", value: $v}')" \
   GET "$PREFIX/containers/json?all=true&filters=$(enc "$filters")"
@@ -248,6 +289,22 @@ record wait wait "$idargs" POST "$PREFIX/containers/$NAME/wait?condition=exited"
 record delete delete "$idargs" DELETE "$PREFIX/containers/$NAME?force=true"
 record create-absent-image create "$(jq -cn --arg i "$ABSENT" '{image: $i}')" \
   POST "$PREFIX/containers/create" "$WORK/create-absent.json"
+
+# The network allowed (finding 3 of 4.3-C's review): the same instance,
+# made, started, inspected and removed; the resolver it used, in the log.
+record create-network create "$(jq -cn --arg i "$IMAGE" '{image: $i, network: "pasta"}')" \
+  POST "$PREFIX/containers/create" "$WORK/create-network.json"
+ashub curl -sS -o /dev/null -X POST --unix-socket "$SOCK" "http://d$PREFIX/containers/$NAME/start"
+sleep 2
+record inspect-network inspect "$idargs" GET "$PREFIX/containers/$NAME/json"
+# pasta's own command line, as the host's process list has it.
+pasta_command=$(ps -eo args= | grep -E '^(/usr/bin/)?pasta( |$)' | head -n 1)
+echo "pasta: ${pasta_command:-not found}"
+jq --arg c "$pasta_command" '.observed = {pasta_command: (if $c == "" then null else $c end)}' \
+  "$OUT/inspect-network.json" > "$OUT/inspect-network.tmp" && mv "$OUT/inspect-network.tmp" "$OUT/inspect-network.json"
+echo "================ a name resolved with the network allowed ================"
+[ -n "$DRY" ] || pm exec "$NAME" /bin/sh -c 'cat /etc/resolv.conf; echo ---; nslookup example.com; echo "exit $?"; echo ---; cat /etc/hosts'
+ashub curl -sS -o /dev/null -X DELETE --unix-socket "$SOCK" "http://d$PREFIX/containers/$NAME?force=true"
 
 ########################################################################
 # The manifest: every answer recorded; the template stays the reference.
@@ -270,7 +327,7 @@ for f in "$OUT"/*.json; do
   echo "RECORDED|$ARCH|$(basename "$f")|$(jq -r '.response.status' "$f")"
 done
 echo "===== FIXTURES BASE64 BEGIN"
-tar -czf - -C "$OUT" . | base64 -w 76
+(cd "$OUT" && tar -czf - -- *.json) | base64 -w 76
 echo "===== FIXTURES BASE64 END"
 
 if [ -z "$DRY" ]; then

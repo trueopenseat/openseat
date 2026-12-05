@@ -2,11 +2,27 @@
 //! call").
 //!
 //! The body is the container's whole sandbox. Every field of §3's table is
-//! set here, for every role, to the value the table gives; nothing is left
-//! to the runtime's default unless the table says so (`userns` and
-//! `idmappings`, which stay at the rootless user's own namespace and are
-//! therefore absent). [`FIELDS`] lists the fields a body may hold, and a
-//! body holds exactly those.
+//! set here, for every role, to the value the table gives. So is every
+//! field the runtime user's or the host's `containers.conf` could
+//! otherwise decide and that matters for the sandbox or for what content
+//! sees (the namespaces, the OCI runtime, cgroups, devices, privilege, the
+//! restart policy, `/dev/shm`, the DNS search list, added hosts).
+//! [`FIELDS`] lists the fields a body holds, and a body holds exactly
+//! those. `idmappings` stays absent: the rootless user's own mapping is
+//! used, with `userns` pinned to it (`host`).
+//!
+//! [`check`] refuses a plan before any body is made:
+//!
+//! *   the name, the image id (never a name), the user and capabilities of
+//!     the role, a network only for the roles that may have one;
+//! *   mounts as §3's mount table and C91 give them ([`place_of`]): the
+//!     source equals the target; the source lies in one of the kind's
+//!     trees ([`DATA_ROOT`], [`RUN_ROOT`]) at a place the table names;
+//!     read-only where the table says read-only; no target on, over or
+//!     under another mount, the shim or `/tmp`;
+//! *   labels under `openseat.`, with `openseat.hub`;
+//! *   total sizes ([`MAX_COMMAND_BYTES`] and the others), so that every
+//!     container the Hub may make stays small in the runtime's answers.
 //!
 //! What comes from elsewhere (names, paths, the image's id, labels, the
 //! image's `PATH` and `LANG`, the shim's arguments) is checked first and
@@ -28,6 +44,15 @@ pub const SHIM_PATH: &str = "/usr/lib/openseat/shim";
 
 /// The Hub's system-call filter (C101), read by the runtime.
 pub const SECCOMP_PATH: &str = "/usr/lib/openseat/seccomp.json";
+
+/// The kind's tree of data (C89): `data`, `transfer` and `logs` under it.
+/// Piece 4.3-E's `openseat_types::podman::DATA_ROOT` names the same path;
+/// the kind should pass that one once both are merged.
+pub const DATA_ROOT: &str = "/var/lib/openseat-podman";
+
+/// The kind's tree of runtime directories (C89): `i`, `h` and `b` under
+/// it. The same as 4.3-E's `RUN_ROOT`.
+pub const RUN_ROOT: &str = "/run/openseat-ctr";
 
 /// The address pasta forwards DNS from, as on the `systemd` kind (C92).
 pub const DNS_ADDRESS: &str = "169.254.1.1";
@@ -56,6 +81,13 @@ pub const MAINT_CAPABILITIES: [&str; 4] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "F
 /// The CPU period the quota is given against, in microseconds.
 pub const CPU_PERIOD: u64 = 100_000;
 
+/// The OCI runtime every container runs under: the one Step 0 and Step 0b
+/// ran (crun 1.14), whose AppArmor profile AA1 rests on.
+pub const OCI_RUNTIME: &str = "crun";
+
+/// `/dev/shm`'s size, in bytes, as the recorded instance had it.
+pub const SHM_BYTES: u64 = 65_536_000;
+
 /// The prefix of every label of the Hub's (C93).
 pub const LABEL_PREFIX: &str = "openseat.";
 
@@ -64,6 +96,52 @@ pub const ROLE_LABEL: &str = "openseat.role";
 
 /// The label that holds the Hub's installation id; every plan must give it.
 pub const HUB_LABEL: &str = "openseat.hub";
+
+// ---- Total sizes ----------------------------------------------------
+//
+// The runtime keeps a container's command, labels and mounts and returns
+// them for every container in `list` (`GET /containers/json`), one answer
+// for all of the Hub's containers. Each size below is measured as Go's
+// JSON writes it ([`go_json_len`]: `<`, `>`, `&` and control characters
+// take 6 bytes), so it bounds what the runtime sends back, not only what
+// the Hub sends.
+//
+// One container in `list`: its command (at most 8 KiB), its labels (at
+// most 4 KiB), the destinations of its mounts (the plan's mounts at most
+// 8 KiB for sources and targets together, and a target equals its source,
+// so at most 4 KiB; the shim and `/tmp` add 30 bytes) and the fields of
+// fixed size or bounded by the runtime (the ids, the name of at most 253
+// bytes, the image's name, the state, the times: 560 bytes in the
+// recorded answer, counted as 2 KiB). So one container is at most
+// [`MAX_LISTED_BYTES`], 18 KiB, and `list`'s own cap of 32 MiB
+// (`api::MAX_LIST_BODY`) holds [`MAX_LISTED_CONTAINERS`], 1,820 of them.
+// What the Hub may have at once is `limits.host_instances` (200 by
+// default) instances, `limits.concurrent_runs` (4) runs,
+// `builds.concurrent` (2) builds, a few maintenance, probe and self-test
+// containers, and the stopped ones housekeeping has not yet removed.
+// Nothing in the configuration bounds `host_instances` today, so the
+// configuration must keep all of those under 1,820; see the report of
+// piece 4.3-C's review round.
+
+/// The command (the shim's arguments), as a JSON array.
+pub const MAX_COMMAND_BYTES: usize = 8 * 1024;
+/// The labels, the role's included, as a JSON object.
+pub const MAX_LABEL_BYTES: usize = 4 * 1024;
+/// The environment (`PATH` and `LANG`), as a JSON object.
+pub const MAX_ENV_BYTES: usize = 4 * 1024;
+/// The plan's mounts: every source and target, as JSON strings.
+pub const MAX_MOUNT_BYTES: usize = 8 * 1024;
+/// The whole body, as the Hub sends it.
+pub const MAX_BODY_BYTES: usize = 32 * 1024;
+/// One container in `list`, at most (see above).
+pub const MAX_LISTED_BYTES: usize = 18 * 1024;
+/// How many containers fit in `list`'s cap.
+pub const MAX_LISTED_CONTAINERS: usize = 1820;
+
+const _: () = assert!(
+    MAX_COMMAND_BYTES + MAX_LABEL_BYTES + MAX_MOUNT_BYTES / 2 + 2 * 1024 <= MAX_LISTED_BYTES
+);
+const _: () = assert!(MAX_LISTED_BYTES * MAX_LISTED_CONTAINERS <= super::api::MAX_LIST_BODY);
 
 /// The fields a create body holds: every one of them, and no other.
 pub const FIELDS: &[&str] = &[
@@ -79,15 +157,27 @@ pub const FIELDS: &[&str] = &[
     "work_dir",
     "cap_drop",
     "cap_add",
+    "privileged",
     "no_new_privileges",
     "seccomp_policy",
     "seccomp_profile_path",
+    "oci_runtime",
     "read_only_filesystem",
     "read_only_tmpfs",
     "umask",
+    "userns",
+    "pidns",
+    "ipcns",
+    "utsns",
+    "cgroupns",
+    "cgroups_mode",
+    "devices",
+    "shm_size",
     "netns",
     "network_options",
     "dns_server",
+    "dns_search",
+    "hostadd",
     "use_image_hosts",
     "use_image_resolve_conf",
     "publish_image_ports",
@@ -105,11 +195,12 @@ pub const FIELDS: &[&str] = &[
     "mounts",
     "stop_signal",
     "stop_timeout",
+    "restart_policy",
     "remove",
 ];
 
 /// What a container is for. It decides the shim's mode, the user, the
-/// capabilities and whether a network is allowed.
+/// capabilities, the mounts and whether a network is allowed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     Instance,
@@ -171,7 +262,8 @@ pub struct ImageEnv {
     pub lang: Option<String>,
 }
 
-/// One bind mount.
+/// One bind mount. The target must equal the source (§3 "Paths": each
+/// mount is at the same path inside as outside).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mount {
     pub source: PathBuf,
@@ -276,15 +368,15 @@ fn refuse(field: &'static str, reason: impl Into<String>) -> PlanError {
 
 /// The longest path accepted (`PATH_MAX` less its NUL).
 const MAX_PATH: usize = 4095;
-/// The longest label value, image variable and shim argument accepted.
+/// The longest label value and image variable accepted.
 const MAX_VALUE: usize = 4096;
 const MAX_LABEL_KEY: usize = 128;
 const MAX_LABELS: usize = 64;
 const MAX_MOUNTS: usize = 64;
-const MAX_SHIM_ARGS: usize = 4096;
-const MAX_SHIM_ARG: usize = 128 * 1024;
 /// The longest container name the runtime accepts.
 const MAX_NAME: usize = 253;
+/// The longest stop timeout.
+pub const MAX_STOP_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 
 /// Paths no plan may mount on, over, or under: the shim and `/tmp` are
 /// the body's own, the others are the runtime's.
@@ -299,6 +391,22 @@ fn shown(value: &str) -> String {
 
 fn has_control(value: &str) -> bool {
     value.chars().any(|c| c.is_control())
+}
+
+/// The length of `value` as a JSON string written by Go's `encoding/json`,
+/// quotes included: `"` and `\` take 2 bytes, `\n`, `\r` and `\t` 2,
+/// every other control character, `<`, `>`, `&`, U+2028 and U+2029 6.
+/// Never less than what any JSON writer makes of it.
+pub fn go_json_len(value: &str) -> usize {
+    2 + value
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' | '\n' | '\r' | '\t' => 2,
+            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => 6,
+            c if (c as u32) < 0x20 || c == '\u{7f}' => 6,
+            c => c.len_utf8(),
+        })
+        .sum::<usize>()
 }
 
 /// A path that is absolute, UTF-8, without control characters, without
@@ -345,6 +453,192 @@ fn within(inner: &str, outer: &str) -> bool {
         || (inner.starts_with(outer) && inner.as_bytes().get(outer.len()) == Some(&b'/'))
 }
 
+/// Where in the kind's trees a mount's source is, by §3's mount table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// `data/bundles/<space>/<bundle>`: read-only.
+    Bundle,
+    /// `data/envs/<key>`: read-only; read-write for its own build.
+    Env,
+    /// `data/spaces/<space>`: the space's data.
+    SpaceData,
+    /// `data/runs/<run>/work` and `data/runs/<run>/output`.
+    RunTree,
+    /// `logs/<name>.log`: one file.
+    Log,
+    /// `transfer/<op>`: maintenance only, at most one (C90).
+    Transfer,
+    /// `RUN_ROOT/i/<id>`: an instance's or run's runtime directory.
+    RunDir,
+    /// `RUN_ROOT/h/<id>`: the Hub socket's directory.
+    HubSocketDir,
+    /// `RUN_ROOT/b/<build>`: a build's proxy socket's directory.
+    ProxySocketDir,
+    /// Any deeper or other path under `data/<bundles|envs|spaces|runs>/`:
+    /// a tree maintenance works on, maintenance only.
+    DataTree,
+}
+
+impl Place {
+    fn as_str(self) -> &'static str {
+        match self {
+            Place::Bundle => "a bundle",
+            Place::Env => "an environment",
+            Place::SpaceData => "a space's data",
+            Place::RunTree => "a run's working copy or output",
+            Place::Log => "a log file",
+            Place::Transfer => "an operation's transfer directory",
+            Place::RunDir => "a runtime directory",
+            Place::HubSocketDir => "a Hub socket's directory",
+            Place::ProxySocketDir => "a build proxy's directory",
+            Place::DataTree => {
+                "a tree under `data` other than a whole bundle, environment, \
+                                space's data or run tree"
+            }
+        }
+    }
+}
+
+/// The place of a clean, absolute path in the kind's trees, or `None`
+/// when it lies at no place §3's mount table names: anywhere outside
+/// [`DATA_ROOT`] and [`RUN_ROOT`], the roots themselves, `data`,
+/// `transfer`, `logs`, `i`, `h`, `b` and the category directories under
+/// `data`.
+pub fn place_of(path: &str) -> Option<Place> {
+    let under = |root: &str| {
+        path.strip_prefix(root)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .map(|rest| rest.split('/').collect::<Vec<_>>())
+    };
+    if let Some(parts) = under(DATA_ROOT) {
+        return match parts.as_slice() {
+            ["data", "bundles", _, _] => Some(Place::Bundle),
+            ["data", "envs", _] => Some(Place::Env),
+            ["data", "spaces", _] => Some(Place::SpaceData),
+            ["data", "runs", _, "work" | "output"] => Some(Place::RunTree),
+            ["data", "bundles" | "envs" | "spaces" | "runs", _, ..] => Some(Place::DataTree),
+            ["logs", name] if name.len() > 4 && name.ends_with(".log") => Some(Place::Log),
+            ["transfer", _] => Some(Place::Transfer),
+            _ => None,
+        };
+    }
+    if let Some(parts) = under(RUN_ROOT) {
+        return match parts.as_slice() {
+            ["i", _] => Some(Place::RunDir),
+            ["h", _] => Some(Place::HubSocketDir),
+            ["b", _] => Some(Place::ProxySocketDir),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Whether `role` may mount `place`, and whether writable.
+fn mount_allowed(role: Role, place: Place, writable: bool) -> Result<(), String> {
+    let refused = |why: &str| Err(format!("{} {why}", place.as_str()));
+    match (role, place) {
+        // Maintenance: one tree under `data` or one runtime directory, at
+        // most one transfer directory, and its log (counted in `check`).
+        (Role::Maint, Place::HubSocketDir | Place::ProxySocketDir) => {
+            refused("is not mounted in a maintenance container")
+        }
+        (Role::Maint, _) => Ok(()),
+        (_, Place::Transfer) => refused("is mounted in maintenance containers only"),
+        (_, Place::DataTree) => refused("is mounted in maintenance containers only"),
+        (_, Place::Bundle) if writable => refused("is read-only"),
+        (Role::Build, Place::Env) => Ok(()),
+        (_, Place::Env) if writable => refused("is read-only but for its own build"),
+        _ => Ok(()),
+    }
+}
+
+fn check_mounts(plan: &ContainerPlan) -> Result<(), PlanError> {
+    let role = plan.role;
+    if plan.mounts.len() > MAX_MOUNTS {
+        return Err(refuse("mounts", format!("more than {MAX_MOUNTS} mounts")));
+    }
+    let mut targets: Vec<String> = Vec::new();
+    let (mut trees, mut transfers, mut logs) = (0, 0, 0);
+    let mut bytes = 0usize;
+    for mount in &plan.mounts {
+        let source = clean_path(&mount.source, "mounts")?;
+        let target = clean_path(&mount.target, "mounts")?;
+        bytes += go_json_len(&source) + go_json_len(&target);
+        if source != target {
+            return Err(refuse(
+                "mounts",
+                format!(
+                    "{} is mounted at {}; a mount is at the same path inside as outside",
+                    shown(&source),
+                    shown(&target)
+                ),
+            ));
+        }
+        for reserved in RESERVED_TARGETS {
+            if within(&target, reserved) || within(reserved, &target) {
+                return Err(refuse(
+                    "mounts",
+                    format!("{} would cover or lie inside `{reserved}`", shown(&target)),
+                ));
+            }
+        }
+        let Some(place) = place_of(&source) else {
+            return Err(refuse(
+                "mounts",
+                format!(
+                    "{} is not a place of the kind's trees that a container mounts (§3); \
+                     sources lie under `{DATA_ROOT}/data`, `{DATA_ROOT}/transfer`, \
+                     `{DATA_ROOT}/logs` and `{RUN_ROOT}`",
+                    shown(&source)
+                ),
+            ));
+        };
+        mount_allowed(role, place, mount.writable).map_err(|why| {
+            refuse(
+                "mounts",
+                format!(
+                    "{}: {why} for a {} container",
+                    shown(&source),
+                    role.as_str()
+                ),
+            )
+        })?;
+        match place {
+            Place::Transfer => transfers += 1,
+            Place::Log => logs += 1,
+            _ => trees += 1,
+        }
+        for other in &targets {
+            if within(&target, other) || within(other, &target) {
+                return Err(refuse(
+                    "mounts",
+                    format!(
+                        "{} and {} are one inside the other (or the same); no mount lies \
+                         inside another",
+                        shown(&target),
+                        shown(other)
+                    ),
+                ));
+            }
+        }
+        targets.push(target);
+    }
+    if role == Role::Maint && (trees > 1 || transfers > 1 || logs > 1) {
+        return Err(refuse(
+            "mounts",
+            "maintenance mounts one tree under `data` or one runtime directory, at most one \
+             transfer directory and at most one log",
+        ));
+    }
+    if bytes > MAX_MOUNT_BYTES {
+        return Err(refuse(
+            "mounts",
+            format!("the paths take more than {MAX_MOUNT_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}
+
 fn check_value(value: &str, field: &'static str, max: usize) -> Result<(), PlanError> {
     if value.len() > max {
         return Err(refuse(field, format!("longer than {max} bytes")));
@@ -384,9 +678,13 @@ pub fn is_image_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn check_label_key(key: &str) -> Result<(), PlanError> {
+/// Whether `key` is a label key of the Hub's: `openseat.` followed by
+/// parts of lowercase letters, digits, `_` and `-`, each starting with a
+/// letter or a digit, joined by `.`; at most 128 bytes. No such key holds
+/// `=`, a space or a pattern character.
+pub fn is_label_key(key: &str) -> bool {
     let rest = key.strip_prefix(LABEL_PREFIX).unwrap_or("");
-    let good = !rest.is_empty()
+    !rest.is_empty()
         && key.len() <= MAX_LABEL_KEY
         && rest.split('.').all(|part| {
             part.bytes()
@@ -395,8 +693,11 @@ fn check_label_key(key: &str) -> Result<(), PlanError> {
                 && part
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-        });
-    if good {
+        })
+}
+
+fn check_label_key(key: &str) -> Result<(), PlanError> {
+    if is_label_key(key) {
         Ok(())
     } else {
         Err(refuse(
@@ -448,35 +749,18 @@ pub fn check(plan: &ContainerPlan) -> Result<(), PlanError> {
         return Err(refuse("env", "the image's `PATH` is empty"));
     }
     check_value(&plan.image_env.path, "env", MAX_VALUE)?;
+    let mut env_bytes = go_json_len("PATH") + go_json_len(&plan.image_env.path);
     if let Some(lang) = &plan.image_env.lang {
         check_value(lang, "env", MAX_VALUE)?;
+        env_bytes += go_json_len("LANG") + go_json_len(lang);
     }
-    if plan.mounts.len() > MAX_MOUNTS {
-        return Err(refuse("mounts", format!("more than {MAX_MOUNTS} mounts")));
+    if env_bytes > MAX_ENV_BYTES {
+        return Err(refuse(
+            "env",
+            format!("`PATH` and `LANG` take more than {MAX_ENV_BYTES} bytes"),
+        ));
     }
-    let mut targets: Vec<String> = Vec::new();
-    for mount in &plan.mounts {
-        clean_path(&mount.source, "mounts")?;
-        let target = clean_path(&mount.target, "mounts")?;
-        if target == "/" {
-            return Err(refuse("mounts", "nothing is mounted on `/`"));
-        }
-        for reserved in RESERVED_TARGETS {
-            if within(&target, reserved) || within(reserved, &target) {
-                return Err(refuse(
-                    "mounts",
-                    format!("{} would cover or lie inside `{reserved}`", shown(&target)),
-                ));
-            }
-        }
-        if targets.contains(&target) {
-            return Err(refuse(
-                "mounts",
-                format!("{} is mounted twice", shown(&target)),
-            ));
-        }
-        targets.push(target);
-    }
+    check_mounts(plan)?;
     if plan.tmp_bytes == 0 {
         return Err(refuse("mounts", "`/tmp` has no size"));
     }
@@ -501,6 +785,7 @@ pub fn check(plan: &ContainerPlan) -> Result<(), PlanError> {
     if plan.labels.len() > MAX_LABELS {
         return Err(refuse("labels", format!("more than {MAX_LABELS} labels")));
     }
+    let mut label_bytes = go_json_len(ROLE_LABEL) + go_json_len(role.as_str());
     for (key, value) in &plan.labels {
         check_label_key(key)?;
         if key == ROLE_LABEL {
@@ -510,6 +795,13 @@ pub fn check(plan: &ContainerPlan) -> Result<(), PlanError> {
             ));
         }
         check_value(value, "labels", MAX_VALUE)?;
+        label_bytes += go_json_len(key) + go_json_len(value);
+    }
+    if label_bytes > MAX_LABEL_BYTES {
+        return Err(refuse(
+            "labels",
+            format!("the labels take more than {MAX_LABEL_BYTES} bytes"),
+        ));
     }
     if plan.labels.get(HUB_LABEL).is_none_or(|v| v.is_empty()) {
         return Err(refuse(
@@ -530,21 +822,17 @@ pub fn check(plan: &ContainerPlan) -> Result<(), PlanError> {
             ));
         }
     }
-    if plan.shim_args.len() > MAX_SHIM_ARGS {
-        return Err(refuse(
-            "command",
-            format!("more than {MAX_SHIM_ARGS} arguments"),
-        ));
-    }
+    let mut command_bytes = 2usize;
     for arg in &plan.shim_args {
-        if arg.len() > MAX_SHIM_ARG {
-            return Err(refuse(
-                "command",
-                format!("an argument is longer than {MAX_SHIM_ARG} bytes"),
-            ));
-        }
         if arg.contains('\0') {
             return Err(refuse("command", "an argument holds a NUL byte"));
+        }
+        command_bytes = command_bytes.saturating_add(go_json_len(arg) + 1);
+        if command_bytes > MAX_COMMAND_BYTES {
+            return Err(refuse(
+                "command",
+                format!("the command takes more than {MAX_COMMAND_BYTES} bytes"),
+            ));
         }
     }
     let mut caps: Vec<&str> = plan.capabilities.clone();
@@ -568,7 +856,7 @@ pub fn check(plan: &ContainerPlan) -> Result<(), PlanError> {
             },
         ));
     }
-    if plan.stop_timeout > Duration::from_secs(24 * 3600) {
+    if plan.stop_timeout > MAX_STOP_TIMEOUT {
         return Err(refuse("stop_timeout", "longer than a day"));
     }
     Ok(())
@@ -584,7 +872,8 @@ fn bind(source: &str, target: &str, writable: bool) -> Value {
 }
 
 /// The body of `POST /containers/create` for the plan: every field of
-/// [`FIELDS`], each with the value §3's table gives (C93).
+/// [`FIELDS`], each with the value §3's table gives (C93), and no larger
+/// than [`MAX_BODY_BYTES`].
 pub fn create_body(plan: &ContainerPlan) -> Result<Value, PlanError> {
     check(plan)?;
 
@@ -633,7 +922,7 @@ pub fn create_body(plan: &ContainerPlan) -> Result<Value, PlanError> {
     let stop_timeout =
         plan.stop_timeout.as_secs() + u64::from(plan.stop_timeout.subsec_nanos() > 0);
 
-    Ok(json!({
+    let mut body = json!({
         "name": plan.name,
         "image": plan.image_id,
         "entrypoint": [SHIM_PATH],
@@ -646,15 +935,31 @@ pub fn create_body(plan: &ContainerPlan) -> Result<Value, PlanError> {
         "work_dir": plan.work_dir.to_str().unwrap_or_default(),
         "cap_drop": ["ALL"],
         "cap_add": cap_add,
+        "privileged": false,
         "no_new_privileges": true,
         "seccomp_policy": "default",
         "seccomp_profile_path": SECCOMP_PATH,
+        "oci_runtime": OCI_RUNTIME,
         "read_only_filesystem": true,
         "read_only_tmpfs": false,
         "umask": "0077",
+        "userns": {"nsmode": "host"},
+        "pidns": {"nsmode": "private"},
+        "ipcns": {"nsmode": "shareable"},
+        "utsns": {"nsmode": "private"},
+        "cgroupns": {"nsmode": "private"},
+        "cgroups_mode": "enabled",
+        "devices": [],
+        "shm_size": SHM_BYTES,
+    });
+    // In two parts: one `json!` of every field passes the macro's
+    // recursion limit.
+    let rest = json!({
         "netns": netns,
         "network_options": network_options,
         "dns_server": dns_server,
+        "dns_search": ["."],
+        "hostadd": [],
         "use_image_hosts": false,
         "use_image_resolve_conf": false,
         "publish_image_ports": false,
@@ -676,8 +981,22 @@ pub fn create_body(plan: &ContainerPlan) -> Result<Value, PlanError> {
         "mounts": mounts,
         "stop_signal": 15,
         "stop_timeout": stop_timeout,
+        "restart_policy": "no",
         "remove": false,
-    }))
+    });
+    if let (Some(fields), Value::Object(rest)) = (body.as_object_mut(), rest) {
+        fields.extend(rest);
+    }
+    let size = serde_json::to_vec(&body)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX);
+    if size > MAX_BODY_BYTES {
+        return Err(refuse(
+            "body",
+            format!("the body would take {size} bytes, more than {MAX_BODY_BYTES}"),
+        ));
+    }
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -704,5 +1023,23 @@ mod tests {
         assert_eq!(limits.cpu_quota, 150_000);
         assert_eq!(limits.memory_bytes, 512 << 20);
         assert_eq!(limits.pids, 256);
+    }
+
+    #[test]
+    fn go_json_len_is_never_less_than_serdes() {
+        for s in [
+            "",
+            "a",
+            "\"\\",
+            "<&>",
+            "\n\t\u{1}\u{7f}",
+            "é\u{2028}",
+            "plain path/x",
+        ] {
+            let serde = serde_json::to_string(s).unwrap().len();
+            assert!(go_json_len(s) >= serde, "{s:?}");
+        }
+        assert_eq!(go_json_len("<"), 8);
+        assert_eq!(go_json_len("ab"), 4);
     }
 }
