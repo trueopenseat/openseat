@@ -416,6 +416,20 @@ with a separate mount of `/proc`). The capability that would also decide
 it, `CAP_SYS_PTRACE`, is not in the helper's bounding set and is not
 added.
 
+The files of `/proc` are read as bytes: a process may give itself a name
+that is not text (`prctl(PR_SET_NAME)`), and it is still listed. A listed
+process whose `status` or `stat` cannot be read for a reason other than
+that it has gone (`ENOENT`, `ESRCH`) is not skipped: the check refuses
+and names it (C128(9)). This fits with the rule above. Where `hidepid=`
+hides other users, pid 1 is hidden too, so the check refuses before any
+single process and gives the `hidepid=` advice. A single process that
+cannot be read while pid 1 can points at something else, such as a
+security module, and the message names the process and the error. A
+process is live while any of its threads is: when its first thread has
+ended (state `Z` in `/proc/<pid>/stat`) the threads of `/proc/<pid>/task/`
+are read, and the control group is read from a live one (C128(8)). Only
+a process with no live thread counts for nothing.
+
 ### Why the walk cannot be turned against root
 
 The trees are hostile: the space's user wrote the data, and the Hub's user

@@ -100,6 +100,9 @@ pub struct Policy {
     /// After how long a space that is still busy is answered with since
     /// when and what holds it (C121(5)): five minutes, except in tests.
     pub busy_report_after: Duration,
+    /// How long a request waits for the lock on the accounts before it
+    /// answers "busy" ([`users::ACCOUNTS_LOCK_WAIT`]; shorter in tests).
+    pub accounts_lock_wait: Duration,
 }
 
 /// Refuses a configuration with a backend of kind `process`, the testing
@@ -212,6 +215,7 @@ impl Policy {
             dynamic_uid_dir: PathBuf::from(ids::DYNAMIC_UID_DIR),
             getent: PathBuf::from(ids::GETENT),
             busy_report_after: BUSY_REPORT_AFTER,
+            accounts_lock_wait: users::ACCOUNTS_LOCK_WAIT,
         })
     }
 
@@ -668,13 +672,52 @@ impl Helper {
 
     /// The helper's lock: its own threads by a mutex, and every other
     /// process that writes accounts (`restore-accounts`, run by the early
-    /// unit) by the lock file in the records' directory (C124(9)). When
-    /// that file cannot be taken, the failure is logged and the mutex
-    /// alone is held.
-    pub(crate) fn lock(&self) -> Locked<'_> {
+    /// unit) by the lock file in the records' directory (C124(9)).
+    ///
+    /// The mutex comes first, then the file; the early unit takes only
+    /// the file, and [`Self::account`] only the file, without the mutex,
+    /// so no two holders wait for each other in turn. Nothing that holds
+    /// this lock takes the file again (see [`users::lock_accounts`]).
+    /// The file is waited for at most [`Policy::accounts_lock_wait`]: then
+    /// the request answers "busy" (C128(11)), and the threads queued on
+    /// the mutex behind it each wait at most as long again.
+    pub(crate) fn lock(&self) -> Done<Locked<'_>> {
         let guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
-        let accounts = match users::lock_accounts(&self.policy.userdb) {
-            Ok(lock) => Some(lock),
+        let accounts = self.lock_accounts()?;
+        Ok(Locked {
+            _accounts: accounts,
+            _guard: guard,
+        })
+    }
+
+    /// [`Self::lock`] for a clean-up, which has no answer to give "busy"
+    /// in: when the lock file stays held, that is logged and the mutex
+    /// alone is held.
+    pub(crate) fn lock_even_if_busy(&self) -> Locked<'_> {
+        let guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let accounts = self.lock_accounts().unwrap_or_else(|refusal| {
+            self.log.write(&Record::new(Event::Failed, refusal.message));
+            None
+        });
+        Locked {
+            _accounts: accounts,
+            _guard: guard,
+        }
+    }
+
+    /// The lock file on the accounts alone. Busy when another holder kept
+    /// it for the whole wait. When it cannot be made or opened, the
+    /// failure is logged and nothing is held, as before the lock existed.
+    fn lock_accounts(&self) -> Done<Option<users::AccountsLock>> {
+        match users::lock_accounts(&self.policy.userdb, self.policy.accounts_lock_wait) {
+            Ok(lock) => Ok(Some(lock)),
+            Err(e @ users::LockError::Held(_)) => Err(Refusal::new(
+                HelperErrorCode::Busy,
+                format!(
+                    "the accounts in `{}` are being written: {e}; ask again",
+                    self.policy.userdb.display()
+                ),
+            )),
             Err(e) => {
                 self.log.write(&Record::new(
                     Event::Failed,
@@ -683,12 +726,8 @@ impl Helper {
                         self.policy.userdb.display()
                     ),
                 ));
-                None
+                Ok(None)
             }
-        };
-        Locked {
-            _accounts: accounts,
-            _guard: guard,
         }
     }
 
@@ -761,8 +800,16 @@ impl Helper {
         Ok(Some(dir))
     }
 
-    /// systemd starts a unit only as a user that has an account.
+    /// systemd starts a unit only as a user that has an account. Takes
+    /// the lock file on the accounts while it writes (C128(11)); call
+    /// without the helper's lock, else [`Self::account_held`].
     pub(crate) fn account(&self, user: Owner) -> Done<()> {
+        let _accounts = self.lock_accounts()?;
+        self.account_held(user)
+    }
+
+    /// [`Self::account`], with the helper's lock held.
+    pub(crate) fn account_held(&self, user: Owner) -> Done<()> {
         users::ensure_account(&self.policy.userdb, user.uid).map_err(Refusal::failed)
     }
 
@@ -1324,7 +1371,7 @@ impl Helper {
             Err(FileError::NotFound(_)) => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         // The socket the instance listened on is expected there.
         let removal =
             files::remove_foreign(&run, self.policy.hub.uid, Some(OsStr::new(SOCKET_NAME)))?;
@@ -1377,7 +1424,7 @@ impl Helper {
 /// could not be done and every collision found.
 pub fn restore_accounts(policy: &Policy) -> Vec<String> {
     // Not beside a helper that writes or removes accounts (C124(9)).
-    let _lock = match users::lock_accounts(&policy.userdb) {
+    let _lock = match users::lock_accounts(&policy.userdb, policy.accounts_lock_wait) {
         Ok(lock) => lock,
         Err(e) => {
             return vec![format!(
@@ -1558,7 +1605,10 @@ impl Helper {
     /// [`restore_accounts`] under the helper's lock, as the helper does
     /// when it starts.
     pub fn restore_accounts(&self) -> Vec<String> {
-        let _guard = self.lock();
+        let _guard = match self.lock() {
+            Ok(guard) => guard,
+            Err(refusal) => return vec![refusal.message],
+        };
         restore_accounts_locked(&self.policy)
     }
 
@@ -1596,7 +1646,7 @@ impl Helper {
                     break;
                 }
                 let user = Owner { uid: id, gid: id };
-                self.account(user)?;
+                self.account_held(user)?;
                 let dynamic = ids::dynamic_ids(&self.policy.dynamic_uid_dir);
                 if !dynamic.as_ref().is_ok_and(|dynamic| !dynamic.contains(&id)) {
                     users::remove_account(&self.policy.userdb, id);
@@ -1625,7 +1675,7 @@ impl Helper {
 
     fn prepare_space(&self, space: SpaceId) -> Done<Reply> {
         self.refuse_while_moving(space)?;
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let data = self.data_root()?;
         let reply = Reply::Path {
             path: self.policy.layout.space_data(space),
@@ -1653,7 +1703,7 @@ impl Helper {
 
     fn remove_space(&self, space: SpaceId) -> Done<Reply> {
         self.refuse_while_moving(space)?;
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let data = self.data_root()?;
         let name = space.to_string();
         let spaces = match files::open_dir(&data, OsStr::new("spaces")) {
@@ -1723,7 +1773,7 @@ impl Helper {
     }
 
     fn prepare_build(&self, build: BuildId, key: &str) -> Done<Reply> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let data = self.data_root()?;
         let builds = files::open_dir(&data, OsStr::new("builds"))?;
         let name = build.to_string();
@@ -1771,7 +1821,7 @@ impl Helper {
     }
 
     fn remove_build(&self, build: BuildId, key: &str) -> Done<Reply> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         if self.build_is_running(build)? {
             return Err(Refusal::refused(
                 "the build's unit is still running; stop it first",
@@ -1809,7 +1859,7 @@ impl Helper {
     }
 
     fn finish_build(&self, build: BuildId, key: &str) -> Done<Reply> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         // The hand-over looks at every file once. Nothing may still be
         // writing to the tree.
         if self.build_is_running(build)? {
@@ -1992,6 +2042,7 @@ impl Helper {
                 ids::Place::Unit(unit) if own.contains(&unit) => continue,
                 ids::Place::Unit(unit) => format!("unit `{unit}`"),
                 ids::Place::NoUnit => "in no unit".to_owned(),
+                ids::Place::Unknown(why) => format!("whose place cannot be read: {why}"),
             };
             return Err(Refusal::refused(format!(
                 "process {pid} ({held_by}) runs as id {id} of this space and is not one of \
@@ -2114,6 +2165,7 @@ impl Helper {
                 }
                 ids::Place::Unit(unit) => format!("unit `{unit}`, which is not stopping"),
                 ids::Place::NoUnit => "in no unit".to_owned(),
+                ids::Place::Unknown(why) => format!("whose place cannot be read: {why}"),
             };
             return Err(Refusal::refused(format!(
                 "process {pid} ({held_by}) runs as this space's user; it must end first"
@@ -2196,7 +2248,7 @@ impl Helper {
 
     fn space_data_empty(&self, space: SpaceId) -> Done<Reply> {
         let _taken = self.moving(space)?;
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let data = self.data_root()?;
         // Not "empty" while the data is in `moving` or half taken (J9).
         self.refuse_unfinished_move(&data, space)?;
@@ -2238,7 +2290,7 @@ impl Helper {
         };
         // Where things are, under the lock.
         let (tree, user, fresh) = {
-            let _guard = self.lock();
+            let _guard = self.lock()?;
             let data = self.data_root()?;
             let moving = self.moving_dir(&data)?;
             let home = self.space_home(&data, space)?;
@@ -2287,7 +2339,7 @@ impl Helper {
             // lock: no unit of the space runs or starts meanwhile, and
             // nobody else can write to the space's directory.
             files::give_space_tree(&tree, user, hub, false, stop)?;
-            let _guard = self.lock();
+            let _guard = self.lock()?;
             let data = self.data_root()?;
             let moving = self.moving_dir(&data)?;
             let home = self
@@ -2311,7 +2363,7 @@ impl Helper {
         // The walk: every entry of the space's user becomes the Hub's
         // user's, the top last.
         files::give_space_tree(&tree, user, hub, true, stop)?;
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         // The account goes before the id is freed, and both under the
         // lock: the id is free once the top is the Hub's (C117(3)), and a
         // space given it next must not find this one's account. A last
@@ -2357,7 +2409,7 @@ impl Helper {
         // before anything changes: a refused tree stays the Hub's, where
         // it was. Nothing is made while it is looked for.
         let neutral = {
-            let _guard = self.lock();
+            let _guard = self.lock()?;
             let data = self.data_root()?;
             let moving = match files::open_dir(&data, OsStr::new("moving")) {
                 Ok(moving) => {
@@ -2389,7 +2441,7 @@ impl Helper {
             files::give_space_tree(tree, None, hub, false, stop)?;
         }
         let (tree, user) = {
-            let _guard = self.lock();
+            let _guard = self.lock()?;
             let data = self.data_root()?;
             match neutral {
                 Some(tree) => {
@@ -2507,7 +2559,7 @@ impl Helper {
         };
         files::give_space_tree(&tree, Some(hub), user, true, stop)?;
         // The walk has ended: the tree is the space's.
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let data = self.data_root()?;
         if let Some(home) = self.space_home(&data, space)? {
             files::remove_own_file(&home, OsStr::new(TAKING))?;

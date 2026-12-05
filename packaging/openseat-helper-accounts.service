@@ -17,17 +17,25 @@
 # stays active after it ran (RemainAfterExit=yes), so a later start of a
 # service does not run it again.
 #
-# What it does not cover: a data directory that is not mounted by
-# local-fs.target (a network or `nofail` mount; RequiresMountsFor= below
-# then orders this unit after it, which may be too late, or fails it), and
-# services without default dependencies that use dynamic users, which may
-# start beside it. Every start of a unit of a space checks the space's id
-# again in any case. An installation whose `server.data_dir` is not
-# /var/lib/openseat adds a drop-in with `RequiresMountsFor=` and
-# `ReadWritePaths=` for its directory (docs/platforms.md).
+# It is ordered after the local file systems only, and requires no mount.
+# A data directory on a network mount therefore makes no ordering cycle:
+# such a mount comes after the network, which comes after sysinit.target,
+# which comes after this unit. When the data directory is still empty (not
+# mounted yet, or a host where the Hub has not run), the condition below
+# skips the unit; that is not a failure. The helper writes the accounts
+# again when it starts, after the data directory's mount.
 #
-# Start it by hand only while the helper is stopped:
-# `systemctl restart openseat-helper` does the same under its own lock.
+# What it does not cover: a data directory that is not mounted by
+# local-fs.target (a network or `nofail` mount), and services without
+# default dependencies that use dynamic users, which may start beside it.
+# Every start of a unit of a space checks the space's id again in any
+# case. An installation whose `server.data_dir` is not /var/lib/openseat
+# adds a drop-in that names its directory in the condition and in
+# `ReadWritePaths=` (docs/platforms.md).
+#
+# The lock waits at most 10 seconds for the helper; the start has a time
+# limit. `systemctl restart openseat-helper` does the same as a start of
+# this unit, under the helper's own lock.
 
 [Unit]
 Description=True Open Seat: accounts of the helper's user ids
@@ -37,12 +45,14 @@ After=local-fs.target systemd-sysusers.service systemd-tmpfiles-setup.service
 Before=sysinit.target shutdown.target
 Conflicts=shutdown.target
 ConditionPathExists=/etc/openseat/hub.toml
-# The packaged data directory, `server.data_dir`'s default.
-RequiresMountsFor=/var/lib/openseat
+# The packaged data directory, `server.data_dir`'s default: nothing to do
+# while it is empty.
+ConditionDirectoryNotEmpty=/var/lib/openseat
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+TimeoutStartSec=90
 User=root
 ExecStart=/usr/lib/openseat/openseat-helper restore-accounts --config /etc/openseat/hub.toml
 UMask=0077

@@ -5305,3 +5305,70 @@ These changes follow C122 and C124(8).
   `an_end_whose_result_cannot_be_written_is_answered_all_the_same`,
   `each_end_answered_without_a_result_is_written_as_itself`, and
   `the_result_appears_whole` now also for a result that is there.
+
+### Stage 4, piece 4.3-J: changed after its fifth review
+
+Decision C128, points (8) to (12).
+
+- A process is live while any of its threads is (C128(8)). The state in
+  `/proc/<pid>/stat` is that of the first thread. When that thread has
+  ended (`Z`) while others run, the helper reads the threads of
+  `/proc/<pid>/task/` and takes the control group from a live one. Only
+  a process with no live thread counts for nothing. When the thread it
+  read ends meanwhile, it reads again, at most 8 times, and then
+  refuses. Before, such a process was taken for gone, and a start of the
+  space whose id it held went ahead.
+- The files of `/proc` are read as bytes, and `stat` is parsed after its
+  last `)` (C128(9)). A process whose name is not text is now listed;
+  before, it was left out, and its id could be chosen for a new space.
+  A listed process whose `status` or `stat` cannot be read for a reason
+  other than that it is gone (`ENOENT`, `ESRCH`), or does not read as
+  one, makes the list fail, and with it `free_ids`, the start check and
+  `in_use`. One whose place cannot be read after the list is
+  `ids::Place::Unknown`, which refuses and names it. With `hidepid=`,
+  pid 1 is hidden too, so the earlier refusal, with what to change,
+  comes first.
+- `openseat-helper-accounts.service` is ordered after the local file
+  systems only and requires no mount (C128(10)). `RequiresMountsFor=`
+  is gone: with a data directory on a network mount it made an ordering
+  cycle at boot, since such a mount comes after the network and so
+  after `sysinit.target`. While `/var/lib/openseat` is empty (not
+  mounted yet) the unit is skipped by `ConditionDirectoryNotEmpty=`,
+  which is not a failure; the helper's own start writes the accounts.
+  It has `TimeoutStartSec=90`. Another data directory needs a drop-in
+  with the condition and `ReadWritePaths=` (`docs/platforms.md`).
+- Every writer of the accounts takes the lock on them, the start paths
+  too (`Helper::account`, which takes only the lock file;
+  `account_held` with the helper's lock held), and waits for it at most
+  10 seconds (`users::ACCOUNTS_LOCK_WAIT`, `Policy::accounts_lock_wait`),
+  after which the request answers `busy` (C128(11)). `Helper::lock` now
+  returns `Done<Locked>`; a probe's clean-up, which has no answer to
+  give, uses `lock_even_if_busy`. `restore-accounts` waits as long and
+  then reports that the lock was held. No dead-lock: the helper takes
+  its mutex and then the file, `account()` and the early unit take the
+  file alone, and nothing that holds the helper's lock takes the file
+  again (`flock` belongs to the open file, so a second open in the same
+  process would wait for the first).
+- `getent`'s group is ended and its leader reaped also when the wait
+  for the leader fails (C128(12)).
+- Every host test of the helper cleans up through its `World`: when it
+  is dropped, also after a failure, it stops the units the test asked
+  the helper for, stops the units the test started itself and removes
+  their unit files, then removes the spaces the test prepared and the
+  accounts of its range (C128(12)). The separate guard of three tests
+  is gone. The early unit's test also checks that the unit is skipped
+  while the data directory is empty, and that it requires no mount.
+- Tests:
+  - `a_process_whose_first_thread_ended_is_live_while_another_runs`,
+    `a_first_thread_that_ends_while_it_is_read_leaves_its_process_live`,
+    `a_process_with_a_name_that_is_not_text_is_listed`,
+    `a_process_that_cannot_be_read_is_not_skipped` and
+    `a_failed_wait_for_getent_ends_its_group_and_reaps_it` (`ids.rs`);
+  - `the_wait_for_the_lock_on_the_accounts_ends` (`users.rs`);
+  - `a_process_whose_first_thread_ended_and_another_runs_holds_the_id`,
+    `a_process_whose_name_is_not_text_holds_the_id`,
+    `a_process_whose_state_cannot_be_read_refuses` and
+    `a_start_waits_for_the_lock_on_the_accounts_and_then_answers_busy`
+    (`tests/hostile.rs`). `a_zombie_of_the_space_s_id_holds_nothing`
+    stays, for a real zombie;
+  - the early unit's lines in `tests/packaging.rs`.
