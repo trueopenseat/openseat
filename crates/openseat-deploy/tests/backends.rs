@@ -740,3 +740,48 @@ async fn the_spec_of_a_space_on_no_backend_is_reported_as_unreadable() {
     assert!(specs.failed.is_empty(), "{:?}", specs.failed);
     assert_eq!(specs.wanted.len(), 1);
 }
+
+/// [4.1-B] C3 of the review of its fixes: `admin backends stop` during a
+/// build on that backend returns without waiting for the build. The
+/// deployment fails with `backend.stopped` in its Restore phase, its
+/// environment is not recorded as ready, and nothing is started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_during_a_build_does_not_wait_for_it_and_records_nothing_ready() {
+    let (hub, b) = Hub::with_backends_a_and_b().await;
+    let admin = hub.administrator("operator").await;
+    let space = hub.space("sales").await;
+    b.hold_prepare(true);
+    let begun = hub
+        .begin(
+            space.id,
+            &fastapi_files(&naming("sales", Some("b")), MAIN_PY),
+        )
+        .await;
+    hub.until("the build to begin", || async { b.prepares_begun() == 1 })
+        .await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        hub.deployer
+            .set_backend_state("b", BackendState::Stopped, admin),
+    )
+    .await
+    .expect("the stop does not wait for the build")
+    .unwrap();
+    let ended = hub.finish(begun.id).await;
+    hub.assert_failed(&ended, ErrorCode::BackendStopped, Phase::Restore)
+        .await;
+    assert!(
+        hub.store
+            .list_environments_in_state(EnvironmentState::Ready)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !b.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Start { .. }))
+    );
+    b.hold_prepare(false);
+}
