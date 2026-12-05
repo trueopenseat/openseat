@@ -952,6 +952,30 @@ status 503, when a space is made `public`. That backend does not isolate
 content, so the Hub does not show its spaces to the world. Use `private` or
 `all_users`.
 
+The same refusal comes from any backend that is unprotected while
+`[safeguards] allow_unprotected` is not set: a `systemd` backend whose
+probe found `distinct_identity` missing or partial, or `fs_isolation`
+missing, for instances or for builds, and one whose last recorded check
+cannot be read (those two protections are then held missing until a
+probe decides them). A protection a later probe left `PENDING` keeps what
+the last probe that decided it found. It applies to every way a space
+becomes `public`:
+
+*   `openseat access visibility public` (`PUT /access`), and creating a space
+    as `public`;
+*   the first deployment of a space whose `openseat.toml` has `[access]
+    visibility = "public"`. That deployment is refused in its plan phase.
+    If the backend is found unprotected while the deployment is being
+    built, the deployment still succeeds but the space keeps its
+    visibility, and the deployment's log says ``[access] visibility =
+    "public"` was not applied``.
+
+A `systemd` backend that is not decided yet (`PENDING`, the helper not
+answering) does not refuse `public` by itself; a protection that
+`isolation.require` lists still refuses deployments as above. What the
+backend lacks and what to do is under
+[`safeguards.backend_unprotected`](#safeguardsbackend_unprotected).
+
 ### `storage.no_space`
 
 HTTP 503. Fault: operator.
@@ -1719,11 +1743,21 @@ not get to a protection's attempts changes nothing the safeguards read,
 and is not recorded. At start each backend begins from its last recorded
 check, so a Hub restarted while the helper is down keeps withholding
 what it withheld before; a protection is pending only where no probe
-ever decided it. `openseat-hub check` then says `as decided by the probe
-recorded at <time>`, and `openseat admin status` shows the protection
-as it was decided, with that time as `established at`. A database from
-stage 3d holds no recorded check, so the upgrade starts with nothing
-decided.
+ever decided it. What a probe decided is recorded before the Hub acts on
+it: a probe that finds a protection present again lifts nothing until
+it is recorded, and when the database cannot record it the Hub logs an
+error and keeps withholding. A recorded check that cannot be read (a
+damaged row, an older format) holds `distinct_identity` and
+`fs_isolation` missing until a probe decides them, and says so in the
+log, in `check` and in `admin status` ("the last recorded check cannot
+be read"). `openseat-hub check` says `as decided by an earlier probe
+(<protection> at <time>)`, the time of the probe that decided it, not
+of a later one. In `openseat admin status`, a protection the backend
+declares pending now is shown `PENDING`, with when it was last decided,
+never as present: a deployment that requires it is refused as pending.
+`established at` is the time of the last probe that answered. A
+database from stage 3d holds no recorded check, so the upgrade starts
+with nothing decided.
 
 **What was stored before.** Secrets, integrations and connections the
 Hub held before a backend was found unprotected are not deleted, and

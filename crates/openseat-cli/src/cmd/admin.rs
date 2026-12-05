@@ -769,10 +769,21 @@ fn status(ctx: &Ctx) -> Result<()> {
             }
         );
         for p in &s.backend.protections {
+            let state = if p.present {
+                "present".to_owned()
+            } else if p.pending {
+                // What a deployment that requires it reads (C109).
+                let last = p
+                    .decided_at
+                    .map(|at| format!(", last decided at {at}"))
+                    .unwrap_or_default();
+                format!("PENDING: not established yet{last}")
+            } else {
+                "missing".to_owned()
+            };
             println!(
-                "  {:<22} {}{}",
+                "  {:<22} {state}{}",
                 word(&p.name),
-                if p.present { "present" } else { "missing" },
                 if p.required { ", required" } else { "" }
             );
         }

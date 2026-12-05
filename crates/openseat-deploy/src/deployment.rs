@@ -1453,12 +1453,8 @@ impl<S: Store + 'static> Deployer<S> {
         // A first deployment may not make its space public where the Hub
         // would refuse that through the API (C50): refused here, in the
         // plan, before anything is built or the space changes.
-        if first
-            && visibility == Visibility::Public
-            && space.visibility != Visibility::Public
-            && let Some(check) = inner.public_check.get()
-        {
-            check().map_err(|e| {
+        if first && visibility == Visibility::Public && space.visibility != Visibility::Public {
+            self.check_public().map_err(|e| {
                 Error::new(
                     e.code,
                     format!(
@@ -2146,6 +2142,23 @@ impl<S: Store + 'static> Deployer<S> {
             ));
         }
 
+        // The plan asked the check of `public` spaces; the protections it
+        // reads may have been found missing since (C50). Asked again here,
+        // where the visibility is applied: a refusal keeps the space's
+        // visibility and the deployment goes on.
+        let mut visibility = planned.project.access.visibility.filter(|_| first);
+        if visibility == Some(Visibility::Public)
+            && self.space(space_id).await?.visibility != Visibility::Public
+            && let Err(e) = self.check_public()
+        {
+            run.log.hub(&format!(
+                "{}: `[access] visibility = \"public\"` was not applied: {}; the space keeps its visibility",
+                project::FILE_NAME,
+                e.message
+            ));
+            visibility = None;
+        }
+
         let mut switched = false;
         let mut before = self.space(space_id).await?;
         let mut activated = None;
@@ -2165,7 +2178,7 @@ impl<S: Store + 'static> Deployer<S> {
                 space.title = Some(title.clone());
             }
             // `[access]` applies only to a space that has never served.
-            if first && let Some(visibility) = planned.project.access.visibility {
+            if let Some(visibility) = visibility {
                 space.visibility = visibility;
             }
             space.updated_at = self.now();

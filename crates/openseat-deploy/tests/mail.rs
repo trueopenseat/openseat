@@ -529,6 +529,7 @@ fn clone_host(hub: &Hub) -> Host {
         user: hub.host.user,
         registry: hub.host.registry.clone(),
         dispatch: hub.host.dispatch.clone(),
+        allow_public: hub.host.allow_public,
     }
 }
 

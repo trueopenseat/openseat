@@ -404,6 +404,9 @@ pub struct Host {
     pub registry: Arc<Registry>,
     /// The dispatcher's options, such as the host's budget.
     pub dispatch: DispatchOptions,
+    /// Whether the deployer is given a check of `public` spaces that
+    /// lets every one through, as a deployer without a Hub is (C50).
+    pub allow_public: bool,
 }
 
 /// One Hub process as far as deploying goes.
@@ -522,6 +525,7 @@ impl Hub {
             user: user.id,
             registry: Arc::new(registry),
             dispatch: DispatchOptions::default(),
+            allow_public: true,
         }
     }
 
@@ -531,6 +535,13 @@ impl Hub {
         let mut host = Self::host(Registry::builtin().unwrap()).await;
         host.dispatch = dispatch;
         Self::on(host, config)
+    }
+
+    /// A Hub whose deployer was given no check of `public` spaces.
+    pub async fn without_public_check() -> Self {
+        let mut host = Self::host(Registry::builtin().unwrap()).await;
+        host.allow_public = false;
+        Self::on(host, config())
     }
 
     /// A Hub process on a host: the first one, or one started after
@@ -629,6 +640,10 @@ impl Hub {
             layout: host.layout.clone(),
             config,
         });
+        // A deployer without a Hub lets every space be public, explicitly.
+        if host.allow_public {
+            deployer.set_public_check(openseat_deploy::allow_public());
+        }
         Self {
             layout: host.layout.clone(),
             store: host.store.clone(),
