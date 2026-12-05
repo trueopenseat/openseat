@@ -541,7 +541,7 @@ impl Helper {
     }
 
     fn probe_setup(&self) -> Done<Run> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let name = run_name()?;
         let data = self.data_root()?;
         // Root's, so that the Hub's user cannot swap what is inside.
@@ -573,7 +573,7 @@ impl Helper {
             run.users = self.free_ids(&data, &name, Role::ALL.len())?;
             for role in Role::ALL {
                 let user = run.user(role);
-                self.account(user)?;
+                self.account_held(user)?;
                 files::create_dir(&run.dir, OsStr::new(role.name()), user, 0o700)?;
                 // As an instance's runtime directory: the unit's group may
                 // add names, nobody else may enter.
@@ -631,7 +631,8 @@ impl Helper {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
-        let _guard = self.lock();
+        // A clean-up has no answer to give "busy" in: it goes ahead.
+        let _guard = self.lock_even_if_busy();
         let _ = files::remove_tree(&run.probes, OsStr::new(&run.name));
         for role in Role::ALL {
             let _ = files::remove_tree(

@@ -89,9 +89,20 @@ struct World {
     records: Arc<Mutex<Vec<Record>>>,
     python: PathBuf,
     next: std::cell::Cell<u64>,
+    /// Units the test asked the helper to start.
     units: std::cell::RefCell<Vec<String>>,
     /// The configuration the helper was given, as a file would hold it.
     config: String,
+    // What the test made on the host besides, removed when the world is
+    // dropped, also when the test fails half way (C124(11), C128(12)).
+    /// Units the test started itself, with `systemctl` or `systemd-run`.
+    host_units: std::cell::RefCell<Vec<String>>,
+    /// Unit files the test wrote.
+    unit_files: std::cell::RefCell<Vec<PathBuf>>,
+    /// Spaces the test asked the helper to prepare.
+    spaces: std::cell::RefCell<Vec<SpaceId>>,
+    /// Accounts the test wrote itself, outside the world's range.
+    accounts: std::cell::RefCell<Vec<u32>>,
 }
 
 impl World {
@@ -210,10 +221,33 @@ impl World {
             next: std::cell::Cell::new(1),
             units: std::cell::RefCell::default(),
             config: config_text,
+            host_units: std::cell::RefCell::default(),
+            unit_files: std::cell::RefCell::default(),
+            spaces: std::cell::RefCell::default(),
+            accounts: std::cell::RefCell::default(),
         }
     }
 
     fn call(&self, operation: Operation) -> Outcome {
+        // What it makes is ended when the world is dropped.
+        let made = match &operation {
+            Operation::StartInstance { instance_id, .. } => Some(instance_unit(instance_id)),
+            Operation::StartRun { instance_id, .. } => Some(run_unit(instance_id)),
+            Operation::StartBuild { build_id, .. } => Some(build_unit(*build_id)),
+            _ => None,
+        };
+        if let Some(unit) = made {
+            let mut units = self.units.borrow_mut();
+            if !units.contains(&unit) {
+                units.push(unit);
+            }
+        }
+        if let Operation::PrepareSpace { space_id } = &operation {
+            let mut spaces = self.spaces.borrow_mut();
+            if !spaces.contains(space_id) {
+                spaces.push(*space_id);
+            }
+        }
         let id = self.next.get();
         self.next.set(id + 1);
         let request = Request {
@@ -329,13 +363,44 @@ impl World {
 }
 
 impl Drop for World {
+    /// Ends what the test made, in this order: what it started (units
+    /// outlive the helper by design), then its unit files, then its
+    /// spaces, which the helper removes only once nothing of them runs,
+    /// then the accounts of the world's range and those the test wrote.
     fn drop(&mut self) {
-        // Units outlive the helper by design; a test must end its own.
         for unit in self.units.borrow().iter() {
             let _ = self.call(Operation::Stop {
                 unit: unit.clone(),
                 grace_ms: 0,
             });
+            let _ = std::process::Command::new("systemctl")
+                .args(["reset-failed", unit])
+                .status();
+        }
+        for unit in self.host_units.borrow().iter() {
+            let _ = std::process::Command::new("systemctl")
+                .args(["stop", unit])
+                .status();
+        }
+        let files = self.unit_files.borrow();
+        for file in files.iter() {
+            let _ = std::fs::remove_file(file);
+        }
+        if !files.is_empty() {
+            let _ = std::process::Command::new("systemctl")
+                .arg("daemon-reload")
+                .status();
+        }
+        let spaces: Vec<SpaceId> = self.spaces.borrow().clone();
+        for space in spaces {
+            let _ = self.call(Operation::RemoveSpace { space_id: space });
+        }
+        let userdb = &self.helper.policy().userdb;
+        let (first, last) = self.helper.policy().uid_range;
+        for id in (first..=last).chain(self.accounts.borrow().iter().copied()) {
+            if userdb.join(format!("openseat-u{id}.user")).exists() {
+                openseat_helper::users::remove_account(userdb, id);
+            }
         }
         let _ = std::fs::remove_dir_all(&self.run);
         let _ = std::fs::remove_dir_all(&self.helper.policy().host.netns_dir);
@@ -2570,55 +2635,6 @@ fn hostile_output_of_a_run_is_refused_and_nothing_outside_the_tree_changes() {
 
 // ---- Ids across a boot, and systemd's dynamic users (C121) ----
 
-/// What a test made on the host, removed when the test ends, also when
-/// it fails half way (C124(11)): units it started itself, unit files,
-/// spaces of the world's helper and accounts. Made after the world, so
-/// that it is dropped before it.
-struct Leftovers<'w> {
-    world: &'w World,
-    units: std::cell::RefCell<Vec<String>>,
-    unit_files: std::cell::RefCell<Vec<PathBuf>>,
-    spaces: std::cell::RefCell<Vec<SpaceId>>,
-    accounts: std::cell::RefCell<Vec<u32>>,
-}
-
-impl<'w> Leftovers<'w> {
-    fn new(world: &'w World) -> Self {
-        Self {
-            world,
-            units: Default::default(),
-            unit_files: Default::default(),
-            spaces: Default::default(),
-            accounts: Default::default(),
-        }
-    }
-}
-
-impl Drop for Leftovers<'_> {
-    fn drop(&mut self) {
-        for unit in self.units.borrow().iter() {
-            let _ = std::process::Command::new("systemctl")
-                .args(["stop", unit])
-                .status();
-        }
-        let files = self.unit_files.borrow();
-        for file in files.iter() {
-            let _ = std::fs::remove_file(file);
-        }
-        if !files.is_empty() {
-            let _ = std::process::Command::new("systemctl")
-                .arg("daemon-reload")
-                .status();
-        }
-        for space in self.spaces.borrow().iter() {
-            let _ = self.world.call(Operation::RemoveSpace { space_id: *space });
-        }
-        for id in self.accounts.borrow().iter() {
-            openseat_helper::users::remove_account(&self.world.helper.policy().userdb, *id);
-        }
-    }
-}
-
 /// The id systemd gives a dynamic user named `user`, in a unit of its own
 /// that is gone when this returns. systemd first tries an id made from the
 /// name, so the same name is given the same id while it is free.
@@ -2678,10 +2694,9 @@ fn systemd_never_gives_a_dynamic_user_an_id_the_helper_chose() {
         .expect("a name whose dynamic id is above 61700");
     // The helper's range is that one id: the helper must choose it.
     let world = World::with_range(chosen, chosen, None, Vec::new());
-    let made = Leftovers::new(&world);
     let space = SpaceId::new();
-    made.spaces.borrow_mut().push(space);
-    made.accounts.borrow_mut().push(chosen);
+    world.spaces.borrow_mut().push(space);
+    world.accounts.borrow_mut().push(chosen);
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         // systemd releases the id of a unit that has gone a moment later.
@@ -2718,7 +2733,7 @@ fn systemd_never_gives_a_dynamic_user_an_id_the_helper_chose() {
         assert_ne!(id, chosen, "systemd gave the helper's id to {other}");
     }
     world.done(Operation::RemoveSpace { space_id: space });
-    made.spaces.borrow_mut().clear();
+    world.spaces.borrow_mut().clear();
     assert!(
         !getent_passwd(chosen).starts_with(&format!("openseat-u{chosen}:")),
         "the account went with the space"
@@ -2736,9 +2751,8 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
         return;
     }
     let world = World::new(61600, None, Vec::new());
-    let made = Leftovers::new(&world);
     let space = SpaceId::new();
-    made.spaces.borrow_mut().push(space);
+    world.spaces.borrow_mut().push(space);
     let data = world.call(Operation::PrepareSpace { space_id: space });
     let Outcome::Ok {
         reply: openseat_types::helper_protocol::Reply::Path { path },
@@ -2747,7 +2761,7 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
         panic!("{data:?}")
     };
     let id = std::fs::metadata(&path).unwrap().uid();
-    made.accounts.borrow_mut().push(id);
+    world.accounts.borrow_mut().push(id);
     let userdb = Path::new("/run/userdb");
     let record = userdb.join(format!("openseat-u{id}.user"));
     assert!(record.exists());
@@ -2763,30 +2777,52 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
     )
     .unwrap();
     // The test's binary and configuration, and its run directory; the
-    // binary may be below /home, which the packaged unit hides.
-    let unit_text: String = packaged
-        .lines()
-        .filter(|line| !line.starts_with("ConditionPathExists="))
-        .map(|line| {
-            if line.starts_with("ExecStart=") {
-                format!(
-                    "ExecStart={} restore-accounts --config {} --hub-user nobody --run-dir {}\n",
-                    env!("CARGO_BIN_EXE_openseat-helper"),
-                    config.display(),
-                    world.run.display()
-                )
-            } else if line == "ProtectHome=yes" {
-                "ProtectHome=read-only\n".to_owned()
-            } else {
-                format!("{line}\n")
-            }
-        })
-        .collect();
+    // binary may be below /home, which the packaged unit hides. The
+    // condition on the data directory names the world's, or `data_dir`.
+    let unit_text = |data_dir: &Path| -> String {
+        packaged
+            .lines()
+            .filter(|line| !line.starts_with("ConditionPathExists="))
+            .map(|line| {
+                if line.starts_with("ConditionDirectoryNotEmpty=") {
+                    format!("ConditionDirectoryNotEmpty={}\n", data_dir.display())
+                } else if line.starts_with("ExecStart=") {
+                    format!(
+                        "ExecStart={} restore-accounts --config {} --hub-user nobody --run-dir {}\n",
+                        env!("CARGO_BIN_EXE_openseat-helper"),
+                        config.display(),
+                        world.run.display()
+                    )
+                } else if line == "ProtectHome=yes" {
+                    "ProtectHome=read-only\n".to_owned()
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .collect()
+    };
     let name = "openseat-ht-accounts.service";
     let file = Path::new("/run/systemd/system").join(name);
-    made.unit_files.borrow_mut().push(file.clone());
-    made.units.borrow_mut().push(name.to_owned());
-    std::fs::write(&file, unit_text).unwrap();
+    world.unit_files.borrow_mut().push(file.clone());
+    world.host_units.borrow_mut().push(name.to_owned());
+    // While the data directory is not there yet (an empty mount point),
+    // the unit does nothing and does not fail (C128(10)).
+    let empty = world.dir.path().join("not-mounted");
+    std::fs::create_dir(&empty).unwrap();
+    std::fs::write(&file, unit_text(&empty)).unwrap();
+    systemctl(&["daemon-reload"]);
+    let skipped = std::process::Command::new("systemctl")
+        .args(["start", name])
+        .status()
+        .unwrap();
+    let shown = systemctl(&["show", "--property=ConditionResult,Result", name]);
+    assert!(skipped.success(), "{shown}");
+    assert!(shown.contains("ConditionResult=no"), "{shown}");
+    assert!(!record.exists(), "the account was written without the data");
+    let _ = std::process::Command::new("systemctl")
+        .args(["stop", name])
+        .status();
+    std::fs::write(&file, unit_text(&world.data)).unwrap();
     systemctl(&["daemon-reload"]);
     let started = std::process::Command::new("systemctl")
         .args(["start", name])
@@ -2794,7 +2830,7 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
         .unwrap();
     let shown = systemctl(&[
         "show",
-        "--property=Result,DefaultDependencies,Before,After",
+        "--property=Result,DefaultDependencies,Before,After,Requires,TimeoutStartUSec",
         name,
     ]);
     let _ = std::fs::remove_file(&file);
@@ -2819,6 +2855,19 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
         !words("After").iter().any(|u| u == "sysinit.target"),
         "{shown}"
     );
+    // No mount is required, so none can close a cycle (C128(10)); the
+    // start has a time limit.
+    assert!(
+        !words("Requires").iter().any(|u| u.ends_with(".mount")),
+        "{shown}"
+    );
+    assert!(
+        !words("After").iter().any(|u| u.starts_with("remote-fs")
+            || u.starts_with("network")
+            || u.starts_with("var-lib-openseat")),
+        "{shown}"
+    );
+    assert!(!shown.contains("TimeoutStartUSec=infinity"), "{shown}");
     assert!(
         record.exists(),
         "restore-accounts did not write the account"
@@ -2828,7 +2877,7 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
     // A service with a dynamic user, with the default dependencies, is
     // ordered after sysinit.target.
     let dynamic = "openseat-ht-dynamic-order.service";
-    made.units.borrow_mut().push(dynamic.to_owned());
+    world.host_units.borrow_mut().push(dynamic.to_owned());
     let output = std::process::Command::new("systemd-run")
         .args([
             "--quiet",
@@ -2853,7 +2902,7 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
     );
     // The space and the account it restored go, also when it passed.
     world.done(Operation::RemoveSpace { space_id: space });
-    made.spaces.borrow_mut().clear();
+    world.spaces.borrow_mut().clear();
     assert!(!record.exists(), "the restored account went with the space");
 }
 
@@ -2877,8 +2926,7 @@ fn a_run_cannot_reach_the_kernel_keyrings() {
         world.python.display()
     );
     let run = HostRun::new(&world, &script);
-    let made = Leftovers::new(&world);
-    made.spaces.borrow_mut().push(run.space);
+    world.spaces.borrow_mut().push(run.space);
     run.start(&world, Duration::from_secs(60));
     assert_eq!(run.ended(&world), SUCCESS, "{}", run.log(&world));
     let log = run.log(&world);

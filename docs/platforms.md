@@ -202,16 +202,34 @@ Not tried: aarch64, Podman, Kubernetes, a host directory as the volume.
     `openseat-helper-accounts.service` writes them again early in the
     boot, before `sysinit.target`, so before any service with
     `DynamicUser=` and the default dependencies can start; the helper
-    writes them again when it starts, too. Both hold one lock file,
-    `/run/userdb/.openseat-helper.lock`, while they write. The unit does
-    not cover a data directory that is not mounted by `local-fs.target`
-    (a network or `nofail` mount: keep `server.data_dir` on a local file
-    system), nor services without the default dependencies that use
-    dynamic users. It requires the mount of `/var/lib/openseat`, the
-    packaged default; an installation with another `server.data_dir` adds
-    a drop-in (`systemctl edit openseat-helper-accounts.service`) with
-    `RequiresMountsFor=` and `ReadWritePaths=` for that directory. Every
-    start of a unit of a space checks the space's id again in any case. It does not choose an id that the name service resolves to an
+    writes them again when it starts, too. Every writer of the accounts,
+    the helper's start paths included, holds one lock file,
+    `/run/userdb/.openseat-helper.lock`, while it writes, and waits for it
+    at most 10 seconds; the helper then answers "busy". The unit is
+    ordered after the local file systems only and requires no mount, so
+    a data directory on a network mount makes no ordering cycle at boot.
+    While the data directory is empty (not mounted yet), the unit does
+    nothing, and the helper's own start writes the accounts. So the unit
+    does not cover a data directory that is not mounted by
+    `local-fs.target` (a network or `nofail` mount: keep
+    `server.data_dir` on a local file system), nor services without the
+    default dependencies that use dynamic users. Its condition names
+    `/var/lib/openseat`, the packaged default. An installation with
+    another `server.data_dir` adds a drop-in (`systemctl edit
+    openseat-helper-accounts.service`). An empty `Condition…=` line
+    removes every condition, so the drop-in names both again:
+
+    ```
+    [Unit]
+    ConditionDirectoryNotEmpty=
+    ConditionPathExists=/etc/openseat/hub.toml
+    ConditionDirectoryNotEmpty=/srv/openseat
+    [Service]
+    ReadWritePaths=-/srv/openseat
+    ```
+
+    Every start of a unit of a space checks the space's id again in any
+    case. It does not choose an id that the name service resolves to an
     account it did not make, that systemd gave to a dynamic user
     (`/run/systemd/dynamic-uid/`), or that a live process holds; it asks
     the name service through `getent`, with a time limit of 10 seconds and
