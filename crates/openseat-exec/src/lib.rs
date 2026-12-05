@@ -13,11 +13,14 @@
 //! * [`env`]: environment keys and builds; [`build_proxy`]: the proxy that
 //!   limits a build's network.
 //! * [`runs`]: what the backends share for runs of jobs.
+//! * [`connect`]: the one way every kind connects to an instance's socket,
+//!   without following a link (C74).
 //! * [`conformance`]: the tests every backend must pass.
 
 pub mod backend;
 pub mod build_proxy;
 pub mod conformance;
+pub mod connect;
 pub mod env;
 pub mod error;
 pub mod fake;
