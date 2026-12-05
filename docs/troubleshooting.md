@@ -1665,10 +1665,23 @@ There are two ways out:
 
 1. Delete them. Start the Hub once with `[safeguards] allow_unprotected
    = true` (it needs a loopback `server.listen` and `server.hub_host =
-   "localhost"`), delete the space secrets (`openseat secrets unset
-   NAME --space <space>`) and the integrations with their connections
-   (`openseat admin integrations delete <name>`), then remove the
-   setting again.
+   "localhost"`), then, as an administrator, who acts as an owner of
+   every space:
+   - list each space's secrets by name with `openseat secrets list
+     --space <space>` (the message names the spaces that hold some) and
+     remove each with `openseat secrets unset NAME --space <space>
+     --force`. `--force` stores the removal first and opens no other
+     secret and tries no instance, so it works on a database copied
+     without its keys and for a space recorded on a backend the
+     configuration no longer names; without it the Hub opens the
+     space's other secrets and tries an instance first, which can fail
+     there;
+   - remove the integrations with their connections (`openseat admin
+     integrations delete <name> --yes`);
+
+   then remove the setting again. A test shows this on a database
+   copied without its keys
+   (`the_way_out_of_the_start_refusal_works_on_a_database_without_its_keys`).
 2. Start from an empty data directory.
 
 Remove a credential file from the configuration; a test installation
@@ -1676,18 +1689,53 @@ holds no TLS key, mail password or client secret of value. To keep them,
 use a backend that keeps content from the Hub's user, such as
 `systemd`.
 
-A `systemd` backend never refuses the start: until its probe has run its
-protections are pending, which makes nothing unprotected. A probe that
-finds one missing later withholds as above, writes the event
-`backend.unprotected` and logs an error; the Hub goes on.
+A `systemd` backend never refuses the start: until a probe has decided
+its protections they are pending, which makes nothing unprotected. A
+probe that finds one missing later withholds as above, writes the event
+`backend.unprotected` and logs an error; the Hub goes on. The Hub probes
+again while `distinct_identity` or `fs_isolation` is undecided, whatever
+`require` says.
+
+**What a probe decided stays decided until a probe decides it again.**
+A probe that fails (the helper stopped or does not answer) or that does
+not get to a protection's attempts changes nothing the safeguards read,
+and is not recorded. At start each backend begins from its last recorded
+check, so a Hub restarted while the helper is down keeps withholding
+what it withheld before; a protection is pending only where no probe
+ever decided it. `openseat-hub check` then says `as decided by the probe
+recorded at <time>`, and `openseat admin status` shows the protection
+as it was decided, with that time as `established at`. A database from
+stage 3d holds no recorded check, so the upgrade starts with nothing
+decided.
+
+**What was stored before.** Secrets, integrations and connections the
+Hub held before a backend was found unprotected are not deleted, and
+secrets are still given to the instances and runs of their spaces.
+Content on that backend may have read them. The error in the log, the
+event (`detail.held`), `openseat-hub check` and the warnings of
+`openseat admin status` say how many spaces hold secrets, by name, and
+how many integrations and users' connections the Hub holds, never a
+value or a secret's name. Treat them as readable by any content there
+and replace them: new values for the secrets, a new client secret at
+each provider, and each user connecting again.
 
 To watch for it: the gauge `openseat.backend.unprotected` counts, for
 each backend (attribute `backend`), the protections it lacks; it is 6
-for `process`. The event `backend.unprotected` is written at each start
-for each unprotected backend, and when a probe newly finds one. After
-each probe the Hub records what the backend established;
-`openseat-hub check` shows when, in its `safeguards:` section, and
-`openseat admin status` lists each backend.
+for `process`. It keeps the count the last probe that decided them
+found while a later probe leaves them pending, so 0 means that no
+protection was ever found missing or partial, not that one was found
+present: a backend whose helper never answered reads 0 too (its log
+says so each time it is tried). The event `backend.unprotected` is
+written at each start for each unprotected backend, and when a probe
+newly finds one. After each probe that answered the Hub records what
+the backend established; `openseat-hub check` shows when, in its
+`safeguards:` section, and `openseat admin status` lists each backend.
+
+**A first deployment and `public`.** While the safeguards apply, a first
+deployment whose project file says `[access] visibility = "public"` is
+refused in its plan phase with `isolation.protection_missing`, as
+`openseat access visibility public` is, before anything is built: for an
+upload, a followed push and a foreign bundle alike.
 
 ### `rebuild.in_progress`
 

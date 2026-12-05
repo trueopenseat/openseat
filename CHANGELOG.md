@@ -3269,7 +3269,8 @@ Connecting to an instance without following links (C74).
   configuration does not name counts as on an unprotected backend, even
   when the Hub's own backends are protected, and its record lists all six
   protections as lacking. A space is
-  made `public` only while the safeguards do not apply.
+  made `public` only while the safeguards do not apply (a first
+  deployment's `[access]` too, since the review).
 - A Hub with a `process` backend does not start while its database holds
   a secret, an integration or a connection, or while its configuration
   names a credential file, unless `allow_unprotected` is set. The message
@@ -3636,3 +3637,65 @@ Fixes of the security review of the libpod client and the create body.
   "no other path" says what it shows: the request functions are private,
   and its scan, now also of the one `Call` each public call names, is a
   second line.
+
+### Stage 4, piece 4.1-D: changed after its review
+
+- A first deployment whose project file says `[access] visibility =
+  "public"` is refused in its plan phase with
+  `isolation.protection_missing` while the safeguards apply, as `PUT
+  /access` and space creation are, before anything is built. It was
+  made public at activation without a check. The deployer asks the Hub
+  through a check set when the Hub is built (`Deployer::set_public_check`);
+  every way a first deployment comes (an upload, a followed push, a
+  foreign bundle through the Connect extension) passes the plan. A
+  rollback and a rebuild apply no `[access]`.
+- What a probe decided stays decided until a probe decides it again. A
+  probe that fails, or leaves a protection pending, changes nothing the
+  safeguards, the gauge, `check` and `admin status` read, and is not
+  recorded. At start each backend begins from its last recorded check,
+  when its kind is the same, so a restart while the helper is down keeps
+  a protection found missing; one no probe ever decided is still pending
+  and refuses nothing (C51). Stage 3d recorded no check, so an upgrade
+  starts with nothing decided (C48 unchanged). Deployments still read the
+  backend's own declarations: a required protection left pending refuses
+  them as before.
+- The Hub probes again while `distinct_identity` or `fs_isolation` is
+  undecided, whatever `require` says.
+- When a backend is found unprotected, and at each start while it is,
+  the log, the event `backend.unprotected` (`detail.held`), `openseat-hub
+  check` and the warnings of `admin status` say how many spaces hold
+  secrets, by name, and how many integrations and users' connections the
+  Hub holds, and that they must be treated as readable by any content
+  there and replaced. Counts and names only. What is started does not
+  change: stored secrets are still given to instances and runs.
+- The error logged when a probe finds a backend unprotected says what
+  `allow_unprotected` changes.
+- A backend the configuration does not name is unprotected in the
+  owner's approval and in `admin backends` too, as in the space's record
+  and the refusals.
+- `admin status` keeps its backends when the database cannot be read:
+  only what the store says (state, spaces, instances, when the
+  protections were recorded, backends no longer configured) is left
+  out; the state is `unknown` then.
+- The gauge `openseat.backend.unprotected` keeps the last decided count
+  while protections are pending; 0 means none was ever found missing or
+  partial.
+- `openseat-hub check` warns when a `process` Hub's configuration file
+  can be changed or replaced by the Hub's user, as which content runs.
+- A first deployment that ended before its backend was chosen shows no
+  `warnings`, instead of the default backend's.
+- The start refusal names the spaces that hold secrets and the commands
+  that delete them (`openseat secrets unset NAME --space SPACE --force`,
+  which opens no other secret and tries no instance, and `openseat admin
+  integrations delete NAME --yes`); a test shows them work on a database
+  copied without its keys.
+- Tests: in `safeguards.rs`, a first deployment refused `public`, a
+  protection kept while probes fail and across a restart, a backend never
+  decided, a protection probed again whatever `require` says, the status
+  without a database, the token refused at the second check, the way out,
+  and no warnings before a backend is chosen; in `openseat-deploy`, the
+  same refusal for an upload, a followed push and a foreign bundle;
+  `e2e_fastapi.rs` has the public refusal through the client again, on a
+  Hub with its safeguards in force. The fake backend can fail its probe
+  (`set_establish_error`) and change its declarations after a number of
+  reads (`flip_after_reads`).

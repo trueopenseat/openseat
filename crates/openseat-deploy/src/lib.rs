@@ -161,6 +161,8 @@ pub(crate) struct Inner<S> {
     pub(crate) outbox_started: std::sync::atomic::AtomicBool,
     /// Set when following is on.
     pub(crate) follow: std::sync::OnceLock<Arc<follower::FollowParts>>,
+    /// Asked before a first deployment makes its space `public` (C50).
+    pub(crate) public_check: std::sync::OnceLock<PublicCheck>,
     /// Set once the task that polls followed sources was started.
     pub(crate) follow_started: std::sync::atomic::AtomicBool,
     pub(crate) follow_state: Mutex<follower::FollowState>,
@@ -188,6 +190,12 @@ pub(crate) struct Inner<S> {
     /// start gate, which starts wait for.
     pub(crate) state_changes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
+
+/// What a Hub answers when a first deployment's project file asks for a
+/// `public` space: `Err` with the refusal when spaces may not be public
+/// there (C50). The Hub sets it once, when it is built; a deployer without
+/// one lets every visibility through.
+pub type PublicCheck = Arc<dyn Fn() -> std::result::Result<(), Error> + Send + Sync>;
 
 /// Deployments, changes and retention for one Hub. Cheap to clone.
 pub struct Deployer<S> {
@@ -249,6 +257,7 @@ impl<S: Store + 'static> Deployer<S> {
                 mail: std::sync::OnceLock::new(),
                 outbox_started: std::sync::atomic::AtomicBool::new(false),
                 follow: std::sync::OnceLock::new(),
+                public_check: std::sync::OnceLock::new(),
                 follow_started: std::sync::atomic::AtomicBool::new(false),
                 follow_state: Mutex::new(follower::FollowState::default()),
                 follow_look: tokio::sync::Mutex::new(()),
@@ -261,6 +270,12 @@ impl<S: Store + 'static> Deployer<S> {
                 state_changes: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    /// Sets what a first deployment asks before it makes its space
+    /// `public` (C50). Only the first call counts.
+    pub fn set_public_check(&self, check: PublicCheck) {
+        let _ = self.inner.public_check.set(check);
     }
 
     /// Uploads and where bundles are on disk.

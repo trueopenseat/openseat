@@ -214,16 +214,24 @@ async fn summary_out(app: &App, space: model::Space) -> ApiResult<SpaceSummary> 
 /// Refuses `public` where the backend does not separate content from the
 /// Hub: what such a Hub runs is not shown to the world.
 pub fn check_visibility(app: &App, visibility: Visibility) -> ApiResult<()> {
-    if visibility == Visibility::Public && !app.public_spaces_allowed() {
-        return Err(Error::new(
-            ErrorCode::IsolationProtectionMissing,
-            "This Hub runs content on a backend that does not keep it from the Hub's user, \
-             such as the testing-only `process` backend. Public spaces are not available here; \
-             use `private` or `all_users`.",
-        )
-        .into());
+    if visibility == Visibility::Public {
+        public_refusal(app)?;
     }
     Ok(())
+}
+
+/// `Err` when no space of this Hub may be made `public` now (C50); the
+/// same answer for the API and for a first deployment's `[access]`.
+pub fn public_refusal(app: &App) -> Result<(), Error> {
+    if app.public_spaces_allowed() {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::IsolationProtectionMissing,
+        "This Hub runs content on a backend that does not keep it from the Hub's user, \
+         such as the testing-only `process` backend. Public spaces are not available here; \
+         use `private` or `all_users`.",
+    ))
 }
 
 pub async fn list(

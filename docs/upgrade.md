@@ -365,8 +365,16 @@ What happens, and what the test checks:
     keeps them. Run `openseat-hub check` with the new program before the
     upgrade: its `safeguards:` section names each backend that would be
     unprotected. Until the probe has run (the helper is not running yet)
-    nothing is withheld, and the Hub starts in every case. Deleting
-    secrets, integrations and connections stays allowed. A test of the
+    nothing is withheld, and the Hub starts in every case. Stage 3d
+    recorded no probe, so nothing from before the upgrade counts as
+    decided; from the first probe on, what a probe decided is kept until
+    a probe decides it again, also across a restart while the helper is
+    down. Deleting secrets, integrations and connections stays allowed.
+    Secrets, integrations and connections stored before the probe found
+    the backend unprotected are kept, and secrets are still given to
+    instances: content there may have read them. The log, `openseat-hub
+    check` and `openseat admin status` name the spaces that hold secrets
+    and count the integrations and connections; replace them. A test of the
     upgrade shows both cases on a database of migration 16
     (`an_upgrade_keeps_integrations_unless_the_probe_finds_identity_shared`).
 *   **The helper's protocol.** The Hub of stage 2b, milestone 3, speaks

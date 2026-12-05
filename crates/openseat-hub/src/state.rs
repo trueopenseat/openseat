@@ -80,6 +80,8 @@ pub struct App {
     pub integrations: Arc<openseat_integrations::Integrations<SqliteStore>>,
     /// The mail server, when `[email]` sets one that can be used.
     pub mail: Option<Arc<openseat_mail::Smtp>>,
+    /// The protections each backend's probes last decided (stage 4).
+    pub safeguards: Arc<crate::safeguards::Decided>,
 }
 
 impl App {
