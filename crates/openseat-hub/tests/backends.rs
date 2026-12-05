@@ -1274,3 +1274,78 @@ fn a_space_moves_to_another_backend_through_the_api() {
     assert_eq!(moved.detail["handed_over"], true);
     hub.stop();
 }
+
+/// C114(6): the safeguards apply to a move as to a start. A space that
+/// holds a secret, or is public, does not move onto a backend found
+/// unprotected, whatever `allow_weaker` says; once it holds neither, it
+/// moves there with `allow_weaker`.
+#[test]
+fn a_space_with_a_secret_or_public_does_not_move_onto_an_unprotected_backend() {
+    let dir = temp();
+    let fakes = Fakes::new();
+    fakes.a.share_moving_with(&fakes.b);
+    let hub = Hub::start(dir.path(), &fakes, true, "");
+    let token = hub.token();
+    let space = hub.space("sales", "fastapi", None);
+    hub.deploy(space.id, &service(&project("sales", "fastapi"), UV_LOCK))
+        .unwrap();
+    let secret = "/api/v1/spaces/sales/secrets/API_KEY";
+    let set = hub.api(
+        &token,
+        "PUT",
+        secret,
+        Some(serde_json::json!({ "value": "a value" })),
+    );
+    assert!(set.status < 300, "{} {}", set.status, set.body);
+    fakes.b.set_protection(
+        Protection::DistinctIdentity,
+        Established::missing("not on b"),
+        Established::missing("not on b"),
+    );
+    let body = serde_json::json!({
+        "spaces": ["sales"],
+        "to_backend": "b",
+        "allow_weaker": true,
+    });
+    let refused = hub.api(&token, "POST", "/api/v1/admin/rebuilds", Some(body.clone()));
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(
+        refused.code.as_deref(),
+        Some("safeguards.backend_unprotected")
+    );
+    assert!(
+        refused.body["message"].as_str().unwrap().contains("secret"),
+        "{}",
+        refused.body
+    );
+    assert_eq!(hub.page(space.id), None, "nothing stopped");
+
+    // Public, with no secret: refused too.
+    let deleted = hub.api(&token, "DELETE", secret, None);
+    assert!(deleted.status < 300, "{} {}", deleted.status, deleted.body);
+    let mut public = hub.on(hub.app.store.space(space.id)).unwrap().unwrap();
+    public.visibility = openseat_types::project::Visibility::Public;
+    hub.on(hub.app.store.update_space(&public)).unwrap();
+    let refused = hub.api(&token, "POST", "/api/v1/admin/rebuilds", Some(body.clone()));
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(
+        refused.code.as_deref(),
+        Some("safeguards.backend_unprotected")
+    );
+
+    // Neither: it moves.
+    let mut private = hub.on(hub.app.store.space(space.id)).unwrap().unwrap();
+    private.visibility = openseat_types::project::Visibility::Private;
+    hub.on(hub.app.store.update_space(&private)).unwrap();
+    let started = hub.api(&token, "POST", "/api/v1/admin/rebuilds", Some(body));
+    assert_eq!(started.status, 202, "{}", started.body);
+    let id: openseat_types::id::RebuildId = started.body["id"].as_str().unwrap().parse().unwrap();
+    let path = openseat_types::api::rebuilds::rebuild_path(&id);
+    let mut done = serde_json::Value::Null;
+    hub.until("the move to end", |hub| {
+        done = hub.api(&token, "GET", &path, None).body;
+        done["state"] == "finished" && done["spaces"][0]["state"] != "deploying"
+    });
+    assert_eq!(done["spaces"][0]["state"], "succeeded", "{done}");
+    hub.stop();
+}

@@ -701,12 +701,21 @@ pub fn found_unprotected(lacking: &[&str], allow_unprotected: bool, held: &str) 
 /// Lets the Hub's deployer ask, before a first deployment makes its space
 /// `public` from the project file, whether spaces may be public here
 /// (C50): the same answer as `PUT /access` gives.
+///
+/// Also lets it ask, before a space moves, whether the target is
+/// unprotected while the safeguards apply (C114).
 pub fn connect_deployer(app: &Arc<App>) {
     let weak = Arc::downgrade(app);
     app.deployer
         .set_public_check(Arc::new(move || match weak.upgrade() {
             Some(app) => crate::api::spaces::public_refusal(&app),
             None => Ok(()),
+        }));
+    let weak = Arc::downgrade(app);
+    app.deployer
+        .set_unprotected_check(Arc::new(move |name| match weak.upgrade() {
+            Some(app) => !app.config.safeguards.allow_unprotected && app.backend_unprotected(name),
+            None => false,
         }));
 }
 

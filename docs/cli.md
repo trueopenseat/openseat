@@ -682,31 +682,46 @@ kind supports it.
     space's owner in its `publishers` (`backend.not_allowed`). It is
     refused with `409` `backend.weaker` when the target lacks a protection
     the space's backend has, for instances or for builds; `--allow-weaker`
-    accepts that.
-*   The environment is built on the target while the space still serves.
-    Then the space stops. The command prints a notice before that. Its
-    instances drain, and its queued and running runs are cancelled.
-    Requests wait meanwhile, and no instance of the space starts on
-    either backend. A deployment of the space waits until the move has
-    ended.
+    accepts that. A protection that was not checked yet on the space's
+    backend counts as present there.
+*   The safeguards apply to a move. While the target is unprotected and
+    `[safeguards] allow_unprotected` is not set, a space that holds
+    secrets or integrations, or is public, does not move there: the
+    request is refused with `409` `safeguards.backend_unprotected`.
+    `--allow-weaker` does not change this.
+*   The environment is built on the target while the space still serves,
+    and its runs go on as before. Then the checks are made again, and
+    the space stops. The command prints a notice before that. Its
+    instances drain, and a run that is going is waited for. Requests
+    wait meanwhile, and no instance or run of the space starts on either
+    backend. A deployment of the space waits until the move has ended.
 *   After the instances have ended, the Hub asks whether the space's data
     directory is empty. If it is, nothing is handed over. Otherwise the
     old backend hands the data over and the new backend takes it. Then the
     new version starts on the target and becomes active. The space's
     backend changes in the same step.
 *   The command prints each phase of the move: `stopping`, `draining`,
-    `handed_over`, `taken` and `deploying`. Each phase is stored before it
-    begins.
+    `handed_over`, `taken` and `deploying`, and, when a move is undone,
+    `giving_back` and `given_back`. Each phase is stored before it begins.
 *   A move that fails is undone: the data goes back to the old backend,
     and the space starts there again. A Hub that stops during a move does
     the same at its next start, unless the new version was already
     active; then the move is finished. If the data cannot be given back
-    at once, the space stays stopped, and the Hub tries again. Looking at
-    the rebuild with `openseat admin rebuilds <id>` makes it try again.
+    at once, the space stays stopped, and the Hub tries again without
+    end: after 1, 5, 15 and 60 seconds, then every minute. Meanwhile the
+    rebuild goes on with its other spaces, and a later rebuild may start.
+    Deleting the space ends the attempts and removes its data.
 *   A cancel of the rebuild lets the move under way end as it would have.
-*   Outputs, schedules and mail settings stay as they are. A firing during
-    the move waits. A run that was queued for the old version before the
-    move ended fails with `backend.mismatch`; ask for it again.
+    A cancel of the move's deployment undoes the move; an operation on
+    the data that has begun ends first.
+*   Outputs, schedules and mail settings stay as they are. Runs follow the
+    move: a run queued before or during the move, a firing of the
+    schedule included, starts after the move on the new backend, with the
+    version that is active there. No run is cancelled by a move.
+*   After a move, a project file whose `[backend] name` names the old
+    backend is not refused: the deployment's log says in one line that
+    the name is not used, and the space deploys on its new backend.
+    Change the project file to name the new backend.
 *   A move is your deployment, so it approves nothing for the owner. The
     owner approves the new backend with `openseat integrations approve`
     before the owner's account is used again. After a move, a rollback to
