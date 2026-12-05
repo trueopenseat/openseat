@@ -6,6 +6,8 @@
 //! implementation runs it.
 
 pub mod conformance;
+pub mod events;
+pub mod ident;
 pub mod model;
 pub mod repo;
 pub mod sqlite;
