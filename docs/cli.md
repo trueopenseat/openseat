@@ -652,8 +652,12 @@ throughout. The deployment is by you, with the trigger `rebuild`.
 *   If you are no longer an enabled administrator, the spaces not yet
     begun are skipped with the reason.
 *   If the Hub cannot record the rebuild (its database fails), it tries
-    again after a pause. After about a minute and a half it ends the
-    rebuild, and the spaces not yet begun are `failed` with the reason.
+    again after a pause. After about a minute and a half of failures in a
+    row it ends the rebuild, and the spaces not yet begun are `failed`
+    with the reason. A failure after a space was recorded counts from the
+    start again. A space whose deployment ended while its end could not
+    be recorded gets that deployment's outcome, also after a restart of
+    the Hub.
 *   A rebuild sends no mail, and like any deployment adds a version; the
     oldest versions beyond those kept go as after any deployment.
 

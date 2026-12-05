@@ -3577,3 +3577,44 @@ This replaces the "Not done" item of the section above: both are done.
   that tells kinds apart. Its one use, in the assignment of piece 4.1-C
   (C60), is a named exception; the lint's messages give each exception's
   reason.
+
+### Stage 4, piece 4.0-C: changed after the review of its fixes
+
+- The driver of a rebuild counts failures of the store in a row. Any pass
+  that made progress (the end of a space stored, a rebuild settled)
+  starts the count again; before, only a rebuild that ran to its end did,
+  so five short failures spread over a long rebuild ended it. The pauses
+  of 1, 5, 15 and 60 seconds stay for failures in a row.
+- The id of a deployment that a rebuild started is kept in memory until
+  the end of its space is stored. When the write of the id and the write
+  of the end both failed, the next pass records the deployment's outcome;
+  before, the space was `failed` with "nothing was activated" though the
+  deployment had succeeded. A Hub started meanwhile finds the deployment
+  in the store: the newest one of the space with the trigger `rebuild`,
+  made after the rebuild began.
+- An environment whose record names another platform is no longer
+  removed before it is built again in its place. It is moved aside, to
+  `envs/.replaced-<key>` beside it, while the new one is built (an
+  environment holds its own path, so it cannot be built elsewhere and
+  moved). It is removed once the new one is finished, and put back when
+  the build fails or is cancelled. A crash in between is healed by the
+  next build of the key. While it waits beside it, its record still says
+  `platform_changed`, so a Hub started meanwhile does not take a
+  half-built directory for a new environment.
+- Such a build in place is refused (`deploy.cancelled`) while an instance
+  or a running run on this node uses the environment. On `process` they
+  use its directory as it is. Under `systemd` an instance keeps the
+  earlier tree bound into its unit, but the Hub cannot tell when it ends,
+  and the spaces sharing the environment could not start until the new
+  one is finished. Only a record changed while the Hub ran leaves them
+  running, since a Hub that starts does not start such spaces. The
+  message names the spaces and says what to do: restart the Hub, or
+  cancel their runs, then deploy again.
+- Tests: `separate_short_failures_of_the_store_do_not_end_a_long_rebuild`,
+  `a_deployment_whose_writes_failed_is_recorded_with_its_outcome` and
+  `an_environment_still_in_use_is_not_built_again_in_its_place`
+  (`crates/openseat-deploy/tests/rebuild.rs`);
+  `a_build_in_place_that_fails_or_is_cancelled_leaves_the_earlier_environment`
+  (`crates/openseat-exec/tests/env_build.rs`). The real rebuild in
+  `e2e_process.rs` is first refused while the space serves, then goes
+  through once its instance is stopped, as a start of the Hub stops it.

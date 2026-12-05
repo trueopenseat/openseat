@@ -445,7 +445,9 @@ openseat admin rebuild --all
 The spaces are taken one after another; each is a deployment of its
 active version by the administrator, with the trigger `rebuild`. A space
 whose build fails keeps what it had and is listed as `failed`; the cause
-is in its deployment's log. A space that follows a branch goes on
+is in its deployment's log. An environment built again in its place is
+kept beside it until the new one is finished, and put back if the build
+fails or is cancelled. A space that follows a branch goes on
 following it. A space with an integration attached as `owner` is skipped
 unless `--include-owner-integrations` is given, since its owner must
 approve it again afterwards. See `openseat admin rebuild` in
