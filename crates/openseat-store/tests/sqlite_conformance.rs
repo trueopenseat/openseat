@@ -15,15 +15,23 @@ const NOW: i64 = 1_800_000_000_000;
 async fn sqlite_keeps_the_storage_contract() {
     let dir = Arc::new(TempDir::new().unwrap());
     let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    conformance::run(|| {
-        let dir = Arc::clone(&dir);
-        let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        async move {
-            SqliteStore::open(&dir.path().join(format!("{n}.db")), NOW)
-                .await
-                .unwrap()
-        }
-    })
+    // What SQLite does today: it stores both.
+    let expect = conformance::Expectations {
+        nul_in_text: conformance::Outcome::Kept,
+        long_indexed_text: conformance::Outcome::Kept,
+    };
+    conformance::run(
+        || {
+            let dir = Arc::clone(&dir);
+            let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            async move {
+                SqliteStore::open(&dir.path().join(format!("{n}.db")), NOW)
+                    .await
+                    .unwrap()
+            }
+        },
+        expect,
+    )
     .await;
 }
 
@@ -1366,4 +1374,400 @@ async fn a_database_before_the_sixteenth_migration_keeps_its_output_schedule_and
     let moved = store.schedule(sales.id).await.unwrap().unwrap();
     assert_ne!(moved.key, "old key");
     assert!(moved.paused);
+}
+
+#[tokio::test]
+async fn sqlite_stores_a_text_with_nul_as_it_is() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteStore::open(&dir.path().join("hub.db"), NOW)
+        .await
+        .unwrap();
+    let mut user = conformance_user();
+    user.name = "nul\u{0}name".to_owned();
+    user.email = Some("\u{0}".to_owned());
+    store.insert_user(&user).await.unwrap();
+    assert_eq!(store.user(user.id).await.unwrap().as_ref(), Some(&user));
+    assert_eq!(
+        store.user_by_name("nul\u{0}name").await.unwrap(),
+        Some(user)
+    );
+    assert_eq!(store.user_by_name("nul").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn the_schema_is_described_and_compared() {
+    use openseat_store::conformance::schema::{Kind, differences};
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    let schema = store.schema().await.unwrap();
+    // The tables of the sixteen migrations and their record.
+    assert_eq!(schema.tables.len(), 44, "{:?}", schema.tables.keys());
+    let users = &schema.tables["users"];
+    assert_eq!(users.primary_key, ["id"]);
+    let name = users.columns.iter().find(|c| c.name == "name").unwrap();
+    assert_eq!((&name.kind, name.not_null), (&Kind::Text, true));
+    let counts = &schema.tables["mail_counts"];
+    assert!(
+        counts
+            .unique
+            .contains(&vec!["space_id".to_owned(), "hour".to_owned()])
+            || counts
+                .indexes
+                .values()
+                .any(|i| i.unique && i.columns == ["space_id", "hour"]),
+        "{counts:?}"
+    );
+    // References with their actions, conditions of partial indexes, and
+    // CHECK constraints, those added by a later ALTER TABLE included.
+    let members = &schema.tables["group_members"];
+    assert!(
+        members.foreign_keys.iter().any(|r| r.columns == ["user_id"]
+            && r.table == "users"
+            && r.to == ["id"]
+            && r.on_delete == "NO ACTION"),
+        "{members:?}"
+    );
+    let primary = &schema.tables["addresses"].indexes["addresses_one_primary"];
+    assert_eq!(primary.predicate.as_deref(), Some("is_primary = 1"));
+    assert!(primary.unique);
+    assert_eq!(schema.tables["saml_requests"].checks, ["fresh IN (0, 1)"]);
+    assert_eq!(schema.tables["device_codes"].checks, ["fresh IN (0, 1)"]);
+    assert!(differences(&schema, &schema).is_empty());
+
+    // An index more is found.
+    let pool = one_connection(&path).await.unwrap();
+    sqlx::query("CREATE INDEX users_by_email ON users (email)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let changed = store.schema().await.unwrap();
+    let found: Vec<String> = differences(&schema, &changed)
+        .into_iter()
+        .map(|d| d.0)
+        .collect();
+    assert_eq!(found, ["index users_by_email of users: only on the right"]);
+}
+
+/// SQLite fails this race today, with one writer as well: a version
+/// deleted first can be made active after, as nothing checks that the
+/// active version exists (`sqlite/spaces.rs`, `sqlite/deploys.rs`). Run it
+/// with `--ignored` once that is checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SQLite lets a deleted version be made active"]
+async fn sqlite_never_points_at_a_deleted_version() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteStore::open(&dir.path().join("hub.db"), NOW)
+        .await
+        .unwrap();
+    conformance::races::an_active_version_is_never_deleted(&store).await;
+}
+
+/// The race cases fail on a method that reads, decides and writes without
+/// a guard. These methods are written here only, over several connections
+/// to one SQLite file, as a second database's would run.
+mod naive {
+    use super::*;
+    use openseat_store::model::{
+        EndWrites, EndedRun, ForeignBundle, MailCount, Millis, OutboxRow, Run, SpaceMail, User,
+    };
+    use openseat_store::repo::{ForeignBundleRepo, MailRepo, SpaceRepo, StoreResult};
+    use openseat_types::ErrorCode;
+    use openseat_types::api::runs::RunState;
+    use openseat_types::id::{DeploymentId, ForeignBundleId, MailId, RunId, UserId};
+    use sqlx::Row;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+    use std::future::Future;
+    use std::time::Duration;
+
+    /// The real store, and naive methods beside it on connections of their
+    /// own.
+    #[derive(Clone)]
+    struct Naive {
+        real: SqliteStore,
+        pool: SqlitePool,
+    }
+
+    fn failed(e: sqlx::Error) -> StoreError {
+        StoreError::Unavailable(e.to_string())
+    }
+
+    async fn open(dir: &TempDir) -> (Naive, SpaceId, Vec<UserId>) {
+        let path = dir.path().join("hub.db");
+        let real = SqliteStore::open(&path, NOW).await.unwrap();
+        let owner = conformance_user();
+        real.insert_user(&owner).await.unwrap();
+        let mut uploaders = Vec::new();
+        for n in 0..16 {
+            let mut one = conformance_user();
+            one.id = UserId::new();
+            one.name = format!("uploader-{n}");
+            real.insert_user(&one).await.unwrap();
+            uploaders.push(one.id);
+        }
+        let space = openseat_store::model::Space {
+            id: SpaceId::new(),
+            created_at: NOW,
+            updated_at: NOW,
+            revision: 1,
+            name: "sales".parse().unwrap(),
+            content_type: "fastapi".to_owned(),
+            kind: openseat_store::model::SpaceKind::Service,
+            title: None,
+            external: None,
+            owner_id: owner.id,
+            visibility: openseat_types::project::Visibility::Private,
+            settings: Default::default(),
+            active_version_id: None,
+            secrets_revision: 0,
+            node_id: "node-1".to_owned(),
+        };
+        real.insert_space(&space).await.unwrap();
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(10));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(8)
+            .connect_with(options)
+            .await
+            .unwrap();
+        (Naive { real, pool }, space.id, uploaders)
+    }
+
+    /// Runs a race and returns its panic's message; fails if it passed.
+    async fn message_of_failure(race: impl Future<Output = ()> + Send + 'static) -> String {
+        let Err(e) = tokio::spawn(race).await else {
+            panic!("the race passed on a naive method");
+        };
+        let panic = e.into_panic();
+        panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mail_count_read_and_then_written_loses_counts() {
+        let dir = TempDir::new().unwrap();
+        let (naive, space, _) = open(&dir).await;
+        let message = message_of_failure(async move {
+            conformance::mail::hourly_counts_raced(&naive, space).await;
+        })
+        .await;
+        // The Hub's count fails first: its key has no space, and the
+        // unique rule of SQLite, as of most databases, does not hold for it.
+        assert!(
+            message.contains("of None is told another count")
+                || message.contains("the total of None")
+                || message.contains("one row for the Hub"),
+            "the race failed for another reason: {message}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_count_then_insert_without_a_guard_passes_the_limit() {
+        let dir = TempDir::new().unwrap();
+        let (naive, space, uploaders) = open(&dir).await;
+        let message = message_of_failure(async move {
+            conformance::concurrency::foreign_bundles_raced(&naive, space, &uploaders).await;
+        })
+        .await;
+        assert!(
+            message.contains("more or fewer than its limit"),
+            "the race failed for another reason: {message}"
+        );
+    }
+
+    /// Reads the count, then writes it plus the addition: two statements
+    /// with nothing between them.
+    impl MailRepo for Naive {
+        async fn add_mail_count(
+            &self,
+            space: Option<SpaceId>,
+            hour: Millis,
+            add: MailCount,
+        ) -> StoreResult<MailCount> {
+            let before = self.mail_count(space, hour).await?;
+            let stored: Option<i64> =
+                sqlx::query_scalar("SELECT 1 FROM mail_counts WHERE space_id IS ? AND hour = ?")
+                    .bind(space.map(|s| s.to_string()))
+                    .bind(hour)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(failed)?;
+            let text = if stored.is_some() {
+                "UPDATE mail_counts SET sent = ?3, dropped = ?4, exempt = ?5, follow = ?6
+                 WHERE space_id IS ?1 AND hour = ?2"
+            } else {
+                "INSERT INTO mail_counts (space_id, hour, sent, dropped, exempt, follow)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+            };
+            sqlx::query(text)
+                .bind(space.map(|s| s.to_string()))
+                .bind(hour)
+                .bind(before.sent + add.sent)
+                .bind(before.dropped + add.dropped)
+                .bind(before.exempt + add.exempt)
+                .bind(before.follow + add.follow)
+                .execute(&self.pool)
+                .await
+                .map_err(failed)?;
+            Ok(before)
+        }
+
+        async fn mail_count(&self, space: Option<SpaceId>, hour: Millis) -> StoreResult<MailCount> {
+            let row = sqlx::query(
+                "SELECT sent, dropped, exempt, follow FROM mail_counts
+                 WHERE space_id IS ? AND hour = ?",
+            )
+            .bind(space.map(|s| s.to_string()))
+            .bind(hour)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(failed)?;
+            Ok(row.map_or_else(MailCount::default, |r| MailCount {
+                sent: r.get(0),
+                dropped: r.get(1),
+                exempt: r.get(2),
+                follow: r.get(3),
+            }))
+        }
+
+        async fn delete_mail_counts_before(&self, hour: Millis) -> StoreResult<u64> {
+            self.real.delete_mail_counts_before(hour).await
+        }
+
+        async fn variant_mail_settings(
+            &self,
+            space: SpaceId,
+            variant: &str,
+        ) -> StoreResult<Option<SpaceMail>> {
+            self.real.variant_mail_settings(space, variant).await
+        }
+
+        async fn put_mail_settings(
+            &self,
+            settings: &SpaceMail,
+            expected: i64,
+        ) -> StoreResult<Option<SpaceMail>> {
+            self.real.put_mail_settings(settings, expected).await
+        }
+
+        async fn end_run(
+            &self,
+            run: &Run,
+            expected: RunState,
+            writes: &EndWrites,
+        ) -> StoreResult<EndedRun> {
+            self.real.end_run(run, expected, writes).await
+        }
+
+        async fn enqueue_follow_mail(
+            &self,
+            space: SpaceId,
+            owner: UserId,
+            commit: &str,
+            reason: ErrorCode,
+            deployment: Option<DeploymentId>,
+            now: Millis,
+        ) -> StoreResult<()> {
+            self.real
+                .enqueue_follow_mail(space, owner, commit, reason, deployment, now)
+                .await
+        }
+
+        async fn due_mail(&self, now: Millis, limit: u32) -> StoreResult<Vec<OutboxRow>> {
+            self.real.due_mail(now, limit).await
+        }
+
+        async fn mail_of_run(&self, run: RunId) -> StoreResult<Vec<OutboxRow>> {
+            self.real.mail_of_run(run).await
+        }
+
+        async fn mark_mail_done(
+            &self,
+            run: RunId,
+            done: &[String],
+            given_up: i64,
+        ) -> StoreResult<()> {
+            self.real.mark_mail_done(run, done, given_up).await
+        }
+
+        async fn delete_mail(&self, ids: &[MailId]) -> StoreResult<()> {
+            self.real.delete_mail(ids).await
+        }
+
+        async fn postpone_mail(
+            &self,
+            ids: &[MailId],
+            attempts: i64,
+            next_attempt_at: Millis,
+            done: &[String],
+            given_up: i64,
+        ) -> StoreResult<()> {
+            self.real
+                .postpone_mail(ids, attempts, next_attempt_at, done, given_up)
+                .await
+        }
+
+        async fn set_mail_off(&self, user: UserId, off: bool, now: Millis) -> StoreResult<User> {
+            self.real.set_mail_off(user, off, now).await
+        }
+    }
+
+    /// Counts what the space holds, then inserts: two statements with
+    /// nothing between them.
+    impl ForeignBundleRepo for Naive {
+        async fn put_foreign_bundle(
+            &self,
+            bundle: &ForeignBundle,
+            _keep: &[ForeignBundleId],
+            max: usize,
+        ) -> StoreResult<Vec<ForeignBundle>> {
+            let held: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM foreign_bundles WHERE space_id = ?")
+                    .bind(bundle.space_id.to_string())
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(failed)?;
+            if held as usize >= max {
+                return Err(StoreError::InProgress);
+            }
+            sqlx::query(
+                "INSERT INTO foreign_bundles (id, created_at, space_id, format, size,
+                    uploaded_by, expires_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(bundle.id.to_string())
+            .bind(bundle.created_at)
+            .bind(bundle.space_id.to_string())
+            .bind(&bundle.format)
+            .bind(bundle.size)
+            .bind(bundle.uploaded_by.to_string())
+            .bind(bundle.expires_at)
+            .execute(&self.pool)
+            .await
+            .map_err(failed)?;
+            Ok(Vec::new())
+        }
+
+        async fn foreign_bundle(&self, id: ForeignBundleId) -> StoreResult<Option<ForeignBundle>> {
+            self.real.foreign_bundle(id).await
+        }
+
+        async fn held_foreign_bundles(&self, space: SpaceId) -> StoreResult<Vec<ForeignBundle>> {
+            self.real.held_foreign_bundles(space).await
+        }
+
+        async fn list_foreign_bundles(&self) -> StoreResult<Vec<ForeignBundle>> {
+            self.real.list_foreign_bundles().await
+        }
+
+        async fn delete_foreign_bundle(&self, id: ForeignBundleId) -> StoreResult<bool> {
+            self.real.delete_foreign_bundle(id).await
+        }
+    }
 }

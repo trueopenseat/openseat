@@ -55,6 +55,10 @@ pub enum StoreError {
     InProgress,
     /// The disk is full.
     NoSpace,
+    /// A value the database cannot store, such as a text that holds the
+    /// character U+0000 on a database that refuses it. Nothing is written.
+    /// The reason is for a person and names no value.
+    Invalid(&'static str),
     /// The database cannot be used: it is unreachable, damaged, newer than
     /// this program, or in use by another process.
     Unavailable(String),
@@ -74,6 +78,7 @@ impl fmt::Display for StoreError {
                 "the space has a deployment in progress; wait for it to end, or cancel it",
             ),
             StoreError::NoSpace => f.write_str("the disk is full"),
+            StoreError::Invalid(why) => write!(f, "the value cannot be stored: {why}"),
             StoreError::Unavailable(why) => write!(f, "the database is unavailable: {why}"),
         }
     }
@@ -90,6 +95,7 @@ impl From<StoreError> for Error {
             StoreError::InProgress => ErrorCode::DeployInProgress,
             StoreError::NotFound => ErrorCode::RequestNotFound,
             StoreError::NoSpace => ErrorCode::StorageNoSpace,
+            StoreError::Invalid(_) => ErrorCode::RequestInvalid,
             StoreError::Unavailable(_) => ErrorCode::StorageDatabaseUnavailable,
         };
         Error::new(code, e.to_string())
@@ -1614,4 +1620,20 @@ impl<T> Store for T where
         + HostAccountRepo
         + VariantRepo
 {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_invalid_value_is_the_caller_s_bad_request() {
+        let e = Error::from(StoreError::Invalid("a text holds the character U+0000"));
+        assert_eq!(e.code, ErrorCode::RequestInvalid);
+        assert_eq!(e.code.http_status(), Some(400));
+        assert_eq!(
+            e.message,
+            "the value cannot be stored: a text holds the character U+0000"
+        );
+    }
 }

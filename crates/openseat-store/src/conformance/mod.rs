@@ -1,6 +1,7 @@
 //! The storage conformance suite: the contract every database
 //! implementation keeps. An implementation's test calls [`run`] with a way
-//! to open a fresh, empty store.
+//! to open a fresh, empty store, and says what it does where databases may
+//! differ ([`Expectations`]).
 //!
 //! Failures are panics, as in any test.
 
@@ -9,9 +10,12 @@ pub mod crud;
 pub mod host_accounts;
 pub mod integrations;
 pub mod mail;
+pub mod races;
 pub mod runs;
 pub mod saml;
 pub mod schedules;
+pub mod schema;
+pub mod types;
 
 use crate::model::{
     Address, AuthCode, AuthCodeId, Bundle, Change, ChangeKind, ChangeState, ContentSession,
@@ -31,8 +35,27 @@ use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
 use std::future::Future;
 
+/// What a database does with a value that some databases refuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Stored, and read back as written.
+    Kept,
+    /// Refused with [`crate::repo::StoreError::Invalid`]; nothing written.
+    Refused,
+}
+
+/// Where an implementation may differ from another, it says which way it
+/// goes, and the suite holds it to that.
+#[derive(Clone, Copy, Debug)]
+pub struct Expectations {
+    /// A text that holds U+0000.
+    pub nul_in_text: Outcome,
+    /// A text of several kilobytes in an indexed column.
+    pub long_indexed_text: Outcome,
+}
+
 /// Runs every case, each on a store of its own.
-pub async fn run<S, F, Fut>(open: F)
+pub async fn run<S, F, Fut>(open: F, expect: Expectations)
 where
     S: Store + Clone + 'static,
     F: Fn() -> Fut,
@@ -116,6 +139,24 @@ where
     saml::a_finished_sign_in_is_one_transaction(&open().await).await;
     saml::one_request_and_one_assertion_finished_by_many(&open().await).await;
     saml::starts_at_one_moment_stay_within_the_caps(&open().await).await;
+    types::values_come_back_as_written(&open().await).await;
+    types::every_flag_both_ways(&open().await).await;
+    types::names_are_ordered_by_bytes(&open().await).await;
+    types::a_text_with_nul(&open().await, expect.nul_in_text).await;
+    types::long_texts_in_indexed_columns(&open().await, expect.long_indexed_text).await;
+    mail::the_hubs_hourly_count_under_many_writers(&open().await).await;
+    concurrency::sign_in_failures_for_one_name_and_for_the_hub(&open().await).await;
+    concurrency::a_space_s_foreign_bundles_raced_at_their_limit(&open().await).await;
+    concurrency::version_numbers_round_after_round(&open().await).await;
+    races::one_deployment_at_a_time_round_after_round(&open().await).await;
+    races::a_device_grant_is_given_once_round_after_round(&open().await).await;
+    races::device_codes_from_many_networks_stay_within_every_limit(&open().await).await;
+    races::saml_sign_ins_from_many_networks_stay_within_every_cap(&open().await).await;
+    races::an_activation_and_a_change_of_settings_at_once(&open().await).await;
+    races::a_space_never_serves_an_output_that_is_gone(&open().await).await;
+    races::a_purge_and_a_variant_coming_back_at_once(&open().await).await;
+    races::following_and_an_owner_attachment_at_once(&open().await).await;
+    races::a_grant_and_a_detach_or_a_disconnect_at_once(&open().await).await;
 }
 
 pub(crate) const T0: i64 = 1_800_000_000_000;

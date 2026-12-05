@@ -2328,3 +2328,46 @@ their harness, scripts and CI only; the Hub is unchanged.
   holds the database at a time.
 - Documentation: `packaging/container/README.md`; "Trying the Hub in a
   container" in `docs/install.md`; the image in `docs/platforms.md`.
+
+### Stage 5, piece 5.1-A: the store made ready for a second database
+
+- New cases of the storage conformance suite, written against the
+  store's interfaces only, so that a second database runs them unchanged:
+  - Values come back as written: the largest and the smallest integer,
+    an empty text, a text with a character of every Unicode plane, every
+    byte value in a sealed value, and JSON whose text a JSON column would
+    change (keys out of order, `1e-7`, integers at the edges of 64 bits,
+    an escaped U+0000). Each of the store's flags is read back set and
+    clear.
+  - Names are listed in the order of their bytes (`B Z _x a b é`, with
+    `e` and a combining accent before `é`) and are equal only when their
+    bytes are.
+  - A text that holds U+0000, and a text of 8 KiB in an indexed column
+    (a user's or a group's name, an identity's subject, an external name,
+    a SAML assertion's id), is either kept or refused with the new
+    `StoreError::Invalid` and nothing written. The implementation says
+    which, in `conformance::Expectations`, and the suite holds it to
+    that. SQLite keeps both, as before.
+  - Races, round after round, up to 200 rounds or 1.5 seconds each: the
+    Hub's own hourly mail count and a space's; sign-in attempts counted
+    for one name and for the Hub in one step; a space's foreign bundles
+    at their limit; version numbers; one deployment at a time; a device
+    grant given once; device codes and SAML sign-ins from twelve networks
+    in four prefixes, under every cap at once; an activation against a
+    change of settings; output published while it is deleted; a variant
+    purged while it comes back; following against an `owner`
+    attachment; a grant against a detach or a disconnect.
+  - Two methods that read, decide and write without a guard, kept in the
+    SQLite test file, fail the mail count and the foreign bundle races.
+- A race of a version made active while it is deleted is written and
+  not yet run: SQLite fails it, with one writer as well, because nothing
+  checks that a space's active version exists.
+- A description of a schema (tables, columns, indexes with their
+  conditions, uniqueness rules, references with their actions, CHECK
+  constraints) and a comparison of two, with `SqliteStore::schema`
+  reading SQLite's.
+- `StoreError::Invalid` answers `400` `request.invalid`. No SQLite method
+  returns it.
+- New error codes, given by nothing yet: `storage.database_in_use`,
+  `storage.database_moved` and `storage.database_unsupported`, each with
+  its entry in `docs/troubleshooting.md`.

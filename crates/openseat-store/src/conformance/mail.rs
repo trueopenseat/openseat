@@ -1,11 +1,12 @@
 //! Mail: a space's settings, the outbox written with the end of a run,
 //! the hourly counts, and a user's own switch.
 
+use super::concurrency::{Rounds, at_once};
 use super::runs::run;
 use super::schedules::stored_version;
 use super::{T0, space, user};
 use crate::model::{EndWrites, MailCount, MailKind, OUTBOX_PER_SPACE, Run, SpaceMail};
-use crate::repo::{Store, StoreError};
+use crate::repo::{MailRepo, Store, StoreError};
 use openseat_types::api::runs::RunState;
 use openseat_types::error::ErrorCode;
 use openseat_types::id::{SpaceId, UserId};
@@ -559,4 +560,63 @@ pub async fn a_variant_has_mail_settings_of_its_own<S: Store>(store: &S) {
             .unwrap(),
         None
     );
+}
+
+/// Round after round, 16 writers add to the Hub's own count of an hour at
+/// once, and 4 to a space's. Each count is one row with the exact total,
+/// and each writer is told a different count before its own.
+pub async fn the_hubs_hourly_count_under_many_writers<S: Store + Clone + 'static>(store: &S) {
+    let alice = user("alice");
+    store.insert_user(&alice).await.unwrap();
+    let report = space("report", &alice);
+    store.insert_space(&report).await.unwrap();
+    hourly_counts_raced(store, report.id).await;
+}
+
+/// The race of [`the_hubs_hourly_count_under_many_writers`] on a space
+/// that is stored already. Apart, so that a test can run it on a method
+/// of its own.
+pub async fn hourly_counts_raced<M: MailRepo + Clone + 'static>(store: &M, space: SpaceId) {
+    const HUB_WRITERS: usize = 16;
+    const SPACE_WRITERS: usize = 4;
+    let first = T0 - T0 % HOUR;
+    for round in Rounds::new() {
+        let hour = first + round as i64 * HOUR;
+        let befores = at_once(HUB_WRITERS + SPACE_WRITERS, |n| {
+            let store = store.clone();
+            let whose = (n >= HUB_WRITERS).then_some(space);
+            let add = counted(1, (n % 2) as i64, 0);
+            async move { (whose, store.add_mail_count(whose, hour, add).await) }
+        })
+        .await;
+        // The Hub's first: its key has no space, which a unique rule of a
+        // database may not hold to.
+        for (whose, writers) in [(None, HUB_WRITERS), (Some(space), SPACE_WRITERS)] {
+            let mut sent: Vec<i64> = befores
+                .iter()
+                .filter(|(w, _)| *w == whose)
+                .map(|(_, before)| match before {
+                    Ok(before) => before.sent,
+                    Err(e) => panic!("round {round}: a count of {whose:?} was not added: {e}"),
+                })
+                .collect();
+            sent.sort_unstable();
+            assert_eq!(
+                sent,
+                (0..writers as i64).collect::<Vec<_>>(),
+                "round {round}: each writer of {whose:?} is told another count before its own"
+            );
+            assert_eq!(
+                store.mail_count(whose, hour).await.unwrap(),
+                counted(writers as i64, writers as i64 / 2, 0),
+                "round {round}: the total of {whose:?}"
+            );
+        }
+        // One row for the Hub and one for the space, and no more.
+        assert_eq!(
+            store.delete_mail_counts_before(hour + HOUR).await.unwrap(),
+            2,
+            "round {round}: the hour has one row for the Hub and one for the space"
+        );
+    }
 }

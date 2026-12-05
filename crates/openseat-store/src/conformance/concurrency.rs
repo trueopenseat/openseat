@@ -3,12 +3,83 @@
 use super::{T0, alias, auth_code, bundle, deployment, device_code, session, space, user, version};
 use crate::model::{
     AddressAdded, AttemptPolicy, DeploymentState, DevicePoll, LoginAttempt, LoginReservation,
-    SecretChange,
+    LoginReservations, SecretChange,
 };
-use crate::repo::{Store, StoreError};
+use crate::repo::{ForeignBundleRepo, Store, StoreError};
+use openseat_types::id::{SpaceId, UserId};
+use std::future::Future;
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const WRITERS: usize = 16;
+
+/// The most rounds a race runs.
+const ROUNDS: usize = 200;
+/// The fewest rounds a race runs, however slow the database.
+const MIN_ROUNDS: usize = 50;
+/// After this long a race starts no more rounds, once it has run
+/// [`MIN_ROUNDS`].
+const RACE_TIME: Duration = Duration::from_millis(1500);
+
+/// The rounds of a race: [`ROUNDS`] of them, or fewer when they take
+/// longer than [`RACE_TIME`], but never fewer than [`MIN_ROUNDS`].
+pub(crate) struct Rounds {
+    started: Instant,
+    done: usize,
+}
+
+impl Rounds {
+    pub(crate) fn new() -> Rounds {
+        Rounds {
+            started: Instant::now(),
+            done: 0,
+        }
+    }
+}
+
+impl Iterator for Rounds {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        let late = self.done >= MIN_ROUNDS && self.started.elapsed() > RACE_TIME;
+        if self.done >= ROUNDS || late {
+            return None;
+        }
+        self.done += 1;
+        Some(self.done - 1)
+    }
+}
+
+/// Runs `racer(n)` for every `n` below `tasks`, each on a task of its own,
+/// all let go at the same moment. Returns the results in the order of `n`.
+/// A racer's panic is the caller's, with its message.
+pub(crate) async fn at_once<T, F, Fut>(tasks: usize, racer: F) -> Vec<T>
+where
+    F: Fn(usize) -> Fut,
+    Fut: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let gate = Arc::new(tokio::sync::Barrier::new(tasks));
+    let mut running = Vec::with_capacity(tasks);
+    for n in 0..tasks {
+        let gate = Arc::clone(&gate);
+        let race = racer(n);
+        running.push(tokio::spawn(async move {
+            gate.wait().await;
+            race.await
+        }));
+    }
+    let mut results = Vec::with_capacity(tasks);
+    for task in running {
+        match task.await {
+            Ok(result) => results.push(result),
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => panic!("a racer did not finish: {e}"),
+        }
+    }
+    results
+}
 
 /// Many holders claim one free lease at once. Exactly one gets it.
 pub async fn one_lease_two_holders<S: Store + Clone + 'static>(store: &S) {
@@ -682,4 +753,188 @@ pub async fn one_held_bundle_under_many_uploads<S: Store + Clone + 'static>(stor
     replaced.sort_unstable();
     put.sort_unstable();
     assert_eq!(replaced, put);
+}
+
+/// Round after round, sign-in attempts for one name and the Hub's own
+/// count of attempts are taken at once, each attempt counted under its
+/// name and under the Hub in one step. Every round passes exactly the
+/// free attempts of the name, and the Hub counts exactly the attempts that
+/// passed. The single count of a name and an address is raced beside
+/// them.
+pub async fn sign_in_failures_for_one_name_and_for_the_hub<S: Store + Clone + 'static>(store: &S) {
+    let any: IpAddr = "0.0.0.0".parse().unwrap();
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    let five = AttemptPolicy {
+        free_failures: 5,
+        first_delay: 1000,
+        max_delay: 300_000,
+    };
+    let count_only = AttemptPolicy {
+        free_failures: i64::MAX,
+        first_delay: 0,
+        max_delay: 0,
+    };
+    // Per round: a third ask for the one name with the Hub, a third for
+    // names of their own with the Hub, a third for one name and address.
+    const ASKERS: usize = WRITERS / 2;
+    for round in Rounds::new() {
+        let name = format!("host-name:h:ada:{round}");
+        let hub = format!("host-budget:h:{round}");
+        let single = format!("ada:{round}");
+        let answers = at_once(ASKERS * 3, |n| {
+            let store = store.clone();
+            let keys = match n % 3 {
+                0 => vec![(name.clone(), any, five), (hub.clone(), any, count_only)],
+                _ => vec![
+                    (format!("host-name:h:user{n}:{round}"), any, five),
+                    (hub.clone(), any, count_only),
+                ],
+            };
+            let single = single.clone();
+            async move {
+                if n % 3 == 2 {
+                    let one = store
+                        .reserve_login_attempt(&single, addr, T0, five)
+                        .await
+                        .unwrap();
+                    (n, matches!(one, LoginReservation::Allowed(_)))
+                } else {
+                    let all = store.reserve_login_attempts(&keys, T0).await.unwrap();
+                    (n, matches!(all, LoginReservations::Allowed(_)))
+                }
+            }
+        })
+        .await;
+        let passed = |kind: usize| {
+            answers
+                .iter()
+                .filter(|(n, allowed)| n % 3 == kind && *allowed)
+                .count()
+        };
+        assert_eq!(passed(0), 5, "round {round}: the free attempts of one name");
+        assert_eq!(passed(1), ASKERS, "round {round}: names of their own");
+        assert_eq!(passed(2), 5, "round {round}: one name and address");
+        let failures = |row: Option<LoginAttempt>| row.map(|r| (r.failures, r.next_allowed_at));
+        assert_eq!(
+            failures(store.login_attempt(&name, any).await.unwrap()),
+            Some((5, T0 + 1000)),
+            "round {round}: the name's count"
+        );
+        assert_eq!(
+            failures(store.login_attempt(&hub, any).await.unwrap()).map(|(f, _)| f),
+            Some(5 + ASKERS as i64),
+            "round {round}: the Hub counts every attempt that passed, once"
+        );
+        assert_eq!(
+            failures(store.login_attempt(&single, addr).await.unwrap()),
+            Some((5, T0 + 1000)),
+            "round {round}: the count of one name and address"
+        );
+    }
+}
+
+/// Round after round, people upload to one space at once, more than it
+/// may hold. A space's foreign bundles never pass their limit: exactly the
+/// limit is stored, and every other upload is refused.
+pub async fn a_space_s_foreign_bundles_raced_at_their_limit<S: Store + Clone + 'static>(store: &S) {
+    let owner = user("owner");
+    store.insert_user(&owner).await.unwrap();
+    let sales = space("sales", &owner);
+    store.insert_space(&sales).await.unwrap();
+    let mut uploaders = Vec::new();
+    for n in 0..WRITERS {
+        let one = user(&format!("uploader-{n}"));
+        store.insert_user(&one).await.unwrap();
+        uploaders.push(one.id);
+    }
+    foreign_bundles_raced(store, sales.id, &uploaders).await;
+}
+
+/// The race of [`a_space_s_foreign_bundles_raced_at_their_limit`] on a
+/// space and its uploaders that are stored already. Apart, so that a test
+/// can run it on a method of its own.
+pub async fn foreign_bundles_raced<F: ForeignBundleRepo + Clone + 'static>(
+    store: &F,
+    space: SpaceId,
+    uploaders: &[UserId],
+) {
+    use crate::model::ForeignBundle;
+    use openseat_types::id::ForeignBundleId;
+    const MAX: usize = 3;
+    for round in Rounds::new() {
+        let at = T0 + round as i64;
+        let answers = at_once(uploaders.len(), |n| {
+            let store = store.clone();
+            let held = ForeignBundle {
+                id: ForeignBundleId::new(),
+                created_at: at,
+                space_id: space,
+                format: "connect".to_owned(),
+                size: 1,
+                uploaded_by: uploaders[n],
+                expires_at: at + 3_600_000,
+            };
+            async move { (held.id, store.put_foreign_bundle(&held, &[], MAX).await) }
+        })
+        .await;
+        let mut stored = Vec::new();
+        for (id, answer) in answers {
+            match answer {
+                Ok(replaced) => {
+                    assert!(replaced.is_empty(), "round {round}: nothing to replace");
+                    stored.push(id);
+                }
+                Err(StoreError::InProgress) => {}
+                Err(other) => panic!("round {round}: neither stored nor refused: {other}"),
+            }
+        }
+        let mut held: Vec<ForeignBundleId> = store
+            .held_foreign_bundles(space)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|b| b.id)
+            .collect();
+        held.sort_unstable();
+        stored.sort_unstable();
+        assert_eq!(
+            held.len(),
+            MAX,
+            "round {round}: the space holds more or fewer than its limit"
+        );
+        assert_eq!(
+            held, stored,
+            "round {round}: what is held is what was stored"
+        );
+        for id in held {
+            assert!(store.delete_foreign_bundle(id).await.unwrap());
+        }
+    }
+}
+
+/// Round after round, versions of one space are stored at once. The
+/// numbers of each round follow those before without a gap or a repeat.
+pub async fn version_numbers_round_after_round<S: Store + Clone + 'static>(store: &S) {
+    let owner = user("owner");
+    store.insert_user(&owner).await.unwrap();
+    let sales = space("sales", &owner);
+    store.insert_space(&sales).await.unwrap();
+    let files = bundle(&sales, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    let mut highest = 0;
+    for round in Rounds::new() {
+        let mut numbers = at_once(WRITERS, |_| {
+            let store = store.clone();
+            let mine = version(&files);
+            async move { store.insert_version(&mine).await.unwrap().number }
+        })
+        .await;
+        numbers.sort_unstable();
+        let expected: Vec<i64> = (highest + 1..=highest + WRITERS as i64).collect();
+        assert_eq!(numbers, expected, "round {round}");
+        highest += WRITERS as i64;
+    }
+    let newest = store.list_versions(sales.id).await.unwrap();
+    assert_eq!(newest.len() as i64, highest);
+    assert_eq!(newest[0].number, highest);
 }
