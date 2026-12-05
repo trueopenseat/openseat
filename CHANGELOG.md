@@ -4373,3 +4373,70 @@ Fixes of the root review of the helper's protocol 4 (C117).
   the stranger, and the helper gives the space one of the four ids of the
   test's range, 61186 among them; the entry was then the space's own and
   rightly given. It now names an id of the range that is not the space's.
+
+### Stage 4, piece 4.3-J: changed after its second review
+
+- `busy` (`HelperErrorCode::Busy`) was added within protocol 4, without a
+  new version number: neither end of protocol 4 is released yet. A Hub
+  built before it cannot read the answer.
+- The helper does not choose an id of `isolation.uid_range` that systemd
+  gave to a dynamic user (a name in `/run/systemd/dynamic-uid/`, read
+  without opening or following anything), that the name service resolves
+  to a user or a group the helper did not make (`getent`,
+  `Policy::getent`), or that a live process holds as its real,
+  effective, saved or file-system user or group. The default range is
+  also systemd's range for `DynamicUser=` services. The helper writes the
+  account of an id when it chooses it, then looks at systemd's directory
+  again and takes another id when systemd took that one meanwhile. At its
+  start it writes the account of every id its data holds again, since the
+  accounts live in `/run`, and logs an id that systemd gave out meanwhile
+  (`Helper::restore_accounts`). New module `openseat_helper::ids`; new
+  fields `Policy::dynamic_uid_dir` and `Policy::getent`.
+- The scan of `/proc` fails closed. When pid 1 or the helper's parent is
+  not shown with its `Uid:` line (`hidepid=`, `subset=pid`, a `/proc` that
+  is not the host's), a move, a choice of an id (new spaces, builds,
+  probes, takes) and `remove_space` are refused, with what to change.
+  `prepare_space` chooses the id before it makes `spaces/<space>`, so a
+  refusal leaves nothing behind.
+- Every unit that runs content (instances, builds, runs, probes) is
+  denied the kernel's keyrings: a second `SystemCallFilter` assignment,
+  `~@keyring`, with `EPERM` as for the other denied calls. Content of the
+  `systemd` kind cannot use kernel keyrings ([platforms.md](docs/platforms.md)).
+  The systemd host job's sandbox line tries `keyctl` and expects
+  `EPERM`.
+- The shim's walk refuses a link or a socket with more than one name for
+  every caller, also under `Allow::MOVE`, both when it sees it and on the
+  descriptor it changes (C118(3)). The counting pass of hard links keeps
+  no paths: for each file, its device and inode, link count and the names
+  seen, at most `walk::MAX_LINKED_FILES` (1,000,000) files, set in
+  `Allow::max_linked_files`. A tree with more is refused before anything
+  changes, and the refusal says to replace the hard links with copies.
+- After a take's rename, what is now the space's data directory is
+  compared with the walked tree by `lstat`, so a link or a file put in
+  place of the neutral form is put back too.
+- A hand-over looks for a unit or a process of the space's user once more,
+  under the lock, right before it frees the id.
+- While a move of a space is not finished (a neutral form in
+  `moving/<space>`, or a take whose walk has not ended, marked by a
+  root-owned `spaces/<space>/taking`), `space_data_empty` does not answer
+  "empty", `prepare_space` makes no data directory, and no instance or run
+  of the space starts: each refuses with "a move of this space is not
+  finished". A hand-over of a half-taken space is allowed and removes the
+  mark.
+- Transient states are answered `busy`: `prepare_space` and
+  `remove_space` while an operation of a move works on the space, also to
+  requests of version 1 and 2 (only a Hub of protocol 4 starts moves), and
+  a unit of the space's user that was stopped a moment ago and that
+  systemd still lists (`UnitRecord::settling`). A failed unit and a live
+  process stay final refusals. The `systemd` kind turns `busy` into
+  `Error::Busy` for every operation, not only the three of a move.
+- `docs/security-review.md` says plainly what is accepted within K-2: the
+  count of a file's names can be raced by the Hub's user during a take
+  (J5), and the order of the Hub's own calls is checked only by the last
+  look before an id is freed (J8).
+- Changed tests: after a hand-over, `space_data_empty` of the space is now
+  refused ("not finished") instead of answering empty, and a start of the
+  space is refused for the same reason instead of "no data directory".
+  Tests that prepare a space on the same helper after a hand-over now
+  prepare it before the neutral form arrives, as a target kind does. The
+  test of the real `/proc` moved to `ids::tests`.

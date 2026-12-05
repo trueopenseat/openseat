@@ -109,6 +109,11 @@ impl std::error::Error for HelperError {}
 
 impl From<HelperError> for Error {
     fn from(err: HelperError) -> Self {
+        // Asked again: a move works on the space, or a unit of it was
+        // stopped a moment ago (C117(4)).
+        if err.is_busy() {
+            return crate::error::busy("the space's data", err.to_string());
+        }
         let code = match &err {
             // Without the helper nothing can be started in a sandbox.
             HelperError::Unavailable(_) => ErrorCode::IsolationProtectionMissing,

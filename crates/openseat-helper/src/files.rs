@@ -963,6 +963,25 @@ pub fn rename_new(from: impl AsFd, name: &OsStr, to: impl AsFd, to_name: &OsStr)
     )
 }
 
+/// Removes the file `name` in `dir` if the helper (root) owns it; a
+/// missing one is not an error.
+pub fn remove_own_file(dir: impl AsFd, name: &OsStr) -> Result<()> {
+    let dir = dir.as_fd();
+    match stat_at(dir, name)? {
+        None => Ok(()),
+        Some(stat)
+            if stat.st_uid != 0
+                || FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile =>
+        {
+            Err(refused(name, "is not a file of the helper"))
+        }
+        Some(_) => match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(failed("remove", name, e)),
+        },
+    }
+}
+
 /// Removes the empty directory `name` in `parent`.
 pub fn remove_empty_dir(parent: impl AsFd, name: &OsStr) -> Result<()> {
     if !is_single_name(name) {
