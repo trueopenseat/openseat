@@ -64,11 +64,14 @@ fn should_run() -> bool {
 }
 
 fn python() -> PathBuf {
-    ["/usr/local/bin/python3", "/usr/bin/python3"]
+    // The system's own first: on some hosts the one under `/usr/local` is a
+    // link into a home directory, which no unit of content can see.
+    ["/usr/bin/python3", "/usr/local/bin/python3"]
         .iter()
         .map(PathBuf::from)
-        .find(|p| p.is_file())
+        .filter(|p| p.is_file())
         .map(|p| std::fs::canonicalize(p).unwrap())
+        .find(|p| p.starts_with("/usr"))
         .expect("a Python 3 under /usr")
 }
 
