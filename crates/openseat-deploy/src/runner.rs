@@ -2435,7 +2435,7 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// Ends every run of a space and forgets what it serves. For deleting
-    /// the space.
+    /// the space, after its last refusal: only the first read can fail.
     pub(crate) async fn end_runs_of(&self, space: SpaceId) -> Result<()> {
         let inner = &self.inner;
         let unfinished: Vec<Run> = inner
@@ -2448,17 +2448,10 @@ impl<S: Store + 'static> Deployer<S> {
         for run in &unfinished {
             let _ = self.cancel_run(run.id, None).await;
         }
+        // Waited for as long as the deletion's caller waits: the deletion
+        // has stopped refusing (C126(8)).
         for run in &unfinished {
-            let ended = self.wait_run(run.id);
-            if tokio::time::timeout(Duration::from_secs(60), ended)
-                .await
-                .is_err()
-            {
-                return Err(internal(format!(
-                    "run `{}` did not stop; cancel it, then delete the space again",
-                    run.id
-                )));
-            }
+            let _ = self.wait_run(run.id).await;
         }
         inner.jobs.index.forget(space);
         Ok(())

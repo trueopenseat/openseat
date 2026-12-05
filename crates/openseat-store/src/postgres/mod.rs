@@ -33,6 +33,7 @@ mod mail;
 mod migrate;
 mod providers;
 mod rebuilds;
+mod remains;
 mod runs;
 mod saml;
 mod schedules;
@@ -704,6 +705,7 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ),
     ("rebuilds_pkey", UniqueMeans::NameTaken),
     ("rebuilds_running", UniqueMeans::NameTaken),
+    ("remains_pkey", UniqueMeans::NameTaken),
     ("retired_connect_keys_pkey", UniqueMeans::NameTaken),
     ("runs_pkey", UniqueMeans::NameTaken),
     ("saml_assertions_pkey", UniqueMeans::NameTaken),

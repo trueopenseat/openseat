@@ -147,7 +147,7 @@ pub async fn status_of(app: &App) -> AdminStatus {
         },
         content_mode: app.config.content.mode,
         warnings: {
-            let mut warnings = app.warnings();
+            let mut warnings = app.all_warnings().await;
             warnings.extend(held_warnings(app).await);
             warnings
         },

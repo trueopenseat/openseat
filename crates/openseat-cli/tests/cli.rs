@@ -1672,6 +1672,43 @@ fn delete_asks_for_the_name_of_the_space() {
     assert_eq!(mock.calls("DELETE", "/api/v1/spaces/demo").len(), 2);
 }
 
+/// C126(5): a deletion whose things could not all be removed yet is done;
+/// the CLI prints what the Hub says waits, and gives it in `--json`.
+#[test]
+fn delete_says_what_could_not_be_removed_yet() {
+    let message = "space `demo` was deleted, but 1 thing(s) of it could not be removed yet: \
+                   its data on `a`: openseat-helper does not answer. The Hub tries again in \
+                   its housekeeping until they are gone; `openseat admin status` names them";
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces/demo") {
+            return json(200, &space(1, Some(4)));
+        }
+        r.is("DELETE", "/api/v1/spaces/demo")
+            .then(|| Reply::Json(200, serde_json::json!({ "remains": 1, "message": message })))
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["delete", "-s", "demo", "--yes"]),
+        "",
+    )
+    .expect(0);
+    assert!(
+        ran.stdout.contains("Deleted `demo`.") && ran.stdout.contains("openseat admin status"),
+        "{ran:#?}"
+    );
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["delete", "-s", "demo", "--yes", "--json"]),
+        "",
+    )
+    .expect(0);
+    let out: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(out["deleted"], "demo");
+    assert_eq!(out["remains"], 1);
+    assert_eq!(out["message"], message);
+}
+
 #[test]
 fn text_from_the_server_cannot_control_the_terminal() {
     let mock = Mock::start(|r| {

@@ -294,6 +294,14 @@ What happens, and what the test checks:
     (`a_database_of_stage_3d_takes_backends_and_changes_nothing_until_assigned`).
     The way back is the backup taken before the upgrade: a Hub of an
     earlier release refuses a schema with the seventeenth migration.
+    The nineteenth migration, `0019_remains.sql`, adds the table
+    `remains` (what a deletion or a move still has to remove: a space's
+    data on a backend, a private environment, the Hub's own files of a
+    deleted space) and the column `rebuild_spaces.held_since` (since when
+    a move holds its space). It only adds a table and an empty column,
+    and changes no row.
+    The way back is the backup taken before the upgrade: a Hub of an
+    earlier release refuses a schema with the nineteenth migration.
 *   **The configuration (stage 4).** A configuration that stage 3d
     accepted is refused in two cases. Run `openseat-hub check` with the
     new program before the upgrade: it names the key and what to change.

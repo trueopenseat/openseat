@@ -552,8 +552,10 @@ impl FakeBackend {
     /// its walk, as the helper's check that nothing of the user runs, made
     /// again before the account goes: a refusal after a change. A first
     /// hand-over (one not cut off) leaves the tree in the neutral place with
-    /// its top still the space's user's; one that finds such a tree leaves
-    /// it so. A later hand-over finishes it; a take refuses it until then.
+    /// its top still the space's user's and answers as the helper answers
+    /// a refusal after its own rename: `failed`, an error of no known class
+    /// (C121(6)); one that finds such a tree leaves it so and is refused. A
+    /// later hand-over finishes it; a take refuses it until then.
     pub fn refuse_hand_over_at_the_end(&self, space: SpaceId) {
         self.lock().refused_at_the_end.insert(space);
     }
@@ -577,7 +579,7 @@ impl FakeBackend {
 
     /// Makes the next `times` calls of one operation of a move
     /// (`space_data_empty`, `hand_over_space` or `take_space`), or of
-    /// `remove_space`, for `space`
+    /// `prepare_space` or `remove_space`, for `space`
     /// answer `busy` before they change anything, as the helper does while
     /// systemd still knows a unit of the space's user that was stopped a
     /// moment ago.
@@ -1247,6 +1249,17 @@ impl Backend for FakeBackend {
         {
             let mut inner = self.lock();
             inner.calls.push(Call::PrepareSpace { space });
+            // As the helper while a unit of the space's user is still
+            // known (C121(5)).
+            if let Some(left) = inner.busy.get_mut(&("prepare_space", space))
+                && *left > 0
+            {
+                *left -= 1;
+                return Err(crate::error::busy(
+                    "the space's data",
+                    "`prepare_space`: a unit of the space's user is still stopping",
+                ));
+            }
             // As the helper (C121): not while a take is not finished.
             if inner.taking.contains(&space) {
                 return Err(crate::error::refused(
@@ -1526,11 +1539,15 @@ impl Backend for FakeBackend {
                         true
                     } else if inner.refused_at_the_end.remove(&space) {
                         // Refused after the walk: the top is still the
-                        // user's.
+                        // user's. The tree was renamed by this call, so
+                        // the helper answers `failed`, not refused
+                        // (C121(6)): an error of no known class.
                         moving.half.insert(space);
-                        return Err(crate::error::refused(
-                            "`hand_over_space`",
-                            "a process of the space's user runs",
+                        return Err(Error::new(
+                            ErrorCode::InstanceLost,
+                            "the space's data was already renamed by this hand-over, which \
+                             stopped: a process of the space's user runs. Asked again once that \
+                             is resolved, the hand-over finishes",
                         ));
                     } else {
                         false

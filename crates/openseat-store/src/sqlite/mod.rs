@@ -16,6 +16,7 @@ mod leases;
 mod mail;
 mod providers;
 mod rebuilds;
+mod remains;
 mod runs;
 mod safeguards;
 mod saml;
@@ -92,6 +93,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../migrations/sqlite/0017_backends.sql"),
     ),
     (18, include_str!("../../migrations/sqlite/0018_podman.sql")),
+    (19, include_str!("../../migrations/sqlite/0019_remains.sql")),
 ];
 
 /// A store over one SQLite file.

@@ -13,6 +13,7 @@ pub mod images;
 pub mod integrations;
 pub mod mail;
 pub mod races;
+pub mod remains;
 pub mod runs;
 pub mod saml;
 pub mod schedules;
@@ -319,6 +320,14 @@ where
     ))
     .await;
     Box::pin(images::images_are_recorded_and_counted(&open().await)).await;
+    Box::pin(remains::a_deletion_leaves_its_rows_in_one_step(
+        &open().await,
+    ))
+    .await;
+    Box::pin(remains::a_move_towards_a_backend_ends_its_remains_there(
+        &open().await,
+    ))
+    .await;
 }
 
 pub(crate) const T0: i64 = 1_800_000_000_000;

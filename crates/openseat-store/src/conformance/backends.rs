@@ -41,6 +41,7 @@ pub fn rebuild_space(of: &RebuildRow, space: &Space, position: i64) -> RebuildSp
         phase: None,
         deployment_id: None,
         reason: None,
+        held_since: None,
     }
 }
 
