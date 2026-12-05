@@ -4880,3 +4880,44 @@ backends: the run was never recorded `timed_out`.
   signal, memory kill) whenever it answers that the run is lost or was
   not set up; and the host jobs print every helper record that has a
   message, not only the last 200 lines of the log.
+
+### After the review of the run-state fixes
+
+- The `systemd` backend: a run whose unit failed before it wrote its
+  result is answered from systemd's own record of the run's program
+  (C123(2)). An exit status is `failed` with that status, a signal is
+  `failed` without one; only a status systemd gives for one of its own
+  set-up steps (200 to 243), or no status at all, is a run that was not
+  set up, and its message names the step. Before, every such run was
+  "not set up" and recorded `lost`, also one whose program had exited 1.
+  The status is the main program's (`ExecMainStatus`), never that of the
+  step that writes the result. New test:
+  `a_run_that_left_no_result_is_answered_from_systemds_record_of_its_program`.
+- A run's unit has ten seconds to stop (`TimeoutStopUSec`), not the two
+  of an instance (C123(3)). systemd uses that time for the wait from
+  SIGTERM to SIGKILL when a run is stopped or reaches its time limit, and
+  for the step that writes the run's result, which two seconds could cut
+  off on a busy host. Instances and other units keep theirs. The helper
+  waits up to 25 seconds, not 15, for a unit it told systemd to stop.
+  The helper's log line for a run that left no result now has systemd's
+  own `Result` word and how the stop-post step ended. New tests:
+  `a_run_has_ten_seconds_to_stop_and_an_instance_keeps_two`,
+  `the_stop_post_steps_end_is_read_from_its_last_command`.
+- A run that a Hub took up at its start and found gone says what is known
+  (C123(4)): "the Hub stopped before the run was started" only when its
+  backend has no record of being asked to start it (the helper's record
+  of the start; the `process` backend's record of the process), and
+  otherwise that the run was started and is gone. Backends answer this
+  with the new `run_was_started`. Tests: the deployer's
+  `a_run_whose_start_a_stopped_hub_cut_off_is_recorded_as_lost` and
+  `a_run_that_was_lost_with_its_host_is_recorded_as_lost`, and
+  `whether_the_helper_was_asked_to_start_a_run_is_read_from_its_record`.
+- The `process` backend's answer for a run past its time limit is the
+  same at every later look of the backend object that ended it, also when
+  the record of the end could not be written (C123(5)). No record of an
+  end is written while the process it could not kill still lives: that
+  look is an error, and the first look that finds the process gone
+  records the end at the time limit. Tests:
+  `a_run_ended_at_its_time_limit_is_timed_out_also_when_its_result_cannot_be_written`
+  (now also the later looks) and
+  `no_end_is_recorded_for_a_run_whose_process_outlived_its_kill`.

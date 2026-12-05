@@ -838,11 +838,22 @@ Someone cancelled the run, or the deployment it belonged to.
 HTTP none. Fault: hub.
 
 The Hub found neither a result nor a unit for the run. This happens when the
-host restarts while a run is going. It also happens when the Hub stops just
-after it recorded a run as `running` and before it started the run's unit:
-the next Hub finds nothing of the run, and its message says so. A run with
-`retries` set is tried again; otherwise start it again with
-`openseat run <space>`.
+host restarts while a run is going: the message then says that the run was
+started and is gone. It also happens when the Hub stops just after it
+recorded a run as `running` and before it asked for the run to be started:
+the next Hub finds nothing of the run, the backend has no record of the
+start, and the message says that the Hub stopped before the run was
+started. A run with `retries` set is tried again; otherwise start it again
+with `openseat run <space>`.
+
+On the `systemd` backend a run whose unit failed before it wrote its result
+is not `lost`: when systemd recorded an exit status of the run's program,
+the run is `failed` with that status, and when a signal ended the program
+it is `failed` without one. Only a status systemd gives for one of its own
+set-up steps (200 to 243), or none at all, ends the run with the message
+"the run's sandbox could not be set up". The helper's log has what systemd
+said of the unit: its state, its own result word (`Result`), the exit
+status or signal, and how the step that writes the result ended.
 
 The same code ends a run that the Hub gave up: the helper answered 30 times
 in a row that it knows no run under the run's ids, or still could not say

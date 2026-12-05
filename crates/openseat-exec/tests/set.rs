@@ -687,6 +687,7 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         "start_run" => answer(set.start_run(run_start).await),
         // By the run's version.
         "run_status" => answer(set.run_status(&run).await),
+        "run_was_started" => answer(set.run_was_started(&run).await),
         "stop_run" => answer(set.stop_run(&run, grace()).await),
         "finish_run" => answer(set.finish_run(&run, false).await),
         "remove_run" => answer(set.remove_run(&run).await),

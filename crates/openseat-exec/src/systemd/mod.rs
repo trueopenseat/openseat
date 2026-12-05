@@ -708,6 +708,10 @@ impl Backend for SystemdBackend {
             .collect())
     }
 
+    async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
+        runs::helper_was_asked_to_start(&self.layout, run.run_id, &run.instance_id)
+    }
+
     async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
         match self.client.run_status(run.run_id, &run.instance_id).await {
             Ok(status) => Ok(status),

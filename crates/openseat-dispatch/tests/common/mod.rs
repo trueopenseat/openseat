@@ -99,6 +99,9 @@ impl Backend for Scripted {
     ) -> Result<openseat_types::spec::RunStatus> {
         Backend::run_status(&self.fake, run).await
     }
+    async fn run_was_started(&self, run: &openseat_exec::RunRef) -> Option<bool> {
+        Backend::run_was_started(&self.fake, run).await
+    }
     async fn stop_run(&self, run: &openseat_exec::RunRef, grace: Duration) -> Result<()> {
         Backend::stop_run(&self.fake, run, grace).await
     }

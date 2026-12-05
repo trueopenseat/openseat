@@ -3180,6 +3180,101 @@ fn the_status_of_a_run_has_four_answers() {
     world.victim.assert_untouched();
 }
 
+/// A run whose unit ended with no result is answered from systemd's own
+/// record of the unit's program (C123(2)): an exit status is a failure
+/// with that status, a signal a failure without one, and only a status
+/// systemd gives for one of its set-up steps (200 to 243), or none at
+/// all, is a run that was not set up. Each answer is logged with
+/// systemd's own `Result` word and how the stop-post step ended.
+#[test]
+fn a_run_that_left_no_result_is_answered_from_systemds_record_of_its_program() {
+    let world = run_world();
+    let run = Run::new(&world);
+    world.done(run.start());
+    let failed = |status| RunStatus::Ended {
+        end: RunEnd::Failed,
+        exit_code: status,
+    };
+    let ended = |status, signal, result: &str, stop_post| {
+        world
+            .systemd
+            .set_ended(&run.unit(), status, signal, result, stop_post);
+        run.status(&world)
+    };
+    let last_note = || {
+        world
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter(|record| record.subject.as_deref() == Some(run.unit().as_str()))
+            .map(|record| record.message.clone())
+            .find(|message| message.contains("left no result"))
+            .unwrap()
+    };
+    // The program exited with 1; the step that writes the result was
+    // cut off by systemd's stop time.
+    assert_eq!(
+        ended(Some(1), None, "exit-code", Some((2, 9))),
+        failed(Some(1))
+    );
+    let note = last_note();
+    assert!(note.contains("failed with exit status 1"), "{note}");
+    assert!(note.contains(r#"result "exit-code""#), "{note}");
+    assert!(note.contains("stop-post step killed by signal 9"), "{note}");
+    // A program's own status, also next to systemd's range.
+    assert_eq!(
+        ended(Some(0), None, "exit-code", Some((1, 1))),
+        failed(Some(0))
+    );
+    assert!(last_note().contains("stop-post step exited with 1"));
+    assert_eq!(ended(Some(199), None, "exit-code", None), failed(Some(199)));
+    assert_eq!(ended(Some(244), None, "exit-code", None), failed(Some(244)));
+    // Ended by a signal: failed, with no status.
+    assert_eq!(ended(None, Some(9), "signal", None), failed(None));
+    let note = last_note();
+    assert!(note.contains("ended by a signal"), "{note}");
+    assert!(note.contains(r#"result "signal""#), "{note}");
+    assert!(note.contains("stop-post step not ended"), "{note}");
+    // systemd's own statuses for its set-up steps: not set up, and the
+    // message names the step.
+    for status in [200, 203, 243] {
+        match ended(Some(status), None, "exit-code", None) {
+            RunStatus::SetupFailed { message } => {
+                assert!(
+                    message.contains(&format!("exit status {status}")),
+                    "{message}"
+                )
+            }
+            other => panic!("{status}: {other:?}"),
+        }
+        assert!(last_note().contains("not set up"));
+    }
+    match ended(Some(203), None, "exit-code", None) {
+        RunStatus::SetupFailed { message } => {
+            assert!(message.contains("running the program"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+    // No status at all: not set up.
+    assert!(matches!(
+        ended(None, None, "resources", None),
+        RunStatus::SetupFailed { .. }
+    ));
+    assert!(last_note().contains(r#"result "resources""#));
+    // A result written after all wins over systemd's record.
+    run.end(&world, "success", "exited", "0");
+    assert_eq!(
+        run.status(&world),
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0)
+        }
+    );
+    world.victim.assert_untouched();
+}
+
 #[test]
 fn a_run_cannot_forge_its_result() {
     let world = run_world();

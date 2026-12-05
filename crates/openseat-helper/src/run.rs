@@ -390,17 +390,25 @@ impl Helper {
         if let Some(status) = self.read_result(instance)? {
             return Ok(status);
         }
-        // A run that ended with no result is reported as lost, or as not
-        // set up. What systemd said of its unit is logged, so that the
-        // cause can be read afterwards.
+        // A run that ended with no result is answered from systemd's own
+        // record of its unit (C123(2)). What systemd said of the unit is
+        // logged, so that the cause can be read afterwards.
         let note = |what: &str| {
             let said = match &record {
                 Some(record) => format!(
-                    "systemd: state {:?}, exit status {:?}, signal {:?}, killed for memory {}",
+                    "systemd: state {:?}, result {:?}, exit status {:?}, signal {:?}, \
+                     killed for memory {}, stop-post step {}",
                     record.info.state,
+                    record.result,
                     record.info.exit_code,
                     record.info.signal,
-                    record.info.oom_killed
+                    record.info.oom_killed,
+                    match record.stop_post {
+                        Some((1, status)) => format!("exited with {status}"),
+                        Some((2 | 3, signal)) => format!("killed by signal {signal}"),
+                        Some((code, status)) => format!("ended with code {code}, status {status}"),
+                        None => "not ended".to_owned(),
+                    }
                 ),
                 None => "systemd knows no such unit".to_owned(),
             };
@@ -426,10 +434,46 @@ impl Helper {
                 }
             }
             Some(ref record) if record.info.state == UnitState::Failed => {
-                note("that it was not set up");
-                RunStatus::SetupFailed {
-                    message: "the run's unit failed before it left a result; see the run's log"
-                        .to_owned(),
+                match (record.info.exit_code, record.info.signal) {
+                    // The run's program ran and ended with this status
+                    // (`ExecMainStatus`, the main process's, never the
+                    // stop-post step's): the run failed with it, as its
+                    // result would have said. Only a status systemd gives
+                    // for one of its own set-up steps means the program
+                    // never ran.
+                    (Some(status), _) if crate::systemd::setup_failure(status).is_none() => {
+                        note(&format!("that it failed with exit status {status}"));
+                        RunStatus::Ended {
+                            end: RunEnd::Failed,
+                            exit_code: Some(status),
+                        }
+                    }
+                    // A signal ended the program.
+                    (None, Some(_)) => {
+                        note("that it failed, ended by a signal");
+                        RunStatus::Ended {
+                            end: RunEnd::Failed,
+                            exit_code: None,
+                        }
+                    }
+                    (Some(status), _) => {
+                        let step = crate::systemd::setup_failure(status).unwrap_or_default();
+                        note("that it was not set up");
+                        RunStatus::SetupFailed {
+                            message: format!(
+                                "the run's unit failed before it left a result, at {step} \
+                                 (exit status {status}); see the run's log"
+                            ),
+                        }
+                    }
+                    (None, None) => {
+                        note("that it was not set up");
+                        RunStatus::SetupFailed {
+                            message:
+                                "the run's unit failed before it left a result; see the run's log"
+                                    .to_owned(),
+                        }
+                    }
                 }
             }
             _ => {

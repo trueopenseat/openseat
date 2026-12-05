@@ -141,6 +141,26 @@ pub fn started_instance(layout: &Layout, run: RunId) -> Option<openseat_types::i
     (of_run == run).then_some(instance)
 }
 
+/// Whether the helper was asked to start `run` under `instance`, from its
+/// record of the start: `Some(false)` when there is no record at all,
+/// `Some(true)` when the record names that instance id, `None` when a
+/// record is there and says something else or cannot be read. The helper
+/// writes the record before it starts the run's unit.
+pub fn helper_was_asked_to_start(
+    layout: &Layout,
+    run: RunId,
+    instance: &openseat_types::id::InstanceId,
+) -> Option<bool> {
+    use openseat_types::paths::RUN_STARTED_FILE_NAME;
+    let path = layout.run_scratch(run).join(RUN_STARTED_FILE_NAME);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+        Ok(_) => {}
+    }
+    (started_instance(layout, run).as_ref() == Some(instance)).then_some(true)
+}
+
 /// The ids of the runs that have a directory, in no order, and how many
 /// entries of the runs directory are not named by a run's id.
 pub fn scratch_directories(layout: &Layout) -> io::Result<(Vec<RunId>, usize)> {
@@ -446,6 +466,36 @@ mod tests {
             std::fs::write(&record, &says_nothing).unwrap();
             assert_eq!(started_instance(&layout, run), None, "{says_nothing:?}");
         }
+    }
+
+    /// The helper's record of a start tells a run it was asked to start
+    /// from one it never was; a record that says something else tells
+    /// nothing.
+    #[test]
+    fn whether_the_helper_was_asked_to_start_a_run_is_read_from_its_record() {
+        use openseat_types::id::InstanceId;
+        use openseat_types::paths::{RUN_STARTED_FILE_NAME, run_started_text};
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let (run, instance, other) = (RunId::new(), InstanceId::new(), InstanceId::new());
+        assert_eq!(
+            helper_was_asked_to_start(&layout, run, &instance),
+            Some(false)
+        );
+        let record = layout.run_scratch(run).join(RUN_STARTED_FILE_NAME);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        assert_eq!(
+            helper_was_asked_to_start(&layout, run, &instance),
+            Some(false)
+        );
+        std::fs::write(&record, run_started_text(run, &instance)).unwrap();
+        assert_eq!(
+            helper_was_asked_to_start(&layout, run, &instance),
+            Some(true)
+        );
+        assert_eq!(helper_was_asked_to_start(&layout, run, &other), None);
+        std::fs::write(&record, "").unwrap();
+        assert_eq!(helper_was_asked_to_start(&layout, run, &instance), None);
     }
 
     #[test]

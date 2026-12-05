@@ -1242,6 +1242,10 @@ impl Backend for FakeBackend {
             .map_or(RunStatus::Lost, |held| held.status.clone()))
     }
 
+    async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
+        Some(self.lock().runs.contains_key(&run.run_id))
+    }
+
     async fn stop_run(&self, run: &RunRef, _grace: Duration) -> Result<()> {
         let mut inner = self.lock();
         inner.calls.push(Call::StopRun { run: run.run_id });

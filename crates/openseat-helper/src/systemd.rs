@@ -49,6 +49,15 @@ pub struct UnitRecord {
     /// queued for it: it is on its way out of systemd's list (a stopped
     /// unit stays loaded for a moment while something refers to it).
     pub settling: bool,
+    /// systemd's own word for how the unit ended (`Result`: `success`,
+    /// `exit-code`, `signal`, `timeout`, `oom-kill`, ...); the first
+    /// failure is the one kept. Empty when systemd gave none.
+    pub result: String,
+    /// How the unit's last `ExecStopPost` step ended, as systemd gives it
+    /// for the step's last run: the code (1 exited, 2 killed, 3 dumped
+    /// core) and the exit status or signal. `None` when the step has not
+    /// run or has not ended.
+    pub stop_post: Option<(i32, i32)>,
 }
 
 pub const SIGTERM: i32 = 15;
@@ -211,8 +220,12 @@ fn running(state: UnitState) -> bool {
 }
 
 /// How long the unit is given to disappear once systemd was told to stop
-/// it. The unit's own stop time-out is two seconds.
-const STOP_WAIT: Duration = Duration::from_secs(15);
+/// it. The unit's own stop time-out is two seconds for an instance and ten
+/// for a run (`unit::RUN_STOP_TIME_USEC`); systemd may use it twice for a
+/// run, for the wait from SIGTERM to SIGKILL and for the step that writes
+/// its result. Below the client's own time for a call (30 seconds besides
+/// the grace).
+const STOP_WAIT: Duration = Duration::from_secs(25);
 
 /// Stops a unit: asks its processes to end, waits up to `grace` for them
 /// to do so, then has systemd end what is left and forgets the unit.
@@ -422,6 +435,8 @@ impl Bus {
                 service.number("ExecMainStatus"),
             ),
             uid: service.text("User").parse().ok(),
+            result: service.text("Result"),
+            stop_post: service.last_exit("ExecStopPost"),
         })
     }
 }
@@ -549,6 +564,27 @@ impl Props {
         match self.0.get(name).map(|v| &**v) {
             Some(Value::I32(n)) => *n,
             _ => 0,
+        }
+    }
+
+    /// The code and status of the last command of an `Exec*` property,
+    /// `a(sasbttttuii)`: path, arguments, ignore failure, start and exit
+    /// times (realtime, monotonic), pid, code, status. `None` while that
+    /// command has not run (pid 0) or has not exited (code 0).
+    fn last_exit(&self, name: &str) -> Option<(i32, i32)> {
+        let Some(Value::Array(commands)) = self.0.get(name).map(|v| &**v) else {
+            return None;
+        };
+        let Some(Value::Structure(command)) = commands.inner().last() else {
+            return None;
+        };
+        match command.fields() {
+            [.., Value::U32(pid), Value::I32(code), Value::I32(status)]
+                if *pid != 0 && *code != 0 =>
+            {
+                Some((*code, *status))
+            }
+            _ => None,
         }
     }
 }
@@ -792,6 +828,8 @@ pub mod fake {
                     info,
                     uid,
                     settling: false,
+                    result: String::new(),
+                    stop_post: None,
                 },
             );
         }
@@ -809,6 +847,27 @@ pub mod fake {
             if let Some(record) = self.state().units.get_mut(unit) {
                 record.info.state = state;
                 record.info.exit_code = exit_code;
+                record.settling = false;
+            }
+        }
+
+        /// The unit ended as systemd tells it: its program by an exit
+        /// status (`main_status`) or a signal (`main_signal`), with systemd's
+        /// own `Result` word and the stop-post step's code and status.
+        pub fn set_ended(
+            &self,
+            unit: &str,
+            main_status: Option<i32>,
+            main_signal: Option<i32>,
+            result: &str,
+            stop_post: Option<(i32, i32)>,
+        ) {
+            if let Some(record) = self.state().units.get_mut(unit) {
+                record.info.state = UnitState::Failed;
+                record.info.exit_code = main_status;
+                record.info.signal = main_signal;
+                record.result = result.to_owned();
+                record.stop_post = stop_post;
                 record.settling = false;
             }
         }
@@ -940,6 +999,8 @@ pub mod fake {
                     },
                     uid,
                     settling: false,
+                    result: if ended { "exit-code" } else { "success" }.to_owned(),
+                    stop_post: None,
                 },
             );
             Ok(())
@@ -1054,6 +1115,40 @@ mod tests {
     use super::*;
 
     const UNIT: &str = "openseat-i-abcdefghijkl.service";
+
+    /// The stop-post step's code and status are read from the last entry
+    /// of systemd's `ExecStopPost`, `a(sasbttttuii)`, and only once that
+    /// command ran and ended.
+    #[test]
+    fn the_stop_post_steps_end_is_read_from_its_last_command() {
+        let command = |pid: u32, code: i32, status: i32| {
+            (
+                "/usr/libexec/x".to_owned(),
+                vec!["x".to_owned()],
+                false,
+                1u64,
+                2u64,
+                3u64,
+                4u64,
+                pid,
+                code,
+                status,
+            )
+        };
+        let props = |commands: Vec<_>| {
+            Props(HashMap::from([(
+                "ExecStopPost".to_owned(),
+                OwnedValue::try_from(Value::from(commands)).unwrap(),
+            )]))
+        };
+        let read = |commands| props(commands).last_exit("ExecStopPost");
+        assert_eq!(read(vec![command(7, 1, 0), command(8, 2, 9)]), Some((2, 9)));
+        assert_eq!(read(vec![command(8, 1, 3)]), Some((1, 3)));
+        assert_eq!(read(vec![command(0, 0, 0)]), None);
+        assert_eq!(read(vec![command(8, 0, 0)]), None);
+        assert_eq!(read(vec![]), None);
+        assert_eq!(Props(HashMap::new()).last_exit("ExecStopPost"), None);
+    }
 
     #[test]
     fn a_pattern_matches_as_systemd_matches_it() {
