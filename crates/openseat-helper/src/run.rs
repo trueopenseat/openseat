@@ -14,6 +14,7 @@
 
 use crate::files::{self, FileError, Modes, Owner};
 use crate::launch;
+use crate::log::{Event, Record};
 use crate::mounted;
 use crate::output::{self, OutputError};
 use crate::request::{Done, Helper, Refusal};
@@ -389,22 +390,52 @@ impl Helper {
         if let Some(status) = self.read_result(instance)? {
             return Ok(status);
         }
+        // A run that ended with no result is reported as lost, or as not
+        // set up. What systemd said of its unit is logged, so that the
+        // cause can be read afterwards.
+        let note = |what: &str| {
+            let said = match &record {
+                Some(record) => format!(
+                    "systemd: state {:?}, exit status {:?}, signal {:?}, killed for memory {}",
+                    record.info.state,
+                    record.info.exit_code,
+                    record.info.signal,
+                    record.info.oom_killed
+                ),
+                None => "systemd knows no such unit".to_owned(),
+            };
+            self.log.write(&Record {
+                subject: Some(unit.clone()),
+                ..Record::new(
+                    Event::Done,
+                    format!("the run's unit left no result; answered {what}. {said}"),
+                )
+            });
+        };
         Ok(match record {
-            Some(record) if running(record.info.state) => RunStatus::Running,
+            Some(ref record) if running(record.info.state) => RunStatus::Running,
             // The result is written by a process in the unit's own control
             // group, which a unit at its memory limit may not get to run:
             // systemd's own record of why the unit failed stands in.
-            Some(record) if record.info.state == UnitState::Failed && record.info.oom_killed => {
+            Some(ref record)
+                if record.info.state == UnitState::Failed && record.info.oom_killed =>
+            {
                 RunStatus::Ended {
                     end: RunEnd::OomKilled,
                     exit_code: None,
                 }
             }
-            Some(record) if record.info.state == UnitState::Failed => RunStatus::SetupFailed {
-                message: "the run's unit failed before it left a result; see the run's log"
-                    .to_owned(),
-            },
-            _ => RunStatus::Lost,
+            Some(ref record) if record.info.state == UnitState::Failed => {
+                note("that it was not set up");
+                RunStatus::SetupFailed {
+                    message: "the run's unit failed before it left a result; see the run's log"
+                        .to_owned(),
+                }
+            }
+            _ => {
+                note("lost");
+                RunStatus::Lost
+            }
         })
     }
 
