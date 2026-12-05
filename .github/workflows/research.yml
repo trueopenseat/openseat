@@ -1,0 +1,34 @@
+name: research
+
+# Experiments that a design waits on, not tests of the Hub: each run
+# executes tests/research/run.sh of the branch it is started on, as root,
+# on a normally booted Ubuntu 24.04 on x86_64 and on aarch64. Started by
+# hand only; it gates nothing. Results are the lines of the log that the
+# script marks.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: research-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Experiments
+        run: |
+          if [ -x tests/research/run.sh ]; then
+            sudo tests/research/run.sh
+          else
+            echo "this branch has no tests/research/run.sh; nothing to run"
+          fi
