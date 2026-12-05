@@ -233,8 +233,10 @@ impl<S: Store + 'static> Deployer<S> {
                         Err(e) => tracing::warn!("the schedules could not be read again: {e}"),
                     }
                 }
+                // No firing while the Hub may not work (stage 5, C57(3)).
                 if held_since.is_some()
                     && forgotten
+                    && deployer.may_start()
                     && let Err(e) = deployer.tick_schedules().await
                 {
                     tracing::warn!("the schedules could not be looked at: {e}");

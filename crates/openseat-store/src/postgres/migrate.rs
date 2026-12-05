@@ -141,6 +141,17 @@ pub(crate) async fn migrate(
             .map_err(map_error)?;
         if let Some(fence) = fence {
             fence.check()?;
+            // The server's own check, as every writing transaction ends
+            // (C57(1)); none while no lease is held: a new schema is
+            // migrated before the lease, which lives in it, can exist.
+            if super::leases::read_lease_for_commit(fence, &mut tx)
+                .await
+                .map_err(map_error)?
+                == Some(false)
+            {
+                tx.rollback().await.map_err(map_error)?;
+                return Err(super::leases::not_held_on_the_server());
+            }
         }
         tx.commit().await.map_err(map_error)?;
     }

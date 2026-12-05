@@ -37,22 +37,27 @@ pub(crate) const RELEASE_LEASE: &str =
 
 /// Takes the `hub` lease when it is free or has run out, timed by the
 /// database's clock: `$1` the row's id, `$2` the name, `$3` the holder,
-/// `$4` the time to live in ms. The fencing number rises with every take.
-/// The holder before is answered, so that its sessions can be ended
-/// (C56). A lease is never taken over from a holder whose lease is still
-/// valid, its own included: each process has an identity of its own.
+/// `$4` the time to live in ms. The fencing number rises with every take
+/// from another holder. The holder before is answered, so that its
+/// sessions can be ended (C56). A lease is never taken over from another
+/// holder whose lease is still valid; each process has an identity of its
+/// own, which the holder carries. A take sent again after its answer was
+/// lost finds its own lease, valid, and keeps it with its fencing number
+/// (C57(2)).
 const TAKE: &str = "WITH previous AS (SELECT holder FROM leases WHERE name = $2)
     INSERT INTO leases (id, created_at, updated_at, revision,
         name, holder, fencing, expires_at)
     SELECT $1, t, t, 1, $2, $3, 1, t + $4
     FROM (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS t) AS now
     ON CONFLICT (name) DO UPDATE SET
-        fencing = leases.fencing + 1,
+        fencing = CASE WHEN leases.holder = EXCLUDED.holder
+                        AND leases.expires_at > EXCLUDED.updated_at
+                  THEN leases.fencing ELSE leases.fencing + 1 END,
         holder = EXCLUDED.holder,
         expires_at = EXCLUDED.expires_at,
         updated_at = EXCLUDED.updated_at,
         revision = leases.revision + 1
-    WHERE leases.expires_at <= EXCLUDED.updated_at
+    WHERE leases.expires_at <= EXCLUDED.updated_at OR leases.holder = EXCLUDED.holder
     RETURNING fencing, expires_at, (SELECT holder FROM previous) AS previous";
 
 /// Renews the holder's own lease, matched by its holder, which carries the
@@ -68,16 +73,16 @@ const RENEW: &str = "UPDATE leases SET expires_at = now.t + $4, updated_at = now
 /// Ends the sessions of the holder before (C56), named by their
 /// `application_name` (`$1`), where the role may: a member of the role of
 /// a session may end it, and no one but a superuser ends a superuser's.
-/// Answers how many were ended and how many were kept.
-const END_SESSIONS: &str = "SELECT count(*) FILTER (WHERE ended) AS ended,
-        count(*) FILTER (WHERE NOT ended) AS kept
-    FROM (SELECT CASE
-            WHEN (pg_has_role(a.usesysid, 'MEMBER')
-                  OR pg_has_role('pg_signal_backend'::name, 'MEMBER'))
-             AND (NOT r.rolsuper
-                  OR (SELECT rolsuper FROM pg_roles WHERE rolname = current_user))
-            THEN pg_terminate_backend(a.pid, 5000)
-            ELSE false END AS ended
+/// Answers each session: its process id, its state, its role, whether the
+/// role may end it, and whether it ended within 5 s.
+const END_SESSIONS: &str = "SELECT pid, state, role, allowed,
+        CASE WHEN allowed THEN pg_terminate_backend(pid, 5000) ELSE false END AS ended
+    FROM (SELECT a.pid, coalesce(a.state, '') AS state, r.rolname::text AS role,
+            (pg_has_role(a.usesysid, 'MEMBER')
+             OR pg_has_role('pg_signal_backend'::name, 'MEMBER'))
+            AND (NOT r.rolsuper
+                 OR coalesce((SELECT rolsuper FROM pg_roles WHERE rolname = current_user),
+                             false)) AS allowed
         FROM pg_stat_activity a JOIN pg_roles r ON r.oid = a.usesysid
         WHERE a.application_name = $1
           AND a.pid <> pg_backend_pid()
@@ -139,16 +144,88 @@ impl LeaseRepo for PgStore {
     }
 }
 
+/// The read that ends every writing transaction while the `hub` lease is
+/// held (C57(1)): the lease row, locked for sharing, if it still names
+/// this holder and fencing number and runs out later than the server's
+/// own clock plus a margin: `$1` the name, `$2` the holder, `$3` the
+/// fencing number, `$4` the margin in ms. The `COMMIT` follows it with
+/// nothing between. A take or a renewal updates that row, so it waits
+/// until such a transaction has ended; every transaction that reads the
+/// row after a take finds the new holder and sends no `COMMIT`.
+pub(crate) const LEASE_CHECK: &str = "SELECT 1 AS held FROM leases
+    WHERE name = $1 AND holder = $2 AND fencing = $3
+      AND expires_at > (extract(epoch FROM clock_timestamp()) * 1000)::bigint + $4
+    FOR SHARE";
+
+/// The turn a writing transaction takes before [`LEASE_CHECK`]: the lease
+/// gate's advisory lock, shared (`$1` its key, [`gate_key`]). Shared
+/// holders do not wait for one another; a take or a renewal takes the same
+/// lock alone ([`GATE_ALONE`]) and so waits until every transaction that
+/// holds it has ended.
+///
+/// Why a lock beside the row's: a row lock held for sharing lets a new
+/// sharer in at once even while an update of the row waits, so under a
+/// steady stream of writes a renewal could wait without end. The lock
+/// manager's queue is fair: a request that comes after a waiting take or
+/// renewal waits behind it, so the renewal waits for no more than the
+/// transactions already past this step, each of which has only its
+/// [`LEASE_CHECK`] and its `COMMIT` left (C57(1)).
+pub(crate) const GATE_SHARED: &str = "SELECT pg_advisory_xact_lock_shared($1)";
+
+/// The lease gate's advisory lock, alone, at the start of the transaction
+/// of a take, a renewal or a release (`$1` its key).
+const GATE_ALONE: &str = "SELECT pg_advisory_xact_lock($1)";
+
+/// The key of the lease gate's advisory lock: one per schema, as the
+/// lease row is.
+pub(crate) fn gate_key(schema: &str) -> i64 {
+    super::tx::advisory_key(schema, "lease", HUB_LEASE)
+}
+
+/// Reads the lease row as [`LEASE_CHECK`] does, on `conn`, inside the
+/// transaction that is about to commit. `Ok(None)` when no lease is held;
+/// `Ok(Some(false))` when the server no longer has this holder's lease, or
+/// has it for less than the margin: the transaction must be rolled back.
+pub(crate) async fn read_lease_for_commit(
+    fence: &Fence,
+    conn: &mut PgConnection,
+) -> Result<Option<bool>, sqlx::Error> {
+    let Some((holder, fencing, margin, key)) = fence.server_check() else {
+        return Ok(None);
+    };
+    sql(GATE_SHARED).bind(key).execute(&mut *conn).await?;
+    let row = sql(LEASE_CHECK)
+        .bind(HUB_LEASE)
+        .bind(holder)
+        .bind(fencing)
+        .bind(margin)
+        .fetch_optional(conn)
+        .await?;
+    Ok(Some(row.is_some()))
+}
+
+/// The answer of a writing transaction that [`LEASE_CHECK`] stopped.
+pub(crate) fn not_held_on_the_server() -> StoreError {
+    StoreError::Unavailable(format!(
+        "the server no longer gives this process the `{HUB_LEASE}` lease, or gives it for too \
+         short a time: nothing was committed"
+    ))
+}
+
 /// What keeps a store's writes from being sent without the `hub` lease
-/// (C56). Until a lease is taken it lets everything through; then it lets
-/// writes through until the local deadline, which a renewal moves on, and
-/// none once the lease was released or found in another holder's hands.
-/// Shared by every clone of the store.
+/// (C56, C57). Until a lease is taken it lets everything through; then it
+/// lets writes through until the local deadline, which a renewal moves on,
+/// and none once the lease was released or found in another holder's
+/// hands. It also names the lease that [`LEASE_CHECK`] asks the server
+/// for. Shared by every clone of the store.
 #[derive(Default)]
 pub(crate) struct Fence {
     held: AtomicBool,
     /// On the lease's clock, in ms; 0 once the lease is gone.
     deadline: AtomicU64,
+    /// The holder, fencing number and margin [`LEASE_CHECK`] asks for,
+    /// and the key of the lease gate ([`GATE_SHARED`]).
+    lease: std::sync::Mutex<Option<(String, i64, Millis, i64)>>,
 }
 
 fn millis(at: Duration) -> u64 {
@@ -172,7 +249,26 @@ impl Fence {
         }))
     }
 
-    fn open_until(&self, deadline: Duration) {
+    /// The holder, fencing number and margin the server is asked for at
+    /// the end of a writing transaction; `None` while no lease was taken
+    /// (a store that holds none, or the migrations of a new schema, which
+    /// run before the lease can exist).
+    pub(crate) fn server_check(&self) -> Option<(String, i64, Millis, i64)> {
+        if !self.held.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.lease
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn open_until(&self, deadline: Duration, holder: &str, fencing: i64, margin: Millis, key: i64) {
+        *self
+            .lease
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((holder.to_owned(), fencing, margin, key));
         self.deadline
             .store(millis(deadline).max(1), Ordering::SeqCst);
         self.held.store(true, Ordering::SeqCst);
@@ -308,17 +404,21 @@ impl HubLease {
         let holder = self.holder.clone();
         let fencing = self.lease.fencing;
         let ttl = ttl_ms(&self.timing);
+        let key = gate_key(&self.store.inner.schema);
         let renewed = self
             .on_own_connection(self.timing.answer_within, |conn| {
                 let holder = holder.clone();
                 Box::pin(async move {
-                    let row = sql(RENEW)
-                        .bind(HUB_LEASE)
-                        .bind(&holder)
-                        .bind(fencing)
-                        .bind(ttl)
-                        .fetch_optional(&mut *conn)
-                        .await?;
+                    let row = alone_at_the_gate(
+                        conn,
+                        key,
+                        sql(RENEW)
+                            .bind(HUB_LEASE)
+                            .bind(holder)
+                            .bind(fencing)
+                            .bind(ttl),
+                    )
+                    .await?;
                     match row {
                         Some(row) => Ok(row),
                         None => Err(held_by(conn).await),
@@ -349,17 +449,21 @@ impl HubLease {
         let fencing = self.lease.fencing;
         let holder = self.holder.clone();
         let limit = self.store.client_timeout();
+        let key = gate_key(&self.store.inner.schema);
         let done = self
             .on_own_connection(limit, |conn| {
                 let holder = holder.clone();
                 Box::pin(async move {
-                    sql(RELEASE_BY_SERVER_CLOCK)
-                        .bind(HUB_LEASE)
-                        .bind(holder)
-                        .bind(fencing)
-                        .execute(conn)
-                        .await
-                        .map(|_| ())
+                    alone_at_the_gate(
+                        conn,
+                        key,
+                        sql(RELEASE_BY_SERVER_CLOCK)
+                            .bind(HUB_LEASE)
+                            .bind(holder)
+                            .bind(fencing),
+                    )
+                    .await
+                    .map(|_| ())
                 })
             })
             .await;
@@ -371,10 +475,21 @@ impl HubLease {
 
     fn opened(&mut self, sent: Duration) {
         self.renewed_at = sent;
-        self.store
-            .inner
-            .fence
-            .open_until(sent.saturating_add(self.timing.writes_for));
+        // The server refuses a commit once the lease was renewed, by its
+        // own clock, longer than `writes_for` ago: the same bound as the
+        // local deadline, counted from when the renewal ran rather than
+        // from when it was sent, so the local deadline comes first while
+        // the clocks agree (C57(1)).
+        let margin = ttl_ms(&self.timing)
+            .saturating_sub(i64::try_from(self.timing.writes_for.as_millis()).unwrap_or(i64::MAX))
+            .max(0);
+        self.store.inner.fence.open_until(
+            sent.saturating_add(self.timing.writes_for),
+            &self.holder,
+            self.lease.fencing,
+            margin,
+            gate_key(&self.store.inner.schema),
+        );
     }
 
     /// Takes the lease, and ends the sessions of the holder before.
@@ -383,17 +498,21 @@ impl HubLease {
         let holder = self.holder.clone();
         let ttl = ttl_ms(&self.timing);
         let limit = self.store.client_timeout();
+        let key = gate_key(&self.store.inner.schema);
         let row = self
             .on_own_connection(limit, |conn| {
                 let holder = holder.clone();
                 Box::pin(async move {
-                    let row = sql(TAKE)
-                        .bind(EventId::new().to_string())
-                        .bind(HUB_LEASE)
-                        .bind(holder)
-                        .bind(ttl)
-                        .fetch_optional(&mut *conn)
-                        .await?;
+                    let row = alone_at_the_gate(
+                        conn,
+                        key,
+                        sql(TAKE)
+                            .bind(EventId::new().to_string())
+                            .bind(HUB_LEASE)
+                            .bind(holder)
+                            .bind(ttl),
+                    )
+                    .await?;
                     match row {
                         Some(row) => Ok(row),
                         None => Err(held_by(conn).await),
@@ -414,36 +533,61 @@ impl HubLease {
         Ok(())
     }
 
-    /// Ends the server sessions of the holder before (C56), so that none
-    /// of its statements commits after the take-over. What the role may
-    /// not end is logged.
+    /// Ends the server sessions of the holder before (C56). This is help,
+    /// not the guarantee: what keeps the holder before from committing is
+    /// [`LEASE_CHECK`] (C57(1)). Each session not ended is logged with its
+    /// process id, its state and why: the role may not end it, or it did
+    /// not end within 5 s.
     async fn end_sessions_of(&mut self, identity: String, limit: Duration) {
+        if !self.store.ends_sessions() {
+            return;
+        }
         let name = super::application_name(&identity);
         let ended = self
             .on_own_connection(limit, |conn| {
                 let name = name.clone();
                 Box::pin(async move {
-                    let row = sql(END_SESSIONS).bind(name).fetch_one(conn).await?;
-                    let ended: i64 = row.try_get("ended")?;
-                    let kept: i64 = row.try_get("kept")?;
-                    Ok((ended, kept))
+                    let rows = sql(END_SESSIONS).bind(name).fetch_all(conn).await?;
+                    rows.iter()
+                        .map(|row| {
+                            Ok(Session {
+                                pid: row.try_get("pid")?,
+                                state: row.try_get("state")?,
+                                role: row.try_get("role")?,
+                                allowed: row.try_get("allowed")?,
+                                ended: row.try_get("ended")?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, sqlx::Error>>()
                 })
             })
             .await;
         match ended {
-            Ok((ended, 0)) => {
+            Ok(sessions) => {
+                let ended = sessions.iter().filter(|s| s.ended).count();
                 if ended > 0 {
                     tracing::info!(
                         ended,
                         "the sessions of the Hub that held the database before were ended"
                     );
                 }
+                for session in sessions.iter().filter(|s| !s.ended) {
+                    let why = if session.allowed {
+                        "it did not end within 5 s"
+                    } else {
+                        "this role may not end it: it may end only sessions of roles it is a \
+                         member of, or with pg_signal_backend"
+                    };
+                    tracing::warn!(
+                        pid = session.pid,
+                        state = %session.state,
+                        role = %session.role,
+                        "a session of the Hub that held the database before was not ended: \
+                         {why}. It can commit nothing: every writing transaction reads the \
+                         lease before it commits"
+                    );
+                }
             }
-            Ok((_, kept)) => tracing::warn!(
-                kept,
-                "sessions of the Hub that held the database before could not be ended: the \
-                 role may end only sessions of roles it is a member of"
-            ),
             Err(e) => tracing::warn!(
                 "the sessions of the Hub that held the database before were not ended: {e}"
             ),
@@ -496,6 +640,24 @@ impl HubLease {
     }
 }
 
+/// Runs `statement` in a transaction of its own that first takes the lease
+/// gate alone ([`GATE_ALONE`], `key`): it waits for every writing
+/// transaction that holds the gate shared, which has read the lease row
+/// and is committing, and every such transaction that comes later waits
+/// for it (C57(1)). Answers the row the statement returned, after the
+/// `COMMIT`.
+async fn alone_at_the_gate<'q>(
+    conn: &mut PgConnection,
+    key: i64,
+    statement: super::Query<'q>,
+) -> Result<Option<PgRow>, sqlx::Error> {
+    let mut tx = conn.begin().await?;
+    sql(GATE_ALONE).bind(key).execute(&mut *tx).await?;
+    let row = statement.fetch_optional(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
 /// Who holds the lease, as the error that says so.
 async fn held_by(conn: &mut PgConnection) -> sqlx::Error {
     match sql(HOLDER).bind(HUB_LEASE).fetch_optional(conn).await {
@@ -507,6 +669,15 @@ async fn held_by(conn: &mut PgConnection) -> sqlx::Error {
         })))),
         Err(e) => e,
     }
+}
+
+/// A session of the holder before, as `END_SESSIONS` answers it.
+struct Session {
+    pid: i32,
+    state: String,
+    role: String,
+    allowed: bool,
+    ended: bool,
 }
 
 /// Another holder has the lease: its name and how long it still holds it.

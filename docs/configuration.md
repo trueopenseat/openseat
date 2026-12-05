@@ -87,7 +87,11 @@ server.
 | `lock_timeout` | duration | `"5s"` | Sent to the server at connection: how long a write waits for a lock. |
 
 There is no `password` key: a password written in the table is refused,
-naming the key and not the value. No setting of the table is read from
+naming the key and not the value. Nor is a URL or a list of connection
+options: `host`, `name` and `user` are refused when they hold a scheme
+(`://`), an `@`, an `=` or white space, since such a value may carry a
+password, and `check` and the log print them only once they passed. No
+setting of the table is read from
 the environment, with one exception: `SSL_CERT_FILE` and `SSL_CERT_DIR`,
 which choose the system's trusted CAs (see `tls_ca_file`), are honoured
 and not refused. There is no key for a connection

@@ -379,6 +379,30 @@ impl<'c> Tx<'c> {
                     let _ = self.tx.rollback().await;
                     return Err(TxError::Store(e));
                 }
+                // The server's own check (C57(1)): the lease row, locked
+                // for sharing, still names this holder, so that a take
+                // waits until this transaction has ended. Only the commit
+                // follows: the row stays locked for as short a time as
+                // can be. Before it, the lease gate is taken shared, whose
+                // fair queue keeps a renewal from waiting without end
+                // behind a stream of such reads (see `GATE_SHARED`). A
+                // SQLite store needs none of this: one process at a time
+                // has its file, by the lock on it.
+                if self.store.inner.fence.server_check().is_some() {
+                    self.note(super::leases::GATE_SHARED);
+                    self.note(super::leases::LEASE_CHECK);
+                }
+                match super::leases::read_lease_for_commit(&self.store.inner.fence, &mut self.tx)
+                    .await?
+                {
+                    Some(true) => self.reached(Point::AfterLeaseCheck).await,
+                    Some(false) => {
+                        self.note("ROLLBACK");
+                        let _ = self.tx.rollback().await;
+                        return Err(TxError::Store(super::leases::not_held_on_the_server()));
+                    }
+                    None => {}
+                }
                 self.note("COMMIT");
                 committing.store(true, Ordering::SeqCst);
                 let Tx {
@@ -427,6 +451,9 @@ pub enum Point {
     AfterGuard,
     /// Before `COMMIT` is sent.
     BeforeCommit,
+    /// After the read of the `hub` lease that ends a transaction while the
+    /// lease is held (C57(1)), right before `COMMIT`.
+    AfterLeaseCheck,
     /// After the `n`th statement that is not a guard, counted from 1;
     /// the same whether the guard is taken or not.
     AfterStatement(usize),

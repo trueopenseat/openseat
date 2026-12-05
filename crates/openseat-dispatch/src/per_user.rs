@@ -393,7 +393,10 @@ impl SpaceCore {
             .filter(|b| self.instance_of(b.user).is_none())
             .collect();
         for bound in waiting {
-            if self.start_refused(now) || self.ctx.held_back(self.space, spec.version_id) {
+            if self.start_refused(now)
+                || self.ctx.held_back(self.space, spec.version_id)
+                || !self.ctx.may_start()
+            {
                 break;
             }
             let probing = self.backoff.is_active();

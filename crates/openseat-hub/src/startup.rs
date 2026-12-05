@@ -913,6 +913,10 @@ async fn build_app(
         config: deploy_config.clone(),
     });
     register_converters(&config, &deployer);
+    // From 20 s without a renewal of the lease, no run, firing or instance
+    // starts; what runs keeps running and is served (stage 5, C57(3)).
+    let gate = Arc::clone(&holding);
+    deployer.gate_starts(Arc::new(move || gate.can_work()));
     // A listed certificate that cannot be used is reported, and the Hub
     // starts: the domains only it covered are not served.
     let certificates = Arc::new(crate::certs::Certificates::read(&config));

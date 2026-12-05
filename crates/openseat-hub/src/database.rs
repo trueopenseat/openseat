@@ -701,4 +701,40 @@ mod tests {
         assert!(refused.contains("the database is new"), "{refused}");
         assert!(!database.exists(), "a database was made before the check");
     }
+
+    /// M-6, stage 5 C57(7): a command that writes, and works longer than
+    /// the 20 s the store writes for after a renewal, keeps writing: its
+    /// lease is renewed from the take while it works.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_writing_command_that_outlasts_twenty_seconds_keeps_writing() {
+        use openseat_store::repo::LeaseRepo;
+        let Some(server) = openseat_store::testing_postgres::server_or_skip(
+            "a_writing_command_that_outlasts_twenty_seconds_keeps_writing",
+        ) else {
+            return;
+        };
+        let db = server.fresh().await;
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+             data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+             [[interpreters.python]]\nversion = \"3.1\"\npath = \"/nonexistent/python3\"\n\
+             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n{1}",
+            dir.path().display(),
+            db.database_table(&dir.path().join("pg-password")),
+        );
+        let config = HubConfig::parse(&text).unwrap();
+        crate::startup::ensure_layout_for(&crate::config::layout(&config), false).unwrap();
+        let opened = open_for_command(&config, "a-test-command").await.unwrap();
+        tokio::time::sleep(STOP_WORK_AFTER + Duration::from_secs(5)).await;
+        assert!(opened.holding.can_work(), "the lease was not renewed");
+        opened
+            .store
+            .acquire_lease("probe", "test", 60_000, crate::state::now_ms())
+            .await
+            .expect("a write after 25 s");
+        opened.finish().await;
+    }
 }

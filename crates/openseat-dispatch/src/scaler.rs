@@ -192,6 +192,7 @@ impl SpaceCore {
             || self.backoff.is_active()
             || self.refused.is_some()
             || self.ctx.held_back(self.space, spec.version_id)
+            || !self.ctx.may_start()
         {
             return false;
         }
@@ -210,8 +211,9 @@ impl SpaceCore {
         if self.removed || self.start_refused(now) {
             return;
         }
-        // A move holds the space: nothing starts, and requests wait.
-        if self.ctx.held_back(self.space, spec.version_id) {
+        // A move holds the space: nothing starts, and requests wait. Nor
+        // does anything start while the Hub may not work (stage 5, C57(3)).
+        if self.ctx.held_back(self.space, spec.version_id) || !self.ctx.may_start() {
             return;
         }
         let s = &spec.settings;

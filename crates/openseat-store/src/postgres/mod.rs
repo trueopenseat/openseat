@@ -227,6 +227,9 @@ struct Inner {
     identity: Arc<str>,
     /// What keeps writes from being sent without the `hub` lease (C56).
     fence: leases::Fence,
+    /// Set by a test that shows the server-side fence alone (C57(7)): a
+    /// take then leaves the sessions of the holder before as they are.
+    keeps_sessions: std::sync::atomic::AtomicBool,
     #[cfg(feature = "race-hooks")]
     hooks: tx::Hooks,
 }
@@ -579,6 +582,7 @@ impl PgStore {
                 schema: Arc::clone(&schema),
                 identity: Arc::from(settings.identity.as_str()),
                 fence: leases::Fence::default(),
+                keeps_sessions: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "race-hooks")]
                 hooks: tx::Hooks::default(),
             }),
@@ -670,6 +674,25 @@ impl PgStore {
 
     pub(crate) fn client_timeout(&self) -> Duration {
         self.inner.client_timeout
+    }
+
+    /// Whether a take ends the sessions of the holder before (C56): always,
+    /// but in a test that shows the server-side fence alone.
+    pub(crate) fn ends_sessions(&self) -> bool {
+        !self
+            .inner
+            .keeps_sessions
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// For tests: a take by this store leaves the sessions of the holder
+    /// before as they are, so that a test sees what the server-side fence
+    /// does alone (C57(7)).
+    #[cfg(feature = "race-hooks")]
+    pub fn keep_sessions_of_the_holder_before(&self) {
+        self.inner
+            .keeps_sessions
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// A connection of the store's pool, within the pool's wait.

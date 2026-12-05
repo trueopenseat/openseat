@@ -215,6 +215,11 @@ impl SpaceCore {
             }
             return;
         }
+        // While the Hub may not work the candidate waits; the rollout
+        // goes on once it may (stage 5, C57(3)).
+        if !self.ctx.may_start() {
+            return;
+        }
         let generation = if rollout.committed {
             self.generation
         } else {

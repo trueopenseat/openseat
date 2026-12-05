@@ -837,14 +837,31 @@ impl<S: Store + 'static> Deployer<S> {
         last.updated_at = self.now();
         last.finished_at = Some(last.updated_at);
         // The lock of the space is given up by this write, so it is tried
-        // for as long as the database refuses it for a passing reason.
-        for attempt in 0..CAS_ATTEMPTS {
+        // for as long as the database refuses it for a passing reason:
+        // while it is away, as long as the other readers of C41 wait
+        // (stage 5, C57(4)). A write whose commit landed with its answer
+        // lost is found by the next try, which then conflicts.
+        let mut other_errors = 0;
+        let mut unavailable = 0;
+        loop {
             match inner.store.update_deployment(&last, expected).await {
                 Ok(_) | Err(StoreError::Conflict | StoreError::NotFound) => break,
-                Err(_) if attempt + 1 < CAS_ATTEMPTS => {
+                Err(StoreError::Unavailable(_)) if unavailable < crate::util::REREADS => {
+                    unavailable += 1;
+                    tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
+                }
+                Err(_) if other_errors + 1 < CAS_ATTEMPTS => {
+                    other_errors += 1;
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
-                Err(_) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        deployment = %last.id,
+                        "the end of the deployment could not be written: {e}; the \
+                         housekeeping writes it from what is active"
+                    );
+                    break;
+                }
             }
         }
         // The refresh runs of the space waited for this (C18).
@@ -2171,8 +2188,39 @@ impl<S: Store + 'static> Deployer<S> {
             None
         };
         let mut sent_refresh = Vec::new();
-        for _ in 0..CAS_ATTEMPTS {
+        // Whether `now` shows this activation done: the space's active
+        // version is this one, and, for a service's move, on its new
+        // backend, which the same write sets. A job's backend record
+        // follows its activation below (C56(7)).
+        let shows_activated = |now: &Space| {
+            now.active_version_id == Some(version.id)
+                && (planned.plan.is_job()
+                    || planned
+                        .moving
+                        .as_ref()
+                        .is_none_or(|ends| now.backend.as_deref() == Some(&ends.to)))
+        };
+        for attempt in 0..CAS_ATTEMPTS {
             let mut space = self.space(space_id).await?;
+            // An attempt before whose commit landed after it was read
+            // again is found here, before another is tried: a commit
+            // under way holds the space's row, and this read follows it
+            // (stage 5, C57(4)). No job's refresh runs are made twice.
+            if attempt > 0 && shows_activated(&space) {
+                switched = true;
+                if planned.plan.is_job() {
+                    activated = Some(
+                        self.activation_found(
+                            space,
+                            version.id,
+                            &sent_refresh,
+                            outputs_before.clone(),
+                        )
+                        .await,
+                    );
+                }
+                break;
+            }
             before = space.clone();
             space.active_version_id = Some(version.id);
             // A deployment takes the space's settings from the project
@@ -2224,13 +2272,7 @@ impl<S: Store + 'static> Deployer<S> {
                 // on its new backend, which the same write sets. A job's
                 // backend record follows its activation below (C56(7)).
                 Err(StoreError::Unavailable(why)) => match self.reread_space(space_id).await {
-                    Some(now)
-                        if now.active_version_id == Some(version.id)
-                            && (planned.plan.is_job()
-                                || planned.moving.as_ref().is_none_or(|ends| {
-                                    now.backend.as_deref() == Some(&ends.to)
-                                })) =>
-                    {
+                    Some(now) if shows_activated(&now) => {
                         switched = true;
                         if planned.plan.is_job() {
                             activated = Some(
@@ -2342,6 +2384,67 @@ impl<S: Store + 'static> Deployer<S> {
             }),
         );
         Ok(version)
+    }
+
+    /// Ends a deployment that nothing drives (the start, the
+    /// housekeeping) by what is active (stage 5, C57(4)): one whose version
+    /// is the space's active version did activate it, and is recorded as
+    /// succeeded, with a note that its end was written late; any other is
+    /// failed as interrupted. How it was ended now, if it was.
+    async fn end_undriven(&self, row: Deployment) -> Result<Option<DeploymentState>> {
+        let active = match row.version_id {
+            Some(version) => self
+                .inner
+                .store
+                .space(row.space_id)
+                .await?
+                .is_some_and(|space| space.active_version_id == Some(version)),
+            None => false,
+        };
+        Ok(if active {
+            self.mark_succeeded_late(row)
+                .await?
+                .then_some(DeploymentState::Succeeded)
+        } else {
+            self.mark_interrupted(row)
+                .await?
+                .then_some(DeploymentState::Failed)
+        })
+    }
+
+    /// Records as succeeded a deployment whose version is active but whose
+    /// end was not written by what drove it.
+    async fn mark_succeeded_late(&self, row: Deployment) -> Result<bool> {
+        let inner = &self.inner;
+        let expected = row.state;
+        let mut last = row.clone();
+        last.state = DeploymentState::Succeeded;
+        last.error_code = None;
+        last.fault = None;
+        last.updated_at = self.now();
+        last.finished_at = Some(last.updated_at);
+        match inner.store.update_deployment(&last, expected).await {
+            Ok(_) => {}
+            Err(StoreError::Conflict) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        if let Ok(log) = inner.logs.open(row.id).await {
+            log.hub(
+                "the version of this deployment is active; its end was written late, after \
+                 the database was out of reach",
+            );
+            log.result(ApiState::Succeeded, None);
+        }
+        inner.logs.close(row.id);
+        self.event(
+            "deployment.succeeded",
+            row.space_id,
+            Some(row.user_id),
+            None,
+            json!({ "deployment": row.id.to_string(), "written_late": true }),
+        );
+        inner.jobs.wake.notify_one();
+        Ok(true)
     }
 
     async fn mark_interrupted(&self, row: Deployment) -> Result<bool> {
@@ -2458,9 +2561,9 @@ impl<S: Store + 'static> Deployer<S> {
             // A conversion that was cut off may have left a resolution:
             // its unit, its scratch and its output directories.
             let foreign = row.foreign_bundle_id.is_some();
-            if self.mark_interrupted(row).await? {
+            if let Some(ended) = self.end_undriven(row).await? {
                 report.deployments.push(id);
-                if foreign {
+                if foreign && ended == DeploymentState::Failed {
                     self.discard_resolution_of(id, space).await;
                 }
             }
@@ -2855,9 +2958,10 @@ impl<S: Store + 'static> Deployer<S> {
             }
             tracing::warn!(
                 deployment = %row.id,
-                "a deployment that nothing drives holds its space's lock: it is ended"
+                "a deployment that nothing drives holds its space's lock: it is ended by what \
+                 is active"
             );
-            if self.mark_interrupted(row).await? {
+            if self.end_undriven(row).await?.is_some() {
                 released += 1;
             }
         }

@@ -1000,9 +1000,11 @@ keeps it for up to 30 seconds.
 The same code ends a running Hub that finds another Hub holding its lease:
 it leaves at once, and leaves its runs and instances as they are for the
 Hub that holds the database now. A Hub that only cannot renew its lease
-does not leave: 20 seconds after its last renewal it starts no more work
-and answers writes with `storage.database_unavailable`, while its apps and
-jobs keep running; it keeps asking, and carries on once the database
+does not leave: 20 seconds after its last renewal it starts no run, fires
+no schedule, starts no instance, and answers writes with
+`storage.database_unavailable`, while its apps and jobs keep running and
+are served. Every write is also checked against the lease on the server
+before it commits, so a Hub whose lease another took commits nothing; it keeps asking, and carries on once the database
 answers and the lease is still its own, also after it ran out. The
 operator looks for the reason the database could not be reached (the
 log's warnings say).

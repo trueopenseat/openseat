@@ -4085,7 +4085,8 @@ The `hub` lease follows C56, which amends C41 and C44.
 - A Hub that takes the lease ends the old holder's sessions. That needs
   the role to be a member of the old holder's role (the same role is
   enough) or to hold `pg_signal_backend`. A session it may not end is
-  left alone and logged as a warning. `postgres.md` describes this.
+  left alone and logged as a warning. This is help, not a guarantee
+  (see the next section). `postgres.md` describes this.
 - The installation's id:
   - An upgrade, or a database restored from a backup of the previous
     release, takes the data directory's id in migration 18's
@@ -4104,8 +4105,9 @@ The `hub` lease follows C56, which amends C41 and C44.
   - An activation whose answer was lost is recognised by the space's
     active version alone. What it did (refresh runs, cancelled runs,
     purged outputs) is rebuilt from what is stored.
-  - Reading a run's end and a publication again is bounded. A
-    superseded output counts as published.
+  - Reading a publication again is bounded; a run's end is read again
+    for as long as the database is away. A superseded output counts as
+    published.
   - A row that cannot be read ends the loop with an error rather than
     being taken for a database that is away. Mail that may have been
     written before a lost answer is logged as a warning, not sent
@@ -4127,3 +4129,66 @@ The `hub` lease follows C56, which amends C41 and C44.
     they do not know.
   - `OPENSEAT_SKIP_POSTGRES=1` lets a job without a server pass the
     sentinel test. CI's `check` job sets it.
+
+### Stage 5, piece 5.1-C2: changed after the review of its fixes
+
+The `hub` lease follows C57, which amends C56(3) and (4).
+
+- Every writing transaction on PostgreSQL, the migrations' included,
+  ends with a read of the lease row. The row is locked for sharing, and
+  the read checks the holder, the fencing number, and an expiry later
+  than the server's clock plus a margin. The margin is the lease's time
+  to live less the 20 s the Hub writes for. The commit follows with
+  nothing in between. When the row does not come back, the transaction
+  is rolled back and answers `storage.database_unavailable`.
+- A take or a renewal waits for the transactions that hold the row,
+  each in its last step. Before that read, a transaction takes the
+  lease's advisory lock, shared; a take, a renewal and a release take it
+  alone. The lock's queue is fair, so a write that comes after a waiting
+  renewal waits behind it, and a stream of writes cannot hold a renewal
+  off. A row lock alone lets new readers past a waiting update. A take
+  that has the row stops every later
+  commit of the holder before. So a lost fail-over, a stepped clock on
+  the server or a paused machine cost refused writes, never two Hubs
+  that both commit. The local deadline stays as the first check.
+  Ending the old holder's sessions stays as help. SQLite needs none of
+  this: its file lock keeps a second process out.
+- A take sent again after its answer was lost finds its own valid
+  lease. It keeps that lease with its fencing number, and neither waits
+  for itself nor names itself as another holder.
+- From 20 s without a renewal, no waiting run starts, no schedule fires
+  and the dispatcher starts no instance, a deployment's candidate
+  included. What runs keeps running and is served. A request that needs
+  an instance waits, or answers `storage.database_unavailable`.
+- A deployment that nothing drives is ended by what is active, at the
+  start and by the housekeeping. One whose version is active is
+  recorded as succeeded, with a note in its log that its end was
+  written late. Only one that activated nothing is failed as
+  interrupted.
+- A deployment's last write is tried again while the database is away,
+  as long as the other readers of C41 wait.
+- Before each new attempt at an activation, the space is read. An
+  earlier attempt that landed is found there and not sent again, so no
+  job's refresh runs are made twice.
+- `database.host`, `name` and `user` are refused when they hold a
+  scheme (`://`), an `@`, an `=` or white space.
+- A session of the holder before that was not ended is logged with its
+  process id, state and role. The log says whether the role may not end
+  it or it did not end within 5 s.
+- `postgres.md` and `troubleshooting.md` say what the server-side check
+  guarantees. They also say that a run's end is read again for as long
+  as the database is away.
+- Tests:
+  - A holder whose local deadline is far away commits nothing once
+    another took the lease. The test moves the server's expiry, and the
+    ending of sessions is switched off.
+  - A take waits for a transaction that has read the lease row.
+  - A write that comes after a waiting renewal waits behind it.
+  - A take sent again keeps the process's own lease.
+  - A renewal during a migration lets the migration commit.
+  - A writing command that works longer than 20 s keeps writing.
+  - The housekeeping ends undriven deployments, with both outcomes.
+  - An activation that landed is found before another is tried.
+  - A moving script's activation is recognised without its backend.
+  - No run and no instance starts while the Hub may not work.
+  - The end-to-end time bounds leave room for a two-core runner.

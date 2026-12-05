@@ -1142,6 +1142,10 @@ impl<S: Store + 'static> Deployer<S> {
     /// One pass of the scheduler: starts waiting runs while the limits
     /// allow, one space after the other.
     pub(crate) async fn schedule(&self) {
+        // No run starts while the Hub may not work (stage 5, C57(3)).
+        if !self.may_start() {
+            return;
+        }
         let inner = &self.inner;
         let _admitted = inner.jobs.admit.lock().await;
         let Ok(unfinished) = inner.store.list_unfinished_runs().await else {

@@ -1069,6 +1069,17 @@ fn is_database_name(text: &str) -> bool {
     !text.is_empty() && text.len() <= 63 && !text.chars().any(char::is_control)
 }
 
+/// Whether `text` holds what a connection URL or a list of connection
+/// options would: a scheme, an `@`, an `=` or white space (stage 5,
+/// C57(5)). Such a value may carry a password, and is refused before it
+/// is printed or logged.
+fn holds_connection_text(text: &str) -> bool {
+    text.contains("://") || text.contains(['@', '=']) || text.chars().any(char::is_whitespace)
+}
+
+/// What a value refused by [`holds_connection_text`] is told.
+const NOT_A_URL: &str = "must be one value, not a URL or connection options: it may hold no scheme (`://`), no `@`, no `=` and no white space. The password goes in database.password_file";
+
 /// Whether `text` can be the schema: an identifier PostgreSQL keeps as
 /// written without quotes, `[a-z_][a-z0-9_]*`, at most 63 bytes.
 fn is_schema_name(text: &str) -> bool {
@@ -3164,6 +3175,13 @@ impl HubConfig {
             "database.user",
             "must be the role's name: 1 to 63 bytes, without control characters",
         )?;
+        for (key, value) in [
+            ("database.host", host),
+            ("database.name", d.name.as_str()),
+            ("database.user", d.user.as_str()),
+        ] {
+            ensure(!holds_connection_text(value), key, NOT_A_URL)?;
+        }
         ensure(
             is_schema_name(&d.schema),
             "database.schema",
@@ -5839,6 +5857,29 @@ mod database_tests {
                 "1s",
             ),
             (postgres("pooler = \"transaction\""), "", "unknown field"),
+            // No URL or connection options, which may carry a password
+            // (stage 5, C57(5)).
+            (
+                with_database("kind = \"postgres\"\nhost = \"postgres://hub:secret@db/hub\""),
+                "database.host",
+                "not a URL",
+            ),
+            (
+                with_database("kind = \"postgres\"\nhost = \"hub@db\""),
+                "database.host",
+                "not a URL",
+            ),
+            (
+                postgres("name = \"hub password=secret\""),
+                "database.name",
+                "not a URL",
+            ),
+            (
+                postgres("user = \"hub password=x\""),
+                "database.user",
+                "not a URL",
+            ),
+            (postgres("user = \"a=b\""), "database.user", "not a URL"),
         ] {
             let message = message(&text);
             assert!(

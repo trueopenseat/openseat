@@ -531,6 +531,9 @@ impl DispatchOptions {
 
 pub(crate) type Registry = Mutex<HashMap<SpaceId, Arc<Shared>>>;
 
+/// What the dispatcher asks before it starts an instance (stage 5, C57(3)).
+pub type StartGate = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Capacity and dispatch for every space of this Hub. Cheap to clone.
 #[derive(Clone)]
 pub struct Dispatcher {
@@ -562,6 +565,13 @@ impl Dispatcher {
             )),
             spaces: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Sets what is asked before an instance is started: while it answers
+    /// no, nothing starts, and what runs keeps running and is served
+    /// (stage 5, C57(3)). Set once; later calls do nothing.
+    pub fn gate_starts(&self, gate: StartGate) {
+        let _ = self.ctx.start_gate.set(gate);
     }
 
     fn registry(&self) -> MutexGuard<'_, HashMap<SpaceId, Arc<Shared>>> {

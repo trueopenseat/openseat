@@ -2445,6 +2445,269 @@ async fn a_paused_holder_commits_nothing_after_the_take_over() {
     );
 }
 
+/// Moves the server's expiry of the `hub` lease to `ms` from the server's
+/// now, as a lost fail-over or a stepped clock on the server would.
+async fn expire_in(admin: &mut PgConnection, ms: i64) {
+    sqlx::query(
+        "UPDATE leases SET expires_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint + $1
+         WHERE name = 'hub'",
+    )
+    .bind(ms)
+    .execute(&mut *admin)
+    .await
+    .unwrap();
+}
+
+/// How many rows the lease of the name `name` has: whether a write of
+/// [`a_write`] committed.
+async fn written(admin: &mut PgConnection, name: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM leases WHERE name = $1")
+        .bind(name)
+        .fetch_one(&mut *admin)
+        .await
+        .unwrap()
+}
+
+/// Stage 5, C57(1), (7): a holder whose local deadline is far away, whose
+/// lease the server let run out (the test moves its expiry), commits
+/// nothing once another took the lease, with the ending of its sessions
+/// switched off: the server's own check alone stops it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_server_alone_stops_a_holder_whose_lease_another_took() {
+    let Some(case) = case().await else { return };
+    let a_id = "a1000000000000000000000000000001";
+    let a = case.open_as(a_id).await;
+    let b = case.open_as("b1000000000000000000000000000002").await;
+    b.keep_sessions_of_the_holder_before();
+    let _first = a
+        .hold_hub("hub", timing(60_000, 50_000, 5_000))
+        .await
+        .unwrap();
+    a_write(&a, "before").await.unwrap();
+    let mut admin = case.admin().await;
+    expire_in(&mut admin, -1).await;
+    let _second = b
+        .hold_hub("hub", timing(60_000, 50_000, 5_000))
+        .await
+        .unwrap();
+    // The first's sessions are still there, and its local deadline is
+    // 50 s away.
+    assert!(sessions_of(&mut admin, a_id).await >= 1);
+    a.record(true);
+    match a_write(&a, "after").await {
+        Err(StoreError::Unavailable(_)) => {}
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+    let sent: Vec<String> = a.recorded().into_iter().map(|s| s.sql).collect();
+    assert!(!sent.iter().any(|sql| sql == "COMMIT"), "{sent:?}");
+    assert!(sent.iter().any(|sql| sql == "ROLLBACK"), "{sent:?}");
+    assert_eq!(written(&mut admin, "after").await, 0, "the first committed");
+    a_write(&b, "after").await.unwrap();
+}
+
+/// Stage 5, C57(1), (7): a take waits for a transaction that already read
+/// the lease row; that transaction commits, as the holder it read; once
+/// the take has the row, the holder before commits nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_take_waits_for_a_transaction_that_has_read_the_lease() {
+    let Some(case) = case().await else { return };
+    let a = case.open_as("a2000000000000000000000000000001").await;
+    let b_id = "b2000000000000000000000000000002";
+    let b = case.open_as(b_id).await;
+    b.keep_sessions_of_the_holder_before();
+    // A margin of 2 s: the server asks for an expiry 2 s ahead.
+    let _first = a
+        .hold_hub("hub", timing(10_000, 8_000, 5_000))
+        .await
+        .unwrap();
+    let mut admin = case.admin().await;
+    expire_in(&mut admin, 3_000).await;
+    let mut pause = a.pause("acquire_lease", Point::AfterLeaseCheck);
+    let writer = a.clone();
+    let write = tokio::spawn(async move { a_write(&writer, "held").await });
+    tokio::time::timeout(Duration::from_secs(30), pause.reached())
+        .await
+        .expect("the transaction read the lease row");
+    // The lease runs out on the server while the transaction holds it.
+    tokio::time::sleep(Duration::from_millis(3_200)).await;
+    let taker = tokio::spawn(async move {
+        b.hold_hub("hub", timing(30_000, 20_000, 5_000))
+            .await
+            .map(|lease| (lease, b))
+    });
+    // The take waits for the lock of the row.
+    let mut waited = false;
+    for _ in 0..100 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE application_name = $1 AND wait_event_type = 'Lock'",
+        )
+        .bind(format!("openseat-hub {b_id}"))
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            waited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(waited, "the take did not wait for the transaction");
+    assert!(!taker.is_finished());
+    pause.release();
+    write.await.unwrap().unwrap();
+    let (_second, b) = taker.await.unwrap().unwrap();
+    assert_eq!(written(&mut admin, "held").await, 1);
+    match a_write(&a, "after").await {
+        Err(StoreError::Unavailable(_)) => {}
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+    assert_eq!(written(&mut admin, "after").await, 0);
+    a_write(&b, "after").await.unwrap();
+}
+
+/// Waits up to 2 s until `n` sessions of the process `identity` wait for a
+/// lock; whether they did.
+async fn waiting_on_locks(admin: &mut PgConnection, identity: &str, n: i64) -> bool {
+    for _ in 0..100 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE application_name = $1 AND wait_event_type = 'Lock'",
+        )
+        .bind(format!("openseat-hub {identity}"))
+        .fetch_one(&mut *admin)
+        .await
+        .unwrap();
+        if waiting >= n {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// Stage 5, C57(1): a renewal cannot wait without end behind a stream of
+/// writes. A write that reaches its lease read after a renewal began to
+/// wait waits behind the renewal, so the renewal waits only for the
+/// transactions already past that read, each with only its `COMMIT` left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_comes_after_a_waiting_renewal_waits_behind_it() {
+    let Some(case) = case().await else { return };
+    let a_id = "a5000000000000000000000000000001";
+    let a = case.open_as(a_id).await;
+    let mut lease = a
+        .hold_hub("hub", timing(30_000, 20_000, 5_000))
+        .await
+        .unwrap();
+    let fencing = lease.lease().fencing;
+    let mut admin = case.admin().await;
+    let mut pause = a.pause("acquire_lease", Point::AfterLeaseCheck);
+    let writer = a.clone();
+    let first = tokio::spawn(async move { a_write(&writer, "first").await });
+    tokio::time::timeout(Duration::from_secs(30), pause.reached())
+        .await
+        .expect("the first write read the lease row");
+    let renewal = tokio::spawn(async move {
+        let renewed = lease.renew().await.map(|held| held.fencing);
+        (renewed, lease)
+    });
+    assert!(
+        waiting_on_locks(&mut admin, a_id, 1).await,
+        "the renewal did not wait for the write that read the lease row"
+    );
+    let writer = a.clone();
+    let second = tokio::spawn(async move { a_write(&writer, "second").await });
+    assert!(
+        waiting_on_locks(&mut admin, a_id, 2).await,
+        "the write after the renewal did not wait behind it"
+    );
+    assert!(!second.is_finished());
+    assert!(!renewal.is_finished());
+    assert_eq!(written(&mut admin, "second").await, 0);
+    pause.release();
+    first.await.unwrap().unwrap();
+    let (renewed, _lease) = renewal.await.unwrap();
+    assert_eq!(renewed.unwrap(), fencing);
+    second.await.unwrap().unwrap();
+    assert_eq!(written(&mut admin, "first").await, 1);
+    assert_eq!(written(&mut admin, "second").await, 1);
+}
+
+/// Stage 5, C57(2): a take sent again by the same process finds its own
+/// lease, valid, and keeps it with its fencing number, instead of waiting
+/// for it or naming itself as another holder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_take_sent_again_keeps_the_process_s_own_lease() {
+    let Some(case) = case().await else { return };
+    let a = case.open_as("a3000000000000000000000000000001").await;
+    let first = a
+        .hold_hub("hub", timing(30_000, 20_000, 5_000))
+        .await
+        .unwrap();
+    let again = a
+        .hold_hub("hub", timing(30_000, 20_000, 5_000))
+        .await
+        .unwrap();
+    assert_eq!(again.lease().fencing, first.lease().fencing);
+    assert_eq!(again.lease().holder, first.lease().holder);
+    a_write(&a, "after").await.unwrap();
+    // Another process still waits for it.
+    let b = case.open_as("b3000000000000000000000000000002").await;
+    assert!(matches!(
+        b.hold_hub("hub", timing(30_000, 20_000, 5_000)).await,
+        Err(StoreError::HeldElsewhere(_))
+    ));
+}
+
+/// Stage 5, C57(7): renewals while a migration waits keep its commit: the
+/// migration is fenced as every write is, and commits once it may.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_during_a_migration_lets_it_commit() {
+    let Some(upgraded) = case().await else { return };
+    let store = upgraded.open().await;
+    store.close().await;
+    let mut admin = upgraded.admin().await;
+    sqlx::query("DROP TABLE installation")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM schema_migrations WHERE number = 18")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let mut settings = upgraded.settings();
+    settings.identity = "c4000000000000000000000000000003".to_owned();
+    let store = PgStore::open_with(&settings, NOW, Migrations::None)
+        .await
+        .unwrap();
+    let mut lease = store
+        .hold_hub("hub", timing(10_000, 1_000, 5_000))
+        .await
+        .unwrap();
+    // Another session holds the migration lock for 2.5 s: longer than
+    // the 1 s the store writes for after a renewal.
+    let key = openseat_store::postgres::tx::advisory_key(&settings.schema, "migrations", "");
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(key)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let migrating = store.clone();
+    let migration = tokio::spawn(async move { migrating.migrate(NOW, None).await });
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_millis(2_500) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        lease.renew().await.unwrap();
+    }
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(key)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    migration.await.unwrap().unwrap();
+    assert!(store.peek_installation().await.unwrap().id.is_some());
+}
+
 /// C56(6): a schema that had tables before the migration that makes the
 /// installation's id takes the id its data directory holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

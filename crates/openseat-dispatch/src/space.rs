@@ -60,6 +60,10 @@ pub(crate) struct Ctx {
     pub in_flight: AtomicUsize,
     /// Set by `shutdown`.
     pub stopped: AtomicBool,
+    /// Asked before an instance is started: no instance starts while it
+    /// answers no, as while a Hub may not work for want of its database's
+    /// lease (stage 5, C57(3)). What runs keeps running and is served.
+    pub start_gate: std::sync::OnceLock<crate::api::StartGate>,
 }
 
 impl Ctx {
@@ -85,6 +89,7 @@ impl Ctx {
             next_hold: AtomicU64::new(1),
             in_flight: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
+            start_gate: std::sync::OnceLock::new(),
         }
     }
 
@@ -135,6 +140,11 @@ impl Ctx {
 
     /// Whether a move holds the space and an instance of `version` may
     /// not start.
+    /// Whether an instance may be started now (stage 5, C57(3)).
+    pub fn may_start(&self) -> bool {
+        self.start_gate.get().is_none_or(|gate| gate())
+    }
+
     pub fn held_back(&self, space: SpaceId, version: openseat_types::id::VersionId) -> bool {
         self.holds()
             .get(&space)

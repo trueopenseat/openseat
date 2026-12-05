@@ -105,8 +105,9 @@ for requests, a fifth (at least one) for background work and the
 readiness ping, and one connection of its own for the `hub` lease. Every
 call ends at `database.statement_timeout` and 5 seconds at the latest; a
 write whose answer is lost then (the server committed, the answer did not
-arrive) is read again: a run's end every 5 seconds while the Hub runs, a
-run's output, a deployment's lock and its activation for up to a minute.
+arrive) is read again: a run's end every 5 seconds for as long as the
+Hub runs, also while the database is away; a run's output, a
+deployment's lock, its activation and its end for up to a minute.
 Other writes give `503` `storage.database_unavailable`, and whether they
 took effect is not known. Only a create under a name the caller chose (a
 user, a group, a space) is refused as a duplicate when it is sent again
@@ -132,9 +133,23 @@ Hub carries the identity in its `application_name`.
 *   **A Hub killed** (`SIGKILL`, a crash, a host that went away) keeps the
     lease until it runs out: a Hub started again within 30 seconds waits
     for that.
+*   **Every write checks the lease on the server.** Each transaction
+    that changes data, the migrations' included, ends by reading the
+    lease row, locked for sharing, and asks that it still names this Hub
+    and its fencing number and runs out later than the server's own clock
+    plus a margin. Only then is the commit sent; otherwise the
+    transaction is rolled back and answers `503`
+    `storage.database_unavailable`. A Hub that takes the lease changes
+    that row, so it waits for such a transaction to end, and every later
+    one of the Hub before finds another holder. A renewal waits only for
+    the transactions already at that read: one that comes later waits
+    behind the renewal, so a busy Hub still renews in time. A lost fail-over, a
+    stepped clock on the server or a paused machine therefore cost
+    refused writes, never two Hubs that both commit.
 *   **A Hub cut off from its database** that has not renewed the lease
-    for 20 seconds sends no write any more: it starts no work and answers
-    writes with `503` `storage.database_unavailable`. Its apps keep
+    for 20 seconds sends no write any more: it starts no run, fires no
+    schedule and starts no instance, and answers writes with `503`
+    `storage.database_unavailable`. Its apps keep
     serving, sessions hold until `access.max_stale`, running jobs keep
     running and their ends are recorded when the database is back;
     `/.openseat-hub/live` and `/.openseat-hub/ready` stay `200` until
@@ -145,9 +160,12 @@ Hub carries the identity in its `application_name`.
     `storage.database_in_use`, and leaves its runs and instances as they
     are. A second Hub takes the lease only once it has run out by the
     database's clock, and then ends the sessions of the Hub that held it
-    before, so that none of its statements commits afterwards. This needs
-    the Hub's role to be a member of the role of those sessions, which
-    the same role is; a session it may not end is named in its log. A job
+    before. This is help, not the guarantee, which is the check above: it
+    needs the Hub's role to be a member of the role of those sessions,
+    which the same role is, or to have `pg_signal_backend`. Each session
+    not ended is named in the log with its process id and state, and
+    whether the role may not end it or it did not end within 5 seconds.
+    A job
     of a Hub that was cut off can then run a second time on another host
     until stage 5.2 bounds it.
 *   **Commands that write** take the lease too, renew it while they
