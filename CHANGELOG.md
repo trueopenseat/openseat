@@ -2374,6 +2374,17 @@ their harness, scripts and CI only; the Hub is unchanged.
   `storage.database_moved` and `storage.database_unsupported`, each with
   its entry in `docs/troubleshooting.md`.
 
+#### Fixed
+
+- SQLite could make a deleted version, or another space's version,
+  active: a deployment racing a delete, or a rollback to a version just
+  removed, left the space pointing at nothing. Each write of a space's
+  active version now checks it in the same transaction. A deployment
+  then ends with `deploy.interrupted` and asks to deploy again; a
+  rollback answers `request.not_found`.
+- An activation with a stale space now checks how many rows it changed
+  and writes nothing when the space has moved on.
+
 ### Stage 4, piece 4.1-A: the interface of several backends
 
 - A protection not yet established is `Pending`, with its reason. The
@@ -2421,14 +2432,3 @@ their harness, scripts and CI only; the Hub is unchanged.
 - The conformance suite asks every kind for the three operations of a
   move: a kind that has them passes a round trip, any other answers
   unsupported for all three.
-
-#### Fixed
-
-- SQLite could make a deleted version, or another space's version,
-  active: a deployment racing a delete, or a rollback to a version just
-  removed, left the space pointing at nothing. Each write of a space's
-  active version now checks it in the same transaction. A deployment
-  then ends with `deploy.interrupted` and asks to deploy again; a
-  rollback answers `request.not_found`.
-- An activation with a stale space now checks how many rows it changed
-  and writes nothing when the space has moved on.
