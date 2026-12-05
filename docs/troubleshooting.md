@@ -849,7 +849,9 @@ with `openseat run <space>`.
 On the `systemd` backend a run whose unit failed before it wrote its result
 is not `lost`: when systemd recorded an exit status of the run's program,
 the run is `failed` with that status, and when a signal ended the program
-it is `failed` without one. Only a status systemd gives for one of its own
+it is `failed` without one. A signal, or an exit status of 0, at or after
+the run's time limit (from systemd's own times of the unit) makes the run
+`timed_out`. Only a status systemd gives for one of its own
 set-up steps (200 to 243), or none at all, ends the run with the message
 "the run's sandbox could not be set up". The helper's log has what systemd
 said of the unit: its state, its own result word (`Result`), the exit

@@ -4921,3 +4921,17 @@ backends: the run was never recorded `timed_out`.
   `a_run_ended_at_its_time_limit_is_timed_out_also_when_its_result_cannot_be_written`
   (now also the later looks) and
   `no_end_is_recorded_for_a_run_whose_process_outlived_its_kill`.
+- A `systemd` run that left no result and whose program exited 0 or was
+  ended by a signal at or after its time limit is `timed_out`: a program
+  may catch the limit's signal and exit 0. The helper decides it from
+  systemd's own times of the unit (`ActiveEnterTimestampMonotonic`,
+  `ExecMainExitTimestampMonotonic`) against its `RuntimeMaxUSec`, never
+  from the `Result` word, which says `timeout` also when the stop-post
+  step ran out of time. A signal before the limit stays `failed`, a
+  non-zero status stays `failed` with it. An exit 0 whose times systemd
+  did not give is `failed` with no status, and the log line says which
+  time was missing; the log line has the three times. In the earlier
+  round both an exit 0 and a signal at the limit were `failed`. An exit 0
+  before the limit is still `failed` with status 0: whether it becomes
+  `succeeded` is open. New test:
+  `the_time_limit_of_a_run_that_left_no_result_is_read_from_systemds_times`.

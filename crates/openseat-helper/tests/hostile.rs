@@ -16,7 +16,7 @@ use openseat_helper::log::{Event, Log, Record};
 use openseat_helper::request::{Caller, Helper, MoveStep, Policy};
 use openseat_helper::server::{ServerLimits, check_caller, serve_as, serve_connection};
 use openseat_helper::systemd::fake::{Call, FakeSystemd, Started};
-use openseat_helper::systemd::{Result as SystemdResult, Systemd, UnitRecord};
+use openseat_helper::systemd::{Result as SystemdResult, Systemd, UnitRecord, UnitTimes};
 use openseat_helper::unit::{Handles, Host, Unit, Value};
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{
@@ -3225,8 +3225,8 @@ fn a_run_that_left_no_result_is_answered_from_systemds_record_of_its_program() {
     assert!(note.contains("stop-post step killed by signal 9"), "{note}");
     // A program's own status, also next to systemd's range.
     assert_eq!(
-        ended(Some(0), None, "exit-code", Some((1, 1))),
-        failed(Some(0))
+        ended(Some(2), None, "exit-code", Some((1, 1))),
+        failed(Some(2))
     );
     assert!(last_note().contains("stop-post step exited with 1"));
     assert_eq!(ended(Some(199), None, "exit-code", None), failed(Some(199)));
@@ -3234,7 +3234,7 @@ fn a_run_that_left_no_result_is_answered_from_systemds_record_of_its_program() {
     // Ended by a signal: failed, with no status.
     assert_eq!(ended(None, Some(9), "signal", None), failed(None));
     let note = last_note();
-    assert!(note.contains("ended by a signal"), "{note}");
+    assert!(note.contains("ended by signal 9"), "{note}");
     assert!(note.contains(r#"result "signal""#), "{note}");
     assert!(note.contains("stop-post step not ended"), "{note}");
     // systemd's own statuses for its set-up steps: not set up, and the
@@ -3272,6 +3272,97 @@ fn a_run_that_left_no_result_is_answered_from_systemds_record_of_its_program() {
             exit_code: Some(0)
         }
     );
+    world.victim.assert_untouched();
+}
+
+/// Whether a run's time limit ended a program that left no result is read
+/// from systemd's own times of the unit: when it became active, when its
+/// program exited, and the run-time limit the helper set. An exit status
+/// of 0 or a signal at or after the limit is `timed_out`; a non-zero
+/// status stays a failure with it. systemd's `Result` word decides
+/// nothing. Times systemd does not give make an exit 0 a failure with no
+/// status, and the log says which time is missing.
+#[test]
+fn the_time_limit_of_a_run_that_left_no_result_is_read_from_systemds_times() {
+    let world = run_world();
+    let run = Run::new(&world);
+    world.done(run.start());
+    let failed = |status| RunStatus::Ended {
+        end: RunEnd::Failed,
+        exit_code: status,
+    };
+    let timed_out = RunStatus::Ended {
+        end: RunEnd::TimedOut,
+        exit_code: None,
+    };
+    // Active at 1 s, a limit of 2 s: the limit is at 3 s.
+    let ended = |status, signal, result: &str, main_exit, runtime_max| {
+        world
+            .systemd
+            .set_ended(&run.unit(), status, signal, result, None);
+        world.systemd.set_times(
+            &run.unit(),
+            UnitTimes {
+                active_enter: 1_000_000,
+                main_exit,
+                runtime_max,
+            },
+        );
+        run.status(&world)
+    };
+    let last_note = || {
+        world
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter(|record| record.subject.as_deref() == Some(run.unit().as_str()))
+            .map(|record| record.message.clone())
+            .find(|message| message.contains("left no result"))
+            .unwrap()
+    };
+    const LIMIT: u64 = 2_000_000;
+    // Exit 0 at the limit and after it: the limit ended the program.
+    assert_eq!(ended(Some(0), None, "success", 3_000_000, LIMIT), timed_out);
+    assert!(last_note().contains("time limit ended it"));
+    assert_eq!(ended(Some(0), None, "success", 4_000_000, LIMIT), timed_out);
+    // Exit 0 before the limit is not the limit's.
+    assert_ne!(ended(Some(0), None, "timeout", 2_999_999, LIMIT), timed_out);
+    // Nor with no limit at all.
+    assert_ne!(
+        ended(Some(0), None, "success", 9_000_000, u64::MAX),
+        timed_out
+    );
+    // A signal before the limit is a failure, also when systemd's word
+    // is `timeout`; at the limit it is the limit's.
+    assert_eq!(
+        ended(None, Some(15), "timeout", 2_999_999, LIMIT),
+        failed(None)
+    );
+    assert!(last_note().contains("before its time limit"));
+    assert_eq!(ended(None, Some(15), "signal", 3_000_000, LIMIT), timed_out);
+    // A non-zero status stays a failure with it, also at the limit.
+    assert_eq!(
+        ended(Some(1), None, "exit-code", 3_000_000, LIMIT),
+        failed(Some(1))
+    );
+    // Times systemd did not give: an exit 0 is a failure with no status,
+    // a signal a failure, and the note says which time is missing.
+    assert_eq!(ended(Some(0), None, "success", 0, LIMIT), failed(None));
+    let note = last_note();
+    assert!(note.contains("cannot be told"), "{note}");
+    assert!(
+        note.contains("no time at which the program exited"),
+        "{note}"
+    );
+    assert_eq!(ended(Some(0), None, "success", 3_000_000, 0), failed(None));
+    assert!(last_note().contains("no run-time limit"));
+    world.systemd.set_times(&run.unit(), UnitTimes::default());
+    assert_eq!(run.status(&world), failed(None));
+    assert!(last_note().contains("no time at which the unit became active"));
+    assert_eq!(ended(None, Some(15), "signal", 0, LIMIT), failed(None));
+    assert!(last_note().contains("cannot be told"));
     world.victim.assert_untouched();
 }
 

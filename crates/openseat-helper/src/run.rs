@@ -397,7 +397,8 @@ impl Helper {
             let said = match &record {
                 Some(record) => format!(
                     "systemd: state {:?}, result {:?}, exit status {:?}, signal {:?}, \
-                     killed for memory {}, stop-post step {}",
+                     killed for memory {}, stop-post step {}, active since {} us, program \
+                     exited at {} us, run-time limit {} us (monotonic)",
                     record.info.state,
                     record.result,
                     record.info.exit_code,
@@ -408,7 +409,10 @@ impl Helper {
                         Some((2 | 3, signal)) => format!("killed by signal {signal}"),
                         Some((code, status)) => format!("ended with code {code}, status {status}"),
                         None => "not ended".to_owned(),
-                    }
+                    },
+                    record.times.active_enter,
+                    record.times.main_exit,
+                    record.times.runtime_max,
                 ),
                 None => "systemd knows no such unit".to_owned(),
             };
@@ -442,20 +446,70 @@ impl Helper {
                     // for one of its own set-up steps means the program
                     // never ran.
                     (Some(status), _) if crate::systemd::setup_failure(status).is_none() => {
-                        note(&format!("that it failed with exit status {status}"));
-                        RunStatus::Ended {
-                            end: RunEnd::Failed,
-                            exit_code: Some(status),
+                        // A program may catch the signal of its time limit
+                        // and exit 0: an exit at or after the limit is the
+                        // limit's, read from systemd's own times, never from
+                        // its `Result` word (`timeout` there is also what a
+                        // stop-post step that ran out of time leaves).
+                        match (status, record.times.ended_at_limit()) {
+                            (0, Ok(true)) => {
+                                note("that its time limit ended it (exit status 0 at the limit)");
+                                RunStatus::Ended {
+                                    end: RunEnd::TimedOut,
+                                    exit_code: None,
+                                }
+                            }
+                            (0, Err(why)) => {
+                                note(&format!(
+                                    "that it failed, with no status: its program exited 0, and \
+                                     whether its time limit ended it cannot be told: {why}"
+                                ));
+                                RunStatus::Ended {
+                                    end: RunEnd::Failed,
+                                    exit_code: None,
+                                }
+                            }
+                            _ => {
+                                note(&format!("that it failed with exit status {status}"));
+                                RunStatus::Ended {
+                                    end: RunEnd::Failed,
+                                    exit_code: Some(status),
+                                }
+                            }
                         }
                     }
-                    // A signal ended the program.
-                    (None, Some(_)) => {
-                        note("that it failed, ended by a signal");
-                        RunStatus::Ended {
-                            end: RunEnd::Failed,
-                            exit_code: None,
+                    // A signal ended the program: its time limit's, when it
+                    // came at or after the limit.
+                    (None, Some(signal)) => match record.times.ended_at_limit() {
+                        Ok(true) => {
+                            note(&format!(
+                                "that its time limit ended it (signal {signal} at the limit)"
+                            ));
+                            RunStatus::Ended {
+                                end: RunEnd::TimedOut,
+                                exit_code: None,
+                            }
                         }
-                    }
+                        Ok(false) => {
+                            note(&format!(
+                                "that it failed, ended by signal {signal} before its time limit"
+                            ));
+                            RunStatus::Ended {
+                                end: RunEnd::Failed,
+                                exit_code: None,
+                            }
+                        }
+                        Err(why) => {
+                            note(&format!(
+                                "that it failed, ended by signal {signal}; whether its time \
+                                 limit ended it cannot be told: {why}"
+                            ));
+                            RunStatus::Ended {
+                                end: RunEnd::Failed,
+                                exit_code: None,
+                            }
+                        }
+                    },
                     (Some(status), _) => {
                         let step = crate::systemd::setup_failure(status).unwrap_or_default();
                         note("that it was not set up");
