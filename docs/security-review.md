@@ -482,3 +482,17 @@ The check is therefore only as strong as the directories it admits.
     the binds' targets then lie in directories the image cannot hold
     links in. This changes the body and the mount table, so it is left to
     the plan.
+
+## Planned: the `podman` kind's transfer directory (stage 4, piece 4.3-E, 2026-12-05)
+
+**Not read by either reading; nothing uses it yet.** The set-up of the
+`podman` kind makes `/var/lib/openseat-podman/transfer`, the Hub's user's
+and the runtime user's group, mode 3730 (C115(6)): the runtime user may
+create entries there but may not remove or rename the Hub's, and cannot
+list it. The runtime user is content's side: anything it can reach, a
+container that escapes may reach. Piece 4.3-M, which puts files there,
+must open each operation's directory with `O_NOFOLLOW | O_DIRECTORY`,
+relative to a descriptor of `transfer` the Hub holds open, never by a
+path, and must give each operation a name content cannot guess, so that
+a link or directory the runtime user planted there in advance is refused
+instead of followed. A reader of 4.3-M should check exactly this.

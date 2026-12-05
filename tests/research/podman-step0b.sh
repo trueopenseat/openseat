@@ -15,14 +15,17 @@
 #
 #   sudo tests/research/podman-step0b.sh [SECTION...]
 #
-# Sections: V U Z A CF F8 S8 IMG B1 UNS OOM LOG LIV N6 R3 ZU (default:
-# all, in order).
+# Sections: V U Z A CF RQ F8 S8 IMG B1 UNS OOM LOG LIV N6 R3 ZU
+# (default: all, in order).
 #
 # Z applies the package's own tmpfiles file, then runs the set-up script
 # that `openseat-hub containers setup --print` prints, twice. ZU runs the
 # printed undo. Both compare every path of the package with what it was
-# (the set-up's two new files in /etc/openseat aside). CF shows that
-# Podman's API reads the set-up's containers.conf alone (C113).
+# (the set-up's three new files in /etc/openseat aside). CF shows that
+# Podman's API reads the set-up's containers.conf alone, with no hook,
+# mount or proxy of the host (C113, C115(4)); RQ that the runtime root is
+# a bounded tmpfs of its own (C115(2)); N6 also that sessions, cron and at
+# of the runtime user are covered (C115(5)).
 # N6 runs the printed `--network-rules`, R3 the printed `recover`. The Hub
 # is built from this checkout with the cargo of the user that ran sudo,
 # unless OPENSEAT_HUB names an openseat-hub to use.
@@ -336,51 +339,105 @@ s_A() {
 }
 
 ########################################################################
-# C113: with the set-up's drop-in, the API's Podman reads the set-up's
-# containers.conf alone. A file of the runtime user's own sets a limit, an
-# annotation and a variable; the podman command, which reads it, shows
-# that the file works; a container made through the API must have none.
+# C113, C115(4): with the set-up's drop-in, the API's Podman reads the
+# set-up's containers.conf alone, runs no OCI hook of the host and adds no
+# mount of a mounts.conf, passes no proxy variable on, and every container
+# carries the set-up's annotation. Each source is planted on the host; the
+# podman command, which reads them, shows that each works (the control);
+# a container made through the API must have none of them.
 CONF=/etc/openseat/podman-containers.conf
+CF_SAVED=$WORK/cf-saved
+# cf_plant PATH: PATH moved aside (if it is there) before the experiment
+# writes it; cf_restore puts every one back.
+cf_plant() {
+  mkdir -p "$CF_SAVED" "$(dirname "$1")"
+  if [ -e "$1" ]; then mv "$1" "$CF_SAVED/$(printf '%s' "$1" | tr / _)"; fi
+  echo "$1" >> "$CF_SAVED/list"
+}
+cf_restore() {
+  local p
+  [ -f "$CF_SAVED/list" ] || return 0
+  while read -r p; do
+    rm -rf "$p"
+    if [ -e "$CF_SAVED/$(printf '%s' "$p" | tr / _)" ]; then mv "$CF_SAVED/$(printf '%s' "$p" | tr / _)" "$p"; fi
+  done < "$CF_SAVED/list"
+  rm -f "$CF_SAVED/list"
+}
 s_CF() {
-  sec "CF (C113): Podman's API reads the set-up's containers.conf alone"
-  local pid info probe
-  show sh -c "stat -c '%n %U:%G %a' $CONF; cat $CONF; cat /var/lib/$RT/.config/systemd/user/podman.service.d/openseat.conf"
-  res CF1 INFO "the file and the drop-in: $(one 400)"
-  show usys show --property=Environment --property=EnvironmentFiles podman.service
-  res CF2 INFO "podman.service: $(one 300)"
-  asrt mkdir -p "/var/lib/$RT/.config/containers"
-  asrt sh -c 'cat > "$HOME/.config/containers/containers.conf"' <<'EOF'
+  sec "CF (C113, C115(4)): Podman's API reads the set-up's file alone, with no hook, mount or proxy of the host"
+  local pid info probe u home
+  u=$(ruid); home=/var/lib/$RT
+  show sh -c "stat -c '%n %U:%G %a' $CONF /etc/openseat/podman-mounts.conf; cat $CONF; cat $home/.config/systemd/user/podman.service.d/openseat.conf"
+  res CF1 INFO "the files and the drop-in: $(one 600)"
+  show usys show --property=Environment --property=EnvironmentFiles --property=ExecStart podman.service
+  res CF2 INFO "podman.service as systemd shows it: $(one 600)"
+  # The sources, planted.
+  asrt mkdir -p "$home/.config/containers"
+  asrt sh -c 'cat > "$HOME/.config/containers/containers.conf"' <<'CEOF'
 [containers]
 default_ulimits = ["nofile=1234:1234"]
 annotations = ["s0b.user-file=read"]
 env = ["S0B_USER_FILE=read"]
-EOF
-  probe='{{.HostConfig.Ulimits}} {{.Config.Annotations}} {{.Config.Env}}'
-  # The control: the podman command reads the user's file.
+CEOF
+  asrt sh -c 'echo "/var/lib/os-s0b-umnt:/run/s0b-umnt" > "$HOME/.config/containers/mounts.conf"'
+  cf_plant /etc/containers/containers.conf
+  printf '[containers]\nannotations = ["s0b.system-file=read"]\n' > /etc/containers/containers.conf
+  cf_plant "$CONF.d"
+  mkdir -p "$CONF.d"; printf '[containers]\nannotations = ["s0b.conf-d=read"]\n' > "$CONF.d/s0b.conf"
+  cf_plant /etc/containers/mounts.conf
+  mkdir -p /var/lib/os-s0b-mnt /var/lib/os-s0b-umnt; echo planted > /var/lib/os-s0b-mnt/secret; echo planted > /var/lib/os-s0b-umnt/secret
+  chmod -R a+rX /var/lib/os-s0b-mnt /var/lib/os-s0b-umnt
+  echo "/var/lib/os-s0b-mnt:/run/s0b-mnt" > /etc/containers/mounts.conf
+  local hook
+  for hook in /usr/share/containers/oci/hooks.d/s0b.json /etc/containers/oci/hooks.d/s0b.json; do
+    cf_plant "$hook"
+    printf '{"version":"1.0.0","hook":{"path":"/usr/bin/touch","args":["touch","/tmp/os-s0b-hook-ran"]},"when":{"always":true},"stages":["prestart"]}\n' > "$hook"
+  done
+  cf_plant "$home/.config/systemd/user/podman.service.d/zz-s0b-proxy.conf"
+  printf '[Service]\nEnvironment=http_proxy=http://s0b-proxy.invalid:3128\n' > "$home/.config/systemd/user/podman.service.d/zz-s0b-proxy.conf"
+  chown "$RT:$RT" "$home/.config/systemd/user/podman.service.d/zz-s0b-proxy.conf"
+  probe='ulimits={{.HostConfig.Ulimits}} annotations={{.Config.Annotations}} env={{.Config.Env}}'
+  # The control: the podman command reads every source.
   pm rm -f s0b-cf-cli s0b-cf-api >/dev/null 2>&1
-  show pm create --name s0b-cf-cli --network=none "$ALPINE_TAG" true
+  rm -f /tmp/os-s0b-hook-ran
+  show pm run -d --name s0b-cf-cli --network=none "$ALPINE_TAG" sleep 60
+  sleep 1
   show pm inspect -f "$probe" s0b-cf-cli
-  local cli; cli=$(one 600)
-  if echo "$cli" | grep -q 1234 && echo "$cli" | grep -q s0b.user-file && echo "$cli" | grep -q S0B_USER_FILE; then
-    res CF3 PASS "the control: the podman command takes the user's file: $cli"
-  else
-    res CF3 FAIL "the control: the podman command did not take the user's file, so CF4 shows nothing: $cli"
-  fi
+  local cli; cli=$(one 900)
+  show pm exec s0b-cf-cli sh -c 'cat /run/s0b-mnt/secret /run/s0b-umnt/secret 2>&1'
+  local climnt; climnt=$(one 200)
+  local clihook=no; [ -e /tmp/os-s0b-hook-ran ] && clihook=yes
+  res CF3 INFO "the control, the podman command: $cli; mounts: $climnt; the hook ran: $clihook"
   # The API, started afresh so that it reads its configuration now.
-  usys stop podman.service >/dev/null 2>&1
+  rm -f /tmp/os-s0b-hook-ran
+  usys daemon-reload; usys stop podman.service >/dev/null 2>&1
   show ashub curl -sS --unix-socket "$SOCKDIR/podman.sock" -H 'Content-Type: application/json' \
-    -d "{\"name\":\"s0b-cf-api\",\"image\":\"$ALPINE_TAG\",\"command\":[\"true\"],\"netns\":{\"nsmode\":\"none\"}}" \
+    -d "{\"name\":\"s0b-cf-api\",\"image\":\"$ALPINE_TAG\",\"command\":[\"sleep\",\"60\"],\"netns\":{\"nsmode\":\"none\"}}" \
     "http://d/$API/libpod/containers/create"
+  res CF4a INFO "create: $(one 300)"
+  show ashub curl -sS -o /dev/null -w '%{http_code}\n' --unix-socket "$SOCKDIR/podman.sock" -X POST "http://d/$API/libpod/containers/s0b-cf-api/start"
+  sleep 1
   show pm inspect -f "$probe" s0b-cf-api
-  local api; api=$(one 600)
-  if pm inspect s0b-cf-api >/dev/null 2>&1 && ! echo "$api" | grep -q -e 1234 -e s0b.user-file -e S0B_USER_FILE; then
-    res CF4 PASS "a container made through the API has nothing of the user's file: $api"
+  local api; api=$(one 900)
+  show pm exec s0b-cf-api sh -c 'cat /run/s0b-mnt/secret /run/s0b-umnt/secret 2>&1; env | grep -i proxy || echo no-proxy'
+  local apiin; apiin=$(one 300)
+  local apihook=no; [ -e /tmp/os-s0b-hook-ran ] && apihook=yes
+  if pm inspect s0b-cf-api >/dev/null 2>&1 &&
+    ! echo "$api" | grep -q -e 1234 -e s0b.user-file -e S0B_USER_FILE -e s0b.system-file -e s0b.conf-d &&
+    ! echo "$api" | grep -qi proxy &&
+    ! echo "$apiin" | grep -q planted && echo "$apiin" | grep -q no-proxy && [ "$apihook" = no ]; then
+    res CF4 PASS "a container made through the API has nothing of the user's or the system's containers.conf, of $CONF.d, of either mounts.conf, of a hook or of the service's proxy: $api; inside: $apiin"
   else
-    res CF4 FAIL "through the API: $api"
+    res CF4 FAIL "through the API: $api; inside: $apiin; the hook ran: $apihook"
+  fi
+  if echo "$api" | grep -q 'io.openseat.containers-conf:1'; then
+    res CF7 PASS "the set-up's annotation is on the container (4.3-F reads it back)"
+  else
+    res CF7 FAIL "the set-up's annotation is missing: $api"
   fi
   pid=$(usys show --property=MainPID --value podman.service 2>/dev/null)
   if [ -n "$pid" ] && [ "$pid" != 0 ]; then
-    res CF5 INFO "the API's process: $(tr '\0' '\n' < "/proc/$pid/environ" | grep '^CONTAINERS_CONF' | tr '\n' ' ')"
+    res CF5 INFO "the API's process: $(tr '\0' '\n' < "/proc/$pid/environ" | grep -e '^CONTAINERS_' -e proxy | tr '\n' ' '); command: $(tr '\0' ' ' < "/proc/$pid/cmdline")"
   else
     res CF5 INFO "the API's process had already exited"
   fi
@@ -392,9 +449,62 @@ EOF
   else
     res CF6 INFO "info does not name $CONF; the paths of files it names: $(jq -c '[paths(type == "string" and test("\\.conf$"))]' "$WORK/info.json" 2>&1 | cut -c1-300)"
   fi
+  # The printed set-up's check refuses the proxy drop-in (M6).
+  printed setup --print > "$WORK/setup-cf.sh"
+  T=600 H=30 show bash "$WORK/setup-cf.sh"
+  local rc=$?
+  if [ "$rc" != 0 ] && out | grep -q 'sets http_proxy'; then
+    res CF8 PASS "the printed set-up refuses a drop-in that adds a variable to podman.service: $(out | tail -n 1)"
+  else
+    res CF8 FAIL "the printed set-up with the proxy drop-in: exit $rc: $(out | tail -n 2 | tr '\n' ' ')"
+  fi
   pm rm -f s0b-cf-cli s0b-cf-api >/dev/null 2>&1
-  asrt rm -f "/var/lib/$RT/.config/containers/containers.conf"
+  cf_restore
+  asrt rm -f "$home/.config/containers/containers.conf" "$home/.config/containers/mounts.conf"
+  rm -rf /var/lib/os-s0b-mnt /var/lib/os-s0b-umnt /tmp/os-s0b-hook-ran
+  usys daemon-reload; usys stop podman.service >/dev/null 2>&1
+  # Put back as the set-up leaves it.
+  T=600 H=10 show bash "$WORK/setup-cf.sh"
+  res CF9 INFO "the printed set-up run again after the experiment: exit $?"
+}
 
+########################################################################
+# C115(2): the runtime root is a tmpfs of its own. A container fills its
+# runtime directory; the write stops at a limit, and the host's /run keeps
+# its free space. With user quotas, another user can still write.
+s_RQ() {
+  sec "RQ (C115(2)): the runtime root is a bounded tmpfs of its own"
+  local s1 s2 before after quota
+  s1=$(hid 10001); s2=$(hid 10002)
+  show sh -c "findmnt -o TARGET,FSTYPE,OPTIONS $R; grep ' $R ' /proc/self/mountinfo; systemctl is-enabled 'run-openseat\\x2dctr.mount'; uname -r"
+  res RQ1 INFO "the mount: $(one 400)"
+  quota=no; grep " $R " /proc/self/mountinfo | grep -q usrquota && quota=yes
+  install -d -m 0700 -o "$s1" -g "$s1" "$R/i/rq1"
+  install -d -m 0700 -o "$s2" -g "$s2" "$R/i/rq2"
+  before=$(df --output=avail -B1 /run | tail -n 1)
+  T=300 show pm run --rm --network=none --user 10001:10001 -v "$R/i/rq1:/r" "$ALPINE_TAG" sh -c '
+    dd if=/dev/zero of=/r/fill bs=1M 2>&1 | tail -n 1; ls -l /r/fill; i=0
+    while [ $i -lt 200000 ] && : > /r/n$i 2>/dev/null; do i=$((i + 1)); done; echo "files: $i"'
+  local fill; fill=$(one 400)
+  after=$(df --output=avail -B1 /run | tail -n 1)
+  show sh -c "df -B1 $R /run; du -sh $R/i/rq1"
+  res RQ2 INFO "the fill: $fill; df: $(one 300)"
+  if echo "$fill" | grep -q -i -e 'No space left' -e 'quota exceeded' && [ "$((before - after))" -lt $((16 * 1024 * 1024)) ]; then
+    res RQ3 PASS "the fill stopped at a limit ($(echo "$fill" | grep -o -i -e 'No space left on device' -e 'Disk quota exceeded' | head -1)); the host's /run kept its free space ($before -> $after bytes)"
+  else
+    res RQ3 FAIL "the fill: $fill; the host's /run: $before -> $after bytes"
+  fi
+  T=120 show pm run --rm --network=none --user 10002:10002 -v "$R/i/rq2:/r" "$ALPINE_TAG" sh -c 'dd if=/dev/zero of=/r/f bs=1M count=1 2>&1 | tail -n 1 && : > /r/g && echo second-wrote'
+  if [ "$quota" = yes ]; then
+    if out | grep -q second-wrote; then
+      res RQ4 PASS "with user quotas, a second user still writes after the first is at its limit"
+    else
+      res RQ4 FAIL "with user quotas, a second user could not write: $(one 300)"
+    fi
+  else
+    res RQ4 INFO "this kernel's tmpfs has no user quotas (only the total bound): the second user: $(one 200)"
+  fi
+  rm -rf "$R/i/rq1" "$R/i/rq2"
 }
 
 ########################################################################
@@ -405,7 +515,7 @@ snapshot() {
   for p in /etc/openseat /var/lib/openseat /run/openseat /run/openseat-helper /run/openseat-pam /run/openseat-netns /run/userdb /var/lib /run; do
     [ -e "$p" ] || { echo "$p absent"; continue; }
     find "$p" -maxdepth "$([ "$p" = /var/lib ] || [ "$p" = /run ] && echo 0 || echo 6)" -printf '%p %u:%g %m %y\n'
-  done | grep -v -e '^/etc/openseat/podman-setup ' -e '^/etc/openseat/podman-containers.conf ' | sort
+  done | grep -v -e '^/etc/openseat/podman-setup ' -e '^/etc/openseat/podman-containers.conf ' -e '^/etc/openseat/podman-mounts.conf ' | sort
   getfacl -R -p -s /var/lib/openseat /run/openseat 2>/dev/null
 }
 
@@ -936,7 +1046,9 @@ EOF
   # Without the rules: the set-up's drop-in moved away, the manager
   # restarted.
   local rules=/etc/systemd/system/user@$u.service.d/openseat-network.conf
+  local srules=/etc/systemd/system/user-$u.slice.d/openseat-network.conf
   mv "$rules" "$WORK/network-rules.saved"
+  mv "$srules" "$WORK/slice-rules.saved"
   systemctl daemon-reload; systemctl restart "user@$u.service"; rt_up
   probe_round a
   # The address rules as the Hub prints them for the host's addresses of
@@ -946,8 +1058,8 @@ EOF
   show bash "$WORK/rules.sh"
   res N6-printed INFO "the printed --network-rules: $(one 200)"
   show cat "$rules"
-  show systemctl show "user@$u.service" -p IPAddressDeny -p IPAddressAllow
-  res N6-rules INFO "$(one 400)"
+  show sh -c "systemctl show user@$u.service -p IPAddressDeny -p IPAddressAllow; systemctl show user-$u.slice -p IPAddressDeny -p IPAddressAllow"
+  res N6-rules INFO "$(one 600)"
   probe_round b-reload-only
   systemctl restart "user@$u.service"; rt_up
   probe_round c-restarted
@@ -955,6 +1067,35 @@ EOF
   res N6-pull INFO "a pull under the rules: $(one 120)"
   show pm run --rm --network=none -v "$WORK:$WORK:ro" "$PYTHON_TAG" python3 "$WORK/probe.py" $TARGETS
   res N6-deny INFO "network=none: $(out | awk '{print $1"="$2}' | tr '\n' ' ')"
+  # C115(5): processes of the runtime user outside its manager. A session
+  # (su opens one through pam_systemd) lies in its slice, which has the
+  # rules; cron and at refuse the user. A system unit that root starts
+  # as that user lies in system.slice and is not covered: only root can
+  # start one, and root is not who the rules guard against.
+  local cg
+  T=60 show su -s /bin/sh "$RT" -c "cat /proc/self/cgroup; python3 $WORK/probe.py sec4=10.250.7.1:18180 lan=$lan:18180 imds=169.254.169.254:80 meta6=[fd00:ec2::254]:80"
+  cg=$(out | grep '^0::' | head -n 1)
+  if echo "$cg" | grep -q "user-$u.slice" && ! out | grep -q -e 'sec4 REACHED' -e 'lan REACHED' -e 'imds REACHED'; then
+    res N6-session PASS "a session of $RT ($cg) reaches no denied address: $(out | grep -E 'REACHED|REFUSED|SKIPPED|TIMEOUT|ERROR' | awk '{print $1"="$2}' | tr '\n' ' ')"
+  elif echo "$cg" | grep -q "user-$u.slice"; then
+    res N6-session FAIL "a session of $RT ($cg): $(one 400)"
+  else
+    res N6-session INFO "su opened no session of its own here ($cg): $(one 300)"
+  fi
+  T=60 show systemd-run --quiet --wait --pipe --collect --uid="$RT" sh -c "cat /proc/self/cgroup; python3 $WORK/probe.py sec4=10.250.7.1:18180 imds=169.254.169.254:80"
+  res N6-sysunit INFO "a system unit root starts as $RT (not covered; out of scope): $(one 300)"
+  if command -v crontab >/dev/null; then
+    T=30 show sudo -u "$RT" crontab -l
+    if out | grep -qi 'not allowed'; then res N6-cron PASS "crontab refuses $RT: $(one 120)"; else res N6-cron FAIL "crontab -l as $RT: $(one 200)"; fi
+  else
+    res N6-cron INFO "no crontab on this host"
+  fi
+  if command -v atq >/dev/null; then
+    T=30 show sudo -u "$RT" atq
+    if out | grep -qi 'permission'; then res N6-at PASS "at refuses $RT: $(one 120)"; else res N6-at FAIL "atq as $RT: $(one 200)"; fi
+  else
+    res N6-at INFO "no at on this host"
+  fi
   show sh -c "tail -20 $WORK/listen.log"
   # The printed rules stay, as the set-up leaves them.
   kill $lp 2>/dev/null
@@ -1021,7 +1162,13 @@ s_ZU() {
   local left
   left=$(ls -d "$P" "$R" "$SOCKDIR" /etc/tmpfiles.d/openseat-podman.conf /etc/openseat/podman-setup \
     "/etc/systemd/system/user@$(ruid).service.d" "/var/lib/$RT/.config/systemd/user/podman.socket.d" \
-    "/var/lib/$RT/.config/systemd/user/podman.service.d" /etc/openseat/podman-containers.conf 2>/dev/null | tr '\n' ' ')
+    "/var/lib/$RT/.config/systemd/user/podman.service.d" /etc/openseat/podman-containers.conf \
+    /etc/openseat/podman-mounts.conf "/etc/systemd/system/user-$(ruid).slice.d" \
+    "/etc/systemd/system/run-openseat\x2dctr.mount" "/var/lib/$RT/.config/systemd/user/sockets.target.wants/podman.socket" \
+    2>/dev/null | tr '\n' ' ')
+  mountpoint -q "$R" && left="$left $R (still mounted)"
+  grep -qx "$RT" /etc/cron.deny 2>/dev/null && left="$left $RT in /etc/cron.deny"
+  grep -qx "$RT" /etc/at.deny 2>/dev/null && left="$left $RT in /etc/at.deny"
   if [ -z "$left" ] && [ "$(loginctl show-user "$RT" -p Linger --value 2>/dev/null || echo no)" != yes ]; then
     res ZU3 PASS "nothing the set-up made is left; lingering is off; the user is left: $(id "$RT" 2>&1)"
   else
@@ -1044,7 +1191,7 @@ cleanup() {
 LOGF=/tmp/os-s0b-results.log
 exec > >(tee "$LOGF") 2>&1
 sections=("$@")
-[ ${#sections[@]} -gt 0 ] || sections=(V U Z A CF F8 S8 IMG B1 UNS OOM LOG LIV N6 R3 ZU)
+[ ${#sections[@]} -gt 0 ] || sections=(V U Z A CF RQ F8 S8 IMG B1 UNS OOM LOG LIV N6 R3 ZU)
 for s in "${sections[@]}"; do
   "s_$s"
 done

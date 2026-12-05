@@ -2,9 +2,15 @@
 # Makes packaging/seccomp.json, the system-call filter of every container
 # of the `podman` kind (stage 4, C101), from Podman 4.9's own filter.
 #
-#   scripts/seccomp.sh                     write packaging/seccomp.json
+#   scripts/seccomp.sh                     write packaging/seccomp.json, and
+#                                          its SHA-256 into
+#                                          scripts/verify-release.sh
 #   scripts/seccomp.sh --check             fail if packaging/seccomp.json
-#                                          is not what this script makes
+#                                          is not what this script makes,
+#                                          names an architecture but x86_64
+#                                          and aarch64, or has another
+#                                          SHA-256 than verify-release.sh
+#                                          pins
 #   scripts/seccomp.sh --source FILE --out FILE
 #                                          make the filter from another copy
 #                                          of Podman's filter (the research
@@ -21,6 +27,16 @@
 # (0x10000000), so no user namespace can be made; `clone3` answers ENOSYS,
 # so that the C library falls back to `clone`. Everything else is Podman's.
 #
+# Only x86_64 and aarch64 (with their 32-bit forms) are kept in the
+# file's architectures (C68). On those, the flags are clone's first
+# argument; on s390x they are its second, and the rule above would test
+# the wrong one. A host of another architecture is not supported.
+#
+# The chain to a release: the source is pinned below by SHA-256; this
+# script's output is packaging/seccomp.json; its SHA-256 is pinned in
+# scripts/verify-release.sh (SECCOMP_SHA256), which build-release.sh and
+# verify-release.sh compare the packaged file with. CI runs --check.
+#
 # Needs curl, sha256sum, dpkg-deb (or ar and tar), and jq 1.7 (Ubuntu
 # 24.04's): another jq may lay the file out differently.
 set -euo pipefail
@@ -34,6 +50,14 @@ PROFILE=./usr/share/containers/seccomp.json
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 target="$root/packaging/seccomp.json"
+verify="$root/scripts/verify-release.sh"
+# The architectures the filter keeps (C68).
+ARCHES='["SCMP_ARCH_X86_64","SCMP_ARCH_AARCH64"]'
+
+# The SHA-256 that verify-release.sh pins.
+pinned_sha() {
+    sed -n 's/^SECCOMP_SHA256="\([0-9a-f]*\)"$/\1/p' "$verify"
+}
 
 die() {
     echo "seccomp: $*" >&2
@@ -42,7 +66,8 @@ die() {
 
 # make SOURCE: the Hub's filter on standard output.
 make_filter() {
-    jq '.syscalls |= map(.names |= map(select(. != "unshare" and . != "clone" and . != "clone3")))
+    jq --argjson arches "$ARCHES" '.archMap |= map(select(.architecture as $a | $arches | index($a)))
+      | .syscalls |= map(.names |= map(select(. != "unshare" and . != "clone" and . != "clone3")))
       | .syscalls |= map(select((.names | length) > 0))
       | .syscalls += [
           {"names": ["unshare"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1},
@@ -82,7 +107,7 @@ while [ $# -gt 0 ]; do
     --print-source) mode=print-source ;;
     --source) source=$2; shift ;;
     --out) out=$2; shift ;;
-    -h | --help) sed -n '2,25p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,38p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
     esac
     shift
@@ -105,7 +130,10 @@ print-source)
 write)
     make_filter "$profile" >"$work/seccomp.json"
     install -m 0644 "$work/seccomp.json" "$target"
-    echo "wrote $target from $PACKAGE"
+    sha=$(sha256sum "$target" | cut -d' ' -f1)
+    sed -i "s/^SECCOMP_SHA256=\"[0-9a-f]*\"$/SECCOMP_SHA256=\"$sha\"/" "$verify"
+    [ "$(pinned_sha)" = "$sha" ] || die "could not pin $sha in $verify"
+    echo "wrote $target from $PACKAGE, and pinned its SHA-256 $sha in $verify"
     ;;
 check)
     make_filter "$profile" >"$work/seccomp.json"
@@ -113,6 +141,12 @@ check)
         diff -u "$target" "$work/seccomp.json" | head -n 40 >&2 || true
         die "packaging/seccomp.json is not what scripts/seccomp.sh makes; run scripts/seccomp.sh and commit the result"
     fi
+    others=$(jq -c --argjson arches "$ARCHES" '[.archMap[].architecture | select(. as $a | $arches | index($a) | not)]' "$target")
+    [ "$others" = "[]" ] ||
+        die "packaging/seccomp.json names architectures the filter does not support: $others"
+    sha=$(sha256sum "$target" | cut -d' ' -f1)
+    [ "$(pinned_sha)" = "$sha" ] ||
+        die "scripts/verify-release.sh pins SECCOMP_SHA256=$(pinned_sha), and packaging/seccomp.json has $sha; run scripts/seccomp.sh and commit the result"
     echo "packaging/seccomp.json is what scripts/seccomp.sh makes from $PACKAGE"
     ;;
 esac
