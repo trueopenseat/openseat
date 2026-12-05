@@ -29,6 +29,7 @@ toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+openseat-exec = { workspace = true, features = ["test-kind"] }
 # For a trigger that stands for another writer of the database.
 sqlx.workspace = true
 tempfile.workspace = true

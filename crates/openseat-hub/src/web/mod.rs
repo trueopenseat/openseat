@@ -164,12 +164,13 @@ pub fn page_with_targets(
         Note::Info(text) => format!("<p class=\"note info\">{}</p>", escape(text)),
     };
     // The standing warning of a testing-only backend is on every page.
-    let warning = match app.backend.capabilities().warning {
-        Some(_) => format!(
+    let warning = if app.all_capabilities().iter().any(|caps| caps.testing_only) {
+        format!(
             "<p class=\"warn\">{}</p>",
             escape(openseat_exec::process::TESTING_ONLY_WARNING)
-        ),
-        None => String::new(),
+        )
+    } else {
+        String::new()
     };
     let html = fill(
         TEMPLATE,

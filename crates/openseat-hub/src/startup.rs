@@ -4,26 +4,25 @@
 
 use crate::listener::{self, Server};
 use crate::state::{
-    App, BackendConnector, BackendHandle, ServableDomains, StoreResolver, established_text, now_ms,
-    warnings,
+    App, BackendConnector, ServableDomains, StoreResolver, established_text, now_ms, warnings,
 };
 use crate::{api, config, shutdown};
 use openseat_auth::Auth;
-use openseat_deploy::{Deployer, Parts};
+use openseat_deploy::{Deployer, Parts, StoreRecords};
 use openseat_dispatch::{Clock, DispatchOptions, Dispatcher, SystemClock, WantedSpec};
-use openseat_exec::DynBackend;
+use openseat_exec::env::BuildSlots;
+use openseat_exec::kinds;
 use openseat_exec::logs::instance_log;
-use openseat_exec::process::ProcessBackend;
-use openseat_exec::systemd::SystemdBackend;
-use openseat_exec::systemd::helper_client::HelperClient;
+use openseat_exec::set::{Backends, KindBackend, Named};
+use openseat_exec::{Capabilities, Capacity};
 use openseat_proxy::{ProxyConfig, ProxyService};
 use openseat_secrets::Keys;
-use openseat_store::repo::SpaceRepo;
+use openseat_store::repo::{BackendRepo, SpaceRepo};
 use openseat_store::sqlite::{EventWriter, SqliteStore};
 use openseat_telemetry::{LineAttributes, LogTail, LogTailConfig, Metrics, StartAt};
-use openseat_types::config::{BackendKind, HubConfig, Protection};
+use openseat_types::config::{BackendConfig, HubConfig, Protection};
 use openseat_types::event::EventSink;
-use openseat_types::helper_protocol::{HELPER_SOCKET, ProbeCheck};
+use openseat_types::helper_protocol::HELPER_SOCKET;
 use openseat_types::id::{InstanceId, SpaceId};
 use openseat_types::paths::{LAYOUT_VERSION, Layout};
 use openseat_types::ports::Signer;
@@ -348,18 +347,6 @@ pub fn refuse_testing_backend(
     Ok(())
 }
 
-/// Has the systemd backend test, through the helper's probe units, which
-/// protections this host really provides. Until that has succeeded the
-/// backend declares every protection missing. Returns the single attempts,
-/// or why the host could not be probed. A `process` backend has nothing
-/// to establish.
-pub async fn establish(handle: &BackendHandle) -> Option<Result<Vec<ProbeCheck>, String>> {
-    match handle {
-        BackendHandle::Systemd(backend) => Some(backend.establish().await.map_err(|e| e.message)),
-        BackendHandle::Process(_) => None,
-    }
-}
-
 /// When the probe is tried again after it did not decide what the Hub
 /// needs to know.
 #[derive(Clone, Copy, Debug)]
@@ -390,21 +377,32 @@ enum ProbeAgain {
     Undecided(Vec<String>),
 }
 
-/// Whether a probe's result calls for another probe. It does not when
-/// every required protection is decided: established, or seen missing
-/// because a forbidden action succeeded or could not be judged. Another
-/// probe would only say the same.
+/// Whether what a backend established calls for another try. It does not
+/// when every required protection is decided: established, or seen
+/// missing. Another try would only say the same. A backend that could not
+/// establish anything (its helper does not answer) is tried again, and so
+/// is one that left a required protection pending: nothing speaks against
+/// it, and a later try may establish it.
 fn probe_again(
-    result: &Result<Vec<ProbeCheck>, String>,
+    result: &Result<Capabilities, String>,
     required: &[Protection],
 ) -> Option<ProbeAgain> {
     match result {
         Err(why) => Some(ProbeAgain::Unreachable(why.clone())),
-        Ok(checks) => {
-            let undecided: Vec<String> = openseat_exec::systemd::undecided(checks)
-                .into_iter()
-                .map(|p| p.as_str().to_owned())
-                .filter(|name| required.iter().any(|r| r.as_str() == name))
+        Ok(caps) => {
+            let undecided: Vec<String> = required
+                .iter()
+                .filter(|protection| {
+                    let Some(protection) = crate::state::exec_protections(&[**protection]).pop()
+                    else {
+                        return false;
+                    };
+                    caps.report(protection).is_some_and(|report| {
+                        matches!(report.instances, openseat_exec::Established::Pending { .. })
+                            || matches!(report.builds, openseat_exec::Established::Pending { .. })
+                    })
+                })
+                .map(|protection| protection.as_str().to_owned())
                 .collect();
             (!undecided.is_empty()).then_some(ProbeAgain::Undecided(undecided))
         }
@@ -420,7 +418,7 @@ async fn probe_until_decided<F, Fut>(
     mut again: ProbeAgain,
 ) where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<Vec<ProbeCheck>, String>>,
+    Fut: Future<Output = Result<Capabilities, String>>,
 {
     let mut undecided_wait = delays.undecided;
     loop {
@@ -457,77 +455,120 @@ async fn probe_until_decided<F, Fut>(
     }
 }
 
-/// Probes the host as the Hub starts. A helper that is not running yet
-/// does not keep the Hub from serving its API: deployments are refused
-/// meanwhile, and the probe is tried again until it has run.
+/// Has every backend establish its protections as the Hub starts. A
+/// backend that cannot establish them yet (its helper is not running)
+/// does not keep the Hub from serving its API: deployments to it are
+/// refused meanwhile, and it is tried again until it has.
 ///
 /// The same holds for a probe that did not get to every attempt, as
 /// happens on a busy machine. An attempt that was not made is not a
 /// protection, so deployments that require it are refused; but it is no
 /// sign of a missing protection either, so the Hub does not stay that way
-/// until it is restarted: the probe is tried again.
-async fn establish_at_start(handle: &BackendHandle, required: Vec<Protection>) {
-    let BackendHandle::Systemd(backend) = handle else {
-        return;
-    };
-    let result = backend.establish().await.map_err(|e| e.message);
-    let Some(again) = probe_again(&result, &required) else {
-        return;
-    };
-    match &again {
-        ProbeAgain::Unreachable(why) => tracing::error!(
-            "the host's protections could not be established: {why}. Every deployment is \
-             refused until they are; trying again every {} seconds.",
-            PROBE_DELAYS.unreachable.as_secs()
-        ),
-        ProbeAgain::Undecided(names) => tracing::error!(
-            "the probe did not get to every attempt, so these required protections are \
-             undecided: {}. Nothing was seen to be allowed. Deployments are refused until a \
-             probe has decided them; trying again in {} seconds, then less often.",
-            names.join(", "),
-            PROBE_DELAYS.undecided.as_secs()
-        ),
+/// until it is restarted: the backend is tried again.
+async fn establish_at_start(backends: &Backends) {
+    for (name, result) in backends.establish_all().await {
+        let Some(named) = backends.get(&name) else {
+            continue;
+        };
+        let required = crate::state::config_protections(&named.required);
+        let result = result.map_err(|e| e.message);
+        let Some(again) = probe_again(&result, &required) else {
+            continue;
+        };
+        match &again {
+            ProbeAgain::Unreachable(why) => tracing::error!(
+                backend = %name,
+                "the host's protections could not be established: {why}. Every deployment is \
+                 refused until they are; trying again every {} seconds.",
+                PROBE_DELAYS.unreachable.as_secs()
+            ),
+            ProbeAgain::Undecided(names) => tracing::error!(
+                backend = %name,
+                "the probe did not get to every attempt, so these required protections are \
+                 undecided: {}. Nothing was seen to be allowed. Deployments are refused until a \
+                 probe has decided them; trying again in {} seconds, then less often.",
+                names.join(", "),
+                PROBE_DELAYS.undecided.as_secs()
+            ),
+        }
+        let backend = Arc::clone(&named.backend);
+        tokio::spawn(probe_until_decided(
+            move || {
+                let backend = Arc::clone(&backend);
+                async move { backend.establish().await.map_err(|e| e.message) }
+            },
+            required,
+            PROBE_DELAYS,
+            again,
+        ));
     }
-    let backend = Arc::clone(backend);
-    tokio::spawn(probe_until_decided(
-        move || {
-            let backend = Arc::clone(&backend);
-            async move { backend.establish().await.map_err(|e| e.message) }
-        },
-        required,
-        PROBE_DELAYS,
-        again,
-    ));
 }
 
-/// The backend the configuration names. Refuses the `test` kind of test
-/// builds: a test gives its backend itself.
-pub fn backend(config: &HubConfig, layout: &Layout) -> Result<BackendHandle, String> {
+/// A configured backend with what was made for it.
+pub(crate) type Made = (BackendConfig, Arc<dyn KindBackend>);
+
+/// Every backend of the configuration, made by the kinds' factory, or
+/// given by a test for an entry of the `test` kind. The declarations of
+/// each are checked, a given one's too.
+pub(crate) fn make_backends(
+    config: &HubConfig,
+    layout: &Layout,
+    given: Vec<(String, Arc<dyn KindBackend>)>,
+) -> Result<Vec<Made>, String> {
     let builds = config::build_settings(config);
-    Ok(match config.default_backend().kind {
-        BackendKind::Process => BackendHandle::Process(
-            ProcessBackend::new(layout.clone(), builds).with_output_limits(
-                openseat_exec::runs::OutputLimits {
-                    size: config.limits.output_size.as_bytes(),
-                    files: u64::from(config.limits.output_files),
-                },
-            ),
-        ),
-        BackendKind::Systemd => BackendHandle::Systemd(Arc::new(SystemdBackend::new(
-            layout.clone(),
-            HelperClient::new(HELPER_SOCKET),
-            builds,
-        ))),
-        // Only a test build has another kind: `test`, whose backend the
-        // test gives.
-        #[allow(unreachable_patterns)]
-        _ => {
-            return Err(format!(
-                "backend `{}`: a `test` backend is given by the test, and is not built from the configuration",
-                config.default_backend().name
-            ));
+    // One limit of concurrent builds for the whole Hub.
+    let slots = BuildSlots::new(builds.max_concurrent);
+    let mut given: HashMap<String, Arc<dyn KindBackend>> = given.into_iter().collect();
+    let mut made = Vec::new();
+    for entry in kinds::entries(config) {
+        let backend = match given.remove(&entry.name) {
+            Some(backend) if kinds::given_by_test(entry) => backend,
+            Some(_) => {
+                return Err(format!(
+                    "the backend `{}` is built from its entry; a test gives only a backend of \
+                     kind `test`",
+                    entry.name
+                ));
+            }
+            None => kinds::make(config, entry, layout, builds.clone(), &slots)?,
+        };
+        kinds::check_declarations(&backend.capabilities())
+            .map_err(|why| format!("the backend `{}`: {why}", entry.name))?;
+        made.push((entry.clone(), backend));
+    }
+    let mut left: Vec<String> = given.into_keys().collect();
+    left.sort();
+    if let Some(name) = left.first() {
+        return Err(format!(
+            "a backend `{name}` was given, and no entry of `[[backends]]` has that name"
+        ));
+    }
+    Ok(made)
+}
+
+/// The budgets of the backends that count their own capacity (C26): each
+/// must give `max_instances`; `max_memory` is optional.
+fn own_budgets(
+    made: &[Made],
+) -> Result<std::collections::BTreeMap<String, (u32, Option<u64>)>, String> {
+    let mut budgets = std::collections::BTreeMap::new();
+    for (entry, backend) in made {
+        if backend.capabilities().capacity != Capacity::Own {
+            continue;
         }
-    })
+        let Some(instances) = entry.max_instances else {
+            return Err(format!(
+                "the backend `{}` counts its own capacity: give its entry `max_instances`, and \
+                 `max_memory` where its memory is limited",
+                entry.name
+            ));
+        };
+        budgets.insert(
+            entry.name.clone(),
+            (instances, entry.max_memory.map(|m| m.as_bytes())),
+        );
+    }
+    Ok(budgets)
 }
 
 /// Opens the database and the keys and wires every crate together. Must
@@ -581,6 +622,33 @@ pub async fn build_with_clocks(
     checker: crate::eval_child::Checker,
     clock: Arc<dyn Clock>,
 ) -> Result<Arc<App>, String> {
+    build_app(config, metrics, auth_clock, checker, clock, Vec::new()).await
+}
+
+/// As [`build_with_clocks`], with the backends a test gives for the
+/// entries of kind `test`, by name (C55). Every other entry is built from
+/// the configuration; production passes none.
+pub async fn build_with_backends(
+    config: HubConfig,
+    metrics: Option<Metrics>,
+    auth_clock: Arc<dyn openseat_auth::Clock>,
+    checker: crate::eval_child::Checker,
+    clock: Arc<dyn Clock>,
+    given: Vec<(String, Arc<dyn KindBackend>)>,
+) -> Result<Arc<App>, String> {
+    build_app(config, metrics, auth_clock, checker, clock, given).await
+}
+
+/// What every `build*` comes to: the refusals of a start come first, so
+/// that no way of building a Hub passes them by.
+async fn build_app(
+    config: HubConfig,
+    metrics: Option<Metrics>,
+    auth_clock: Arc<dyn openseat_auth::Clock>,
+    checker: crate::eval_child::Checker,
+    clock: Arc<dyn Clock>,
+    given: Vec<(String, Arc<dyn KindBackend>)>,
+) -> Result<Arc<App>, String> {
     refuse_testing_backend(&config, privileges(), present)?;
     if let Some(problem) = config::extension_problem(&config) {
         return Err(problem);
@@ -600,31 +668,65 @@ pub async fn build_with_clocks(
         config::registry(&config)
             .map_err(|e| format!("the content types cannot be loaded: {}", e.message))?,
     );
-    let backend_handle = backend(&config, &layout)?;
-    let required = config.required_protections(config.default_backend());
-    establish_at_start(&backend_handle, required).await;
-    // Every unit gets its Hub socket through this wrapper.
+    let made = make_backends(&config, &layout, given)?;
+    let budgets = own_budgets(&made)?;
+    // The store learns the configured backends; one it records with
+    // another kind refuses the start.
+    let configured: Vec<(String, String)> = made
+        .iter()
+        .map(|(entry, _)| (entry.name.clone(), entry.kind.as_str().to_owned()))
+        .collect();
+    let clashes = store
+        .sync_backends(&configured, now_ms())
+        .await
+        .map_err(|e| format!("the backends cannot be recorded: {e}"))?;
+    if let Some(clash) = clashes.first() {
+        return Err(format!(
+            "the backend `{}` is of kind `{}` in `[[backends]]`, and the database records it \
+             as `{}`. A backend keeps its kind: give the new one another name",
+            clash.name, clash.configured, clash.recorded
+        ));
+    }
+    // Every unit gets its Hub socket through the wrapper of the backend
+    // it runs on.
     let hub_sockets = Arc::new(crate::hub_socket::HubSockets::with_limits(
         crate::hub_socket::SocketLimits {
             total: usize::try_from(config.limits.hub_socket_connections).unwrap_or(usize::MAX),
             ..crate::hub_socket::SocketLimits::default()
         },
     ));
-    let socket_backend = Arc::new(crate::hub_socket::SocketBackend::new(
-        backend_handle.dynamic(),
-        Arc::clone(&hub_sockets),
-    ));
-    let backend: Arc<dyn DynBackend> = socket_backend.clone();
+    let mut named = Vec::new();
+    let mut socket_backends = Vec::new();
+    for (entry, backend) in made {
+        let wrapped = Arc::new(crate::hub_socket::SocketBackend::new(
+            backend,
+            Arc::clone(&hub_sockets),
+        ));
+        socket_backends.push((entry.name.clone(), Arc::clone(&wrapped)));
+        named.push(Named {
+            required: crate::state::exec_protections(&config.required_protections(&entry)),
+            name: entry.name,
+            backend: wrapped,
+        });
+    }
+    let backends = Arc::new(Backends::new(
+        named,
+        &config.default_backend().name,
+        Arc::new(StoreRecords::new(Arc::new(store.clone()))),
+    )?);
+    establish_at_start(&backends).await;
     let events = EventWriter::start(store.clone());
     let sink: Arc<dyn EventSink> = Arc::new(events.clone());
     let signer: Arc<dyn Signer> = Arc::new(keys.signer());
+    let mut options = DispatchOptions::from_config(&config.dispatch, &config.limits);
+    options.budgets = budgets;
     let dispatcher = Dispatcher::new(
-        Arc::clone(&backend),
+        Arc::clone(&backends),
         clock.clone(),
         Arc::clone(&sink),
         Arc::clone(&signer),
         metrics.clone(),
-        DispatchOptions::from_config(&config.dispatch, &config.limits),
+        options,
     );
     let auth = Auth::new(
         store.clone(),
@@ -656,8 +758,7 @@ pub async fn build_with_clocks(
     let deploy_config = config::deploy_config(&config);
     let deployer = Deployer::new(Parts {
         store: Arc::new(store.clone()),
-        backend: Arc::clone(&backend),
-        environments: backend_handle.environments(),
+        backends: Arc::clone(&backends),
         dispatcher: dispatcher.clone(),
         registry: Arc::clone(&registry),
         sealer: keys.sealer(),
@@ -736,11 +837,10 @@ pub async fn build_with_clocks(
         held_uploads: Arc::new(crate::api::uploads::Uploads::new("archives", upload_limits)),
         mail,
         hub_sockets,
-        socket_backend,
+        socket_backends,
         integrations,
         hub_origin: config::hub_origin(&config),
         certificates,
-        backend_config: config.default_backend().clone(),
         config,
         layout,
         store,
@@ -748,8 +848,7 @@ pub async fn build_with_clocks(
         auth,
         deployer,
         dispatcher,
-        backend,
-        backend_handle,
+        backends,
         registry,
         resolver,
         metrics,
@@ -779,7 +878,7 @@ pub async fn build_with_clocks(
 pub fn server(app: &Arc<App>) -> Arc<Server> {
     let proxy = ProxyService::new(
         Arc::new(app.dispatcher.clone()),
-        Arc::new(BackendConnector(Arc::clone(&app.backend))),
+        Arc::new(BackendConnector(Arc::clone(&app.backends))),
         app.auth.decider(),
         Arc::clone(&app.signer),
         app.resolver.clone(),
@@ -863,29 +962,34 @@ pub async fn recover(app: &App) -> Result<(), String> {
     for space in &specs.platform_changed {
         tracing::warn!(%space, "the space's environment was built for another platform; deploy it again");
     }
-    // A backend that cannot be reached now (the helper is not running)
-    // does not keep the Hub from serving its API: adoption is tried
-    // again until it succeeds, and deployments fail meanwhile.
-    if let Err(e) = adopt(app, specs.wanted.clone()).await {
-        tracing::error!(
-            "the running instances could not be adopted: {}. Spaces do not serve until the \
-             backend answers; trying again every {} seconds.",
-            e.message,
-            ADOPT_RETRY.as_secs()
-        );
+    // A backend that cannot be reached now (its helper is not running)
+    // does not keep the Hub from serving its API, nor the spaces of the
+    // other backends: its spaces are held, and its adoption is tried
+    // again until it lists. Deployments to it fail meanwhile.
+    let held = adopt(app, specs.wanted)
+        .await
+        .map_err(|e| format!("adopting the running instances failed: {}", e.message))?;
+    if !held.is_empty() {
         let dispatcher = app.dispatcher.clone();
-        let wanted = specs.wanted;
-        let sockets = Arc::clone(&app.socket_backend);
+        let sockets: Vec<_> = app
+            .socket_backends
+            .iter()
+            .filter(|(name, _)| held.contains(name))
+            .map(|(_, sockets)| Arc::clone(sockets))
+            .collect();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(ADOPT_RETRY).await;
-                match dispatcher.adopt(wanted.clone()).await {
-                    Ok(adopted) => {
-                        tracing::info!(spaces = adopted.spaces, "instances adopted");
-                        sweep_hub_sockets(&sockets).await;
-                        return;
+                let report = dispatcher.adopt_held().await;
+                for (name, why) in &report.held {
+                    tracing::warn!(backend = %name, "adoption failed again: {why}");
+                }
+                if dispatcher.held_backends().is_empty() {
+                    tracing::info!(spaces = report.spaces, "instances adopted");
+                    for sockets in &sockets {
+                        sweep_hub_sockets(sockets).await;
                     }
-                    Err(e) => tracing::warn!("adoption failed again: {}", e.message),
+                    return;
                 }
             }
         });
@@ -914,9 +1018,32 @@ async fn bind_running_runs(app: &App) {
         if run.state == openseat_types::api::runs::RunState::Running
             && let Some(instance) = &run.instance_id
         {
-            app.socket_backend
-                .adopt(run.space_id, instance, run.version_id)
-                .await;
+            // On the backend of the run's version, and no other; for the
+            // render of a deployment whose version was never stored, its
+            // space's.
+            let recorded = match app.store.run_backend(run.id).await {
+                Ok(None) => app.store.space_backend(run.space_id).await,
+                other => other,
+            };
+            let name = match recorded {
+                Ok(Some(name)) => name,
+                Ok(None) => {
+                    tracing::warn!(run = %run.id, "the run is on no backend; its Hub socket is not bound");
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(run = %run.id, "the run's backend cannot be read: {e}");
+                    continue;
+                }
+            };
+            match app.socket_backends.iter().find(|(n, _)| *n == name) {
+                Some((_, sockets)) => sockets.adopt(run.space_id, instance, run.version_id).await,
+                None => tracing::warn!(
+                    run = %run.id,
+                    "the run is on the backend `{name}`, which is not configured; its Hub \
+                     socket is not bound"
+                ),
+            }
         }
     }
 }
@@ -933,18 +1060,37 @@ async fn sweep_hub_sockets(sockets: &crate::hub_socket::SocketBackend) {
     }
 }
 
-async fn adopt(app: &App, wanted: Vec<(SpaceId, WantedSpec)>) -> openseat_types::Result<()> {
+/// Adopts per backend. Returns the backends that could not list: their
+/// spaces are held, and their Hub socket directories are left alone.
+async fn adopt(
+    app: &App,
+    wanted: Vec<(SpaceId, WantedSpec)>,
+) -> openseat_types::Result<Vec<String>> {
     let adopted = app.dispatcher.adopt(wanted).await?;
-    sweep_hub_sockets(&app.socket_backend).await;
+    let held: Vec<String> = adopted.held.iter().map(|(name, _)| name.clone()).collect();
+    for (name, why) in &adopted.held {
+        tracing::error!(
+            backend = %name,
+            "the running instances could not be adopted: {why}. Spaces do not serve until the \
+             backend answers; trying again every {} seconds.",
+            ADOPT_RETRY.as_secs()
+        );
+    }
+    for (name, sockets) in &app.socket_backends {
+        if !held.contains(name) {
+            sweep_hub_sockets(sockets).await;
+        }
+    }
     tracing::info!(
         spaces = adopted.spaces,
         ready = adopted.ready.len(),
         starting = adopted.starting.len(),
         draining = adopted.draining.len(),
         stopped = adopted.stopped.len(),
+        held = held.len(),
         "instances adopted"
     );
-    Ok(())
+    Ok(held)
 }
 
 /// One round of the hourly clean-up.
@@ -988,11 +1134,12 @@ pub async fn housekeeping(app: &App) {
         tracing::warn!("removing expired sessions failed: {}", e.message);
     }
     app.integrations.sweep(now_ms()).await;
-    // The `process` kind rotates its instances' logs.
-    if let BackendHandle::Process(process) = &app.backend_handle
-        && let Err(e) = DynBackend::housekeeping(process).await
-    {
-        tracing::warn!("rotating instance logs failed: {}", e.message);
+    // Each kind's own clean-up: the `process` kind rotates its
+    // instances' logs.
+    for (name, done) in app.backends.housekeeping_all().await {
+        if let Err(e) = done {
+            tracing::warn!(backend = %name, "the backend's own clean-up failed: {}", e.message);
+        }
     }
 }
 
@@ -1103,11 +1250,22 @@ async fn watch_per_user_access(app: Arc<App>) {
 /// Says at start what an operator must know: the standing warning of a
 /// testing-only backend first, then each missing protection by name.
 fn announce(app: &App) {
-    for warning in warnings(&app.config, &app.backend.capabilities()) {
+    for warning in warnings(&app.config, &app.all_capabilities()) {
         tracing::warn!("{warning}");
     }
-    let caps = app.backend.capabilities();
-    for missing in app.missing_protections() {
+    for name in app.backends.names() {
+        announce_missing(app, name);
+    }
+}
+
+/// Each required protection the backend `name` lacks, by name.
+fn announce_missing(app: &App, name: &str) {
+    let Some(named) = app.backends.get(name) else {
+        return;
+    };
+    let caps = named.backend.capabilities();
+    let required = crate::state::config_protections(&named.required);
+    for missing in crate::state::missing_protections(&caps, &required) {
         let reason = caps
             .protections
             .iter()
@@ -1121,6 +1279,7 @@ fn announce(app: &App) {
             })
             .unwrap_or_default();
         tracing::error!(
+            backend = %name,
             "the required protection `{missing}` is not present ({reason}). The Hub serves its API, \
              and refuses every deployment with `isolation.protection_missing` until it is \
              present. Run `openseat-hub check`."
@@ -1249,13 +1408,14 @@ fn register_converters(config: &HubConfig, deployer: &Deployer<SqliteStore>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openseat_types::helper_protocol::{ProbeOutcome, ProbeScope};
+    use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome, ProbeScope};
     use std::sync::Mutex;
     use std::time::Instant;
 
-    /// A probe's answer about one protection: one check for instances
-    /// with `outcome`, and one for builds that was refused.
-    fn answer(protection: Protection, outcome: ProbeOutcome) -> Vec<ProbeCheck> {
+    /// What a probing kind declares after a probe whose answer about one
+    /// protection is one check for instances with `outcome`, and one for
+    /// builds that was refused.
+    fn answer(protection: Protection, outcome: ProbeOutcome) -> Capabilities {
         let check = |name: &str, scope, outcome| ProbeCheck {
             name: name.to_owned(),
             protection,
@@ -1263,10 +1423,13 @@ mod tests {
             outcome,
             detail: String::new(),
         };
-        vec![
+        let checks = vec![
             check("for-instances", ProbeScope::Instances, outcome),
             check("for-builds", ProbeScope::Builds, ProbeOutcome::Refused),
-        ]
+        ];
+        let mut caps = Capabilities::uniform("probing", &openseat_exec::Established::Tested);
+        caps.protections = openseat_exec::systemd::protections_from(&checks);
+        caps
     }
 
     #[test]

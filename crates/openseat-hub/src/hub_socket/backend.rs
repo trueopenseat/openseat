@@ -1,31 +1,38 @@
-//! The backend as the Hub uses it: every unit gets its Hub socket before
-//! it starts and loses it when it ends.
+//! A backend as the Hub uses it: every unit gets its Hub socket before it
+//! starts and loses it when it ends. Each backend of the set is wrapped on
+//! its own, so that a unit's socket is made on the backend it runs on.
 
 use super::HubSockets;
+use openseat_exec::env::{ResolveRequest, Resolved};
+use openseat_exec::set::KindBackend;
 use openseat_exec::{
-    BoxFuture, Capabilities, Check, DynBackend, EnvironmentRef, EnvironmentSpec, HubSocketPlace,
-    InstanceRef, ListedInstance, LogSink, LogStream, ProbeResult, RunRef, Status,
+    BoxFuture, Capabilities, Check, DynBackend, EnvironmentRef, EnvironmentSpec, Environments,
+    HubSocketPlace, InstanceRef, ListedInstance, LogSink, LogStream, ProbeResult, RunRef, Status,
 };
 use openseat_types::api::hub_socket::HUB_SOCKET_ENV;
 use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::helper_protocol::ProbeCheck;
+use openseat_types::id::BuildId;
 use openseat_types::id::{InstanceId, SpaceId, VersionId};
+use openseat_types::plan::{EnvironmentPlan, PlanStep};
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UnixStream;
 
-/// Wraps the Hub's backend. What it adds: the unit's Hub socket, bound
+/// Wraps one backend of the Hub. What it adds: the unit's Hub socket, bound
 /// before the start and named in `OPENSEAT_HUB_SOCKET`, released at the
 /// stop, and bound again for each running instance the backend lists
 /// (adoption after a restart of the Hub).
 pub struct SocketBackend {
-    inner: Arc<dyn DynBackend>,
+    inner: Arc<dyn KindBackend>,
     sockets: Arc<HubSockets>,
 }
 
 impl SocketBackend {
-    pub fn new(inner: Arc<dyn DynBackend>, sockets: Arc<HubSockets>) -> Self {
+    pub fn new(inner: Arc<dyn KindBackend>, sockets: Arc<HubSockets>) -> Self {
         Self { inner, sockets }
     }
 
@@ -81,8 +88,8 @@ impl SocketBackend {
         }
     }
 
-    /// Removes the directories of units that are not served. Called once
-    /// every running unit was adopted.
+    /// Removes the directories of units on this backend that are not
+    /// served. Called once every running unit of the backend was adopted.
     pub async fn sweep(&self) -> usize {
         let Ok(dirs) = self.inner.hub_socket_dirs().await else {
             return 0;
@@ -252,5 +259,73 @@ impl DynBackend for SocketBackend {
 
     fn hub_socket_dirs(&self) -> BoxFuture<'_, Result<Vec<InstanceId>>> {
         self.inner.hub_socket_dirs()
+    }
+
+    fn space_data_empty(&self, space: SpaceId) -> BoxFuture<'_, Result<bool>> {
+        self.inner.space_data_empty(space)
+    }
+
+    fn hand_over_space(&self, space: SpaceId) -> BoxFuture<'_, Result<()>> {
+        self.inner.hand_over_space(space)
+    }
+
+    fn take_space(&self, space: SpaceId) -> BoxFuture<'_, Result<PathBuf>> {
+        self.inner.take_space(space)
+    }
+
+    fn establish(&self) -> BoxFuture<'_, Result<Capabilities>> {
+        self.inner.establish()
+    }
+
+    fn housekeeping(&self) -> BoxFuture<'_, Result<()>> {
+        self.inner.housekeeping()
+    }
+
+    fn kind_version(&self) -> String {
+        self.inner.kind_version()
+    }
+
+    fn attempts(&self) -> Option<Vec<ProbeCheck>> {
+        self.inner.attempts()
+    }
+}
+
+/// Environments are the wrapped backend's: nothing of a socket is in them.
+impl Environments for SocketBackend {
+    fn plan(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+    ) -> Result<EnvironmentSpec> {
+        self.inner.plan(plan, bundle_dir, space)
+    }
+
+    fn plan_with_steps(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        steps: &[PlanStep],
+        bundle: &str,
+    ) -> Result<EnvironmentSpec> {
+        self.inner
+            .plan_with_steps(plan, bundle_dir, space, steps, bundle)
+    }
+
+    fn platform_changed(&self, key: &str) -> Option<bool> {
+        self.inner.platform_changed(key)
+    }
+
+    fn remove(&self, key: &str) -> Result<()> {
+        self.inner.remove(key)
+    }
+
+    fn resolve(&self, request: ResolveRequest, log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
+        self.inner.resolve(request, log)
+    }
+
+    fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>> {
+        self.inner.discard_resolution(id)
     }
 }

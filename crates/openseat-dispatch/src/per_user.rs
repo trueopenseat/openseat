@@ -282,7 +282,7 @@ impl SpaceCore {
             .filter(|a| a.bound.user != user && self.instance_of(a.bound.user).is_none())
             .count() as u64;
         let below_max = self.have() + ahead < u64::from(s.max_instances);
-        let host_room = self.ctx.host().has_room(s.memory.as_bytes());
+        let host_room = self.ctx.has_room(&spec.backend, s.memory.as_bytes());
         let mut room = below_max && (host_room || self.room_coming());
         if !room && let Some(victim) = self.evictable(now) {
             // Somebody else's instance, and they have no open session.
@@ -409,7 +409,7 @@ impl SpaceCore {
             {
                 continue;
             }
-            if !self.ctx.host().try_reserve(s.memory.as_bytes()) {
+            if !self.ctx.try_reserve(&spec.backend, s.memory.as_bytes()) {
                 self.node_blocked = true;
                 break;
             }

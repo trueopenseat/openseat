@@ -2,9 +2,10 @@
 
 use crate::clock::Clock;
 use crate::rollout::Change;
-use crate::scaler::HostBudget;
+use crate::scaler::{Budgets, HostBudget};
 use crate::space::{Ctx, Shared, SpaceCore, drive};
-use openseat_exec::{DynBackend, InstanceRef};
+use openseat_exec::InstanceRef;
+use openseat_exec::set::Backends;
 use openseat_telemetry::Metrics;
 use openseat_types::api::instances::InstanceState;
 use openseat_types::api::spaces::SpaceState;
@@ -16,7 +17,7 @@ use openseat_types::plan::{Readiness, SlotUnit};
 use openseat_types::ports::{Signer, Viewer};
 use openseat_types::settings::EffectiveSettings;
 use openseat_types::spec::InstanceSpec;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -71,6 +72,9 @@ pub struct WantedSpec {
     /// (same spec hash) applies at once and restarts nothing.
     pub settings: EffectiveSettings,
     pub template: Arc<dyn SpecTemplate>,
+    /// The backend the instances run on, as the store records it for the
+    /// version (stage 4). Their budget is that backend's.
+    pub backend: String,
 }
 
 impl fmt::Debug for WantedSpec {
@@ -80,6 +84,7 @@ impl fmt::Debug for WantedSpec {
             .field("spec_hash", &self.spec_hash)
             .field("version", &self.version)
             .field("slot_unit", &self.slot_unit)
+            .field("backend", &self.backend)
             .finish_non_exhaustive()
     }
 }
@@ -443,6 +448,11 @@ pub struct AdoptionReport {
     pub draining: Vec<InstanceId>,
     /// Instances that were stopped, each with the reason.
     pub stopped: Vec<(InstanceId, &'static str)>,
+    /// Backends that could not list their instances, each with why. Their
+    /// spaces are held: nothing starts for them and none of their
+    /// instances is taken as gone, until [`Dispatcher::adopt_held`] lists
+    /// them.
+    pub held: Vec<(String, String)>,
 }
 
 /// How long a user's own instance is safe from being stopped for another
@@ -460,6 +470,10 @@ pub struct DispatchOptions {
     pub host_instances: u32,
     /// `limits.host_memory`, in bytes. `None`: not checked.
     pub host_memory: Option<u64>,
+    /// The budgets of backends that count their own capacity (C26), by
+    /// name: `max_instances` and `max_memory` in bytes. A backend of its
+    /// own capacity that is not here has no room.
+    pub budgets: BTreeMap<String, (u32, Option<u64>)>,
     /// The first probe interval of the crash back-off.
     pub backoff_initial: Duration,
     /// The longest probe interval.
@@ -497,6 +511,7 @@ impl DispatchOptions {
             crash_window: dispatch.crash_window.as_std(),
             host_instances: limits.host_instances,
             host_memory: limits.host_memory.map(|m| m.as_bytes()),
+            budgets: BTreeMap::new(),
             backoff_initial: Duration::from_secs(30),
             backoff_max: Duration::from_secs(600),
             tick: Duration::from_secs(1),
@@ -522,7 +537,7 @@ impl Dispatcher {
     /// Must be called inside a tokio runtime; the tasks that look after
     /// the spaces are spawned on it.
     pub fn new(
-        backend: Arc<dyn DynBackend>,
+        backends: Arc<Backends>,
         clock: Arc<dyn Clock>,
         events: Arc<dyn EventSink>,
         signer: Arc<dyn Signer>,
@@ -530,9 +545,15 @@ impl Dispatcher {
         options: DispatchOptions,
     ) -> Self {
         let host = HostBudget::new(options.host_instances, options.host_memory);
+        let own = options
+            .budgets
+            .iter()
+            .map(|(name, (instances, memory))| (name.clone(), HostBudget::new(*instances, *memory)))
+            .collect();
+        let budgets = Budgets::new(host, own);
         Self {
             ctx: Arc::new(Ctx::new(
-                backend, clock, events, signer, metrics, options, host,
+                backends, clock, events, signer, metrics, options, budgets,
             )),
             spaces: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -824,42 +845,52 @@ impl Dispatcher {
 
     /// Instances counted against the host budget.
     pub fn host_instances(&self) -> u64 {
-        self.ctx.host().instances()
+        self.ctx.budgets().host_instances()
     }
 
-    /// Takes room in the host budget for one run of a job, which counts
-    /// as one instance with this memory limit. `None` when the budget has
-    /// no room. The room is given back when the reservation is dropped.
-    pub fn reserve_run(&self, memory: u64) -> Option<RunReservation> {
-        if !self.ctx.host().try_reserve(memory) {
+    /// The backends whose instances are held because they could not be
+    /// listed.
+    pub fn held_backends(&self) -> Vec<String> {
+        self.ctx.budgets().held()
+    }
+
+    /// Takes room for one run of a job in the budget of the backend it
+    /// runs on, the host's or the backend's own; a run counts as one
+    /// instance with this memory limit. `None` when the budget has no
+    /// room. The room is given back when the reservation is dropped.
+    pub fn reserve_run(&self, backend: &str, memory: u64) -> Option<RunReservation> {
+        if !self.ctx.try_reserve(backend, memory) {
             return None;
         }
         Some(RunReservation {
             dispatcher: self.clone(),
+            backend: backend.to_owned(),
             memory,
         })
     }
 
     /// Counts a run that is going already, such as one a restarted Hub
     /// finds, whether or not the budget has room for it.
-    pub fn count_run(&self, memory: u64) -> RunReservation {
-        self.ctx.host().reserve(memory);
+    pub fn count_run(&self, backend: &str, memory: u64) -> RunReservation {
+        self.ctx.reserve(backend, memory);
         RunReservation {
             dispatcher: self.clone(),
+            backend: backend.to_owned(),
             memory,
         }
     }
 }
 
-/// Room in the host budget held by one run of a job.
+/// Room in a budget held by one run of a job.
 pub struct RunReservation {
     dispatcher: Dispatcher,
+    backend: String,
     memory: u64,
 }
 
 impl Drop for RunReservation {
     fn drop(&mut self) {
-        self.dispatcher.ctx.host().release(self.memory);
+        self.dispatcher.ctx.release(&self.backend, self.memory);
         // A space may have been waiting for this room.
         self.dispatcher.poke_all();
     }

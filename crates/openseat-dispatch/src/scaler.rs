@@ -2,8 +2,10 @@
 
 use crate::instance::Role;
 use crate::space::SpaceCore;
+use openseat_exec::set::Budget;
 use openseat_types::api::instances::InstanceState;
 use openseat_types::settings::EffectiveSettings;
+use std::collections::{HashMap, HashSet};
 
 /// How many instances a space wants: enough for the slots in use, the
 /// waiting requests and the spare slots, within its minimum and maximum.
@@ -19,8 +21,8 @@ pub(crate) fn wanted_instances(slots_in_use: u64, waiting: u64, s: &EffectiveSet
         .min(max)
 }
 
-/// The host-wide budget for instances and their memory. One per
-/// dispatcher, shared by all spaces.
+/// A budget for instances and their memory: the host's, shared by every
+/// space on a backend that counts against it, or a backend's own.
 #[derive(Debug)]
 pub(crate) struct HostBudget {
     max_instances: u64,
@@ -72,6 +74,75 @@ impl HostBudget {
     }
 }
 
+/// Every budget instances are counted against: the host's, shared by the
+/// backends that declare `host` capacity, and one per backend that
+/// declares its own (C26). A backend whose instances are held, because it
+/// could not list them at start, has no room until it lists.
+#[derive(Debug)]
+pub(crate) struct Budgets {
+    host: HostBudget,
+    own: HashMap<String, HostBudget>,
+    held: HashSet<String>,
+}
+
+impl Budgets {
+    pub fn new(host: HostBudget, own: HashMap<String, HostBudget>) -> Self {
+        Self {
+            host,
+            own,
+            held: HashSet::new(),
+        }
+    }
+
+    /// The budget of `budget`. A backend of its own that has no limits in
+    /// the options has no room: nothing is counted against limits nobody
+    /// set.
+    fn of(&mut self, budget: &Budget) -> Option<&mut HostBudget> {
+        match budget {
+            Budget::Host => Some(&mut self.host),
+            Budget::Own(name) => self.own.get_mut(name),
+        }
+    }
+
+    pub fn has_room(&mut self, backend: &str, budget: &Budget, memory: u64) -> bool {
+        !self.held.contains(backend) && self.of(budget).is_some_and(|b| b.has_room(memory))
+    }
+
+    pub fn try_reserve(&mut self, backend: &str, budget: &Budget, memory: u64) -> bool {
+        !self.held.contains(backend) && self.of(budget).is_some_and(|b| b.try_reserve(memory))
+    }
+
+    pub fn reserve(&mut self, budget: &Budget, memory: u64) {
+        if let Some(b) = self.of(budget) {
+            b.reserve(memory);
+        }
+    }
+
+    pub fn release(&mut self, budget: &Budget, memory: u64) {
+        if let Some(b) = self.of(budget) {
+            b.release(memory);
+        }
+    }
+
+    pub fn host_instances(&self) -> u64 {
+        self.host.instances()
+    }
+
+    pub fn hold(&mut self, backend: &str) {
+        self.held.insert(backend.to_owned());
+    }
+
+    pub fn release_hold(&mut self, backend: &str) {
+        self.held.remove(backend);
+    }
+
+    pub fn held(&self) -> Vec<String> {
+        let mut held: Vec<String> = self.held.iter().cloned().collect();
+        held.sort();
+        held
+    }
+}
+
 impl SpaceCore {
     /// Slots in use on the instances that take new work.
     pub(crate) fn slots_in_use(&self) -> u64 {
@@ -116,7 +187,9 @@ impl SpaceCore {
             return false;
         }
         self.have() < u64::from(spec.settings.max_instances)
-            && self.ctx.host().has_room(spec.settings.memory.as_bytes())
+            && self
+                .ctx
+                .has_room(&spec.backend, spec.settings.memory.as_bytes())
     }
 
     /// One pass of the scaler: start what is missing, drain what is idle
@@ -136,7 +209,7 @@ impl SpaceCore {
         if self.backoff.is_active() {
             // One probe start per interval and nothing else.
             if self.backoff.probe_due(now) && have < u64::from(s.max_instances) {
-                if self.ctx.host().try_reserve(s.memory.as_bytes()) {
+                if self.ctx.try_reserve(&spec.backend, s.memory.as_bytes()) {
                     self.backoff.probe_started();
                     self.start_instance(&spec, self.generation, Role::Probe, now);
                 } else {
@@ -145,7 +218,7 @@ impl SpaceCore {
             }
         } else if have < wanted {
             for _ in have..wanted {
-                if !self.ctx.host().try_reserve(s.memory.as_bytes()) {
+                if !self.ctx.try_reserve(&spec.backend, s.memory.as_bytes()) {
                     // The space behaves as at capacity until room appears.
                     self.node_blocked = true;
                     break;

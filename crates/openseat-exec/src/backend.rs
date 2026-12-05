@@ -4,9 +4,8 @@
 use crate::env::{EnvBuilder, ResolveRequest, Resolved};
 use crate::error::unsupported;
 use crate::logs::LogStream;
-use crate::process::ProcessBackend;
-use crate::systemd::SystemdBackend;
 use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::helper_protocol::ProbeCheck;
 use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId};
 use openseat_types::plan::{EnvironmentPlan, Readiness};
 use openseat_types::spec::{InstanceMetadata, InstanceSpec, RunFinished, RunSpec, RunStatus};
@@ -724,6 +723,13 @@ pub trait Backend: Send + Sync + 'static {
     fn kind_version(&self) -> String {
         String::new()
     }
+
+    /// The single attempts of the last `establish`, for `check` to list:
+    /// a kind that probes its host says what it tried and how each
+    /// ended. `None` for a kind that probes nothing, or before a probe.
+    fn attempts(&self) -> Option<Vec<ProbeCheck>> {
+        None
+    }
 }
 
 /// A boxed future, as the object-safe interface returns.
@@ -793,6 +799,9 @@ pub trait DynBackend: Send + Sync + 'static {
     }
     fn kind_version(&self) -> String {
         String::new()
+    }
+    fn attempts(&self) -> Option<Vec<ProbeCheck>> {
+        None
     }
 }
 
@@ -893,6 +902,9 @@ impl<T: Backend> DynBackend for T {
     fn kind_version(&self) -> String {
         Backend::kind_version(self)
     }
+    fn attempts(&self) -> Option<Vec<ProbeCheck>> {
+        Backend::attempts(self)
+    }
 }
 
 /// Planning and removing environments. `DynBackend::prepare` builds one;
@@ -985,16 +997,16 @@ impl Environments for EnvBuilder {
 }
 
 /// `Environments` for a backend that owns an environment builder and
-/// resolves in its own way.
+/// resolves in its own way. Each kind invokes it in its own module.
 macro_rules! environments_of_backend {
     ($backend:ty) => {
-        impl Environments for $backend {
+        impl $crate::backend::Environments for $backend {
             fn plan(
                 &self,
-                plan: &EnvironmentPlan,
-                bundle_dir: &Path,
-                space: SpaceId,
-            ) -> Result<EnvironmentSpec> {
+                plan: &openseat_types::plan::EnvironmentPlan,
+                bundle_dir: &std::path::Path,
+                space: openseat_types::id::SpaceId,
+            ) -> openseat_types::error::Result<$crate::backend::EnvironmentSpec> {
                 self.env_builder().plan(plan, bundle_dir, space)
             }
 
@@ -1002,27 +1014,29 @@ macro_rules! environments_of_backend {
                 self.env_builder().platform_changed(key)
             }
 
-            fn remove(&self, key: &str) -> Result<()> {
+            fn remove(&self, key: &str) -> openseat_types::error::Result<()> {
                 self.env_builder().remove(key)
             }
 
             fn resolve(
                 &self,
-                request: ResolveRequest,
-                log: LogSink,
-            ) -> BoxFuture<'_, Result<Resolved>> {
+                request: $crate::env::ResolveRequest,
+                log: $crate::backend::LogSink,
+            ) -> $crate::backend::BoxFuture<'_, openseat_types::error::Result<$crate::env::Resolved>>
+            {
                 Box::pin(async move { <$backend>::resolve(self, &request, log).await })
             }
 
-            fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>> {
+            fn discard_resolution(
+                &self,
+                id: openseat_types::id::BuildId,
+            ) -> $crate::backend::BoxFuture<'_, openseat_types::error::Result<()>> {
                 Box::pin(async move { <$backend>::discard_resolution(self, id).await })
             }
         }
     };
 }
-
-environments_of_backend!(ProcessBackend);
-environments_of_backend!(SystemdBackend);
+pub(crate) use environments_of_backend;
 
 /// An error for something the Hub's own host got wrong, such as a file that
 /// cannot be written. A full disk is reported as `storage.no_space`.

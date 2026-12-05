@@ -302,11 +302,18 @@ impl<S: Store + 'static> Deployer<S> {
                 Err(StoreError::Conflict | StoreError::NotFound) => continue,
                 Err(e) => return Err(e.into()),
             };
-            let environments = inner.environments.clone();
-            let key = environment.key.clone();
-            tokio::task::spawn_blocking(move || environments.remove(&key))
-                .await
-                .map_err(|e| crate::util::internal(e.to_string()))??;
+            // On the backend recorded for it, and nowhere else. One whose
+            // backend is not configured waits, marked, for it to be back.
+            if let Err(e) = inner.backends.remove_environment(&environment.key).await {
+                if matches!(
+                    openseat_exec::error::Error::of(&e),
+                    Some(openseat_exec::error::Error::Missing(_))
+                ) {
+                    tracing::warn!(environment = %environment.key, "not removed: {e}");
+                    continue;
+                }
+                return Err(e);
+            }
             match inner
                 .store
                 .delete_environment(marked.id, marked.revision)
@@ -499,9 +506,11 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<()> {
         let inner = &self.inner;
         let space_id = space.id;
-        inner.dispatcher.remove_space(space_id).await;
-
-        // What the records name is collected before they go.
+        // What the records name is collected before they go, with the
+        // backends it is on. A backend that is not configured refuses the
+        // deletion before anything is deleted (C53): its directories could
+        // not be removed.
+        let backend = inner.backends.recorded_space(space_id).await?;
         let mut private_keys = Vec::new();
         for state in [
             EnvironmentState::Building,
@@ -511,10 +520,12 @@ impl<S: Store + 'static> Deployer<S> {
         ] {
             for environment in inner.store.list_environments_in_state(state).await? {
                 if environment.private_space_id == Some(space_id) {
-                    private_keys.push(environment.key);
+                    inner.backends.configured(environment.backend.as_deref())?;
+                    private_keys.push((environment.key, environment.backend));
                 }
             }
         }
+        inner.dispatcher.remove_space(space_id).await;
         let mut logs = Vec::new();
         let mut before = None;
         loop {
@@ -564,13 +575,21 @@ impl<S: Store + 'static> Deployer<S> {
         drop(gate);
         self.forget_gate(space_id);
 
-        inner.backend.remove_space(space_id).await?;
+        inner
+            .backends
+            .remove_space_on(backend.as_deref(), space_id)
+            .await?;
         let bundles: Option<PathBuf> = inner
             .layout
             .bundle(space_id, openseat_types::id::BundleId::new())
             .parent()
             .map(Path::to_path_buf);
-        let environments = inner.environments.clone();
+        for (key, on) in private_keys {
+            inner
+                .backends
+                .remove_environment_on(on.as_deref(), &key)
+                .await?;
+        }
         let held = inner.layout.held_dir(space_id);
         tokio::task::spawn_blocking(move || {
             for log in logs {
@@ -579,9 +598,6 @@ impl<S: Store + 'static> Deployer<S> {
             remove_tree(&held).map_err(|e| {
                 crate::util::io_error("cannot remove the space's held archives", &e)
             })?;
-            for key in private_keys {
-                environments.remove(&key)?;
-            }
             remove_tree(&outputs)
                 .map_err(|e| crate::util::io_error("cannot remove the space's outputs", &e))?;
             match bundles {

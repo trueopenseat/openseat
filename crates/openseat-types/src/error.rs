@@ -239,6 +239,11 @@ pub struct Error {
     /// Structured detail whose shape depends on the code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<serde_json::Value>,
+    /// What the server's own parts tell each other about the error, such
+    /// as which backend refused (stage 4). Never serialised and never read
+    /// from what is deserialised: a client neither sees it nor makes it.
+    #[serde(skip)]
+    pub internal: Option<serde_json::Value>,
 }
 
 impl Error {
@@ -248,6 +253,7 @@ impl Error {
             fault: code.fault(),
             message: message.into(),
             detail: None,
+            internal: None,
         }
     }
 
@@ -365,5 +371,19 @@ mod tests {
         assert_eq!(v["fault"], "bundle");
         assert_eq!(v["detail"], "device_file");
         assert_eq!(serde_json::from_value::<Error>(v).unwrap(), e);
+    }
+
+    #[test]
+    fn what_the_servers_parts_tell_each_other_is_neither_sent_nor_read() {
+        let mut e = Error::new(ErrorCode::InstanceLost, "gone");
+        e.internal = Some(serde_json::json!({"backend_error": "unassigned"}));
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v.get("internal"), None);
+        assert!(!v.to_string().contains("backend_error"));
+        // A client that writes it in is not believed.
+        let mut sent = v.clone();
+        sent["internal"] = serde_json::json!({"backend_error": "stopped"});
+        let read: Error = serde_json::from_value(sent).unwrap();
+        assert_eq!(read.internal, None);
     }
 }

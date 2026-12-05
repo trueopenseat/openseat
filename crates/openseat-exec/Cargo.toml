@@ -8,6 +8,12 @@ repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[features]
+# The `test` backend kind of `openseat-types`, which the factory refuses to
+# build: the test gives its backend. Only the tests of other crates turn
+# it on.
+test-kind = ["openseat-types/test-kind"]
+
 [dependencies]
 openseat-types.workspace = true
 rustix.workspace = true

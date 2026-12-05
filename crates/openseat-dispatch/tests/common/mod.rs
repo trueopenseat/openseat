@@ -9,9 +9,10 @@ use openseat_dispatch::{
 };
 use openseat_exec::conformance::test_spec;
 use openseat_exec::fake::{Call, FakeBackend};
+use openseat_exec::set::{Backends, MemoryRecords, Named};
 use openseat_exec::{
-    Backend, Capabilities, Check, EnvironmentRef, EnvironmentSpec, InstanceRef, ListedInstance,
-    LogSink, LogStream, ProbeResult, Status,
+    Backend, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Environments, InstanceRef,
+    ListedInstance, LogSink, LogStream, ProbeResult, Status,
 };
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::event::{Event, EventSink};
@@ -126,6 +127,51 @@ impl Backend for Scripted {
     }
 }
 
+impl Environments for Scripted {
+    fn plan(
+        &self,
+        plan: &openseat_types::plan::EnvironmentPlan,
+        bundle_dir: &std::path::Path,
+        space: SpaceId,
+    ) -> Result<EnvironmentSpec> {
+        Environments::plan(&self.fake, plan, bundle_dir, space)
+    }
+    fn platform_changed(&self, key: &str) -> Option<bool> {
+        Environments::platform_changed(&self.fake, key)
+    }
+    fn remove(&self, key: &str) -> Result<()> {
+        Environments::remove(&self.fake, key)
+    }
+}
+
+impl Scripted {
+    pub fn new(fake: FakeBackend) -> Self {
+        Self {
+            fake,
+            status_fails: Arc::new(AtomicBool::new(false)),
+            stop_fails: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// The name of the one backend of most tests.
+pub const DEFAULT: &str = "default";
+
+/// The set of backends of a Hub: each given backend by its name, the first
+/// the default, over records in memory that record nothing: every
+/// instance names its backend in its spec.
+pub fn set_of(backends: &[(&str, &Scripted)]) -> Arc<Backends> {
+    let named = backends
+        .iter()
+        .map(|(name, backend)| Named {
+            name: (*name).to_owned(),
+            required: Vec::new(),
+            backend: Arc::new((*backend).clone()),
+        })
+        .collect();
+    Arc::new(Backends::new(named, backends[0].0, Arc::new(MemoryRecords::new())).unwrap())
+}
+
 /// Signs with a keyed checksum. Enough to tell the Hub's own values from
 /// others; the real signer belongs to another crate.
 pub struct TestSigner {
@@ -223,20 +269,27 @@ impl Hub {
     }
 
     pub fn with(options: DispatchOptions) -> Self {
-        let fake = FakeBackend::new();
-        let backend = Scripted {
-            fake: fake.clone(),
-            status_fails: Arc::new(AtomicBool::new(false)),
-            stop_fails: Arc::new(AtomicBool::new(false)),
-        };
+        let backend = Scripted::new(FakeBackend::new());
         Self::over(backend, FakeClock::new(), options)
     }
 
     /// A Hub over an existing backend and clock: a restarted Hub.
     pub fn over(backend: Scripted, clock: FakeClock, options: DispatchOptions) -> Self {
+        let set = set_of(&[(DEFAULT, &backend)]);
+        Self::over_set(backend, set, clock, options)
+    }
+
+    /// A Hub over a set of backends, `backend` the default's: tests of
+    /// several backends.
+    pub fn over_set(
+        backend: Scripted,
+        set: Arc<Backends>,
+        clock: FakeClock,
+        options: DispatchOptions,
+    ) -> Self {
         let events = Arc::new(EventLog::default());
         let d = Dispatcher::new(
-            Arc::new(backend.clone()),
+            set,
             Arc::new(clock.clone()),
             events.clone(),
             Arc::new(TestSigner::new(SIGNING_KEY)),
@@ -443,6 +496,7 @@ impl App {
             template: Arc::new(|_: &InstanceId| {
                 Ok(test_spec(vec!["app".to_owned()], BTreeMap::new()))
             }),
+            backend: DEFAULT.to_owned(),
         }
     }
 }
