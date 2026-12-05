@@ -1241,7 +1241,12 @@ EOF
   # The control of N6-session (E10): without the rules, a session of the
   # runtime user reaches the targets.
   listen_start
-  T=60 show su -s /bin/sh "$RT" -c "cat /proc/self/cgroup; python3 $WORK/probe.py sec4=10.250.7.1:18180 lan=$lan:18180"
+  # The metadata address is tried too (C123(9)): only where it answers
+  # without the rules can a time-out under them be read as the rules'.
+  local imds_answers=no
+  T=60 show su -s /bin/sh "$RT" -c "cat /proc/self/cgroup; python3 $WORK/probe.py sec4=10.250.7.1:18180 lan=$lan:18180 imds=169.254.169.254:80"
+  if out | grep -q 'imds REACHED'; then imds_answers=yes; fi
+  res N6-session-control-imds INFO "without the rules a session of $RT reaches the metadata address: $imds_answers"
   if out | grep -q 'sec4 REACHED' && out | grep -q 'lan REACHED'; then
     res N6-session-control PASS "without the rules a session of $RT reaches this host's addresses: $(out | grep -E 'REACHED|REFUSED' | awk '{print $1"="$2}' | tr '\n' ' ')"
   else
@@ -1279,16 +1284,32 @@ EOF
   # connection) or a probe that did not run is no pass. F9: on
   # a host with no route to the metadata address the kernel answers
   # ENETUNREACH before any rule is asked: its own result, not a FAIL.
+  # C123(9), C2 of the review: a time-out of the metadata address counts
+  # as denied only with a control for it: the control above reached it
+  # without the rules (so something answers there), and in this same
+  # session a denied address known to answer (sec4, reached by the
+  # control) also timed out (so a time-out is what a denied address gives
+  # here). EPERM is the rules' own answer and needs no control. Without
+  # the control the metadata address is not shown either way
+  # (N6-session-imds INFO), and N6-session rests on sec4 and lan alone.
   local denied='REFUSED (PermissionError|TimeoutError)'
-  if out | grep -Eq "imds $denied"; then
+  if out | grep -q 'imds REFUSED PermissionError'; then
     imds_ok=yes
+  elif out | grep -q 'imds REFUSED TimeoutError'; then
+    if [ "$imds_answers" = yes ] && out | grep -q 'sec4 REFUSED TimeoutError'; then
+      imds_ok=yes
+      res N6-session-imds PASS "the metadata address timed out under the rules; without them it answered, and the denied sec4 timed out alike in this session"
+    else
+      imds_ok=unshown
+      res N6-session-imds INFO "the metadata address timed out, but no control shows that a time-out there is the rules' (answered without the rules: $imds_answers; sec4 timed out here: $(out | grep -q 'sec4 REFUSED TimeoutError' && echo yes || echo no)): not counted either way"
+    fi
   elif ! ip route get 169.254.169.254 >/dev/null 2>&1 && out | grep -q 'imds REFUSED OSError: \[Errno 101\]'; then
-    imds_ok=yes
+    imds_ok=unshown
     res N6-session-noroute INFO "no route to 169.254.169.254 on this host: the rules for it are not shown by a session"
   fi
   if echo "$cg" | grep -q "user-$u.slice" && out | grep -Eq "sec4 $denied" &&
-    out | grep -Eq "lan $denied" && [ "$imds_ok" = yes ]; then
-    res N6-session PASS "a session of $RT ($cg) reaches no denied address (refused or dropped): $(out | grep -E 'REACHED|REFUSED|SKIPPED' | awk '{print $1"="$2"="$3}' | tr '\n' ' ')"
+    out | grep -Eq "lan $denied" && [ "$imds_ok" != no ]; then
+    res N6-session PASS "a session of $RT ($cg) reaches no denied address (refused or dropped; the metadata address $([ "$imds_ok" = yes ] && echo included || echo "not shown, see N6-session-imds or N6-session-noroute")): $(out | grep -E 'REACHED|REFUSED|SKIPPED' | awk '{print $1"="$2"="$3}' | tr '\n' ' ')"
   elif echo "$cg" | grep -q "user-$u.slice"; then
     res N6-session FAIL "a session of $RT ($cg): $(one 400)"
   else

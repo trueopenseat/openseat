@@ -4880,3 +4880,34 @@ backends: the run was never recorded `timed_out`.
   signal, memory kill) whenever it answers that the run is lost or was
   not set up; and the host jobs print every helper record that has a
   message, not only the last 200 lines of the log.
+
+### Stage 4, piece 4.3-M: the recorder for C123(1) and C122(9)
+
+- `tests/research/record-podman-fixtures.sh` records the `inspect` of an
+  instance and of a maintenance container at `created`, after
+  `POST /containers/{id}/init` (`initialized`) and once started; the same
+  three for a maintenance container under the set-up's configuration
+  file (the text step 9 of the printed set-up writes, taken from the
+  Hub's source, with the service started as the set-up's drop-in starts
+  `podman.service`); and the same three for a container with a default
+  mount of the runtime user's `mounts.conf`, with a control from inside.
+  New files: `inspect-created.json`, `init.json`,
+  `inspect-initialized.json`, `inspect-maint-initialized.json`,
+  `inspect-maint-started.json`, `inspect-maint-conf-created.json`,
+  `inspect-maint-conf-initialized.json`, `inspect-maint-conf-started.json`,
+  `inspect-default-mount-created.json`,
+  `inspect-default-mount-initialized.json` and
+  `inspect-default-mount-started.json`.
+- The recorder checks what C122(8) records (each mask as reported, the
+  category beneath the mask, no warning, the image's content kept out)
+  and fails with exit 1, naming the step and the line, and prints no
+  block of fixtures when a check fails.
+- The kernel's release, its build string and the host's names are
+  replaced by placeholders in every answer, and the answers are searched
+  for the runner's addresses, interface names, host names and user
+  names; a find fails the recorder (C123(9)).
+- `tests/research/podman-step0b.sh`: N6-session counts a time-out of the
+  metadata address as denied only when the session's control reached that
+  address without the rules and the denied `sec4` timed out in the same
+  session; otherwise it says so (`N6-session-imds INFO`) and does not
+  count it.
