@@ -133,6 +133,7 @@ const KIND_NAMES: &[&str] = &[
     ".is_test(",
     ".uses_helper(",
     ".uses_host_limits(",
+    ".ran_earlier_stages(",
 ];
 
 /// Where those names may be used: a file, or every file under a directory
@@ -164,6 +165,13 @@ const KIND_EXCEPTIONS: &[(&str, &str, usize, &str)] = &[
         1,
         "the refusal of a testing backend beside the helper looks for the kind that offers no \
          protection (C22)",
+    ),
+    (
+        "crates/openseat-hub/src/backend_records.rs",
+        ".ran_earlier_stages(",
+        1,
+        "the assignment at the first start after migration 17 gives the rows of earlier stages \
+         only to a default backend of the kind those stages ran (C60)",
     ),
 ];
 
@@ -285,21 +293,24 @@ fn kind_uses(path: &str, text: &str) -> (Vec<String>, BTreeMap<&'static str, usi
     let lines: Vec<&str> = code.lines().collect();
     let mut problems = Vec::new();
     let mut used: BTreeMap<&'static str, usize> = BTreeMap::new();
+    // The lines that are read: all but those of test modules, with their
+    // numbers.
+    let mut kept: Vec<(usize, &str)> = Vec::new();
     let mut at = 0;
     while at < lines.len() {
         if let Some(end) = test_module_end(&lines, at) {
             at = end + 1;
             continue;
         }
-        let line = lines[at];
-        let number = at + 1;
+        kept.push((at + 1, lines[at]));
         at += 1;
-        if renames_the_kind(line) {
-            problems.push(format!(
-                "{path}:{number}: `BackendKind` is given another name: name it as it is, so that \
-                 a match on its variants is seen (C37)"
-            ));
-        }
+    }
+    // What spans lines: a rename or an alias of the kind, and an `impl`
+    // for it, read as words whatever the line breaks.
+    for (number, why) in kind_items(&kept) {
+        problems.push(format!("{path}:{number}: {why}"));
+    }
+    for &(number, line) in &kept {
         for name in KIND_NAMES {
             for _ in 0..uses(line, name) {
                 let count = used.entry(name).or_default();
@@ -311,7 +322,8 @@ fn kind_uses(path: &str, text: &str) -> (Vec<String>, BTreeMap<&'static str, usi
                 if *count > allowed {
                     problems.push(format!(
                         "{path}:{number}: `{name}` is named outside the code of a backend kind: \
-                         reach the backend through the set of backends (C37, C53)"
+                         reach the backend through the set of backends (C37, C53){}",
+                        exception_note(path, name)
                     ));
                 }
             }
@@ -324,16 +336,27 @@ fn kind_uses(path: &str, text: &str) -> (Vec<String>, BTreeMap<&'static str, usi
 /// allows more uses than the file has.
 fn kind_problems(path: &str, text: &str) -> Vec<String> {
     let (mut problems, used) = kind_uses(path, text);
-    for (file, name, count, _) in KIND_EXCEPTIONS {
+    for (file, name, count, why) in KIND_EXCEPTIONS {
         let found = used.get(name).copied().unwrap_or(0);
         if *file == path && found < *count {
             problems.push(format!(
                 "{path}: the exception for `{name}` allows {count} uses and {found} are left: \
-                 lower it in `KIND_EXCEPTIONS`"
+                 lower it in `KIND_EXCEPTIONS` (it was for this: {why})"
             ));
         }
     }
     problems
+}
+
+/// For a name that has an exception in the file: how many uses it allows
+/// there, and why, for the lint's message. Empty for any other.
+fn exception_note(path: &str, name: &str) -> String {
+    KIND_EXCEPTIONS
+        .iter()
+        .find(|(file, allowed, _, _)| *file == path && *allowed == name)
+        .map_or_else(String::new, |(_, _, count, why)| {
+            format!(". The exception allows {count} use(s) here, for this reason: {why}")
+        })
 }
 
 /// If a `#[cfg(test)]` module begins at line `at` (its attribute, any
@@ -382,19 +405,80 @@ fn test_module_end(lines: &[&str], at: usize) -> Option<usize> {
     Some(lines.len() - 1)
 }
 
-/// Whether `code` names `BackendKind` under another name: `BackendKind as
-/// K` in a `use`, or a `type` alias of it.
-fn renames_the_kind(code: &str) -> bool {
-    let words: Vec<&str> = code
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|w| !w.is_empty())
-        .collect();
-    let renamed = words
-        .windows(2)
-        .any(|pair| pair[0] == "BackendKind" && pair[1] == "as");
-    let aliased = words.first().is_some_and(|w| *w == "type")
-        || (words.first().is_some_and(|w| *w == "pub") && words.contains(&"type"));
-    renamed || (aliased && words.contains(&"BackendKind"))
+/// The items of `lines` (numbered code lines, comments and literals
+/// blanked) that give `BackendKind` another name or code of its own,
+/// read as a stream of words and `;` `{` so that line breaks do not
+/// matter: `BackendKind as K` in a `use`; a `type` alias of it; and an
+/// `impl … for BackendKind` (whose `Self::Systemd` would match a kind
+/// unseen). Each with the line of `BackendKind` and why.
+fn kind_items(lines: &[(usize, &str)]) -> Vec<(usize, &'static str)> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut tokens: Vec<(usize, &str)> = Vec::new();
+    for &(number, line) in lines {
+        let mut start = None;
+        let mut colon = false;
+        for (at, c) in line.char_indices() {
+            if ident(c) {
+                start.get_or_insert(at);
+                continue;
+            }
+            if let Some(from) = start.take() {
+                tokens.push((number, &line[from..at]));
+            }
+            if matches!(c, ';' | '{' | '}') {
+                tokens.push((number, &line[at..at + 1]));
+            }
+            // `::` joins the parts of a path.
+            if c == ':' && colon {
+                tokens.push((number, "::"));
+                colon = false;
+            } else {
+                colon = c == ':';
+            }
+        }
+        if let Some(from) = start {
+            tokens.push((number, &line[from..]));
+        }
+    }
+    let mut found = Vec::new();
+    for (i, &(number, word)) in tokens.iter().enumerate() {
+        if word != "BackendKind" {
+            continue;
+        }
+        let next = tokens.get(i + 1).map(|t| t.1);
+        // The word before the whole path that ends in `BackendKind`.
+        let mut first = i;
+        while first >= 2 && tokens[first - 1].1 == "::" {
+            first -= 2;
+        }
+        let before = first.checked_sub(1).map(|b| tokens[b].1);
+        if next == Some("as") {
+            found.push((
+                number,
+                "`BackendKind` is given another name: name it as it is, so that a match on its \
+                 variants is seen (C37)",
+            ));
+        } else if matches!(before, Some("for" | "impl")) {
+            found.push((
+                number,
+                "code is implemented for `BackendKind` outside the kinds' code, where `Self::` \
+                 could match its variants unseen: add it to `BackendKind` in the configuration \
+                 (C37)",
+            ));
+        } else if tokens[..i]
+            .iter()
+            .rev()
+            .take_while(|t| !matches!(t.1, ";" | "{" | "}"))
+            .any(|t| t.1 == "type")
+        {
+            found.push((
+                number,
+                "`BackendKind` is given another name by a `type` alias: name it as it is, so that \
+                 a match on its variants is seen (C37)",
+            ));
+        }
+    }
+    found
 }
 
 /// How many times `code` uses `name` as a whole identifier, path or method
@@ -823,9 +907,68 @@ mod tests {
             "use openseat_types::config::BackendKind;",
             "pub kind: BackendKind,",
             "let name = kind.as_str();",
+            "fn kind(&self) -> BackendKind { self.kind }",
+            "for entry in kinds { let k: BackendKind = entry; }",
         ] {
             assert!(kind_violations(path, line).is_empty(), "{line}");
         }
+    }
+
+    #[test]
+    fn a_rename_split_across_lines_is_reported() {
+        let path = "crates/openseat-hub/src/state.rs";
+        let text = "use openseat_types::config::{\n    BackendKind\n        as K,\n};\n";
+        let found = kind_violations(path, text);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with(&format!("{path}:2:")), "{found:?}");
+        let text = "type K =\n    openseat_types::config::\n    BackendKind;\n";
+        let found = kind_violations(path, text);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with(&format!("{path}:3:")), "{found:?}");
+        // A comment between the words changes nothing.
+        let text = "use openseat_types::config::BackendKind // the kind\n    as K;\n";
+        assert_eq!(kind_violations(path, text).len(), 1);
+    }
+
+    #[test]
+    fn code_implemented_for_the_kind_elsewhere_is_reported() {
+        let path = "crates/openseat-deploy/src/backends.rs";
+        let text = "trait Strong {\n    fn strong(self) -> bool;\n}\n\
+                    impl Strong for BackendKind {\n    fn strong(self) -> bool {\n        \
+                    matches!(self, Self::Systemd)\n    }\n}\n";
+        let found = kind_violations(path, text);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with(&format!("{path}:4:")), "{found:?}");
+        // Split across lines, and with a path.
+        let text = "impl Strong\n    for\n    openseat_types::config::BackendKind {}\n";
+        assert_eq!(kind_violations(path, text).len(), 1);
+        let text = "impl<T> From<T> for BackendKind {}\n";
+        assert_eq!(kind_violations(path, text).len(), 1);
+    }
+
+    #[test]
+    fn the_assignment_of_earlier_stages_is_the_one_exception_of_its_method() {
+        let call = "if unassigned > 0 && !default.kind.ran_earlier_stages() {\n}\n";
+        let records = "crates/openseat-hub/src/backend_records.rs";
+        assert!(kind_problems(records, call).is_empty());
+        // Elsewhere, it is a match of the kind like the others.
+        let found = kind_problems("crates/openseat-hub/src/state.rs", call);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("`.ran_earlier_stages(`"), "{found:?}");
+        // A second use in its file is refused, and the message says why
+        // the first is allowed.
+        let twice = format!("{call}{call}");
+        let found = kind_problems(records, &twice);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with(&format!("{records}:3:")), "{found:?}");
+        assert!(
+            found[0].contains("allows 1 use(s) here, for this reason: the assignment"),
+            "{found:?}"
+        );
+        // None left: the exception asks to be lowered, and says what it was for.
+        let found = kind_problems(records, "fn f() {}\n");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("(C60)"), "{found:?}");
     }
 
     #[test]
