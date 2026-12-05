@@ -2475,14 +2475,55 @@ unprivileged user (C64).
   says so. One Hub test needed root only by accident and is changed:
   `config::tests::a_client_secret_is_read_only_from_a_file_of_its_owner_alone`
   wrote over a file of mode 0400; it makes the file anew.
-  Playwright's Chromium is installed for the runner's user. The `package`
-  job removes the runtime directories the package left in `/run` before
-  the client of stage 1 starts a Hub on the testing backend.
+  Playwright's Chromium is installed for the runner's user.
 - Documentation: the refusals and "the testing backend" in
   `docs/configuration.md`, `docs/install.md`, `docs/security-review.md`
   and `docs/platforms.md`; no bubblewrap; setting up the helper or
   `openseat-pam` later needs root, and the Hub's next start refuses; the
   Hub's tests run as an unprivileged user.
+
+#### Changed after the review
+
+- Capabilities: a Hub with the testing backend also refuses to start
+  while it holds any capability in its inheritable, permitted, effective
+  or ambient set (ambient ones pass to content), `CAP_NET_BIND_SERVICE`
+  included, and with a saved or file-system user id 0. It reads them from
+  `/proc/self/status` and refuses when it cannot.
+  `refuse_testing_backend(config, privileges, present)` takes
+  `startup::privileges()` (a `Result<Privileges, String>`) in place of
+  the user id; `hub_uid` is gone.
+- `serve` makes the refusal before it sets up telemetry. A test tries
+  each public `startup::build*` and fails when a new one is not tried.
+- `check` says that it judges the user running it, and to run it as the
+  Hub's user.
+- The package's `postrm` removes `/run/openseat-helper` and
+  `/run/openseat-pam` (the lock files of `openseat-pam` and the sockets
+  with them; anything else is left and named), on remove and on purge.
+  The `package` job checks that they are gone after each purge, and no
+  longer removes them itself or hides a failed purge.
+- Root-only checks that the unprivileged Hub tests skipped silently:
+  the refusal of a client secret of another user, and of IdP metadata in
+  a directory of another user, are shown unprivileged by giving the
+  readers another Hub user id; a file of metadata of another user needs
+  root and is `config::tests::as_root_idp_metadata_of_another_user_in_the_hubs_directory_is_refused`,
+  which the `check` job runs as root (`OPENSEAT_TEST_AS_ROOT=1`) and
+  which elsewhere says it is skipped. `e2e_jobs`' hostile output also
+  plants a link to a file of the test's own user outside the Hub's data,
+  which an unprivileged Hub could write, beside `/etc/passwd`.
+- `sign_in_pam` skips, and says why, on a machine where the helper's
+  socket is present, so that its `systemd` backend never asks a real
+  helper to probe. Piece 4.2-C moves it to a `test` backend.
+- README: the root tests run through `cargo test --config` with `sudo` as
+  the runner, so that root leaves nothing in `target`.
+
+#### Not in this piece
+
+- `require = ["fs_isolation"]` on a `process` backend starts nothing,
+  with `isolation.protection_missing`: there is no `require` per backend
+  to apply yet. Pieces 4.1-B and 4.1-C, which apply it.
+- A fixture on `process` reads another space's secret file, as a
+  documented limitation: secrets on `process` need `allow_unprotected`
+  after C67. Piece 4.1-D, with `common`'s `allow_unprotected`.
 
 ### Stage 4, piece 4.0-B: the store, the configuration and the shapes of backends
 

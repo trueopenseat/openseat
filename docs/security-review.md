@@ -28,7 +28,10 @@ of both by a person is advised before a release.
 (stage 4, piece 4.2-A). The `process` backend, the testing backend, runs
 content as the Hub's own user with no sandbox; nothing like bubblewrap
 confines it. Its safety rests on where it is allowed to start, not on a
-confinement. A Hub with it refuses to start as user id 0, and where
+confinement. A Hub with it refuses to start with user id 0 (real,
+effective, saved or file-system) or with any capability in its
+inheritable, permitted, effective or ambient set, as `/proc/self/status`
+gives them (refused when that cannot be read), and where
 `/run/openseat-helper`, the helper's socket, `/run/openseat-pam`,
 `openseat-pam`'s socket or a configured `pam` provider's socket is present,
 since both root programs trust the Hub's user. Presence is anything but
