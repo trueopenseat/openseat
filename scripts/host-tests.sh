@@ -235,6 +235,11 @@ uid_range = [$4, $5]
 cpu = 4
 memory = "4GiB"
 pids = 512
+# The helper checks every run's output against these, whatever the Hub
+# of a test says. The test of output limits in e2e_jobs reads them and
+# plants an output beyond them; every other output fits well within.
+output_size = "16MiB"
+output_files = 500
 
 # The R fixtures' packages are compiled where the repository has no
 # pre-built ones, which takes minutes.
