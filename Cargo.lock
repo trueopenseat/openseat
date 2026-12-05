@@ -2762,6 +2762,7 @@ name = "openseat-helper"
 version = "0.1.0"
 dependencies = [
  "listenfd",
+ "openseat-shim",
  "openseat-types",
  "rustix",
  "serde",
@@ -2905,6 +2906,14 @@ dependencies = [
  "subtle",
  "tempfile",
  "zeroize",
+]
+
+[[package]]
+name = "openseat-shim"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "tempfile",
 ]
 
 [[package]]

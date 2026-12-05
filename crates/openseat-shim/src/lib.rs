@@ -1,0 +1,106 @@
+//! The shim of the `podman` kind, `openseat-shim` (stage 4, C82).
+//!
+//! The binary, `shim`, is the first process of every container the Hub
+//! starts: it reads and removes the environment file, gives the workload
+//! the Hub's log file as its output, sets the mask to 0007 (C95), starts
+//! the workload in a process group of its own, reaps every child, keeps a
+//! run's deadline and writes the exit record. It also relays a build's
+//! network, does the file work of maintenance containers, runs the
+//! protection probes and examines an image (`selftest`). See `src/main.rs`.
+//!
+//! This library is what the binary, the Hub and the helper share:
+//!
+//! *   [`envfile`]: the environment file, written by the Hub and read and
+//!     removed by the shim;
+//! *   [`archive`]: the one archive format in which trees cross between
+//!     the Hub's ids and the runtime's (C77, C90);
+//! *   [`walk`]: the tree rules, and removing and finishing a tree;
+//! *   [`exit`]: the exit record, and its reading as claims (C94);
+//! *   [`relay`]: the relay of a build to its proxy, moved here from
+//!     `openseat-helper` behind a seam for the helper's own checks (C107).
+//!
+//! Everything here reads trees, archives and files that content wrote.
+//! So nothing follows a link, nothing resolves a path string twice, no
+//! special file is opened, no device or set-id file is created, nothing is
+//! allocated from a size or a count that content chose, and every refusal
+//! names the entry. It depends on `rustix` only.
+
+pub mod archive;
+pub mod envfile;
+pub mod exit;
+mod names;
+pub mod relay;
+pub mod walk;
+
+use std::fmt;
+
+/// What the tree rules and the archive allow at most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Bytes of regular files, in all.
+    pub max_bytes: u64,
+    /// Entries of every kind, directories included, the top not counted.
+    pub max_entries: u64,
+    /// Levels: an entry directly in the tree is at level 1. Never more
+    /// than [`DEPTH_CEILING`], whatever is asked.
+    pub max_depth: u32,
+}
+
+/// The deepest any walk or archive goes, whatever its limits say. A walk
+/// holds one open directory per level.
+pub const DEPTH_CEILING: u32 = 128;
+
+impl Limits {
+    /// The depth that applies: the one asked, at most [`DEPTH_CEILING`].
+    pub fn depth(&self) -> u32 {
+        self.max_depth.min(DEPTH_CEILING)
+    }
+}
+
+/// What a tree or an archive held.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    /// Entries of every kind, the top not counted.
+    pub entries: u64,
+    pub directories: u64,
+    pub files: u64,
+    /// Symbolic links, kept as links and never followed.
+    pub links: u64,
+    /// Bytes of regular files.
+    pub bytes: u64,
+    /// The deepest level seen.
+    pub depth: u32,
+}
+
+/// Why a tree or an archive was refused, and the entry that was refused:
+/// its path relative to the tree, shown with every byte that is not
+/// printable text escaped. Nothing outside the tree was read or changed.
+/// A refused unpacking can leave part of the tree made; the caller
+/// removes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// The entry, as it is shown; empty for the tree or archive as a whole.
+    pub entry: String,
+    pub reason: String,
+}
+
+impl Refusal {
+    pub(crate) fn new(entry: impl Into<String>, reason: impl Into<String>) -> Refusal {
+        Refusal {
+            entry: entry.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.entry.is_empty() {
+            f.write_str(&self.reason)
+        } else {
+            write!(f, "`{}` {}", self.entry, self.reason)
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}

@@ -220,6 +220,39 @@ Not tried: aarch64, Podman, Kubernetes, a host directory as the volume.
     none`, `--no-map-gw`, `--dns-forward`, `--quiet`), `unshare
     --net=<file>` and `umount --lazy` exist in the versions above.
 
+## The shim
+
+`/usr/lib/openseat/shim` is the first process of every container of the
+`podman` kind (stage 4). The Hub mounts it read-only into the container
+and starts it as the entrypoint; it then does, inside the container, what
+the image cannot be trusted to do: it reads the instance's variables from
+a file in the runtime directory and removes the file before the workload
+starts, sets the umask 0007, starts the command in a process group of its
+own, ends that group at a deadline, and writes a record of how the command
+ended. In maintenance containers it does the file work (packing and
+unpacking environments, checking a finished build, removing trees) by
+rules that refuse links leading out, devices, set-id files, hard links and
+trees too deep or too large, naming the entry. `shim selftest` prints what
+an image is; `shim probe` makes the attempts of the protection probes.
+
+It has to run in images whose C library is unknown, or that have none, so
+it is a static program for musl (`x86_64-unknown-linux-musl`;
+`aarch64-unknown-linux-musl` is built in CI too). It depends on `rustix`
+alone and is built with `panic = "abort"`. The package build and
+`scripts/verify-release.sh` refuse a shim with a program interpreter.
+
+**Signals sent to the shim are not passed on to the command.** Doing so
+needs a signal handler or a blocked signal mask, which the workspace's
+rules (no `unsafe`, the shim on `rustix` alone) do not allow. A container
+that is stopped is therefore ended by the runtime's kill after its grace
+period, not by a `TERM` to the command; the deadline the shim keeps does
+send `TERM` to the whole group, and `KILL` 5 s later.
+
+What was run: the shim's tests on Ubuntu 24.04, x86_64, as root and as
+another user, and the static build for both architectures. The aarch64
+shim was built and checked for static linking, not run. Not run: the shim
+as PID 1 of a real container.
+
 ## Not run anywhere
 
 Other distributions and other versions of these; systemd older than 252

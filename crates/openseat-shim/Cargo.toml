@@ -1,0 +1,31 @@
+[package]
+name = "openseat-shim"
+description = "The first process of every container of the podman kind, and the library it shares with the helper."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# The library: the environment file, the archive, the tree rules, the exit
+# record and the build's relay. The binary: `shim`, installed as
+# /usr/lib/openseat/shim and built static for musl with the profile `shim`
+# (scripts/build-release.sh). It depends on rustix only (C82); `cargo
+# xtask check-deps` keeps it so.
+[lib]
+name = "openseat_shim"
+path = "src/lib.rs"
+
+[[bin]]
+name = "shim"
+path = "src/main.rs"
+
+[dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

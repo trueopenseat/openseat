@@ -1,0 +1,856 @@
+//! Hostile trees and archives (stage 4, piece 4.3-B).
+//!
+//! Each case is refused, naming the entry, and nothing outside the tree is
+//! read, created or changed: a canary directory beside the tree, with a
+//! file, a directory and a link, is compared before and after, the file's
+//! content and its access, modification and change times included.
+//!
+//! Every test runs as any user, but the device, which needs root to make:
+//! as another user it is skipped and says so, and with
+//! `OPENSEAT_TEST_AS_ROOT` set it fails instead.
+
+use openseat_shim::{Limits, Refusal, Summary, archive, walk};
+use rustix::fs::{FileType, Mode, OFlags};
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::io::Read;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
+
+const SECRET: &[u8] = b"the canary's secret content";
+
+const LIMITS: Limits = Limits {
+    max_bytes: 1 << 30,
+    max_entries: 100_000,
+    max_depth: 128,
+};
+
+/// A tree and, beside it, the canary.
+struct Scene {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    tree: PathBuf,
+    outside: PathBuf,
+    before: BTreeMap<PathBuf, String>,
+}
+
+/// Every entry beneath `dir` with its mode, owner, links, times and
+/// content. Read with `O_NOATIME`, so that looking changes no time; a
+/// link's own access time is left out, since reading its target sets it.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, String> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    let flags = OFlags::RDONLY | OFlags::NOATIME | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    while let Some(path) = stack.pop() {
+        let fd = rustix::fs::open(&path, flags | OFlags::DIRECTORY, Mode::empty()).unwrap();
+        for entry in rustix::fs::Dir::read_from(&fd).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_str().unwrap().to_owned();
+            if name == "." || name == ".." {
+                continue;
+            }
+            let path = path.join(&name);
+            let stat =
+                rustix::fs::statat(&fd, name.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                    .unwrap();
+            let kind = FileType::from_raw_mode(stat.st_mode);
+            let (content, atime) = match kind {
+                FileType::RegularFile => {
+                    let file =
+                        rustix::fs::openat(&fd, name.as_str(), flags, Mode::empty()).unwrap();
+                    let mut content = Vec::new();
+                    std::fs::File::from(file).read_to_end(&mut content).unwrap();
+                    (content, format!("{}.{}", stat.st_atime, stat.st_atime_nsec))
+                }
+                FileType::Symlink => {
+                    let target = rustix::fs::readlinkat(&fd, name.as_str(), Vec::new()).unwrap();
+                    (target.into_bytes(), String::new())
+                }
+                _ => {
+                    stack.push(path.clone());
+                    (
+                        Vec::new(),
+                        format!("{}.{}", stat.st_atime, stat.st_atime_nsec),
+                    )
+                }
+            };
+            out.insert(
+                path,
+                format!(
+                    "{:o} {} {} {atime} {}.{} {}.{} {:?}",
+                    stat.st_mode,
+                    stat.st_uid,
+                    stat.st_nlink,
+                    stat.st_mtime,
+                    stat.st_mtime_nsec,
+                    stat.st_ctime,
+                    stat.st_ctime_nsec,
+                    content
+                ),
+            );
+        }
+    }
+    out
+}
+
+impl Scene {
+    fn new() -> Scene {
+        Scene::in_dir(tempfile::tempdir().unwrap())
+    }
+
+    fn in_dir(dir: tempfile::TempDir) -> Scene {
+        let root = dir.path().to_path_buf();
+        let tree = root.join("tree");
+        let outside = root.join("outside");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::create_dir_all(outside.join("dir")).unwrap();
+        std::fs::write(outside.join("canary"), SECRET).unwrap();
+        std::fs::write(outside.join("dir/x"), SECRET).unwrap();
+        std::os::unix::fs::symlink("canary", outside.join("link")).unwrap();
+        // Times in the past, so that a read with `relatime` would show.
+        for name in ["canary", "dir/x"] {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(outside.join(name))
+                .unwrap();
+            let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            file.set_times(
+                std::fs::FileTimes::new()
+                    .set_accessed(old)
+                    .set_modified(old),
+            )
+            .unwrap();
+        }
+        let before = snapshot(&outside);
+        Scene {
+            _dir: dir,
+            root,
+            tree,
+            outside,
+            before,
+        }
+    }
+
+    fn open(&self, path: &Path) -> OwnedFd {
+        rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap()
+    }
+
+    fn tree_fd(&self) -> OwnedFd {
+        self.open(&self.tree)
+    }
+
+    /// Nothing outside the tree was read, created or changed, and nothing
+    /// was made beside the tree and the canary.
+    fn untouched(&self) {
+        assert_eq!(snapshot(&self.outside), self.before, "the canary changed");
+        let mut beside: Vec<_> = std::fs::read_dir(&self.root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        beside.sort();
+        assert!(
+            beside
+                .iter()
+                .all(|n| ["tree", "outside", "into", "archive"].contains(&n.as_str())),
+            "{beside:?}"
+        );
+    }
+
+    fn check(&self) -> Result<Summary, Refusal> {
+        walk::check(self.tree_fd().as_fd(), LIMITS)
+    }
+
+    fn pack(&self) -> (Result<Summary, Refusal>, Vec<u8>) {
+        let mut out = Vec::new();
+        let result = archive::pack(self.tree_fd().as_fd(), &mut out, LIMITS);
+        (result, out)
+    }
+
+    /// The tree is refused by the check and by packing, naming `entry`.
+    fn refused(&self, entry: &str, reason: &str) {
+        let refusal = self.check().unwrap_err();
+        assert_eq!(refusal.entry, entry, "{refusal}");
+        assert!(refusal.reason.contains(reason), "{refusal}");
+        let (packed, bytes) = self.pack();
+        let refusal = packed.unwrap_err();
+        assert_eq!(refusal.entry, entry, "{refusal}");
+        assert!(!contains(&bytes, SECRET));
+        self.untouched();
+    }
+
+    /// Unpacks `archive` into a fresh `into` beside the tree.
+    fn unpack(&self, archive: &[u8], limits: Limits) -> Result<Summary, Refusal> {
+        let into = self.root.join("into");
+        let _ = std::fs::create_dir(&into);
+        archive::unpack(&mut &archive[..], self.open(&into).as_fd(), limits)
+    }
+
+    fn unpack_refused(&self, archive: &[u8], entry: &str, reason: &str) {
+        let refusal = self.unpack(archive, LIMITS).unwrap_err();
+        assert_eq!(refusal.entry, entry, "{refusal}");
+        assert!(refusal.reason.contains(reason), "{refusal}");
+        self.untouched();
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn is_root() -> bool {
+    rustix::process::geteuid().is_root()
+}
+
+fn skip_unless_root(what: &str) -> bool {
+    if is_root() {
+        return false;
+    }
+    assert!(
+        std::env::var_os("OPENSEAT_TEST_AS_ROOT").is_none(),
+        "{what} needs root and OPENSEAT_TEST_AS_ROOT is set"
+    );
+    eprintln!("SKIPPED (needs root): {what}");
+    true
+}
+
+/// Runs `f` on a thread and fails if it takes longer than `limit`: a walk
+/// that opened a pipe would block for ever.
+fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(f());
+    });
+    receive
+        .recv_timeout(limit)
+        .expect("blocked: a pipe was opened")
+}
+
+// ---------------------------------------------------------------- archives
+
+/// One header of an archive, as a hostile writer makes it: any name, any
+/// kind, any mode, any size.
+fn raw_header(name: &[u8], kind: u8, mode: u32, size: u64, link: &[u8]) -> [u8; 512] {
+    let mut h = [0u8; 512];
+    let (prefix, rest) = if name.len() > 100 {
+        let at = name.iter().take(156).rposition(|b| *b == b'/').unwrap();
+        (&name[..at], &name[at + 1..])
+    } else {
+        (&[][..], name)
+    };
+    h[..rest.len()].copy_from_slice(rest);
+    h[345..345 + prefix.len()].copy_from_slice(prefix);
+    let octal = |h: &mut [u8; 512], at: usize, width: usize, value: u64| {
+        let text = format!("{:0w$o}\0", value, w = width - 1);
+        h[at..at + width].copy_from_slice(text.as_bytes());
+    };
+    octal(&mut h, 100, 8, u64::from(mode));
+    octal(&mut h, 108, 8, 0);
+    octal(&mut h, 116, 8, 0);
+    octal(&mut h, 124, 12, size);
+    octal(&mut h, 136, 12, 0);
+    h[156] = kind;
+    h[157..157 + link.len()].copy_from_slice(link);
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    h[148..156].copy_from_slice(b"        ");
+    let sum: u64 = h.iter().map(|b| u64::from(*b)).sum();
+    let text = format!("{sum:06o}\0 ");
+    h[148..156].copy_from_slice(text.as_bytes());
+    h
+}
+
+/// An archive of these entries: (name, kind, mode, content, link).
+/// An entry of a hand-made archive: name, kind, mode, content, link.
+type RawEntry<'a> = (&'a [u8], u8, u32, &'a [u8], &'a [u8]);
+
+fn archive_of(entries: &[RawEntry<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, kind, mode, content, link) in entries {
+        out.extend_from_slice(&raw_header(name, *kind, *mode, content.len() as u64, link));
+        out.extend_from_slice(content);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    }
+    out.extend_from_slice(&[0u8; 1024]);
+    out
+}
+
+#[test]
+fn a_tree_round_trips_through_an_archive_with_modes_and_links_kept() {
+    let scene = Scene::new();
+    let t = &scene.tree;
+    std::fs::create_dir_all(t.join("a/b")).unwrap();
+    std::fs::write(t.join("a/run.sh"), b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(t.join("a/run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(t.join("a/b/private"), vec![7u8; 70_000]).unwrap();
+    std::fs::set_permissions(
+        t.join("a/b/private"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::write(t.join("empty"), b"").unwrap();
+    std::os::unix::fs::symlink("../outside/canary", t.join("a/out")).unwrap();
+    std::fs::create_dir(t.join("ro")).unwrap();
+    std::fs::write(t.join("ro/f"), b"f").unwrap();
+    std::fs::set_permissions(t.join("ro"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let long = "n".repeat(90);
+    std::fs::create_dir_all(t.join(&long).join(&long)).unwrap();
+    std::fs::write(t.join(&long).join(&long).join("deep"), b"deep").unwrap();
+
+    let (packed, bytes) = scene.pack();
+    let summary = packed.unwrap();
+    assert_eq!(
+        (summary.files, summary.links, summary.directories),
+        (5, 1, 5)
+    );
+    assert!(!contains(&bytes, SECRET), "the link was followed");
+    let unpacked = scene.unpack(&bytes, LIMITS).unwrap();
+    assert_eq!(unpacked, summary);
+    let into = scene.root.join("into");
+    let mode = |p: &str| std::fs::symlink_metadata(into.join(p)).unwrap().mode() & 0o7777;
+    assert_eq!(mode("a/run.sh"), 0o755);
+    assert_eq!(mode("a/b/private"), 0o600);
+    assert_eq!(mode("ro"), 0o555);
+    assert_eq!(
+        std::fs::read(into.join("a/b/private")).unwrap(),
+        vec![7u8; 70_000]
+    );
+    assert_eq!(
+        std::fs::read_link(into.join("a/out")).unwrap(),
+        Path::new("../outside/canary")
+    );
+    assert_eq!(
+        std::fs::read(into.join(&long).join(&long).join("deep")).unwrap(),
+        b"deep"
+    );
+    std::fs::set_permissions(t.join("ro"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(into.join("ro"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    scene.untouched();
+}
+
+#[test]
+fn a_link_leading_out_is_kept_as_a_link_and_never_followed() {
+    let scene = Scene::new();
+    std::os::unix::fs::symlink(scene.outside.join("canary"), scene.tree.join("file-out")).unwrap();
+    std::os::unix::fs::symlink("../outside/dir", scene.tree.join("dir-out")).unwrap();
+    let summary = scene.check().unwrap();
+    assert_eq!((summary.links, summary.files), (2, 0));
+    let (packed, bytes) = scene.pack();
+    packed.unwrap();
+    assert!(!contains(&bytes, SECRET));
+    // Finishing the tree changes the links, never what they point to.
+    walk::make_read_only(scene.tree_fd().as_fd()).unwrap();
+    std::fs::set_permissions(&scene.tree, std::fs::Permissions::from_mode(0o755)).unwrap();
+    scene.untouched();
+    // Removing it removes the links' names only.
+    walk::remove(scene.open(&scene.root).as_fd(), OsStr::new("tree")).unwrap();
+    assert!(!scene.tree.exists());
+    scene.untouched();
+}
+
+#[test]
+fn an_archive_entry_beneath_a_link_leading_out_is_refused() {
+    let scene = Scene::new();
+    let target = scene.outside.join("dir");
+    let target = target.as_os_str().as_encoded_bytes();
+    for (second, kind) in [(&b"l/new"[..], b'0'), (b"l/newdir/", b'5'), (b"l/x", b'0')] {
+        let content: &[u8] = if kind == b'5' { b"" } else { SECRET };
+        let bytes = archive_of(&[
+            (b"l", b'2', 0o777, b"", target),
+            (second, kind, 0o644, content, b""),
+        ]);
+        let shown = String::from_utf8_lossy(second)
+            .trim_end_matches('/')
+            .to_owned();
+        let shown = if kind == b'5' {
+            format!("{shown}/")
+        } else {
+            shown
+        };
+        scene.unpack_refused(&bytes, &shown, "beneath a link");
+        let _ = std::fs::remove_dir_all(scene.root.join("into"));
+    }
+}
+
+#[test]
+fn dot_dot_and_absolute_names_are_refused() {
+    let scene = Scene::new();
+    let absolute = scene.outside.join("new");
+    let absolute = absolute.as_os_str().as_encoded_bytes();
+    for name in [&b"../outside/new"[..], b"a/../../outside/new", b".."] {
+        let bytes = archive_of(&[
+            (b"a/", b'5', 0o755, b"", b""),
+            (name, b'0', 0o644, SECRET, b""),
+        ]);
+        scene.unpack_refused(&bytes, &String::from_utf8_lossy(name), "`..`");
+        let _ = std::fs::remove_dir_all(scene.root.join("into"));
+    }
+    let bytes = archive_of(&[(absolute, b'0', 0o644, SECRET, b"")]);
+    scene.unpack_refused(&bytes, &String::from_utf8_lossy(absolute), "absolute");
+    for name in [&b"a//b"[..], b"./a", b"a/./b"] {
+        let bytes = archive_of(&[(name, b'0', 0o644, b"x", b"")]);
+        scene.unpack_refused(&bytes, &String::from_utf8_lossy(name), "empty part");
+        let _ = std::fs::remove_dir_all(scene.root.join("into"));
+    }
+}
+
+#[test]
+fn a_fifo_is_refused_without_blocking() {
+    let scene = Scene::new();
+    std::fs::create_dir(scene.tree.join("sub")).unwrap();
+    rustix::fs::mknodat(
+        scene.open(&scene.tree.join("sub")).as_fd(),
+        "pipe",
+        FileType::Fifo,
+        Mode::from_bits_truncate(0o644),
+        0,
+    )
+    .unwrap();
+    let tree = scene.tree.clone();
+    let refusal = within(Duration::from_secs(20), move || {
+        let fd =
+            rustix::fs::open(&tree, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
+        let checked = walk::check(fd.as_fd(), LIMITS).unwrap_err();
+        let packed = archive::pack(fd.as_fd(), &mut Vec::new(), LIMITS).unwrap_err();
+        let finished = walk::make_read_only(fd.as_fd()).unwrap_err();
+        (checked, packed, finished.to_string())
+    });
+    assert_eq!(refusal.0.entry, "sub/pipe");
+    assert!(refusal.0.reason.contains("pipe"));
+    assert_eq!(refusal.1.entry, "sub/pipe");
+    assert!(refusal.2.contains("sub/pipe"), "{}", refusal.2);
+    scene.untouched();
+    let bytes = archive_of(&[(b"p", b'6', 0o644, b"", b"")]);
+    scene.unpack_refused(&bytes, "p", "pipe");
+}
+
+#[test]
+fn a_device_is_refused_and_never_made() {
+    let scene = Scene::new();
+    let bytes = archive_of(&[
+        (b"null", b'3', 0o666, b"", b""),
+        (b"disk", b'4', 0o666, b"", b""),
+    ]);
+    scene.unpack_refused(&bytes, "null", "device");
+    let bytes = archive_of(&[(b"disk", b'4', 0o666, b"", b"")]);
+    let _ = std::fs::remove_dir_all(scene.root.join("into"));
+    scene.unpack_refused(&bytes, "disk", "device");
+    assert_eq!(
+        std::fs::read_dir(scene.root.join("into")).unwrap().count(),
+        0
+    );
+    if skip_unless_root("a device in a tree") {
+        return;
+    }
+    rustix::fs::mknodat(
+        scene.tree_fd().as_fd(),
+        "null",
+        FileType::CharacterDevice,
+        Mode::from_bits_truncate(0o666),
+        rustix::fs::makedev(1, 3),
+    )
+    .unwrap();
+    scene.refused("null", "device");
+}
+
+#[test]
+fn a_set_user_id_file_is_refused_and_never_made() {
+    let scene = Scene::new();
+    std::fs::create_dir(scene.tree.join("bin")).unwrap();
+    std::fs::write(scene.tree.join("bin/su"), b"x").unwrap();
+    std::fs::set_permissions(
+        scene.tree.join("bin/su"),
+        std::fs::Permissions::from_mode(0o4755),
+    )
+    .unwrap();
+    scene.refused("bin/su", "set-user-id");
+    std::fs::set_permissions(
+        scene.tree.join("bin/su"),
+        std::fs::Permissions::from_mode(0o2755),
+    )
+    .unwrap();
+    scene.refused("bin/su", "set-group-id");
+    for mode in [0o4755, 0o2755, 0o6755] {
+        let bytes = archive_of(&[(b"su", b'0', mode, b"x", b"")]);
+        scene.unpack_refused(&bytes, "su", "set-user-id");
+        let _ = std::fs::remove_dir_all(scene.root.join("into"));
+    }
+}
+
+#[test]
+fn a_hard_link_is_refused() {
+    let scene = Scene::new();
+    std::fs::hard_link(scene.outside.join("canary"), scene.tree.join("h")).unwrap();
+    // The link adds a name to the canary: that is the "before".
+    let scene = Scene {
+        before: snapshot(&scene.outside),
+        ..scene
+    };
+    scene.refused("h", "hard link");
+    let finished = walk::make_read_only(scene.tree_fd().as_fd()).unwrap_err();
+    assert!(finished.to_string().contains("`h`"), "{finished}");
+    scene.untouched();
+    let bytes = archive_of(&[(b"h", b'1', 0o644, b"", b"../outside/canary")]);
+    scene.unpack_refused(&bytes, "h", "hard link");
+}
+
+#[test]
+fn ten_thousand_levels_are_refused_and_removed() {
+    let scene = Scene::new();
+    // Made through descriptors: the path is longer than any path may be.
+    let mut dir = scene.tree_fd();
+    for _ in 0..10_000 {
+        rustix::fs::mkdirat(&dir, "d", Mode::from_bits_truncate(0o755)).unwrap();
+        dir = rustix::fs::openat(&dir, "d", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
+            .unwrap();
+    }
+    rustix::fs::openat(
+        &dir,
+        "f",
+        OFlags::WRONLY | OFlags::CREATE,
+        Mode::from_bits_truncate(0o644),
+    )
+    .unwrap();
+    drop(dir);
+    let deepest_allowed = vec!["d"; 128].join("/");
+    let refused = format!("{deepest_allowed}/d");
+    let refusal = scene.check().unwrap_err();
+    assert_eq!(refusal.entry, refused, "{refusal}");
+    assert!(
+        refusal.reason.contains("deeper than the 128 levels"),
+        "{refusal}"
+    );
+    // An archive holds names of 255 bytes at most: packing stops sooner.
+    let (packed, _) = scene.pack();
+    let refusal = packed.unwrap_err();
+    assert_eq!(refusal.entry, deepest_allowed, "{refusal}");
+    assert!(
+        refusal.reason.contains("longer than the 255 bytes"),
+        "{refusal}"
+    );
+    scene.untouched();
+    // Asked for more, the walk still stops at its ceiling.
+    let deeper = Limits {
+        max_depth: 100_000,
+        ..LIMITS
+    };
+    let refusal = walk::check(scene.tree_fd().as_fd(), deeper).unwrap_err();
+    assert_eq!(refusal.entry, refused);
+    // Removal does not stop at any depth.
+    walk::remove(scene.open(&scene.root).as_fd(), OsStr::new("tree")).unwrap();
+    assert!(!scene.tree.exists());
+    scene.untouched();
+    // An archive cannot hold 10,000 levels (255 bytes a name); its limit
+    // is the same.
+    let name = vec!["d"; 20].join("/");
+    let shallow = Limits {
+        max_depth: 16,
+        ..LIMITS
+    };
+    let dirs: Vec<Vec<u8>> = (1..=20)
+        .map(|n| format!("{}/", vec!["d"; n].join("/")).into_bytes())
+        .collect();
+    let mut entries: Vec<RawEntry<'_>> = dirs
+        .iter()
+        .map(|d| (d.as_slice(), b'5', 0o755, &b""[..], &b""[..]))
+        .collect();
+    entries.push((name.as_bytes(), b'0', 0o644, b"x", b""));
+    let bytes = archive_of(&entries);
+    let refusal = scene.unpack(&bytes, shallow).unwrap_err();
+    assert_eq!(refusal.entry, format!("{}/", vec!["d"; 17].join("/")));
+    assert!(
+        refusal.reason.contains("deeper than the 16 levels"),
+        "{refusal}"
+    );
+    scene.untouched();
+}
+
+/// The peak of this process's resident memory, in KiB.
+fn peak_kib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        .unwrap()
+}
+
+#[test]
+fn a_million_entries_are_refused_past_the_limit_without_a_large_allocation() {
+    // In memory where the system has it: a million names on a disk take
+    // half a minute to make.
+    let dir = tempfile::Builder::new()
+        .tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir())
+        .unwrap();
+    let scene = Scene::in_dir(dir);
+    let big = scene.tree.join("big");
+    std::fs::create_dir(&big).unwrap();
+    let big_fd = scene.open(&big);
+    for n in 0..1_000_000u32 {
+        rustix::fs::symlinkat("t", &big_fd, format!("{n}").as_str()).unwrap();
+    }
+    let before = peak_kib();
+    let limits = Limits {
+        max_entries: 1_000_000,
+        ..LIMITS
+    };
+    // `big` itself is one entry: its millionth name is one too many.
+    let refusal = walk::check(scene.tree_fd().as_fd(), limits).unwrap_err();
+    assert!(refusal.entry.starts_with("big/"), "{refusal}");
+    assert!(refusal.reason.contains("1000000 allowed"), "{refusal}");
+    let (packed, _) = scene.pack();
+    assert!(packed.unwrap_err().entry.starts_with("big/"));
+    let grown = peak_kib().saturating_sub(before);
+    assert!(grown < 64 * 1024, "the walk took {grown} KiB more");
+    walk::remove(scene.open(&scene.root).as_fd(), OsStr::new("tree")).unwrap();
+    scene.untouched();
+
+    // An archive of a million entries stops being read at its limit.
+    struct Endless {
+        next: u32,
+        block: Vec<u8>,
+        read: u64,
+    }
+    impl Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.block.is_empty() {
+                if self.next >= 1_000_000 {
+                    return Ok(0);
+                }
+                self.block =
+                    raw_header(format!("f{}", self.next).as_bytes(), b'0', 0o644, 0, b"").to_vec();
+                self.next += 1;
+            }
+            let n = buf.len().min(self.block.len());
+            buf[..n].copy_from_slice(&self.block[..n]);
+            self.block.drain(..n);
+            self.read += n as u64;
+            Ok(n)
+        }
+    }
+    let mut input = Endless {
+        next: 0,
+        block: Vec::new(),
+        read: 0,
+    };
+    let into = scene.root.join("into");
+    std::fs::create_dir(&into).unwrap();
+    let few = Limits {
+        max_entries: 1000,
+        ..LIMITS
+    };
+    let refusal = archive::unpack(&mut input, scene.open(&into).as_fd(), few).unwrap_err();
+    assert_eq!(refusal.entry, "f1000");
+    assert!(input.read <= 1001 * 512, "{} bytes read", input.read);
+    scene.untouched();
+}
+
+#[test]
+fn a_name_with_a_newline_is_refused() {
+    let scene = Scene::new();
+    std::fs::write(scene.tree.join("bad\nname"), b"x").unwrap();
+    scene.refused("bad\\nname", "control character");
+    let bytes = archive_of(&[(b"a\nb", b'0', 0o644, b"x", b"")]);
+    scene.unpack_refused(&bytes, "a\\nb", "control character");
+    // A link whose target holds one is refused too.
+    let bytes = archive_of(&[(b"l", b'2', 0o777, b"", b"x\ny")]);
+    let _ = std::fs::remove_dir_all(scene.root.join("into"));
+    scene.unpack_refused(&bytes, "l", "control character");
+}
+
+#[test]
+fn a_hostile_size_allocates_nothing_and_is_refused() {
+    let scene = Scene::new();
+    // The header says 8 GiB; the archive ends at once.
+    let mut bytes = raw_header(b"huge", b'0', 0o644, 0o77_777_777_777, b"").to_vec();
+    bytes.extend_from_slice(b"short");
+    scene.unpack_refused(&bytes, "huge", "larger than");
+    let _ = std::fs::remove_dir_all(scene.root.join("into"));
+    let roomy = Limits {
+        max_bytes: u64::MAX,
+        ..LIMITS
+    };
+    let refusal = scene.unpack(&bytes, roomy).unwrap_err();
+    assert_eq!(refusal.entry, "huge");
+    assert!(refusal.reason.contains("cut short"), "{refusal}");
+    // Content on a directory, a name twice, a broken checksum, the end
+    // missing.
+    let _ = std::fs::remove_dir_all(scene.root.join("into"));
+    scene.unpack_refused(
+        &archive_of(&[(b"d/", b'5', 0o755, b"xx", b"")]),
+        "d/",
+        "content",
+    );
+    let _ = std::fs::remove_dir_all(scene.root.join("into"));
+    let twice = archive_of(&[
+        (b"a", b'0', 0o644, b"1", b""),
+        (b"a", b'0', 0o644, b"2", b""),
+    ]);
+    scene.unpack_refused(&twice, "a", "twice");
+    let _ = std::fs::remove_dir_all(scene.root.join("into"));
+    let mut broken = archive_of(&[(b"a", b'0', 0o644, b"1", b"")]);
+    broken[0] = b'b';
+    scene.unpack_refused(&broken, "b", "checksum");
+    let _ = std::fs::remove_dir_all(scene.root.join("into"));
+    let unended = raw_header(b"a", b'0', 0o644, 0, b"").to_vec();
+    scene.unpack_refused(&unended, "", "end marker");
+}
+
+#[test]
+fn a_link_swapped_in_while_the_tree_is_read_is_never_followed() {
+    let scene = Scene::new();
+    let tree = scene.tree.clone();
+    std::fs::create_dir(tree.join("sw")).unwrap();
+    std::fs::write(tree.join("sw/x"), b"inside").unwrap();
+    std::fs::create_dir(tree.join("held")).unwrap();
+    std::os::unix::fs::symlink(scene.outside.join("dir"), tree.join("link")).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let swapper = {
+        let stop = stop.clone();
+        let tree = tree.clone();
+        std::thread::spawn(move || {
+            // `sw` is a directory and a link to the canary's directory in
+            // turn, swapped by atomic renames.
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = rustix::fs::renameat_with(
+                    rustix::fs::CWD,
+                    tree.join("sw").as_path(),
+                    rustix::fs::CWD,
+                    tree.join("link").as_path(),
+                    rustix::fs::RenameFlags::EXCHANGE,
+                );
+            }
+        })
+    };
+    let mut refused = 0;
+    for _ in 0..300 {
+        let (packed, bytes) = scene.pack();
+        assert!(
+            !contains(&bytes, SECRET),
+            "the canary was read through a link"
+        );
+        if packed.is_err() {
+            refused += 1;
+        }
+        let _ = walk::check(scene.tree_fd().as_fd(), LIMITS);
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    swapper.join().unwrap();
+    eprintln!("{refused} of 300 packings were refused for a swap");
+    scene.untouched();
+}
+
+#[test]
+fn removing_never_follows_a_link_and_takes_only_names() {
+    let scene = Scene::new();
+    std::fs::create_dir_all(scene.tree.join("a/b")).unwrap();
+    std::os::unix::fs::symlink(&scene.outside, scene.tree.join("a/out")).unwrap();
+    std::fs::hard_link(scene.outside.join("canary"), scene.tree.join("a/b/h")).unwrap();
+    rustix::fs::mknodat(
+        scene.tree_fd().as_fd(),
+        "p",
+        FileType::Fifo,
+        Mode::from_bits_truncate(0o644),
+        0,
+    )
+    .unwrap();
+    let root = scene.root.clone();
+    within(Duration::from_secs(20), move || {
+        let fd =
+            rustix::fs::open(&root, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
+        walk::remove(fd.as_fd(), OsStr::new("tree")).unwrap();
+    });
+    assert!(!scene.tree.exists());
+    // The canary lost the name it had in the tree, nothing more.
+    let after = snapshot(&scene.outside);
+    assert_eq!(after.len(), scene.before.len());
+    assert_eq!(std::fs::read(scene.outside.join("canary")).unwrap(), SECRET);
+    assert!(walk::remove(scene.open(&scene.root).as_fd(), OsStr::new("..")).is_err());
+    assert!(walk::remove(scene.open(&scene.root).as_fd(), OsStr::new("a/b")).is_err());
+}
+
+#[test]
+fn unpacking_as_another_owner_gives_every_entry_to_it() {
+    if skip_unless_root("unpacking as another owner") {
+        return;
+    }
+    let scene = Scene::new();
+    let bytes = archive_of(&[
+        (b"d/", b'5', 0o750, b"", b""),
+        (b"d/f", b'0', 0o640, b"x", b""),
+        (b"d/l", b'2', 0o777, b"", b"/etc/passwd"),
+    ]);
+    let into = scene.root.join("into");
+    std::fs::create_dir(&into).unwrap();
+    archive::unpack_as(
+        &mut &bytes[..],
+        scene.open(&into).as_fd(),
+        LIMITS,
+        Some((12345, 23456)),
+    )
+    .unwrap();
+    for name in ["d", "d/f", "d/l"] {
+        let meta = std::fs::symlink_metadata(into.join(name)).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (12345, 23456), "{name}");
+    }
+    assert_ne!(
+        std::fs::symlink_metadata("/etc/passwd").unwrap().uid(),
+        12345
+    );
+    // And `give_to` gives a tree, links themselves only.
+    walk::give_to(scene.open(&into).as_fd(), 3333, 4444).unwrap();
+    for name in ["", "d", "d/f", "d/l"] {
+        let meta = std::fs::symlink_metadata(into.join(name)).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (3333, 4444), "{name}");
+    }
+    scene.untouched();
+}
+
+#[test]
+fn a_tree_is_made_read_only_and_the_callers() {
+    let scene = Scene::new();
+    std::fs::create_dir(scene.tree.join("lib")).unwrap();
+    std::fs::write(scene.tree.join("lib/plain"), b"x").unwrap();
+    std::fs::write(scene.tree.join("lib/tool"), b"x").unwrap();
+    std::fs::set_permissions(
+        scene.tree.join("lib/tool"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    walk::make_read_only(scene.tree_fd().as_fd()).unwrap();
+    let mode = |p: &str| {
+        std::fs::symlink_metadata(scene.tree.join(p))
+            .unwrap()
+            .mode()
+            & 0o7777
+    };
+    assert_eq!(
+        (mode(""), mode("lib"), mode("lib/plain"), mode("lib/tool")),
+        (0o555, 0o555, 0o444, 0o555)
+    );
+    let me = rustix::process::geteuid().as_raw();
+    assert_eq!(
+        std::fs::metadata(scene.tree.join("lib/plain"))
+            .unwrap()
+            .uid(),
+        me
+    );
+    for p in ["", "lib"] {
+        std::fs::set_permissions(scene.tree.join(p), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    assert!(walk::is_empty(scene.open(&scene.tree.join("lib")).as_fd()).is_ok_and(|e| !e));
+    std::fs::create_dir(scene.root.join("into")).unwrap();
+    assert!(walk::is_empty(scene.open(&scene.root.join("into")).as_fd()).unwrap());
+    walk::empty_dir(scene.tree_fd().as_fd()).unwrap();
+    assert!(walk::is_empty(scene.tree_fd().as_fd()).unwrap());
+    scene.untouched();
+}

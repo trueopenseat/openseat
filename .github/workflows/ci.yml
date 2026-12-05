@@ -195,6 +195,23 @@ jobs:
       # dependencies can be saved.
       - name: Build the tests
         run: cargo test --workspace --locked --no-run
+      # The shim of the `podman` kind (C82) is static, for musl, on both
+      # architectures. rust-lld links the one this machine cannot run.
+      - name: Build the shim static for both architectures
+        run: |
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
+            cargo build --locked --profile shim --target x86_64-unknown-linux-musl -p openseat-shim --bin shim
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C linker=rust-lld" \
+            cargo build --locked --profile shim --target aarch64-unknown-linux-musl -p openseat-shim --bin shim
+          for shim in target/x86_64-unknown-linux-musl/shim/shim target/aarch64-unknown-linux-musl/shim/shim; do
+            file "$shim"
+            if readelf -lW "$shim" | grep -q 'program interpreter' || readelf -dW "$shim" | grep -q '(NEEDED)'; then
+              echo "$shim is not static"
+              exit 1
+            fi
+          done
+          target/x86_64-unknown-linux-musl/shim/shim selftest
       # The neutral suite (C46) fails on a backend it does not know, and
       # names the variable. It fails before its Hub is set up.
       - name: An unknown test backend fails the neutral suite
@@ -229,7 +246,8 @@ jobs:
           OPENSEAT_TEST_UNPRIVILEGED: "1"
         run: cargo test -p openseat-hub --no-default-features --locked --no-fail-fast --lib --test in_process --test foreign_bundles --test testing_backend
       # The tests that need root, last, since what root writes under target
-      # is given back below. The helper's change the owner of files and
+      # is given back below. The shim's give a tree to another user and
+      # plant devices. The helper's change the owner of files and
       # plant set-user-id files and links to check that the helper refuses
       # them, and fail as another user. Of the Hub's, only the unit tests
       # named `as_root_`, which build no Hub: they give a file to another
@@ -239,6 +257,7 @@ jobs:
           OPENSEAT_TEST_AS_ROOT: "1"
         run: |
           sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" "$(which cargo)" test --locked -p openseat-helper
+          sudo --preserve-env=OPENSEAT_TEST_AS_ROOT,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" "$(which cargo)" test --locked --no-fail-fast -p openseat-shim
           sudo --preserve-env=OPENSEAT_TEST_AS_ROOT,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" "$(which cargo)" test --locked -p openseat-hub --lib as_root_
       - name: dex's log
         if: failure()
@@ -524,6 +543,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libpam0g-dev
+      # The package's shim is static, for musl (C82).
+      - name: Add the musl target
+        run: rustup target add x86_64-unknown-linux-musl
       - name: Build the package
         run: scripts/build-release.sh
       # With a throwaway key: signing and verifying work, and a changed
