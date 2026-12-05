@@ -4753,3 +4753,34 @@ These changes follow C119.
 - The drain before the data is handed over asks only for the space's own
   unfinished runs, with growing pauses. The store has a new method for
   this, `list_unfinished_runs_of`, in SQLite and in Postgres.
+
+### Stage 4, piece 4.1-E: changed after its third review
+
+These changes follow C122 and C124(8).
+
+- On the way forward, a `busy` answer to the check that the target is
+  empty, to its preparation, to the hand-over or to the take is asked
+  again with the pauses of a move (1, 5, 15, 60 seconds, then every
+  minute). A move is undone only for a final answer.
+- A deletion that gives up while a move's deployment runs changes
+  nothing: it cancels that deployment only once it holds the move's
+  gate. `openseat_deploy::Running` has a new field, `moving`.
+- `openseat admin status` names a held move from the moment it is held,
+  with the time since which the space is stopped, also before a step
+  failed.
+- Deleting a space asks again, for up to a minute, while a backend
+  answers `busy`. The data of a space without a move is removed before
+  its records; when that fails, the space stays, stopped, and the
+  deletion says why. When the data of a moved space cannot be removed on
+  a backend or with the Hub's user, the deletion says what is left and
+  where, and the move's row keeps it: state `deploying`, phase `left:`
+  and the backends (`openseat_deploy::moving::LEFT`). The housekeeping
+  tries again until it is gone (`RetentionReport::deleted_data` counts
+  those removed), `openseat admin status` names it, and a second deletion
+  reports what is still left. No store change and no migration.
+- The fake backend answers `busy` a given number of times
+  (`busy_times`), cuts a take after its rename (`cut_take`), refuses a
+  hand-over after its walk also on its first try, and can fail
+  `remove_space` (`set_remove_space_error`). Its check that a directory
+  is empty and its preparation refuse while a space is half taken, as
+  the helper does.

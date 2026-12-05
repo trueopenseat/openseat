@@ -1812,8 +1812,9 @@ end: after 1, 5, 15 and 60 seconds, then every minute. It does so also
 after a restart of the Hub. Nothing else waits for it: other spaces
 start, and later rebuilds run.
 
-`openseat admin status` names each such space, with the backends, how
-often the step was tried, when last, and its error.
+`openseat admin status` names each such space from the moment the move
+stops it, with the backends and since when the space is stopped; once a
+step failed, also how often it was tried, when last, and its error.
 `openseat admin rebuilds <id>` shows the space's row of the move: its
 state stays `deploying`, its `phase` says where the move is, and its
 reason says how often and when the step was tried last, with the error.
@@ -1825,6 +1826,11 @@ reason says how often and when the step was tried last, with the error.
 | `taken` | With the Hub's user, or taken by the new backend. | The take, to its end, then the new backend hands the data back. |
 | `deploying`, `giving_back` | On the new backend. | The new backend hands the data back to the Hub's user. |
 | `given_back` | With the Hub's user. | The old backend takes it. |
+
+On the way forward, a backend that answers `busy` (a unit of the space's
+user is still stopping) is asked again after 1, 5, 15 and 60 seconds,
+then every minute, and the move goes on when it answers. Only a final
+answer undoes the move.
 
 A step is repeated when its error does not show that nothing was
 changed: a helper that did not answer, a walk of the data stopped
@@ -1848,7 +1854,19 @@ Deleting the space ends the tries and removes its data on both backends
 and with the Hub's user. If a step is under way, the deletion waits for
 it up to a minute. If the step does not end in that time, the deletion
 is refused with `deploy.in_progress`; the move goes on as before, and the
-space can be deleted again.
+space can be deleted again. A deletion that is refused changes nothing:
+the move's deployment is stopped only once the deletion holds the move.
+
+A deletion asks again, for up to a minute, while a backend answers
+`busy`. When the data of a space without a move cannot be removed, the
+space is not deleted: it stays, stopped, and the deletion says why;
+delete it again. When a deleted space's data cannot be removed on a
+backend or with the Hub's user after a move, the space is deleted and
+the deletion says what is left and where. Its row of the move keeps the
+state `deploying` with the phase `left:` and the backends, the Hub tries
+again in its housekeeping until the data is gone, and
+`openseat admin status` names it until then. A second deletion of the
+space says what is still left.
 
 ### A variant's address is not found
 

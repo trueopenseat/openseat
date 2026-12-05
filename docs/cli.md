@@ -722,7 +722,11 @@ kind supports it.
 *   Deleting the space ends the attempts and removes its data on both
     backends. A step under way ends first; if it takes more than a
     minute, the deletion is refused with `deploy.in_progress`, the move
-    goes on as before, and the space can be deleted again.
+    goes on as before, and the space can be deleted again. Data that
+    cannot be removed yet is named by the deletion and by
+    `openseat admin status`, and the Hub removes it later.
+*   A backend that answers `busy` on the way forward is asked again; only
+    a final answer undoes the move.
 *   A cancel of the rebuild lets the move under way end as it would have.
     A cancel of the move's deployment undoes the move; an operation on
     the data that has begun ends first.
