@@ -790,6 +790,18 @@ fn agrees(outcome: &Outcome, response: &Value) {
     }
 }
 
+/// The body a recorded create sent, with the `HOME` every body names
+/// since C127(6) where the recording was made before (nothing else of it
+/// changes): the instance's working directory. Any other call's, and a
+/// create recorded with `HOME`, as recorded.
+fn as_sent_now(name: &str, recorded: &Value) -> Value {
+    let mut body = recorded.clone();
+    if name.starts_with("create") && body.is_object() && body["env"].get("HOME").is_none() {
+        body["env"]["HOME"] = body["work_dir"].clone();
+    }
+    body
+}
+
 fn request_body(seen: &Seen) -> Value {
     if seen.body.is_empty() {
         Value::Null
@@ -824,7 +836,7 @@ async fn each_call_sends_what_its_fixture_expects_and_reads_its_answer() {
         );
         assert_eq!(
             request_body(&seen[0]),
-            request["body"],
+            as_sent_now(name, &request["body"]),
             "{name}: the body sent"
         );
         let status = fx["response"]["status"].as_u64().unwrap() as u16;
@@ -852,7 +864,11 @@ fn the_create_fixtures_send_the_instance_body() {
     for name in ["create", "create-absent-image"] {
         let fx = fixture(name);
         let image = arg(&fx["args"], "image");
-        assert_eq!(fx["request"]["body"], fill(&template, image), "{name}");
+        assert_eq!(
+            as_sent_now(name, &fx["request"]["body"]),
+            fill(&template, image),
+            "{name}"
+        );
     }
     // The network's: exactly what `create_body` makes for an instance
     // with `Net::Pasta`, and differing from the instance's only in the
@@ -861,8 +877,11 @@ fn the_create_fixtures_send_the_instance_body() {
     let image = arg(&fx["args"], "image");
     let mut plan = instance_plan(image);
     plan.network = Net::Pasta;
-    assert_eq!(fx["request"]["body"], body(&plan));
-    let mut without = fx["request"]["body"].clone();
+    assert_eq!(
+        as_sent_now("create-network", &fx["request"]["body"]),
+        body(&plan)
+    );
+    let mut without = as_sent_now("create-network", &fx["request"]["body"]);
     let instance = fill(&template, image);
     for field in ["netns", "network_options", "dns_server"] {
         assert_ne!(without[field], instance[field], "{field}");
@@ -1747,21 +1766,31 @@ fn the_shim_is_the_entrypoint_and_the_command_its_arguments() {
 }
 
 #[test]
-fn the_environment_is_path_and_lang_only() {
+fn the_environment_is_path_lang_and_home_only() {
     each_body(|plan, b| {
         assert_eq!(b["unsetenvall"], json!(true));
         assert_eq!(b["env_host"], json!(false));
         assert_eq!(b["httpproxy"], json!(false));
+        // HOME is the body's own (C127(6)): `/root` for maintenance, the
+        // working directory for every other role.
+        let home = if plan.role == Role::Maint {
+            "/root".to_owned()
+        } else {
+            plan.work_dir.to_string_lossy().into_owned()
+        };
         assert_eq!(
             b["env"],
-            json!({"PATH": plan.image_env.path, "LANG": plan.image_env.lang}),
+            json!({"PATH": plan.image_env.path, "LANG": plan.image_env.lang, "HOME": home}),
             "{:?}",
             plan.role
         );
     });
     let mut plan = plan(Role::Instance);
     plan.image_env.lang = None;
-    assert_eq!(body(&plan)["env"], json!({"PATH": plan.image_env.path}));
+    assert_eq!(
+        body(&plan)["env"],
+        json!({"PATH": plan.image_env.path, "HOME": plan.work_dir})
+    );
 }
 
 #[test]
@@ -1947,7 +1976,8 @@ fn the_instance_fixture_differs_from_the_reference_only_where_it_must() {
         ),
         (
             "env",
-            "the image's LANG beside PATH; the experiment's own variable is not the Hub's",
+            "the image's LANG beside PATH, and HOME the working directory (C127(6)); the \
+             experiment's own variable is not the Hub's",
         ),
         (
             "labels",
@@ -4205,7 +4235,7 @@ fn a_container_is_compared_once_initialised_never_only_created() {
     let id = initialised["Id"].as_str().unwrap();
     assert!(env.contains(&"HOME=/root"), "{env:?}");
     assert!(env.contains(&format!("HOSTNAME={}", &id[..drift::SHORT_ID]).as_str()));
-    assert_eq!(drift::home_of(&plan), "/root");
+    assert_eq!(spec::home_of(&plan), "/root");
     // Initialised, a value `init` gives that is not as recorded differs.
     for (change, what) in [
         (
@@ -4229,6 +4259,17 @@ fn a_container_is_compared_once_initialised_never_only_created() {
             Box::new(|b: &mut Value| {
                 let env = b["Config"]["Env"].as_array_mut().unwrap();
                 env.retain(|e| !e.as_str().unwrap().starts_with("HOME="));
+            }),
+            "the environment",
+        ),
+        // C127(6): a home from the image's user database, not the body's.
+        (
+            Box::new(|b: &mut Value| {
+                for e in b["Config"]["Env"].as_array_mut().unwrap() {
+                    if e.as_str().unwrap().starts_with("HOME=") {
+                        *e = json!("HOME=/var/lib/elsewhere");
+                    }
+                }
             }),
             "the environment",
         ),

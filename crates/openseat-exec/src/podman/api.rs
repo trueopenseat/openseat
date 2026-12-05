@@ -1576,6 +1576,11 @@ pub struct ContainerSummary {
     /// the Hub could not remove may still have mounted (C122(5)).
     #[serde(rename = "Mounts", default, deserialize_with = "nullable")]
     pub mounts: Vec<String>,
+    /// Its command: the arguments after the entrypoint (for maintenance,
+    /// `maint <op> ...`): what a maintenance container that may still run
+    /// acts on (C127(5)).
+    #[serde(rename = "Command", default, deserialize_with = "nullable")]
+    pub command: Vec<String>,
 }
 
 #[cfg(test)]

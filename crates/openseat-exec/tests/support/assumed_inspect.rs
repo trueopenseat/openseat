@@ -8,8 +8,9 @@
 //!
 //! The roots' masks (C116(1)) are written as `HostConfig.Tmpfs` shows
 //! `/tmp`, with the body's options in order but `notmpcopyup`, then
-//! `rprivate` (and no `tmpcopyup`), and not in `Mounts`; `HOME` is `/root`
-//! for the id 0. The recorded maintenance container
+//! `rprivate` (and no `tmpcopyup`), and not in `Mounts`; `HOME` is the
+//! body's (where a body names none, `/root` for the id 0 and the working
+//! directory otherwise, as recorded). The recorded maintenance container
 //! (`inspect-maint-initialized.json`) is compared by `podman_api.rs`
 //! itself; this answer stands in for the bodies that were not recorded
 //! (`podman_maint.rs` builds it on `inspect-initialized.json`, the state in
@@ -60,13 +61,16 @@ pub fn assumed_inspect(recorded: &Value, body: &Value, id: &str) -> Value {
             }
         }
     }
-    // HOME: `/root` for the id 0, which the image's user database names
-    // (recorded for maintenance); the working directory where the image
-    // does not know the user (recorded for an instance).
-    let home = if body["user"].as_str().is_some_and(|u| u.starts_with("0:")) {
-        "/root"
-    } else {
-        body["work_dir"].as_str().unwrap_or("/")
+    // HOME: the body's own (C127(6): every body of the Hub's names it,
+    // and a value the body gives is kept, assumed until the recorder's two
+    // cases show it). A body without one (the recorded bodies) gets what
+    // the recording shows: `/root` for the id 0, which the image's user
+    // database names; the working directory where the image does not
+    // know the user.
+    let home = match body["env"]["HOME"].as_str() {
+        Some(home) => home,
+        None if body["user"].as_str().is_some_and(|u| u.starts_with("0:")) => "/root",
+        None => body["work_dir"].as_str().unwrap_or("/"),
     };
     env.push(json!(format!("HOME={home}")));
     env.push(json!(format!(

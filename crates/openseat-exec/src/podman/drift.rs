@@ -26,7 +26,9 @@
 //! `inspect-initialized.json`, `inspect.json`, and the same for a
 //! maintenance container) shows that a container only created is not yet
 //! what will run: `init` adds Podman's two annotations ([`ANNOTATIONS`])
-//! and the variables `HOME` and `HOSTNAME`; from `initialized` to running
+//! and the variables `HOME` and `HOSTNAME` (`HOME` because the recorded
+//! body named none; every body of the Hub's names it now, C127(6), and
+//! the answer must keep the body's); from `initialized` to running
 //! only the state changes. So the kind creates, initialises (`init`),
 //! inspects, compares, and only then starts. An answer in another state
 //! than [`COMPARED_STATES`] (a container only created) is never taken as
@@ -156,25 +158,15 @@ pub const OMITS_EMPTY: &[&str] = &["4.9."];
 /// none of `rw`, `exec`, `suid`, `dev` or `tmpcopyup`.
 pub const MASK_OPTIONS: [&str; 4] = ["ro", "nosuid", "nodev", "noexec"];
 
-/// The variables Podman 4.9 adds to the body's `PATH` and `LANG` at
-/// `init`: the user's home ([`home_of`]) and the container's host name,
-/// its short id (recorded).
-pub const ADDED_ENV: [&str; 2] = ["HOME", "HOSTNAME"];
+/// The variable Podman 4.9 adds to the body's `PATH`, `LANG` and `HOME`
+/// at `init`: the container's host name, its short id (recorded). `HOME`
+/// is the body's own ([`spec::home_of`], C127(6)): Podman adds one only
+/// where the body names none, from the image's user database, which the
+/// kind never relies on.
+pub const ADDED_ENV: [&str; 1] = ["HOSTNAME"];
 
 /// The length of the short id Podman gives a container as its host name.
 pub const SHORT_ID: usize = 12;
-
-/// `HOME` as Podman 4.9 gives it for the plan's user, as recorded: `/root`
-/// for the id 0 (the maintenance image's own user database names it); the
-/// working directory for a user the image does not know, which every
-/// other role's is.
-pub fn home_of(plan: &ContainerPlan) -> String {
-    if plan.user.0 == 0 {
-        "/root".to_owned()
-    } else {
-        plan.work_dir.to_string_lossy().into_owned()
-    }
-}
 
 /// Every field of the create body that [`differences`] compares, as a path
 /// of keys in the body (`.` between keys), with what each reports when it
@@ -302,14 +294,19 @@ pub const NOT_COMPARED: &[(&str, &str)] = &[
         "seccomp_policy",
         "not in the answer. Stands in: `SecurityOpt` holds no `seccomp=` (a filter turned off \
          from the command line); `Seccomp: 2` in /proc/1/status shows that some filter is in \
-         force, not which; which one is told by 4.3-F's establishment, where a user-namespace \
-         attempt (`unshare`) answers \"not permitted\" only under the Hub's filter (C120(5))",
+         force, not which. Until 4.3-F, nothing on the operator's host tells which: 4.3-F's \
+         establishment will try a user namespace (`unshare`), which answers \"not permitted\" \
+         under the Hub's filter (C120(5)). Where the host forbids user namespaces to everyone \
+         (`user.max_user_namespaces` 0), Podman's default filter answers the same, and the \
+         attempt cannot tell the two apart",
     ),
     (
         "seccomp_profile_path",
         "not in the answer (the path is in the runtime's own config.json only), and Podman's \
-         default filter would also give `Seccomp: 2`. Stands in: 4.3-F's establishment's \
-         user-namespace attempt, which tells the Hub's filter from Podman's default (C120(5))",
+         default filter would also give `Seccomp: 2`. Until 4.3-F, nothing on the operator's \
+         host stands in: 4.3-F's establishment will try a user namespace, which tells the Hub's \
+         filter from Podman's default (C120(5)) only where the host lets some user make one; \
+         where it forbids them to everyone, the attempt cannot tell the two apart",
     ),
     (
         "read_only_tmpfs",
@@ -318,11 +315,12 @@ pub const NOT_COMPARED: &[(&str, &str)] = &[
     ),
     (
         "network_options",
-        "pasta's options are not in an answer of Podman 4.9. Stands in: `NetworkMode`, and, on \
-         the operator's host, 4.3-F's establishment: a probe container with an allowed network \
-         tries a listener the Hub opens on the host's loopback, through its own loopback and \
-         through the gateway's address, and any reach refuses `allow` (C120(5)). The research \
-         recorder keeps pasta's arguments of one recording only; it is not a check at run time",
+        "pasta's options are not in an answer of Podman 4.9. Stands in: `NetworkMode`. Until \
+         4.3-F, nothing more on the operator's host: 4.3-F's establishment will have a probe \
+         container with an allowed network try a listener the Hub opens on the host's \
+         loopback, through its own loopback and through the gateway's address, and any reach \
+         will refuse `allow` (C120(5)). The research recorder keeps pasta's arguments of one \
+         recording only; it is not a check at run time",
     ),
     (
         "mounts[tmpfs].source",
@@ -433,9 +431,8 @@ fn caps(value: &Option<Value>) -> Option<BTreeSet<String>> {
 ///     compared and the state is the one difference;
 /// *   the annotations: exactly [`ANNOTATIONS`], and the set-up's canary
 ///     ([`CONF_CANARY_KEY`]) when `setup` says the host has the set-up;
-/// *   the environment: the plan's `PATH` and `LANG`, `HOME` as Podman
-///     gives it for the plan's user ([`home_of`]) and `HOSTNAME` the short
-///     id, and nothing else;
+/// *   the environment: the plan's `PATH`, `LANG` and `HOME`
+///     ([`spec::home_of`]) and `HOSTNAME` the short id, and nothing else;
 /// *   the time zone: none; no sysctl.
 ///
 /// What the answer or `info` does not say is a difference, never taken
@@ -583,10 +580,9 @@ pub fn differences(
         differ(
             "the environment",
             format!(
-                "`PATH` and `LANG` of the plan, and only {} added (`HOME` {}, `HOSTNAME` the \
-                 short id)",
-                ADDED_ENV.join(" and "),
-                home_of(plan)
+                "`PATH`, `LANG` and `HOME` ({}) of the plan, and only {} added (the short id)",
+                spec::home_of(plan),
+                ADDED_ENV.join(" and ")
             ),
             // Values are not shown: only the names.
             match &config.env {
@@ -947,7 +943,7 @@ fn tmpfs_right(tmpfs: Option<&BTreeMap<String, String>>, plan: &ContainerPlan) -
         })
 }
 
-/// `PATH` and `LANG` exactly the plan's, `HOME` [`home_of`] and
+/// `PATH`, `LANG` and `HOME` exactly the plan's ([`spec::home_of`]) and
 /// `HOSTNAME` the short id of `id`, and no other name; each name once.
 fn env_right(env: &Option<Vec<String>>, plan: &ContainerPlan, id: &str) -> bool {
     let Some(env) = env else {
@@ -963,7 +959,7 @@ fn env_right(env: &Option<Vec<String>>, plan: &ContainerPlan, id: &str) -> bool 
         }
     }
     let lang = plan.image_env.lang.as_deref();
-    let home = home_of(plan);
+    let home = spec::home_of(plan);
     let short = id.get(..SHORT_ID);
     seen.get("PATH") == Some(&plan.image_env.path.as_str())
         && seen.get("LANG").copied() == lang
@@ -972,7 +968,7 @@ fn env_right(env: &Option<Vec<String>>, plan: &ContainerPlan, id: &str) -> bool 
         && seen.get("HOSTNAME").copied() == short
         && seen
             .keys()
-            .all(|k| *k == "PATH" || *k == "LANG" || ADDED_ENV.contains(k))
+            .all(|k| ["PATH", "LANG", "HOME"].contains(k) || ADDED_ENV.contains(k))
 }
 
 /// What is wrong with the mounts, if anything.
