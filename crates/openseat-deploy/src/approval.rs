@@ -228,6 +228,9 @@ pub fn view(approved: &Approved, space: &Space) -> OwnerApproval {
         approved_state,
         current_state: current,
         changed: Vec::new(),
+        // Shown from stage 4's approval of the backend on.
+        backend: None,
+        backend_unprotected: false,
     }
 }
 
@@ -286,6 +289,8 @@ pub fn everything(space: &Space, by: UserId, now: Millis) -> Approved {
         version_at: Some(now),
         settings_at: Some(now),
         secrets_at: Some(now),
+        // The backend is approved by stage 4's own rule, not here yet.
+        backend: None,
     }
 }
 
@@ -375,6 +380,7 @@ mod tests {
             active_version_id: Some(VersionId::new()),
             secrets_revision: 1,
             node_id: "n".into(),
+            backend: None,
         }
     }
 

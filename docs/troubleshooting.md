@@ -1477,6 +1477,96 @@ the project file of the active version, or the settings it kept.
 `openseat variants` lists them. A variant that a deployment removed is
 unknown, though the Hub keeps its outputs for seven days.
 
+### `backend.unknown`
+
+HTTP 400. Fault: bundle.
+
+The project file's `[backend] name` names no backend of this Hub. The
+names are those of the `[[backends]]` entries of the Hub's
+configuration; a Hub without the table has one backend, `default`.
+Remove `[backend]` to use the space's backend, or name one that exists.
+
+### `backend.closed`
+
+HTTP 409. Fault: caller.
+
+The backend is closed for new spaces. A space's first deployment to it,
+or a move to it, is refused; spaces already on it go on as before. Name
+another backend, or ask an administrator to open it.
+
+### `backend.not_allowed`
+
+HTTP 403. Fault: caller.
+
+The backend admits only members of the groups its `publishers` lists,
+and the user who started the deployment, the rollback or the rebuild is
+not one of them. Name another backend, or ask an administrator to add
+you to one of the groups.
+
+### `backend.mismatch`
+
+HTTP 409. Fault: caller.
+
+The project file names a backend that is not the space's, or a rollback
+was asked for to a version made on another backend. A space stays on
+the backend of its first deployment; only an administrator moves it.
+Change `[backend] name` to the space's backend, or remove it. `openseat
+status <space>` shows the space's backend.
+
+### `backend.stopped`
+
+HTTP 503. Fault: operator.
+
+The space's backend was stopped by an administrator. Its spaces serve
+the "unavailable" page, and nothing is started on it. An administrator
+opens it again with `openseat admin backends open <name>`.
+
+### `backend.missing`
+
+HTTP 503. Fault: operator.
+
+The space's backend is recorded in the database but no longer in the
+configuration. Its spaces are not started, and their deletion is
+refused, until the `[[backends]]` entry is put back with the same name
+and kind. Put the entry back, restart the Hub, and move the spaces off
+it before removing it again.
+
+### `backend.weaker`
+
+HTTP 409. Fault: caller.
+
+A move was asked for to a backend that lacks a protection the space's
+backend has, for instances or for builds. The answer names the
+protections. Choose another backend, or confirm with `--allow-weaker`.
+
+### `backend.is_default`
+
+HTTP 409. Fault: caller.
+
+The default backend cannot be closed: a space that names no backend
+goes there. Make another backend the default first (`default = true` in
+its `[[backends]]` entry, then restart the Hub), then close this one.
+
+### `safeguards.backend_unprotected`
+
+HTTP 409. Fault: operator.
+
+A backend of this Hub runs content as the Hub's own user, without
+separating it from the Hub or from other spaces, so that content could
+read what the Hub stores. The Hub therefore stores no secret, creates no
+integration, stores no connection and releases no external token. This
+is a test installation, and it cannot hold them. Deleting them stays
+allowed. An operator who accepts that every publisher gets every
+external token sets `[safeguards] allow_unprotected = true`, which is
+accepted only for a Hub reached on this machine.
+
+### `rebuild.in_progress`
+
+HTTP 409. Fault: caller.
+
+A rebuild is already running; there is one at a time. Wait for it to
+end, or cancel it with `openseat admin rebuilds <id> --cancel`.
+
 ## Problems without a code
 
 ### A variant's address is not found

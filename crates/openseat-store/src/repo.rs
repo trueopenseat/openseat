@@ -23,15 +23,18 @@ use crate::model::{
     StrayUnit, Token, User, Version,
 };
 use crate::model::{Activated, GoneVariant, PurgedVariant};
+use crate::model::{BackendRow, KindClash, ProtectionCheck, RebuildRow, RebuildSpaceRow};
 use openseat_types::api::integrations::ConnectionState;
+use openseat_types::api::rebuilds::RebuildState;
 use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, EventId,
-    ForeignBundleId, GrantId, GroupId, IntegrationId, MailId, OutputId, RunId, SessionId, SpaceId,
-    TokenId, UserId, VersionId,
+    ForeignBundleId, GrantId, GroupId, IntegrationId, MailId, OutputId, RebuildId, RunId,
+    SessionId, SpaceId, TokenId, UserId, VersionId,
 };
 use openseat_types::{Error, ErrorCode};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
@@ -1567,6 +1570,126 @@ pub trait VariantRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<PurgedVariant>>> + Send;
 }
 
+/// Backends and what each space, version, run and environment runs on
+/// (stage 4). A backend is named by its name; the rows that name one have
+/// no declared key to `backends`, so that they outlive its entry.
+pub trait BackendRepo: Send + Sync {
+    /// Records each configured backend, as (name, kind), that the store
+    /// does not know yet, in the state `open`. Returns the names the store
+    /// records with another kind; changes nothing else.
+    fn sync_backends(
+        &self,
+        configured: &[(String, String)],
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<KindClash>>> + Send;
+    /// Every recorded backend, by name.
+    fn backends(&self) -> impl Future<Output = StoreResult<Vec<BackendRow>>> + Send;
+    /// The recorded state of a backend; `None` when it is not recorded.
+    fn backend_state(&self, name: &str)
+    -> impl Future<Output = StoreResult<Option<String>>> + Send;
+    /// Stores a backend's state. [`StoreError::NotFound`] when it is not
+    /// recorded. Returns the row as stored.
+    fn set_backend_state(
+        &self,
+        name: &str,
+        state: &str,
+        by: Option<UserId>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<BackendRow>> + Send;
+    /// How many spaces have a deployment and no backend.
+    fn unassigned(&self) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Assigns `name`, in one step, to every space that has a deployment
+    /// and no backend, to every version and environment with no backend,
+    /// and to every approval by a space's owner with no backend whose
+    /// space then has `name`. Rows that have a backend are left alone.
+    /// Returns how many spaces it assigned.
+    fn assign_unassigned(
+        &self,
+        name: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// A space's backend; `None` when it has none or does not exist.
+    fn space_backend(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Option<String>>> + Send;
+    fn version_backend(
+        &self,
+        version: VersionId,
+    ) -> impl Future<Output = StoreResult<Option<String>>> + Send;
+    /// The backend of a run: its version's.
+    fn run_backend(&self, run: RunId) -> impl Future<Output = StoreResult<Option<String>>> + Send;
+    /// The backend of the environment with this key.
+    fn environment_backend(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = StoreResult<Option<String>>> + Send;
+    /// Writes a space's backend when it has none. Returns the backend
+    /// recorded, which is another name when one was recorded before.
+    /// [`StoreError::NotFound`] when the space does not exist.
+    fn record_space_backend(
+        &self,
+        space: SpaceId,
+        name: &str,
+    ) -> impl Future<Output = StoreResult<String>> + Send;
+    /// Moves a space from `from` to `to`. [`StoreError::Conflict`] when its
+    /// backend is not `from`, [`StoreError::NotFound`] when it does not
+    /// exist.
+    fn set_space_backend(
+        &self,
+        space: SpaceId,
+        from: &str,
+        to: &str,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// The spaces on a backend, by id.
+    fn spaces_on(&self, name: &str) -> impl Future<Output = StoreResult<Vec<SpaceId>>> + Send;
+    /// How many spaces each backend has; a backend with none is left out.
+    fn space_counts(&self) -> impl Future<Output = StoreResult<BTreeMap<String, u64>>> + Send;
+    /// Stores what a backend established, in place of what it had.
+    fn record_protections(
+        &self,
+        check: &ProtectionCheck,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn protections(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = StoreResult<Option<ProtectionCheck>>> + Send;
+}
+
+/// Rebuilds of spaces (stage 4). At most one is running.
+pub trait RebuildRepo: Send + Sync {
+    /// Stores a rebuild and its spaces in one step. `false`, and nothing
+    /// stored, when a rebuild is running. Safe to repeat, as an insert.
+    fn insert_rebuild(
+        &self,
+        rebuild: &RebuildRow,
+        spaces: &[RebuildSpaceRow],
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// A rebuild with its spaces in order.
+    fn rebuild(
+        &self,
+        id: RebuildId,
+    ) -> impl Future<Output = StoreResult<Option<(RebuildRow, Vec<RebuildSpaceRow>)>>> + Send;
+    /// The running rebuild, if there is one.
+    fn running_rebuild(
+        &self,
+    ) -> impl Future<Output = StoreResult<Option<(RebuildRow, Vec<RebuildSpaceRow>)>>> + Send;
+    /// Stores the state, phase, deployment and reason of one space of a
+    /// rebuild. [`StoreError::NotFound`] when the row does not exist.
+    fn update_rebuild_space(
+        &self,
+        row: &RebuildSpaceRow,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Ends a running rebuild in `state`. [`StoreError::Conflict`] when it
+    /// is not running, [`StoreError::NotFound`] when it does not exist.
+    fn finish_rebuild(
+        &self,
+        id: RebuildId,
+        state: RebuildState,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<RebuildRow>> + Send;
+}
+
 /// Everything a database implementation provides.
 pub trait Store:
     UserRepo
@@ -1589,6 +1712,8 @@ pub trait Store:
     + SamlRepo
     + HostAccountRepo
     + VariantRepo
+    + BackendRepo
+    + RebuildRepo
 {
 }
 
@@ -1613,5 +1738,7 @@ impl<T> Store for T where
         + SamlRepo
         + HostAccountRepo
         + VariantRepo
+        + BackendRepo
+        + RebuildRepo
 {
 }

@@ -39,7 +39,8 @@ pub fn layout(config: &HubConfig) -> Layout {
     let data = &config.server.data_dir;
     match config.default_backend().kind {
         BackendKind::Systemd => Layout::new(data, DEFAULT_RUN_DIR),
-        BackendKind::Process => Layout::new(data, data.join("run")),
+        // `process`, and the `test` kind of test builds.
+        _ => Layout::new(data, data.join("run")),
     }
 }
 
@@ -407,10 +408,7 @@ pub fn build_settings(config: &HubConfig) -> BuildSettings {
             })
             .collect()
     };
-    let backend = match config.default_backend().kind {
-        BackendKind::Systemd => "systemd",
-        BackendKind::Process => "process",
-    };
+    let backend = config.default_backend().kind.as_str();
     let scripts = |language: ScriptLanguage| {
         openseat_content::RUNTIME_SCRIPTS
             .iter()

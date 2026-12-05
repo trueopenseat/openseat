@@ -160,6 +160,9 @@ pub async fn space_out(app: &App, space: model::Space, viewer: UserId) -> ApiRes
         revision: space.revision,
         created_at: Timestamp::from_millis(space.created_at),
         updated_at: Timestamp::from_millis(space.updated_at),
+        backend: None,
+        unprotected: Vec::new(),
+        state_detail: None,
     })
 }
 

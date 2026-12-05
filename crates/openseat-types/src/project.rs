@@ -49,6 +49,21 @@ pub struct AccessTable {
     pub visibility: Option<Visibility>,
 }
 
+/// The `[backend]` table (stage 4): where the space runs. Read at its
+/// first deployment; afterwards a name other than the space's backend
+/// fails the plan phase.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendTable {
+    /// A backend of the Hub's configuration. Without it, the space's
+    /// backend, or the default one for a new space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// An image of the backend. Has no effect on a backend without images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+}
+
 /// A value of a type setting in `[runtime]`. The content type declares which
 /// settings exist; they are texts.
 pub type RuntimeTable = BTreeMap<String, String>;
@@ -87,6 +102,9 @@ pub struct ProjectFile {
     /// are space settings; checked in the plan phase.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub variants: BTreeMap<VariantName, VariantEntry>,
+    /// Where the space runs (stage 4).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub backend: BackendTable,
 }
 
 /// A `[variants.<name>]` table of the project file, as written.
@@ -203,6 +221,15 @@ impl ProjectFile {
             .map_err(|e| bad(format!("{FILE_NAME} is not valid: {e}")))?;
         if file.space.content_type.is_empty() {
             return Err(bad(format!("{FILE_NAME}: `[space] type` is empty")));
+        }
+        for (key, value) in [("name", &file.backend.name), ("image", &file.backend.image)] {
+            if let Some(value) = value
+                && !crate::config::is_backend_name(value)
+            {
+                return Err(bad(format!(
+                    "{FILE_NAME}: `[backend] {key}` `{value}` may only have letters, digits and `-`"
+                )));
+            }
         }
         Ok(file)
     }
@@ -340,6 +367,28 @@ visibility = "all_users"
         assert!(refused(&format!("{head}[surprise]\nx = 1\n")).contains("surprise"));
         assert!(refused(&format!("{head}[runtime]\npython = 3.13\n")).contains("python"));
         assert!(refused(&format!("{head}# {}\n", "x".repeat(MAX_SIZE))).contains("larger"));
+    }
+
+    #[test]
+    fn the_backend_table_names_a_backend_and_an_image() {
+        let head = "schema_version = 1\n[space]\nname = \"a\"\ntype = \"fastapi\"\n";
+        let p = ProjectFile::parse(&format!(
+            "{head}[backend]\nname = \"gpu\"\nimage = \"ubuntu-24\"\n"
+        ))
+        .unwrap();
+        assert_eq!(p.backend.name.as_deref(), Some("gpu"));
+        assert_eq!(p.backend.image.as_deref(), Some("ubuntu-24"));
+        assert_eq!(ProjectFile::parse(&p.to_toml()).unwrap(), p);
+        // Without it, nothing is written: the file serialises as before.
+        let plain = ProjectFile::parse(head).unwrap();
+        assert_eq!(plain.backend, BackendTable::default());
+        assert!(!plain.to_toml().contains("backend"));
+        assert!(!serde_json::to_string(&plain).unwrap().contains("backend"));
+        assert!(refused(&format!("{head}[backend]\nname = \"a b\"\n")).contains("[backend] name"));
+        assert!(
+            refused(&format!("{head}[backend]\nimage = \"a/b\"\n")).contains("[backend] image")
+        );
+        assert!(refused(&format!("{head}[backend]\nkind = \"x\"\n")).contains("kind"));
     }
 
     #[test]

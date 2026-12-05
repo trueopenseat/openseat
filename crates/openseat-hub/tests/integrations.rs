@@ -973,6 +973,7 @@ async fn bound_space(
         secrets_revision: 0,
         node_id: f.app.deployer.config().node_id.clone(),
         external: None,
+        backend: None,
     };
     f.app.store.insert_space(&space).await.unwrap();
     f.app
@@ -1460,6 +1461,7 @@ async fn a_variant_run_whose_values_no_longer_hold_withholds_the_owners_token() 
             environment_id: None,
             interpreter_version: None,
             interpreter_path: None,
+            backend: None,
             settings: Default::default(),
             params: serde_json::from_value(serde_json::json!({
                 "region": { "type": "string", "default": "EMEA" }

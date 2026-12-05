@@ -4,6 +4,7 @@
 //!
 //! Failures are panics, as in any test.
 
+pub mod backends;
 pub mod concurrency;
 pub mod crud;
 pub mod host_accounts;
@@ -89,6 +90,11 @@ where
     integrations::self_access_and_approval(&open().await).await;
     crud::deleting_a_space_with_all_it_owns(&open().await).await;
     crud::deleting_a_user(&open().await).await;
+    backends::backends_and_their_states(&open().await).await;
+    backends::the_backend_of_a_space_version_run_and_environment(&open().await).await;
+    backends::assigning_what_has_no_backend(&open().await).await;
+    backends::one_running_rebuild(&open().await).await;
+    backends::deleting_what_a_rebuild_names(&open().await).await;
     crud::user_numbers_token_forms_and_sign_in_times(&open().await).await;
     host_accounts::several_counts_in_one_step(&open().await).await;
     host_accounts::identities_sharing_a_uid_or_a_name(&open().await).await;
@@ -155,6 +161,7 @@ pub(crate) fn space(name: &str, owner: &User) -> Space {
         active_version_id: None,
         secrets_revision: 0,
         node_id: "node-1".to_owned(),
+        backend: None,
     }
 }
 
@@ -378,6 +385,7 @@ pub(crate) fn version(of: &Bundle) -> Version {
         interpreter_path: Some("/opt/python/3.13.1/bin/python3".to_owned()),
         settings: SpaceSettings::default(),
         params: Default::default(),
+        backend: None,
     }
 }
 
@@ -393,5 +401,6 @@ pub(crate) fn environment(key: &str) -> Environment {
         state: EnvironmentState::Building,
         size: None,
         last_used_at: T0,
+        backend: None,
     }
 }

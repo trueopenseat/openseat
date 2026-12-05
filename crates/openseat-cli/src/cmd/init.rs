@@ -561,6 +561,7 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
         access: AccessTable::default(),
         params: Default::default(),
         variants: Default::default(),
+        backend: Default::default(),
     };
     let text = file.to_toml();
     // What is written must be what a deployment reads.

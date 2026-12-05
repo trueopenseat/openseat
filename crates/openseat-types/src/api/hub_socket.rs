@@ -192,6 +192,12 @@ pub struct OwnerApproval {
     /// with who changed each last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed: Vec<StateChange>,
+    /// The backend the owner approved (stage 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Whether the space's backend is unprotected (stage 4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backend_unprotected: bool,
 }
 
 /// A part of a space's state that differs from what its owner approved.
@@ -298,6 +304,35 @@ pub fn return_path_problem(value: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_approval_without_a_backend_serialises_as_before() {
+        let mut approval = OwnerApproval {
+            approved: true,
+            approved_state: Some("sha256:a".into()),
+            current_state: "sha256:a".into(),
+            changed: Vec::new(),
+            backend: None,
+            backend_unprotected: false,
+        };
+        let before = serde_json::json!({
+            "approved": true, "approved_state": "sha256:a", "current_state": "sha256:a"
+        });
+        assert_eq!(serde_json::to_value(&approval).unwrap(), before);
+        assert_eq!(
+            serde_json::from_value::<OwnerApproval>(before).unwrap(),
+            approval
+        );
+        approval.backend = Some("default".into());
+        approval.backend_unprotected = true;
+        let value = serde_json::to_value(&approval).unwrap();
+        assert_eq!(value["backend"], "default");
+        assert_eq!(value["backend_unprotected"], true);
+        assert_eq!(
+            serde_json::from_value::<OwnerApproval>(value).unwrap(),
+            approval
+        );
+    }
 
     #[test]
     fn a_return_path_is_one_absolute_path_on_the_same_host() {

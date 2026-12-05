@@ -44,6 +44,10 @@ pub struct Version {
     #[serde(default)]
     pub trigger: super::deployments::DeploymentTrigger,
     pub created_at: Timestamp,
+    /// The backend it was made on (stage 4). Absent for a version made
+    /// before the backend was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,11 +77,31 @@ mod tests {
                 source: None,
                 trigger: super::super::deployments::DeploymentTrigger::Follow,
                 created_at: ts("2026-11-29T12:00:00Z"),
+                backend: None,
             },
             json!({
                 "id": "0193a5b0-0000-7000-8000-000000000060", "number": 4,
                 "bundle_id": "0193a5b0-0000-7000-8000-000000000030", "active": true,
                 "interpreter_version": "4.4.1", "trigger": "follow", "created_at": "2026-11-29T12:00:00.000Z"
+            }),
+        );
+        round_trip(
+            &Version {
+                id: "0193a5b0-0000-7000-8000-000000000060".parse().unwrap(),
+                number: 5,
+                bundle_id: "0193a5b0-0000-7000-8000-000000000030".parse().unwrap(),
+                active: false,
+                interpreter_version: None,
+                source: None,
+                trigger: super::super::deployments::DeploymentTrigger::Rebuild,
+                created_at: ts("2026-11-29T12:00:00Z"),
+                backend: Some("default".into()),
+            },
+            json!({
+                "id": "0193a5b0-0000-7000-8000-000000000060", "number": 5,
+                "bundle_id": "0193a5b0-0000-7000-8000-000000000030", "active": false,
+                "interpreter_version": null, "trigger": "rebuild",
+                "created_at": "2026-11-29T12:00:00.000Z", "backend": "default"
             }),
         );
     }

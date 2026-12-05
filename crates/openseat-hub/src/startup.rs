@@ -261,10 +261,11 @@ async fn establish_at_start(handle: &BackendHandle, required: Vec<Protection>) {
     ));
 }
 
-/// The backend the configuration names.
-pub fn backend(config: &HubConfig, layout: &Layout) -> BackendHandle {
+/// The backend the configuration names. Refuses the `test` kind of test
+/// builds: a test gives its backend itself.
+pub fn backend(config: &HubConfig, layout: &Layout) -> Result<BackendHandle, String> {
     let builds = config::build_settings(config);
-    match config.default_backend().kind {
+    Ok(match config.default_backend().kind {
         BackendKind::Process => BackendHandle::Process(
             ProcessBackend::new(layout.clone(), builds).with_output_limits(
                 openseat_exec::runs::OutputLimits {
@@ -278,7 +279,16 @@ pub fn backend(config: &HubConfig, layout: &Layout) -> BackendHandle {
             HelperClient::new(HELPER_SOCKET),
             builds,
         ))),
-    }
+        // Only a test build has another kind: `test`, whose backend the
+        // test gives.
+        #[allow(unreachable_patterns)]
+        _ => {
+            return Err(format!(
+                "backend `{}`: a `test` backend is given by the test, and is not built from the configuration",
+                config.default_backend().name
+            ));
+        }
+    })
 }
 
 /// Opens the database and the keys and wires every crate together. Must
@@ -350,7 +360,7 @@ pub async fn build_with_clocks(
         config::registry(&config)
             .map_err(|e| format!("the content types cannot be loaded: {}", e.message))?,
     );
-    let backend_handle = backend(&config, &layout);
+    let backend_handle = backend(&config, &layout)?;
     let required = config.required_protections(config.default_backend());
     establish_at_start(&backend_handle, required).await;
     // Every unit gets its Hub socket through this wrapper.
