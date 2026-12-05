@@ -485,6 +485,11 @@ jobs:
       - name: Helper logs
         if: failure()
         run: sudo sh -c 'tail -n 200 target/host-tests/run-*/*.log' || true
+      - name: Helper records that say something
+        if: failure()
+        # Refusals, failures, and runs whose unit left no result, with
+        # what systemd said of the unit: the tail above may not reach them.
+        run: sudo sh -c 'grep -h -v "\"message\":\"\"" target/host-tests/run-*/helper.log | tail -n 300' || true
       - name: Journal of openseat-pam
         if: failure()
         run: sudo journalctl --no-pager -o cat -u 'openseat-test-pam@*' | tail -n 200 || true
