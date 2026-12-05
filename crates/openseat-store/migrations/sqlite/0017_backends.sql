@@ -54,16 +54,21 @@ CREATE TABLE rebuilds (
 -- At most one running rebuild.
 CREATE UNIQUE INDEX rebuilds_running ON rebuilds (state) WHERE state = 'running';
 
+-- One space of a rebuild. No key to `spaces` or `deployments`: a space
+-- deleted during a rebuild, or after it, keeps its row, with its name as it
+-- was, so that the rebuild's record stays whole.
 CREATE TABLE rebuild_spaces (
     rebuild_id TEXT NOT NULL REFERENCES rebuilds (id),
-    space_id TEXT NOT NULL REFERENCES spaces (id),
+    space_id TEXT NOT NULL,
+    space_name TEXT NOT NULL,
     position INTEGER NOT NULL,
     state TEXT NOT NULL,            -- waiting, deploying, succeeded, failed, skipped
     -- A move's phase; checked in code, so that phases changed later need
     -- no new migration. Empty for a rebuild in place.
     phase TEXT,
-    deployment_id TEXT REFERENCES deployments (id),
+    deployment_id TEXT,
     reason TEXT,
-    PRIMARY KEY (rebuild_id, space_id)
+    PRIMARY KEY (rebuild_id, space_id),
+    UNIQUE (rebuild_id, position)
 ) STRICT;
 CREATE INDEX rebuild_spaces_space_id ON rebuild_spaces (space_id);

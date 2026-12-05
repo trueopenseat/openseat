@@ -1,9 +1,12 @@
 //! `backends`, `protection_checks`, and the backend of spaces, versions
 //! and environments (stage 4).
 
-use super::{SqliteStore, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt};
+use super::{
+    SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt, word,
+};
 use crate::model::{BackendRow, KindClash, Millis, ProtectionCheck};
 use crate::repo::{BackendRepo, StoreError, StoreResult};
+use openseat_types::api::backends::BackendState;
 use openseat_types::id::{RunId, SpaceId, UserId, VersionId};
 use sqlx::sqlite::SqliteRow;
 use std::collections::BTreeMap;
@@ -12,7 +15,7 @@ fn backend_from(row: &SqliteRow) -> StoreResult<BackendRow> {
     Ok(BackendRow {
         name: get(row, "name")?,
         kind: get(row, "kind")?,
-        state: get(row, "state")?,
+        state: word(row, "state", BackendState::parse)?,
         created_at: get(row, "created_at")?,
         updated_at: get(row, "updated_at")?,
         revision: get(row, "revision")?,
@@ -100,22 +103,29 @@ impl BackendRepo for SqliteStore {
         .await
     }
 
-    async fn backend_state(&self, name: &str) -> StoreResult<Option<String>> {
-        one_text(
+    async fn backend_state(&self, name: &str) -> StoreResult<Option<BackendState>> {
+        let text = one_text(
             self,
             "SELECT state FROM backends WHERE name = ?",
             name.to_owned(),
         )
-        .await
+        .await?;
+        text.map(|text| BackendState::parse(&text).ok_or_else(|| corrupt("state", &text)))
+            .transpose()
     }
 
     async fn set_backend_state(
         &self,
         name: &str,
-        state: &str,
+        state: BackendState,
         by: Option<UserId>,
         now: Millis,
     ) -> StoreResult<BackendRow> {
+        if matches!(state, BackendState::Missing | BackendState::Unknown) {
+            return Err(StoreError::Invalid(
+                "a backend's state `missing` is shown, never stored, and a state must be known",
+            ));
+        }
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let changed = execute(
             sqlx::query(
@@ -123,7 +133,7 @@ impl BackendRepo for SqliteStore {
                     revision = revision + 1
                  WHERE name = ?",
             )
-            .bind(state.to_owned())
+            .bind(state.as_str())
             .bind(by.map(|u| u.to_string()))
             .bind(now)
             .bind(name.to_owned()),

@@ -123,10 +123,14 @@ pub enum DeploymentTrigger {
     Follow,
     /// An administrator's rebuild (stage 4).
     Rebuild,
+    /// A value this program does not know, from a newer Hub: a client
+    /// reads it instead of failing. The Hub never stores or sends it.
+    #[serde(other)]
+    Unknown,
 }
 
 impl DeploymentTrigger {
-    /// Every trigger.
+    /// Every trigger the Hub writes.
     pub const ALL: [DeploymentTrigger; 3] = [
         DeploymentTrigger::Request,
         DeploymentTrigger::Follow,
@@ -138,6 +142,7 @@ impl DeploymentTrigger {
             DeploymentTrigger::Request => "request",
             DeploymentTrigger::Follow => "follow",
             DeploymentTrigger::Rebuild => "rebuild",
+            DeploymentTrigger::Unknown => "unknown",
         }
     }
 
@@ -310,6 +315,14 @@ mod tests {
     use super::*;
     use crate::error::{Error, ErrorCode};
     use serde_json::json;
+
+    #[test]
+    fn a_trigger_of_a_newer_hub_is_read_and_never_parsed() {
+        let trigger: DeploymentTrigger = serde_json::from_value(json!("migration")).unwrap();
+        assert_eq!(trigger, DeploymentTrigger::Unknown);
+        assert_eq!(DeploymentTrigger::parse("unknown"), None);
+        assert!(!DeploymentTrigger::ALL.contains(&DeploymentTrigger::Unknown));
+    }
 
     const ID: &str = "0193a5b0-0000-7000-8000-000000000040";
     const BUNDLE: &str = "0193a5b0-0000-7000-8000-000000000030";

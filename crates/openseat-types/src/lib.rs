@@ -4,6 +4,16 @@
 //! and the CLI must agree on, and the interfaces one crate implements for
 //! another.
 
+// The `test-kind` feature adds the backend kind `test`, which a test gives.
+// It must never reach a release: a build without debug assertions refuses
+// it, and `scripts/build-release.sh` checks that the released Hub refuses
+// the kind.
+#[cfg(all(feature = "test-kind", not(debug_assertions)))]
+compile_error!(
+    "the `test-kind` feature of openseat-types adds the backend kind `test`; it is for tests \
+     only and must not be in a build without debug assertions"
+);
+
 pub mod api;
 pub mod config;
 pub mod domain;

@@ -35,6 +35,10 @@ pub enum BackendState {
     /// Recorded in the database and no longer configured. Shown, never
     /// stored.
     Missing,
+    /// A value this program does not know, from a newer Hub: a client
+    /// reads it instead of failing. The Hub never stores or sends it.
+    #[serde(other)]
+    Unknown,
 }
 
 impl BackendState {
@@ -44,6 +48,7 @@ impl BackendState {
             BackendState::Closed => "closed",
             BackendState::Stopped => "stopped",
             BackendState::Missing => "missing",
+            BackendState::Unknown => "unknown",
         }
     }
 
@@ -69,8 +74,19 @@ impl fmt::Display for BackendState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetBackendState {
-    /// `open`, `closed` or `stopped`; `missing` is refused.
+    /// `open`, `closed` or `stopped`; `missing` is refused by the route,
+    /// and a word this program does not know when the body is read.
+    #[serde(deserialize_with = "written_state")]
     pub state: BackendState,
+}
+
+fn written_state<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BackendState, D::Error> {
+    match BackendState::deserialize(d)? {
+        BackendState::Unknown => Err(serde::de::Error::custom(
+            "the state is not `open`, `closed` or `stopped`",
+        )),
+        state => Ok(state),
+    }
 }
 
 /// How a backend knows whether a protection is in effect, as the API shows
@@ -88,6 +104,10 @@ pub enum ProtectionLevel {
     Missing { reason: String },
     /// Not yet established.
     Pending { reason: String },
+    /// A value this program does not know, from a newer Hub: a client
+    /// reads it instead of failing. The Hub never stores or sends it.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One protection of a backend, for instances and for builds.
@@ -98,6 +118,29 @@ pub struct ProtectionInfo {
     pub builds: ProtectionLevel,
     /// Whether the backend requires it.
     pub required: bool,
+}
+
+/// Reads a list and leaves out the items this program cannot read, such
+/// as a protection a newer Hub names. The Hub writes only what it knows.
+pub(crate) fn known<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Item<T> {
+        Known(T),
+        Other(serde::de::IgnoredAny),
+    }
+    let items = Vec::<Item<T>>::deserialize(d)?;
+    Ok(items
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Known(value) => Some(value),
+            Item::Other(_) => None,
+        })
+        .collect())
 }
 
 /// One backend.
@@ -117,6 +160,9 @@ pub struct BackendInfo {
     /// What its operator should know, standing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// A client leaves out the protections it does not know, from a newer
+    /// Hub.
+    #[serde(deserialize_with = "known")]
     pub protections: Vec<ProtectionInfo>,
     /// When the protections were last established.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,6 +231,29 @@ mod tests {
                 "spaces": 3, "instances": 2, "publishers": []
             }),
         );
+    }
+
+    #[test]
+    fn values_of_a_newer_hub_are_read_and_never_written() {
+        let info: BackendInfo = serde_json::from_value(json!({
+            "name": "gpu", "kind": "podman", "state": "draining", "default": false,
+            "testing_only": false, "unprotected": false,
+            "protections": [
+                {"name": "fs_isolation", "instances": {"state": "measured", "by": "x"},
+                 "builds": {"state": "tested"}, "required": true},
+                {"name": "gpu_isolation", "instances": {"state": "tested"},
+                 "builds": {"state": "tested"}, "required": false}
+            ],
+            "spaces": 0, "instances": 0, "publishers": []
+        }))
+        .unwrap();
+        assert_eq!(info.kind, "podman");
+        assert_eq!(info.state, BackendState::Unknown);
+        assert_eq!(info.protections.len(), 1);
+        assert_eq!(info.protections[0].name, Protection::FsIsolation);
+        assert_eq!(info.protections[0].instances, ProtectionLevel::Unknown);
+        assert_eq!(BackendState::parse("unknown"), None);
+        assert!(serde_json::from_value::<SetBackendState>(json!({"state": "draining"})).is_err());
     }
 
     #[test]

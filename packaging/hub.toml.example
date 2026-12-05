@@ -352,7 +352,8 @@ enabled = false
 # testing) makes the Hub withhold integrations, connections and external
 # tokens. This lifts that, for a test on this machine only: with it every
 # publisher gets every external token. Accepted only with server.hub_host
-# = "localhost" and a loopback address in server.listen.
+# = "localhost" and a loopback address in server.listen. Read and checked
+# in this release; what it lifts comes with a later part of stage 4.
 allow_unprotected = false
 
 # Where content runs. Without the table, one backend named "default" of

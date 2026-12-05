@@ -2,9 +2,11 @@
 
 use super::{T0, bundle, deployment, environment, space, user, version};
 use crate::model::{
-    Approved, BackendRow, KindClash, ProtectionCheck, RebuildRow, RebuildSpaceRow, Space, User,
+    Approved, BackendRow, KindClash, ProtectionCheck, REBUILD_SPACE_DELETED, RebuildRow,
+    RebuildSpaceRow, Space, User,
 };
 use crate::repo::{Store, StoreError};
+use openseat_types::api::backends::BackendState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::id::{RebuildId, SpaceId};
 
@@ -29,10 +31,11 @@ pub(crate) fn rebuild(by: &User) -> RebuildRow {
     }
 }
 
-pub(crate) fn rebuild_space(of: &RebuildRow, space: SpaceId, position: i64) -> RebuildSpaceRow {
+pub(crate) fn rebuild_space(of: &RebuildRow, space: &Space, position: i64) -> RebuildSpaceRow {
     RebuildSpaceRow {
         rebuild_id: of.id,
-        space_id: space,
+        space_id: space.id,
+        space_name: space.name.clone(),
         position,
         state: RebuildSpaceState::Waiting,
         phase: None,
@@ -67,7 +70,7 @@ pub async fn backends_and_their_states<S: Store>(store: &S) {
             BackendRow {
                 name: "default".to_owned(),
                 kind: "systemd".to_owned(),
-                state: "open".to_owned(),
+                state: BackendState::Open,
                 created_at: T0,
                 updated_at: T0,
                 revision: 1,
@@ -76,7 +79,7 @@ pub async fn backends_and_their_states<S: Store>(store: &S) {
             BackendRow {
                 name: "gpu".to_owned(),
                 kind: "test".to_owned(),
-                state: "open".to_owned(),
+                state: BackendState::Open,
                 created_at: T0,
                 updated_at: T0,
                 revision: 1,
@@ -85,20 +88,33 @@ pub async fn backends_and_their_states<S: Store>(store: &S) {
         ]
     );
     let stopped = store
-        .set_backend_state("gpu", "stopped", Some(ada.id), T0 + 1)
+        .set_backend_state("gpu", BackendState::Stopped, Some(ada.id), T0 + 1)
         .await
         .unwrap();
-    assert_eq!(stopped.state, "stopped");
+    assert_eq!(stopped.state, BackendState::Stopped);
     assert_eq!(stopped.changed_by, Some(ada.id));
     assert_eq!(stopped.revision, 2);
     assert_eq!(
-        store.backend_state("gpu").await.unwrap().as_deref(),
-        Some("stopped")
+        store.backend_state("gpu").await.unwrap(),
+        Some(BackendState::Stopped)
     );
     assert_eq!(store.backend_state("none").await.unwrap(), None);
     assert_eq!(
-        store.set_backend_state("none", "open", None, T0).await,
+        store
+            .set_backend_state("none", BackendState::Open, None, T0)
+            .await,
         Err(StoreError::NotFound)
+    );
+    // `missing` is shown, never stored; nor is a state of a newer Hub.
+    for state in [BackendState::Missing, BackendState::Unknown] {
+        assert!(matches!(
+            store.set_backend_state("gpu", state, None, T0).await,
+            Err(StoreError::Invalid(_))
+        ));
+    }
+    assert_eq!(
+        store.backend_state("gpu").await.unwrap(),
+        Some(BackendState::Stopped)
     );
 
     // A name recorded with another kind is reported, and nothing changes:
@@ -120,8 +136,8 @@ pub async fn backends_and_their_states<S: Store>(store: &S) {
     );
     assert_eq!(store.backends().await.unwrap().len(), 2);
     assert_eq!(
-        store.backend_state("default").await.unwrap().as_deref(),
-        Some("open")
+        store.backend_state("default").await.unwrap(),
+        Some(BackendState::Open)
     );
     // A repeat keeps the state an administrator set.
     store
@@ -129,8 +145,8 @@ pub async fn backends_and_their_states<S: Store>(store: &S) {
         .await
         .unwrap();
     assert_eq!(
-        store.backend_state("gpu").await.unwrap().as_deref(),
-        Some("stopped")
+        store.backend_state("gpu").await.unwrap(),
+        Some(BackendState::Stopped)
     );
 
     // What a backend established, replaced each time.
@@ -188,6 +204,34 @@ pub async fn the_backend_of_a_space_version_run_and_environment<S: Store>(store:
         .await
         .unwrap();
     assert_eq!(updated.backend.as_deref(), Some("default"));
+    // So do the Hub socket's write of a space, and a job's activation.
+    let titled = store
+        .update_title_settings_and_self_access(
+            &Space {
+                backend: None,
+                title: Some("Sales 2".to_owned()),
+                ..updated.clone()
+            },
+            Some(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(titled.backend.as_deref(), Some("default"));
+    let mut report = space("report", &ada);
+    report.kind = crate::model::SpaceKind::Job;
+    report.content_type = "quarto".to_owned();
+    store.insert_space(&report).await.unwrap();
+    store.record_space_backend(report.id, "gpu").await.unwrap();
+    let files = bundle(&report, "sha256:report");
+    store.insert_bundle(&files).await.unwrap();
+    let mut job = version(&files);
+    job.plan = super::runs::job_plan();
+    let job = store.insert_version(&job).await.unwrap();
+    let mut active = store.space(report.id).await.unwrap().unwrap();
+    active.active_version_id = Some(job.id);
+    active.backend = Some("elsewhere".to_owned());
+    let activated = store.activate_job_version(&active, None).await.unwrap();
+    assert_eq!(activated.backend.as_deref(), Some("gpu"));
     assert_eq!(
         store.space_backend(sales.id).await.unwrap().as_deref(),
         Some("default")
@@ -208,14 +252,16 @@ pub async fn the_backend_of_a_space_version_run_and_environment<S: Store>(store:
         .set_space_backend(sales.id, "default", "gpu")
         .await
         .unwrap();
-    assert_eq!(store.spaces_on("gpu").await.unwrap(), [sales.id]);
+    let mut on_gpu = vec![sales.id, report.id];
+    on_gpu.sort_by_key(ToString::to_string);
+    assert_eq!(store.spaces_on("gpu").await.unwrap(), on_gpu);
     assert!(store.spaces_on("default").await.unwrap().is_empty());
     let api = space("api-1", &ada);
     store.insert_space(&api).await.unwrap();
     store.record_space_backend(api.id, "gpu").await.unwrap();
     let counts = store.space_counts().await.unwrap();
     assert_eq!(counts.len(), 1);
-    assert_eq!(counts["gpu"], 2);
+    assert_eq!(counts["gpu"], 3);
 
     // A version and its runs; an environment by its key.
     let b = bundle(&sales, "sha256:sales");
@@ -344,46 +390,111 @@ pub async fn one_running_rebuild<S: Store>(store: &S) {
     store.insert_space(&a).await.unwrap();
     store.insert_space(&b).await.unwrap();
     let first = rebuild(&ada);
-    let rows = [
-        rebuild_space(&first, b.id, 0),
-        rebuild_space(&first, a.id, 1),
-    ];
+    let rows = [rebuild_space(&first, &b, 0), rebuild_space(&first, &a, 1)];
     assert!(store.insert_rebuild(&first, &rows).await.unwrap());
-    // Repeated, it is the same rebuild.
+    // Repeated, it is the same rebuild; with other content, it is not.
     assert!(store.insert_rebuild(&first, &rows).await.unwrap());
+    assert_eq!(
+        store.insert_rebuild(&first, &rows[..1]).await,
+        Err(StoreError::Conflict)
+    );
+    let changed = RebuildRow {
+        allow_weaker: true,
+        ..first.clone()
+    };
+    assert_eq!(
+        store.insert_rebuild(&changed, &rows).await,
+        Err(StoreError::Conflict)
+    );
     let second = rebuild(&ada);
     assert!(
         !store
-            .insert_rebuild(&second, &[rebuild_space(&second, a.id, 0)])
+            .insert_rebuild(&second, &[rebuild_space(&second, &a, 0)])
             .await
             .unwrap()
     );
     assert_eq!(store.rebuild(second.id).await.unwrap(), None);
+    // One that is over is stored while another runs.
+    let old = RebuildRow {
+        state: RebuildState::Finished,
+        ..rebuild(&ada)
+    };
+    assert!(
+        store
+            .insert_rebuild(&old, &[rebuild_space(&old, &a, 0)])
+            .await
+            .unwrap()
+    );
     let (running, spaces) = store.running_rebuild().await.unwrap().unwrap();
     assert_eq!(running, first);
     assert_eq!(spaces, rows);
 
+    // Rows that cannot be stored store nothing.
+    let bad = RebuildRow {
+        state: RebuildState::Finished,
+        ..rebuild(&ada)
+    };
+    let gone = space("gone", &ada);
+    for (spaces, error) in [
+        (vec![rebuild_space(&first, &a, 0)], StoreError::Conflict),
+        (vec![rebuild_space(&bad, &gone, 0)], StoreError::NotFound),
+        (
+            vec![rebuild_space(&bad, &a, 0), rebuild_space(&bad, &a, 1)],
+            StoreError::NameTaken,
+        ),
+        (
+            vec![rebuild_space(&bad, &a, 0), rebuild_space(&bad, &b, 0)],
+            StoreError::NameTaken,
+        ),
+    ] {
+        assert_eq!(store.insert_rebuild(&bad, &spaces).await, Err(error));
+        assert_eq!(store.rebuild(bad.id).await.unwrap(), None);
+    }
+
+    // A space's progress moves the rebuild on.
     let mut row = rows[0].clone();
     row.state = RebuildSpaceState::Failed;
     row.reason = Some("the build failed".to_owned());
     row.phase = Some("deploying".to_owned());
-    store.update_rebuild_space(&row).await.unwrap();
-    let (_, spaces) = store.rebuild(first.id).await.unwrap().unwrap();
+    store.update_rebuild_space(&row, T0 + 4).await.unwrap();
+    let (moved, spaces) = store.rebuild(first.id).await.unwrap().unwrap();
     assert_eq!(spaces[0], row);
+    assert_eq!(moved.updated_at, T0 + 4);
+    assert_eq!(moved.revision, 2);
     assert_eq!(
         store
-            .update_rebuild_space(&rebuild_space(&second, a.id, 0))
+            .update_rebuild_space(&rebuild_space(&second, &a, 0), T0)
             .await,
         Err(StoreError::NotFound)
     );
+    // A rebuild that is over keeps its spaces as they were.
+    assert_eq!(
+        store
+            .update_rebuild_space(&rebuild_space(&old, &a, 0), T0 + 5)
+            .await,
+        Err(StoreError::Conflict)
+    );
 
+    // `running` is no end.
+    assert_eq!(
+        store
+            .finish_rebuild(first.id, RebuildState::Running, T0 + 8)
+            .await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store
+            .finish_rebuild(RebuildId::new(), RebuildState::Running, T0)
+            .await,
+        Err(StoreError::NotFound)
+    );
     let done = store
         .finish_rebuild(first.id, RebuildState::Cancelled, T0 + 9)
         .await
         .unwrap();
     assert_eq!(done.state, RebuildState::Cancelled);
     assert_eq!(done.updated_at, T0 + 9);
-    assert_eq!(done.revision, 2);
+    assert_eq!(done.revision, 3);
     assert_eq!(
         store
             .finish_rebuild(first.id, RebuildState::Finished, T0 + 10)
@@ -400,7 +511,7 @@ pub async fn one_running_rebuild<S: Store>(store: &S) {
     // With none running, another may start.
     assert!(
         store
-            .insert_rebuild(&second, &[rebuild_space(&second, a.id, 0)])
+            .insert_rebuild(&second, &[rebuild_space(&second, &a, 0)])
             .await
             .unwrap()
     );
@@ -416,24 +527,36 @@ pub async fn deleting_what_a_rebuild_names<S: Store>(store: &S) {
         .await
         .unwrap();
     store
-        .set_backend_state("default", "closed", Some(root.id), T0)
+        .set_backend_state("default", BackendState::Closed, Some(root.id), T0)
         .await
         .unwrap();
     let a = deployed(store, "a", &ada).await;
     let b = space("b", &ada);
     store.insert_space(&b).await.unwrap();
+    let c = space("c", &ada);
+    store.insert_space(&c).await.unwrap();
+
+    // A finished rebuild of `c`, and a running one of `a`, `b` and `c`.
+    let old = RebuildRow {
+        state: RebuildState::Finished,
+        ..rebuild(&root)
+    };
+    let mut old_c = rebuild_space(&old, &c, 0);
+    old_c.state = RebuildSpaceState::Succeeded;
+    store.insert_rebuild(&old, &[old_c.clone()]).await.unwrap();
     let first = rebuild(&root);
     let deployed_by = store
         .list_deployments(a.id, None, 10)
         .await
         .unwrap()
         .remove(0);
-    let mut on_a = rebuild_space(&first, a.id, 0);
+    let mut on_a = rebuild_space(&first, &a, 0);
     on_a.deployment_id = Some(deployed_by.id);
-    store
-        .insert_rebuild(&first, &[on_a, rebuild_space(&first, b.id, 1)])
-        .await
-        .unwrap();
+    on_a.state = RebuildSpaceState::Deploying;
+    let mut on_c = rebuild_space(&first, &c, 2);
+    on_c.state = RebuildSpaceState::Succeeded;
+    let rows = [on_a, rebuild_space(&first, &b, 1), on_c];
+    store.insert_rebuild(&first, &rows).await.unwrap();
 
     // The administrator who changed a state and started a rebuild can be
     // deleted: neither row refers to the account.
@@ -443,11 +566,46 @@ pub async fn deleting_what_a_rebuild_names<S: Store>(store: &S) {
     let (kept, _) = store.rebuild(first.id).await.unwrap().unwrap();
     assert_eq!(kept.requested_by, Some(root.id));
 
-    // Both deletions of a space remove its rows of a rebuild first.
+    // A space renamed, then deleted: its rows keep the name it had last.
+    let b = store
+        .update_space(&Space {
+            name: "b-2".parse().unwrap(),
+            ..store.space(b.id).await.unwrap().unwrap()
+        })
+        .await
+        .unwrap();
+    // Both deletions keep the space's rows. In the running rebuild, a
+    // space not yet done is skipped and one done is left as it is; a
+    // finished rebuild is not changed.
     store.delete_space(b.id, b.revision).await.unwrap();
     store.delete_space_cascade(a.id, a.revision).await.unwrap();
-    assert_eq!(store.space(a.id).await.unwrap(), None);
-    assert_eq!(store.space(b.id).await.unwrap(), None);
+    let c = store.space(c.id).await.unwrap().unwrap();
+    store.delete_space(c.id, c.revision).await.unwrap();
+    for id in [a.id, b.id, c.id] {
+        assert_eq!(store.space(id).await.unwrap(), None);
+    }
     let (_, spaces) = store.rebuild(first.id).await.unwrap().unwrap();
-    assert!(spaces.is_empty());
+    let skipped = |row: &RebuildSpaceRow| RebuildSpaceRow {
+        state: RebuildSpaceState::Skipped,
+        reason: Some(REBUILD_SPACE_DELETED.to_owned()),
+        ..row.clone()
+    };
+    assert_eq!(
+        spaces,
+        [
+            skipped(&rows[0]),
+            RebuildSpaceRow {
+                space_name: "b-2".parse().unwrap(),
+                ..skipped(&rows[1])
+            },
+            rows[2].clone(),
+        ]
+    );
+    let (_, spaces) = store.rebuild(old.id).await.unwrap().unwrap();
+    assert_eq!(spaces, [old_c]);
+    // The running rebuild goes on and ends.
+    store
+        .finish_rebuild(first.id, RebuildState::Finished, T0 + 1)
+        .await
+        .unwrap();
 }

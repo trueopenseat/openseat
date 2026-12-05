@@ -1599,12 +1599,21 @@ its `[[backends]]` entry, then restart the Hub), then close this one.
 
 HTTP 409. Fault: operator.
 
-A backend of this Hub runs content as the Hub's own user, without
-separating it from the Hub or from other spaces, so that content could
-read what the Hub stores. The Hub therefore stores no secret, creates no
-integration, stores no connection and releases no external token. This
-is a test installation, and it cannot hold them. Deleting them stays
-allowed. An operator who accepts that every publisher gets every
+A backend of this Hub is unprotected: content on it could read what
+the Hub stores. There are two cases.
+
+- The backend runs content as the Hub's own user, without separating it
+  from the Hub or from other spaces (the `process` kind). This is a test
+  installation, and it cannot hold secrets, integrations or connections.
+- A `systemd` backend whose probe found `distinct_identity` missing or
+  partial, or `fs_isolation` missing, for instances or for builds. Run
+  `openseat-hub check`: it says which protection is missing and why. Fix the host (see
+  [`[isolation]`](configuration.md#isolation)), then restart the Hub so
+  that it probes again.
+
+While that lasts the Hub stores no secret, creates no integration,
+stores no connection and releases no external token. Deleting them
+stays allowed. An operator who accepts that every publisher gets every
 external token sets `[safeguards] allow_unprotected = true`, which is
 accepted only for a Hub reached on this machine.
 
@@ -1612,8 +1621,9 @@ accepted only for a Hub reached on this machine.
 
 HTTP 409. Fault: caller.
 
-A rebuild is already running; there is one at a time. Wait for it to
-end, or cancel it with `openseat admin rebuilds <id> --cancel`.
+A rebuild is already running; there is one at a time. The answer's
+`detail` names the running rebuild by its `id`. Wait for it to end, or
+cancel it with `openseat admin rebuilds <id> --cancel`.
 
 ## Problems without a code
 

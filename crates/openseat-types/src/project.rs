@@ -227,7 +227,7 @@ impl ProjectFile {
                 && !crate::config::is_backend_name(value)
             {
                 return Err(bad(format!(
-                    "{FILE_NAME}: `[backend] {key}` `{value}` may only have letters, digits and `-`"
+                    "{FILE_NAME}: `[backend] {key}` `{value}` may only have lower-case letters, digits and single `-`, and starts with a letter and ends with a letter or a digit"
                 )));
             }
         }

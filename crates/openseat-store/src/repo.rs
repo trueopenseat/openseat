@@ -24,6 +24,7 @@ use crate::model::{
 };
 use crate::model::{Activated, GoneVariant, PurgedVariant};
 use crate::model::{BackendRow, KindClash, ProtectionCheck, RebuildRow, RebuildSpaceRow};
+use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::RebuildState;
 use openseat_types::api::runs::RunState;
@@ -517,6 +518,10 @@ pub trait SpaceRepo: Send + Sync {
     /// addresses, access rules, secrets, content sessions, codes, deployments, changes,
     /// versions, bundles and private environments. Events are kept.
     /// Deleting a space that does not exist succeeds.
+    ///
+    /// Both deletions keep the space's rows of rebuilds, with its name as
+    /// it was; in a running rebuild, a row still waiting or deploying
+    /// becomes `skipped` with [`crate::model::REBUILD_SPACE_DELETED`].
     fn delete_space_cascade(
         &self,
         id: SpaceId,
@@ -1600,14 +1605,18 @@ pub trait BackendRepo: Send + Sync {
     /// Every recorded backend, by name.
     fn backends(&self) -> impl Future<Output = StoreResult<Vec<BackendRow>>> + Send;
     /// The recorded state of a backend; `None` when it is not recorded.
-    fn backend_state(&self, name: &str)
-    -> impl Future<Output = StoreResult<Option<String>>> + Send;
+    fn backend_state(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = StoreResult<Option<BackendState>>> + Send;
     /// Stores a backend's state. [`StoreError::NotFound`] when it is not
-    /// recorded. Returns the row as stored.
+    /// recorded; [`StoreError::Invalid`], and nothing stored, for
+    /// [`BackendState::Missing`], which is shown and never stored. Returns
+    /// the row as stored.
     fn set_backend_state(
         &self,
         name: &str,
-        state: &str,
+        state: BackendState,
         by: Option<UserId>,
         now: Millis,
     ) -> impl Future<Output = StoreResult<BackendRow>> + Send;
@@ -1674,7 +1683,15 @@ pub trait BackendRepo: Send + Sync {
 /// Rebuilds of spaces (stage 4). At most one is running.
 pub trait RebuildRepo: Send + Sync {
     /// Stores a rebuild and its spaces in one step. `false`, and nothing
-    /// stored, when a rebuild is running. Safe to repeat, as an insert.
+    /// stored, when another rebuild is running, also when two callers
+    /// start one at once: the one that comes second gets `false`, never
+    /// an error. A rebuild that is not running is stored all the same.
+    /// Safe to repeat, as an insert: the same id with the same content is
+    /// `true`, with other content [`StoreError::Conflict`]. Nothing is
+    /// stored, and the error is [`StoreError::Conflict`] when a space's
+    /// row names another rebuild, [`StoreError::NotFound`] when a space
+    /// does not exist, and [`StoreError::NameTaken`] when a space or a
+    /// position is given twice.
     fn insert_rebuild(
         &self,
         rebuild: &RebuildRow,
@@ -1690,13 +1707,17 @@ pub trait RebuildRepo: Send + Sync {
         &self,
     ) -> impl Future<Output = StoreResult<Option<(RebuildRow, Vec<RebuildSpaceRow>)>>> + Send;
     /// Stores the state, phase, deployment and reason of one space of a
-    /// rebuild. [`StoreError::NotFound`] when the row does not exist.
+    /// running rebuild, and moves the rebuild's `updated_at` to `now` and
+    /// its revision on. [`StoreError::NotFound`] when the row does not
+    /// exist, [`StoreError::Conflict`] when the rebuild is over.
     fn update_rebuild_space(
         &self,
         row: &RebuildSpaceRow,
+        now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
-    /// Ends a running rebuild in `state`. [`StoreError::Conflict`] when it
-    /// is not running, [`StoreError::NotFound`] when it does not exist.
+    /// Ends a running rebuild in `state`, which is not `running`.
+    /// [`StoreError::Conflict`] when it is not running or `state` is
+    /// `running`, [`StoreError::NotFound`] when it does not exist.
     fn finish_rebuild(
         &self,
         id: RebuildId,
