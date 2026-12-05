@@ -48,6 +48,10 @@ PYTHON_TAG=docker.io/library/python:3.13-alpine
 API=v4.0.0
 SHIM=/usr/lib/os-s0b/shim
 FIXTURE=$ROOT/tests/research/fixtures/podman-create.json
+# The Hub's system-call filter: Podman's default, with every user
+# namespace refused: unshare(2) fails, clone(2) only without
+# CLONE_NEWUSER, clone3(2) answers ENOSYS so that the C library falls back.
+SECCOMP=/usr/lib/os-s0b/seccomp.json
 
 res() { echo "S0R|$ARCH|$1|$2|$3"; }
 sec() { echo; echo "================ $* ================"; }
@@ -257,6 +261,20 @@ s_V() {
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$p" >/dev/null 2>&1 || echo "  | optional package $p not installed"
   done
   res V1 INFO "packages: $(dpkg-query -W -f='${Package}=${Version} ' podman crun conmon passt uidmap systemd acl 2>/dev/null)"
+  install -d /usr/lib/os-s0b
+  if [ -f /usr/share/containers/seccomp.json ]; then
+    jq '.syscalls |= map(.names |= map(select(. != "unshare" and . != "clone" and . != "clone3")))
+      | .syscalls |= map(select((.names | length) > 0))
+      | .syscalls += [
+          {"names": ["unshare"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1},
+          {"names": ["clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": 38},
+          {"names": ["clone"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 0, "value": 268435456, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ"}]}
+        ]' /usr/share/containers/seccomp.json > "$SECCOMP"
+    chmod 0644 "$SECCOMP"
+    res V3 INFO "Podman's default filter: $(jq -r .defaultAction /usr/share/containers/seccomp.json), $(jq '.syscalls | length' /usr/share/containers/seccomp.json) rules, unshare listed in $(jq '[.syscalls[] | select(.names | index("unshare"))] | length' /usr/share/containers/seccomp.json); the Hub's: $(jq '.syscalls | length' "$SECCOMP") rules"
+  else
+    res V3 INFO "no /usr/share/containers/seccomp.json"
+  fi
   res V2 INFO "filesystems: /var/lib $(stat -fc %T /var/lib), /run $(stat -fc %T /run); tmpfs ACLs: $(grep -o 'CONFIG_TMPFS_POSIX_ACL=.' "/boot/config-$(uname -r)" 2>/dev/null || echo unknown)"
 }
 
@@ -417,6 +435,14 @@ print(sorted(os.listdir("/t")), oct(os.stat("/t/out.tar").st_mode))'
   res F8-8 INFO "maintenance archived the output: $(one)"
   show ashub sh -c "cd /; tar -tvf $P/transfer/op2/out.tar; tar -xOf $P/transfer/op2/out.tar sub/report.html; rm $P/transfer/op2/out.tar && rmdir $P/transfer/op2 && echo hub-removed"
   if out | grep -q '^result' && out | grep -q hub-removed; then res F8-9 PASS "the Hub read the run's output from the archive and removed it: $(one 200)"; else res F8-9 FAIL "$(one)"; fi
+  # 6b. An environment: built by a build's id, then made id 0's and
+  # read-only by maintenance; any space whose key matches reads it.
+  show pm "${M[@]}" -v "$DATA:/p" "$ALPINE_TAG" sh -c 'mkdir -p /p/envs/k1 && chown 10003:10003 /p/envs/k1 && echo ok'
+  show pm run --rm --network=none --user 10003:10003 -v "$DATA/envs/k1:/env" "$ALPINE_TAG" sh -c 'umask 077; mkdir /env/lib; echo pkg > /env/lib/mod.py; echo built'
+  show pm "${M[@]}" -v "$DATA/envs/k1:/env" "$ALPINE_TAG" sh -c 'chown -R 0:0 /env && chmod -R a+rX,go-w /env && find /env -type d -exec chmod 0555 {} + && find /env -type f -exec chmod 0444 {} + && echo finished'
+  show pm run --rm --network=none --user 10001:10001 -v "$DATA/envs/k1:/env:ro" "$ALPINE_TAG" sh -c 'cat /env/lib/mod.py; echo x > /env/lib/w 2>/dev/null && echo env-WRITABLE || echo env-refused'
+  if out | grep -q '^pkg' && out | grep -q env-refused; then res F8-14 PASS "an environment built by a build id, finished by maintenance, read and not written by a space's container"; else res F8-14 FAIL "$(one)"; fi
+  show pm "${M[@]}" -v "$DATA:/p" "$ALPINE_TAG" rm -rf /p/envs/k1
   # 7. Refusals.
   show asother sh -c "ls $P/data; ls $P/transfer; cat $P/logs/i1.log; ls $R; echo x >> $P/logs/i1.log"
   local refused; refused=$(out | grep -c 'Permission denied')
@@ -549,12 +575,11 @@ int main(int argc, char **argv) {
   return 0;
 }
 CEOF
-  install -d /usr/lib/os-s0b
   gcc -static -O2 -o "$SHIM" "$WORK/shim.c" 2>"$WORK/gcc.err" || { res IMG1 INFO "no shim: $(head -1 "$WORK/gcc.err")"; return; }
   chmod 0755 "$SHIM"
   local vols0; vols0=$(pm volume ls -q | wc -l)
-  sed -e "s|@NAME@|s0b-img|" -e "s|@IMAGE@|localhost/s0b-everything:1|" -e "s|@SHIM@|$SHIM|" \
-      -e 's|@CMD@|echo WORKLOAD id=$(id -u):$(id -g) pwd=$(pwd) IMG_VAR=${IMG_VAR:-unset} PATH=$PATH; ls /vol 2>\&1; sleep 2|' \
+  sed -e "s|@NAME@|s0b-img|" -e "s|@IMAGE@|localhost/s0b-everything:1|" -e "s|@SHIM@|$SHIM|" -e "s|@SECCOMP@|$SECCOMP|" \
+      -e 's|@CMD@|echo WORKLOAD id=$(id -u):$(id -g) pwd=$(pwd) IMG_VAR=${IMG_VAR:-unset} PATH=$PATH; ls /vol 2>\&1; unshare -U true 2>\&1 \&\& echo UNSHARE-ALLOWED \|\| echo unshare-refused; sleep 2|' \
       "$FIXTURE" > "$WORK/body.json"
   chmod 644 "$WORK/body.json"
   show cat "$WORK/body.json"
@@ -637,7 +662,7 @@ EOF
 s_UNS() {
   sec "UNS: can content create user namespaces inside a container"
   local f
-  for f in "--cap-drop=all --security-opt=no-new-privileges" ""; do
+  for f in "--cap-drop=all --security-opt=no-new-privileges" "" "--cap-drop=all --security-opt=no-new-privileges --security-opt=seccomp=$SECCOMP"; do
     # shellcheck disable=SC2086
     show pm run --rm --network=none --user 10001:10001 $f "$PYTHON_TAG" python3 -c '
 import os
@@ -652,6 +677,20 @@ for name, flags in (("user", os.CLONE_NEWUSER), ("user+net", os.CLONE_NEWUSER | 
     os.waitpid(pid, 0)'
     res "UNS[${f:-default flags}]" INFO "$(one 300)"
   done
+  # What the Hub's filter must not break: threads, processes, a pipeline.
+  show pm run --rm --network=none --user 10001:10001 --cap-drop=all --security-opt=no-new-privileges --security-opt=seccomp="$SECCOMP" "$PYTHON_TAG" sh -c '
+    python3 -c "
+import threading, subprocess, concurrent.futures as f
+with f.ThreadPoolExecutor(8) as ex: print(\"threads\", sum(ex.map(lambda i: i, range(100))))
+print(\"subprocess\", subprocess.run([\"sh\", \"-c\", \"echo a | tr a b\"], capture_output=True, text=True).stdout.strip())
+import multiprocessing as m
+with m.Pool(2) as p: print(\"pool\", sum(p.map(abs, range(10))))
+"; echo sh-pipeline $(echo x | wc -c)'
+  if out | grep -q 'threads 4950' && out | grep -q 'subprocess b' && out | grep -q 'pool 45' && out | grep -q 'sh-pipeline 2'; then
+    res UNS3 PASS "under the Hub's filter threads, processes, a process pool and a pipeline work"
+  else
+    res UNS3 FAIL "$(one 400)"
+  fi
   res UNS2 INFO "host: user.max_user_namespaces=$(sysctl -n user.max_user_namespaces) apparmor_restrict_unprivileged_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
 }
 
