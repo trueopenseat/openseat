@@ -236,7 +236,10 @@ jobs:
         run: |
           npm install --global playwright@1.63.0
           echo "NODE_PATH=$(npm root --global)" >> "$GITHUB_ENV"
-          sudo env "PATH=$PATH" npx playwright install --with-deps chromium
+          # The test runs as the runner's user: the browser goes to that
+          # user's cache, only its system packages need root.
+          sudo env "PATH=$PATH" npx playwright install-deps chromium
+          npx playwright install chromium
       - name: Build the tests
         run: |
           cargo build --locked -p openseat-cli
