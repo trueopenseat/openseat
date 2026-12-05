@@ -8,7 +8,7 @@ use crate::model::{
     AccessRule, External, Millis, Principal, Secret, SecretChange, Space, SpaceKind, SpaceRole,
 };
 use crate::repo::{AccessRepo, SpaceRepo, StoreError, StoreResult};
-use openseat_types::id::{AddressId, EventId, SpaceId, UserId};
+use openseat_types::id::{AddressId, EventId, SpaceId, UserId, VersionId};
 use openseat_types::project::Visibility;
 use sqlx::sqlite::SqliteRow;
 
@@ -90,6 +90,36 @@ pub(super) fn update_query(space: &Space) -> super::Query<'static> {
     .bind(space.active_version_id.map(|v| v.to_string()))
     .bind(space.secrets_revision)
     .bind(space.node_id.clone())
+}
+
+/// Refuses, with [`StoreError::NotFound`], a write that makes active a
+/// version that is not a stored version of the space. `before` is the
+/// active version read in the same transaction: a pointer the write does
+/// not change is not checked again, as `delete_version` never deletes the
+/// active version. `spaces.active_version_id` is not a declared
+/// reference, so the database would not refuse it by itself.
+pub(super) async fn check_active_version(
+    tx: &mut sqlx::SqliteConnection,
+    space: &Space,
+    before: Option<VersionId>,
+) -> StoreResult<()> {
+    let Some(version) = space.active_version_id else {
+        return Ok(());
+    };
+    if before == Some(version) {
+        return Ok(());
+    }
+    let of_space: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM versions WHERE id = ? AND space_id = ?")
+            .bind(version.to_string())
+            .bind(space.id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_error)?;
+    match of_space {
+        Some(_) => Ok(()),
+        None => Err(StoreError::NotFound),
+    }
 }
 
 impl SpaceRepo for SqliteStore {
@@ -223,6 +253,11 @@ impl SpaceRepo for SqliteStore {
             space_from,
         )
         .await?;
+        if let Some(before) = &before
+            && before.revision == space.revision
+        {
+            check_active_version(&mut tx, space, before.active_version_id).await?;
+        }
         let done = sqlx::query(
             "UPDATE spaces SET updated_at = ?, revision = revision + 1, name = ?, type = ?,
                 kind = ?, title = ?, owner_id = ?, visibility = ?, settings = ?,

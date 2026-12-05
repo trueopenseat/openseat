@@ -1450,18 +1450,26 @@ async fn the_schema_is_described_and_compared() {
     assert_eq!(found, ["index users_by_email of users: only on the right"]);
 }
 
-/// SQLite fails this race today, with one writer as well: a version
-/// deleted first can be made active after, as nothing checks that the
-/// active version exists (`sqlite/spaces.rs`, `sqlite/deploys.rs`). Run it
-/// with `--ignored` once that is checked.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SQLite lets a deleted version be made active"]
-async fn sqlite_never_points_at_a_deleted_version() {
+/// One writer, one step at a time: a version deleted first is refused
+/// when it is made active after. SQLite let it be, until stage 5.
+#[tokio::test]
+async fn a_version_deleted_first_is_not_made_active_after() {
     let dir = TempDir::new().unwrap();
     let store = SqliteStore::open(&dir.path().join("hub.db"), NOW)
         .await
         .unwrap();
-    conformance::races::an_active_version_is_never_deleted(&store).await;
+    conformance::crud::a_deleted_version_is_never_made_active(&store).await;
+}
+
+/// One writer, one step at a time: an activation with a space read
+/// before a change of settings is refused and writes nothing.
+#[tokio::test]
+async fn a_stale_activation_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteStore::open(&dir.path().join("hub.db"), NOW)
+        .await
+        .unwrap();
+    conformance::runs::a_stale_activation_writes_nothing(&store).await;
 }
 
 /// The race cases fail on a method that reads, decides and writes without

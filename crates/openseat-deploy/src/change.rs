@@ -514,12 +514,18 @@ impl<S: Store + 'static> Deployer<S> {
                 let startup = spec.settings.startup_timeout.as_std();
                 let handle = inner.dispatcher.set_spec(space.id, spec, Gate::ReadyFirst);
                 self.rollout(space.id, handle, startup).await?;
-                let stored = self
+                let stored = match self
                     .store_space(space.id, |s| {
                         s.active_version_id = Some(target.id);
                         s.settings = settings.clone();
                     })
-                    .await;
+                    .await
+                {
+                    Err(e) if e.code == ErrorCode::RequestNotFound => {
+                        Err(self.not_found_for(&space, &target).await)
+                    }
+                    other => other,
+                };
                 self.stored_or_resync(space.id, stored).await?;
                 if let Some(environment) = target.environment_id {
                     let _ = inner.store.touch_environment(environment, self.now()).await;
@@ -622,6 +628,9 @@ impl<S: Store + 'static> Deployer<S> {
                             break;
                         }
                         Err(StoreError::Conflict) => {}
+                        Err(StoreError::NotFound) => {
+                            return Err(self.not_found_for(space, &target).await.into());
+                        }
                         Err(e) => return Err(e.into()),
                     }
                 }
@@ -670,6 +679,24 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// If what the instances were started for could not be stored, they
     /// go back to what the database says.
+    /// The error of a rollback whose store refused the version: the one
+    /// a request for a version the space does not keep gets, when the
+    /// version was deleted after the rollback was asked for (retention
+    /// may delete it meanwhile); otherwise the store's.
+    async fn not_found_for(&self, space: &Space, target: &Version) -> Error {
+        match self.inner.store.version(target.id).await {
+            Ok(None) => Error::new(
+                ErrorCode::RequestNotFound,
+                format!(
+                    "space `{}` has no version {} any more; `openseat versions` lists those \
+                     it keeps",
+                    space.name, target.number
+                ),
+            ),
+            _ => StoreError::NotFound.into(),
+        }
+    }
+
     async fn stored_or_resync<T>(
         &self,
         space: SpaceId,

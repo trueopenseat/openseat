@@ -1042,3 +1042,64 @@ pub async fn an_activation_refreshes_and_keeps_a_removed_variant<S: Store>(store
     assert_eq!(purged[0].variant, "emea");
     assert_eq!(store.output(of_emea.id).await.unwrap(), None);
 }
+
+/// One writer, one step at a time: an activation of a space read before
+/// another change of it is refused as a conflict, and writes nothing that
+/// goes with it: no schedule, no record of a variant that leaves, no
+/// refresh run.
+pub async fn a_stale_activation_writes_nothing<S: Store>(store: &S) {
+    use openseat_types::params::{ParamDecls, VariantName};
+    use openseat_types::settings::VariantSettings;
+    let w = world(store).await;
+    let mut declared = version(&w.files);
+    declared.plan = job_plan();
+    declared.params = serde_json::from_value::<ParamDecls>(serde_json::json!({
+        "region": { "type": "string", "default": "EMEA" }
+    }))
+    .unwrap();
+    let declared = store.insert_version(&declared).await.unwrap();
+    let mut start = store.space(w.report.id).await.unwrap().unwrap();
+    start.active_version_id = Some(declared.id);
+    start.settings.job.schedule = Some("0 7 * * *".to_owned());
+    start.settings.variants.insert(
+        VariantName::parse("apac").unwrap(),
+        VariantSettings {
+            params: [("region".to_owned(), serde_json::json!("APAC"))].into(),
+            ..VariantSettings::default()
+        },
+    );
+    start.updated_at = T0 + 1;
+    let read = store
+        .activate_job_version_with(&start, None, &[])
+        .await
+        .unwrap()
+        .space;
+
+    // Another change of the settings comes first.
+    let mut titled = read.clone();
+    titled.title = Some("Report".to_owned());
+    titled.updated_at = T0 + 2;
+    let titled = store.update_space(&titled).await.unwrap();
+    let schedule = store.schedule(w.report.id).await.unwrap();
+
+    // The activation from the space as read before it.
+    let mut stale = read.clone();
+    stale.active_version_id = Some(w.one.id);
+    stale.settings.job.schedule = Some("30 9 * * *".to_owned());
+    stale.settings.variants.clear();
+    stale.updated_at = T0 + 3;
+    let mut refresh = run(&w.one, &w.ada);
+    refresh.trigger = RunTrigger::Refresh;
+    refresh.requested_by = None;
+    assert_eq!(
+        store
+            .activate_job_version_with(&stale, None, std::slice::from_ref(&refresh))
+            .await
+            .map(|done| done.space),
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(store.space(w.report.id).await.unwrap(), Some(titled));
+    assert_eq!(store.schedule(w.report.id).await.unwrap(), schedule);
+    assert!(store.gone_variants(w.report.id).await.unwrap().is_empty());
+    assert_eq!(store.run(refresh.id).await.unwrap(), None);
+}

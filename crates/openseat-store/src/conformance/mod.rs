@@ -154,6 +154,9 @@ where
     races::saml_sign_ins_from_many_networks_stay_within_every_cap(&open().await).await;
     races::an_activation_and_a_change_of_settings_at_once(&open().await).await;
     races::a_space_never_serves_an_output_that_is_gone(&open().await).await;
+    races::an_active_version_is_never_deleted(&open().await).await;
+    crud::a_deleted_version_is_never_made_active(&open().await).await;
+    runs::a_stale_activation_writes_nothing(&open().await).await;
     races::a_purge_and_a_variant_coming_back_at_once(&open().await).await;
     races::following_and_an_owner_attachment_at_once(&open().await).await;
     races::a_grant_and_a_detach_or_a_disconnect_at_once(&open().await).await;

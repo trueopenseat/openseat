@@ -1832,6 +1832,14 @@ impl<S: Store + 'static> Deployer<S> {
                     break;
                 }
                 Err(StoreError::Conflict) => {}
+                // The store refuses a version that is not stored: it was
+                // deleted before it became active.
+                Err(StoreError::NotFound) if inner.store.version(version.id).await?.is_none() => {
+                    return Err(internal(format!(
+                        "version {} was deleted before it became active; deploy again",
+                        version.number
+                    )));
+                }
                 Err(e) => return Err(e.into()),
             }
         }

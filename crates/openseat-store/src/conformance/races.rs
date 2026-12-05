@@ -369,11 +369,6 @@ pub async fn a_space_never_serves_an_output_that_is_gone<S: Store + Clone + 'sta
 
 /// Round after round, a version is made active while it is deleted. The
 /// space never points at a version that is gone.
-///
-/// Not in [`super::run`]: the SQLite store fails it today, also with one
-/// writer. `spaces.active_version_id` is not a declared reference, and
-/// neither an activation nor `update_space` checks that the version
-/// exists, so a version deleted first can be made active after.
 pub async fn an_active_version_is_never_deleted<S: Store + Clone + 'static>(store: &S) {
     let (_, report) = job_space(store).await;
     let files = bundle(&report, "sha256:aaaa");
@@ -408,8 +403,7 @@ pub async fn an_active_version_is_never_deleted<S: Store + Clone + 'static>(stor
         })
         .await;
         match (&answers[0], &answers[1]) {
-            (Ok(()), Err(StoreError::InUse))
-            | (Err(StoreError::InUse | StoreError::NotFound), Ok(())) => {}
+            (Ok(()), Err(StoreError::InUse)) | (Err(StoreError::NotFound), Ok(())) => {}
             other => panic!("round {round}: made active and deleted: {other:?}"),
         }
         let stored = store.space(report.id).await.unwrap().unwrap();
