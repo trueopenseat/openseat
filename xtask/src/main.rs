@@ -23,7 +23,10 @@ const ALLOWED: &[(&str, &[&str])] = &[
         &["openseat-types", "openseat-telemetry"],
     ),
     ("openseat-exec", &["openseat-types", "openseat-telemetry"]),
-    ("openseat-helper", &["openseat-types"]),
+    ("openseat-helper", &["openseat-types", "openseat-shim"]),
+    // The first process of every container (stage 4, C82): no workspace
+    // crate, and only `rustix` outside (`SOLE_DEPENDENCIES`).
+    ("openseat-shim", &[]),
     // The root program of host-account sign-in (S3C-11).
     ("openseat-pam", &["openseat-types"]),
     (
@@ -107,6 +110,11 @@ const RESTRICTED: &[(&str, &[&str])] = &[
     // `openseat-pam` calls it.
     ("nonstick", &["openseat-pam"]),
 ];
+
+/// Workspace crates whose normal and build dependencies may be only the
+/// crates listed. The shim is the first process of every container and is
+/// built static: it depends on `rustix` only (C82).
+const SOLE_DEPENDENCIES: &[(&str, &[&str])] = &[("openseat-shim", &["rustix"])];
 
 /// Features that are for tests only: (crate, feature). A dev-dependency may
 /// turn them on; a normal or build dependency may not.
@@ -564,6 +572,7 @@ fn check_deps() -> Result<(), Vec<String>> {
     }
     let mut problems = violations(&deps);
     problems.extend(outside_violations(&detailed));
+    problems.extend(sole_violations(&detailed));
     if problems.is_empty() {
         Ok(())
     } else {
@@ -617,6 +626,27 @@ fn outside_violations(deps: &BTreeMap<String, Vec<Dep>>) -> Vec<String> {
                          outside its dev-dependencies"
                     ));
                 }
+            }
+        }
+    }
+    problems
+}
+
+/// Breaches of [`SOLE_DEPENDENCIES`]. `deps` maps each workspace crate to
+/// its dependencies.
+fn sole_violations(deps: &BTreeMap<String, Vec<Dep>>) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (krate, allowed) in SOLE_DEPENDENCIES {
+        let Some(on) = deps.get(*krate) else {
+            problems.push(format!("crate `{krate}` is not in the workspace"));
+            continue;
+        };
+        for dep in on {
+            if dep.kind.as_deref() != Some("dev") && !allowed.contains(&dep.name.as_str()) {
+                problems.push(format!(
+                    "crate `{krate}` may depend only on {allowed:?}, not on `{}`",
+                    dep.name
+                ));
             }
         }
     }
@@ -718,6 +748,26 @@ mod tests {
             outside_violations(&g),
             ["crate `openseat-auth` may not depend on `nonstick`"]
         );
+    }
+
+    #[test]
+    fn the_shim_depends_on_rustix_only() {
+        let mut g = BTreeMap::new();
+        g.insert(
+            "openseat-shim".to_owned(),
+            vec![dep("rustix", None, &[]), dep("tempfile", Some("dev"), &[])],
+        );
+        assert!(sole_violations(&g).is_empty());
+        g.insert(
+            "openseat-shim".to_owned(),
+            vec![dep("rustix", None, &[]), dep("libc", Some("build"), &[])],
+        );
+        assert_eq!(
+            sole_violations(&g),
+            ["crate `openseat-shim` may depend only on [\"rustix\"], not on `libc`"]
+        );
+        g.clear();
+        assert_eq!(sole_violations(&g).len(), 1);
     }
 
     #[test]

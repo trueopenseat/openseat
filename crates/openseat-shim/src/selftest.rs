@@ -1,0 +1,176 @@
+//! `shim selftest`: what an image is, as the Hub records it (C81).
+//!
+//! ```text
+//! shim selftest [--interpreter <path>...] [--tool <path>...]
+//! ```
+//!
+//! Prints one JSON object on standard output: the image's `os-release`
+//! (`/etc/os-release`, else `/usr/lib/os-release`), the architecture, and
+//! for each interpreter and tool what `<path> --version` printed (the
+//! first 4 KiB of its output and error, given 10 s) and how it ended.
+//! Ends with 0 when it could look; a path that does not run is a result.
+
+use crate::json;
+use std::ffi::OsString;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// How long a `--version` may take.
+const VERSION_TIME: Duration = Duration::from_secs(10);
+/// How much of its output is kept.
+const VERSION_BYTES: u64 = 4096;
+/// The most keys of `os-release` printed.
+const MAX_KEYS: usize = 64;
+
+fn os_release() -> Vec<(String, String)> {
+    let text = ["/etc/os-release", "/usr/lib/os-release"]
+        .iter()
+        .find_map(|path| {
+            let mut text = String::new();
+            std::fs::File::open(path)
+                .and_then(|f| f.take(64 * 1024).read_to_string(&mut text))
+                .ok()
+                .map(|_| text)
+        });
+    let Some(text) = text else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            let key = key.trim();
+            if key.is_empty()
+                || key.starts_with('#')
+                || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return None;
+            }
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                .unwrap_or(value);
+            Some((key.to_owned(), value.to_owned()))
+        })
+        .take(MAX_KEYS)
+        .collect()
+}
+
+/// What `<path> --version` printed and how it ended.
+fn version(path: &OsString) -> String {
+    let shown = json::string(&path.to_string_lossy());
+    let child = Command::new(path)
+        .arg("--version")
+        .env_clear()
+        .envs(
+            ["PATH", "LANG"]
+                .iter()
+                .filter_map(|k| Some((*k, std::env::var_os(k)?))),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(e) => {
+            return format!(
+                "{{\"path\":{shown},\"ran\":false,\"error\":{}}}",
+                json::string(&e.to_string())
+            );
+        }
+    };
+    // Read both, each on its own thread, so that neither pipe fills.
+    let take = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::Builder::new().spawn(move || {
+            let mut out = Vec::new();
+            if let Some(pipe) = pipe {
+                let _ = pipe.take(VERSION_BYTES).read_to_end(&mut out);
+            }
+            out
+        })
+    };
+    let out = take(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err = take(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() < VERSION_TIME => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let text = |handle: std::io::Result<std::thread::JoinHandle<Vec<u8>>>| {
+        handle.ok().and_then(|h| h.join().ok()).unwrap_or_default()
+    };
+    let mut printed = text(out);
+    printed.extend(text(err));
+    printed.truncate(usize::try_from(VERSION_BYTES).unwrap_or(4096));
+    let printed = json::string(String::from_utf8_lossy(&printed).trim());
+    match status {
+        Some(status) => format!(
+            "{{\"path\":{shown},\"ran\":true,\"status\":{},\"output\":{printed}}}",
+            status.code().map_or("null".to_owned(), |c| c.to_string())
+        ),
+        None => format!(
+            "{{\"path\":{shown},\"ran\":false,\"error\":\"took longer than 10 s\",\"output\":{printed}}}"
+        ),
+    }
+}
+
+/// Runs `selftest`.
+pub fn run(args: &[OsString]) -> u8 {
+    let mut interpreters = Vec::new();
+    let mut tools = Vec::new();
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let list = match flag.to_str() {
+            Some("--interpreter") => &mut interpreters,
+            Some("--tool") => &mut tools,
+            _ => {
+                eprintln!(
+                    "openseat-shim: `selftest` takes `--interpreter <path>` and `--tool <path>`, not `{}`",
+                    flag.to_string_lossy()
+                );
+                return 2;
+            }
+        };
+        let Some(path) = it.next() else {
+            eprintln!("openseat-shim: `{}` needs a path", flag.to_string_lossy());
+            return 2;
+        };
+        list.push(path.clone());
+    }
+    let release: Vec<String> = os_release()
+        .iter()
+        .map(|(k, v)| format!("{}:{}", json::string(k), json::string(v)))
+        .collect();
+    let interpreters: Vec<String> = interpreters.iter().map(version).collect();
+    let tools: Vec<String> = tools.iter().map(version).collect();
+    println!(
+        "{{\"os_release\":{{{}}},\"arch\":{},\"interpreters\":[{}],\"tools\":[{}]}}",
+        release.join(","),
+        json::string(std::env::consts::ARCH),
+        interpreters.join(","),
+        tools.join(",")
+    );
+    0
+}
