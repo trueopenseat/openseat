@@ -358,9 +358,20 @@ command left is never what remains; a missing record means the instance
 is lost (C97). A directory at `exit` that the shim cannot remove (one
 holding a directory of mode 0000) means no record too.
 
-As pid 1 no process of the command is left when the record is written.
-Anywhere else (only the tests), a process that escaped the sweep could
-replace the record afterwards.
+As pid 1 no process of the command's own container is left when the
+record is written. Anywhere else (only the tests), a process that escaped
+the sweep could replace the record afterwards.
+
+The record is still a claim of the space, not a fact about one container
+(C118). Every container of a space runs under one host id and shares the
+space's data, so a container that still runs can be handed a descriptor
+of another's record and change it after that one's shim has gone. So the
+exit status always comes from Podman's own answer, a kill for memory is
+taken from Podman where Podman reports one, a record saying a time limit
+ended the command is believed only when the Hub's own clock says the
+limit had passed, and nothing that reaches beyond the space rests on a
+record. The record of a maintenance container, which runs no content, is
+the shim's own.
 
 If the log cannot be opened, the environment file cannot be read, the
 relay cannot listen or the command cannot be started, the record says so:
