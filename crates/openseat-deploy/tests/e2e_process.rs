@@ -16,9 +16,10 @@ use openseat_exec::set::{Backends, Named};
 use openseat_exec::{Backend, InstanceRef};
 use openseat_secrets::Keys;
 use openseat_store::model::{DeploymentState, ServerRole, User};
-use openseat_store::repo::{DeploymentRepo, EventRepo, SpaceRepo, UserRepo};
+use openseat_store::repo::{DeploymentRepo, EnvironmentRepo, EventRepo, SpaceRepo, UserRepo};
 use openseat_store::sqlite::{EventWriter, SqliteStore};
 use openseat_types::api::Phase;
+use openseat_types::api::rebuilds::{RebuildRequest, RebuildSpaceState, RebuildState};
 use openseat_types::error::ErrorCode;
 use openseat_types::id::{InstanceId, SpaceId, UserId};
 use openseat_types::paths::Layout;
@@ -36,6 +37,8 @@ struct Real {
     dispatcher: Dispatcher,
     deployer: Deployer<SqliteStore>,
     user: UserId,
+    admin: UserId,
+    layout: Layout,
 }
 
 impl Real {
@@ -235,6 +238,81 @@ async fn scenario(real: Arc<Real>) {
     assert!(events.iter().any(|event| {
         event.kind == "deployment.failed" && event.reason == Some(ErrorCode::InstanceExitedAtStart)
     }));
+
+    // The host "was upgraded": the record of the second version's
+    // environment names another platform. A rebuild builds the
+    // environment again for this host's, and the space serves from it.
+    let environment = real
+        .store
+        .version(second.version_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .environment_id
+        .unwrap();
+    let key = real
+        .store
+        .environment(environment)
+        .await
+        .unwrap()
+        .unwrap()
+        .key;
+    record_another_platform(&real.layout.environment(&key));
+    assert!(real.deployer.platform_changed(space.id).await.unwrap());
+    let started = real
+        .deployer
+        .start_rebuild(
+            real.admin,
+            RebuildRequest {
+                spaces: vec!["fixture-api".parse().unwrap()],
+                ..RebuildRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let rebuilt = loop {
+        let rebuild = real.deployer.rebuild(started.id).await.unwrap().unwrap();
+        if rebuild.state != RebuildState::Running {
+            break rebuild;
+        }
+        assert!(Instant::now() < deadline, "the rebuild did not end");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        rebuilt.spaces[0].state,
+        RebuildSpaceState::Succeeded,
+        "{rebuilt:?}"
+    );
+    assert_eq!(builder.builds_run(), 2);
+    assert!(!real.deployer.platform_changed(space.id).await.unwrap());
+    assert_eq!(&builder.record(&key).unwrap().platform, builder.platform());
+    let ready = real.ready(space.id);
+    assert_eq!(ready.len(), 1);
+    let answer = real.get(&ready[0]).await;
+    assert_eq!(answer["version"], "3");
+    assert_eq!(answer["greeting"], "again");
+}
+
+/// Rewrites the platform an environment's record says it was built for,
+/// as a host upgrade leaves it. A finished environment is read-only: its
+/// directory and its record are opened for the write and closed again.
+fn record_another_platform(env: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let record = env.join(openseat_exec::env::RECORD_FILE);
+    let mode = |path: &std::path::Path| path.metadata().unwrap().permissions().mode();
+    let (dir_mode, file_mode) = (mode(env), mode(&record));
+    let set = |path: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set(env, dir_mode | 0o200);
+    set(&record, file_mode | 0o200);
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    value["platform"]["os_version"] = "0-before-the-upgrade".into();
+    std::fs::write(&record, serde_json::to_vec(&value).unwrap()).unwrap();
+    set(&record, file_mode);
+    set(env, dir_mode);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -262,6 +340,13 @@ async fn a_fastapi_bundle_is_deployed_served_and_replaced_by_real_processes() {
         email_verified: true,
     };
     store.insert_user(&user).await.unwrap();
+    let admin = User {
+        id: UserId::new(),
+        name: "operator".into(),
+        role: ServerRole::Admin,
+        ..user.clone()
+    };
+    store.insert_user(&admin).await.unwrap();
     let keys = Keys::load_or_create(&dir.path().join("keys")).unwrap();
     let backend = ProcessBackend::new(layout.clone(), build_settings());
     let events = EventWriter::start((*store).clone());
@@ -309,6 +394,8 @@ async fn a_fastapi_bundle_is_deployed_served_and_replaced_by_real_processes() {
         dispatcher,
         deployer,
         user: user.id,
+        admin: admin.id,
+        layout: layout.clone(),
     });
 
     // Whatever the scenario does, no process is left behind.

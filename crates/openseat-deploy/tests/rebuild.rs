@@ -7,11 +7,13 @@ mod common;
 
 use common::*;
 use openseat_deploy::approval::Part;
-use openseat_deploy::rebuild::{NO_ACTIVE_VERSION, OWNER_INTEGRATION};
+use openseat_deploy::rebuild::{
+    CANCELLED, NO_ACTIVE_VERSION, NO_LONGER_ADMIN, OWNER_ATTACHED_MEANWHILE, OWNER_INTEGRATION,
+};
 use openseat_exec::env::Platform;
 use openseat_exec::fake::Behaviour;
 use openseat_store::model::{
-    Attachment, DeploymentState, Integration, RebuildRow, ServerRole, Space, User,
+    Attachment, DeploymentState, Integration, RebuildRow, RebuildSpaceRow, ServerRole, Space, User,
 };
 use openseat_store::repo::{DeploymentRepo, IntegrationRepo, RebuildRepo, UserRepo};
 use openseat_types::api::deployments::DeploymentTrigger;
@@ -20,6 +22,7 @@ use openseat_types::api::integrations::{IntegrationKind, Template};
 use openseat_types::api::rebuilds::{Rebuild, RebuildRequest, RebuildSpaceState, RebuildState};
 use openseat_types::error::ErrorCode;
 use openseat_types::id::{IntegrationId, RebuildId, SpaceId, UserId};
+use std::time::Duration;
 
 const SETTINGS: &str = "[launch]\nenv = { GREETING = \"hi\" }\n";
 
@@ -303,6 +306,34 @@ async fn a_space_with_an_owner_integration_is_skipped_unless_asked_and_then_lose
     assert_ne!(now.active_version_id, owned.active_version_id);
     let approved = hub.store.space_hub(owned.id).await.unwrap().approved;
     assert!(openseat_deploy::approval::differing(&approved, &now).contains(&Part::Version));
+    // The owner's token is withheld from every unit until the owner
+    // approves the rebuilt state; then it is handed out again.
+    let version = now.active_version_id.unwrap();
+    let unit = openseat_deploy::approval::unit_digest(&now, version);
+    assert_eq!(
+        openseat_deploy::approval::owner_token_allowed(
+            &approved,
+            &now,
+            false,
+            [Some(unit.as_str())]
+        ),
+        Err(openseat_deploy::approval::Withheld::StateNotApproved)
+    );
+    let owner_approves = openseat_deploy::approval::everything(&now, hub.user, hub.now());
+    hub.store
+        .set_approved(owned.id, &owner_approves, hub.now())
+        .await
+        .unwrap();
+    let approved = hub.store.space_hub(owned.id).await.unwrap().approved;
+    assert_eq!(
+        openseat_deploy::approval::owner_token_allowed(
+            &approved,
+            &now,
+            false,
+            [Some(unit.as_str())]
+        ),
+        Ok(())
+    );
 
     // `all` takes every space with an active version, by name.
     let all = hub
@@ -597,4 +628,460 @@ async fn a_space_deleted_during_a_rebuild_is_skipped_and_the_rest_goes_on() {
     assert_eq!(state_of(&ended, "c"), RebuildSpaceState::Succeeded);
     assert_eq!(next.active_version(c.id).await.number, 2);
     let _: SpaceId = b.id;
+}
+
+/// Waits until `done` holds, moving the clock by `step` between looks, so
+/// that the pauses of a task that tries again pass.
+async fn until_moving<F, Fut>(hub: &Hub, what: &str, step: Duration, mut done: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..2000 {
+        if done().await {
+            return;
+        }
+        hub.clock.advance(step);
+        hub.breathe().await;
+    }
+    panic!("{what} did not happen");
+}
+
+/// A rebuild started right after a cancel, while the cancelled rebuild's
+/// deployment still runs, is driven once that deployment ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_started_after_a_cancel_while_the_build_runs_is_driven_after_it() {
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    deployed(&hub, "a").await;
+    let b = deployed(&hub, "b").await;
+    let next = started(&hub).await;
+    next.backend.hold_prepare(true);
+    let first = next
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    next.until("a's build to begin", || async {
+        next.backend.prepares_begun() == 1
+    })
+    .await;
+    next.deployer.cancel_rebuild(first.id, admin).await.unwrap();
+    // Allowed: the first is no longer running.
+    let second = next
+        .deployer
+        .start_rebuild(admin, named(&["b"]))
+        .await
+        .unwrap();
+    next.backend.hold_prepare(false);
+    next.until("a's rebuild to be recorded", || async {
+        state_of(
+            &next.deployer.rebuild(first.id).await.unwrap().unwrap(),
+            "a",
+        ) == RebuildSpaceState::Succeeded
+    })
+    .await;
+    let second = ended(&next, second.id).await;
+    assert_eq!(second.state, RebuildState::Finished);
+    assert_eq!(state_of(&second, "b"), RebuildSpaceState::Succeeded);
+    assert_eq!(next.active_version(b.id).await.number, 2);
+    // And the next one may start.
+    let third = next
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        state_of(&ended(&next, third.id).await, "a"),
+        RebuildSpaceState::Succeeded
+    );
+}
+
+/// Two starts at the moment a rebuild ends: one is refused, the other is
+/// driven to its end, round after round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_starts_racing_the_end_of_a_rebuild_leave_one_driven() {
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    deployed(&hub, "a").await;
+    let mut last = hub
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    for round in 0..6 {
+        let rebuild = ended(&hub, last.id).await;
+        assert_eq!(state_of(&rebuild, "a"), RebuildSpaceState::Succeeded);
+        let (one, two) = tokio::join!(
+            hub.deployer.start_rebuild(admin, named(&["a"])),
+            hub.deployer.start_rebuild(admin, named(&["a"])),
+        );
+        last = match (one, two) {
+            (Ok(started), Err(refused)) | (Err(refused), Ok(started)) => {
+                assert_eq!(refused.code, ErrorCode::RebuildInProgress, "round {round}");
+                started
+            }
+            other => panic!("round {round}: {other:?}"),
+        };
+    }
+    let rebuild = ended(&hub, last.id).await;
+    assert_eq!(state_of(&rebuild, "a"), RebuildSpaceState::Succeeded);
+}
+
+/// A cancel while the rebuild waits for a person's deployment of the
+/// space: the space is skipped, with no deployment of the rebuild.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_while_waiting_for_a_persons_deployment_skips_the_space() {
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    let a = deployed(&hub, "a").await;
+    let next = started(&hub).await;
+    next.backend.hold_prepare(true);
+    let project = project("a", SETTINGS);
+    let mine = next
+        .begin(
+            a.id,
+            &fastapi_files(&project, &format!("{MAIN_PY}\n# two\n")),
+        )
+        .await;
+    next.until("the build to begin", || async {
+        next.backend.prepares_begun() == 1
+    })
+    .await;
+    let rebuild = next
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    next.until("the rebuild to wait for the space", || async {
+        state_of(
+            &next.deployer.rebuild(rebuild.id).await.unwrap().unwrap(),
+            "a",
+        ) == RebuildSpaceState::Deploying
+    })
+    .await;
+    next.deployer
+        .cancel_rebuild(rebuild.id, admin)
+        .await
+        .unwrap();
+    next.backend.hold_prepare(false);
+    assert_eq!(next.finish(mine.id).await.state, DeploymentState::Succeeded);
+    next.until("the space to take its end", || async {
+        state_of(
+            &next.deployer.rebuild(rebuild.id).await.unwrap().unwrap(),
+            "a",
+        ) == RebuildSpaceState::Skipped
+    })
+    .await;
+    let after = next.deployer.rebuild(rebuild.id).await.unwrap().unwrap();
+    assert_eq!(after.state, RebuildState::Cancelled);
+    assert_eq!(after.spaces[0].deployment_id, None);
+    assert_eq!(after.spaces[0].reason.as_deref(), Some(CANCELLED));
+    // Only the person's deployment ran.
+    assert_eq!(
+        next.store
+            .list_deployments(a.id, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+/// What a Hub stopped at the wrong moment leaves of rebuilds that are
+/// over takes its end at the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_hub_gives_their_end_to_spaces_of_rebuilds_that_are_over() {
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    deployed(&hub, "a").await;
+    let b = deployed(&hub, "b").await;
+    let c = deployed(&hub, "c").await;
+    let first = started(&hub).await;
+    // A rebuild cancelled while `a` builds; the Hub stops before the
+    // build ends.
+    first.backend.hold_prepare(true);
+    let cancelled = first
+        .deployer
+        .start_rebuild(admin, named(&["a", "b"]))
+        .await
+        .unwrap();
+    first
+        .until("a's build to begin", || async {
+            first.backend.prepares_begun() == 1
+        })
+        .await;
+    first
+        .deployer
+        .cancel_rebuild(cancelled.id, admin)
+        .await
+        .unwrap();
+    // A rebuild stored as over with spaces that never took their end, as
+    // a Hub of an earlier release could leave it.
+    let now = hub.now();
+    let left = RebuildRow {
+        id: RebuildId::new(),
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        requested_by: Some(admin),
+        state: RebuildState::Cancelled,
+        to_backend: None,
+        allow_weaker: false,
+        include_owner_integrations: false,
+    };
+    let row = |space: &Space, position, state| RebuildSpaceRow {
+        rebuild_id: left.id,
+        space_id: space.id,
+        space_name: space.name.clone(),
+        position,
+        state,
+        phase: None,
+        deployment_id: None,
+        reason: None,
+    };
+    assert!(
+        hub.store
+            .insert_rebuild(
+                &left,
+                &[
+                    row(&b, 0, RebuildSpaceState::Deploying),
+                    row(&c, 1, RebuildSpaceState::Waiting)
+                ]
+            )
+            .await
+            .unwrap()
+    );
+
+    let second = started(&hub).await;
+    second.deployer.resume_rebuild().await.unwrap();
+    let cancelled = second
+        .deployer
+        .rebuild(cancelled.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let a_row = &cancelled.spaces[0];
+    assert_eq!(a_row.state, RebuildSpaceState::Failed, "{cancelled:?}");
+    assert_eq!(
+        second
+            .deployment(a_row.deployment_id.unwrap())
+            .await
+            .error_code,
+        Some(ErrorCode::DeployInterrupted)
+    );
+    assert_eq!(state_of(&cancelled, "b"), RebuildSpaceState::Skipped);
+    let left = second.deployer.rebuild(left.id).await.unwrap().unwrap();
+    for space in &left.spaces {
+        assert_eq!(space.state, RebuildSpaceState::Skipped, "{left:?}");
+        assert_eq!(space.reason.as_deref(), Some(CANCELLED));
+    }
+    assert_eq!(second.store.unsettled_rebuilds().await.unwrap(), Vec::new());
+}
+
+/// The store fails while a space's end is recorded: the task tries again
+/// after a pause and the rebuild ends. When it keeps failing, the rebuild
+/// ends with the reason, and the space's end is recorded at the next look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_that_fails_for_a_while_does_not_leave_a_rebuild_without_a_driver() {
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    let a = deployed(&hub, "a").await;
+    deployed(&hub, "b").await;
+    let busy = "CREATE TRIGGER busy BEFORE UPDATE ON rebuild_spaces
+                WHEN NEW.state = 'succeeded'
+                BEGIN SELECT RAISE(ABORT, 'the disk is busy'); END";
+    hub.on_the_database(busy).await;
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    // The rebuild's deployment of `a` ends without moving the clock.
+    let (store, a_id) = (&hub.store, a.id);
+    let deployed_a = |count: usize| async move {
+        let rows = store.list_deployments(a_id, None, 10).await.unwrap();
+        rows.len() == count && rows.iter().all(|d| d.state.is_terminal())
+    };
+    hub.until("a's deployment to end", || deployed_a(2)).await;
+    for _ in 0..50 {
+        hub.breathe().await;
+    }
+    let now = hub.deployer.rebuild(rebuild.id).await.unwrap().unwrap();
+    assert_eq!(now.state, RebuildState::Running);
+    assert_eq!(state_of(&now, "a"), RebuildSpaceState::Deploying);
+    // Free again: the next try records it, and the rebuild ends.
+    hub.on_the_database("DROP TRIGGER busy").await;
+    until_moving(
+        &hub,
+        "the rebuild to end",
+        Duration::from_secs(1),
+        || async {
+            hub.deployer
+                .rebuild(rebuild.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+                == RebuildState::Finished
+        },
+    )
+    .await;
+    let done = hub.deployer.rebuild(rebuild.id).await.unwrap().unwrap();
+    assert_eq!(state_of(&done, "a"), RebuildSpaceState::Succeeded);
+    assert_eq!(hub.active_version(a.id).await.number, 2);
+
+    // Failing for good: the rebuild ends, the space still waiting fails
+    // with the reason.
+    hub.on_the_database(busy).await;
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, named(&["a", "b"]))
+        .await
+        .unwrap();
+    hub.until("a's deployment to end", || deployed_a(3)).await;
+    until_moving(
+        &hub,
+        "the rebuild to end",
+        Duration::from_secs(60),
+        || async {
+            hub.deployer
+                .rebuild(rebuild.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+                != RebuildState::Running
+        },
+    )
+    .await;
+    let gave_up = hub.deployer.rebuild(rebuild.id).await.unwrap().unwrap();
+    assert_eq!(gave_up.state, RebuildState::Finished);
+    assert_eq!(state_of(&gave_up, "a"), RebuildSpaceState::Deploying);
+    assert_eq!(state_of(&gave_up, "b"), RebuildSpaceState::Failed);
+    let reason = gave_up.spaces[1].reason.clone().unwrap();
+    assert!(
+        reason.starts_with("the Hub could not go on with the rebuild"),
+        "{reason}"
+    );
+    let event = hub.events.last("rebuild.finished").unwrap();
+    assert_eq!(event.detail["rebuild"], rebuild.id.to_string());
+    assert!(event.detail["error"].is_string(), "{event:?}");
+    // A new rebuild is not refused.
+    hub.on_the_database("DROP TRIGGER busy").await;
+    until_moving(
+        &hub,
+        "a's end to be recorded",
+        Duration::from_secs(60),
+        || async {
+            state_of(
+                &hub.deployer.rebuild(rebuild.id).await.unwrap().unwrap(),
+                "a",
+            ) == RebuildSpaceState::Succeeded
+        },
+    )
+    .await;
+    assert_eq!(hub.active_version(a.id).await.number, 3);
+    let again = hub
+        .deployer
+        .start_rebuild(admin, named(&["b"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        state_of(&ended(&hub, again.id).await, "b"),
+        RebuildSpaceState::Succeeded
+    );
+}
+
+/// An administrator who is demoted or disabled during a rebuild deploys
+/// no further space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_by_an_administrator_who_is_demoted_or_disabled_deploys_no_further_space() {
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    let a = deployed(&hub, "a").await;
+    let b = deployed(&hub, "b").await;
+    let next = started(&hub).await;
+    next.backend.hold_prepare(true);
+    let rebuild = next
+        .deployer
+        .start_rebuild(admin, named(&["a", "b"]))
+        .await
+        .unwrap();
+    next.until("a's build to begin", || async {
+        next.backend.prepares_begun() == 1
+    })
+    .await;
+    let mut user = next.store.user(admin).await.unwrap().unwrap();
+    user.role = ServerRole::Publisher;
+    let user = next.store.update_user(&user).await.unwrap();
+    next.backend.hold_prepare(false);
+    let rebuild = ended(&next, rebuild.id).await;
+    // The deployment under way ends as it would have.
+    assert_eq!(state_of(&rebuild, "a"), RebuildSpaceState::Succeeded);
+    assert_eq!(next.active_version(a.id).await.number, 2);
+    assert_eq!(state_of(&rebuild, "b"), RebuildSpaceState::Skipped);
+    assert_eq!(rebuild.spaces[1].reason.as_deref(), Some(NO_LONGER_ADMIN));
+    assert_eq!(next.active_version(b.id).await.number, 1);
+    assert_eq!(
+        next.events.last("rebuild.finished").unwrap().detail["skipped"],
+        1
+    );
+
+    // An administrator again, but disabled.
+    let mut user = user;
+    user.role = ServerRole::Admin;
+    user.disabled = true;
+    next.store.update_user(&user).await.unwrap();
+    let rebuild = next
+        .deployer
+        .start_rebuild(admin, named(&["b"]))
+        .await
+        .unwrap();
+    let rebuild = ended(&next, rebuild.id).await;
+    assert_eq!(state_of(&rebuild, "b"), RebuildSpaceState::Skipped);
+    assert_eq!(next.active_version(b.id).await.number, 1);
+}
+
+/// An integration attached as `owner` while a space's rebuild builds: the
+/// rebuild leaves the space as it is, and the owner's approval stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_integration_attached_during_the_build_keeps_the_space_as_it_was() {
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    let a = deployed(&hub, "a").await;
+    let next = started(&hub).await;
+    next.backend.hold_prepare(true);
+    let rebuild = next
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    next.until("a's build to begin", || async {
+        next.backend.prepares_begun() == 1
+    })
+    .await;
+    let warehouse = integration(next.now());
+    next.store.insert_integration(&warehouse).await.unwrap();
+    next.store
+        .put_attachment(&Attachment {
+            space_id: a.id,
+            integration_id: warehouse.id,
+            attached_as: AttachedAs::Owner,
+            attached_by: next.user,
+            attached_at: next.now(),
+        })
+        .await
+        .unwrap();
+    next.backend.hold_prepare(false);
+    let rebuild = ended(&next, rebuild.id).await;
+    assert_eq!(state_of(&rebuild, "a"), RebuildSpaceState::Failed);
+    assert_eq!(
+        rebuild.spaces[0].reason.as_deref(),
+        Some(OWNER_ATTACHED_MEANWHILE)
+    );
+    let now = next.reload(a.id).await;
+    assert_eq!(now.active_version_id, a.active_version_id);
+    let approved = next.store.space_hub(a.id).await.unwrap().approved;
+    assert!(!openseat_deploy::approval::differing(&approved, &now).contains(&Part::Version));
 }
