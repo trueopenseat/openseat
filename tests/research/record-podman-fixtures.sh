@@ -839,16 +839,54 @@ runner_facts() {
 }
 runner_facts | sort -u > "$WORK/facts"
 echo "searched for: $(cut -d= -f1 "$WORK/facts" | sort | uniq -c | awk '{ printf "%s %s, ", $1, $2 }')"
+# A user's name is often an ordinary word too (`ubuntu` is also the
+# distribution, `docker` begins `docker.io`), so it is not searched as a
+# word: it is found where a user's name leaks, as a whole path component
+# (`/home/<user>/`), before `@` (`<user>@<host>`), as a whole variable's
+# value (`USER=<user>`), or as the whole value of a key that names a user
+# or an owner. Every string of the answer, key or value, is looked at.
 found=$(python3 -I -c '
-import re, sys
+import json, re, sys
 facts = [l.rstrip("\n").split("=", 1) for l in open(sys.argv[1]) if "=" in l]
+USER_KEYS = re.compile("(user|owner|login)(name)?$", re.I)
+def strings(node, key=""):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            yield "", k
+            yield from strings(v, k)
+    elif isinstance(node, list):
+        for v in node:
+            yield from strings(v, key)
+    elif isinstance(node, str):
+        yield key, node
+def user_in(name, answer):
+    n = name.lower()
+    for key, text in strings(answer):
+        t = text.lower()
+        if "/" in t and n in t.split("/"):
+            return True
+        if re.search("(?<![a-z0-9_.-])" + re.escape(n) + "@", t):
+            return True
+        if re.search("=" + re.escape(n) + "$", t):
+            return True
+        if t == n and USER_KEYS.search(key):
+            return True
+    return False
 for path in sys.argv[2:]:
     text = open(path, encoding="utf-8", errors="replace").read()
+    try:
+        answer = json.loads(text)
+    except ValueError:
+        answer = text
     for kind, value in facts:
         if not value:
             continue
-        edge = "A-Za-z0-9_.:-" if kind in ("address", "hardware") else "A-Za-z0-9_-"
-        if re.search("(?<![" + edge + "])" + re.escape(value) + "(?![" + edge + "])", text, re.I):
+        if kind == "user":
+            hit = user_in(value, answer)
+        else:
+            edge = "A-Za-z0-9_.:-" if kind in ("address", "hardware") else "A-Za-z0-9_-"
+            hit = re.search("(?<![" + edge + "])" + re.escape(value) + "(?![" + edge + "])", text, re.I)
+        if hit:
             print(kind, path.rsplit("/", 1)[-1])
 ' "$WORK/facts" "$OUT"/*.json 2>&1) || found="the search did not run: $found"
 if [ -n "$found" ]; then

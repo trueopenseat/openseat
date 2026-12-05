@@ -5523,3 +5523,26 @@ Decision C128, points (8) to (12).
   `run.cancelled` event as soon as the run's state was `cancelled`. Events
   are queued after the state is stored and are never written with it, so
   the test now waits for the event.
+
+### Stage 4, piece 4.3-M: changed after its fourth review
+
+- `trees::remove_space` removes the space's data directory only when
+  every earlier step of the same call succeeded (C130(1)). The data
+  directory is what ties the space to its id; after a failure it stays,
+  `SpaceRemoved::data` is `false`, and a repeat of the call finishes.
+- A runtime directory that is already gone is covered, and no container
+  is made for it: the Hub looks first, without following a link.
+  `Maint::new` takes the host's path of `<RUN_ROOT>/i` (`Trees::run_i`)
+  for that.
+- `remove_space` accepts any duration as its limit; one too long for the
+  clock (`Duration::MAX`) means no limit instead of a panic.
+- The recorder's guard against facts of the runner no longer searches a
+  user's name as a word, which also matched ordinary values (`ubuntu` as
+  the distribution, `docker` in `docker.io`). It finds a user's name
+  where one leaks: as a whole path component, before `@`, as a whole
+  variable's value, or as the whole value of a key that names a user or
+  an owner.
+- New tests: `remove_space_keeps_its_data_directory_after_a_failure`,
+  `remove_space_skips_a_runtime_directory_that_is_gone`. The test of the
+  whole-call limit now reaches a second container, and passes
+  `Duration::MAX`.

@@ -82,6 +82,8 @@ struct Script {
     start_refused: Option<u16>,
     /// `wait` never answers in time.
     wait_hangs: bool,
+    /// `wait` answers only after this long.
+    wait_delay: Option<Duration>,
     /// Containers `list` answers besides those the fake made and that are
     /// not deleted.
     listed: Vec<Value>,
@@ -117,6 +119,7 @@ impl Default for Script {
             init_refused: None,
             start_refused: None,
             wait_hangs: false,
+            wait_delay: None,
             listed: Vec::new(),
             inspect_change: None,
             fill_op_dir: None,
@@ -431,6 +434,9 @@ impl Fake {
                         if script.wait_hangs {
                             tokio::time::sleep(Duration::from_secs(30)).await;
                         }
+                        if let Some(delay) = script.wait_delay {
+                            tokio::time::sleep(delay).await;
+                        }
                         let n = world.lock().unwrap().made;
                         let code = script
                             .codes
@@ -564,6 +570,9 @@ fn layout() -> Layout {
         std::fs::create_dir_all(dir).unwrap();
     }
     std::fs::set_permissions(&trees.transfer, PermissionsExt::from_mode(0o3730)).unwrap();
+    // The runtime directory the tests of `remove_space` name: there (the
+    // Hub looks before it makes a container for it).
+    std::fs::create_dir(trees.run_i.join("i1")).unwrap();
     Layout { _root: root, trees }
 }
 
@@ -615,6 +624,7 @@ fn maint(fake: &Fake, layout: &Layout) -> Maint {
         HUB.into(),
         MaintLimits::default(),
         Transfer::open(&layout.trees, me()).unwrap(),
+        layout.trees.run_i.clone(),
     )
 }
 
@@ -1029,7 +1039,8 @@ async fn remove_space_removes_its_runs_and_a_left_run_keeps_the_id() {
         &["maint", "clear", &dir, "10001"],
     );
     // The first run's removal fails: not `Ok`, so the caller keeps the
-    // space's container id (C104); the rest was still removed.
+    // space's container id (C104); the rest was still removed, but the
+    // data directory, which stays after a failure (C130(1)).
     let fake = Fake::start(Script {
         codes: vec![0, 0, 1, 0],
         ..Script::default()
@@ -1042,7 +1053,13 @@ async fn remove_space_removes_its_runs_and_a_left_run_keeps_the_id() {
         matches!(&err, MaintError::Failed { op: "remove", status: 1, tree } if tree == Path::new(&data("runs"))),
         "{err}"
     );
-    assert_eq!(fake.creates().len(), 9, "every tree was still tried");
+    assert_eq!(fake.creates().len(), 8, "every other tree was still tried");
+    assert!(
+        fake.creates()
+            .iter()
+            .all(|b| b["command"][1] != "remove" || b["command"][2] != json!(data("spaces"))),
+        "the data directory stays"
+    );
 }
 
 #[tokio::test]
@@ -1139,7 +1156,8 @@ async fn remove_space_removes_only_what_is_the_spaces() {
     );
     assert_eq!(fake.creates().len(), 1);
     // A run whose `output` is another id's (4 for the run's one check):
-    // nothing of that run is removed; the space's own trees still are.
+    // nothing of that run is removed; the bundles still are, and the data
+    // directory stays (C130(1)).
     let fake = Fake::start(Script {
         codes: vec![0, 4, 0],
         ..Script::default()
@@ -1157,9 +1175,13 @@ async fn remove_space_removes_only_what_is_the_spaces() {
         .filter(|(word, _)| word == "remove")
         .map(|(_, name)| name)
         .collect();
-    assert_eq!(removed, [name.clone(), name.clone()]);
+    assert_eq!(removed, std::slice::from_ref(&name));
+    assert_eq!(
+        fake.creates().last().unwrap()["command"][2],
+        json!(data("bundles"))
+    );
     // A runtime directory with an entry of another id (4): refused and
-    // left; the rest still goes.
+    // left; the bundles still go, the data directory stays.
     let fake = Fake::start(Script {
         codes: vec![0, 4, 0],
         ..Script::default()
@@ -1178,7 +1200,6 @@ async fn remove_space_removes_only_what_is_the_spaces() {
         [
             ("clear".to_owned(), dir.clone()),
             ("owns".to_owned(), data(&format!("bundles/{name}"))),
-            ("remove".to_owned(), name.clone()),
             ("remove".to_owned(), name.clone()),
         ]
     );
@@ -1243,6 +1264,34 @@ async fn remove_space_ends_within_its_limit() {
     assert!(began.elapsed() < limit + LIMIT, "{:?}", began.elapsed());
     assert!(matches!(err, MaintError::TimedOut { .. }), "{err}");
     assert_eq!(fake.creates().len(), 1);
+    // [C130(1); review M4] Each container answers in 1.5 s: the data
+    // directory's check ends in time, the next container gets only what is
+    // left of the 2 s and does not end in it, and nothing more is made.
+    let fake = Fake::start(Script {
+        wait_delay: Some(Duration::from_millis(1500)),
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let began = Instant::now();
+    let err = trees::remove_space(&m, space(), 10001, &runs, &[], limit)
+        .await
+        .unwrap_err();
+    assert!(began.elapsed() < limit + LIMIT, "{:?}", began.elapsed());
+    assert!(
+        matches!(
+            err,
+            MaintError::TimedOut { .. } | MaintError::OutOfTime { .. }
+        ),
+        "{err}"
+    );
+    let made = fake.creates().len();
+    assert!((2..=3).contains(&made), "{made}");
+    // [review M5] Any duration is a limit, the longest included.
+    let fake = Fake::start(Script::default());
+    let m = maint(&fake, &layout);
+    trees::remove_space(&m, space(), 10001, &[], &[], Duration::MAX)
+        .await
+        .unwrap();
     // With no time left, nothing is made: out of time, to be tried again.
     let fake = Fake::start(Script::default());
     let m = maint(&fake, &layout);
@@ -2933,4 +2982,76 @@ fn a_refused_archive_with_many_directories_leaves_its_directory_empty() {
     );
     assert_eq!(std::fs::read_dir(&into).unwrap().count(), 0);
     op.remove().unwrap();
+}
+
+/// [C130(1); review M1] The data directory, which ties the space to its
+/// id, is removed only when every earlier step of the call succeeded: when
+/// the bundles' removal fails it stays, and a repeat finishes. Mutation
+/// caught: the data directory removed after an earlier failure (the first
+/// call then sends its `remove`).
+#[tokio::test]
+async fn remove_space_keeps_its_data_directory_after_a_failure() {
+    let layout = layout();
+    let name = space().to_string();
+    // The data directory's check (0), the bundles' check (0), the bundles'
+    // removal refused (1).
+    let fake = Fake::start(Script {
+        codes: vec![0, 0, 1, 0],
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let err = trees::remove_space(&m, space(), 10001, &[], &[], LIMIT)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, MaintError::Failed { op: "remove", tree, .. } if tree == Path::new(&data("bundles"))),
+        "{err}"
+    );
+    let removed: Vec<Value> = fake
+        .creates()
+        .iter()
+        .filter(|b| b["command"][1] == "remove")
+        .map(|b| b["command"][2].clone())
+        .collect();
+    assert_eq!(
+        removed,
+        [json!(data("bundles"))],
+        "the data directory stays"
+    );
+    assert_eq!(fake.creates().len(), 3);
+    // The repeat finds it there, still the space's, and finishes.
+    let fake = Fake::start(Script::default());
+    let m = maint(&fake, &layout);
+    let covered = trees::remove_space(&m, space(), 10001, &[], &[], LIMIT)
+        .await
+        .unwrap();
+    assert!(covered.data && covered.bundles);
+    assert_eq!(
+        fake.creates().last().unwrap()["command"],
+        json!(["maint", "remove", data("spaces"), name])
+    );
+}
+
+/// [C130(1); review M2] A runtime directory that is gone already is
+/// covered, and no container is made for it (its mount would be refused).
+/// Mutation caught: the look before the container left out (a `clear` of
+/// it is then sent).
+#[tokio::test]
+async fn remove_space_skips_a_runtime_directory_that_is_gone() {
+    let layout = layout();
+    let fake = Fake::start(Script::default());
+    let m = maint(&fake, &layout);
+    let dirs = vec!["i1".to_owned(), "gone".to_owned()];
+    let covered = trees::remove_space(&m, space(), 10001, &[], &dirs, LIMIT)
+        .await
+        .unwrap();
+    assert_eq!(covered.run_dirs, dirs);
+    let cleared: Vec<Value> = fake
+        .creates()
+        .iter()
+        .filter(|b| b["command"][1] == "clear")
+        .map(|b| b["command"][2].clone())
+        .collect();
+    assert_eq!(cleared, [json!(format!("{RUN_ROOT}/i/i1"))]);
+    assert_eq!(fake.creates().len(), 5);
 }

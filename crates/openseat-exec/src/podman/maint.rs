@@ -693,6 +693,8 @@ pub struct Maint {
     hub: String,
     limits: MaintLimits,
     transfer: Transfer,
+    /// The host's `<RUN_ROOT>/i`.
+    run_i: PathBuf,
     state: Mutex<State>,
     /// Whether the category directories were made or found
     /// (`trees::prepare_categories`), and whether the Hub's start could
@@ -751,7 +753,9 @@ impl Drop for Running<'_> {
 impl Maint {
     /// `hub` is the Hub's installation id, the value of the label
     /// [`HUB_LABEL`] on every container of the Hub's; `runtime` what the
-    /// comparison of each container with its plan needs.
+    /// comparison of each container with its plan needs; `run_i` the
+    /// host's path of `<RUN_ROOT>/i` (`Trees::run_i`), where the Hub looks
+    /// whether a runtime directory is still there.
     pub fn new(
         client: Client,
         runtime: Runtime,
@@ -759,6 +763,7 @@ impl Maint {
         hub: String,
         limits: MaintLimits,
         transfer: Transfer,
+        run_i: PathBuf,
     ) -> Maint {
         Maint {
             client,
@@ -767,6 +772,7 @@ impl Maint {
             hub,
             limits,
             transfer,
+            run_i,
             state: Mutex::new(State::default()),
             categories_ready: AtomicBool::new(false),
             categories_owed: AtomicBool::new(false),
@@ -799,6 +805,24 @@ impl Maint {
     /// Records that the Hub's start could not make them.
     pub(crate) fn set_categories_owed(&self) {
         self.categories_owed.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the runtime directory `<RUN_ROOT>/i/<id>` is there (as
+    /// anything: what it is, maintenance checks), looked at by the Hub
+    /// without following a link. Only "not there" is `false`.
+    pub(crate) async fn run_dir_there(&self, id: &str) -> Result<bool, MaintError> {
+        if !is_name(id) {
+            return Err(MaintError::Plan(format!(
+                "`{}` is not the id of a runtime directory",
+                id.escape_debug()
+            )));
+        }
+        let path = self.run_i.join(id);
+        blocking(move || match std::fs::symlink_metadata(&path) {
+            Ok(_) => true,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        })
+        .await
     }
 
     /// The held `transfer` directory.
