@@ -101,7 +101,24 @@ impl ProcessBackend {
     }
 
     pub fn with_options(layout: Layout, builds: BuildSettings, options: ProcessOptions) -> Self {
-        let builder = Arc::new(EnvBuilder::new(layout.clone(), builds));
+        let slots = crate::env::BuildSlots::new(builds.max_concurrent);
+        Self::with_slots(layout, builds, options, slots)
+    }
+
+    /// As `with_options`, with builds that take their turn from `slots`,
+    /// shared with the Hub's other backends.
+    pub fn with_slots(
+        layout: Layout,
+        builds: BuildSettings,
+        options: ProcessOptions,
+        slots: crate::env::BuildSlots,
+    ) -> Self {
+        let builder = Arc::new(EnvBuilder::with_slots(
+            layout.clone(),
+            builds,
+            crate::env::Platform::detect(),
+            slots,
+        ));
         Self {
             layout,
             options,

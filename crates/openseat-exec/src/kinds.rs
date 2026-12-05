@@ -2,9 +2,10 @@
 //! into a backend. Nothing else names a kind's type or matches on its
 //! `BackendKind`.
 
-use crate::backend::{Capabilities, ListenMode, Location, Storage};
-use crate::env::BuildSettings;
+use crate::backend::{Capabilities, ListenMode, Location, Protection, Storage};
+use crate::env::{BuildSettings, BuildSlots};
 use crate::process::ProcessBackend;
+use crate::process::ProcessOptions;
 use crate::runs::OutputLimits;
 use crate::set::KindBackend;
 use crate::systemd::SystemdBackend;
@@ -19,27 +20,37 @@ use std::sync::Arc;
 ///
 /// `builds` are the settings of environment builds, which the Hub makes
 /// from its configuration and the content types; the part that names the
-/// kind in an environment's key is set here.
+/// kind in an environment's key is set here. `slots` are the turns of
+/// builds: the Hub makes them once, from `builds.concurrent`, and passes
+/// the same to every entry, so that the limit stays one for the Hub.
 pub fn make(
     config: &HubConfig,
     entry: &BackendConfig,
     layout: &Layout,
     mut builds: BuildSettings,
+    slots: &BuildSlots,
 ) -> Result<Arc<dyn KindBackend>, String> {
     let backend: Arc<dyn KindBackend> = match entry.kind {
         BackendKind::Process => {
             builds.backend = "process".to_owned();
             Arc::new(
-                ProcessBackend::new(layout.clone(), builds).with_output_limits(OutputLimits {
+                ProcessBackend::with_slots(
+                    layout.clone(),
+                    builds,
+                    ProcessOptions::default(),
+                    slots.clone(),
+                )
+                .with_output_limits(OutputLimits {
                     size: config.limits.output_size.as_bytes(),
                     files: u64::from(config.limits.output_files),
                 }),
             )
         }
-        BackendKind::Systemd => Arc::new(SystemdBackend::new(
+        BackendKind::Systemd => Arc::new(SystemdBackend::with_slots(
             layout.clone(),
             HelperClient::new(HELPER_SOCKET),
             builds,
+            slots.clone(),
         )),
         // A kind that only test builds have is never built here: the test
         // gives its fake. Written so that such a variant compiles in.
@@ -62,6 +73,21 @@ pub fn make(
 /// backend mounts. Names each.
 pub fn check_declarations(caps: &Capabilities) -> Result<(), String> {
     let mut refused = Vec::new();
+    let left_out: Vec<&str> = Protection::ALL
+        .into_iter()
+        .filter(|p| caps.report(*p).is_none())
+        .map(Protection::as_str)
+        .collect();
+    let left_out = format!(
+        "no state for {}: every protection is declared, for instances and builds",
+        left_out.join(", ")
+    );
+    if Protection::ALL.iter().any(|p| caps.report(*p).is_none()) {
+        refused.push(left_out.as_str());
+    }
+    if caps.listen_modes.is_empty() {
+        refused.push("no way to listen: an instance must listen somewhere the Hub connects to");
+    }
     if caps.location == Location::Remote {
         refused.push("`location = remote`: only backends on the Hub's own host are served");
     }
@@ -136,6 +162,7 @@ mod tests {
             &entry("process"),
             &layout,
             BuildSettings::default(),
+            &BuildSlots::new(2),
         )
         .unwrap();
         let caps = process.capabilities();
@@ -146,11 +173,62 @@ mod tests {
             &entry("systemd"),
             &layout,
             BuildSettings::default(),
+            &BuildSlots::new(2),
         )
         .unwrap();
         let caps = systemd.capabilities();
         assert_eq!(caps.kind, "systemd");
         assert!(!caps.testing_only);
         assert!(!systemd.kind_version().is_empty());
+    }
+
+    #[test]
+    fn a_declaration_that_leaves_a_protection_out_or_cannot_listen_is_refused() {
+        let mut short = caps();
+        short
+            .protections
+            .retain(|r| r.protection != Protection::DistinctIdentity);
+        let err = check_declarations(&short).unwrap_err();
+        assert!(err.contains("no state for distinct_identity"), "{err}");
+        // And read on its own, it is not protected.
+        assert!(short.unprotected());
+
+        let mut deaf = caps();
+        deaf.listen_modes.clear();
+        let err = check_declarations(&deaf).unwrap_err();
+        assert!(err.contains("no way to listen"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn every_backend_takes_its_builds_turn_from_the_hubs_one_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("d"), dir.path().join("r"));
+        let slots = BuildSlots::new(1);
+        let process = ProcessBackend::with_slots(
+            layout.clone(),
+            BuildSettings::default(),
+            ProcessOptions::default(),
+            slots.clone(),
+        );
+        let systemd = SystemdBackend::with_slots(
+            layout,
+            HelperClient::new(HELPER_SOCKET),
+            BuildSettings::default(),
+            slots.clone(),
+        );
+        assert!(process.env_builder().slots().shared_with(&slots));
+        assert!(systemd.env_builder().slots().shared_with(&slots));
+        // A turn taken on one backend's builder is gone for the other's.
+        let held = process.env_builder().slots().0.acquire().await.unwrap();
+        assert_eq!(systemd.env_builder().slots().available(), 0);
+        assert!(systemd.env_builder().slots().0.try_acquire().is_err());
+        drop(held);
+        assert_eq!(systemd.env_builder().slots().available(), 1);
+        // Separate backends made without shared turns do not share.
+        let alone = ProcessBackend::new(
+            Layout::new(dir.path().join("x"), dir.path().join("y")),
+            BuildSettings::default(),
+        );
+        assert!(!alone.env_builder().slots().shared_with(&slots));
     }
 }

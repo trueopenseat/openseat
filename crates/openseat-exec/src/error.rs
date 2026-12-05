@@ -6,10 +6,14 @@
 //! keeps its `Result`. The detail says which of them it is, and
 //! [`Error::of`] reads it back; the Hub maps each to its own code.
 //!
-//! Until the codes `backend.stopped` and `backend.missing` exist, a stopped,
-//! missing or unrecorded backend carries `isolation.protection_missing`:
-//! like a backend that cannot be reached, it says nothing about a run, so
-//! nothing that asks about one gives it up.
+//! Until the codes `backend.stopped` and `backend.missing` exist, a stopped
+//! or missing backend carries `isolation.protection_missing`: like a
+//! backend that cannot be reached, it says nothing about a run, so the
+//! runner asks again and never gives the run up; the entry may come back.
+//! Something recorded on no backend will not get better by asking again:
+//! it carries `instance.lost`, which the runner counts, after the run's
+//! time limit, until it gives the run up. [`Error::retryable`] says which
+//! is which.
 
 use openseat_types::error::{Error as CodedError, ErrorCode};
 use serde::{Deserialize, Serialize};
@@ -49,11 +53,17 @@ impl Error {
     pub const fn code(&self) -> ErrorCode {
         match self {
             Error::Unsupported => ErrorCode::RequestInvalid,
-            Error::Stopped(_) | Error::Missing(_) | Error::Unassigned(_) => {
-                ErrorCode::IsolationProtectionMissing
-            }
+            Error::Stopped(_) | Error::Missing(_) => ErrorCode::IsolationProtectionMissing,
+            Error::Unassigned(_) => ErrorCode::InstanceLost,
             Error::Mismatch { .. } => ErrorCode::ConflictRevision,
         }
+    }
+
+    /// Whether asking again may give another answer: a stopped backend can
+    /// be opened, and a missing entry put back. Nothing else changes by
+    /// itself.
+    pub const fn retryable(&self) -> bool {
+        matches!(self, Error::Stopped(_) | Error::Missing(_))
     }
 
     /// The error that `error` carries, if it is one of these.
@@ -153,6 +163,15 @@ mod tests {
             Error::of(&unsupported("take_space")),
             Some(Error::Unsupported)
         );
+        // Only a stopped or missing backend may answer otherwise later. A
+        // run recorded on no backend does not carry the code the runner
+        // asks again for without end.
+        assert!(Error::Stopped("a".into()).retryable());
+        assert!(Error::Missing("a".into()).retryable());
+        let unassigned = Error::Unassigned("the run `r`".into());
+        assert!(!unassigned.retryable());
+        assert_ne!(unassigned.code(), ErrorCode::IsolationProtectionMissing);
+        assert_ne!(unassigned.code(), ErrorCode::RunLost);
         let other = CodedError::new(ErrorCode::InstanceLost, "gone").with_detail(["x"]);
         assert_eq!(Error::of(&other), None);
         assert_eq!(

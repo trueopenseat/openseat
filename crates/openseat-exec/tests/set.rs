@@ -4,13 +4,14 @@
 //! falls through to another.
 
 use openseat_exec::backend::{
-    Backend, EnvKind, EnvironmentSpec, Established, InstanceRef, Interpreter, LogSink, Protection,
-    RunRef,
+    Backend, BoxFuture, EnvKind, EnvironmentSpec, Established, InstanceRef, Interpreter, LogSink,
+    Protection, RunRef,
 };
 use openseat_exec::conformance::{ready_check, test_spec};
+use openseat_exec::env::ResolveRequest;
 use openseat_exec::error::Error as BackendError;
 use openseat_exec::fake::{Call, FakeBackend, RunBehaviour};
-use openseat_exec::set::{BackendState, Backends, Budget, MemoryRecords, Named};
+use openseat_exec::set::{BackendState, Backends, Budget, MemoryRecords, Named, Records};
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId, VersionId};
 use openseat_types::plan::EnvironmentPlan;
@@ -53,6 +54,7 @@ impl Two {
             "a",
             self.records.clone(),
         )
+        .unwrap()
     }
 
     /// A space with a version, both on `backend`.
@@ -123,6 +125,28 @@ fn env_spec(space: SpaceId) -> EnvironmentSpec {
         steps: Vec::new(),
         bundle: None,
     }
+}
+
+/// Every backend's instances; each backend must have answered.
+async fn all_listed(set: &Backends) -> Vec<(String, InstanceId)> {
+    let mut all = Vec::new();
+    for (name, listed) in set.list().await {
+        for l in listed.unwrap() {
+            all.push((name.clone(), l.instance.instance_id));
+        }
+    }
+    all
+}
+
+/// Every backend's Hub socket directories; each must have answered.
+async fn all_dirs(set: &Backends) -> Vec<(String, InstanceId)> {
+    let mut all = Vec::new();
+    for (name, dirs) in set.hub_socket_dirs().await {
+        for id in dirs.unwrap() {
+            all.push((name.clone(), id));
+        }
+    }
+    all
 }
 
 fn run_ref(spec: &RunSpec) -> RunRef {
@@ -214,9 +238,12 @@ async fn each_call_reaches_the_backend_the_records_name_or_that_started_the_inst
     let mut listed: Vec<(String, InstanceId)> = set
         .list()
         .await
-        .unwrap()
         .into_iter()
-        .map(|(name, l)| (name, l.instance.instance_id))
+        .flat_map(|(name, l)| {
+            l.unwrap()
+                .into_iter()
+                .map(move |l| (name.clone(), l.instance.instance_id))
+        })
         .collect();
     listed.sort();
     let mut want = vec![
@@ -239,7 +266,7 @@ async fn each_call_reaches_the_backend_the_records_name_or_that_started_the_inst
 #[tokio::test]
 async fn after_a_restart_runs_go_by_their_version_and_hub_socket_dirs_by_their_backend() {
     let two = Two::new();
-    let (space_a, _) = two.space_on("a");
+    let (space_a, version_a) = two.space_on("a");
     let (space_b, version_b) = two.space_on("b");
     let run = run_spec(space_b, version_b);
     two.records.set_run(run.run_id, version_b);
@@ -249,8 +276,14 @@ async fn after_a_restart_runs_go_by_their_version_and_hub_socket_dirs_by_their_b
     let instance = {
         let first = two.set();
         first.start_run(run.clone()).await.unwrap();
-        first.hub_socket_dir(space_a, &on_a).await.unwrap();
-        first.hub_socket_dir(space_b, &on_b).await.unwrap();
+        first
+            .hub_socket_dir(version_a, space_a, &on_a)
+            .await
+            .unwrap();
+        first
+            .hub_socket_dir(version_b, space_b, &on_b)
+            .await
+            .unwrap();
         first
             .start(instance_spec(space_b, version_b))
             .await
@@ -279,10 +312,12 @@ async fn after_a_restart_runs_go_by_their_version_and_hub_socket_dirs_by_their_b
 
     let err = second.stop(&instance, grace()).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::InstanceLost);
-    second.list().await.unwrap();
+    for (_, listed) in second.list().await {
+        listed.unwrap();
+    }
     second.stop(&instance, grace()).await.unwrap();
 
-    let mut dirs = second.hub_socket_dirs().await.unwrap();
+    let mut dirs = all_dirs(&second).await;
     dirs.sort();
     let mut want = vec![
         ("a".to_owned(), on_a.clone()),
@@ -351,13 +386,13 @@ async fn a_stopped_backend_starts_nothing_and_still_stops_lists_and_removes() {
         stopped
     );
     assert_eq!(refusal(set.prepare_space(space_b).await), stopped);
-    assert_eq!(refusal(set.take_space(space_b).await), stopped);
+    assert_eq!(refusal(set.take_space("b", space_b).await), stopped);
     assert_eq!(refusal(set.choose_for(SpaceId::new(), "b").await), stopped);
 
     // What stops, reads, lists and removes still works.
     set.status(&instance).await.unwrap();
     set.logs(&instance, 0, false).await.unwrap();
-    assert_eq!(set.list().await.unwrap().len(), 1);
+    assert_eq!(all_listed(&set).await.len(), 1);
     set.stop(&instance, grace()).await.unwrap();
     let r = run_ref(&hanging);
     set.stop_run(&r, grace()).await.unwrap();
@@ -365,8 +400,10 @@ async fn a_stopped_backend_starts_nothing_and_still_stops_lists_and_removes() {
     set.remove_run(&r).await.unwrap();
     set.remove_space(space_b).await.unwrap();
     set.space_data_empty(space_b).await.unwrap();
-    set.hand_over_space(space_b).await.unwrap();
-    assert!(set.hub_socket_dirs().await.is_ok());
+    set.hand_over_space("b", space_b).await.unwrap();
+    for (_, dirs) in set.hub_socket_dirs().await {
+        dirs.unwrap();
+    }
 
     // The other backend is not concerned, and a closed one starts what
     // is already on it.
@@ -515,6 +552,23 @@ struct Route {
     version: VersionId,
     run: RunId,
     key: &'static str,
+    /// The backend a move names.
+    named: &'static str,
+}
+
+fn resolve_request() -> ResolveRequest {
+    ResolveRequest {
+        id: BuildId::new(),
+        requirements: "idna==3.10\n".into(),
+        python: "3.13.1".into(),
+    }
+}
+
+fn uv_plan() -> EnvironmentPlan {
+    EnvironmentPlan::PythonUv {
+        lockfile: "uv.lock".into(),
+        python: None,
+    }
 }
 
 /// What an operation of the interface answered through the set.
@@ -571,17 +625,13 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         // Each entry comes with a configured backend's name.
         "list" | "hub_socket_dirs" => {
             let found: Vec<String> = if op == "list" {
-                let listed = set.list().await.unwrap();
+                let listed = set.list().await;
                 listed.into_iter().map(|(n, _)| n).collect()
             } else {
-                let dirs = set.hub_socket_dirs().await.unwrap();
+                let dirs = set.hub_socket_dirs().await;
                 dirs.into_iter().map(|(n, _)| n).collect()
             };
-            assert!(
-                found.iter().all(|n| set.get(n).is_some()),
-                "{op}: {found:?}"
-            );
-            names(set.names().iter().map(|n| (*n).to_owned()).collect())
+            names(found)
         }
         "establish" => names(
             set.establish_all()
@@ -610,9 +660,14 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         "prepare_space" => answer(set.prepare_space(route.space).await),
         "remove_space" => answer(set.remove_space(route.space).await),
         "space_data_empty" => answer(set.space_data_empty(route.space).await),
-        "hand_over_space" => answer(set.hand_over_space(route.space).await),
-        "take_space" => answer(set.take_space(route.space).await),
-        "hub_socket_dir" => answer(set.hub_socket_dir(route.space, &instance.instance_id).await),
+        // By the backend a move names.
+        "hand_over_space" => answer(set.hand_over_space(route.named, route.space).await),
+        "take_space" => answer(set.take_space(route.named, route.space).await),
+        // By the version, as the unit it is for.
+        "hub_socket_dir" => answer(
+            set.hub_socket_dir(route.version, route.space, &instance.instance_id)
+                .await,
+        ),
         // By the instance's backend on this node.
         "stop" => answer(set.stop(&instance, grace()).await),
         "status" => answer(set.status(&instance).await),
@@ -625,22 +680,20 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
             }
             other => panic!("probe: {other:?}"),
         },
-        // `Environments`: removal by the environment's record; the rest
-        // through the space's backend.
+        // `Environments`: checking and removal by the environment's
+        // record; the rest by the space's backend.
         "remove" => answer(set.remove_environment(route.key).await),
-        "plan" | "plan_with_steps" | "platform_changed" | "resolve" | "discard_resolution" => {
-            match set.of_space(route.space).await {
-                Ok(named) => {
-                    let plan = EnvironmentPlan::PythonUv {
-                        lockfile: "uv.lock".into(),
-                        python: None,
-                    };
-                    let _ = named.backend.plan(&plan, Path::new("/b"), route.space);
-                    Answer::Nothing
-                }
-                Err(e) => answer::<()>(Err(e)),
-            }
-        }
+        "platform_changed" => answer(set.platform_changed(route.key).await),
+        "plan" => answer(set.plan(route.space, &uv_plan(), Path::new("/b")).await),
+        "plan_with_steps" => answer(
+            set.plan_with_steps(route.space, &uv_plan(), Path::new("/b"), &[], "bundle")
+                .await,
+        ),
+        "resolve" => answer(
+            set.resolve(route.space, resolve_request(), LogSink::discard())
+                .await,
+        ),
+        "discard_resolution" => answer(set.discard_resolution(route.space, BuildId::new()).await),
         other => panic!(
             "the operation `{other}` of the backend interface is not driven through `Backends`: \
              route it in `set.rs` and add it here"
@@ -678,6 +731,7 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         version: VersionId::new(),
         run: RunId::new(),
         key: "on-gone",
+        named: "gone",
     };
     two.records.set_space(missing.space, "gone");
     two.records.set_version(missing.version, "gone");
@@ -689,6 +743,7 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         version: VersionId::new(),
         run: RunId::new(),
         key: "on-nothing",
+        named: "gone",
     };
 
     for op in &operations {
@@ -732,12 +787,264 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         assert!(two.a.calls().is_empty(), "{op} reached `a`");
         assert!(two.b.calls().is_empty(), "{op} reached `b`");
         match op {
-            // What is recorded nowhere is removed nowhere.
-            "remove_space" | "remove" => assert_eq!(got, Answer::Nothing, "{op}"),
+            // What is recorded nowhere is removed nowhere, and was built
+            // for no platform.
+            "remove_space" | "remove" | "platform_changed" => {
+                assert_eq!(got, Answer::Nothing, "{op}")
+            }
+            // A move names its backend, not a record.
+            "hand_over_space" | "take_space" => assert_eq!(
+                got,
+                Answer::Refused(BackendError::Missing("gone".into())),
+                "{op}"
+            ),
             _ => assert!(
                 matches!(got, Answer::Refused(BackendError::Unassigned(_))),
                 "{op}: {got:?}"
             ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_instance_runs_where_its_version_says_whatever_its_space_and_dirs_say() {
+    // The space is recorded on `a`, the version on `b`: the unit runs on
+    // `b`, and so does its Hub socket directory.
+    let two = Two::new();
+    let space = SpaceId::new();
+    let version = VersionId::new();
+    two.records.set_space(space, "a");
+    two.records.set_version(version, "b");
+    let spec = instance_spec(space, version);
+    let instance = {
+        let first = two.set();
+        first
+            .hub_socket_dir(version, space, &spec.instance_id)
+            .await
+            .unwrap();
+        first.start(spec.clone()).await.unwrap()
+    };
+    assert!(Backend::hub_socket_dirs(&two.a).await.unwrap().is_empty());
+    assert_eq!(
+        Backend::hub_socket_dirs(&two.b).await.unwrap(),
+        std::slice::from_ref(&spec.instance_id)
+    );
+    two.clear();
+
+    // A restarted Hub lists, then looks for directories, then stops.
+    let second = two.set();
+    assert_eq!(
+        all_listed(&second).await,
+        [("b".to_owned(), spec.instance_id.clone())]
+    );
+    assert_eq!(
+        all_dirs(&second).await,
+        [("b".to_owned(), spec.instance_id.clone())]
+    );
+    second.stop(&instance, grace()).await.unwrap();
+    assert!(
+        !two.a.calls().iter().any(|c| matches!(c, Call::Stop { .. })),
+        "{:?}",
+        two.a.calls()
+    );
+    assert!(
+        two.b.calls().iter().any(|c| matches!(c, Call::Stop { .. })),
+        "{:?}",
+        two.b.calls()
+    );
+
+    // Directories alone never say where an instance runs.
+    let other = two.b.clone();
+    let id = InstanceId::new();
+    let third = two.set();
+    third.hub_socket_dir(version, space, &id).await.unwrap();
+    let fourth = two.set();
+    assert_eq!(all_dirs(&fourth).await, [("b".to_owned(), id.clone())]);
+    let err = fourth
+        .stop(&InstanceRef::new(id.clone()), grace())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InstanceLost);
+    fourth.remove_hub_socket_dir(&id).await.unwrap();
+    assert!(Backend::hub_socket_dirs(&other).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_backend_that_fails_to_list_holds_its_own_and_not_the_others() {
+    let two = Two::new();
+    let (space_a, version_a) = two.space_on("a");
+    let (space_b, version_b) = two.space_on("b");
+    let (on_a, on_b) = {
+        let first = two.set();
+        let a = first
+            .start(instance_spec(space_a, version_a))
+            .await
+            .unwrap();
+        let b = first
+            .start(instance_spec(space_b, version_b))
+            .await
+            .unwrap();
+        (a, b)
+    };
+    two.b.fail_list(Some(Error::new(
+        ErrorCode::InstanceLost,
+        "the manager does not answer",
+    )));
+
+    let second = two.set();
+    let listed = second.list().await;
+    assert_eq!(listed.len(), 2);
+    let (name, a) = &listed[0];
+    assert_eq!(name, "a");
+    let a: Vec<InstanceId> = a
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|l| l.instance.instance_id.clone())
+        .collect();
+    assert_eq!(a, std::slice::from_ref(&on_a.instance_id));
+    let (name, b) = &listed[1];
+    assert_eq!(name, "b");
+    let err = b.as_ref().unwrap_err();
+    assert!(err.message.contains("`b`"), "{}", err.message);
+    let dirs = second.hub_socket_dirs().await;
+    assert!(dirs[0].1.is_ok());
+    assert!(dirs[1].1.is_err());
+
+    // What `b` did not list is not known: nothing is routed by guess.
+    second.stop(&on_a, grace()).await.unwrap();
+    assert_eq!(
+        second.stop(&on_b, grace()).await.unwrap_err().code,
+        ErrorCode::InstanceLost
+    );
+    two.b.fail_list(None);
+    for (_, listed) in second.list().await {
+        listed.unwrap();
+    }
+    second.stop(&on_b, grace()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stopped_or_removed_instance_is_forgotten_and_a_second_stop_still_finds_it() {
+    let two = Two::new();
+    let set = two.set();
+    let (space_b, version_b) = two.space_on("b");
+    let instance = set.start(instance_spec(space_b, version_b)).await.unwrap();
+    set.stop(&instance, grace()).await.unwrap();
+    set.stop(&instance, grace()).await.unwrap();
+    let stops = |fake: &FakeBackend| {
+        fake.calls()
+            .iter()
+            .filter(|c| matches!(c, Call::Stop { .. }))
+            .count()
+    };
+    assert_eq!(stops(&two.b), 2);
+    assert_eq!(stops(&two.a), 0);
+    // A listing does not move a forgotten instance elsewhere.
+    two.a.insert_existing(&instance, None);
+    for (_, listed) in set.list().await {
+        listed.unwrap();
+    }
+    set.stop(&instance, grace()).await.unwrap();
+    assert_eq!(stops(&two.b), 3);
+    assert_eq!(stops(&two.a), 0);
+
+    // A run's unit, once its run is removed.
+    let run = run_spec(space_b, version_b);
+    two.records.set_run(run.run_id, version_b);
+    let r = set.start_run(run).await.unwrap();
+    set.hub_socket_dir(version_b, space_b, &r.instance_id)
+        .await
+        .unwrap();
+    set.remove_run(&r).await.unwrap();
+    set.remove_hub_socket_dir(&r.instance_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_set_refuses_two_backends_of_one_name_and_an_unknown_default() {
+    let named = |name: &str| Named {
+        name: name.to_owned(),
+        required: Vec::new(),
+        backend: Arc::new(FakeBackend::new()),
+    };
+    let records: Arc<MemoryRecords> = Arc::new(MemoryRecords::new());
+    let err = Backends::new(vec![named("a"), named("a")], "a", records.clone()).unwrap_err();
+    assert!(err.contains("two backends are named `a`"), "{err}");
+    let err = Backends::new(vec![named("a")], "b", records.clone()).unwrap_err();
+    assert!(err.contains("`b` is not configured"), "{err}");
+    Backends::new(vec![named("a"), named("b")], "b", records).unwrap();
+}
+
+/// Records whose backend `b` is stopped from the second look at its state
+/// on: a stop that lands while a start is under way.
+struct StoppedDuringStart {
+    inner: Arc<MemoryRecords>,
+    looks: std::sync::atomic::AtomicUsize,
+}
+
+impl Records for StoppedDuringStart {
+    fn space(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<String>, Error>> {
+        self.inner.space(space)
+    }
+    fn record_space<'a>(
+        &'a self,
+        space: SpaceId,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<String, Error>> {
+        self.inner.record_space(space, name)
+    }
+    fn version(&self, version: VersionId) -> BoxFuture<'_, Result<Option<String>, Error>> {
+        self.inner.version(version)
+    }
+    fn run(&self, run: RunId) -> BoxFuture<'_, Result<Option<String>, Error>> {
+        self.inner.run(run)
+    }
+    fn environment<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<String>, Error>> {
+        self.inner.environment(key)
+    }
+    fn state<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<BackendState>, Error>> {
+        let look = self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if look > 0 {
+            self.inner.set_state(name, BackendState::Stopped);
+        }
+        self.inner.state(name)
+    }
+}
+
+#[tokio::test]
+async fn a_backend_stopped_while_a_start_is_under_way_has_it_stopped_at_once() {
+    for run in [false, true] {
+        let fake = FakeBackend::new();
+        let inner = Arc::new(MemoryRecords::new());
+        let space = SpaceId::new();
+        let version = VersionId::new();
+        inner.set_space(space, "b");
+        inner.set_version(version, "b");
+        let records = Arc::new(StoppedDuringStart {
+            inner: inner.clone(),
+            looks: Default::default(),
+        });
+        let set = Backends::new(
+            vec![Named {
+                name: "b".into(),
+                required: Vec::new(),
+                backend: Arc::new(fake.clone()),
+            }],
+            "b",
+            records,
+        )
+        .unwrap();
+        let stopped = BackendError::Stopped("b".into());
+        if run {
+            fake.push_run_behaviour(RunBehaviour::Hangs);
+            let spec = run_spec(space, version);
+            inner.set_run(spec.run_id, version);
+            assert_eq!(refusal(set.start_run(spec.clone()).await), stopped);
+            assert!(fake.running_runs().is_empty(), "{:?}", fake.calls());
+        } else {
+            let spec = instance_spec(space, version);
+            assert_eq!(refusal(set.start(spec).await), stopped);
+            assert_eq!(fake.instance_count(), 0, "{:?}", fake.calls());
         }
     }
 }

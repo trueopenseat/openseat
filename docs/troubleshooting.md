@@ -880,13 +880,17 @@ HTTP 503. Fault: operator.
 The backend lacks a protection that `isolation.require` lists. The Hub
 serves its API and refuses every deployment. `openseat-hub check` names the
 missing protection and what provides it. With the `systemd` backend this
-also appears when the helper cannot be reached. See the status of that
+also appears when the helper cannot be reached; `check` then says
+`PENDING` for every protection. See the status of that
 backend in [install.md](./install.md#read-this-first).
 
-What `check` most often names on the `systemd` backend:
+What `check` most often names on the `systemd` backend. A line that says
+`PENDING` is a protection the probe did not decide, for one of the reasons
+below; one that says `MISSING` or `PARTIAL` was seen to fail. Either way a
+required one refuses deployments until a probe finds it present.
 
-*   `network_policy` and `peer_isolation`, with "`/usr/bin/pasta` is not
-    installed": install the package `passt` (`apt install passt`) and run
+*   `network_policy` and `peer_isolation` `PENDING`, with "`/usr/bin/pasta`
+    is not installed": install the package `passt` (`apt install passt`) and run
     `check` again. Nothing needs a restart.
 *   `resource_limits`, with `memory`, `pids` or `cpu` "succeeded": the
     host's control groups lack that controller, as in a container or under
@@ -894,7 +898,8 @@ What `check` most often names on the `systemd` backend:
     host, or take `resource_limits` out of `isolation.require` on a machine
     where every publisher is trusted.
 *   Attempts that were "NOT ATTEMPTED", with "the probe unit ended, or ran
-    out of time, before it made this attempt": the machine was too busy
+    out of time, before it made this attempt", and the protection
+    `PENDING`: the machine was too busy
     for the probe, which the helper had already started again twice.
     Nothing is known about such an attempt: it is never counted as
     refused, and it is no sign of a missing protection. Run `check` again.

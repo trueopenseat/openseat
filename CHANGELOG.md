@@ -2393,8 +2393,20 @@ their harness, scripts and CI only; the Hub is unchanged.
   probe left undecided because attempts were not made. Only an attempt
   that succeeded, or could not be judged, makes a protection missing.
   `Pending` meets no requirement. Text output shows `PENDING: <reason>`;
-  the record shows `pending`. `openseat-hub check` says `PENDING` where it
-  said `PARTIAL` for a protection whose attempts were not made.
+  the record shows `pending`. `openseat-hub check` and the start log say
+  `PENDING` where they said `PARTIAL` or `MISSING`, with the same reason,
+  in these cases: the host could not be probed (the helper is down, or
+  `check` was run as root), on all six lines; `pasta` is not installed
+  (`network_policy`, and `peer_isolation` through `peer-abstract-socket`
+  and `peer-tcp-port`); a probe unit ended or ran out of time before an
+  attempt, on a busy host; the peer unit was not ready; the memory probe
+  was not reported as killed for running out of memory
+  (`resource_limits`); a unit did not report its uid
+  (`distinct_identity`); a unit was gone before its control group could be
+  read (`survives_hub_restart`). This is wording only. No protection is
+  lost: a `PENDING` one is not present, as before, and every decision,
+  `check`'s exit code and its `result:` line are unchanged. The `process`
+  backend's lines are unchanged.
 - A backend declares where it runs, how instances listen, where its
   storage is, how output is read, who does the file work, what its
   capacity is counted against, its platforms, and whether it is for
@@ -2432,6 +2444,41 @@ their harness, scripts and CI only; the Hub is unchanged.
 - The conformance suite asks every kind for the three operations of a
   move: a kind that has them passes a round trip, any other answers
   unsupported for all three.
+
+### Stage 4, piece 4.1-A: changed after its review
+
+- `Backends` decides where an instance runs once, by its version when it
+  starts or by the backend that lists it after a restart, and never
+  changes it. Hub socket directories are routed by the version and kept
+  apart: they never decide where an instance runs. Before, a directory
+  made by the space's record could send a later `stop` to the wrong
+  backend.
+- An instance is forgotten once stopped, once its run is removed, and when
+  its start fails. The last 4096 forgotten are still found, so that a
+  second stop reaches the same backend.
+- `list` and `hub_socket_dirs` answer per backend and never fail as a
+  whole. A caller holds the spaces of a backend that failed to list,
+  starts no replacement and treats nothing as gone until it lists again.
+- `hand_over_space` and `take_space` name the backend: a move's two
+  directions cannot share one record.
+- A protection left out of the declarations counts as missing:
+  `unprotected` and `refuses_instance` fail closed.
+  `check_declarations` refuses a declaration that leaves one out, or
+  lists no way to listen.
+- Every backend takes its builds' turn from one Hub-wide limit
+  (`builds.concurrent`): `kinds::make` takes the shared `BuildSlots`.
+- `start` and `start_run` read the backend's state again once the unit
+  exists, and stop it at once if the backend was stopped meanwhile.
+- A run whose version is recorded on no backend answers `instance.lost`,
+  so the runner gives it up after its time limit instead of asking for
+  ever. A stopped or missing backend still answers "ask again".
+- Planning, resolving, discarding a resolution and checking the platform
+  of an environment are routed by `Backends`; removing one runs off the
+  runtime's threads.
+- `Backends::new` refuses two backends of one name and a default that is
+  not configured. A stored declaration without `testing_only` is refused.
+- `docs/install.md`, `docs/troubleshooting.md`, the install test and the
+  host test of the `systemd` backend treat `PENDING` as not ready.
 
 ### Stage 4, piece 4.2-A
 

@@ -247,6 +247,8 @@ struct Inner {
     held_finishes: bool,
     /// What `run_status` answers instead of a status, while set.
     failing_status: Option<Error>,
+    /// What `list` and `hub_socket_dirs` answer instead, while set.
+    failing_list: Option<Error>,
     started_runs: Vec<RunSpec>,
     /// Where the Hub socket directories are: a directory of its own under
     /// the system's temporary directory, removed with the last clone.
@@ -327,6 +329,7 @@ impl FakeBackend {
                 held_starts: false,
                 held_finishes: false,
                 failing_status: None,
+                failing_list: None,
                 started_runs: Vec::new(),
                 hub_root: HubRoot::new(),
                 moves: true,
@@ -587,6 +590,12 @@ impl FakeBackend {
         self.lock().failing_status = error;
     }
 
+    /// `list` and `hub_socket_dirs` answer with this error from now on;
+    /// `None` ends it.
+    pub fn fail_list(&self, error: Option<Error>) {
+        self.lock().failing_list = error;
+    }
+
     pub fn set_run_behaviour(&self, behaviour: RunBehaviour) {
         self.lock().run_behaviour = behaviour;
     }
@@ -756,7 +765,13 @@ impl Backend for FakeBackend {
     }
 
     async fn hub_socket_dirs(&self) -> Result<Vec<InstanceId>> {
-        let root = self.lock().hub_root.0.clone();
+        let root = {
+            let inner = self.lock();
+            if let Some(error) = &inner.failing_list {
+                return Err(error.clone());
+            }
+            inner.hub_root.0.clone()
+        };
         Ok(crate::hub_dir::list(&root)
             .unwrap_or_default()
             .into_iter()
@@ -767,6 +782,9 @@ impl Backend for FakeBackend {
     async fn list(&self) -> Result<Vec<ListedInstance>> {
         let mut inner = self.lock();
         inner.calls.push(Call::List);
+        if let Some(error) = &inner.failing_list {
+            return Err(error.clone());
+        }
         Ok(inner
             .instances
             .iter()

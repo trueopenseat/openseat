@@ -564,6 +564,29 @@ impl LocalRunner {
     }
 }
 
+/// The turns of environment builds and resolutions: at most so many at
+/// once. Clones share the turns, so that every backend's builder of a Hub
+/// can count against one `builds.concurrent`.
+#[derive(Clone, Debug)]
+pub struct BuildSlots(pub(crate) Arc<tokio::sync::Semaphore>);
+
+impl BuildSlots {
+    /// `count` turns; at least one.
+    pub fn new(count: usize) -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(count.max(1))))
+    }
+
+    /// Whether the two share their turns.
+    pub fn shared_with(&self, other: &BuildSlots) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// How many turns are free now.
+    pub fn available(&self) -> usize {
+        self.0.available_permits()
+    }
+}
+
 /// Plans and builds environments for one backend.
 #[derive(Debug)]
 pub struct EnvBuilder {
@@ -573,7 +596,7 @@ pub struct EnvBuilder {
     /// One build of a key at a time. Entries are kept: removing one while
     /// a caller waits on it would let a third caller build beside it.
     building: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    slots: tokio::sync::Semaphore,
+    slots: BuildSlots,
     uv_version: OnceLock<String>,
     /// How many builds actually ran, for tests of reuse.
     builds_run: AtomicU64,
@@ -585,8 +608,21 @@ impl EnvBuilder {
     }
 
     pub fn with_platform(layout: Layout, settings: BuildSettings, platform: Platform) -> Self {
+        let slots = BuildSlots::new(settings.max_concurrent);
+        Self::with_slots(layout, settings, platform, slots)
+    }
+
+    /// A builder whose builds take their turn from `slots`, which other
+    /// builders may share: `builds.concurrent` is one limit for the Hub,
+    /// whatever the number of backends.
+    pub fn with_slots(
+        layout: Layout,
+        settings: BuildSettings,
+        platform: Platform,
+        slots: BuildSlots,
+    ) -> Self {
         Self {
-            slots: tokio::sync::Semaphore::new(settings.max_concurrent.max(1)),
+            slots,
             layout,
             settings,
             platform,
@@ -594,6 +630,11 @@ impl EnvBuilder {
             uv_version: OnceLock::new(),
             builds_run: AtomicU64::new(0),
         }
+    }
+
+    /// The slots its builds take their turn from.
+    pub fn slots(&self) -> &BuildSlots {
+        &self.slots
     }
 
     pub fn settings(&self) -> &BuildSettings {
@@ -827,7 +868,7 @@ impl EnvBuilder {
             return Ok(reused(&env_dir));
         }
         let _slot =
-            self.slots.acquire().await.map_err(|_| {
+            self.slots.0.acquire().await.map_err(|_| {
                 Error::new(ErrorCode::DeployInterrupted, "the Hub is shutting down")
             })?;
 
@@ -887,7 +928,7 @@ impl EnvBuilder {
             ));
         }
         let _slot =
-            self.slots.acquire().await.map_err(|_| {
+            self.slots.0.acquire().await.map_err(|_| {
                 Error::new(ErrorCode::DeployInterrupted, "the Hub is shutting down")
             })?;
         let key = resolve_key(request.id);

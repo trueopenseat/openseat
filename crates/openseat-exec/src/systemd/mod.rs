@@ -81,13 +81,30 @@ pub struct SystemdBackend {
 }
 
 impl SystemdBackend {
-    pub fn new(layout: Layout, client: HelperClient, mut builds: BuildSettings) -> Self {
+    pub fn new(layout: Layout, client: HelperClient, builds: BuildSettings) -> Self {
+        let slots = crate::env::BuildSlots::new(builds.max_concurrent);
+        Self::with_slots(layout, client, builds, slots)
+    }
+
+    /// As `new`, with builds that take their turn from `slots`, shared with
+    /// the Hub's other backends.
+    pub fn with_slots(
+        layout: Layout,
+        client: HelperClient,
+        mut builds: BuildSettings,
+        slots: crate::env::BuildSlots,
+    ) -> Self {
         builds.backend = "systemd".to_owned();
         let not_checked = Established::pending(
             "not established yet; `openseat-hub check` tests each protection through the helper",
         );
         Self {
-            builder: EnvBuilder::new(layout.clone(), builds),
+            builder: EnvBuilder::with_slots(
+                layout.clone(),
+                builds,
+                crate::env::Platform::detect(),
+                slots,
+            ),
             layout,
             client: Arc::new(client),
             protections: RwLock::new(Capabilities::uniform("systemd", &not_checked).protections),

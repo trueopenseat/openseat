@@ -395,6 +395,7 @@ fn a_fastapi_space_is_deployed_and_served_from_a_unit_of_the_systemd_backend() {
         assert!(line.contains("builds present (tested)"), "{line}");
     }
     assert!(!report.contains("PARTIAL"), "{report}");
+    assert!(!report.contains("PENDING"), "{report}");
 
     let otp = first_administrator(&hub);
     let dir;

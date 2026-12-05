@@ -971,7 +971,7 @@ fn announce(app: &App) {
             })
             .unwrap_or_default();
         tracing::error!(
-            "the required protection `{missing}` is missing ({reason}). The Hub serves its API, \
+            "the required protection `{missing}` is not present ({reason}). The Hub serves its API, \
              and refuses every deployment with `isolation.protection_missing` until it is \
              present. Run `openseat-hub check`."
         );

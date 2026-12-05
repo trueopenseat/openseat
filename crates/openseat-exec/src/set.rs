@@ -4,9 +4,22 @@
 //! Which backend an operation is for is read, at each call, from what the
 //! store records ([`Records`]): a space's backend, a version's, a run's
 //! (its version's) and an environment's, and each backend's state. No map
-//! of spaces is kept here. The only memory of this node is which backend
-//! started or listed an instance here, since an instance id is a fact of
-//! the node, not of the store.
+//! of spaces is kept here.
+//!
+//! The only memory of this node is which backend runs an instance here,
+//! since an instance id is a fact of the node, not of the store. It is
+//! decided once, by the instance's version when it is started, or by the
+//! backend that lists it after a restart, and never changed. A Hub socket
+//! directory is routed by the version too, since it must be where the
+//! unit runs, and is remembered apart: it never decides where an instance
+//! runs. An instance is forgotten once it was stopped or its run removed;
+//! the last few thousand forgotten are still found, so that a second stop
+//! reaches the same backend.
+//!
+//! Environments are routed here as well: planning, resolving and
+//! discarding by the space's backend, checking and removing by the
+//! environment's record. Nobody needs a kind's `Environments` but through
+//! this set.
 //!
 //! Nothing falls through: a name that is not configured answers `Missing`,
 //! something recorded on no backend answers `Unassigned`, an instance this
@@ -20,18 +33,23 @@ use crate::backend::{
     Environments, HubSocketPlace, InstanceRef, ListedInstance, LogSink, ProbeResult, Protection,
     RunRef, Status, unknown_instance,
 };
+use crate::env::{ResolveRequest, Resolved};
 use crate::error::Error as BackendError;
 use crate::logs::LogStream;
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::{InstanceId, RunId, SpaceId, VersionId};
+use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId, VersionId};
+use openseat_types::plan::{EnvironmentPlan, PlanStep};
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::net::UnixStream;
+
+/// How many forgotten instances are still found.
+const FORGOTTEN: usize = 4096;
 
 /// A backend's state as the store records it.
 ///
@@ -56,7 +74,9 @@ pub trait Records: Send + Sync + 'static {
     /// The backend recorded for a space, if any.
     fn space(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<String>>>;
     /// Records `name` for a space that has no backend yet, and answers
-    /// what is recorded then, which may be another name.
+    /// what is recorded then, which may be another name. Must be atomic:
+    /// written only where nothing is recorded, then read, in one step, so
+    /// that two choices at once cannot both win.
     fn record_space<'a>(&'a self, space: SpaceId, name: &'a str) -> BoxFuture<'a, Result<String>>;
     /// The backend recorded for a version, if any.
     fn version(&self, version: VersionId) -> BoxFuture<'_, Result<Option<String>>>;
@@ -100,14 +120,52 @@ pub enum Budget {
     Own(String),
 }
 
+/// What this node knows of instances.
+#[derive(Default)]
+struct Node {
+    /// The backend each instance runs on, decided once.
+    instances: HashMap<InstanceId, String>,
+    /// The backend that holds each Hub socket directory.
+    dirs: HashMap<InstanceId, String>,
+    /// Instances stopped or removed, newest last.
+    forgotten: VecDeque<(InstanceId, String)>,
+}
+
+impl Node {
+    /// The backend that runs the instance, also one recently forgotten.
+    fn runs(&self, instance: &InstanceId) -> Option<&String> {
+        self.instances.get(instance).or_else(|| {
+            self.forgotten
+                .iter()
+                .rev()
+                .find(|(id, _)| id == instance)
+                .map(|(_, name)| name)
+        })
+    }
+
+    /// Records where the instance runs, unless that is decided already.
+    fn decide(&mut self, instance: &InstanceId, name: &str) {
+        if self.runs(instance).is_none() {
+            self.instances.insert(instance.clone(), name.to_owned());
+        }
+    }
+
+    fn forget(&mut self, instance: &InstanceId) {
+        if let Some(name) = self.instances.remove(instance) {
+            self.forgotten.push_back((instance.clone(), name));
+            while self.forgotten.len() > FORGOTTEN {
+                self.forgotten.pop_front();
+            }
+        }
+    }
+}
+
 /// The Hub's backends.
 pub struct Backends {
     named: Vec<Named>,
     default: String,
     records: Arc<dyn Records>,
-    /// The backend of each instance started, listed or given a Hub socket
-    /// directory on this node.
-    on_node: Mutex<HashMap<InstanceId, String>>,
+    node: Mutex<Node>,
 }
 
 impl fmt::Debug for Backends {
@@ -121,14 +179,27 @@ impl fmt::Debug for Backends {
 
 impl Backends {
     /// `default` is the backend a new space chooses when it names none; it
-    /// is read only for that choice.
-    pub fn new(named: Vec<Named>, default: &str, records: Arc<dyn Records>) -> Self {
-        Self {
+    /// is read only for that choice. Refuses two backends of one name and
+    /// a default that is not one of them.
+    pub fn new(
+        named: Vec<Named>,
+        default: &str,
+        records: Arc<dyn Records>,
+    ) -> std::result::Result<Self, String> {
+        for (i, n) in named.iter().enumerate() {
+            if named[..i].iter().any(|m| m.name == n.name) {
+                return Err(format!("two backends are named `{}`", n.name));
+            }
+        }
+        if !named.iter().any(|n| n.name == default) {
+            return Err(format!("the default backend `{default}` is not configured"));
+        }
+        Ok(Self {
             named,
             default: default.to_owned(),
             records,
-            on_node: Mutex::new(HashMap::new()),
-        }
+            node: Mutex::new(Node::default()),
+        })
     }
 
     pub fn get(&self, name: &str) -> Option<&Named> {
@@ -148,21 +219,31 @@ impl Backends {
             .ok_or_else(|| BackendError::Missing(name.to_owned()).into())
     }
 
-    fn node(&self) -> MutexGuard<'_, HashMap<InstanceId, String>> {
-        self.on_node.lock().unwrap_or_else(|e| e.into_inner())
+    fn node(&self) -> MutexGuard<'_, Node> {
+        self.node.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn note(&self, instance: &InstanceId, name: &str) {
-        self.node().insert(instance.clone(), name.to_owned());
-    }
-
-    /// The backend that started or listed the instance on this node.
+    /// The backend that runs the instance on this node.
     fn of_instance(&self, instance: &InstanceId) -> Result<&Named> {
         let name = self
             .node()
-            .get(instance)
+            .runs(instance)
             .cloned()
             .ok_or_else(|| unknown_instance(&InstanceRef::new(instance.clone())))?;
+        self.named(&name)
+    }
+
+    /// The backend that holds the instance's Hub socket directory: the one
+    /// it was made or listed on, else the one the instance runs on.
+    fn of_dir(&self, instance: &InstanceId) -> Result<&Named> {
+        let name = {
+            let node = self.node();
+            node.dirs
+                .get(instance)
+                .or_else(|| node.runs(instance))
+                .cloned()
+        };
+        let name = name.ok_or_else(|| unknown_instance(&InstanceRef::new(instance.clone())))?;
         self.named(&name)
     }
 
@@ -240,6 +321,12 @@ impl Backends {
     /// Starts an instance on its version's backend. Refused on a stopped
     /// backend, and when a required protection is established missing or
     /// partial; a pending one does not refuse it.
+    ///
+    /// The state is read again once the instance exists. A backend stopped
+    /// meanwhile has the instance stopped at once, and the start answers
+    /// `Stopped`. A stop that wrote its state after that second read finds
+    /// the instance when it lists the backend, as long as it lists after
+    /// writing the state, which is the order the stop must keep.
     pub async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
         let named = self.of_version(spec.version_id).await?;
         self.check_starting(named).await?;
@@ -250,23 +337,51 @@ impl Backends {
         {
             return Err(protection_missing(named, &refused));
         }
-        self.note(&spec.instance_id, &named.name);
-        named.backend.start(spec).await
+        let id = spec.instance_id.clone();
+        self.node().decide(&id, &named.name);
+        let started = match named.backend.start(spec).await {
+            Ok(started) => started,
+            Err(e) => {
+                self.node().forget(&id);
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.check_starting(named).await {
+            if named.backend.stop(&started, Duration::ZERO).await.is_ok() {
+                self.node().forget(&id);
+            }
+            return Err(e);
+        }
+        Ok(started)
     }
 
     /// Starts a run on its version's backend. Refused on a stopped backend
-    /// and while a required protection is not present.
+    /// and while a required protection is not present. As `start`, a
+    /// backend stopped meanwhile has the run stopped and answers `Stopped`.
     pub async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
         let named = self.of_version(spec.version_id).await?;
         self.check_starting(named).await?;
         require(named)?;
-        self.note(&spec.instance_id, &named.name);
-        named.backend.start_run(spec).await
+        let id = spec.instance_id.clone();
+        self.node().decide(&id, &named.name);
+        let started = match named.backend.start_run(spec).await {
+            Ok(started) => started,
+            Err(e) => {
+                self.node().forget(&id);
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.check_starting(named).await {
+            let _ = named.backend.stop_run(&started, Duration::ZERO).await;
+            return Err(e);
+        }
+        Ok(started)
     }
 
     /// Builds an environment on the backend of the space it is for.
     /// Refused on a stopped backend and while a required protection is not
-    /// present.
+    /// present. A build that was admitted just before a stop still ends;
+    /// it starts no content.
     pub async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
         let named = self.of_space(spec.space_id).await?;
         self.check_starting(named).await?;
@@ -280,6 +395,7 @@ impl Backends {
         named.backend.prepare_space(space).await
     }
 
+    /// Whether the space's data directory on its recorded backend is empty.
     pub async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {
         self.of_space(space)
             .await?
@@ -288,30 +404,39 @@ impl Backends {
             .await
     }
 
-    pub async fn hand_over_space(&self, space: SpaceId) -> Result<()> {
-        self.of_space(space)
-            .await?
-            .backend
-            .hand_over_space(space)
-            .await
+    /// Has the backend `name` hand the space's data to the Hub's user. The
+    /// move names the backend, its source or, to give data back, its
+    /// target: the space's record names only one of them at any moment.
+    /// Works on a stopped backend. The move's frame (4.1-E) and the kinds
+    /// that move (4.3) may still reshape this.
+    pub async fn hand_over_space(&self, name: &str, space: SpaceId) -> Result<()> {
+        self.named(name)?.backend.hand_over_space(space).await
     }
 
-    /// Takes the space's handed-over data on the backend recorded for the
-    /// space. Refused on a stopped backend.
-    pub async fn take_space(&self, space: SpaceId) -> Result<PathBuf> {
-        let named = self.of_space(space).await?;
+    /// Has the backend `name` take the space's handed-over data: a move's
+    /// target, or its source when data is given back. Refused on a stopped
+    /// backend, which is believed compromised: the data then stays with the
+    /// Hub's user until the backend is opened again. The move's frame
+    /// (4.1-E) and the kinds that move (4.3) may still reshape this.
+    pub async fn take_space(&self, name: &str, space: SpaceId) -> Result<PathBuf> {
+        let named = self.named(name)?;
         self.check_starting(named).await?;
         named.backend.take_space(space).await
     }
 
-    /// Makes the directory of a unit's Hub socket on the space's backend.
+    /// Makes the directory of a unit's Hub socket on the backend the unit
+    /// will run on: its version's, as `start` and `start_run` choose.
     pub async fn hub_socket_dir(
         &self,
+        version: VersionId,
         space: SpaceId,
         instance: &InstanceId,
     ) -> Result<HubSocketPlace> {
-        let named = self.of_space(space).await?;
-        self.note(instance, &named.name);
+        let named = self.of_version(version).await?;
+        self.node()
+            .dirs
+            .entry(instance.clone())
+            .or_insert_with(|| named.name.clone());
         named.backend.hub_socket_dir(space, instance).await
     }
 
@@ -326,11 +451,13 @@ impl Backends {
         }
     }
 
+    /// Stops the instance on the backend it runs on. It is then forgotten,
+    /// but a second stop still reaches the same backend.
     pub async fn stop(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
-        self.of_instance(&instance.instance_id)?
-            .backend
-            .stop(instance, grace)
-            .await
+        let named = self.of_instance(&instance.instance_id)?;
+        named.backend.stop(instance, grace).await?;
+        self.node().forget(&instance.instance_id);
+        Ok(())
     }
 
     pub async fn status(&self, instance: &InstanceRef) -> Result<Status> {
@@ -366,11 +493,14 @@ impl Backends {
             .await
     }
 
+    /// Removes a Hub socket directory on the backend that holds it.
     pub async fn remove_hub_socket_dir(&self, instance: &InstanceId) -> Result<()> {
-        self.of_instance(instance)?
+        self.of_dir(instance)?
             .backend
             .remove_hub_socket_dir(instance)
-            .await
+            .await?;
+        self.node().dirs.remove(instance);
+        Ok(())
     }
 
     pub async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
@@ -393,53 +523,143 @@ impl Backends {
             .await
     }
 
+    /// Removes what the run left, and forgets its unit on this node.
     pub async fn remove_run(&self, run: &RunRef) -> Result<()> {
-        self.of_run(run.run_id).await?.backend.remove_run(run).await
+        self.of_run(run.run_id)
+            .await?
+            .backend
+            .remove_run(run)
+            .await?;
+        let mut node = self.node();
+        node.forget(&run.instance_id);
+        node.dirs.remove(&run.instance_id);
+        Ok(())
     }
 
-    /// Every instance of every backend, each with its backend's name. This
-    /// node then knows the backend of each.
-    pub async fn list(&self) -> Result<Vec<(String, ListedInstance)>> {
+    /// Every backend's instances, each backend with its own answer. This
+    /// node then knows where each listed instance runs, unless it knew
+    /// already.
+    ///
+    /// A backend that failed to list says nothing about its instances: a
+    /// caller holds that backend's spaces as they are, starts no
+    /// replacement and treats nothing as gone, until it lists again.
+    pub async fn list(&self) -> Vec<(String, Result<Vec<ListedInstance>>)> {
         let mut all = Vec::new();
         for named in &self.named {
-            let listed = named
-                .backend
-                .list()
-                .await
-                .map_err(|e| of_backend(named, e))?;
-            for instance in listed {
-                self.note(&instance.instance.instance_id, &named.name);
-                all.push((named.name.clone(), instance));
+            let listed = named.backend.list().await.map_err(|e| of_backend(named, e));
+            if let Ok(listed) = &listed {
+                let mut node = self.node();
+                for instance in listed {
+                    node.decide(&instance.instance.instance_id, &named.name);
+                }
             }
+            all.push((named.name.clone(), listed));
         }
-        Ok(all)
+        all
     }
 
-    /// The Hub socket directories of every backend, as (backend, instance)
-    /// pairs. Each is then removed on its own backend.
-    pub async fn hub_socket_dirs(&self) -> Result<Vec<(String, InstanceId)>> {
+    /// Every backend's Hub socket directories, each backend with its own
+    /// answer. Each listed directory is then removed on its own backend.
+    /// A backend that failed to list keeps its directories: nothing is
+    /// removed there until it lists again.
+    pub async fn hub_socket_dirs(&self) -> Vec<(String, Result<Vec<InstanceId>>)> {
         let mut all = Vec::new();
         for named in &self.named {
             let dirs = named
                 .backend
                 .hub_socket_dirs()
                 .await
-                .map_err(|e| of_backend(named, e))?;
-            for id in dirs {
-                self.note(&id, &named.name);
-                all.push((named.name.clone(), id));
+                .map_err(|e| of_backend(named, e));
+            if let Ok(dirs) = &dirs {
+                let mut node = self.node();
+                for id in dirs {
+                    node.dirs
+                        .entry(id.clone())
+                        .or_insert_with(|| named.name.clone());
+                }
             }
+            all.push((named.name.clone(), dirs));
         }
-        Ok(all)
+        all
     }
 
-    /// Removes an environment on the backend recorded for it. An
-    /// environment with none recorded is removed nowhere.
-    pub async fn remove_environment(&self, key: &str) -> Result<()> {
+    /// Plans an environment on the space's backend.
+    pub async fn plan(
+        &self,
+        space: SpaceId,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+    ) -> Result<EnvironmentSpec> {
+        self.of_space(space)
+            .await?
+            .backend
+            .plan(plan, bundle_dir, space)
+    }
+
+    /// Plans an environment with extra build steps on the space's backend.
+    pub async fn plan_with_steps(
+        &self,
+        space: SpaceId,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        steps: &[PlanStep],
+        bundle: &str,
+    ) -> Result<EnvironmentSpec> {
+        self.of_space(space)
+            .await?
+            .backend
+            .plan_with_steps(plan, bundle_dir, space, steps, bundle)
+    }
+
+    /// Whether the environment was built for another platform, asked of
+    /// the backend recorded for it. `None` when none is recorded or there
+    /// is no finished environment.
+    pub async fn platform_changed(&self, key: &str) -> Result<Option<bool>> {
         match self.records.environment(key).await? {
-            None => Ok(()),
-            Some(name) => self.named(&name)?.backend.remove(key),
+            None => Ok(None),
+            Some(name) => Ok(self.named(&name)?.backend.platform_changed(key)),
         }
+    }
+
+    /// Chooses package versions in a build sandbox of the space's backend.
+    /// Refused on a stopped backend.
+    pub async fn resolve(
+        &self,
+        space: SpaceId,
+        request: ResolveRequest,
+        log: LogSink,
+    ) -> Result<Resolved> {
+        let named = self.of_space(space).await?;
+        self.check_starting(named).await?;
+        named.backend.resolve(request, log).await
+    }
+
+    /// Removes what a resolution for the space left on its backend.
+    pub async fn discard_resolution(&self, space: SpaceId, id: BuildId) -> Result<()> {
+        self.of_space(space)
+            .await?
+            .backend
+            .discard_resolution(id)
+            .await
+    }
+
+    /// Removes an environment on the backend recorded for it, off the
+    /// runtime's threads. An environment with none recorded is removed
+    /// nowhere.
+    pub async fn remove_environment(&self, key: &str) -> Result<()> {
+        let Some(name) = self.records.environment(key).await? else {
+            return Ok(());
+        };
+        let backend = Arc::clone(&self.named(&name)?.backend);
+        let key = key.to_owned();
+        tokio::task::spawn_blocking(move || backend.remove(&key))
+            .await
+            .map_err(|e| {
+                Error::new(
+                    ErrorCode::DeployInterrupted,
+                    format!("removing an environment ended early: {e}"),
+                )
+            })?
     }
 
     /// Has every backend establish its protections.

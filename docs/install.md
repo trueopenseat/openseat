@@ -593,9 +593,13 @@ sudo -u openseat openseat-hub check
 It lists the interpreters and uv as found, then has the helper attempt
 every forbidden action in probe units and reports each of the six
 protections. On a host fit for use every line says `instances present`
-and `builds present`, nothing says `MISSING` or `PARTIAL`, and the last
-line is `result: ready`. Otherwise it names what is missing and what
-provides it, and exits 1. A deployment that requires a protection the probe
+and `builds present`, nothing says `MISSING`, `PARTIAL` or `PENDING`, and
+the last line is `result: ready`. Otherwise it names what is missing and
+what provides it, and exits 1. `PENDING` means the probe did not decide
+that protection: the helper could not be reached, a program the probe
+needs is not installed, or a probe unit ended or ran out of time before
+its attempts. It is not a protection seen to fail. Fix what the line
+names and run `check` again. A deployment that requires a protection the probe
 did not see hold is refused with `isolation.protection_missing`.
 
 Run as root, `check` reports `NOT PROBED`: the helper refuses every caller
