@@ -510,6 +510,15 @@ pub async fn check_content_types(
 
 /// `report` for backends that are already made.
 async fn report_with(config: &HubConfig, made: &[startup::Made]) -> (String, bool) {
+    let (text, ok, _) = report_and_identity(config, made).await;
+    (text, ok)
+}
+
+/// [`report_with`], with the backends found missing `distinct_identity`.
+async fn report_and_identity(
+    config: &HubConfig,
+    made: &[startup::Made],
+) -> (String, bool, Vec<String>) {
     let mut out = String::new();
     let mut problems = 0u32;
     // Each backend establishes its protections as its kind does: on the
@@ -698,7 +707,7 @@ async fn report_with(config: &HubConfig, made: &[startup::Made]) -> (String, boo
         );
     }
 
-    check_safeguards(
+    let identity_missing = check_safeguards(
         &mut out,
         config,
         &established
@@ -726,7 +735,7 @@ async fn report_with(config: &HubConfig, made: &[startup::Made]) -> (String, boo
             format!("result: {problems} problem(s) to fix")
         }
     );
-    (out, ok)
+    (out, ok, identity_missing)
 }
 
 /// The safeguards of stage 4 (C25, C50): for each backend whether it is
@@ -740,8 +749,9 @@ async fn check_safeguards(
     established: &[(&str, &Capabilities)],
     declared_unprotected: &[String],
     problems: &mut u32,
-) {
+) -> Vec<String> {
     use openseat_store::sqlite::SqliteStore;
+    let mut identity_missing = Vec::new();
     let _ = writeln!(out, "safeguards:");
     let database = config::layout(config).database();
     let facts = SqliteStore::read_safeguard_facts(&database).await;
@@ -822,6 +832,31 @@ async fn check_safeguards(
             "not unprotected: content cannot read what the Hub's user reads"
         };
         let _ = writeln!(out, "  backend `{name}`: {state}");
+        // This check's probe records nothing: what it finds present the
+        // running Hub, which probes again only while a protection is
+        // undecided, keeps as recorded (B4).
+        if let Some(last) = &last
+            && last.unprotected()
+            && !caps.unprotected()
+        {
+            let now = crate::safeguards::missing_or_partial(caps);
+            let lifted: Vec<&str> = crate::safeguards::missing_or_partial(last)
+                .into_iter()
+                .filter(|p| !now.contains(p))
+                .map(|p| p.as_str())
+                .collect();
+            let _ = writeln!(
+                out,
+                "    this check's probe finds present what the Hub recorded missing ({}): the \
+                 running Hub keeps it missing until it is restarted",
+                lifted.join(", ")
+            );
+        }
+        if caps.report(Kept::DistinctIdentity).is_some_and(|r| {
+            r.instances.is_missing_or_partial() || r.builds.is_missing_or_partial()
+        }) {
+            identity_missing.push((*name).to_owned());
+        }
         if caps.unprotected() {
             let lacking: Vec<&str> = crate::safeguards::missing_or_partial(caps)
                 .iter()
@@ -903,6 +938,7 @@ async fn check_safeguards(
         *problems += 1;
         let _ = writeln!(out, "  PROBLEM: {refusal}");
     }
+    identity_missing
 }
 
 /// What a backend established, with the single attempts of a kind that
@@ -1029,10 +1065,15 @@ pub async fn run(config_path: &Path) -> (String, bool) {
     match config::load(config_path) {
         Ok(config) => {
             listener::install_crypto_provider();
-            let (mut text, ok) = report(&config).await;
+            let made = match startup::make_backends(&config, &config::layout(&config), Vec::new()) {
+                Ok(made) => made,
+                Err(problem) => return (format!("backend: INVALID\n  {problem}\n"), false),
+            };
+            let (mut text, ok, identity_missing) = report_and_identity(&config, &made).await;
             // With the other warnings, after them: the testing line stays
             // the first (C38).
-            if let Some(warning) = writable_config_warning(&config, config_path) {
+            if let Some(warning) = writable_config_warning(&config, config_path, &identity_missing)
+            {
                 let at = text
                     .split_inclusive('\n')
                     .take_while(|line| line.starts_with("warning: "))
@@ -1047,42 +1088,82 @@ pub async fn run(config_path: &Path) -> (String, bool) {
 }
 
 /// On a Hub with a `process` backend, whose content runs as the Hub's
-/// user: whether that user can change the configuration file, or replace
-/// it or a directory on its way from the root. Content could then set
+/// user, or with a backend found missing `distinct_identity`
+/// (`identity_missing`): whether the Hub's user can change the
+/// configuration file, or replace it, a link on the way to it, or a
+/// directory on its way from the root. Content could then set
 /// `[safeguards] allow_unprotected` for the next start. The Hub's user is
-/// the owner of the data directory ([`hub_uid`]), with its groups. Shown
-/// by `check`, in the start log and in `admin status`.
-pub fn writable_config_warning(config: &HubConfig, path: &Path) -> Option<String> {
-    if !openseat_exec::kinds::entries(config)
+/// the owner of the data directory ([`hub_uid`]), with its groups. What
+/// cannot be told is said, not taken as "not writable". POSIX ACLs are not
+/// read. Shown by `check`, in the start log and in `admin status`.
+pub fn writable_config_warning(
+    config: &HubConfig,
+    path: &Path,
+    identity_missing: &[String],
+) -> Option<String> {
+    let process = openseat_exec::kinds::entries(config)
         .into_iter()
-        .any(openseat_exec::kinds::runs_as_hub_user)
-    {
+        .any(openseat_exec::kinds::runs_as_hub_user);
+    let runs = if process {
+        "as which content on the `process` backend runs".to_owned()
+    } else if identity_missing.is_empty() {
         return None;
+    } else {
+        let names: Vec<String> = identity_missing.iter().map(|n| format!("`{n}`")).collect();
+        format!(
+            "whose reach content on backend {}, found missing `distinct_identity`, may share",
+            names.join(", ")
+        )
+    };
+    warning_for(path, &HubUser::of(config), &runs)
+}
+
+/// The warning for `path` and `who`; `runs` says how content reaches the
+/// user.
+fn warning_for(path: &Path, who: &HubUser, runs: &str) -> Option<String> {
+    match config_writable(path, who) {
+        Writable::Found(found, how) => Some(format!(
+            "the configuration file {} {how} by the Hub's user (uid {}), {runs}: content could \
+             set `[safeguards] allow_unprotected` for the next start ({} is writable by it). \
+             Make the file and every directory above it belong to another user (root), \
+             writable by that user alone",
+            path.display(),
+            who.uid,
+            found.display(),
+        )),
+        Writable::Unknown(at, why) => Some(format!(
+            "whether the Hub's user (uid {}), {runs}, can change the configuration file {} is \
+             not known: {} cannot be read ({why})",
+            who.uid,
+            path.display(),
+            at.display(),
+        )),
+        Writable::No if !who.groups_known => Some(format!(
+            "the Hub's user (uid {}), {runs}, is not in /etc/passwd or /etc/group: its groups \
+             from NSS or from its unit are not seen, so whether it can change the configuration \
+             file {} was judged by its uid alone",
+            who.uid,
+            path.display(),
+        )),
+        Writable::No => None,
     }
-    let who = HubUser::of(config);
-    let (found, how) = config_writable(path, &who)?;
-    Some(format!(
-        "the configuration file {} {how} by the Hub's user (uid {}), as which content on the \
-         `process` backend runs: content could set `[safeguards] allow_unprotected` for the \
-         next start ({} is writable by it). Make the file and every directory above it belong \
-         to another user (root), writable by that user alone",
-        path.display(),
-        who.uid,
-        found.display(),
-    ))
 }
 
 /// A user and the groups it is in, for [`writable_by`].
 struct HubUser {
     uid: u32,
     groups: Vec<u32>,
+    /// Whether its supplementary groups were found: it is this process's
+    /// user, or it is in `/etc/passwd`.
+    groups_known: bool,
 }
 
 impl HubUser {
     /// The Hub's user: the owner of the data directory, with its primary
     /// and supplementary groups. When that is the user running this, its
-    /// groups are this process's; otherwise they are read from
-    /// `/etc/passwd` and `/etc/group`, with the data directory's group.
+    /// groups are this process's (as at the Hub's start); otherwise they
+    /// are read from `/etc/passwd` and `/etc/group`, with the data
+    /// directory's group. Groups from NSS or a unit are not seen there.
     fn of(config: &HubConfig) -> Self {
         use std::os::unix::fs::MetadataExt;
         let uid = hub_uid(config);
@@ -1090,15 +1171,26 @@ impl HubUser {
         if let Ok(meta) = std::fs::metadata(&config.server.data_dir) {
             groups.push(meta.gid());
         }
-        if uid == rustix::process::geteuid().as_raw() {
+        let groups_known = if uid == rustix::process::geteuid().as_raw() {
             groups.push(rustix::process::getegid().as_raw());
             groups.extend(own_groups());
+            true
         } else {
-            groups.extend(groups_of(uid));
-        }
+            match groups_of(uid) {
+                Some(found) => {
+                    groups.extend(found);
+                    true
+                }
+                None => false,
+            }
+        };
         groups.sort_unstable();
         groups.dedup();
-        Self { uid, groups }
+        Self {
+            uid,
+            groups,
+            groups_known,
+        }
     }
 }
 
@@ -1118,65 +1210,109 @@ fn own_groups() -> Vec<u32> {
 }
 
 /// The primary and supplementary groups of `uid`, by `/etc/passwd` and
-/// `/etc/group`.
-fn groups_of(uid: u32) -> Vec<u32> {
-    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
-    let Some((name, primary)) = passwd.lines().find_map(|line| {
+/// `/etc/group`; `None` when it is not in `/etc/passwd` or the files
+/// cannot be read.
+fn groups_of(uid: u32) -> Option<Vec<u32>> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    let (name, primary) = passwd.lines().find_map(|line| {
         let fields: Vec<&str> = line.split(':').collect();
         (fields.len() > 3 && fields[2].parse() == Ok(uid))
             .then(|| (fields[0].to_owned(), fields[3].parse::<u32>().ok()))
-    }) else {
-        return Vec::new();
-    };
+    })?;
     let mut groups: Vec<u32> = primary.into_iter().collect();
-    let group = std::fs::read_to_string("/etc/group").unwrap_or_default();
+    let group = std::fs::read_to_string("/etc/group").ok()?;
     groups.extend(group.lines().filter_map(|line| {
         let fields: Vec<&str> = line.split(':').collect();
         (fields.len() > 3 && fields[3].split(',').any(|member| member == name))
             .then(|| fields[2].parse::<u32>().ok())
             .flatten()
     }));
-    groups
+    Some(groups)
 }
 
-/// The first of `path`, what it links to, and each directory above
-/// either up to the root, that `who` can change or replace an entry of,
-/// with how that reaches the file.
-fn config_writable(path: &Path, who: &HubUser) -> Option<(std::path::PathBuf, &'static str)> {
+/// What [`config_writable`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum Writable {
+    /// This path is writable, and how that reaches the file.
+    Found(std::path::PathBuf, &'static str),
+    /// This path cannot be read, for this reason.
+    Unknown(std::path::PathBuf, String),
+    No,
+}
+
+/// The first of `path`, each link on the way to the file and what it
+/// names, and each directory above any of them up to the root, that `who`
+/// can change or replace an entry of.
+fn config_writable(path: &Path, who: &HubUser) -> Writable {
     let given = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-    let resolved = std::fs::canonicalize(&given).unwrap_or_else(|_| given.clone());
-    if writable_by(&resolved, who, false) {
-        return Some((resolved, "can be changed"));
+    // Each link of the chain, in turn, up to the file.
+    let mut chain = vec![given.clone()];
+    let mut at = given.clone();
+    for _ in 0..40 {
+        let Ok(meta) = std::fs::symlink_metadata(&at) else {
+            break;
+        };
+        if !meta.file_type().is_symlink() {
+            break;
+        }
+        let Ok(target) = std::fs::read_link(&at) else {
+            break;
+        };
+        at = at.parent().unwrap_or(Path::new("/")).join(target);
+        chain.push(at.clone());
     }
-    // A symbolic link, or a directory on the way, can be replaced by who
-    // can write the directory that holds it.
-    for file in [&given, &resolved] {
+    let resolved = match std::fs::canonicalize(&given) {
+        Ok(resolved) => resolved,
+        Err(e) => return Writable::Unknown(given, e.to_string()),
+    };
+    match writable_by(&resolved, who, false) {
+        Ok(true) => return Writable::Found(resolved, "can be changed"),
+        Ok(false) => {}
+        Err(why) => return Writable::Unknown(resolved, why),
+    }
+    chain.push(resolved);
+    // A link, or a directory on the way, can be replaced by who can write
+    // the directory that holds it; a directory named through a link is
+    // also looked at where it is.
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    for file in &chain {
         for dir in file.ancestors().skip(1) {
-            if writable_by(dir, who, true) {
-                return Some((dir.to_owned(), "can be replaced"));
+            dirs.push(dir.to_owned());
+            if let Ok(real) = std::fs::canonicalize(dir) {
+                dirs.extend(real.ancestors().map(Path::to_owned));
             }
         }
     }
-    None
+    let mut seen = std::collections::HashSet::new();
+    for dir in dirs {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        match writable_by(&dir, who, true) {
+            Ok(true) => return Writable::Found(dir, "can be replaced"),
+            Ok(false) => {}
+            Err(why) => return Writable::Unknown(dir, why),
+        }
+    }
+    Writable::No
 }
 
 /// Whether `who` may write `path`, or make it writable: by its owner and
 /// mode. A directory with the sticky bit does not let others replace what
-/// they do not own.
-fn writable_by(path: &Path, who: &HubUser, directory: bool) -> bool {
+/// they do not own. POSIX ACLs are not read. `Err` when it cannot be
+/// read.
+fn writable_by(path: &Path, who: &HubUser, directory: bool) -> Result<bool, String> {
     use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     let mode = meta.mode();
     // Its owner can change its mode, so owning it is enough.
     if who.uid == 0 || meta.uid() == who.uid {
-        return true;
+        return Ok(true);
     }
     if who.groups.contains(&meta.gid()) && mode & 0o020 != 0 {
-        return !(directory && mode & 0o1000 != 0);
+        return Ok(!(directory && mode & 0o1000 != 0));
     }
-    mode & 0o002 != 0 && !(directory && mode & 0o1000 != 0)
+    Ok(mode & 0o002 != 0 && !(directory && mode & 0o1000 != 0))
 }
 
 #[cfg(test)]
@@ -1206,7 +1342,7 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         // The file is the Hub's user's (the one who runs the test, since
         // the data directory does not exist yet).
-        let warning = writable_config_warning(&config, &path).unwrap();
+        let warning = writable_config_warning(&config, &path, &[]).unwrap();
         assert!(
             warning.contains("can be changed by the Hub's user"),
             "{warning}"
@@ -1216,10 +1352,11 @@ mod tests {
         let who = HubUser {
             uid: rustix::process::geteuid().as_raw(),
             groups: vec![rustix::process::getegid().as_raw()],
+            groups_known: true,
         };
         assert_ne!(who.uid, 0, "the tests do not run as root");
-        assert!(!writable_by(Path::new("/"), &who, true));
-        assert!(writable_by(dir.path(), &who, true));
+        assert_eq!(writable_by(Path::new("/"), &who, true), Ok(false));
+        assert_eq!(writable_by(dir.path(), &who, true), Ok(true));
     }
 
     /// Someone else's user that is in `groups`.
@@ -1227,6 +1364,7 @@ mod tests {
         HubUser {
             uid: rustix::process::geteuid().as_raw() + 1,
             groups,
+            groups_known: true,
         }
     }
 
@@ -1256,17 +1394,25 @@ mod tests {
         // Its primary group is another; the group of `etc` is a
         // supplementary one.
         let who = other_in(vec![group + 1, group]);
-        let (found, how) = config_writable(&path, &who).expect("found writable");
-        assert_eq!(found, above);
-        assert_eq!(how, "can be replaced");
+        assert_eq!(
+            config_writable(&path, &who),
+            Writable::Found(above.clone(), "can be replaced")
+        );
         // Without that group, nothing on the way is writable.
-        assert_eq!(config_writable(&path, &other_in(vec![group + 1])), None);
+        assert_eq!(
+            config_writable(&path, &other_in(vec![group + 1])),
+            Writable::No
+        );
         // A group-writable file counts through a supplementary group too.
         mode(&above, 0o755);
         mode(&path, 0o664);
-        assert_eq!(
-            config_writable(&path, &who).map(|(_, how)| how),
-            Some("can be changed")
+        assert!(
+            matches!(
+                config_writable(&path, &who),
+                Writable::Found(_, "can be changed")
+            ),
+            "{:?}",
+            config_writable(&path, &who)
         );
     }
 
@@ -1290,10 +1436,92 @@ mod tests {
         std::os::unix::fs::symlink(&file, &link).unwrap();
         let group = std::fs::metadata(&links).unwrap().gid();
         let who = other_in(vec![group]);
-        assert_eq!(config_writable(&file, &who), None);
-        let (found, how) = config_writable(&link, &who).expect("found writable");
-        assert_eq!(found, links);
-        assert_eq!(how, "can be replaced");
+        assert_eq!(config_writable(&file, &who), Writable::No);
+        assert_eq!(
+            config_writable(&link, &who),
+            Writable::Found(links, "can be replaced")
+        );
+    }
+
+    /// A link in the middle of a chain (link, link, file) is walked: the
+    /// directory that holds it can replace it (B3).
+    #[test]
+    fn a_link_in_the_middle_of_a_chain_is_walked() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        mode(dir.path(), 0o755);
+        let [first, middle, real] = ["first", "middle", "real"].map(|d| dir.path().join(d));
+        for d in [&first, &middle, &real] {
+            std::fs::create_dir_all(d).unwrap();
+            mode(d, 0o755);
+        }
+        let file = real.join("hub.toml");
+        std::fs::write(&file, "").unwrap();
+        mode(&file, 0o644);
+        std::os::unix::fs::symlink(&file, middle.join("hub.toml")).unwrap();
+        std::os::unix::fs::symlink(middle.join("hub.toml"), first.join("hub.toml")).unwrap();
+        mode(&middle, 0o775);
+        let group = std::fs::metadata(&middle).unwrap().gid();
+        assert_eq!(
+            config_writable(&first.join("hub.toml"), &other_in(vec![group])),
+            Writable::Found(middle, "can be replaced")
+        );
+    }
+
+    /// What cannot be read is said, not taken as not writable; and a user
+    /// whose groups are not known is said so when nothing was found (B3).
+    #[test]
+    fn what_cannot_be_told_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        mode(dir.path(), 0o755);
+        let closed = dir.path().join("closed");
+        std::fs::create_dir_all(&closed).unwrap();
+        let file = closed.join("hub.toml");
+        std::fs::write(&file, "").unwrap();
+        mode(&closed, 0o600);
+        let found = config_writable(&file, &other_in(vec![]));
+        let warning = warning_for(&file, &other_in(vec![]), "as which content runs");
+        mode(&closed, 0o755);
+        assert!(matches!(found, Writable::Unknown(..)), "{found:?}");
+        let warning = warning.unwrap();
+        assert!(warning.contains("is not known"), "{warning}");
+        let unknown = HubUser {
+            groups_known: false,
+            ..other_in(vec![])
+        };
+        let line = warning_for(&file, &unknown, "as which content runs").unwrap();
+        assert!(
+            line.contains("is not in /etc/passwd or /etc/group"),
+            "{line}"
+        );
+        assert!(warning_for(&file, &other_in(vec![]), "x").is_none());
+        // Not in /etc/passwd: not known.
+        assert_eq!(groups_of(4_000_000_000), None);
+    }
+
+    /// A backend found missing `distinct_identity` gets the warning too,
+    /// not only a `process` one (B3).
+    #[test]
+    fn a_backend_found_missing_distinct_identity_gets_the_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = HubConfig::parse(&format!(
+            "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+             data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+             [[interpreters.python]]\nversion = \"3.1\"\npath = \"/nonexistent/python3\"\n\
+             [[backends]]\nname = \"default\"\nkind = \"test\"\ndefault = true\n",
+            dir.path().display()
+        ))
+        .unwrap();
+        let path = dir.path().join("hub.toml");
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(writable_config_warning(&config, &path, &[]), None);
+        let warning = writable_config_warning(&config, &path, &["default".to_owned()]).unwrap();
+        assert!(
+            warning.contains("found missing `distinct_identity`"),
+            "{warning}"
+        );
+        assert!(warning.contains("can be changed"), "{warning}");
     }
 
     #[tokio::test]

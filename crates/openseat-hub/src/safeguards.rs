@@ -387,11 +387,37 @@ pub fn half(protection: openseat_exec::Protection, builds: bool) -> String {
 /// of its backend exists but cannot be read (C109).
 pub const UNREADABLE_RECORD: &str = "the last recorded check cannot be read";
 
+/// How short of its protection a decided state falls: `Missing` most,
+/// then `Partial`, then present. `None` for `Pending`, which decides
+/// nothing.
+fn shortfall(state: &openseat_exec::Established) -> Option<u8> {
+    use openseat_exec::Established;
+    match state {
+        Established::Pending { .. } => None,
+        Established::Missing { .. } => Some(2),
+        Established::Partial { .. } => Some(1),
+        Established::Tested | Established::Derived { .. } => Some(0),
+    }
+}
+
+/// Whether `state` falls less short than `was`, a decided missing or
+/// partial: a lift, which waits until it is recorded. `fs_isolation`
+/// going from `Missing` to `Partial` is one, since only `Missing` makes a
+/// backend unprotected there (B1).
+fn weaker(state: &openseat_exec::Established, was: &openseat_exec::Established) -> bool {
+    was.is_missing_or_partial()
+        && match (shortfall(state), shortfall(was)) {
+            (Some(now), Some(before)) => now < before,
+            _ => true,
+        }
+}
+
 impl Decided {
     /// What the safeguards read for `name`: `live`, with each protection
     /// it declares `Pending` taken from the last decided state, and each
-    /// one last decided missing or partial kept so until a probe that
-    /// finds otherwise is recorded ([`Observer::established`]).
+    /// one last decided missing or partial kept so, or kept missing,
+    /// until a probe that finds it less short is recorded
+    /// ([`Observer::established`]).
     pub fn effective(&self, name: &str, live: &Capabilities) -> Capabilities {
         let decided = self.by_backend.lock().unwrap_or_else(|e| e.into_inner());
         let Some(last) = decided.get(name) else {
@@ -406,7 +432,7 @@ impl Decided {
                 (&mut report.instances, &before.instances),
                 (&mut report.builds, &before.builds),
             ] {
-                if was.is_missing_or_partial() && !state.is_missing_or_partial() {
+                if weaker(state, was) {
                     *state = was.clone();
                 }
             }
@@ -482,7 +508,7 @@ impl Decided {
                 (false, &mut report.instances, &old.instances),
                 (true, &mut report.builds, &old.builds),
             ] {
-                if was.is_missing_or_partial() && !state.is_missing_or_partial() {
+                if weaker(state, was) {
                     *state = was.clone();
                     let key = half(report.protection, builds);
                     match before.at.get(&key) {
@@ -1067,6 +1093,44 @@ mod tests {
         let (caps, at) = decided.next("b", &missing, 4);
         assert!(decided.take_stricter("b", caps, at).unprotected());
         assert!(decided.effective("b", &pending).unprotected());
+    }
+
+    /// `fs_isolation` found `Partial` after it was recorded `Missing`
+    /// lifts the safeguards only once recorded: not while the backend
+    /// already declares it, and not when the write fails (B1).
+    #[test]
+    fn fs_isolation_from_missing_to_partial_lifts_nothing_until_recorded() {
+        use openseat_exec::{Established, Protection};
+        let with_fs = |state: Established| {
+            let mut caps = Capabilities::uniform("k", &Established::Tested);
+            let report = caps
+                .protections
+                .iter_mut()
+                .find(|r| r.protection == Protection::FsIsolation)
+                .unwrap();
+            report.instances = state.clone();
+            report.builds = state;
+            caps
+        };
+        let missing = with_fs(Established::missing("one tree"));
+        let partial = with_fs(Established::Partial {
+            limit: "the data directory only".into(),
+        });
+        assert!(missing.unprotected());
+        assert!(!partial.unprotected());
+        let decided = Decided::default();
+        let (caps, at) = decided.next("b", &missing, 1);
+        decided.take("b", caps, at);
+        // Declared, not recorded yet.
+        assert!(decided.effective("b", &partial).unprotected());
+        // The write fails.
+        let (caps, at) = decided.next("b", &partial, 2);
+        assert!(decided.take_stricter("b", caps, at).unprotected());
+        assert!(decided.effective("b", &partial).unprotected());
+        // Recorded: lifted.
+        let (caps, at) = decided.next("b", &partial, 3);
+        decided.take("b", caps, at);
+        assert!(!decided.effective("b", &partial).unprotected());
     }
 
     /// A record that cannot be read holds `distinct_identity` and

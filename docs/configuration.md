@@ -823,8 +823,19 @@ next start. Make them root's, writable by root alone. `openseat-hub
 check`, the start log and the warnings of `openseat admin status` warn
 when the Hub's user (the owner of `server.data_dir`, with its primary and
 supplementary groups) can change the file, or replace it, a symbolic
-link to it, or a directory on the way from the root. The container
-image's configuration is root's already.
+link on the way to it, or a directory on the way from the root. The
+same warning is given when a backend is found missing
+`distinct_identity`. The container image's configuration is root's
+already.
+
+What the warning reads is the owner, group and mode of each file and
+directory; POSIX ACLs are not read, so a write right given by an ACL is
+not seen. Run by root, `check` reads the Hub's user's groups from
+`/etc/passwd` and `/etc/group`: groups from NSS (LDAP, sssd), from the
+unit (`SupplementaryGroups=`) or of a `DynamicUser=` are not seen, and
+`check` says so when the user is not in those files. The start log uses
+the running Hub's own groups. A file or directory that cannot be read
+is named in the warning, not taken as not writable.
 
 A backend is *unprotected* when its probe or its declarations establish,
 for instances or for builds, `distinct_identity` missing or partial, or

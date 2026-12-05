@@ -1386,7 +1386,23 @@ async fn watch_per_user_access(app: Arc<App>) {
 /// Keeps the warning about a configuration file at `path` that the Hub's
 /// user can change, for the start log and `admin status`, and returns it.
 pub fn note_config_file(app: &App, path: &Path) -> Option<String> {
-    let warning = crate::check::writable_config_warning(&app.config, path)?;
+    // The backends found missing `distinct_identity`, as the safeguards
+    // read them.
+    let identity_missing: Vec<String> = app
+        .backends
+        .names()
+        .into_iter()
+        .filter(|name| {
+            app.protection_caps(name).is_some_and(|caps| {
+                caps.report(openseat_exec::Protection::DistinctIdentity)
+                    .is_some_and(|r| {
+                        r.instances.is_missing_or_partial() || r.builds.is_missing_or_partial()
+                    })
+            })
+        })
+        .map(str::to_owned)
+        .collect();
+    let warning = crate::check::writable_config_warning(&app.config, path, &identity_missing)?;
     let _ = app.config_file_warning.set(warning.clone());
     Some(warning)
 }

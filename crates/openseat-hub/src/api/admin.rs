@@ -59,6 +59,8 @@ pub async fn status_of(app: &App) -> AdminStatus {
     let caps = app.capabilities(&default).unwrap_or_else(|| {
         Capabilities::uniform(&default, &Established::missing("not configured"))
     });
+    // What the safeguards hold (B2).
+    let held = app.protection_caps(&default);
     let required = app.required_protections(&default);
     let protections: Vec<ProtectionStatus> = Protection::ALL
         .into_iter()
@@ -68,18 +70,31 @@ pub async fn status_of(app: &App) -> AdminStatus {
                 matches!(r.instances, Established::Pending { .. })
                     || matches!(r.builds, Established::Pending { .. })
             });
+            let held_missing = kept.and_then(|p| held.as_ref()?.report(p)).and_then(|r| {
+                [&r.instances, &r.builds]
+                    .into_iter()
+                    .find(|s| s.is_missing_or_partial())
+                    .map(crate::state::established_text)
+            });
             ProtectionStatus {
                 name,
-                present: has_protection(&caps, name),
+                present: has_protection(&caps, name) && held_missing.is_none(),
                 required: required.contains(&name),
                 pending,
                 decided_at: kept
-                    .and_then(|p| app.safeguards.decided_at(&default, p, false))
+                    .and_then(|p| {
+                        let at = |builds| app.safeguards.decided_at(&default, p, builds);
+                        at(false).max(at(true))
+                    })
                     .map(openseat_types::api::Timestamp::from_millis),
+                held_missing,
             }
         })
         .collect();
-    let ready = protections.iter().all(|p| p.present || !p.required);
+    // What a deployment reads: the declarations.
+    let ready = protections
+        .iter()
+        .all(|p| has_protection(&caps, p.name) || !p.required);
     // What the dispatcher runs now, and what it may use at most.
     let mut instances = 0u32;
     let mut memory = 0u64;

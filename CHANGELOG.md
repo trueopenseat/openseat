@@ -4753,3 +4753,35 @@ These changes follow C119.
 - The drain before the data is handed over asks only for the space's own
   unfinished runs, with growing pauses. The store has a new method for
   this, `list_unfinished_runs_of`, in SQLite and in Postgres.
+
+### Stage 4, piece 4.1-D: changed after its third review
+
+- B1: a probe that decides a protection less short of it than what was
+  recorded lifts nothing until it is recorded. Missing counts as
+  shorter than Partial, and Partial as shorter than present, for each
+  protection and for instances and builds alike. `fs_isolation` going
+  from `Missing` to `Partial`, which is what lifts the safeguards there,
+  is now held, both while it is not recorded yet and when the write
+  fails (`safeguards::shortfall`, `weaker`).
+- B2: `admin status` `backend.protections` has the new `held_missing`,
+  the reason when the safeguards hold a protection missing or partial.
+  It is read from what the safeguards read, so it shows a probe that was
+  not recorded and a record that cannot be read. `present` is then
+  false. `ready` still reads the declarations, as deployments do.
+  `decided_at` is the later of the instances and builds times. The CLI
+  shows `held <reason>`.
+- B3: the warning about a writable configuration file:
+  - It walks each link of a chain, and the directories that hold each
+    link.
+  - When a file or directory cannot be read, it names it and says that
+    whether the file can be changed is not known.
+  - When the Hub's user is not in `/etc/passwd`, it says that its
+    groups from NSS or its unit are not seen.
+  - It is also given when a backend is found missing
+    `distinct_identity`: `check` uses what its own probe found, and the
+    start uses what the safeguards read.
+  - `writable_config_warning` takes the names of those backends.
+  - The docs say that POSIX ACLs are not read.
+- B4: `check` adds a line when its own probe finds present what the Hub
+  recorded missing: the running Hub keeps it missing until it is
+  restarted.

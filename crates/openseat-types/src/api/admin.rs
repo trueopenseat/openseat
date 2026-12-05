@@ -34,9 +34,17 @@ pub struct ProtectionStatus {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pending: bool,
     /// When the state shown, or the last decided state behind a pending
-    /// one, was decided.
+    /// one, was decided: the later of its times for instances and for
+    /// builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_at: Option<super::Timestamp>,
+    /// Why the safeguards hold it missing or partial, for instances or
+    /// for builds, as they read it: also while the backend declares it
+    /// pending or present again and no probe that found so was recorded,
+    /// or when the last recorded check cannot be read. `present` is then
+    /// false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_missing: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +126,7 @@ mod tests {
                         required: true,
                         pending: false,
                         decided_at: None,
+                        held_missing: None,
                     },
                     ProtectionStatus {
                         name: Protection::NetworkPolicy,
@@ -125,6 +134,7 @@ mod tests {
                         required: false,
                         pending: true,
                         decided_at: None,
+                        held_missing: Some("one user".into()),
                     },
                 ],
                 ready: true,
@@ -161,7 +171,7 @@ mod tests {
                     "protections": [
                         {"name": "fs_isolation", "present": true, "required": true},
                         {"name": "network_policy", "present": false, "required": false,
-                         "pending": true}
+                         "pending": true, "held_missing": "one user"}
                     ],
                     "ready": true
                 },

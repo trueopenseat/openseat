@@ -1577,6 +1577,22 @@ fn a_recorded_check_that_cannot_be_read_holds_the_safeguards() {
             .find(|p| p["name"] == "fs_isolation")
             .unwrap();
         assert_eq!(fs["instances"]["state"], "missing", "{status}");
+        // `backend` shows it held, with the reason (B2).
+        let held = status["backend"]["protections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "fs_isolation")
+            .unwrap()
+            .clone();
+        assert_eq!(held["present"], false, "{status}");
+        assert!(
+            held["held_missing"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the last recorded check cannot be read"),
+            "{status}"
+        );
         assert!(
             fs["instances"]["reason"]
                 .as_str()
@@ -1639,6 +1655,24 @@ fn a_probe_that_cannot_be_recorded_lifts_nothing() {
         );
         assert!(f.app.safeguards_apply());
         refuses_a_secret(&f).await;
+        // `admin status` shows what the safeguards hold, not what the
+        // backend declares now (B2).
+        let status = f.api("GET", "/api/v1/admin/status", None).await.json();
+        let held = status["backend"]["protections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "distinct_identity")
+            .unwrap()
+            .clone();
+        assert_eq!(held["present"], false, "{status}");
+        assert!(
+            held["held_missing"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("all units run as one user"),
+            "{status}"
+        );
         // Recorded again: the next probe lifts it.
         for when in ["INSERT", "UPDATE"] {
             on_the_database(dir.path(), &format!("DROP TRIGGER no_{when}")).await;
@@ -1829,5 +1863,57 @@ fn a_configuration_file_the_hubs_user_can_change_is_in_admin_status() {
         std::fs::write(&path, "").unwrap();
         assert_eq!(startup::note_config_file(&f.app, &path), None);
         f.stop().await;
+    }); // A backend found missing `distinct_identity` gets it too (B3).
+    let third = temp();
+    let fake = missing_and_undecided();
+    phase(async {
+        let f = start(
+            third.path(),
+            &On::Fake(fake, "require = [\"resource_limits\"]\n"),
+            false,
+            "",
+        )
+        .await
+        .unwrap();
+        let path = third.path().join("hub.toml");
+        std::fs::write(&path, "").unwrap();
+        let warning = startup::note_config_file(&f.app, &path).expect("warned of");
+        assert!(
+            warning.contains("found missing `distinct_identity`"),
+            "{warning}"
+        );
+        f.stop().await;
     });
+}
+
+/// After the host is fixed, `check`'s own probe finds present what the
+/// Hub recorded missing; it says that the running Hub keeps it missing
+/// until it is restarted (B4).
+#[test]
+fn check_says_the_running_hub_keeps_what_its_probe_finds_fixed() {
+    let dir = temp();
+    let fake = missing_and_undecided();
+    let on = On::Fake(fake.clone(), "require = [\"resource_limits\"]\n");
+    let config = phase(async {
+        let f = start(dir.path(), &on, false, "").await.unwrap();
+        assert!(f.app.safeguards_apply());
+        let config = f.app.config.clone();
+        f.stop().await;
+        config
+    });
+    fake.set_protection(
+        Protection::DistinctIdentity,
+        Established::Tested,
+        Established::Tested,
+    );
+    let given: Vec<(String, Arc<dyn KindBackend>)> =
+        vec![("default".to_owned(), Arc::new(fake.clone()))];
+    let (report, _) = phase(openseat_hub::check::report_with_backends(&config, given));
+    assert!(
+        report.contains(
+            "finds present what the Hub recorded missing (distinct_identity): the running Hub \
+             keeps it missing until it is restarted"
+        ),
+        "{report}"
+    );
 }
