@@ -604,7 +604,7 @@ snapshot() {
   for p in /etc/openseat /var/lib/openseat /run/openseat /run/openseat-helper /run/openseat-pam /run/openseat-netns /run/userdb /var/lib /run; do
     [ -e "$p" ] || { echo "$p absent"; continue; }
     find "$p" -maxdepth "$([ "$p" = /var/lib ] || [ "$p" = /run ] && echo 0 || echo 6)" -printf '%p %u:%g %m %y\n'
-  done | grep -v -e '^/etc/openseat/podman-setup ' -e '^/etc/openseat/podman-containers.conf ' -e '^/etc/openseat/podman-mounts.conf ' | sort
+  done | grep -v -e '^/etc/openseat/podman-setup ' -e '^/etc/openseat/podman-setup.state ' -e '^/etc/openseat/podman-containers.conf ' -e '^/etc/openseat/podman-mounts.conf ' | sort
   getfacl -R -p -s /var/lib/openseat /run/openseat 2>/dev/null
 }
 
@@ -1272,19 +1272,23 @@ EOF
   listen_start
   T=60 show su -s /bin/sh "$RT" -c "cat /proc/self/cgroup; python3 $WORK/probe.py sec4=10.250.7.1:18180 lan=$lan:18180 imds=169.254.169.254:80 meta6=[fd00:ec2::254]:80"
   cg=$(out | grep '^0::' | head -n 1)
-  # E10: only the refusal the address rules give, EPERM, counts; a
-  # listener that is gone or a probe that did not run is no pass. F9: on
+  # E10: only what the address rules give counts: EPERM, or a connection
+  # that times out because the kernel drops its packets on the way out
+  # (what a real host showed for TCP, with the control just before
+  # reaching the same listener). A listener that is gone (a refused
+  # connection) or a probe that did not run is no pass. F9: on
   # a host with no route to the metadata address the kernel answers
   # ENETUNREACH before any rule is asked: its own result, not a FAIL.
-  if out | grep -q 'imds REFUSED PermissionError'; then
+  local denied='REFUSED (PermissionError|TimeoutError)'
+  if out | grep -Eq "imds $denied"; then
     imds_ok=yes
   elif ! ip route get 169.254.169.254 >/dev/null 2>&1 && out | grep -q 'imds REFUSED OSError: \[Errno 101\]'; then
     imds_ok=yes
     res N6-session-noroute INFO "no route to 169.254.169.254 on this host: the rules for it are not shown by a session"
   fi
-  if echo "$cg" | grep -q "user-$u.slice" && out | grep -q 'sec4 REFUSED PermissionError' &&
-    out | grep -q 'lan REFUSED PermissionError' && [ "$imds_ok" = yes ]; then
-    res N6-session PASS "a session of $RT ($cg) is refused (EPERM) every denied address: $(out | grep -E 'REACHED|REFUSED|SKIPPED' | awk '{print $1"="$2"="$3}' | tr '\n' ' ')"
+  if echo "$cg" | grep -q "user-$u.slice" && out | grep -Eq "sec4 $denied" &&
+    out | grep -Eq "lan $denied" && [ "$imds_ok" = yes ]; then
+    res N6-session PASS "a session of $RT ($cg) reaches no denied address (refused or dropped): $(out | grep -E 'REACHED|REFUSED|SKIPPED' | awk '{print $1"="$2"="$3}' | tr '\n' ' ')"
   elif echo "$cg" | grep -q "user-$u.slice"; then
     res N6-session FAIL "a session of $RT ($cg): $(one 400)"
   else
