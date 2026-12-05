@@ -514,6 +514,13 @@ The deployment was cancelled before it ended, for example because the space
 was deleted while it ran. Nothing was activated. Deploy again if you still
 want it.
 
+It is also refused when its environment was built for another platform and
+must be built again in its place, but instances or runs on this node still
+use it. Such an environment's record was changed while the Hub ran: a Hub
+that starts does not start spaces whose environment was built for another
+platform. The message names the spaces. Restart the Hub, or cancel their
+runs under way (`openseat runs cancel`), then deploy again.
+
 ## The plan phase
 
 ### `plan.unknown_type`

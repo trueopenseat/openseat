@@ -605,3 +605,137 @@ async fn the_key_follows_the_interpreter_and_the_allowed_hosts() {
     assert_ne!(key(&base), key(&fixture.backend(other_backend)));
     assert_eq!(key(&base), key(&fixture.backend(settings())));
 }
+
+/// Gives a finished environment a record that names another platform, as
+/// a host upgrade leaves it when the key stays the same.
+fn as_built_for_another_platform(env: &Path) {
+    let record = env.join(RECORD_FILE);
+    let open = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let (dir_mode, file_mode) = (
+        std::fs::metadata(env).unwrap().permissions().mode(),
+        std::fs::metadata(&record).unwrap().permissions().mode(),
+    );
+    open(env, dir_mode | 0o200);
+    open(&record, file_mode | 0o200);
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    value["platform"]["os_version"] = "0-before-the-upgrade".into();
+    std::fs::write(&record, serde_json::to_vec(&value).unwrap()).unwrap();
+    open(&record, file_mode);
+    open(env, dir_mode);
+}
+
+/// The environment's own interpreter imports its package.
+fn imports_idna(env: &Path) -> bool {
+    std::process::Command::new(env.join("bin/python"))
+        .args(["-c", "import idna; print(idna.__version__)"])
+        .env_clear()
+        .output()
+        .is_ok_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "3.10"
+        })
+}
+
+/// A build in place of an environment made for another platform that
+/// fails, or is cancelled, leaves the earlier environment as it was; also
+/// when a crash came in the middle of an earlier build in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_in_place_that_fails_or_is_cancelled_leaves_the_earlier_environment() {
+    let fixture = Fixture::new();
+    let backend = fixture.backend(settings());
+    let spec = backend
+        .env_builder()
+        .plan(&uv_plan(), &fixture.bundle, SpaceId::new())
+        .unwrap();
+    let env_dir = backend
+        .prepare(spec.clone(), LogSink::discard())
+        .await
+        .unwrap()
+        .path;
+    as_built_for_another_platform(&env_dir);
+    let aside = env_dir.with_file_name(format!(".replaced-{}", spec.key));
+    let as_before = |backend: &ProcessBackend| {
+        assert_eq!(
+            backend.env_builder().platform_changed(&spec.key),
+            Some(true)
+        );
+        assert!(imports_idna(&env_dir), "the earlier environment is usable");
+        assert!(!aside.exists(), "nothing is left beside it");
+    };
+    as_before(&backend);
+
+    // A build that fails.
+    let mut hasty = settings();
+    hasty.timeout = Duration::from_millis(1);
+    let failing = fixture.backend(hasty.clone());
+    let again = || {
+        backend
+            .env_builder()
+            .plan(&uv_plan(), &fixture.bundle, SpaceId::new())
+            .unwrap()
+    };
+    let err = failing
+        .prepare(again(), LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RestoreTimeout);
+    assert_eq!(
+        failing.env_builder().builds_run(),
+        1,
+        "it was built in place"
+    );
+    as_before(&failing);
+
+    // A build that is cancelled, as a backend that stops drops it.
+    let cancelled = fixture.backend(settings());
+    let cut = tokio::time::timeout(
+        Duration::from_millis(300),
+        cancelled.prepare(again(), LogSink::discard()),
+    )
+    .await;
+    assert!(cut.is_err(), "the build was still running");
+    as_before(&cancelled);
+
+    // A crash after the earlier environment was moved aside and before the
+    // new one was finished: the next call puts it back.
+    std::fs::rename(&env_dir, &aside).unwrap();
+    std::fs::create_dir_all(env_dir.join("lib")).unwrap();
+    std::fs::write(env_dir.join("lib/half-written"), "junk").unwrap();
+    assert_eq!(
+        backend.env_builder().platform_changed(&spec.key),
+        Some(true),
+        "a restarted Hub does not take the half-built one for a new one"
+    );
+    let failing = fixture.backend(hasty.clone());
+    let err = failing
+        .prepare(again(), LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RestoreTimeout);
+    as_before(&failing);
+    assert!(!env_dir.join("lib/half-written").exists());
+
+    // A crash after the new one was finished and before the earlier one
+    // was removed: the next call removes what is left beside it.
+    std::fs::create_dir_all(aside.join("lib")).unwrap();
+    std::fs::write(aside.join("lib/left"), "old").unwrap();
+    let failing = fixture.backend(hasty);
+    failing
+        .prepare(again(), LogSink::discard())
+        .await
+        .unwrap_err();
+    as_before(&failing);
+
+    // And a build that succeeds replaces it.
+    let rebuilt = backend.prepare(again(), LogSink::discard()).await.unwrap();
+    assert!(!rebuilt.reused);
+    assert_eq!(rebuilt.path, env_dir);
+    assert_eq!(
+        backend.env_builder().platform_changed(&spec.key),
+        Some(false)
+    );
+    assert!(imports_idna(&env_dir));
+    assert!(!aside.exists());
+}
