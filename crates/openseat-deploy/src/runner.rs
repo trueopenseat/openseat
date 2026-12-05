@@ -144,6 +144,20 @@ struct Context {
     settings: EffectiveSettings,
 }
 
+/// The backend a version's runs start on. A version recorded on none has
+/// its runs refused: nothing falls to another backend.
+fn backend_of(version: &Version) -> Result<&str> {
+    version.backend.as_deref().ok_or_else(|| {
+        openseat_exec::error::Error::Unassigned(format!("the version `{}`", version.id)).into()
+    })
+}
+
+/// The name a run's budget is looked up by. A version recorded on none
+/// counts against the host; its run is refused at its start.
+fn budget_of(version: &Version) -> &str {
+    version.backend.as_deref().unwrap_or_default()
+}
+
 /// How long after a run's time limit and the grace of its stop the Hub
 /// still waits for the backend to say how the run ended.
 const UNIT_END_MARGIN: Millis = 60_000;
@@ -802,7 +816,7 @@ impl<S: Store + 'static> Deployer<S> {
                     match inner.store.update_run(&marked, RunState::Running).await {
                         Ok(stored) => {
                             if let Some(instance_id) = stored.instance_id.clone() {
-                                let backend = inner.backend.clone();
+                                let backend = inner.backends.clone();
                                 let grace = inner.config.runs.stop_grace;
                                 let target = RunRef {
                                     run_id: id,
@@ -877,7 +891,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// [`Deployer::sweep_runs`].
     async fn remove_run(&self, target: &RunRef) {
         let inner = &self.inner;
-        if inner.backend.remove_run(target).await.is_ok() {
+        if inner.backends.remove_run(target).await.is_ok() {
             return;
         }
         let (deployer, target) = (self.clone(), target.clone());
@@ -887,7 +901,7 @@ impl<S: Store + 'static> Deployer<S> {
             for _ in 0..inner.config.runs.remove_retries {
                 inner.clock.sleep(wait).await;
                 if inner.jobs.released.load(Ordering::SeqCst)
-                    || inner.backend.remove_run(&target).await.is_ok()
+                    || inner.backends.remove_run(&target).await.is_ok()
                 {
                     return;
                 }
@@ -959,7 +973,7 @@ impl<S: Store + 'static> Deployer<S> {
                 run_id: id,
                 instance_id,
             };
-            let removed = match inner.backend.remove_run(&target).await {
+            let removed = match inner.backends.remove_left_run(&target).await {
                 Ok(()) => openseat_exec::runs::remove_scratch(&inner.layout, id)
                     .map_err(|e| e.to_string()),
                 Err(error) => Err(error.message),
@@ -1027,7 +1041,7 @@ impl<S: Store + 'static> Deployer<S> {
                         instance_id,
                     };
                     if inner
-                        .backend
+                        .backends
                         .stop_run(&target, Duration::ZERO)
                         .await
                         .is_err()
@@ -1039,7 +1053,7 @@ impl<S: Store + 'static> Deployer<S> {
                             .map(|context| context.settings.run_timeout.as_std());
                         self.stray(&run, &target, timeout, false).await;
                     }
-                    let _ = inner.backend.finish_run(&target, false).await;
+                    let _ = inner.backends.finish_run(&target, false).await;
                     self.remove_run(&target).await;
                 }
                 self.record_end(
@@ -1056,11 +1070,14 @@ impl<S: Store + 'static> Deployer<S> {
             }
             match run.state {
                 RunState::Running => {
-                    let memory = match self.context(&run).await {
-                        Ok(context) => context.settings.memory.as_bytes(),
-                        Err(_) => 0,
+                    let (backend, memory) = match self.context(&run).await {
+                        Ok(context) => (
+                            budget_of(&context.version).to_owned(),
+                            context.settings.memory.as_bytes(),
+                        ),
+                        Err(_) => (String::new(), 0),
                     };
-                    let reservation = inner.dispatcher.count_run(memory);
+                    let reservation = inner.dispatcher.count_run(&backend, memory);
                     self.watch(run.clone(), reservation, false);
                     report.watched.push(run.id);
                 }
@@ -1206,12 +1223,13 @@ impl<S: Store + 'static> Deployer<S> {
                     continue;
                 };
                 let run = waiting[at].clone();
-                // A run counts as one instance against the host budget.
-                let Some(reservation) = inner
-                    .dispatcher
-                    .reserve_run(context.settings.memory.as_bytes())
-                else {
-                    return;
+                // A run counts as one instance against the budget of its
+                // backend. A full one holds up only its own runs.
+                let Some(reservation) = inner.dispatcher.reserve_run(
+                    budget_of(&context.version),
+                    context.settings.memory.as_bytes(),
+                ) else {
+                    continue;
                 };
                 waiting.remove(at);
                 let mut next = run.clone();
@@ -1303,14 +1321,14 @@ impl<S: Store + 'static> Deployer<S> {
             Ok(context) => context,
             Err(error) => {
                 if inner
-                    .backend
+                    .backends
                     .stop_run(&target, Duration::ZERO)
                     .await
                     .is_err()
                 {
                     self.stray(&run, &target, None, false).await;
                 }
-                let _ = inner.backend.finish_run(&target, false).await;
+                let _ = inner.backends.finish_run(&target, false).await;
                 self.remove_run(&target).await;
                 let _ = self
                     .record_end(run.id, Ending::failed(ErrorCode::RunLost, error.message))
@@ -1332,12 +1350,16 @@ impl<S: Store + 'static> Deployer<S> {
             match self.launch(&run, &target, &context).await {
                 // Nothing was asked of the backend.
                 Err(error) => Err((error, true)),
-                Ok(spec) => match inner.backend.start_run(spec).await {
-                    Ok(_) => Ok(()),
-                    Err(error) => {
-                        let made_nothing = start_made_nothing(&error);
-                        Err((error, made_nothing))
-                    }
+                // On the backend of the run's version, and nowhere else.
+                Ok(spec) => match backend_of(&context.version) {
+                    Err(error) => Err((error, true)),
+                    Ok(name) => match inner.backends.start_run_on(name, spec).await {
+                        Ok(_) => Ok(()),
+                        Err(error) => {
+                            let made_nothing = start_made_nothing(&error);
+                            Err((error, made_nothing))
+                        }
+                    },
                 },
             }
         } else {
@@ -1352,9 +1374,22 @@ impl<S: Store + 'static> Deployer<S> {
             // of its space until its time limit has surely ended it, also
             // when a stop finds nothing, and the run is not tried again
             // beside it.
-            let unknown = !made_nothing;
+            // A refusal of the set of backends (a backend stopped, not
+            // configured, or none recorded) came before any backend was
+            // asked: nothing was made, and nothing is asked of a backend
+            // that is not open.
+            let refused = matches!(
+                openseat_exec::error::Error::of(&error),
+                Some(
+                    openseat_exec::error::Error::Stopped(_)
+                        | openseat_exec::error::Error::Missing(_)
+                        | openseat_exec::error::Error::Unassigned(_)
+                        | openseat_exec::error::Error::Mismatch { .. }
+                )
+            );
+            let unknown = !made_nothing && !refused;
             if unknown {
-                let _ = inner.backend.stop_run(&target, Duration::ZERO).await;
+                let _ = inner.backends.stop_run(&target, Duration::ZERO).await;
                 self.stray(
                     &run,
                     &target,
@@ -1363,7 +1398,9 @@ impl<S: Store + 'static> Deployer<S> {
                 )
                 .await;
             }
-            self.remove_run(&target).await;
+            if !refused {
+                self.remove_run(&target).await;
+            }
             // What the Hub or the host got wrong is not the bundle's
             // failure.
             let reason = match error.code {
@@ -1404,7 +1441,7 @@ impl<S: Store + 'static> Deployer<S> {
             .saturating_add(millis(inner.config.runs.stop_grace))
             .saturating_add(UNIT_END_MARGIN);
         let status = loop {
-            match inner.backend.run_status(&target).await {
+            match inner.backends.run_status(&target).await {
                 Ok(RunStatus::Running) => {
                     refusals = 0;
                     unread = 0;
@@ -1457,7 +1494,7 @@ impl<S: Store + 'static> Deployer<S> {
             // first look after the start and at each look after.
             if self.is_cancelled(run.id).await {
                 let _ = inner
-                    .backend
+                    .backends
                     .stop_run(&target, inner.config.runs.stop_grace)
                     .await;
             }
@@ -1465,7 +1502,7 @@ impl<S: Store + 'static> Deployer<S> {
                 log_over = true;
                 // Again at each look until the run is no longer going.
                 let _ = inner
-                    .backend
+                    .backends
                     .stop_run(&target, inner.config.runs.stop_grace)
                     .await;
             }
@@ -1486,7 +1523,7 @@ impl<S: Store + 'static> Deployer<S> {
             }
         );
         let keep = succeeded && !cancelled && !log_over && context.job.outputs.is_some();
-        let finished = inner.backend.finish_run(&target, keep).await;
+        let finished = inner.backends.finish_run(&target, keep).await;
         let (ending, output) = if cancelled {
             (
                 Ending {
@@ -1543,7 +1580,7 @@ impl<S: Store + 'static> Deployer<S> {
     async fn give_up(&self, run: &Run, target: &RunRef, context: &Context, why: String) {
         let inner = &self.inner;
         let stopped = inner
-            .backend
+            .backends
             .stop_run(target, inner.config.runs.stop_grace)
             .await;
         if stopped.is_err() {
@@ -1555,7 +1592,7 @@ impl<S: Store + 'static> Deployer<S> {
             )
             .await;
         }
-        let _ = inner.backend.finish_run(target, false).await;
+        let _ = inner.backends.finish_run(target, false).await;
         self.remove_run(target).await;
         let after = match stopped {
             Ok(()) => "it was stopped",
@@ -1636,7 +1673,7 @@ impl<S: Store + 'static> Deployer<S> {
                     return;
                 }
                 let stopped = inner
-                    .backend
+                    .backends
                     .stop_run(&target, inner.config.runs.stop_grace)
                     .await;
                 if stopped.is_ok() && !until_bound {
@@ -1651,11 +1688,8 @@ impl<S: Store + 'static> Deployer<S> {
     /// Prepares a run's start and returns what to ask the backend for.
     async fn launch(&self, run: &Run, target: &RunRef, context: &Context) -> Result<RunSpec> {
         let inner = &self.inner;
-        inner
-            .backend
-            .capabilities()
-            .require(&inner.config.required_protections)?;
-        inner.backend.prepare_space(context.space.id).await?;
+        inner.backends.require_for(context.space.id).await?;
+        inner.backends.prepare_space(context.space.id).await?;
         let env_key = match context.version.environment_id {
             Some(id) => Some(
                 inner

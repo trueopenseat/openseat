@@ -8,10 +8,11 @@ mod common;
 
 use common::{PYTHON, archive, build_settings, config, python_version};
 use openseat_content::Registry;
-use openseat_deploy::{Counters, Deployer, Parts};
+use openseat_deploy::{Counters, Deployer, Parts, StoreRecords};
 use openseat_dispatch::{DispatchOptions, Dispatcher, InstanceState, SystemClock};
 use openseat_exec::conformance::http_get;
 use openseat_exec::process::ProcessBackend;
+use openseat_exec::set::{Backends, Named};
 use openseat_exec::{Backend, InstanceRef};
 use openseat_secrets::Keys;
 use openseat_store::model::{DeploymentState, ServerRole, User};
@@ -265,8 +266,20 @@ async fn a_fastapi_bundle_is_deployed_served_and_replaced_by_real_processes() {
     let backend = ProcessBackend::new(layout.clone(), build_settings());
     let events = EventWriter::start((*store).clone());
     let clock = Arc::new(SystemClock::new());
+    let backends = Arc::new(
+        Backends::new(
+            vec![Named {
+                name: common::DEFAULT.to_owned(),
+                required: Vec::new(),
+                backend: Arc::new(backend.clone()),
+            }],
+            common::DEFAULT,
+            Arc::new(StoreRecords::new(store.clone())),
+        )
+        .unwrap(),
+    );
     let dispatcher = Dispatcher::new(
-        Arc::new(backend.clone()),
+        backends.clone(),
         clock.clone(),
         Arc::new(events.clone()),
         Arc::new(keys.signer()),
@@ -279,8 +292,7 @@ async fn a_fastapi_bundle_is_deployed_served_and_replaced_by_real_processes() {
     assert!(std::path::Path::new(PYTHON).exists());
     let deployer = Deployer::new(Parts {
         store: store.clone(),
-        backend: Arc::new(backend.clone()),
-        environments: Arc::new(backend.clone()),
+        backends,
         dispatcher: dispatcher.clone(),
         registry: Arc::new(Registry::builtin().unwrap()),
         sealer: keys.sealer(),

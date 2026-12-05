@@ -174,8 +174,11 @@ impl Planned {
     }
 }
 
-/// The environment of the new version. A job may have none.
+/// The environment of the new version, and the backend it is on. A job
+/// may have no environment.
 struct Restored {
+    /// The space's backend, recorded before anything was prepared there.
+    backend: String,
     environment_id: Option<EnvironmentId>,
     spec: Option<EnvironmentSpec>,
 }
@@ -1380,14 +1383,25 @@ impl<S: Store + 'static> Deployer<S> {
         log: &DeployLog,
     ) -> Result<Restored> {
         let inner = &self.inner;
+        // The space's backend is recorded before anything is prepared for
+        // it there (C54): its data directory or a private environment. A
+        // space with none recorded is on the default backend until a later
+        // piece chooses by the project file.
+        let chosen = space
+            .backend
+            .clone()
+            .unwrap_or_else(|| inner.backends.default_name().to_owned());
+        let named = inner.backends.choose_for(space.id, &chosen).await?;
+        let backend = named.name.clone();
         let Some(env_plan) = planned.plan.environment().cloned() else {
             log.hub("this content needs no environment; nothing is restored");
             return Ok(Restored {
+                backend,
                 environment_id: None,
                 spec: None,
             });
         };
-        let environments = inner.environments.clone();
+        let environments = Arc::clone(&named.backend);
         let dir = bundle_dir.to_path_buf();
         let space_id = space.id;
         // Reading the lockfile and asking the tool for its version block.
@@ -1450,7 +1464,7 @@ impl<S: Store + 'static> Deployer<S> {
                     state: EnvironmentState::Building,
                     size: None,
                     last_used_at: now,
-                    backend: None,
+                    backend: Some(backend.clone()),
                 };
                 match inner.store.insert_environment(&row).await {
                     Ok(()) => row,
@@ -1476,7 +1490,7 @@ impl<S: Store + 'static> Deployer<S> {
             LogSink::new(move |line| log.line(LogStream::Stdout, line))
         };
         let began = inner.clock.now();
-        let built = inner.backend.prepare(spec.clone(), sink).await;
+        let built = inner.backends.prepare(spec.clone(), sink).await;
         let took = Duration::from_millis(inner.clock.now().saturating_sub(began));
         let environment = match built {
             Ok(environment) => environment,
@@ -1525,6 +1539,7 @@ impl<S: Store + 'static> Deployer<S> {
         )
         .await?;
         Ok(Restored {
+            backend,
             environment_id: Some(row.id),
             spec: Some(spec),
         })
@@ -1540,13 +1555,10 @@ impl<S: Store + 'static> Deployer<S> {
         restored: &Restored,
     ) -> Result<Started> {
         let inner = &self.inner;
-        inner
-            .backend
-            .capabilities()
-            .require(&inner.config.required_protections)?;
+        inner.backends.require_for(run.row.space_id).await?;
         // Read again: a change may have ended while this deployment built.
         let space = planned.typed(self.space(run.row.space_id).await?);
-        inner.backend.prepare_space(space.id).await?;
+        inner.backends.prepare_space(space.id).await?;
         // Kept settings are read here, under the space's gate, so that
         // a change that ended meanwhile is kept and not undone.
         let settings = if planned.kept {
@@ -1593,7 +1605,7 @@ impl<S: Store + 'static> Deployer<S> {
                 planned.project.settings()
             },
             params: planned.params.clone(),
-            backend: None,
+            backend: Some(restored.backend.clone()),
         };
         if let VersionPlan::Job(job) = &planned.plan {
             // A job starts no instance. A document is rendered now, so
@@ -1783,7 +1795,7 @@ impl<S: Store + 'static> Deployer<S> {
                 interpreter_path: restored.interpreter_path(),
                 settings: started.settings.clone(),
                 params: planned.params.clone(),
-                backend: None,
+                backend: Some(restored.backend.clone()),
             })
             .await?;
         if version.number != started.number {
@@ -1964,9 +1976,21 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Removes what the resolution of a foreign deployment left, if it
     /// left anything. Idempotent.
-    async fn discard_resolution_of(&self, id: DeploymentId) {
+    /// It is asked of the space's backend: a space with none recorded had
+    /// no resolution anywhere.
+    async fn discard_resolution_of(&self, id: DeploymentId, space: SpaceId) {
         let resolution = crate::foreign::resolution_id(id);
-        if let Err(e) = self.inner.environments.discard_resolution(resolution).await {
+        let discarded = self
+            .inner
+            .backends
+            .discard_resolution(space, resolution)
+            .await;
+        if let Err(e) = discarded
+            && !matches!(
+                openseat_exec::error::Error::of(&e),
+                Some(openseat_exec::error::Error::Unassigned(_))
+            )
+        {
             tracing::warn!(
                 deployment = %id,
                 "what an interrupted resolution left was not removed: {e}"
@@ -1976,7 +2000,7 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Deployments of foreign bundles that are over, not running here,
     /// and whose resolution's scratch directory is still there.
-    async fn leftover_resolutions(&self) -> Vec<DeploymentId> {
+    async fn leftover_resolutions(&self) -> Vec<(DeploymentId, SpaceId)> {
         let inner = &self.inner;
         let builds = inner.layout.data_dir().join("builds");
         let names = tokio::task::spawn_blocking(move || {
@@ -1996,7 +2020,7 @@ impl<S: Store + 'static> Deployer<S> {
                 && row.foreign_bundle_id.is_some()
                 && row.state.is_terminal()
             {
-                found.push(id);
+                found.push((id, row.space_id));
             }
         }
         found
@@ -2016,13 +2040,14 @@ impl<S: Store + 'static> Deployer<S> {
                 continue;
             }
             let id = row.id;
+            let space = row.space_id;
             // A conversion that was cut off may have left a resolution:
             // its unit, its scratch and its output directories.
             let foreign = row.foreign_bundle_id.is_some();
             if self.mark_interrupted(row).await? {
                 report.deployments.push(id);
                 if foreign {
-                    self.discard_resolution_of(id).await;
+                    self.discard_resolution_of(id, space).await;
                 }
             }
         }
@@ -2030,8 +2055,8 @@ impl<S: Store + 'static> Deployer<S> {
         // resolution ran removes what it left in a task of its own, which
         // a stop of the Hub may have cut off. Its scratch directory, named
         // by the deployment, is still there then.
-        for id in self.leftover_resolutions().await {
-            self.discard_resolution_of(id).await;
+        for (id, space) in self.leftover_resolutions().await {
+            self.discard_resolution_of(id, space).await;
         }
         for change in inner.store.list_unfinished_changes().await? {
             if locked(&inner.changes).contains_key(&change.id) {
@@ -2059,18 +2084,25 @@ impl<S: Store + 'static> Deployer<S> {
             .list_environments_in_state(EnvironmentState::Building)
             .await?
         {
-            // A finished environment has its record; one without was cut
-            // off and is discarded.
-            if inner
-                .environments
-                .platform_changed(&environment.key)
-                .is_some()
-            {
-                self.set_environment_state(environment.id, EnvironmentState::Ready, None)
-                    .await?;
-                continue;
+            // A finished environment has its record on its backend; one
+            // without was cut off and is discarded there. One whose backend
+            // is not configured is left as it is, for when it is back.
+            match inner.backends.platform_changed(&environment.key).await {
+                Ok(Some(_)) => {
+                    self.set_environment_state(environment.id, EnvironmentState::Ready, None)
+                        .await?;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        environment = %environment.key,
+                        "an interrupted build was left as it is: {e}"
+                    );
+                    continue;
+                }
             }
-            let _ = inner.environments.remove(&environment.key);
+            let _ = inner.backends.remove_environment(&environment.key).await;
             self.set_environment_state(environment.id, EnvironmentState::Failed, None)
                 .await?;
             report.environments += 1;
@@ -2162,7 +2194,7 @@ impl<S: Store + 'static> Deployer<S> {
         let Some(environment) = inner.store.environment(environment_id).await? else {
             return Ok(false);
         };
-        Ok(inner.environments.platform_changed(&environment.key) == Some(true))
+        Ok(inner.backends.platform_changed(&environment.key).await? == Some(true))
     }
 }
 
