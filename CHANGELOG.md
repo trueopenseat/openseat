@@ -3926,3 +3926,55 @@ container is started yet, and a `podman` entry is still refused.
   piece 4.3-D; until then the scripts use the defaults), the client's
   use of these constants in place of its own (4.3-F), and every check
   the Hub makes of the set-up (4.3-F).
+
+### Stage 4, piece 4.3-B: changed after its second review
+
+The second review of the shim found one medium finding (S1) and lows (S3
+to S8). `docs/platforms.md` ("The shim") says what holds where.
+
+- S1 (C115(1), no record is better than a planted one): the shim
+  reserves its exit record before the command starts, as a new file of a
+  random name (`O_CREAT | O_EXCL | O_NOFOLLOW`) with 256 bytes written
+  and held open. After the sweep it removes whatever lies at `exit`,
+  checks that its own name still leads to the file it holds (same device
+  and inode, one link), writes through the descriptor, cuts the file to
+  the record's length and renames it, then checks `exit` is that file.
+  If any step fails, or the record could not be reserved, there is no
+  record and whatever lies at `exit` is removed. New in `exit`:
+  `reserve`, `Reservation::{commit, discard}`, `clear`, `RESERVED_SIZE`;
+  `ExitRecord::write` is now `reserve` then `commit`.
+- S3: `probe open`, `write` and `ids` follow no link in any part of a
+  path: `openat2` with `RESOLVE_NO_SYMLINKS`, or one part at a time with
+  `O_NOFOLLOW` on a kernel without it. A link gives `ELOOP` and
+  `"refused":"link"` (`"dir_refused":"link"` for `ids`).
+- S4: `selftest` reads `os-release` only as a regular file (opened with
+  `O_NONBLOCK | O_NOFOLLOW`, checked with `fstat`), within 10 s.
+- S5: the documentation said the relay in a `systemd` unit used the
+  shim's sweep; the unit runs `openseat-helper relay`, and is guarded by
+  its control group and its system call filter. Outside pid 1 (the
+  tests) the sweep signals each process through a `pidfd`, and only
+  while its start time is the one it listed.
+- S6: `pack` refuses a tree whose sparse files hold more than 64 MiB of
+  holes together (`archive::MAX_HOLES`), found with `SEEK_DATA` and
+  `SEEK_HOLE`, so that a sparse file is not written out as zeros.
+- S7: `unpack` refuses an archive that comes back to a directory it has
+  left; a link with a second hard link is refused by the walk and by
+  `chown_link_at`.
+- S8: no change: `ptrace` stays allowed in the seccomp filter, so that a
+  debugger inside a workload works; the shim is not dumpable
+  (documented).
+- Changed test statement: `probe_write_says_what_the_kernel_answered`
+  expected `ENOTDIR` for `write` on a link to a directory; it is now
+  `ELOOP` with `"refused":"link"`.
+- New tests: `a_planted_record_does_not_stand_when_the_command_fills_the_file_system`,
+  `a_planted_record_is_removed_when_no_record_can_be_reserved` and
+  `selftest_does_not_wait_on_a_pipe_at_os_release` (as root, on a small
+  `tmpfs` or in a mount namespace; with `OPENSEAT_TEST_AS_ROOT` set they
+  fail rather than skip without root),
+  `the_command_cannot_make_the_reserved_record_its_own` (also as pid 1)
+  in `tests/exec.rs`; `a_sparse_file_is_not_written_out_as_zeros`,
+  `an_archive_that_comes_back_to_a_directory_it_left_is_refused` and
+  `a_link_with_a_second_name_is_refused` in `tests/hostile.rs`; unit
+  tests `no_link_is_followed_in_any_component_either_way` (both ways of
+  resolving), `only_the_process_that_was_listed_is_signalled` and
+  `the_longest_record_fits_its_reservation`.
