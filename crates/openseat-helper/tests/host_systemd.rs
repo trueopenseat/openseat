@@ -160,6 +160,9 @@ impl World {
             }
             None => PathBuf::from("/usr/lib/openseat/uv"),
         };
+        // The configuration refuses a range of one id; a test that wants
+        // one narrows the policy made from it.
+        let config_last = last_id.max(first_id + 1);
         let config_text = format!(
             "[server]\nhub_host = \"hub.example.com\"\ndata_dir = \"{}\"\nkeys_dir = \"{}\"\n\
              [content]\nmode = \"subdomain\"\ndomain = \"example-apps.com\"\n\
@@ -171,7 +174,7 @@ impl World {
              [tools]\nuv = \"{}\"\n",
             data.display(),
             dir.path().join("keys").display(),
-            last_id,
+            config_last,
             python.display(),
             uv_path.display(),
         );
@@ -180,7 +183,7 @@ impl World {
             "root:x:0:0::/root:/bin/sh\nopenseat:x:60001:60001::/:/usr/sbin/nologin\n",
             "root:x:0:\nopenseat:x:60001:\n",
         );
-        let policy = Policy::from_config(
+        let mut policy = Policy::from_config(
             &config,
             &run,
             &accounts,
@@ -194,6 +197,7 @@ impl World {
             },
         )
         .unwrap();
+        policy.uid_range = (first_id, last_id);
         let (log, records) = Log::memory();
         let bus = Bus::connect().expect("the system bus of a host with systemd");
         Self {
