@@ -417,7 +417,13 @@ async fn a_run_gets_the_values_given_and_the_defaults_of_the_rest() {
             "day": "2026-12-24", "note": "$(touch x)",
         })
     );
-    assert_eq!(hub.store.run(run.id).await.unwrap().unwrap(), run);
+    // The run may have started already: what was stored of the request
+    // is compared, not its state.
+    let stored = hub.store.run(run.id).await.unwrap().unwrap();
+    assert_eq!(
+        (stored.params, stored.params_given, stored.trigger),
+        (run.params.clone(), run.params_given, run.trigger)
+    );
     assert_eq!(ended_run(&hub, run.id).await, RunState::Succeeded);
     let spec = hub.fake.run_specs().pop().unwrap();
     assert_eq!(spec.env["OPENSEAT_PARAM_day"], "2026-12-24");
