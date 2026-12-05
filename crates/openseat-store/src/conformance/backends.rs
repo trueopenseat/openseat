@@ -899,3 +899,33 @@ pub async fn a_move_activates_and_changes_the_backend_at_once<S: Store>(store: &
         Some("b")
     );
 }
+
+/// The rebuild made next after another: by creation time, then by id.
+pub async fn the_next_rebuild_by_creation_time_and_id<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let ended = |created_at| {
+        let mut row = rebuild(&ada);
+        row.state = RebuildState::Finished;
+        row.created_at = created_at;
+        row.updated_at = created_at;
+        row
+    };
+    let (mut first, mut same_time, later) = (ended(T0), ended(T0), ended(T0 + 5));
+    if same_time.id < first.id {
+        std::mem::swap(&mut first.id, &mut same_time.id);
+    }
+    // Stored out of order.
+    for row in [&later, &same_time, &first] {
+        assert!(store.insert_rebuild(row, &[]).await.unwrap());
+    }
+    assert_eq!(
+        store.next_rebuild(&first).await.unwrap(),
+        Some(same_time.clone())
+    );
+    assert_eq!(
+        store.next_rebuild(&same_time).await.unwrap(),
+        Some(later.clone())
+    );
+    assert_eq!(store.next_rebuild(&later).await.unwrap(), None);
+}

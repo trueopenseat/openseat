@@ -993,4 +993,8 @@ impl RebuildRepo for PgStore {
     async fn unsettled_rebuilds(&self) -> StoreResult<Vec<(RebuildRow, Vec<RebuildSpaceRow>)>> {
         Err(not_in_this_build())
     }
+
+    async fn next_rebuild(&self, _rebuild: &RebuildRow) -> StoreResult<Option<RebuildRow>> {
+        Err(not_in_this_build())
+    }
 }

@@ -158,6 +158,10 @@ where
         &open().await,
     ))
     .await;
+    Box::pin(backends::the_next_rebuild_by_creation_time_and_id(
+        &open().await,
+    ))
+    .await;
     Box::pin(crud::user_numbers_token_forms_and_sign_in_times(
         &open().await,
     ))

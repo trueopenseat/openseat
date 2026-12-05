@@ -682,22 +682,47 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// The deployment of `space` that `rebuild` made, found in the store:
-    /// the newest with the trigger `rebuild` created since the rebuild
-    /// began. One rebuild deploys at a time and a space once, and a space
-    /// is marked before its deployment is created, so no other fits.
+    /// the first with the trigger `rebuild` created since the rebuild
+    /// began and before the next rebuild was made. One rebuild deploys
+    /// at a time and a space once, and a space is marked before its
+    /// deployment is created, so no other fits; a later rebuild's
+    /// deployment of the space comes after it.
     async fn rebuild_deployment_of(
         &self,
         rebuild: &RebuildRow,
         space: SpaceId,
     ) -> Result<Option<DeploymentId>> {
-        let deployments = self.inner.store.list_deployments(space, None, 50).await?;
-        Ok(deployments
-            .into_iter()
-            .filter(|d| {
-                d.trigger == DeploymentTrigger::Rebuild && d.created_at >= rebuild.created_at
-            })
-            .max_by_key(|d| (d.created_at, d.id))
-            .map(|d| d.id))
+        let store = &self.inner.store;
+        // Made while this rebuild ran: not before it, and not after the
+        // next one was made. One rebuild runs at a time, so the first such
+        // deployment is this rebuild's; a later one is the next one's.
+        let until = store
+            .next_rebuild(rebuild)
+            .await?
+            .map(|next| next.created_at);
+        let mut first = None::<(_, DeploymentId)>;
+        let mut before = None;
+        loop {
+            let page = store.list_deployments(space, before, 50).await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            before = Some(last.id);
+            let older = last.created_at < rebuild.created_at;
+            for d in &page {
+                if d.trigger == DeploymentTrigger::Rebuild
+                    && d.created_at >= rebuild.created_at
+                    && until.is_none_or(|until| d.created_at < until)
+                    && first.is_none_or(|first| (d.created_at, d.id) < first)
+                {
+                    first = Some((d.created_at, d.id));
+                }
+            }
+            if older || page.len() < 50 {
+                break;
+            }
+        }
+        Ok(first.map(|(_, id)| id))
     }
 
     async fn run_rebuild(&self, id: RebuildId) -> Result<()> {

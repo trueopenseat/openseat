@@ -1456,3 +1456,82 @@ async fn an_environment_still_in_use_is_not_built_again_in_its_place() {
     );
     assert_eq!(next.backend.prepares_begun(), builds + 1);
 }
+
+/// A space whose deployment could not be stored with its rebuild is
+/// given that rebuild's deployment, found by its time: not the one a
+/// later rebuild made of the same space, and none when the rebuild made
+/// none before the next one was made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_found_by_its_time_is_the_one_of_its_own_rebuild() {
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    let a = deployed(&hub, "a").await;
+    let before = hub.now();
+    hub.clock.advance(Duration::from_secs(1));
+    let first = hub
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    let first = ended(&hub, first.id).await;
+    let own = first.spaces[0].deployment_id.unwrap();
+    hub.clock.advance(Duration::from_secs(1));
+    let second = hub
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    let second = ended(&hub, second.id).await;
+    let later = second.spaces[0].deployment_id.unwrap();
+    assert_ne!(own, later);
+
+    // The first rebuild's space as both writes failing leave it, and a
+    // rebuild made before both that never made its deployment.
+    hub.on_the_database(&format!(
+        "UPDATE rebuild_spaces SET state = 'deploying', deployment_id = NULL
+         WHERE rebuild_id = '{}'",
+        first.id
+    ))
+    .await;
+    let none = RebuildRow {
+        id: RebuildId::new(),
+        created_at: before,
+        updated_at: before,
+        revision: 1,
+        requested_by: Some(admin),
+        state: RebuildState::Finished,
+        to_backend: None,
+        allow_weaker: false,
+        include_owner_integrations: false,
+    };
+    let row = RebuildSpaceRow {
+        rebuild_id: none.id,
+        space_id: a.id,
+        space_name: a.name.clone(),
+        position: 0,
+        state: RebuildSpaceState::Deploying,
+        phase: None,
+        deployment_id: None,
+        reason: None,
+    };
+    assert!(hub.store.insert_rebuild(&none, &[row]).await.unwrap());
+
+    hub.deployer.resume_rebuild().await.unwrap();
+    let settled = |id: RebuildId| {
+        let hub = &hub;
+        async move {
+            let rebuild = hub.deployer.rebuild(id).await.unwrap().unwrap();
+            (rebuild.spaces[0].state != RebuildSpaceState::Deploying).then_some(rebuild)
+        }
+    };
+    hub.until("both to be settled", || async {
+        settled(first.id).await.is_some() && settled(none.id).await.is_some()
+    })
+    .await;
+    let first = settled(first.id).await.unwrap();
+    assert_eq!(first.spaces[0].deployment_id, Some(own), "{first:?}");
+    assert_eq!(first.spaces[0].state, RebuildSpaceState::Succeeded);
+    let none = settled(none.id).await.unwrap();
+    assert_eq!(none.spaces[0].deployment_id, None, "{none:?}");
+    assert_eq!(none.spaces[0].state, RebuildSpaceState::Failed);
+}
