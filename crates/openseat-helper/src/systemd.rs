@@ -45,6 +45,10 @@ pub struct UnitRecord {
     pub info: UnitInfo,
     /// The numeric user the unit runs as, when it has one.
     pub uid: Option<u32>,
+    /// The unit is stopping or stopped without a failure, and no job is
+    /// queued for it: it is on its way out of systemd's list (a stopped
+    /// unit stays loaded for a moment while something refers to it).
+    pub settling: bool,
 }
 
 pub const SIGTERM: i32 = 15;
@@ -280,6 +284,12 @@ pub fn unit_state(active: &str, sub: &str, job_queued: bool) -> UnitState {
     }
 }
 
+/// Whether a unit in `active` state is on its way out of systemd's list:
+/// stopping or stopped without a failure, with no job queued.
+pub fn settling(active: &str, job_queued: bool) -> bool {
+    matches!(active, "inactive" | "deactivating") && !job_queued
+}
+
 /// What the helper reports about a service, from its properties.
 /// `main_code` is systemd's `ExecMainCode`: 1 when the program exited, 2
 /// or 3 when a signal ended it. `job_queued`: see `unit_state`.
@@ -399,10 +409,12 @@ impl Bus {
     fn record(&self, unit: &str, path: &OwnedObjectPath) -> Result<UnitRecord> {
         let general = self.properties(path, "org.freedesktop.systemd1.Unit")?;
         let service = self.properties(path, "org.freedesktop.systemd1.Service")?;
+        let active = general.text("ActiveState");
         Ok(UnitRecord {
+            settling: settling(&active, general.job_queued()),
             info: unit_info(
                 unit,
-                &general.text("ActiveState"),
+                &active,
                 &general.text("SubState"),
                 general.job_queued(),
                 &service.text("Result"),
@@ -774,15 +786,30 @@ pub mod fake {
 
         /// Puts a unit there, as if something had started it.
         pub fn insert(&self, info: UnitInfo, uid: Option<u32>) {
-            self.state()
-                .units
-                .insert(info.unit.clone(), UnitRecord { info, uid });
+            self.state().units.insert(
+                info.unit.clone(),
+                UnitRecord {
+                    info,
+                    uid,
+                    settling: false,
+                },
+            );
+        }
+
+        /// The unit is stopped and not failed, but still loaded, as a
+        /// unit something refers to is for a moment after its stop.
+        pub fn set_settling(&self, unit: &str) {
+            if let Some(record) = self.state().units.get_mut(unit) {
+                record.info.state = UnitState::Exited;
+                record.settling = true;
+            }
         }
 
         pub fn set_state(&self, unit: &str, state: UnitState, exit_code: Option<i32>) {
             if let Some(record) = self.state().units.get_mut(unit) {
                 record.info.state = state;
                 record.info.exit_code = exit_code;
+                record.settling = false;
             }
         }
 
@@ -912,6 +939,7 @@ pub mod fake {
                         oom_killed: false,
                     },
                     uid,
+                    settling: false,
                 },
             );
             Ok(())

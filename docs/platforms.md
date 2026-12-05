@@ -197,6 +197,25 @@ Not tried: aarch64, Podman, Kubernetes, a host directory as the volume.
     and the file of the `rockylinux:9` image lists it. The
     helper now warns at its start when the file does not list it, instead
     of leaving it to the first unit to fail with status 217.
+    The helper writes the account when it chooses an id, and again for
+    every id its data holds when it starts (the records are in `/run`).
+    It does not choose an id that the name service resolves to an
+    account it did not make, that systemd gave to a dynamic user
+    (`/run/systemd/dynamic-uid/`), or that a live process holds; it asks
+    the name service through `getent`. It needs to see the processes of
+    every user: with `/proc` mounted with `hidepid=` or `subset=pid`, moves,
+    new spaces and builds, and removals of spaces are refused with what to
+    change.
+*   **No kernel keyrings for content.** On the `systemd` kind, no unit
+    that runs content (instances, builds, runs and the probe) can use the
+    kernel's keyrings: `keyctl`, `add_key` and `request_key` fail with
+    `EPERM`, as the other refused calls do (`SystemCallFilter=~@keyring`
+    after `@system-service`). The kernel keeps a keyring for each user
+    id, shared by every process of it and outliving its units, and the
+    helper gives a space's id to another space once the first is gone.
+    Software that keeps credentials in a kernel keyring (for example a
+    Kerberos ticket cache of type `KEYRING`) must keep them in a file
+    instead.
 *   **Ubuntu 26.04 confines `pasta` by AppArmor**, and its profile does
     not allow the namespaces of the Hub (above). The package now ships a
     profile of its own, `/etc/apparmor.d/openseat-pasta`: the rules of

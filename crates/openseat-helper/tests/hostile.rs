@@ -235,6 +235,21 @@ fn host() -> Host {
     }
 }
 
+/// `getent passwd|group <id>...` over the files `passwd` and `group` next
+/// to it: prints the entries of the ids it finds, exits 2 when it finds
+/// none, as `getent` does. The ids it is asked about are added to `asked`.
+const FAKE_GETENT: &str = r#"#!/bin/sh
+db="$(dirname "$0")/$1"
+shift
+echo "$@" >> "$(dirname "$0")/asked"
+status=2
+for id in "$@"; do
+    [ -f "$db" ] || continue
+    if grep -E "^[^:]*:[^:]*:$id:" "$db"; then status=0; fi
+done
+exit $status
+"#;
+
 impl World {
     fn new() -> Self {
         Self::with(|_| {})
@@ -274,6 +289,26 @@ impl World {
         // The host's processes as the test plants them; see `World::process`.
         policy.proc_dir = dir.path().join("proc");
         std::fs::create_dir(&policy.proc_dir).unwrap();
+        // The helper sees other users' processes only when pid 1 and its
+        // parent are shown (J2); both are root's.
+        let parent = rustix::process::getppid().map_or(1, |p| p.as_raw_nonzero().get() as u32);
+        for pid in [1, parent] {
+            let process = policy.proc_dir.join(pid.to_string());
+            std::fs::create_dir_all(&process).unwrap();
+            std::fs::write(
+                process.join("status"),
+                "Name:\tinit\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n",
+            )
+            .unwrap();
+        }
+        // systemd's dynamic users and the name service, as the test plants
+        // them; see `World::dynamic_user` and `World::foreign_account`.
+        policy.dynamic_uid_dir = dir.path().join("dynamic-uid");
+        let nss = dir.path().join("nss");
+        std::fs::create_dir(&nss).unwrap();
+        policy.getent = nss.join("getent");
+        std::fs::write(&policy.getent, FAKE_GETENT).unwrap();
+        std::fs::set_permissions(&policy.getent, std::fs::Permissions::from_mode(0o755)).unwrap();
         change(&mut policy);
         let systemd = Arc::new(FakeSystemd::new());
         let (log, records) = Log::memory();
@@ -4082,6 +4117,23 @@ fn neutral(world: &World, space: SpaceId) -> PathBuf {
     world.data.join("moving").join(space.to_string())
 }
 
+/// The target prepared the space before the neutral form came: as a kind
+/// does whose `moving` is filled after its `prepare_space`. One helper
+/// plays both ends, and `prepare_space` refuses while a neutral form is
+/// there (J9), so the form is put aside meanwhile.
+fn prepare_before_the_neutral_form(world: &World, space: SpaceId) -> PathBuf {
+    let moving = neutral(world, space);
+    let aside = moving.with_file_name("aside");
+    std::fs::rename(&moving, &aside).unwrap();
+    let prepared = world.prepare_space(space);
+    std::fs::rename(&aside, &moving).unwrap();
+    prepared
+}
+
+/// What every request of another kind than the move's own answers while
+/// a move of the space is not finished (J9).
+const UNFINISHED: &str = "a move of this space is not finished";
+
 /// Gives every entry of `path`, links as links, to `owner`, and keeps
 /// every mode (a change of owner clears set-id bits).
 fn chown_tree(path: &Path, owner: Owner) {
@@ -4193,7 +4245,13 @@ fn a_space_is_handed_over_and_taken_back_unchanged() {
         "every entry, links included, is the Hub's user's"
     );
     world.victim.assert_untouched();
-    assert!(empty_of(&world, space), "nothing of the space is left here");
+    // Nothing of the space is left here, but the data is not gone: it is
+    // not answered "empty" while it is in `moving` (J9).
+    world.refused(
+        Operation::SpaceDataEmpty { space_id: space },
+        HelperErrorCode::Refused,
+        UNFINISHED,
+    );
     // A second call confirms.
     assert_eq!(
         path_of(world.done(Operation::HandOverSpace { space_id: space })),
@@ -4577,12 +4635,8 @@ fn a_move_is_refused_while_a_unit_of_the_space_runs_and_nothing_of_it_starts_mea
     world.done(Operation::HandOverSpace {
         space_id: instance.space,
     });
-    // With the data handed over, a start of the space finds no data.
-    world.refused(
-        instance.start(),
-        HelperErrorCode::Refused,
-        "no data directory",
-    );
+    // With the data handed over, nothing of the space starts (J9).
+    world.refused(instance.start(), HelperErrorCode::Refused, UNFINISHED);
 }
 
 #[test]
@@ -4593,7 +4647,7 @@ fn a_take_needs_an_absent_or_empty_data_directory_and_keeps_an_empty_one_s_user(
     fill_space(&world, &data);
     world.done(Operation::HandOverSpace { space_id: space });
     // The target prepared the space and something wrote to it.
-    let prepared = world.prepare_space(space);
+    let prepared = prepare_before_the_neutral_form(&world, space);
     let user = world.uid_of(&prepared);
     std::fs::write(prepared.join("new"), b"x").unwrap();
     chown(
@@ -4817,7 +4871,7 @@ fn a_move_is_refused_while_any_unit_or_process_of_the_space_s_user_is_there() {
     world.done(Operation::HandOverSpace { space_id: space });
     // A take into an empty data directory keeps its user, and a unit of
     // that user refuses it.
-    let prepared = world.prepare_space(space);
+    let prepared = prepare_before_the_neutral_form(&world, space);
     let target = world.uid_of(&prepared);
     known_unit(&world, &run_unit(&instance), UnitState::Active, target);
     world.refused(
@@ -5102,4 +5156,466 @@ fn hard_links_inside_the_tree_and_a_socket_are_moved_with_it() {
             .file_type()
     ));
     world.victim.assert_untouched();
+}
+
+/// Whether the account of `uid` is in the test's user database.
+fn has_account(world: &World, uid: u32) -> bool {
+    let userdb = &world.helper.policy().userdb;
+    userdb.join(format!("openseat-u{uid}.user")).exists()
+        && userdb.join(format!("{uid}.user")).exists()
+}
+
+/// An id systemd gave to a dynamic user, an id the name service resolves
+/// to an account the helper did not make, and an id a live process holds
+/// are never chosen; the id that is chosen has its account from then on
+/// (J1).
+#[test]
+fn an_id_of_a_dynamic_user_a_foreign_account_or_a_live_process_is_never_chosen() {
+    let world = World::new();
+    let policy = world.helper.policy();
+    std::fs::create_dir(&policy.dynamic_uid_dir).unwrap();
+    std::fs::write(policy.dynamic_uid_dir.join(FIRST_ID.to_string()), b"").unwrap();
+    std::fs::write(
+        policy.getent.with_file_name("passwd"),
+        format!(
+            "someone:x:{}:{}::/:/bin/false\n",
+            FIRST_ID + 1,
+            FIRST_ID + 1
+        ),
+    )
+    .unwrap();
+    plant_process(&world, 4242, FIRST_ID + 2);
+    let data = world.prepare_space(SpaceId::new());
+    assert_eq!(world.uid_of(&data), LAST_ID);
+    // What systemd or a process holds is not even a candidate: the name
+    // service is not asked about it, and no account of it is written.
+    let asked = std::fs::read_to_string(policy.getent.with_file_name("asked")).unwrap();
+    for held in [FIRST_ID, FIRST_ID + 2] {
+        assert!(
+            !asked.contains(&held.to_string()),
+            "{held} was asked: {asked}"
+        );
+    }
+    assert!(
+        has_account(&world, LAST_ID),
+        "the chosen id has its account"
+    );
+    for id in FIRST_ID..LAST_ID {
+        assert!(!has_account(&world, id), "{id}");
+    }
+    match world.call(Operation::PrepareSpace {
+        space_id: SpaceId::new(),
+    }) {
+        Outcome::Error { message, .. } => assert!(message.contains("in use"), "{message}"),
+        Outcome::Ok { reply } => panic!("a held id was chosen: {reply:?}"),
+    }
+}
+
+/// A group of the name service holds its id as a user does.
+#[test]
+fn an_id_of_a_foreign_group_is_never_chosen() {
+    let world = World::new();
+    let nss = world.helper.policy().getent.with_file_name("group");
+    let lines: String = (FIRST_ID..LAST_ID)
+        .map(|id| format!("team{id}:x:{id}:\n"))
+        .collect();
+    std::fs::write(nss, lines).unwrap();
+    let data = world.prepare_space(SpaceId::new());
+    assert_eq!(world.uid_of(&data), LAST_ID);
+    match world.call(Operation::PrepareSpace {
+        space_id: SpaceId::new(),
+    }) {
+        Outcome::Error { message, .. } => assert!(message.contains("in use"), "{message}"),
+        Outcome::Ok { reply } => panic!("an id of a group was chosen: {reply:?}"),
+    }
+}
+
+/// An account the helper made itself (a space removed before its id was
+/// given out again) does not hold the id.
+#[test]
+fn an_account_of_the_helper_s_own_does_not_hold_its_id() {
+    let world = World::new();
+    let lines: String = (FIRST_ID..=LAST_ID)
+        .map(|id| format!("openseat-u{id}:x:{id}:{id}::/:/usr/sbin/nologin\n"))
+        .collect();
+    std::fs::write(world.helper.policy().getent.with_file_name("passwd"), lines).unwrap();
+    world.prepare_space(SpaceId::new());
+}
+
+/// systemd takes an id between the helper's look and its choice: the
+/// helper writes the account first and looks again, and takes another id
+/// (J1).
+#[test]
+fn an_id_systemd_takes_while_it_is_chosen_is_left_to_systemd() {
+    let dynamic = std::cell::RefCell::new(PathBuf::new());
+    let world = World::with(|policy| {
+        // The name service is asked right before the account is written:
+        // systemd takes the first id it is asked about.
+        let script = format!(
+            "#!/bin/sh\nshift\nmkdir -p '{dir}'\n: > '{dir}'/\"$1\"\nexit 2\n",
+            dir = policy.dynamic_uid_dir.display()
+        );
+        std::fs::write(&policy.getent, script).unwrap();
+        *dynamic.borrow_mut() = policy.dynamic_uid_dir.clone();
+    });
+    let data = world.prepare_space(SpaceId::new());
+    let chosen = world.uid_of(&data);
+    let taken: Vec<u32> = std::fs::read_dir(&*dynamic.borrow())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_str().unwrap().parse().unwrap())
+        .collect();
+    assert!(!taken.is_empty());
+    assert!(!taken.contains(&chosen), "{chosen} is also systemd's");
+    for id in taken {
+        assert!(!has_account(&world, id), "the account of {id} was left");
+    }
+    assert!(has_account(&world, chosen));
+}
+
+/// Hostile names in systemd's directory count as their numbers at most:
+/// a link is not followed, and a name that is not an id is nothing (J1).
+#[test]
+fn a_hostile_entry_of_the_dynamic_user_directory_changes_nothing_else() {
+    let world = World::new();
+    let dir = world.helper.policy().dynamic_uid_dir.clone();
+    std::fs::create_dir(&dir).unwrap();
+    symlink(&world.victim.dir, dir.join(FIRST_ID.to_string())).unwrap();
+    symlink("/nonexistent", dir.join(format!("direct:{}", FIRST_ID + 1))).unwrap();
+    for name in [
+        "abc",
+        "direct:",
+        "direct:x",
+        "61186junk",
+        "-61187",
+        "+61187",
+        " 61187",
+    ] {
+        std::fs::write(dir.join(name), b"").unwrap();
+    }
+    let mut chosen: Vec<u32> = (0..2)
+        .map(|_| world.uid_of(&world.prepare_space(SpaceId::new())))
+        .collect();
+    chosen.sort();
+    assert_eq!(chosen, [FIRST_ID + 2, LAST_ID]);
+    match world.call(Operation::PrepareSpace {
+        space_id: SpaceId::new(),
+    }) {
+        Outcome::Error { message, .. } => assert!(message.contains("in use"), "{message}"),
+        Outcome::Ok { reply } => panic!("a held id was chosen: {reply:?}"),
+    }
+    world.victim.assert_untouched();
+}
+
+/// When `/proc` hides the processes of other users, nothing that needs
+/// them is done: a move, a choice of an id and a removal refuse and say
+/// what to change (J2).
+#[test]
+fn a_proc_that_hides_other_users_processes_stops_moves_choices_and_removals() {
+    let parent = rustix::process::getppid().map_or(1, |p| p.as_raw_nonzero().get() as u32);
+    for hidden in [1, parent] {
+        let world = World::new();
+        let space = SpaceId::new();
+        let data = world.prepare_space(space);
+        fill_space(&world, &data);
+        let before = shape(&data);
+        std::fs::remove_dir_all(world.helper.policy().proc_dir.join(hidden.to_string())).unwrap();
+        for operation in [
+            Operation::SpaceDataEmpty { space_id: space },
+            Operation::HandOverSpace { space_id: space },
+            Operation::RemoveSpace { space_id: space },
+            Operation::PrepareSpace {
+                space_id: SpaceId::new(),
+            },
+        ] {
+            world.refused(operation, HelperErrorCode::Refused, "hidepid");
+        }
+        assert_eq!(shape(&data), before, "nothing changed");
+        assert!(!neutral(&world, space).exists());
+        assert_eq!(
+            std::fs::read_dir(world.data.join("spaces"))
+                .unwrap()
+                .count(),
+            1,
+            "no other space was prepared"
+        );
+        // A status without its `Uid:` line is not a process shown.
+        let shown = world.helper.policy().proc_dir.join(hidden.to_string());
+        std::fs::create_dir_all(&shown).unwrap();
+        std::fs::write(shown.join("status"), "Name:\tinit\n").unwrap();
+        world.refused(
+            Operation::HandOverSpace { space_id: space },
+            HelperErrorCode::Refused,
+            "hidepid",
+        );
+    }
+}
+
+/// A take's undo puts back a substitute that is not a directory too: a
+/// link or a file, put in place of the neutral form right before the take
+/// renames it (J7).
+#[test]
+fn a_substitute_that_is_not_a_directory_is_put_back_by_a_take() {
+    for kind in ["link", "file"] {
+        let world = World::new();
+        let space = SpaceId::new();
+        let data = world.prepare_space(space);
+        fill_space(&world, &data);
+        let moving = path_of(world.done(Operation::HandOverSpace { space_id: space }));
+        let aside = moving.with_extension("aside");
+        let (m, a, target) = (moving.clone(), aside.clone(), world.victim.dir.clone());
+        world.helper.on_move_step(move |step, _| {
+            if step == MoveStep::BeforeTakeRename {
+                std::fs::rename(&m, &a).unwrap();
+                if kind == "link" {
+                    symlink(&target, &m).unwrap();
+                } else {
+                    std::fs::write(&m, b"x").unwrap();
+                }
+                std::os::unix::fs::lchown(&m, Some(HUB.uid), Some(HUB.gid)).unwrap();
+            }
+        });
+        world.refused(
+            Operation::TakeSpace { space_id: space },
+            HelperErrorCode::Refused,
+            "put back",
+        );
+        let back = std::fs::symlink_metadata(&moving).unwrap();
+        assert_eq!(back.file_type().is_symlink(), kind == "link", "{kind}");
+        assert!(
+            std::fs::symlink_metadata(&data).is_err(),
+            "{kind}: nothing was taken"
+        );
+        assert!(
+            !data.parent().unwrap().join("taking").exists(),
+            "{kind}: the mark of the take went with the undo"
+        );
+        assert_eq!(owners(&aside), [(HUB.uid, HUB.gid)].into(), "{kind}");
+        world.victim.assert_untouched();
+    }
+}
+
+/// A unit or a process of the space's user that comes while the walk of
+/// a hand-over runs stops the id from being freed: the last look is right
+/// before the account goes (J8).
+#[test]
+fn a_unit_that_comes_during_a_hand_over_keeps_the_id_from_being_freed() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    let uid = world.uid_of(&data);
+    assert!(has_account(&world, uid));
+    let moving = neutral(&world, space);
+    let unit = run_unit(&InstanceId::new());
+    let started = std::cell::Cell::new(false);
+    // The walk asks `stop` for each entry; the unit comes once the data
+    // has been renamed into `moving`.
+    let stop = || {
+        if moving.exists() && !started.get() {
+            started.set(true);
+            known_unit(&world, &unit, UnitState::Active, uid);
+        }
+        false
+    };
+    match world.call_until(Operation::HandOverSpace { space_id: space }, &stop) {
+        Outcome::Error { code, message } => {
+            assert_eq!(code, HelperErrorCode::Refused, "{message}");
+            assert!(message.contains("known to systemd"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(world.uid_of(&moving), uid, "the top is still the user's");
+    assert!(has_account(&world, uid), "the account is kept");
+    world.systemd.reset_failed(&unit).unwrap();
+    world.done(Operation::HandOverSpace { space_id: space });
+    assert_eq!(world.uid_of(&moving), HUB.uid);
+    assert!(!has_account(&world, uid));
+}
+
+/// What a move left is not taken for an empty or a fresh space, and
+/// nothing of the space starts on it: a hand-over that stopped half way,
+/// and a take that stopped half way (J9).
+#[test]
+fn what_a_move_left_is_not_empty_is_not_prepared_again_and_starts_nothing() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let space = instance.space;
+    fill_space(&world, &instance.data_dir);
+    let home = instance.data_dir.parent().unwrap().to_path_buf();
+    let moving = neutral(&world, space);
+    let other_requests = |world: &World| {
+        for operation in [
+            Operation::SpaceDataEmpty { space_id: space },
+            Operation::PrepareSpace { space_id: space },
+            instance.start(),
+        ] {
+            world.refused(operation, HelperErrorCode::Refused, UNFINISHED);
+        }
+        assert!(world.systemd.started().is_empty(), "nothing was started");
+    };
+
+    // A hand-over stopped half way.
+    let m = moving.clone();
+    let asked = std::cell::Cell::new(0);
+    let stop = || {
+        if m.exists() {
+            asked.set(asked.get() + 1);
+        }
+        asked.get() > 2
+    };
+    assert!(matches!(
+        world.call_until(Operation::HandOverSpace { space_id: space }, &stop),
+        Outcome::Error { .. }
+    ));
+    other_requests(&world);
+    assert!(
+        !instance.data_dir.exists(),
+        "no new data directory was made"
+    );
+    world.done(Operation::HandOverSpace { space_id: space });
+    other_requests(&world);
+
+    // A take stopped half way: the top is the space's, entries are still
+    // the Hub's.
+    let d = instance.data_dir.clone();
+    let stop = || d.exists() && owners(&d).len() > 1;
+    assert!(matches!(
+        world.call_until(Operation::TakeSpace { space_id: space }, &stop),
+        Outcome::Error { .. }
+    ));
+    assert!(home.join("taking").exists(), "the take is marked");
+    other_requests(&world);
+    // The take repeated: the mark goes, and the space is the space's.
+    world.done(Operation::TakeSpace { space_id: space });
+    assert!(!home.join("taking").exists());
+    assert!(!empty_of(&world, space));
+    world.done(instance.start());
+}
+
+/// A take that stopped half way is handed over by a hand-over, as a frame's
+/// undo does; the mark goes with the data (J9).
+#[test]
+fn a_half_taken_space_can_be_handed_over() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    let before = shape(&data);
+    world.done(Operation::HandOverSpace { space_id: space });
+    let d = data.clone();
+    let stop = || d.exists() && owners(&d).len() > 1;
+    assert!(matches!(
+        world.call_until(Operation::TakeSpace { space_id: space }, &stop),
+        Outcome::Error { .. }
+    ));
+    let moving = path_of(world.done(Operation::HandOverSpace { space_id: space }));
+    assert_eq!(owners(&moving), [(HUB.uid, HUB.gid)].into());
+    assert_eq!(shape(&moving), before);
+    assert!(
+        !data.parent().unwrap().exists(),
+        "nothing of the space is left"
+    );
+}
+
+/// A transient state is answered busy, a final one refused (J10): a
+/// removal or a preparation while a move works on the space, in whatever
+/// protocol version it is asked, and a unit stopped a moment ago that
+/// systemd still knows.
+#[test]
+fn transient_states_are_busy_and_final_ones_refused() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    let uid = world.uid_of(&data);
+
+    // A unit stopped a moment ago: busy. A live process too: refused.
+    let unit = instance_unit(&InstanceId::new());
+    known_unit(&world, &unit, UnitState::Active, uid);
+    world.systemd.set_settling(&unit);
+    for operation in [
+        Operation::SpaceDataEmpty { space_id: space },
+        Operation::HandOverSpace { space_id: space },
+    ] {
+        world.refused(operation, HelperErrorCode::Busy, "a moment ago");
+    }
+    let process = plant_process(&world, 4242, uid);
+    world.refused(
+        Operation::HandOverSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "process 4242",
+    );
+    std::fs::remove_dir_all(process).unwrap();
+    // A failed unit is final.
+    world.systemd.set_state(&unit, UnitState::Failed, Some(1));
+    world.refused(
+        Operation::HandOverSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "known to systemd",
+    );
+    world.systemd.reset_failed(&unit).unwrap();
+
+    // While a hand-over works on the space, its removal and its
+    // preparation are busy, also in protocol version 1.
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&answers);
+    let d = data.clone();
+    let asked = std::cell::Cell::new(false);
+    let stop = || {
+        if !d.exists() && !asked.get() {
+            asked.set(true);
+            for version in [1, PROTOCOL_VERSION] {
+                for operation in [
+                    Operation::RemoveSpace { space_id: space },
+                    Operation::PrepareSpace { space_id: space },
+                ] {
+                    let request = Request {
+                        version,
+                        id: 9,
+                        operation,
+                    };
+                    let caller = Caller {
+                        uid: Some(HUB.uid),
+                        pid: Some(1),
+                    };
+                    seen.lock()
+                        .unwrap()
+                        .push(world.helper.handle(&request, caller).outcome);
+                }
+            }
+        }
+        false
+    };
+    world.call_until(Operation::HandOverSpace { space_id: space }, &stop);
+    let answers = answers.lock().unwrap();
+    assert_eq!(answers.len(), 4);
+    for outcome in answers.iter() {
+        match outcome {
+            Outcome::Error { code, message } => {
+                assert_eq!(*code, HelperErrorCode::Busy, "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(neutral(&world, space).exists(), "the removal did nothing");
+}
+
+/// The accounts of the ids the helper's data holds are written again at
+/// the helper's start: they are in `/run`, and a reboot removes them (J1).
+#[test]
+fn the_accounts_of_the_helper_s_ids_are_written_again_at_its_start() {
+    let world = World::new();
+    let first = world.uid_of(&world.prepare_space(SpaceId::new()));
+    let second = world.uid_of(&world.prepare_space(SpaceId::new()));
+    let userdb = world.helper.policy().userdb.clone();
+    std::fs::remove_dir_all(&userdb).unwrap();
+    assert_eq!(world.helper.restore_accounts(), Vec::<String>::new());
+    assert!(has_account(&world, first) && has_account(&world, second));
+    // An id systemd gave to a dynamic user meanwhile is said.
+    let dynamic = world.helper.policy().dynamic_uid_dir.clone();
+    std::fs::create_dir(&dynamic).unwrap();
+    std::fs::write(dynamic.join(first.to_string()), b"").unwrap();
+    let problems = world.helper.restore_accounts();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains(&first.to_string()), "{problems:?}");
 }

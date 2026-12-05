@@ -216,6 +216,11 @@ fn serve(options: &Options, log: &Log) -> Result<(), String> {
     let helper = Arc::new(Helper::new(policy, Box::new(bus), log.clone()));
     // Network units whose instance is gone, from before this start.
     helper.sweep_networks();
+    // The accounts of the ids the helper's data holds are in `/run`; after
+    // a reboot they are written again before anything is served.
+    for problem in helper.restore_accounts() {
+        log.write(&Record::new(Event::Startup, format!("WARNING: {problem}")));
+    }
     log.write(&Record::new(Event::Startup, format!("systemd {systemd}")));
     for (property, protection) in openseat_helper::unit::protections_missing(systemd) {
         log.write(&Record::new(

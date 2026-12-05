@@ -43,6 +43,7 @@
 
 pub mod files;
 pub mod host;
+pub mod ids;
 pub mod launch;
 pub mod log;
 pub mod mounted;

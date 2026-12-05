@@ -1841,6 +1841,9 @@ mod tests {
                 .unwrap_err(),
             Backend::hand_over_space(&backend, space).await.unwrap_err(),
             Backend::take_space(&backend, space).await.unwrap_err(),
+            // Asked while a move works on the space: busy too (J10).
+            Backend::prepare_space(&backend, space).await.unwrap_err(),
+            Backend::remove_space(&backend, space).await.unwrap_err(),
         ] {
             let read = crate::error::Error::of(&err);
             assert!(
