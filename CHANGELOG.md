@@ -4643,3 +4643,61 @@ own. Nothing calls it yet: piece 4.3-F starts the kind and uses it.
   Tests that prepare a space on the same helper after a hand-over now
   prepare it before the neutral form arrives, as a target kind does. The
   test of the real `/proc` moved to `ids::tests`.
+
+### Stage 4, piece 4.0-C: changed after its fourth review
+
+Builds in place, as decision C121(7) says.
+
+- The clean-up of a cut-off build acts only for its own build. It does
+  nothing once the key's note names another build, which can be a newer
+  one that was cut off in turn. That build's own clean-up, or the next
+  build of the key, discards it by the note's id. Before, an older
+  build's late clean-up discarded the newer build's tree with its own id,
+  and the newer build's leftovers on the helper stayed (R2).
+- The hold that keeps starts from an environment waiting is now carried
+  by the check of a build in place (`ReplaceCheck::holding`,
+  `EnvironmentHold`). The builder takes it over when it moves the
+  environment aside, and lets it go only once the new environment is
+  finished or the earlier one is back. This is also the case when a task
+  does that after a cancel, as under `systemd`. Before, the hold went with
+  the deployment, while the earlier environment was still being put back
+  (R1). `Backends::hold_environment` now returns an `EnvironmentHold`.
+- A build in place without a check of what uses the environment is
+  refused, and nothing is moved. Only the deployment's restore asks for
+  a build, and it gives a check whenever the environment was built for
+  another platform. A spec from `plan` has none, so a call that found no
+  such environment before the key's lock, for example one whose key has
+  no recorded backend, is refused instead of building unchecked (R3).
+- A deployment that waited for the hold asks again whether the
+  environment still needs a build. When the build it waited for made the
+  environment this platform's, it reuses it, instead of being refused
+  because of a start that waited behind it (R4).
+- What a cut-off build left under a key is put right before the key is
+  removed by the retention (`Environments::heal`), and at the Hub's start
+  for every key with a note of a build or an earlier environment set
+  aside (`Environments::heal_all`, `Backends::heal_environments`, called
+  by `recover`). Under `systemd` the helper discards what is still the
+  build's. A key that is never deployed again no longer keeps the
+  build's tree, its note or its id. The removal now takes the environment
+  at the key's place first and the one set aside after it, so that a
+  removal that stops half-way never brings an earlier environment back
+  (R6).
+- The deployment of a rebuild whose space could not be stored with it is
+  found by the order of the ids, not of the times: after the rebuild and
+  before the next one. Ids are made in order by one process, also in the
+  same millisecond and when the wall clock steps back. Before, a
+  deployment made in the same millisecond as the next rebuild was missed
+  (R5).
+- Tests (R7 and the above):
+  - `a_build_in_place_moves_nothing_without_a_check_that_passes`,
+    `the_hold_of_a_cancelled_build_in_place_lasts_until_the_earlier_one_is_back`,
+    `a_late_clean_up_of_an_older_build_leaves_a_newer_one_alone` and
+    `what_a_stop_left_under_a_key_not_built_again_is_put_right_at_start`
+    (`env/mod.rs`, on the real builder, with a runner whose discard waits
+    as the helper's does);
+  - `cut_off_builds_are_put_right_before_a_removal_and_at_start`
+    (`tests/set.rs`);
+  - `a_deployment_that_waited_for_a_build_in_place_reuses_what_it_built`,
+    `a_build_in_place_cut_off_by_a_stop_is_put_right_at_the_next_start`
+    and `rebuilds_in_one_millisecond_are_each_given_their_own_deployment`
+    (`crates/openseat-deploy/tests/rebuild.rs`).
