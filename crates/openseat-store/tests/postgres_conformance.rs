@@ -492,6 +492,11 @@ cases! {
     races_one_rebuild_of_many_started_at_once =>
         conformance::races::one_rebuild_of_many_started_at_once,
     races_backends_recorded_at_once => conformance::races::backends_recorded_at_once,
+    images_container_uids_are_the_lowest_free =>
+        conformance::images::container_uids_are_the_lowest_free,
+    images_container_uids_allocated_at_once_are_distinct =>
+        conformance::images::container_uids_allocated_at_once_are_distinct,
+    images_images_are_recorded_and_counted => conformance::images::images_are_recorded_and_counted,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -536,6 +541,51 @@ async fn a_text_with_nul_and_an_incompressible_long_name_are_invalid_and_write_n
 #[test]
 fn the_baseline_is_at_sqlite_s_newest_migration() {
     assert_eq!(PgStore::SCHEMA_VERSION, SqliteStore::schema_version());
+}
+
+/// The statements of a migration's file: comments out, spaces collapsed.
+fn statements(text: &str) -> Vec<String> {
+    let code: String = text
+        .lines()
+        .map(|line| line.split("--").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    code.split(';')
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(|s| s.replace("( ", "(").replace(" )", ")"))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// A SQLite statement as the Postgres twins write it (C102): `STRICT`
+/// out, integers `bigint`, texts `text COLLATE "C"`.
+fn translated(sqlite: &str) -> String {
+    sqlite
+        .replace(") STRICT", ")")
+        .split(' ')
+        .map(|word| {
+            let (head, tail) = word
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .map_or((word, ""), |at| word.split_at(at));
+            match head {
+                "INTEGER" => format!("bigint{tail}"),
+                "TEXT" => format!("text COLLATE \"C\"{tail}"),
+                _ => word.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn migration_18_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0018_podman.sql"));
+    let postgres = statements(include_str!("../migrations/postgres/0018_podman.sql"));
+    assert_eq!(sqlite.len(), 4, "{sqlite:#?}");
+    assert!(sqlite.last().unwrap().ends_with(") STRICT"));
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
 }
 
 #[tokio::test]
@@ -666,11 +716,13 @@ async fn two_stores_opened_at_once_migrate_once() {
     a.unwrap();
     b.unwrap();
     let mut conn = case.admin().await;
-    let applied: Vec<i64> = sqlx::query_scalar("SELECT number FROM schema_migrations")
-        .fetch_all(&mut conn)
-        .await
-        .unwrap();
-    assert_eq!(applied, [PgStore::SCHEMA_VERSION]);
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT number FROM schema_migrations ORDER BY number")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    // The baseline, then each migration after it, once.
+    assert_eq!(applied, [17, PgStore::SCHEMA_VERSION]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1152,6 +1204,8 @@ const WRITE_METHODS: &[&str] = &[
     "update_rebuild_space",
     "finish_rebuild",
     "end_rebuild",
+    "allocate_container_uid",
+    "record_image",
 ];
 
 const POLICY: AttemptPolicy = AttemptPolicy {

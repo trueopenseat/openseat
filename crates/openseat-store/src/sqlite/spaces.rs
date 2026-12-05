@@ -64,22 +64,41 @@ pub(super) fn space_from(row: &SqliteRow) -> StoreResult<Space> {
         secrets_revision: get(row, "secrets_revision")?,
         node_id: get(row, "node_id")?,
         backend: get(row, "backend")?,
+        container_uid: container_uid(get(row, "container_uid")?)?,
     })
 }
 
-/// The backend the store records for a space. A write of the space's own
-/// row never changes it, so the row written is given it back.
-pub(super) async fn stored_backend(
+/// A stored container-side id, which is never outside `u32`.
+fn container_uid(value: Option<i64>) -> StoreResult<Option<u32>> {
+    value
+        .map(|uid| u32::try_from(uid).map_err(|_| corrupt("container_uid", &uid.to_string())))
+        .transpose()
+}
+
+/// What only the store writes on a space's row: its backend and its
+/// container-side id. A write of the space's own row never changes them,
+/// so the row written is given them back.
+pub(super) struct Kept {
+    pub backend: Option<String>,
+    pub container_uid: Option<u32>,
+}
+
+/// [`Kept`] as the store records it for a space.
+pub(super) async fn kept_columns(
     tx: &mut sqlx::SqliteConnection,
     id: SpaceId,
-) -> StoreResult<Option<String>> {
-    let backend: Option<Option<String>> =
-        sqlx::query_scalar("SELECT backend FROM spaces WHERE id = ?")
+) -> StoreResult<Kept> {
+    let row: Option<(Option<String>, Option<i64>)> =
+        sqlx::query_as("SELECT backend, container_uid FROM spaces WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *tx)
             .await
             .map_err(map_error)?;
-    Ok(backend.flatten())
+    let (backend, uid) = row.unwrap_or_default();
+    Ok(Kept {
+        backend,
+        container_uid: container_uid(uid)?,
+    })
 }
 
 pub(super) fn settings_json(space: &Space) -> String {
@@ -198,10 +217,11 @@ impl SqliteStore {
             super::variants::record_gone(tx, before, space).await?;
         }
         super::runs::drop_changed_variants(tx, space, space.updated_at).await?;
-        let backend = stored_backend(tx, space.id).await?;
+        let kept = kept_columns(tx, space.id).await?;
         Ok(Space {
             revision: space.revision + 1,
-            backend,
+            backend: kept.backend,
+            container_uid: kept.container_uid,
             ..space.clone()
         })
     }
@@ -423,7 +443,72 @@ impl SpaceRepo for SqliteStore {
         }
         tx.commit().await.map_err(map_error)
     }
+
+    async fn container_uid(&self, space: SpaceId) -> StoreResult<Option<u32>> {
+        let stored: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT container_uid FROM spaces WHERE id = ?")
+                .bind(space.to_string())
+                .fetch_optional(&self.readers)
+                .await
+                .map_err(map_error)?;
+        container_uid(stored.ok_or(StoreError::NotFound)?)
+    }
+
+    async fn allocate_container_uid(
+        &self,
+        space: SpaceId,
+        first: u32,
+        last: u32,
+    ) -> StoreResult<Option<u32>> {
+        if first > last {
+            return Err(StoreError::Invalid(
+                "the first id of the range is greater than its last",
+            ));
+        }
+        // One writer: the read of the lowest free id and the write are
+        // one step, so two allocations at once give two ids.
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let own: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT container_uid FROM spaces WHERE id = ?")
+                .bind(space.to_string())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        if let Some(uid) = container_uid(own.ok_or(StoreError::NotFound)?)? {
+            return Ok(Some(uid));
+        }
+        let lowest: Option<i64> = sqlx::query_scalar(LOWEST_FREE_UID)
+            .bind(i64::from(first))
+            .bind(i64::from(last))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        let Some(uid) = container_uid(lowest)? else {
+            return Ok(None);
+        };
+        execute(
+            sqlx::query("UPDATE spaces SET container_uid = ? WHERE id = ?")
+                .bind(i64::from(uid))
+                .bind(space.to_string()),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(Some(uid))
+    }
 }
+
+/// The lowest id from `?1` to `?2` that no space holds, or NULL: the
+/// first of the range if it is free, else the lowest held id in the
+/// range whose next id is free.
+const LOWEST_FREE_UID: &str = "SELECT MIN(free) FROM (
+        SELECT ?1 AS free WHERE NOT EXISTS (SELECT 1 FROM spaces WHERE container_uid = ?1)
+        UNION ALL
+        SELECT held.container_uid + 1 FROM spaces AS held
+        WHERE held.container_uid >= ?1 AND held.container_uid < ?2
+          AND NOT EXISTS (SELECT 1 FROM spaces AS next
+                          WHERE next.container_uid = held.container_uid + 1)
+    )";
 
 fn principal_columns(principal: Principal) -> (&'static str, String) {
     match principal {

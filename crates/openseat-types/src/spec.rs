@@ -54,6 +54,11 @@ pub struct InstanceSpec {
     pub limits: Limits,
     pub network: Network,
     pub metadata: InstanceMetadata,
+    /// The image id the instance runs in, on a backend with images (stage
+    /// 4.3, C81). Left out of the serialised spec when there is none, so
+    /// that a spec without one is written as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 /// Everything a backend needs to start one run of a job. Placeholders are
@@ -101,6 +106,10 @@ pub struct RunSpec {
     /// before the run starts. `None`: no file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params_file: Option<String>,
+    /// The image id the run runs in, on a backend with images (stage 4.3,
+    /// C81). Left out when there is none, as for an instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 /// How a run's process ended.
@@ -378,6 +387,7 @@ mod tests {
                 started_at: 1_800_000_000_000,
                 user_id: None,
             },
+            image: None,
         }
     }
 
@@ -404,6 +414,7 @@ mod tests {
             timeout: Duration::from_secs(600),
             state: Some("cd".repeat(32)),
             params_file: Some("{\"n\":1}".into()),
+            image: None,
         }
     }
 
@@ -420,6 +431,29 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&recorded_run()).unwrap(),
             r#"{"run_id":"0193a5b0-0000-7000-8000-0000000000c3","instance_id":"abcdefgh2345","space_id":"0193a5b0-0000-7000-8000-0000000000a1","version_id":"0193a5b0-0000-7000-8000-0000000000b2","command":["quarto","render"],"env":{},"workdir":"/data/runs/r/work","bundle_path":"/data/bundles/s/b","env_path":null,"interpreter_path":null,"space_data_path":"/data/spaces/s/data","work_path":"/data/runs/r/work","output_path":"/data/runs/r/output","tool_paths":["/opt/quarto/bin"],"limits":{"cpu":1.0,"memory":"2GiB","pids":256},"network":"allow","loopback":true,"timeout":"10m","state":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","params_file":"{\"n\":1}"}"#
+        );
+    }
+
+    #[test]
+    fn a_spec_with_an_image_names_it_and_reads_back() {
+        let spec = InstanceSpec {
+            image: Some("sha256:0123".into()),
+            ..recorded_instance()
+        };
+        let text = serde_json::to_string(&spec).unwrap();
+        assert!(text.ends_with(",\"image\":\"sha256:0123\"}"), "{text}");
+        assert_eq!(serde_json::from_str::<InstanceSpec>(&text).unwrap(), spec);
+        let run = RunSpec {
+            image: Some("sha256:0123".into()),
+            ..recorded_run()
+        };
+        let text = serde_json::to_string(&run).unwrap();
+        assert_eq!(serde_json::from_str::<RunSpec>(&text).unwrap(), run);
+        // What stage 3d wrote reads back without one.
+        let old = serde_json::to_string(&recorded_instance()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<InstanceSpec>(&old).unwrap().image,
+            None
         );
     }
 

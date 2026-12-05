@@ -10,8 +10,8 @@ use openseat_store::model::{
 };
 use openseat_store::postgres::PgStore;
 use openseat_store::repo::{
-    AccessRepo, AddressRepo, BackendRepo, DeploymentRepo, ForeignBundleRepo, IntegrationRepo,
-    MailRepo, RebuildRepo, RunRepo, ScheduleRepo, SpaceRepo, VariantRepo,
+    AccessRepo, AddressRepo, BackendRepo, DeploymentRepo, ForeignBundleRepo, ImageRepo,
+    IntegrationRepo, MailRepo, RebuildRepo, RunRepo, ScheduleRepo, SpaceRepo, VariantRepo,
 };
 use openseat_types::ErrorCode;
 use openseat_types::api::backends::BackendState;
@@ -557,6 +557,16 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                 )
                 .await;
         }
+        "allocate_container_uid" => ignore(
+            store
+                .allocate_container_uid(sp.id, 10_000, 60_000)
+                .await
+                .unwrap(),
+        ),
+        "record_image" => store
+            .record_image(&fx::images::image(&hex(), "default"))
+            .await
+            .unwrap(),
         _ => return false,
     }
     true

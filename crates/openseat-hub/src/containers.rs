@@ -10,21 +10,20 @@
 //! here first and written in one place, the block of variables at its top,
 //! in single quotes; the rest of each script is fixed text.
 
-use openseat_types::config::HubConfig;
+use openseat_types::config::{BackendConfig, HubConfig, PodmanConfig};
 use openseat_types::podman::{
-    CONF_CANARY_KEY, CONF_CANARY_VALUE, CONTAINERS_CONF, DATA_ROOT, DEFAULT_RUNTIME_USER,
-    DEFAULT_SOCKET, DENIED_RANGES, DNS_ADDRESS, HUB_GROUP, HUB_USER, MOUNTS_FILE, Party, RUN_ROOT,
-    RUN_ROOT_INODES, RUN_ROOT_SIZE_MIB, RUN_ROOT_UNIT, RUN_ROOT_USER_INODES, RUN_ROOT_USER_MIB,
-    RUNTIME_GROUP, RUNTIME_HOME, SETUP_FILE, SETUP_VERSION, SUBID_COUNT, SUBID_FLOOR,
-    TMPFILES_FILE, TREE_MODES,
+    CONF_CANARY_KEY, CONF_CANARY_VALUE, CONTAINERS_CONF, DATA_ROOT, DEFAULT_SOCKET, DENIED_RANGES,
+    DNS_ADDRESS, HUB_GROUP, HUB_USER, MOUNTS_FILE, Party, RUN_ROOT, RUN_ROOT_INODES,
+    RUN_ROOT_SIZE_MIB, RUN_ROOT_UNIT, RUN_ROOT_USER_INODES, RUN_ROOT_USER_MIB, RUNTIME_GROUP,
+    RUNTIME_HOME, SETUP_FILE, SETUP_VERSION, SUBID_COUNT, SUBID_FLOOR, TMPFILES_FILE, TREE_MODES,
 };
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 /// What the scripts are made from: the keys of `[backends.podman]` that
-/// the set-up needs. Until the kind can be configured (piece 4.3-D), the
-/// defaults.
+/// the set-up needs, from the configuration's `podman` entry, or the
+/// defaults when it has none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// The runtime's API socket; its directory is the set-up's.
@@ -36,12 +35,9 @@ pub struct Settings {
 }
 
 impl Default for Settings {
+    /// The defaults of `[backends.podman]`, which are the set-up's.
     fn default() -> Self {
-        Self {
-            socket: PathBuf::from(DEFAULT_SOCKET),
-            runtime_user: DEFAULT_RUNTIME_USER.to_owned(),
-            accept_version: None,
-        }
+        Self::from_config(&PodmanConfig::default())
     }
 }
 
@@ -72,10 +68,23 @@ const NOT_FOR_THE_SOCKET: &[&str] = &[
 pub const SOCKET_DIR_PREFIX: &str = "openseat-";
 
 impl Settings {
-    /// The settings of a Hub. Until piece 4.3-D adds `[backends.podman]`,
-    /// the configuration has nothing for them, and these are the defaults.
-    pub fn from_config(_config: &HubConfig) -> Self {
-        Self::default()
+    /// The settings of a `podman` entry's `[backends.podman]` table.
+    pub fn from_config(podman: &PodmanConfig) -> Self {
+        Self {
+            socket: podman.socket.clone(),
+            runtime_user: podman.runtime_user.clone(),
+            accept_version: podman.accept_version.clone(),
+        }
+    }
+
+    /// The settings of a Hub: those of its `podman` entry (there is at
+    /// most one), or the defaults when it has none.
+    pub fn of_hub(config: &HubConfig) -> Self {
+        config
+            .backends
+            .iter()
+            .find_map(BackendConfig::podman_settings)
+            .map_or_else(Self::default, |podman| Self::from_config(&podman))
     }
 
     /// Refuses a value that a script cannot hold safely: a user name that
@@ -1538,7 +1547,7 @@ fn read_config(path: &Path) -> Result<HubConfig, String> {
 /// `openseat-hub containers setup --print [--undo | --network-rules]`.
 pub fn print_setup(config_path: &Path, script: Script) -> Result<String, String> {
     let config = read_config(config_path)?;
-    let settings = Settings::from_config(&config);
+    let settings = Settings::of_hub(&config);
     check_apart(&settings, &config)?;
     let [first, last] = config.isolation.uid_range;
     match script {
@@ -1552,7 +1561,7 @@ pub fn print_setup(config_path: &Path, script: Script) -> Result<String, String>
 /// configuration, its id from the user database.
 pub fn print_recover(config_path: &Path) -> Result<String, String> {
     let config = read_config(config_path)?;
-    let settings = Settings::from_config(&config);
+    let settings = Settings::of_hub(&config);
     let passwd = std::fs::read_to_string("/etc/passwd")
         .map_err(|e| format!("cannot read /etc/passwd: {e}"))?;
     let uid = uid_in_passwd(&passwd, &settings.runtime_user).ok_or_else(|| {

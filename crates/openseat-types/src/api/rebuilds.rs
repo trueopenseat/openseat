@@ -49,6 +49,10 @@ pub struct RebuildRequest {
     /// space's backend has.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_weaker: bool,
+    /// Every space whose active version runs on an older id of this
+    /// configured image (stage 4.3, piece 4.3-I; refused until then).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 /// The state of a rebuild.

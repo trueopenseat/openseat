@@ -1618,6 +1618,7 @@ mod tests {
             build_id: BuildId::new(),
             space_id: SpaceId::new(),
             private_space_id: None,
+            image: None,
         };
         let (sink, lines) = LogSink::collect();
         let first = Backend::prepare(&fake, env.clone(), sink).await.unwrap();
@@ -1796,6 +1797,7 @@ mod tests {
                 timeout: openseat_types::units::Duration::from_secs(60),
                 state: None,
                 params_file: None,
+                image: None,
             }
         };
         // The default: success with an index page.

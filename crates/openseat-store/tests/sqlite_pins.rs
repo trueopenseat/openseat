@@ -98,6 +98,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "fe6e91c6325b0dac26b90142e337f4d8d548e4308b8d372b2fceed23af3b825f",
     ),
     (
+        "migrations/sqlite/0018_podman.sql",
+        0,
+        "70e8ae7f7eb567e740b2f215e76dadf938da627de397dee3743b2c085573db3d",
+    ),
+    (
         "src/sqlite/accounts.rs",
         57,
         "bd3f8099d03527a1f35a503b1636f84f8fca00a0548008f373a28e6ae3fcaa9e",
@@ -115,7 +120,7 @@ const PINS: &[(&str, usize, &str)] = &[
     (
         "src/sqlite/deploys.rs",
         23,
-        "d92d4b77261fcfc6050b4981a1c2857ffab81d85fe93473144fb9cdcdfaef127",
+        "2a2c37b3f0f00630776d9f5b6a53de990fd2b8667298410b05e4ebe7df13e365",
     ),
     (
         "src/sqlite/environments.rs",
@@ -141,6 +146,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "src/sqlite/hub_socket.rs",
         26,
         "c30bc937b6ac29333ba86ef9f70152017fa7aac233d4a48dbdd384119a4e7afe",
+    ),
+    (
+        "src/sqlite/images.rs",
+        4,
+        "22861f3edc49254cd8035ffbb21d599501deb70efdbaa3ee3096d231e5d4dfef",
     ),
     (
         "src/sqlite/integrations.rs",
@@ -204,8 +214,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/spaces.rs",
-        67,
-        "bc95179a830f3f4e15a0e69036ada34c28d7aed5fdfddd8b792670bec28d0611",
+        71,
+        "76e9f7ef34531285840655f61abc8a372de14fb46e8064626710b051b7188c30",
     ),
     (
         "src/sqlite/variants.rs",

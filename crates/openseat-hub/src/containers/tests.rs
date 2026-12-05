@@ -4,6 +4,7 @@
 //! by a function that writes down what it would make or remove.
 
 use super::*;
+use openseat_types::podman::DEFAULT_RUNTIME_USER;
 use std::collections::BTreeSet;
 use std::process::Command;
 
@@ -678,6 +679,56 @@ fn the_scripts_need_only_the_keys_they_take() {
     std::fs::write(&path, "unknown = 1\n").unwrap();
     assert!(print_setup(&path, Script::Setup).is_err());
     std::fs::write(&path, "[server]\ndata_dir = \"/var/lib/openseat-podman\"\n").unwrap();
+    assert!(print_setup(&path, Script::Undo).is_err());
+}
+
+#[test]
+fn the_scripts_take_the_podman_entry_of_the_configuration() {
+    // Without a `podman` entry: the defaults, which are the configuration's.
+    assert_eq!(
+        Settings::default(),
+        Settings::from_config(&PodmanConfig::default())
+    );
+    let none = HubConfig::default();
+    assert_eq!(Settings::of_hub(&none), Settings::default());
+    // With one: its socket, runtime user and accepted version.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.toml");
+    std::fs::write(
+        &path,
+        "[isolation]\nuid_range = [70000, 70100]\n\n\
+         [[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = true\n\n\
+         [[backends]]\nname = \"containers\"\nkind = \"podman\"\n\
+         [backends.podman]\nsocket = \"/run/openseat-ctr-api/api.sock\"\n\
+         runtime_user = \"openseat-ctr\"\naccept_version = \"5.4.2\"\n",
+    )
+    .unwrap();
+    let script = print_setup(&path, Script::Setup).unwrap();
+    assert!(script.contains("RUNTIME_USER='openseat-ctr'"), "{script}");
+    assert!(script.contains("SOCKET='/run/openseat-ctr-api/api.sock'"));
+    assert!(script.contains("SOCKET_DIR='/run/openseat-ctr-api'"));
+    assert!(script.contains("ACCEPT_VERSION='5.4.2'"));
+    let undo = print_setup(&path, Script::Undo).unwrap();
+    assert!(undo.contains("RUNTIME_USER='openseat-ctr'"));
+    // An entry of the kind without the table: the defaults.
+    std::fs::write(
+        &path,
+        "[isolation]\nuid_range = [70000, 70100]\n\n\
+         [[backends]]\nname = \"containers\"\nkind = \"podman\"\ndefault = true\n",
+    )
+    .unwrap();
+    let script = print_setup(&path, Script::Setup).unwrap();
+    assert!(script.contains(&format!(
+        "RUNTIME_USER='{}'",
+        openseat_types::podman::DEFAULT_RUNTIME_USER
+    )));
+    // A configured socket the set-up cannot hold is refused, as before.
+    std::fs::write(
+        &path,
+        "[[backends]]\nname = \"containers\"\nkind = \"podman\"\ndefault = true\n\
+         [backends.podman]\nsocket = \"/var/run.sock\"\n",
+    )
+    .unwrap();
     assert!(print_setup(&path, Script::Undo).is_err());
 }
 

@@ -388,3 +388,31 @@ allow_unprotected = false
 #   name = "default"
 #   kind = "systemd"
 #   default = true
+
+# A backend of kind "podman" runs content in containers of rootless
+# Podman, under one runtime user (stage 4.3). At most one such entry. Run
+# `openseat-hub containers setup --print` first, and read docs/podman.md.
+# The keys below are the defaults. This release parses and checks the
+# entry, and refuses to start with it: the kind itself comes later.
+#   [[backends]]
+#   name = "containers"
+#   kind = "podman"
+#   [backends.podman]
+#   socket = "/run/openseat-podman/podman.sock"
+#   runtime_user = "openseat-runtime"
+#   space_uids = [10000, 60000]
+#   build_uids = [9000, 9999]
+#   api_timeout = "10s"
+#
+# The images a "podman" backend runs content in; such a backend needs at
+# least one. Interpreters and tools are paths inside the image.
+#   [[images]]
+#   name = "default"
+#   reference = "localhost/openseat/r-python:2026-11"
+#   r_platform = "noble"
+#   [[images.python]]
+#   version = "3.12"
+#   path = "/usr/bin/python3.12"
+#   [[images.r]]
+#   version = "4.4"
+#   path = "/opt/R/4.4.2/bin/Rscript"

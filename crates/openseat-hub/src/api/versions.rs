@@ -76,6 +76,8 @@ pub async fn versions_of(
             trigger: app.store.version_trigger(v.id).await?,
             created_at: Timestamp::from_millis(v.created_at),
             backend: v.backend,
+            // The image's name and id come with piece 4.3-G, which records it.
+            image: None,
         });
     }
     Ok(items)

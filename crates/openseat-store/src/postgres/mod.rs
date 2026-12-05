@@ -25,6 +25,7 @@ mod events;
 mod foreign;
 mod host_accounts;
 mod hub_socket;
+mod images;
 mod integrations;
 pub mod kinds;
 mod leases;
@@ -678,6 +679,7 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("groups_pkey", UniqueMeans::NameTaken),
     ("groups_name_key", UniqueMeans::NameTaken),
     ("identities_pkey", UniqueMeans::NameTaken),
+    ("images_pkey", UniqueMeans::NameTaken),
     ("identities_provider_subject_key", UniqueMeans::NameTaken),
     ("integrations_pkey", UniqueMeans::NameTaken),
     ("integrations_name_key", UniqueMeans::NameTaken),
@@ -719,6 +721,7 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("spaces_pkey", UniqueMeans::NameTaken),
     ("spaces_name_key", UniqueMeans::NameTaken),
     ("spaces_external_id", UniqueMeans::NameTaken),
+    ("spaces_container_uid", UniqueMeans::NameTaken),
     ("spaces_owner_external_name", UniqueMeans::ExternalNameTaken),
     ("stray_units_pkey", UniqueMeans::NameTaken),
     ("tokens_pkey", UniqueMeans::NameTaken),

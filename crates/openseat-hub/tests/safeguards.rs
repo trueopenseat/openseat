@@ -489,6 +489,7 @@ impl Environments for Planner {
             private_space_id: None,
             steps: Vec::new(),
             bundle: None,
+            image: None,
         })
     }
 

@@ -503,6 +503,38 @@ pub struct EnvironmentSpec {
     /// The unpacked bundle, which the steps may read. `None` without
     /// steps: the restore itself reads the lockfile only.
     pub bundle: Option<PathBuf>,
+    /// The image id the environment is built in, on a kind with images
+    /// (stage 4.3, C81); part of the key. `None` elsewhere.
+    pub image: Option<String>,
+}
+
+/// A configured image as a kind with images found it (stage 4.3, C81):
+/// the reference resolved to an id, and what its self-test reported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundImage {
+    /// The configured name (`[[images]] name`).
+    pub name: String,
+    /// The configured reference.
+    pub reference: String,
+    /// The id the reference resolves to; `None` when the runtime has no
+    /// such image (`backend.image_missing`).
+    pub id: Option<String>,
+    /// The image's distribution and architecture, from its self-test.
+    pub platform: Option<crate::env::Platform>,
+    pub state: openseat_types::api::images::ImageState,
+    /// Why it is unusable.
+    pub reason: Option<String>,
+}
+
+/// What a plan on an image needs of it (stage 4.3): its id, which enters
+/// the environment's key, and the interpreters and tools recorded for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageUse {
+    pub id: String,
+    pub platform: crate::env::Platform,
+    pub interpreters: openseat_types::config::InterpretersConfig,
+    pub tools: std::collections::BTreeMap<String, PathBuf>,
+    pub r_platform: Option<String>,
 }
 
 /// A finished environment.
@@ -730,6 +762,12 @@ pub trait Backend: Send + Sync + 'static {
     fn attempts(&self) -> Option<Vec<ProbeCheck>> {
         None
     }
+
+    /// The configured images as the kind found them (stage 4.3). Empty
+    /// for a kind without images.
+    fn images(&self) -> impl Future<Output = Result<Vec<FoundImage>>> + Send {
+        async { Ok(Vec::new()) }
+    }
 }
 
 /// A boxed future, as the object-safe interface returns.
@@ -802,6 +840,9 @@ pub trait DynBackend: Send + Sync + 'static {
     }
     fn attempts(&self) -> Option<Vec<ProbeCheck>> {
         None
+    }
+    fn images(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 }
 
@@ -905,6 +946,9 @@ impl<T: Backend> DynBackend for T {
     fn attempts(&self) -> Option<Vec<ProbeCheck>> {
         Backend::attempts(self)
     }
+    fn images(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>> {
+        Box::pin(Backend::images(self))
+    }
 }
 
 /// Planning and removing environments. `DynBackend::prepare` builds one;
@@ -935,6 +979,24 @@ pub trait Environments: Send + Sync + 'static {
     ) -> Result<EnvironmentSpec> {
         let spec = self.plan(plan, bundle_dir, space)?;
         Ok(crate::env::with_steps(spec, steps, bundle_dir, bundle))
+    }
+
+    /// As `plan_with_steps`, inside an image (stage 4.3): the interpreter
+    /// is chosen among the image's, and the image's id is part of the key
+    /// (`platform.image`). Only a kind with images implements it.
+    fn plan_on_image(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+        image: &ImageUse,
+    ) -> Result<EnvironmentSpec> {
+        let _ = (plan, bundle_dir, space, steps, bundle, image);
+        Err(crate::error::unsupported_here(
+            "this backend has no images: only the `podman` kind plans an environment inside one",
+        ))
     }
 
     /// Whether the finished environment was built for another platform

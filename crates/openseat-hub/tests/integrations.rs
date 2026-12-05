@@ -995,6 +995,7 @@ async fn with_a_version(f: &Fixture, space: model::Space) -> model::Space {
                 "region": { "type": "string", "default": "EMEA" }
             }))
             .unwrap(),
+            image_id: None,
         })
         .await
         .unwrap();
@@ -1030,6 +1031,7 @@ async fn bound_space(
         node_id: f.app.deployer.config().node_id.clone(),
         external: None,
         backend: None,
+        container_uid: None,
     };
     f.app.store.insert_space(&space).await.unwrap();
     // Its active version, stored: the store refuses a space that points at

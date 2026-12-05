@@ -314,6 +314,7 @@ impl<S: Store + 'static> Deployer<S> {
                 secrets_revision: 0,
                 node_id: self.inner.config.node_id.clone(),
                 backend: None,
+                container_uid: None,
             };
             match store.insert_space(&space).await {
                 Ok(()) => {
@@ -1906,6 +1907,7 @@ impl<S: Store + 'static> Deployer<S> {
             },
             params: planned.params.clone(),
             backend: Some(restored.backend.clone()),
+            image_id: None,
         };
         if let VersionPlan::Job(job) = &planned.plan {
             // A job starts no instance. A document is rendered now, so
@@ -2148,6 +2150,7 @@ impl<S: Store + 'static> Deployer<S> {
                 settings: started.settings.clone(),
                 params: planned.params.clone(),
                 backend: Some(restored.backend.clone()),
+                image_id: None,
             })
             .await?;
         if version.number != started.number {

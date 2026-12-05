@@ -25,6 +25,13 @@ pub async fn create(
     Json(body): Json<RebuildRequest>,
 ) -> ApiResult<Response> {
     caller.require_admin()?;
+    // Choosing spaces by their image is piece 4.3-I's; until then the
+    // field is refused, never ignored.
+    if body.image.is_some() {
+        return Err(invalid(
+            "`image`: rebuilding the spaces of an image is not built in this release yet",
+        ));
+    }
     // A move builds on its target alone; a rebuild in place on the
     // backend of each space. Only backends with spaces count: a rebuild
     // of all spaces builds nothing on a backend without any (F10 of the

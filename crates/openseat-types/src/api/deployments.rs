@@ -188,6 +188,9 @@ pub struct Deployment {
     /// What its backend lacks, said in its log as well (stage 4).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The image it built on, on a backend with images (stage 4.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<super::images::ImageRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +350,7 @@ mod tests {
                 created_at: ts("2026-11-29T12:00:00Z"),
                 finished_at: None,
                 warnings: Vec::new(),
+                image: None,
             },
             json!({
                 "id": ID, "space": "sales-dashboard", "bundle_id": BUNDLE,
@@ -383,6 +387,7 @@ mod tests {
                 created_at: ts("2026-11-29T12:00:00Z"),
                 finished_at: Some(ts("2026-11-29T12:03:00Z")),
                 warnings: Vec::new(),
+                image: None,
             },
             json!({
                 "id": ID, "space": "sales-dashboard", "bundle_id": BUNDLE,

@@ -4,6 +4,7 @@ use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::deployments::DeploymentTrigger;
 use openseat_types::api::hub_socket::AttachedAs;
+pub use openseat_types::api::images::ImageState;
 use openseat_types::api::integrations::{ConnectionState, Endpoints, IntegrationKind, Template};
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::{RunState, RunTrigger};
@@ -112,6 +113,12 @@ pub struct Space {
     /// prepared for it. Not covered by `revision`: only
     /// [`crate::repo::BackendRepo`] writes it; `update_space` leaves it alone.
     pub backend: Option<String>,
+    /// The container-side id of the space on a `podman` backend (stage
+    /// 4.3, C76). `None` until the first allocation. Not covered by
+    /// `revision`: only [`crate::repo::SpaceRepo::allocate_container_uid`]
+    /// writes it; `insert_space` and `update_space` leave it alone, and
+    /// it is freed with the space.
+    pub container_uid: Option<u32>,
 }
 
 impl Space {
@@ -799,6 +806,9 @@ pub struct Version {
     /// The backend it was made on (stage 4). `None` for a version from
     /// before migration 17 until the Hub assigns it.
     pub backend: Option<String>,
+    /// The image id it runs on (stage 4.3, C81). `None` on a backend
+    /// without images.
+    pub image_id: Option<String>,
 }
 
 /// A restored environment.
@@ -1326,6 +1336,32 @@ pub struct ProtectionCheck {
     pub kind_version: String,
     /// The declarations, as JSON.
     pub result: String,
+}
+
+/// What the Hub found in one image id (stage 4.3, C81): the row of
+/// `images`. The first record of an id is kept: a later record of it
+/// changes only `checked_at`, `state` and `reason`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageRow {
+    pub image_id: String,
+    /// The configured name the id was first seen under.
+    pub name: String,
+    /// The backend it was found on.
+    pub backend: String,
+    pub first_seen_at: Millis,
+    pub checked_at: Millis,
+    /// The platform of its environments, from the image's self-test.
+    pub os: String,
+    pub os_version: String,
+    pub arch: String,
+    /// JSON: the interpreters as configured when the id was first seen.
+    pub interpreters: String,
+    /// JSON: the tools as configured when the id was first seen.
+    pub tools: String,
+    pub r_platform: Option<String>,
+    pub state: ImageState,
+    /// Why it is `unusable`.
+    pub reason: Option<String>,
 }
 
 /// A rebuild of spaces (stage 4).

@@ -219,6 +219,13 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::R,
         Guard::First(spaces::RAISE_SECRETS_REVISION),
     ),
+    (
+        "allocate_container_uid",
+        Kind::K,
+        Guard::Advisory(spaces::CONTAINER_UIDS.0),
+    ),
+    // images.rs
+    ("record_image", Kind::R, Guard::None),
     // addresses.rs
     ("insert_address", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("delete_address", Kind::S, Guard::First(spaces::LOCK_SPACE)),

@@ -329,6 +329,16 @@ const UNDO_17: [&str; 12] = [
     "DELETE FROM schema_migrations WHERE number = 17",
 ];
 
+/// Undoes the eighteenth migration: the `podman` kind's table and
+/// columns go, the index before its column.
+const UNDO_18: [&str; 5] = [
+    "DROP TABLE images",
+    "ALTER TABLE versions DROP COLUMN image_id",
+    "DROP INDEX spaces_container_uid",
+    "ALTER TABLE spaces DROP COLUMN container_uid",
+    "DELETE FROM schema_migrations WHERE number = 18",
+];
+
 /// Undoes the thirteenth migration: the columns, tables and index it
 /// added go.
 const UNDO_13: [&str; 8] = [
@@ -457,7 +467,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     stage_1_database(&path).await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 17);
+    assert_eq!(SqliteStore::schema_version(), 18);
 
     // Every row is as it was.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
@@ -635,7 +645,9 @@ async fn a_stage_1_database_is_upgraded_in_place() {
             .unwrap();
     assert_eq!(
         applied,
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+        ]
     );
     let broken = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&pool)
@@ -696,8 +708,9 @@ async fn a_device_code_that_waits_through_the_fifth_migration_gets_its_network_a
     SqliteStore::open(&path, NOW).await.unwrap().close().await;
     // The database as the fourth migration left it, with a code waiting.
     let pool = one_connection(&path).await.unwrap();
-    for sql in UNDO_17
+    for sql in UNDO_18
         .into_iter()
+        .chain(UNDO_17)
         .chain(UNDO_16)
         .chain(UNDO_15)
         .chain(UNDO_14)
@@ -788,8 +801,9 @@ async fn a_database_of_stage_2a_takes_custom_domains_after_the_sixth_migration()
         store.close().await;
     }
     let pool = one_connection(&path).await.unwrap();
-    for sql in UNDO_17
+    for sql in UNDO_18
         .into_iter()
+        .chain(UNDO_17)
         .chain(UNDO_16)
         .chain(UNDO_15)
         .chain(UNDO_14)
@@ -922,8 +936,9 @@ async fn a_database_of_milestone_2b2_takes_the_hub_socket_tables_after_the_eight
         store.close().await;
     }
     let pool = one_connection(&path).await.unwrap();
-    for sql in UNDO_17
+    for sql in UNDO_18
         .into_iter()
+        .chain(UNDO_17)
         .chain(UNDO_16)
         .chain(UNDO_15)
         .chain(UNDO_14)
@@ -983,8 +998,9 @@ async fn a_database_of_stage_2b_takes_the_schedules_after_the_ninth_migration() 
         store.close().await;
     }
     let pool = one_connection(&path).await.unwrap();
-    for sql in UNDO_17
+    for sql in UNDO_18
         .into_iter()
+        .chain(UNDO_17)
         .chain(UNDO_16)
         .chain(UNDO_15)
         .chain(UNDO_14)
@@ -1017,7 +1033,7 @@ async fn a_database_of_stage_2b_takes_the_schedules_after_the_ninth_migration() 
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 17);
+    assert_eq!(SqliteStore::schema_version(), 18);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     // No space has a schedule, and every run has no firing.
     assert!(store.list_schedules().await.unwrap().is_empty());
@@ -1042,8 +1058,9 @@ async fn a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration() {
         store.close().await;
     }
     let pool = one_connection(&path).await.unwrap();
-    for sql in UNDO_17
+    for sql in UNDO_18
         .into_iter()
+        .chain(UNDO_17)
         .chain(UNDO_16)
         .chain(UNDO_15)
         .chain(UNDO_14)
@@ -1078,7 +1095,7 @@ async fn a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration() {
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 17);
+    assert_eq!(SqliteStore::schema_version(), 18);
     // Every user gets mail, and no space has settings.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
     assert!(!ada.mail_off);
@@ -1115,8 +1132,9 @@ async fn a_database_of_milestone_3a2_follows_nothing_after_the_eleventh_migratio
         store.close().await;
     }
     let pool = one_connection(&path).await.unwrap();
-    for sql in UNDO_17
+    for sql in UNDO_18
         .into_iter()
+        .chain(UNDO_17)
         .chain(UNDO_16)
         .chain(UNDO_15)
         .chain(UNDO_14)
@@ -1169,8 +1187,9 @@ async fn a_database_of_stage_3a_keeps_its_deployments_through_the_twelfth_migrat
         store.close().await;
     }
     let pool = one_connection(&path).await.unwrap();
-    for sql in UNDO_17
+    for sql in UNDO_18
         .into_iter()
+        .chain(UNDO_17)
         .chain(UNDO_16)
         .chain(UNDO_15)
         .chain(UNDO_14)
@@ -1246,7 +1265,12 @@ async fn a_database_before_the_fifteenth_migration_keeps_its_versions_and_runs()
         store.close().await;
     }
     let pool = one_connection(&path).await.unwrap();
-    for sql in UNDO_17.into_iter().chain(UNDO_16).chain(UNDO_15) {
+    for sql in UNDO_18
+        .into_iter()
+        .chain(UNDO_17)
+        .chain(UNDO_16)
+        .chain(UNDO_15)
+    {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
     let (space_id, version_id): (String, String) =
@@ -1290,8 +1314,9 @@ async fn a_database_of_stage_3b_keeps_its_sessions_through_the_fourteenth_migrat
         store.close().await;
     }
     let pool = one_connection(&path).await.unwrap();
-    for sql in UNDO_17
+    for sql in UNDO_18
         .into_iter()
+        .chain(UNDO_17)
         .chain(UNDO_16)
         .chain(UNDO_15)
         .chain(UNDO_14)
@@ -1322,7 +1347,7 @@ async fn a_database_before_the_sixteenth_migration_keeps_its_output_schedule_and
         store.close().await;
     }
     let pool = one_connection(&path).await.unwrap();
-    for sql in UNDO_17.into_iter().chain(UNDO_16) {
+    for sql in UNDO_18.into_iter().chain(UNDO_17).chain(UNDO_16) {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
     // A published output, a schedule and mail settings, as the fifteenth
@@ -1362,7 +1387,7 @@ async fn a_database_before_the_sixteenth_migration_keeps_its_output_schedule_and
     pool.close().await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 17);
+    assert_eq!(SqliteStore::schema_version(), 18);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     let kept = store.run(run).await.unwrap().expect("the run");
     assert_eq!(kept.variant, "");
@@ -1431,12 +1456,13 @@ async fn the_schema_is_described_and_compared() {
     let path = dir.path().join("hub.db");
     let store = SqliteStore::open(&path, NOW).await.unwrap();
     let schema = store.schema().await.unwrap();
-    // The tables of the seventeen migrations and their record. A
+    // The tables of the eighteen migrations and their record. A
     // migration that adds or drops a table changes this number: set it to
     // the new count, and describe the new table below if it holds a flag.
+    // (`images`, of the eighteenth, holds none.)
     assert_eq!(
         schema.tables.len(),
-        48,
+        49,
         "the number of tables changed; update it here after a migration: {:?}",
         schema.tables.keys()
     );
@@ -1695,6 +1721,7 @@ mod naive {
             secrets_revision: 0,
             node_id: "node-1".to_owned(),
             backend: None,
+            container_uid: None,
         };
         real.insert_space(&space).await.unwrap();
         let options = SqliteConnectOptions::new()
@@ -2025,6 +2052,36 @@ async fn database_at_16(path: &std::path::Path) -> sqlx::SqlitePool {
     pool
 }
 
+async fn database_at_17(path: &std::path::Path) -> sqlx::SqlitePool {
+    let pool = database_at_16(path).await;
+    sqlx::raw_sql(include_str!("../migrations/sqlite/0017_backends.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool
+}
+
+#[tokio::test]
+async fn the_eighteenth_migration_undone_gives_the_schema_of_17_back() {
+    let dir = TempDir::new().unwrap();
+    let at_17 = database_at_17(&dir.path().join("17.db")).await;
+    let want = schema(&at_17).await;
+    at_17.close().await;
+    assert!(!want.iter().any(|line| line.contains("container_uid")));
+
+    let path = dir.path().join("hub.db");
+    SqliteStore::open(&path, NOW).await.unwrap().close().await;
+    let pool = one_connection(&path).await.unwrap();
+    assert!(schema(&pool).await.iter().any(|l| l.contains("images")));
+    for sql in UNDO_18 {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    assert_eq!(schema(&pool).await, want);
+    pool.close().await;
+    // And forward again.
+    SqliteStore::open(&path, NOW).await.unwrap().close().await;
+}
+
 #[tokio::test]
 async fn the_seventeenth_migration_undone_gives_the_schema_of_16_back() {
     let dir = TempDir::new().unwrap();
@@ -2042,7 +2099,7 @@ async fn the_seventeenth_migration_undone_gives_the_schema_of_16_back() {
             .iter()
             .any(|l| l.contains("rebuild_spaces"))
     );
-    for sql in UNDO_17 {
+    for sql in UNDO_18.into_iter().chain(UNDO_17) {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
     assert_eq!(schema(&pool).await, want);
@@ -2059,7 +2116,7 @@ async fn a_database_of_stage_3d_takes_backends_and_changes_nothing_until_assigne
     stage_1_database(&path).await;
     SqliteStore::open(&path, NOW).await.unwrap().close().await;
     let pool = one_connection(&path).await.unwrap();
-    for sql in UNDO_17 {
+    for sql in UNDO_18.into_iter().chain(UNDO_17) {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
     // As stage 3d leaves it: a deployed space with its version, a space

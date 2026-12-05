@@ -30,8 +30,8 @@
 
 use crate::backend::{
     BoxFuture, Capabilities, Capacity, Check, DynBackend, EnvironmentRef, EnvironmentSpec,
-    Environments, HubSocketPlace, InstanceRef, ListedInstance, LogSink, ProbeResult, Protection,
-    RunRef, Status, unknown_instance,
+    Environments, FoundImage, HubSocketPlace, ImageUse, InstanceRef, ListedInstance, LogSink,
+    ProbeResult, Protection, RunRef, Status, unknown_instance,
 };
 use crate::env::{ResolveRequest, Resolved};
 use crate::error::Error as BackendError;
@@ -71,6 +71,36 @@ pub trait Records: Send + Sync + 'static {
     fn environment<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<String>>>;
     /// A backend's state. `None`: not recorded, which is taken as open.
     fn state<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<BackendState>>>;
+
+    /// The space's container-side id (stage 4.3, C76), if it has one.
+    /// Unsupported unless the records keep ids.
+    fn container_uid(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<u32>>> {
+        let _ = space;
+        Box::pin(async {
+            Err(crate::error::unsupported_here(
+                "these records keep no container-side ids",
+            ))
+        })
+    }
+
+    /// The space's container-side id: its own if it has one, else the
+    /// lowest from `first` to `last` that no space holds, recorded for it
+    /// in one step, so that two spaces at once get two ids. `None` when
+    /// every id of the range is held. Unsupported unless the records keep
+    /// ids.
+    fn allocate_container_uid(
+        &self,
+        space: SpaceId,
+        first: u32,
+        last: u32,
+    ) -> BoxFuture<'_, Result<Option<u32>>> {
+        let _ = (space, first, last);
+        Box::pin(async {
+            Err(crate::error::unsupported_here(
+                "these records keep no container-side ids",
+            ))
+        })
+    }
 }
 
 /// A backend of a kind: the interface and the environments it plans.
@@ -1048,6 +1078,38 @@ impl Backends {
             .plan_with_steps(plan, bundle_dir, space, steps, bundle)
     }
 
+    /// Plans an environment inside an image on the space's backend (stage
+    /// 4.3). Only a kind with images plans one.
+    pub async fn plan_on_image(
+        &self,
+        space: SpaceId,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        steps: &[PlanStep],
+        bundle: &str,
+        image: &ImageUse,
+    ) -> Result<EnvironmentSpec> {
+        self.of_space(space)
+            .await?
+            .backend
+            .plan_on_image(plan, bundle_dir, space, steps, bundle, image)
+    }
+
+    /// The images each configured backend found (stage 4.3): one entry
+    /// per backend, empty for a kind without images.
+    pub async fn images(&self) -> Vec<(String, Result<Vec<FoundImage>>)> {
+        let mut all = Vec::new();
+        for named in &self.named {
+            let found = named
+                .backend
+                .images()
+                .await
+                .map_err(|e| of_backend(named, e));
+            all.push((named.name.clone(), found));
+        }
+        all
+    }
+
     /// Whether the environment was built for another platform, asked of
     /// the backend recorded for it. `None` when none is recorded or there
     /// is no finished environment.
@@ -1216,6 +1278,7 @@ struct MemoryInner {
     runs: HashMap<RunId, VersionId>,
     environments: HashMap<String, String>,
     states: HashMap<String, BackendState>,
+    container_uids: HashMap<SpaceId, u32>,
 }
 
 impl MemoryRecords {
@@ -1291,5 +1354,32 @@ impl Records for MemoryRecords {
     fn state<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<BackendState>>> {
         let found = self.lock().states.get(name).copied();
         Box::pin(async move { Ok(found) })
+    }
+
+    fn container_uid(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<u32>>> {
+        let found = self.lock().container_uids.get(&space).copied();
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn allocate_container_uid(
+        &self,
+        space: SpaceId,
+        first: u32,
+        last: u32,
+    ) -> BoxFuture<'_, Result<Option<u32>>> {
+        let mut inner = self.lock();
+        let given = match inner.container_uids.get(&space) {
+            Some(own) => Some(*own),
+            None => {
+                let held: std::collections::HashSet<u32> =
+                    inner.container_uids.values().copied().collect();
+                let free = (first..=last).find(|uid| !held.contains(uid));
+                if let Some(uid) = free {
+                    inner.container_uids.insert(space, uid);
+                }
+                free
+            }
+        };
+        Box::pin(async move { Ok(given) })
     }
 }

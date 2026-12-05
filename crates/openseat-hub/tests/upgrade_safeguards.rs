@@ -12,6 +12,16 @@ mod types_dir;
 
 include!("common/safeguards_hub.rs");
 
+/// Undoes the eighteenth migration (stage 4.3), the index before its
+/// column; then [`UNDO_17`].
+const UNDO_18: [&str; 5] = [
+    "DROP TABLE images",
+    "ALTER TABLE versions DROP COLUMN image_id",
+    "DROP INDEX spaces_container_uid",
+    "ALTER TABLE spaces DROP COLUMN container_uid",
+    "DELETE FROM schema_migrations WHERE number = 18",
+];
+
 /// Undoes the seventeenth migration (stage 4): the database is as a Hub
 /// of stage 3 left it.
 const UNDO_17: [&str; 12] = [
@@ -36,7 +46,7 @@ async fn at_migration_16(database: &Path) {
         .connect()
         .await
         .unwrap();
-    for sql in UNDO_17 {
+    for sql in UNDO_18.into_iter().chain(UNDO_17) {
         sqlx::query(sql)
             .execute(&mut connection)
             .await

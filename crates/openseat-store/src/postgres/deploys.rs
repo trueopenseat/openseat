@@ -114,6 +114,7 @@ fn version_from(row: &PgRow) -> StoreResult<Version> {
         settings: json(row, "settings")?,
         params: json(row, "params")?,
         backend: get(row, "backend")?,
+        image_id: get(row, "image_id")?,
     })
 }
 
@@ -476,8 +477,9 @@ impl DeploymentRepo for PgStore {
                 sql(
                     "INSERT INTO versions (id, created_at, space_id, bundle_id, number, plan,
                         plan_version, definition_version, environment_id, interpreter_version,
-                        interpreter_path, settings, params, backend)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                        interpreter_path, settings, params, backend, image_id)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+                        $15)",
                 )
                 .bind(version.id.to_string())
                 .bind(version.created_at)
@@ -495,7 +497,8 @@ impl DeploymentRepo for PgStore {
                 .bind(
                     serde_json::to_string(&version.params).expect("declarations serialise to JSON"),
                 )
-                .bind(&version.backend),
+                .bind(&version.backend)
+                .bind(&version.image_id),
             )
             .await?;
             Ok(End::Commit(Version {

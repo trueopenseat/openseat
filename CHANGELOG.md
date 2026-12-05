@@ -4373,3 +4373,57 @@ Fixes of the root review of the helper's protocol 4 (C117).
   the stranger, and the helper gives the space one of the four ids of the
   test's range, 61186 among them; the entry was then the space's own and
   rightly given. It now names an id of the range that is not the space's.
+
+### Stage 4, piece 4.3-D: configuration, store and shapes of the `podman` kind
+
+- The configuration knows the kind `podman` and its table
+  `[backends.podman]`: `socket`, `runtime_user`, `space_uids`,
+  `build_uids`, `api_timeout` and `accept_version`, with the defaults of
+  the set-up (`openseat_types::podman`). At start the Hub refuses a second
+  `podman` entry, the table on an entry of another kind, ranges outside 1
+  to 65,535, ranges that overlap, a space range of more than 50,001 ids or
+  a build range of more than 1,000 (the set-up's runtime directories are
+  sized for that many), a build range smaller than `builds.concurrent`,
+  a `podman` entry without an `[[images]]` entry, and an entry whose
+  containers can exceed 936, the most the Hub lists from Podman at once:
+  2 × (`limits.host_instances` + `limits.concurrent_runs` +
+  `builds.concurrent`) + 32 (C116(3)). The message names each term.
+- `[[images]]`: `name`, `reference`, `python`, `r`, `tools` and
+  `r_platform`, checked at start. A Hub whose only real backend is
+  `podman` needs no interpreters of its own host. `hub.example.toml` has a
+  commented `podman` entry and one image.
+- A Hub with a `podman` entry does not start yet: the kinds' factory
+  refuses it ("built in 4.3-F"). `kinds::make` takes the records of
+  backends after `slots`.
+- `openseat-hub containers setup --print` and `containers recover
+  --print` take the socket, the runtime user and `accept_version` from the
+  configuration's `podman` entry, and the defaults without one
+  (`containers::Settings::from_config(&PodmanConfig)`, `Settings::of_hub`).
+- Migration 18 (SQLite and PostgreSQL): `spaces.container_uid` with a
+  unique index, `versions.image_id`, and the table `images`. A space's
+  container-side id is the lowest free one of a range, kept for the space,
+  and free again when the space is deleted; on PostgreSQL two allocations
+  at once are kept apart by an advisory key. The store has
+  `SpaceRepo::container_uid`, `SpaceRepo::allocate_container_uid` and the
+  new `ImageRepo` (`record_image`, `images`, `image`, `image_use`).
+- `InstanceSpec`, `RunSpec` and `EnvironmentSpec` have `image`. A spec
+  without one serialises as before, so spec hashes are unchanged, and an
+  environment key has the part `platform.image` only when there is an
+  image: the keys of `systemd` and `process` are unchanged. Tests pin the
+  keys and the specs of stage 3d byte for byte.
+- The interface gains `DynBackend::images()` (empty by default),
+  `Environments::plan_on_image` (unsupported by default),
+  `Backends::images` and `Backends::plan_on_image`, and
+  `Records::container_uid` and `Records::allocate_container_uid`
+  (unsupported by default; kept by the store and in memory).
+- Six error codes: `backend.image_unknown`, `backend.image_unusable`,
+  `backend.image_missing`, `backend.runtime_unavailable`,
+  `backend.runtime_refused` and `backend.uids_exhausted`. One route,
+  `GET /api/v1/admin/images`, which answers `501` until piece 4.3-I.
+  A space shows `container_uid`, a version and a deployment `image`, and a
+  space's detail may be `image_missing`. `RebuildRequest.image` is refused
+  with `400` until piece 4.3-I.
+- Changed tests: `podman` is no longer a kind of a later stage, and
+  `image_missing` no longer a detail of a newer Hub; the tests that read
+  them as unknown now use a name no stage has. The counts of error codes
+  (136), routes (91), tables (49) and migrations (18) follow the piece.

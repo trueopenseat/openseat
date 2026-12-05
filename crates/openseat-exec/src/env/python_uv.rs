@@ -216,6 +216,7 @@ mod tests {
             build_id: BuildId::new(),
             space_id: SpaceId::new(),
             private_space_id: None,
+            image: None,
         }
     }
 
