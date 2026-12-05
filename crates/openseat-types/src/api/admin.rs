@@ -28,6 +28,15 @@ pub struct ProtectionStatus {
     pub present: bool,
     /// Whether the configuration requires it.
     pub required: bool,
+    /// Whether the backend declares it not established yet: a deployment
+    /// that requires it is refused as pending, whatever was decided
+    /// before. `present` is then false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
+    /// When the state shown, or the last decided state behind a pending
+    /// one, was decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<super::Timestamp>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,11 +116,15 @@ mod tests {
                         name: Protection::FsIsolation,
                         present: true,
                         required: true,
+                        pending: false,
+                        decided_at: None,
                     },
                     ProtectionStatus {
                         name: Protection::NetworkPolicy,
                         present: false,
                         required: false,
+                        pending: true,
+                        decided_at: None,
                     },
                 ],
                 ready: true,
@@ -147,7 +160,8 @@ mod tests {
                     "name": "default", "kind": "systemd",
                     "protections": [
                         {"name": "fs_isolation", "present": true, "required": true},
-                        {"name": "network_policy", "present": false, "required": false}
+                        {"name": "network_policy", "present": false, "required": false,
+                         "pending": true}
                     ],
                     "ready": true
                 },

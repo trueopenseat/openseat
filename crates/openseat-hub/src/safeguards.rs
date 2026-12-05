@@ -12,7 +12,10 @@
 //! A protection a probe has decided stays decided until a probe decides
 //! it again ([`Decided`]): a probe that fails, or that does not get to a
 //! protection's attempts, leaves what an earlier one found, and is not
-//! recorded. At start each backend begins from its last recorded check, so
+//! recorded. What a probe decided is recorded before the safeguards act
+//! on it; one found missing or partial stays so until a probe that finds
+//! otherwise is recorded, and a record that cannot be read holds
+//! `distinct_identity` and `fs_isolation` missing until a probe decides. At start each backend begins from its last recorded check, so
 //! a restart while the helper is down keeps a protection found missing
 //! before; a protection is `Pending` only where no probe ever decided it.
 //! Stage 3d recorded no check (the table comes with stage 4), so nothing
@@ -351,42 +354,210 @@ pub fn start_refusal(
 
 /// The last decided state of each protection, per backend, for instances
 /// and for builds: what the safeguards keep while a later probe leaves a
-/// protection `Pending`. Shared by the [`Observer`], which updates it from
-/// each probe that answered, and the [`App`], which reads it.
+/// protection `Pending`, with when each was decided. Shared by the
+/// [`Observer`], which updates it from each probe that answered once that
+/// probe is recorded, and the [`App`], which reads it.
 #[derive(Default)]
 pub struct Decided {
-    by_backend: Mutex<HashMap<String, Capabilities>>,
+    by_backend: Mutex<HashMap<String, Last>>,
 }
+
+/// What [`Decided`] keeps of one backend.
+#[derive(Clone)]
+struct Last {
+    caps: Capabilities,
+    /// When each decided state was decided, by [`half`].
+    at: DecidedAt,
+}
+
+/// When each protection was last decided, for instances and for builds,
+/// keyed by [`half`]: also the `decided_at` of a recorded check.
+pub type DecidedAt = std::collections::BTreeMap<String, i64>;
+
+/// The key of a protection's state for instances or for builds.
+pub fn half(protection: openseat_exec::Protection, builds: bool) -> String {
+    format!(
+        "{}.{}",
+        protection.as_str(),
+        if builds { "builds" } else { "instances" }
+    )
+}
+
+/// The reason a protection is held missing when the last recorded check
+/// of its backend exists but cannot be read (C109).
+pub const UNREADABLE_RECORD: &str = "the last recorded check cannot be read";
 
 impl Decided {
     /// What the safeguards read for `name`: `live`, with each protection
-    /// it declares `Pending` taken from the last decided state.
+    /// it declares `Pending` taken from the last decided state, and each
+    /// one last decided missing or partial kept so until a probe that
+    /// finds otherwise is recorded ([`Observer::established`]).
     pub fn effective(&self, name: &str, live: &Capabilities) -> Capabilities {
         let decided = self.by_backend.lock().unwrap_or_else(|e| e.into_inner());
-        match decided.get(name) {
-            Some(last) => merged(live, last),
-            None => live.clone(),
+        let Some(last) = decided.get(name) else {
+            return live.clone();
+        };
+        let mut caps = merged(live, &last.caps);
+        for report in &mut caps.protections {
+            let Some(before) = last.caps.report(report.protection) else {
+                continue;
+            };
+            for (state, was) in [
+                (&mut report.instances, &before.instances),
+                (&mut report.builds, &before.builds),
+            ] {
+                if was.is_missing_or_partial() && !state.is_missing_or_partial() {
+                    *state = was.clone();
+                }
+            }
         }
+        caps
     }
 
-    /// Takes what a probe that answered established, and returns it with
-    /// what it left `Pending` taken from before.
-    fn take(&self, name: &str, live: &Capabilities) -> Capabilities {
-        let mut decided = self.by_backend.lock().unwrap_or_else(|e| e.into_inner());
-        let merged = match decided.get(name) {
-            Some(last) => merged(live, last),
+    /// When the state the safeguards read for `protection` of `name` was
+    /// decided, for instances or for builds; `None` when never.
+    pub fn decided_at(
+        &self,
+        name: &str,
+        protection: openseat_exec::Protection,
+        builds: bool,
+    ) -> Option<i64> {
+        let decided = self.by_backend.lock().unwrap_or_else(|e| e.into_inner());
+        decided
+            .get(name)
+            .and_then(|last| last.at.get(&half(protection, builds)).copied())
+    }
+
+    /// The last decided state of `name` as it would be after a probe that
+    /// answered with `live` at `now`, with when each was decided; not
+    /// taken until [`Decided::take`].
+    fn next(&self, name: &str, live: &Capabilities, now: i64) -> (Capabilities, DecidedAt) {
+        let decided = self.by_backend.lock().unwrap_or_else(|e| e.into_inner());
+        let last = decided.get(name);
+        let caps = match last {
+            Some(last) => merged(live, &last.caps),
             None => live.clone(),
         };
-        decided.insert(name.to_owned(), merged.clone());
-        merged
+        let mut at = last.map(|last| last.at.clone()).unwrap_or_default();
+        for report in &live.protections {
+            for (builds, state) in [(false, &report.instances), (true, &report.builds)] {
+                if !matches!(state, openseat_exec::Established::Pending { .. }) {
+                    at.insert(half(report.protection, builds), now);
+                }
+            }
+        }
+        (caps, at)
     }
 
-    /// Starts `name` from a recorded check, before anything is probed.
-    fn seed(&self, name: &str, recorded: Capabilities) {
+    /// Takes a decided state that was recorded.
+    fn take(&self, name: &str, caps: Capabilities, at: DecidedAt) {
         self.by_backend
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_owned(), recorded);
+            .insert(name.to_owned(), Last { caps, at });
+    }
+
+    /// Takes, of a decided state that could not be recorded, only what
+    /// is stricter than before: a protection decided missing or partial
+    /// stays so though the probe found it present, as the next start,
+    /// which reads the older record, would hold it. Returns what is kept.
+    fn take_stricter(&self, name: &str, caps: Capabilities, at: DecidedAt) -> Capabilities {
+        let mut decided = self.by_backend.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(before) = decided.get(name).cloned() else {
+            decided.insert(
+                name.to_owned(),
+                Last {
+                    caps: caps.clone(),
+                    at,
+                },
+            );
+            return caps;
+        };
+        let mut kept = Last { caps, at };
+        for report in &mut kept.caps.protections {
+            let Some(old) = before.caps.report(report.protection) else {
+                continue;
+            };
+            for (builds, state, was) in [
+                (false, &mut report.instances, &old.instances),
+                (true, &mut report.builds, &old.builds),
+            ] {
+                if was.is_missing_or_partial() && !state.is_missing_or_partial() {
+                    *state = was.clone();
+                    let key = half(report.protection, builds);
+                    match before.at.get(&key) {
+                        Some(at) => kept.at.insert(key, *at),
+                        None => kept.at.remove(&key),
+                    };
+                }
+            }
+        }
+        let caps = kept.caps.clone();
+        decided.insert(name.to_owned(), kept);
+        caps
+    }
+
+    /// Starts `name` from a recorded check, before anything is probed.
+    fn seed(&self, name: &str, recorded: Capabilities, at: DecidedAt) {
+        self.take(name, recorded, at);
+    }
+}
+
+/// The protections the record of a check holds, and when each was
+/// decided: its `decided_at`, or, in a record from before it was kept,
+/// the time of the check for each decided state.
+pub fn read_record(check: &ProtectionCheck) -> Result<(Capabilities, DecidedAt), String> {
+    let value: serde_json::Value =
+        serde_json::from_str(&check.result).map_err(|e| e.to_string())?;
+    let kept = value.get("decided_at").cloned();
+    let caps: Capabilities = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    let mut at = DecidedAt::new();
+    if let Some(kept) = kept {
+        at = serde_json::from_value(kept).map_err(|e| e.to_string())?;
+    } else {
+        for report in &caps.protections {
+            for (builds, state) in [(false, &report.instances), (true, &report.builds)] {
+                if !matches!(state, openseat_exec::Established::Pending { .. }) {
+                    at.insert(half(report.protection, builds), check.checked_at);
+                }
+            }
+        }
+    }
+    Ok((caps, at))
+}
+
+/// The record of a decided state: the protections, and `decided_at`.
+fn record_of(caps: &Capabilities, at: &DecidedAt) -> String {
+    let mut value = serde_json::to_value(caps).unwrap_or_default();
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "decided_at".to_owned(),
+            serde_json::to_value(at).unwrap_or_default(),
+        );
+    }
+    value.to_string()
+}
+
+/// What a backend whose last recorded check exists but cannot be read
+/// starts from: `distinct_identity` and `fs_isolation` held missing for
+/// instances and for builds until a probe decides them (C109), so that
+/// a record of a protection found missing is never read as nothing found.
+pub fn untrusted(kind: &str) -> Capabilities {
+    use openseat_exec::{Established, ProtectionReport};
+    let missing = Established::missing(UNREADABLE_RECORD);
+    Capabilities {
+        protections: [
+            openseat_exec::Protection::DistinctIdentity,
+            openseat_exec::Protection::FsIsolation,
+        ]
+        .into_iter()
+        .map(|protection| ProtectionReport {
+            protection,
+            instances: missing.clone(),
+            builds: missing.clone(),
+        })
+        .collect(),
+        ..Capabilities::uniform(kind, &Established::pending(UNREADABLE_RECORD))
     }
 }
 
@@ -558,32 +729,45 @@ impl Observer {
 
     /// Starts `name` from its last recorded check, when the backend of
     /// that name is of the same kind as then. Called once, at start,
-    /// before the backend establishes anything.
+    /// before the backend establishes anything. A check that exists but
+    /// cannot be read starts it [`untrusted`], and says so in the log.
     pub async fn start_from_record(&self, name: &str) {
+        let kind = self.kinds.get(name).cloned().unwrap_or_default();
         let check = match self.store.protections(name).await {
             Ok(Some(check)) => check,
             Ok(None) => return,
             Err(e) => {
-                tracing::warn!(backend = %name, "the last recorded protections cannot be read: {e}");
+                self.start_untrusted(name, &kind, &e.to_string());
                 return;
             }
         };
         if self.kinds.get(name).is_some_and(|kind| *kind != check.kind) {
             return;
         }
-        match serde_json::from_str::<Capabilities>(&check.result) {
-            Ok(caps) => self.decided.seed(name, caps),
-            Err(e) => tracing::warn!(
-                backend = %name,
-                "the last recorded protections cannot be read: {e}"
-            ),
+        match read_record(&check) {
+            Ok((caps, at)) => self.decided.seed(name, caps, at),
+            Err(e) => self.start_untrusted(name, &kind, &e),
         }
+    }
+
+    fn start_untrusted(&self, name: &str, kind: &str, why: &str) {
+        tracing::error!(
+            backend = %name,
+            "{UNREADABLE_RECORD} ({why}): `distinct_identity` and `fs_isolation` are held \
+             missing until a probe decides them, so the safeguards apply until then"
+        );
+        self.decided.seed(name, untrusted(kind), DecidedAt::new());
     }
 
     /// Takes what the backend `name` declares after a probe. `probed`:
     /// whether the probe answered; one that did not changes nothing and
     /// is not recorded. `at_start` writes the event for an unprotected
     /// backend whatever was seen before.
+    ///
+    /// What a probe decided is recorded before the safeguards read it, so
+    /// that the next start never begins from an older record than what
+    /// was acted on. When it cannot be recorded, only what is stricter
+    /// than before is taken.
     pub async fn established(
         &self,
         name: &str,
@@ -594,7 +778,33 @@ impl Observer {
     ) {
         let now = crate::state::now_ms();
         let caps = if probed {
-            self.decided.take(name, caps)
+            let (next, at) = self.decided.next(name, caps, now);
+            let check = ProtectionCheck {
+                backend: name.to_owned(),
+                kind: self
+                    .kinds
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| next.kind.clone()),
+                checked_at: now,
+                hub_version: openseat_types::VERSION.to_owned(),
+                kind_version,
+                result: record_of(&next, &at),
+            };
+            match self.store.record_protections(&check).await {
+                Ok(()) => {
+                    self.decided.take(name, next.clone(), at);
+                    next
+                }
+                Err(e) => {
+                    tracing::error!(
+                        backend = %name,
+                        "what the backend established cannot be recorded: {e}; only what is \
+                         stricter than before is taken"
+                    );
+                    self.decided.take_stricter(name, next, at)
+                }
+            }
         } else {
             self.decided.effective(name, caps)
         };
@@ -604,23 +814,6 @@ impl Observer {
         // found so.
         if let Some(metrics) = &self.metrics {
             metrics.set_backend_unprotected(name, missing.len() as u64);
-        }
-        if probed {
-            let check = ProtectionCheck {
-                backend: name.to_owned(),
-                kind: self
-                    .kinds
-                    .get(name)
-                    .cloned()
-                    .unwrap_or_else(|| caps.kind.clone()),
-                checked_at: now,
-                hub_version: openseat_types::VERSION.to_owned(),
-                kind_version,
-                result: serde_json::to_string(&caps).unwrap_or_default(),
-            };
-            if let Err(e) = self.store.record_protections(&check).await {
-                tracing::warn!(backend = %name, "what the backend established cannot be recorded: {e}");
-            }
         }
         let unprotected = caps.unprotected();
         let was = self
@@ -706,7 +899,11 @@ pub fn connect_deployer(app: &Arc<App>) {
     app.deployer
         .set_public_check(Arc::new(move || match weak.upgrade() {
             Some(app) => crate::api::spaces::public_refusal(&app),
-            None => Ok(()),
+            // A Hub that is going away makes no space public.
+            None => Err(Error::new(
+                ErrorCode::IsolationProtectionMissing,
+                "the Hub is stopping; no space is made public",
+            )),
         }));
 }
 
@@ -772,16 +969,112 @@ mod tests {
             caps
         };
         let decided = Decided::default();
+        // A probe that answered and was recorded.
+        let probe = |live: &Capabilities, now: i64| {
+            let (caps, at) = decided.next("b", live, now);
+            decided.take("b", caps.clone(), at);
+            caps
+        };
         // Never decided: pending stays pending.
         let pending = Capabilities::uniform("k", &Established::pending("no helper"));
         assert!(!decided.effective("b", &pending).unprotected());
         // Found missing, then a probe that leaves it pending.
         let missing = set(Established::missing("one user"));
-        assert!(decided.take("b", &missing).unprotected());
+        assert!(probe(&missing, 1).unprotected());
         assert!(decided.effective("b", &pending).unprotected());
-        assert!(decided.take("b", &pending).unprotected());
+        assert!(probe(&pending, 2).unprotected());
         // Decided again: present.
-        assert!(!decided.take("b", &set(Established::Tested)).unprotected());
+        assert!(!probe(&set(Established::Tested), 3).unprotected());
+        assert!(!decided.effective("b", &pending).unprotected());
+    }
+
+    /// The time kept for a protection is that of the probe that decided
+    /// it, not of a later one that left it pending (N-D4).
+    #[test]
+    fn a_protection_is_decided_at_the_time_of_the_probe_that_decided_it() {
+        use openseat_exec::{Established, Protection};
+        let decided = Decided::default();
+        let missing = Capabilities::uniform("k", &Established::missing("one user"));
+        let pending = Capabilities::uniform("k", &Established::pending("no helper"));
+        let (caps, at) = decided.next("b", &missing, 100);
+        decided.take("b", caps, at);
+        let (caps, at) = decided.next("b", &pending, 200);
+        assert_eq!(
+            at.get(&half(Protection::DistinctIdentity, false)),
+            Some(&100)
+        );
+        decided.take("b", caps.clone(), at.clone());
+        assert_eq!(
+            decided.decided_at("b", Protection::DistinctIdentity, true),
+            Some(100)
+        );
+        // As recorded at 200 and read at the next start.
+        let check = ProtectionCheck {
+            backend: "b".into(),
+            kind: "k".into(),
+            checked_at: 200,
+            hub_version: String::new(),
+            kind_version: String::new(),
+            result: record_of(&caps, &at),
+        };
+        let (read, read_at) = read_record(&check).unwrap();
+        assert_eq!(read, caps);
+        assert_eq!(read_at, at);
+        // A record from before `decided_at` was kept: the check's time.
+        let older = ProtectionCheck {
+            result: serde_json::to_string(&missing).unwrap(),
+            ..check
+        };
+        let (_, read_at) = read_record(&older).unwrap();
+        assert_eq!(
+            read_at.get(&half(Protection::FsIsolation, true)),
+            Some(&200)
+        );
+    }
+
+    /// What a probe decided that could not be recorded is taken only where
+    /// it is stricter: a protection decided missing stays missing though
+    /// the probe found it present, as the next start would read it
+    /// (N-D2).
+    #[test]
+    fn what_cannot_be_recorded_is_taken_only_where_it_is_stricter() {
+        use openseat_exec::Established;
+        let decided = Decided::default();
+        let missing = Capabilities::uniform("k", &Established::missing("one user"));
+        let present = Capabilities::uniform("k", &Established::Tested);
+        let (caps, at) = decided.next("b", &missing, 1);
+        decided.take("b", caps, at);
+        let (caps, at) = decided.next("b", &present, 2);
+        assert!(decided.take_stricter("b", caps, at).unprotected());
+        // Held although the backend declares it present now.
+        assert!(decided.effective("b", &present).unprotected());
+        let pending = Capabilities::uniform("k", &Established::pending("no helper"));
+        assert!(decided.effective("b", &pending).unprotected());
+        // Found missing again and not recorded: taken.
+        let (caps, at) = decided.next("b", &present, 3);
+        decided.take("b", caps, at);
+        let (caps, at) = decided.next("b", &missing, 4);
+        assert!(decided.take_stricter("b", caps, at).unprotected());
+        assert!(decided.effective("b", &pending).unprotected());
+    }
+
+    /// A record that cannot be read holds `distinct_identity` and
+    /// `fs_isolation` missing until a probe decides them (N-D2).
+    #[test]
+    fn an_unreadable_record_holds_the_two_protections_missing() {
+        use openseat_exec::{Established, Protection};
+        let decided = Decided::default();
+        decided.seed("b", untrusted("k"), DecidedAt::new());
+        let pending = Capabilities::uniform("k", &Established::pending("no helper"));
+        let held = decided.effective("b", &pending);
+        assert!(held.unprotected());
+        assert_eq!(
+            missing_or_partial(&held),
+            vec![Protection::FsIsolation, Protection::DistinctIdentity]
+        );
+        let present = Capabilities::uniform("k", &Established::Tested);
+        let (caps, at) = decided.next("b", &present, 1);
+        decided.take("b", caps, at);
         assert!(!decided.effective("b", &pending).unprotected());
     }
 }

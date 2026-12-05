@@ -817,11 +817,14 @@ whatever socket it is given.
 | `allow_unprotected` | true or false | `false` | For a test on this machine only. A Hub with an unprotected backend (see [`safeguards.backend_unprotected`](troubleshooting.md#safeguardsbackend_unprotected)) withholds external tokens and refuses to store secrets, integrations and connections; this key lifts that, so that every publisher gets every external token. It is accepted only with a loopback `server.listen` and `server.hub_host = "localhost"` or another loopback name. It also lifts the refusal to start over stored secrets, integrations and connections and over credential files. Every start logs a warning while it is set. |
 
 On a Hub with a `process` backend, content runs as the Hub's user. The
-configuration file and its directory must then not be writable by that
-user: content could set `allow_unprotected` for the next start. Make
-them root's, writable by root alone; `openseat-hub check` warns when the
-Hub's user (the owner of `server.data_dir`) can change or replace the
-file. The container image's configuration is root's already.
+configuration file and every directory above it must then not be
+writable by that user: content could set `allow_unprotected` for the
+next start. Make them root's, writable by root alone. `openseat-hub
+check`, the start log and the warnings of `openseat admin status` warn
+when the Hub's user (the owner of `server.data_dir`, with its primary and
+supplementary groups) can change the file, or replace it, a symbolic
+link to it, or a directory on the way from the root. The container
+image's configuration is root's already.
 
 A backend is *unprotected* when its probe or its declarations establish,
 for instances or for builds, `distinct_identity` missing or partial, or

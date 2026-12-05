@@ -53,18 +53,30 @@ pub async fn status_of(app: &App) -> AdminStatus {
         .find(|entry| entry.name == default)
         .cloned()
         .unwrap_or_else(|| app.config.default_backend().clone());
-    // As the safeguards read it: a protection a probe left pending shows
-    // what the last probe that decided it found.
-    let caps = app.protection_caps(&default).unwrap_or_else(|| {
+    // What the backend declares now, which is what a deployment that
+    // requires a protection reads: one a probe left pending is shown
+    // pending, not as what an earlier probe decided (C109).
+    let caps = app.capabilities(&default).unwrap_or_else(|| {
         Capabilities::uniform(&default, &Established::missing("not configured"))
     });
     let required = app.required_protections(&default);
     let protections: Vec<ProtectionStatus> = Protection::ALL
         .into_iter()
-        .map(|name| ProtectionStatus {
-            name,
-            present: has_protection(&caps, name),
-            required: required.contains(&name),
+        .map(|name| {
+            let kept = crate::state::exec_protections(&[name]).into_iter().next();
+            let pending = kept.and_then(|p| caps.report(p)).is_some_and(|r| {
+                matches!(r.instances, Established::Pending { .. })
+                    || matches!(r.builds, Established::Pending { .. })
+            });
+            ProtectionStatus {
+                name,
+                present: has_protection(&caps, name),
+                required: required.contains(&name),
+                pending,
+                decided_at: kept
+                    .and_then(|p| app.safeguards.decided_at(&default, p, false))
+                    .map(openseat_types::api::Timestamp::from_millis),
+            }
         })
         .collect();
     let ready = protections.iter().all(|p| p.present || !p.required);

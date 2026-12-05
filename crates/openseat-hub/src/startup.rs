@@ -4,7 +4,7 @@
 
 use crate::listener::{self, Server};
 use crate::state::{
-    App, BackendConnector, ServableDomains, StoreResolver, established_text, now_ms, warnings,
+    App, BackendConnector, ServableDomains, StoreResolver, established_text, now_ms,
 };
 use crate::{api, config, shutdown};
 use openseat_auth::Auth;
@@ -944,6 +944,7 @@ async fn build_app(
         detects: Arc::default(),
         checker,
         safeguards: observer.decided(),
+        config_file_warning: std::sync::OnceLock::new(),
     });
     app.hub_sockets.attach(&app);
     crate::follow::set_up(&app);
@@ -996,6 +997,11 @@ pub fn server(app: &Arc<App>) -> Arc<Server> {
 /// Puts right what a Hub that stopped half-way left, and takes the
 /// instances that kept running back into service.
 pub async fn recover(app: &App) -> Result<(), String> {
+    // No deployment starts before the deployer asks the Hub about
+    // `public` spaces (C50).
+    if !app.deployer.has_public_check() {
+        return Err("the deployer has no check of public spaces".into());
+    }
     let report = app
         .deployer
         .recover()
@@ -1377,8 +1383,16 @@ async fn watch_per_user_access(app: Arc<App>) {
 
 /// Says at start what an operator must know: the standing warning of a
 /// testing-only backend first, then each missing protection by name.
+/// Keeps the warning about a configuration file at `path` that the Hub's
+/// user can change, for the start log and `admin status`, and returns it.
+pub fn note_config_file(app: &App, path: &Path) -> Option<String> {
+    let warning = crate::check::writable_config_warning(&app.config, path)?;
+    let _ = app.config_file_warning.set(warning.clone());
+    Some(warning)
+}
+
 fn announce(app: &App) {
-    for warning in warnings(&app.config, &app.all_capabilities()) {
+    for warning in app.warnings() {
         tracing::warn!("{warning}");
     }
     for name in app.backends.names() {
@@ -1443,6 +1457,7 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("telemetry cannot be set up: {e:?}"))?;
     let app = build(config, Some(telemetry.metrics().clone())).await?;
     let tls = listener::tls_config(&app.config, &app.certificates)?;
+    note_config_file(&app, config_path);
     announce(&app);
     recover(&app).await?;
 

@@ -4198,3 +4198,67 @@ to S8). `docs/platforms.md` ("The shim") says what holds where.
   and `uncovered_addresses`.
 - `research.yml` runs `tests/research/podman-step0b.sh` with all its
   sections, with a timeout of 120 minutes.
+
+### Stage 4, piece 4.1-D: changed after its second review
+
+- `public` is asked again when a deployment becomes active (N-D1). The
+  plan asks the check of `public` spaces, as before. The activation asks
+  again where it applies `[access]`: if a protection was found missing
+  while the deployment was built, the space keeps its visibility, the
+  deployment still succeeds, and its log says
+  ``[access] visibility = "public"` was not applied``. A deployer with no
+  check set now refuses every `public` (`isolation.protection_missing`).
+  `Deployer::set_public_check` replaces an earlier check. New:
+  `Deployer::has_public_check` and `openseat_deploy::allow_public()`,
+  which the deployer's own tests set explicitly. The Hub sets its check
+  when it is built, `startup::recover` refuses to start deployments
+  without one, and the Hub's check refuses once the Hub is going away.
+- A restart no longer forgets a recorded "missing" (N-D2).
+  - A recorded check that exists but cannot be read (a store error, or a
+    `result` that no longer parses) holds `distinct_identity` and
+    `fs_isolation` missing ("the last recorded check cannot be read")
+    until a probe decides them. This is logged as an error and shown by
+    `check` and `admin status`.
+  - What a probe decided is recorded before the safeguards act on it. A
+    protection decided missing or partial stays so, even while the
+    backend declares it present, until a probe that finds otherwise has
+    been recorded. When the record cannot be written, the Hub logs an
+    error and takes only what is stricter than before.
+- Decision times (N-D4).
+  - The recorded check keeps `decided_at`: for each protection, for
+    instances and for builds, the time of the probe that decided it. A
+    record without it counts its time of check.
+  - `check` says `as decided by an earlier probe (<protection> at
+    <time>)`.
+  - `admin status` (`backend.protections`) is now read from what the
+    backend declares, as deployments read it. A protection pending there
+    is `present: false` with the new `pending: true`, never present. The
+    new `decided_at` says when the protection was last decided, and the
+    CLI shows `PENDING: not established yet, last decided at <time>`.
+  - `GET /admin/backends` and `admin status` `backends` show a
+    protection that is pending now, but was decided present before, as
+    `pending`, with "last decided present (...) at <time>" in its
+    reason. Each `ProtectionInfo` has the new `decided_at`.
+    `established_at` stays the time of the last probe that answered.
+- `docs/troubleshooting.md`, `isolation.protection_missing`, now covers
+  the cases beyond `process` (N-D3):
+  - a `systemd` backend found unprotected, or whose record cannot be
+    read;
+  - every way a space becomes public, including the project file at
+    plan and at activation;
+  - a backend that is only undecided.
+- The warning about a configuration file the Hub's user can change (F9)
+  is now also in the start log and in the warnings of `admin status`
+  (`startup::note_config_file`, `App::config_file_warning`).
+  - It checks every directory up to the root.
+  - For a symbolic link, it checks both the directory of the link and
+    that of its target.
+  - It counts the Hub user's supplementary groups. These are this
+    process's own groups when the Hub user runs it, and otherwise come
+    from `/etc/passwd` and `/etc/group`.
+  - It still applies only to backends whose content runs as the Hub's
+    user.
+- Changed test: `a_protection_found_missing_stays_so_while_probes_fail`
+  now expects `check`'s new wording (`as decided by an earlier probe
+  (distinct_identity.instances at <time>`). The time is the same as
+  before.
