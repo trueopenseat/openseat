@@ -1,0 +1,855 @@
+#!/usr/bin/env bash
+# Research for stage 4, Step 0b: the experiments the second revision of the
+# Podman design rests on. Not a test of the Hub: nothing of the Hub is built
+# or run. The conventions are those of podman-step0.sh: every experiment
+# prints its commands and their output, and one result line
+#
+#   S0R|<arch>|<experiment>|<verdict>|<what was observed>
+#
+# with verdict PASS or FAIL against the design's pass condition, or INFO for
+# a measurement. A failed experiment never fails the job.
+#
+# Run as root on a disposable, normally booted host (a CI runner). It
+# creates users, changes /etc/subuid, adds a network interface, changes
+# the runtime user's manager and may install packages.
+#
+#   sudo tests/research/podman-step0b.sh [SECTION...]
+#
+# Sections: V U A Z F8 S8 IMG B1 UNS OOM LOG N6 R3 ZU (default: all, in
+# order).
+#
+# Z sets the host up exactly as the design's set-up script would: the
+# package's own tmpfiles file first, then the set-up's own file. ZU undoes
+# the set-up and compares every path of the package with what it was.
+
+set -u
+export LC_ALL=C
+
+if [ "$(id -u)" != 0 ]; then
+  echo "run as root" >&2
+  exit 2
+fi
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+ARCH=$(uname -m)
+HUB=openseat
+RT=openseat-runtime
+OTHER=os-other
+SUB_START=1000000
+SUB_COUNT=65536
+SOCKDIR=/run/openseat-podman
+# The design's two trees of the podman kind (C88 onward of the design).
+P=/var/lib/openseat-podman
+R=/run/openseat-ctr
+WORK=$(mktemp -d /tmp/os-s0b.XXXXXX)
+chmod 755 "$WORK"
+ALPINE_TAG=docker.io/library/alpine:3.20
+PYTHON_TAG=docker.io/library/python:3.13-alpine
+API=v4.0.0
+SHIM=/usr/lib/os-s0b/shim
+FIXTURE=$ROOT/tests/research/fixtures/podman-create.json
+
+res() { echo "S0R|$ARCH|$1|$2|$3"; }
+sec() { echo; echo "================ $* ================"; }
+show() {
+  echo "+ $*"
+  timeout "${T:-90}" bash -c '"$@"' _ "$@" > "$WORK/out" 2>&1
+  local rc=$?
+  sed -n "1,${H:-40}p" "$WORK/out" | sed 's/^/  | /'
+  echo "  = exit $rc"
+  return $rc
+}
+out() { cat "$WORK/out"; }
+one() { out | tr '\n' ' ' | cut -c1-"${1:-200}"; }
+
+ruid() { id -u "$RT"; }
+CLEAN_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+asrt() {
+  local u
+  u=$(ruid)
+  (cd / && sudo -u "$RT" env -i PATH="$CLEAN_PATH" HOME="/var/lib/$RT" USER="$RT" LOGNAME="$RT" \
+    XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" "$@")
+}
+# shellcheck disable=SC2086
+pm() { asrt podman ${OS_S0_PODMAN_ARGS:-} "$@"; }
+ashub() { (cd / && sudo -u "$HUB" env -i PATH="$CLEAN_PATH" HOME=/ "$@"); }
+asother() { (cd / && sudo -u "$OTHER" env -i PATH="$CLEAN_PATH" HOME="/home/$OTHER" "$@"); }
+usys() { env -i PATH="$CLEAN_PATH" systemctl --user -M "$RT@" "$@"; }
+migrate() { pm system migrate >/dev/null 2>&1; }
+rt_up() {
+  local u i
+  u=$(ruid)
+  systemctl start "user-runtime-dir@$u.service" "user@$u.service" >/dev/null 2>&1
+  for i in $(seq 1 30); do [ -S "/run/user/$u/bus" ] && break; sleep 1; done
+  migrate
+  # The API service, if it was set up.
+  usys start s0b-podman.service >/dev/null 2>&1
+  for i in $(seq 1 30); do [ -S "$SOCKDIR/podman.sock" ] && break; sleep 1; done
+}
+hostuid() { ps -o uid= -p "$1" 2>/dev/null | tr -d ' '; }
+cpid() { pm inspect -f '{{.State.Pid}}' "$1" 2>/dev/null; }
+# The host id of a container's id, under the runtime's single mapping:
+# container 0 is the runtime, container n is SUB_START + n - 1.
+hid() { echo $((SUB_START + $1 - 1)); }
+# Maintenance: container root with the capabilities over mapped ids only.
+M=(run --rm --network=none --user 0:0 --cap-drop=all --cap-add=CHOWN,DAC_OVERRIDE,FOWNER,FSETID --security-opt=no-new-privileges)
+
+export RT HUB OTHER CLEAN_PATH
+export -f ruid asrt pm ashub asother usys
+
+# Connects to each target and says what happened. Targets: name=host:port
+# ([v6]:port, %auto is the first interface that is not loopback),
+# name=/path (a Unix socket), name=dns:<name> (a lookup only).
+cat > "$WORK/probe.py" <<'EOF'
+import os, socket, sys
+def iface():
+    for n in sorted(os.listdir("/sys/class/net")):
+        if n != "lo":
+            return n
+    return "lo"
+for t in sys.argv[1:]:
+    name, _, rest = t.partition("=")
+    try:
+        if rest.startswith("dns:"):
+            r = socket.getaddrinfo(rest[4:], 443, type=socket.SOCK_STREAM)
+            print(f"{name} REACHED {r[0][4][0]}")
+            continue
+        if rest.startswith("/"):
+            s = socket.socket(socket.AF_UNIX)
+            s.settimeout(3)
+            s.connect(rest)
+        else:
+            host, port = rest.rsplit(":", 1)
+            host = host.strip("[]").replace("%auto", "%" + iface())
+            if not host or host == "-":
+                print(f"{name} SKIPPED no address")
+                continue
+            ai = socket.getaddrinfo(host, int(port), type=socket.SOCK_STREAM)[0]
+            s = socket.socket(ai[0], ai[1])
+            s.settimeout(3)
+            s.connect(ai[4])
+        print(f"{name} REACHED")
+        s.close()
+    except Exception as e:
+        print(f"{name} REFUSED {type(e).__name__}: {e}")
+EOF
+# A Unix socket server that prints the peer's credentials of each
+# connection, answers "hello", and runs until killed.
+cat > "$WORK/userve.py" <<'EOF'
+import os, socket, struct, sys
+path, mode = sys.argv[1], int(sys.argv[2], 8)
+try:
+    os.unlink(path)
+except FileNotFoundError:
+    pass
+s = socket.socket(socket.AF_UNIX)
+s.bind(path)
+if mode:
+    os.chmod(path, mode)
+s.listen(8)
+print("listening", path, flush=True)
+while True:
+    c, _ = s.accept()
+    pid, uid, gid = struct.unpack("3i", c.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    print(f"peer pid={pid} uid={uid} gid={gid}", flush=True)
+    try:
+        c.sendall(b"hello\n")
+    except OSError:
+        pass
+    c.close()
+EOF
+# A forward proxy for CONNECT on a Unix socket: a stand-in for the Hub's.
+cat > "$WORK/proxy.py" <<'EOF'
+import os, socket, sys, threading
+path = sys.argv[1]
+def pipe(a, b):
+    try:
+        while True:
+            d = a.recv(65536)
+            if not d:
+                break
+            b.sendall(d)
+    except OSError:
+        pass
+    finally:
+        for x in (a, b):
+            try:
+                x.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+def handle(c):
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        d = c.recv(4096)
+        if not d:
+            c.close(); return
+        buf += d
+    head, _, rest = buf.partition(b"\r\n\r\n")
+    line = head.split(b"\r\n")[0].decode()
+    meth, target, _ = line.split(" ", 2)
+    if meth != "CONNECT":
+        c.sendall(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n"); c.close(); return
+    host, port = target.rsplit(":", 1)
+    print("CONNECT", target, flush=True)
+    try:
+        u = socket.create_connection((host, int(port)), timeout=20)
+    except OSError as e:
+        c.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n"); c.close(); return
+    c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+    if rest:
+        u.sendall(rest)
+    threading.Thread(target=pipe, args=(c, u), daemon=True).start()
+    pipe(u, c)
+try:
+    os.unlink(path)
+except FileNotFoundError:
+    pass
+s = socket.socket(socket.AF_UNIX)
+s.bind(path)
+os.chmod(path, 0o600)
+s.listen(64)
+print("proxy listening", path, flush=True)
+while True:
+    c, _ = s.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+EOF
+# The relay inside a build: TCP on loopback to the proxy's Unix socket. A
+# stand-in for the shim's relay (moved from the helper's).
+cat > "$WORK/relay.py" <<'EOF'
+import socket, sys, threading
+port, path = int(sys.argv[1]), sys.argv[2]
+def pipe(a, b):
+    try:
+        while True:
+            d = a.recv(65536)
+            if not d:
+                break
+            b.sendall(d)
+    except OSError:
+        pass
+    finally:
+        for x in (a, b):
+            try:
+                x.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+l = socket.socket()
+l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+l.bind(("127.0.0.1", port))
+l.listen(64)
+print("relay listening", port, flush=True)
+while True:
+    c, _ = l.accept()
+    u = socket.socket(socket.AF_UNIX)
+    u.connect(path)
+    threading.Thread(target=pipe, args=(c, u), daemon=True).start()
+    threading.Thread(target=pipe, args=(u, c), daemon=True).start()
+EOF
+chmod 644 "$WORK"/*.py
+
+########################################################################
+s_V() {
+  sec "V: versions and the host"
+  show sh -c 'grep PRETTY_NAME /etc/os-release; uname -srm; systemctl --version | head -1'
+  T=600 H=5 show sh -c 'DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends podman uidmap slirp4netns passt crun systemd-container jq dbus-user-session gcc libc6-dev acl iproute2 >/dev/null; echo installed'
+  local p
+  for p in fuse-overlayfs catatonit netavark aardvark-dns; do
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$p" >/dev/null 2>&1 || echo "  | optional package $p not installed"
+  done
+  res V1 INFO "packages: $(dpkg-query -W -f='${Package}=${Version} ' podman crun conmon passt uidmap systemd acl 2>/dev/null)"
+  res V2 INFO "filesystems: /var/lib $(stat -fc %T /var/lib), /run $(stat -fc %T /run); tmpfs ACLs: $(grep -o 'CONFIG_TMPFS_POSIX_ACL=.' "/boot/config-$(uname -r)" 2>/dev/null || echo unknown)"
+}
+
+s_U() {
+  sec "U: users, subordinate ids, lingering, images"
+  getent passwd "$HUB" >/dev/null || useradd --system --no-create-home --home-dir /var/lib/openseat --shell /usr/sbin/nologin "$HUB"
+  getent passwd "$OTHER" >/dev/null || useradd --create-home --shell /bin/bash "$OTHER"
+  # What the set-up script does: a system user with a home of its own,
+  # closed, and one range of subordinate ids.
+  getent passwd "$RT" >/dev/null || useradd --system --create-home --home-dir "/var/lib/$RT" --shell /usr/sbin/nologin "$RT"
+  chmod 0700 "/var/lib/$RT"
+  grep -q "^$RT:" /etc/subuid || usermod --add-subuids "$SUB_START-$((SUB_START + SUB_COUNT - 1))" --add-subgids "$SUB_START-$((SUB_START + SUB_COUNT - 1))" "$RT"
+  sed -i -E '/^(XDG_|DBUS_)/d' /etc/environment
+  loginctl enable-linger "$RT"
+  local u i
+  u=$(ruid)
+  for i in $(seq 1 30); do [ -S "/run/user/$u/bus" ] && break; sleep 1; done
+  show sh -c "id $HUB; id $RT; id $OTHER; grep -H $RT /etc/subuid /etc/subgid; ls -ld /var/lib/$RT"
+  res U1 INFO "users: $(id "$HUB" | cut -d' ' -f1) $(id "$RT" | cut -d' ' -f1); runtime home $(stat -c '%a %U' "/var/lib/$RT"); user manager: $(systemctl is-active "user@$u.service")"
+  T=300 H=3 show pm pull -q "$ALPINE_TAG"
+  T=300 H=3 show pm pull -q "$PYTHON_TAG"
+  res U2 INFO "podman $(pm version -f '{{.Client.Version}}' 2>&1); network command $(pm info -f '{{.Host.RootlessNetworkCmd}}' 2>&1)"
+}
+
+s_A() {
+  sec "A: the REST socket for the Hub's user (as Step 0 variant 3)"
+  install -d -m 0750 -o "$RT" -g "$HUB" "$SOCKDIR"
+  local d=/var/lib/$RT/.config/systemd/user
+  install -d -o "$RT" -g "$RT" "/var/lib/$RT/.config" "/var/lib/$RT/.config/systemd" "$d"
+  printf '[Unit]\nDescription=Podman API for the Hub\n\n[Service]\nType=exec\nKillMode=process\nDelegate=true\nExecStart=/usr/bin/podman system service --time=0 unix://%s/podman.sock\nExecStartPost=/bin/sh -c "for i in $(seq 1 100); do [ -S %s/podman.sock ] && chmod 0666 %s/podman.sock && exit 0; sleep 0.1; done; exit 1"\n\n[Install]\nWantedBy=default.target\n' "$SOCKDIR" "$SOCKDIR" "$SOCKDIR" > "$d/s0b-podman.service"
+  chown "$RT:$RT" "$d/s0b-podman.service"
+  usys daemon-reload
+  show usys enable --now s0b-podman.service
+  sleep 2
+  show ashub curl -sS --unix-socket "$SOCKDIR/podman.sock" "http://d/$API/libpod/_ping"
+  res A1 INFO "the Hub's user pings the API: $(one 80)"
+}
+
+########################################################################
+# Every path the package and the helper make, with owner, group, mode
+# and ACL.
+snapshot() {
+  local p
+  for p in /etc/openseat /var/lib/openseat /run/openseat /run/openseat-helper /run/openseat-pam /run/openseat-netns /run/userdb /var/lib /run; do
+    [ -e "$p" ] || { echo "$p absent"; continue; }
+    find "$p" -maxdepth "$([ "$p" = /var/lib ] || [ "$p" = /run ] && echo 0 || echo 6)" -printf '%p %u:%g %m %y\n'
+  done | sort
+  getfacl -R -p -s /var/lib/openseat /run/openseat 2>/dev/null
+}
+
+s_Z() {
+  sec "Z: the package as it installs today, then the set-up script"
+  # The package: its tmpfiles file, as postinst runs it.
+  show systemd-tmpfiles --create "$ROOT/packaging/openseat.tmpfiles"
+  # What the helper and the Hub make at run time on the systemd kind:
+  # the probes' directory, the Hub's socket directories, a systemd
+  # space's bundle.
+  install -d -m 0711 -o root -g root /run/openseat/p
+  install -d -m 0700 -o "$HUB" -g "$HUB" /run/openseat/h /run/openseat/h/u1
+  install -d -m 0700 -o "$HUB" -g "$HUB" /var/lib/openseat/bundles/sysd1
+  install -d -m 0555 -o "$HUB" -g "$HUB" /var/lib/openseat/bundles/sysd1/b1
+  echo 'print("a systemd bundle")' > /var/lib/openseat/bundles/sysd1/b1/app.py
+  chown "$HUB:$HUB" /var/lib/openseat/bundles/sysd1/b1/app.py; chmod 0444 /var/lib/openseat/bundles/sysd1/b1/app.py
+  install -d -m 0700 -o "$HUB" -g "$HUB" /var/lib/openseat/spaces/sysd1
+  echo secret > /var/lib/openseat/spaces/sysd1/f; chown "$HUB:$HUB" /var/lib/openseat/spaces/sysd1/f
+  snapshot > "$WORK/before"
+  # The set-up script's own tmpfiles file. Nothing in it names a path the
+  # package makes.
+  cat > /etc/tmpfiles.d/openseat-podman.conf <<EOF
+# Made by the podman set-up of True Open Seat; removed by its undo.
+d $P                0711 root     root             -
+d $P/data           0700 $RT      $RT              -
+d $P/transfer       2730 $HUB     $RT              -
+d $P/logs           0710 $HUB     $RT              -
+d $R                0710 $HUB     $RT              -
+d $R/i              0710 $HUB     $RT              -
+d $R/h              0710 $HUB     $RT              -
+d $R/b              0710 $HUB     $RT              -
+EOF
+  show systemd-tmpfiles --create /etc/tmpfiles.d/openseat-podman.conf
+  show sh -c "ls -ld $P $P/* $R $R/*"
+  snapshot > "$WORK/after"
+  if diff "$WORK/before" "$WORK/after" > "$WORK/zdiff"; then
+    res Z1 PASS "the set-up changed no path the package or the helper makes (owner, group, mode, ACL compared on $(wc -l < "$WORK/before") lines)"
+  else
+    res Z1 FAIL "the set-up changed: $(tr '\n' ' ' < "$WORK/zdiff" | cut -c1-300)"
+  fi
+  res Z2 INFO "the set-up's tree: $(stat -c '%n %U:%G %a' $P $P/data $P/transfer $P/logs $R $R/i $R/h $R/b | tr '\n' ';')"
+}
+
+########################################################################
+s_F8() {
+  sec "F8 (S0b-7 extended): the file model under the final modes"
+  local s1 s2
+  s1=$(hid 10001); s2=$(hid 10002)
+  local DATA=$P/data
+  # 1. Maintenance makes the space's trees.
+  show pm "${M[@]}" -v "$DATA:/p" "$ALPINE_TAG" sh -c '
+    mkdir -p /p/spaces /p/bundles /p/envs /p/runs
+    mkdir /p/spaces/sp1 /p/spaces/sp2 && chown 10001:10001 /p/spaces/sp1 && chown 10002:10002 /p/spaces/sp2 && chmod 0700 /p/spaces/sp1 /p/spaces/sp2 && echo made'
+  res F8-1 INFO "maintenance made the spaces: $(stat -c '%n %u %a' $DATA/spaces/sp1 $DATA/spaces/sp2 2>&1 | tr '\n' ';') (expected hosts ids $s1, $s2)"
+  # 2. A bundle crosses in: the Hub writes an archive into a directory of
+  # its own under transfer; maintenance unpacks it into the runtime's tree.
+  mkdir -p "$WORK/bsrc/sub"; echo 'print("bundle")' > "$WORK/bsrc/app.py"; echo data > "$WORK/bsrc/sub/x"
+  tar -C "$WORK/bsrc" -cf "$WORK/b1.tar" .
+  chmod 644 "$WORK/b1.tar"
+  show ashub sh -c "umask 077; mkdir $P/transfer/op1 && chmod 0770 $P/transfer/op1 && cp $WORK/b1.tar $P/transfer/op1/in.tar && chmod 0644 $P/transfer/op1/in.tar && stat -c '%n %U:%G %a' $P/transfer/op1 $P/transfer/op1/in.tar"
+  res F8-2 INFO "the Hub's operation directory and archive: $(one)"
+  show pm "${M[@]}" -v "$DATA:/p" -v "$P/transfer/op1:/t:ro" "$ALPINE_TAG" sh -c '
+    mkdir -p /p/bundles/sp1/b1 && tar -C /p/bundles/sp1/b1 --no-same-owner -xf /t/in.tar &&
+    chown -R 0:0 /p/bundles/sp1/b1 && find /p/bundles/sp1/b1 -type d -exec chmod 0555 {} + && find /p/bundles/sp1/b1 -type f -exec chmod 0444 {} + && echo unpacked'
+  if out | grep -q unpacked; then res F8-3 PASS "maintenance read the Hub's archive through transfer and unpacked it"; else res F8-3 FAIL "unpacking: $(one)"; fi
+  show ashub sh -c "rm $P/transfer/op1/in.tar && rmdir $P/transfer/op1 && echo hub-removed"
+  if out | grep -q hub-removed; then res F8-4 PASS "the Hub removed its operation directory"; else res F8-4 FAIL "$(one)"; fi
+  # 3. The log file: the Hub's, in the set-up's log directory.
+  ashub sh -c "umask 077; : > $P/logs/i1.log; chmod 0622 $P/logs/i1.log"
+  ashub ln -s "$P/logs/i1.log" /var/lib/openseat/logs/instances/i1.log
+  # 4. The instance of space 1.
+  show pm run --rm --network=none --user 10001:10001 --read-only --cap-drop=all --security-opt=no-new-privileges \
+    -v "$DATA/spaces/sp1:/data" -v "$DATA/bundles/sp1/b1:/bundle:ro" -v "$P/logs/i1.log:/log/out" "$ALPINE_TAG" sh -c '
+    umask 077; cd /data; echo data > f; mkdir d; echo inner > d/g; ln -s /var/lib/openseat/spaces/sysd1/f d/vlink
+    cat /bundle/app.py; echo x > /bundle/w 2>/dev/null && echo bundle-WRITABLE || echo bundle-refused
+    echo "line from the instance" >> /log/out && echo log-written
+    rm -f /log/out 2>/dev/null && echo log-REMOVED || echo log-not-removed'
+  local o; o=$(one)
+  if echo "$o" | grep -q bundle-refused && echo "$o" | grep -q log-written && echo "$o" | grep -q log-not-removed && echo "$o" | grep -q 'print("bundle")'; then
+    res F8-5 PASS "space 1's container wrote its data, read its bundle and not wrote it, appended to the Hub's log and could not remove it"
+  else
+    res F8-5 FAIL "space 1's container: $o"
+  fi
+  show ashub cat /var/lib/openseat/logs/instances/i1.log
+  if out | grep -q 'line from the instance'; then res F8-6 PASS "the Hub reads the log through its own path (a link to the set-up's log directory)"; else res F8-6 FAIL "$(one)"; fi
+  # 5. Space 2's container, given space 1's directory by mistake.
+  show pm run --rm --network=none --user 10002:10002 --cap-drop=all --security-opt=no-new-privileges -v "$DATA/spaces/sp1:/other" "$ALPINE_TAG" sh -c '
+    ls /other 2>&1 | head -1; cat /other/f 2>&1 | head -1; echo x > /other/new 2>&1 | head -1; echo x >> /other/f 2>&1 | head -1'
+  if ! out | grep -qE '^data$' && [ ! -e "$DATA/spaces/sp1/new" ] && [ "$(cat "$DATA/spaces/sp1/f")" = data ]; then
+    res F8-7 PASS "space 2's container, even with space 1's directory mounted, was refused read and write: $(one 160)"
+  else
+    res F8-7 FAIL "space 2's container: $(one)"
+  fi
+  # 6. A run's output crosses out: maintenance archives it into an
+  # operation directory of the Hub's; the Hub reads it and removes both.
+  show pm "${M[@]}" -v "$DATA:/p" "$ALPINE_TAG" sh -c 'mkdir -p /p/runs/r1/output && chown 10001:10001 /p/runs/r1/output && echo ok'
+  show pm run --rm --network=none --user 10001:10001 -v "$DATA/runs/r1/output:/output" "$ALPINE_TAG" sh -c 'umask 077; mkdir /output/sub; echo result > /output/sub/report.html; ln -s /etc/shadow /output/evil; mkfifo /output/p'
+  ashub sh -c "umask 077; mkdir $P/transfer/op2 && chmod 0770 $P/transfer/op2"
+  show pm "${M[@]}" -v "$DATA/runs/r1/output:/o:ro" -v "$P/transfer/op2:/t" "$PYTHON_TAG" python3 -c '
+import os, stat, tarfile
+t = tarfile.open("/t/out.tar", "w")
+for root, dirs, files in os.walk("/o"):
+    for n in sorted(dirs + files):
+        p = os.path.join(root, n); m = os.lstat(p).st_mode
+        if stat.S_ISREG(m) or stat.S_ISDIR(m) or stat.S_ISLNK(m):
+            t.add(p, arcname=os.path.relpath(p, "/o"), recursive=False)
+        else:
+            print("skipped-special", p)
+t.close()
+print(sorted(os.listdir("/t")), oct(os.stat("/t/out.tar").st_mode))'
+  res F8-8 INFO "maintenance archived the output: $(one)"
+  show ashub sh -c "cd /; tar -tvf $P/transfer/op2/out.tar; tar -xOf $P/transfer/op2/out.tar sub/report.html; rm $P/transfer/op2/out.tar && rmdir $P/transfer/op2 && echo hub-removed"
+  if out | grep -q '^result' && out | grep -q hub-removed; then res F8-9 PASS "the Hub read the run's output from the archive and removed it: $(one 200)"; else res F8-9 FAIL "$(one)"; fi
+  # 7. Refusals.
+  show asother sh -c "ls $P/data; ls $P/transfer; cat $P/logs/i1.log; ls $R; echo x >> $P/logs/i1.log"
+  local refused; refused=$(out | grep -c 'Permission denied')
+  if [ "$refused" -ge 5 ]; then res F8-10 PASS "a third local user is refused at every part of the set-up's trees ($refused refusals)"; else res F8-10 FAIL "third user: $(one 300)"; fi
+  show asrt sh -c 'ls /var/lib/openseat; cat /var/lib/openseat/bundles/sysd1/b1/app.py; cat /var/lib/openseat/spaces/sysd1/f; ls /run/openseat/h; ls /run/openseat/p'
+  refused=$(out | grep -c 'Permission denied')
+  if [ "$refused" -ge 5 ]; then res F8-11 PASS "the runtime user is refused on the Hub's tree, a systemd space's bundle and data, the Hub's socket directories and the probes' directory ($refused refusals)"; else res F8-11 FAIL "runtime user: $(one 300)"; fi
+  show pm "${M[@]}" -v /var/lib/openseat/bundles/sysd1:/b:ro "$ALPINE_TAG" cat /b/b1/app.py
+  if out | grep -q 'systemd bundle'; then res F8-12 FAIL "a maintenance container read a systemd space's bundle"; else res F8-12 PASS "a maintenance container cannot even mount a systemd space's bundle: $(one 160)"; fi
+  # 8. Removal, the planned way: maintenance removes the space's trees.
+  show pm "${M[@]}" -v "$DATA:/p" "$ALPINE_TAG" sh -c 'rm -rf /p/spaces/sp1 /p/spaces/sp2 /p/bundles/sp1 /p/runs/r1 && find /p -mindepth 1 | sort'
+  ashub rm -f /var/lib/openseat/logs/instances/i1.log "$P/logs/i1.log"
+  local left; left=$(find "$DATA" "$P/transfer" "$P/logs" -mindepth 1 ! -path "$DATA/spaces" ! -path "$DATA/bundles" ! -path "$DATA/envs" ! -path "$DATA/runs" | head -5)
+  if [ -z "$left" ] && [ "$(cat /var/lib/openseat/spaces/sysd1/f)" = secret ]; then
+    res F8-13 PASS "everything removed the planned way, nothing left; the link's target outside untouched"
+  else
+    res F8-13 FAIL "left: $left"
+  fi
+}
+
+########################################################################
+s_S8() {
+  sec "S8 (S0b-8): the Hub's socket, the instance's socket, the environment file"
+  local s1 s2 rtu
+  s1=$(hid 10001); s2=$(hid 10002); rtu=$(ruid)
+  # The Hub's socket of instance i1: a directory of the Hub's, closed, with
+  # entries for the runtime (to mount it) and for the space's id; the
+  # socket 0600 with an entry for the space's id.
+  ashub sh -c "umask 077; mkdir $R/h/i1 $R/h/i2 && setfacl -m u:$rtu:x,u:$s1:x $R/h/i1 && setfacl -m u:$rtu:x,u:$s2:x $R/h/i2"
+  ashub python3 "$WORK/userve.py" "$R/h/i1/hub.sock" 600 > "$WORK/hub1.log" 2>&1 &
+  local hp=$!
+  sleep 1
+  show ashub setfacl -m "u:$s1:rw" "$R/h/i1/hub.sock"
+  res S8-0 INFO "the Hub set an ACL on its own socket: $(one 100); $(getfacl -p -c "$R/h/i1/hub.sock" 2>&1 | tr '\n' ' ')"
+  show pm run --rm --network=none --user 10001:10001 --cap-drop=all --security-opt=no-new-privileges -v "$R/h/i1:/run/openseat-hub" -v "$WORK:$WORK:ro" "$PYTHON_TAG" python3 "$WORK/probe.py" hub=/run/openseat-hub/hub.sock
+  sleep 1
+  if out | grep -q 'hub REACHED' && grep -q "uid=$s1 " "$WORK/hub1.log"; then
+    res S8-1 PASS "space 1's workload reached the Hub's socket and was identified as host id $s1: $(grep peer "$WORK/hub1.log" | tail -1)"
+  else
+    res S8-1 FAIL "workload: $(one 100); Hub saw: $(tr '\n' ' ' < "$WORK/hub1.log")"
+  fi
+  show pm run --rm --network=none --user 10002:10002 --cap-drop=all --security-opt=no-new-privileges -v "$R/h/i1:/run/openseat-hub" -v "$WORK:$WORK:ro" "$PYTHON_TAG" python3 "$WORK/probe.py" hub=/run/openseat-hub/hub.sock
+  if out | grep -q 'hub REFUSED'; then res S8-2 PASS "space 2's container, given space 1's Hub socket directory, is refused: $(one 120)"; else res S8-2 FAIL "$(one)"; fi
+  show asrt python3 "$WORK/probe.py" hub="$R/h/i1/hub.sock"
+  if out | grep -q 'hub REFUSED'; then res S8-3 PASS "the runtime user outside any container is refused the Hub's socket: $(one 120)"; else res S8-3 FAIL "the runtime user reached the Hub's socket: $(one)"; fi
+  show asother python3 "$WORK/probe.py" hub="$R/h/i1/hub.sock"
+  if out | grep -q 'hub REFUSED'; then res S8-4 PASS "a third user is refused: $(one 120)"; else res S8-4 FAIL "$(one)"; fi
+  # Honestly: the runtime user owns the containers and can act as the
+  # workload inside one.
+  pm run -d --name s0b-i1 --network=none --user 10001:10001 -v "$R/h/i1:/run/openseat-hub" -v "$WORK:$WORK:ro" "$PYTHON_TAG" sleep 120 >/dev/null 2>&1
+  show pm exec s0b-i1 python3 "$WORK/probe.py" hub=/run/openseat-hub/hub.sock
+  res S8-5 INFO "the runtime user through podman exec into space 1's container: $(one 120)"
+  pm rm -f s0b-i1 >/dev/null 2>&1
+  kill $hp 2>/dev/null; pkill -u "$HUB" -f userve.py 2>/dev/null
+  # The reverse path: the instance's own socket, which the Hub (and its
+  # proxy) connects to. The instance's directory is the Hub's, with
+  # entries for the runtime and the space's id, and a default entry so
+  # that whatever the workload makes there the Hub may use.
+  ashub sh -c "umask 077; mkdir $R/i/i1 && setfacl -m u:$rtu:rwx,u:$s1:rwx $R/i/i1 && setfacl -d -m u::rwx,g::-,o::-,u:$HUB:rwx,m::rwx $R/i/i1 && getfacl -p $R/i/i1"
+  res S8-6 INFO "the instance directory's ACL: $(out | grep -vE '^#|^$' | tr '\n' ' ')"
+  # The environment file: 0600 with an entry for the space's id.
+  ashub sh -c "umask 077; printf 'OPENSEAT_SECRET=s3\n' > $R/i/i1/env && setfacl -m u:$s1:r $R/i/i1/env"
+  pm run -d --name s0b-w1 --network=none --user 10001:10001 --cap-drop=all --security-opt=no-new-privileges -v "$R/i/i1:/run/openseat" -v "$WORK:$WORK:ro" "$PYTHON_TAG" sh -c '
+    cat /run/openseat/env && rm /run/openseat/env && echo env-read-and-removed
+    umask 077; mkdir -p /run/openseat/junk/deep && echo j > /run/openseat/junk/deep/f && chmod 0700 /run/openseat/junk/deep
+    python3 '"$WORK"'/userve.py /run/openseat/s 0 &
+    umask 007; exec python3 '"$WORK"'/userve.py /run/openseat/s7 0' >/dev/null 2>&1
+  sleep 3
+  show bash -c "pm logs s0b-w1 2>&1 | head -5; ls -la $R/i/i1; getfacl -p $R/i/i1/s $R/i/i1/s7"
+  res S8-7 INFO "the workload read and removed its environment file: $(pm logs s0b-w1 2>&1 | grep -c env-read-and-removed) time(s); file on the host now: $([ -e "$R/i/i1/env" ] && echo present || echo gone); the socket: $(stat -c '%U %a' "$R/i/i1/s" 2>&1), $(getfacl -p -c "$R/i/i1/s" 2>/dev/null | tr '\n' ' ')"
+  show ashub python3 "$WORK/probe.py" inst="$R/i/i1/s" inst7="$R/i/i1/s7"
+  if out | grep -q 'inst REACHED'; then res S8-8 PASS "the Hub reached the instance's socket made under umask 077, by the default entry"
+  elif out | grep -q 'inst7 REACHED'; then res S8-8 PASS "the Hub reached the instance's socket made under umask 007 (not under 077: the umask masks the default entry): $(one 160)"
+  else res S8-8 FAIL "the Hub: $(one)"; fi
+  show asrt python3 "$WORK/probe.py" inst="$R/i/i1/s"
+  res S8-9 INFO "the runtime user outside any container, to the instance's socket: $(one 120)"
+  show asother python3 "$WORK/probe.py" inst="$R/i/i1/s"
+  if out | grep -q 'inst REFUSED'; then res S8-10 PASS "a third user is refused the instance's socket: $(one 100)"; else res S8-10 FAIL "$(one)"; fi
+  show pm run --rm --network=none --user 10002:10002 -v "$R/i/i1:/run/openseat" -v "$WORK:$WORK:ro" "$PYTHON_TAG" python3 "$WORK/probe.py" inst=/run/openseat/s
+  if out | grep -q 'inst REFUSED'; then res S8-11 PASS "space 2's container, given space 1's instance directory, is refused: $(one 100)"; else res S8-11 FAIL "$(one)"; fi
+  pm rm -f s0b-w1 >/dev/null 2>&1
+  # Leftovers: the Hub removes what it can; what it cannot, maintenance
+  # removes, then the Hub removes the directory.
+  show ashub rm -rf "$R/i/i1"
+  local left1; left1=$(find "$R/i/i1" 2>/dev/null | tr '\n' ' ')
+  res S8-12 INFO "the Hub removing the instance directory alone left: ${left1:-nothing}"
+  if [ -n "$left1" ]; then
+    show pm "${M[@]}" -v "$R/i/i1:/r" "$ALPINE_TAG" sh -c 'rm -rf /r/* /r/.[!.]* 2>/dev/null; ls -la /r'
+    show ashub rm -rf "$R/i/i1"
+    if [ ! -e "$R/i/i1" ]; then res S8-13 PASS "maintenance emptied the directory and the Hub removed it"; else res S8-13 FAIL "left: $(find "$R/i/i1" | tr '\n' ' ')"; fi
+  fi
+  ashub rm -rf "$R/h/i1" "$R/h/i2"
+}
+
+########################################################################
+s_IMG() {
+  sec "IMG: the create call against an image with everything set"
+  cat > "$WORK/Containerfile" <<EOF
+FROM $ALPINE_TAG
+ENV IMG_VAR=from-image PATH=/img/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RUN mkdir -p /imgwd /vol && echo image > /vol/seed
+WORKDIR /imgwd
+VOLUME /vol
+EXPOSE 8080
+LABEL org.example.from-image=yes
+STOPSIGNAL SIGUSR1
+HEALTHCHECK --interval=5s CMD echo health-ran >> /tmp/health
+ONBUILD RUN echo onbuild
+USER 4242
+ENTRYPOINT ["/bin/sh", "-c", "echo IMAGE-ENTRYPOINT-RAN; exec \"\$@\"", "--"]
+CMD ["echo", "IMAGE-CMD-RAN"]
+EOF
+  chmod 644 "$WORK/Containerfile"
+  T=300 H=10 show pm build --format docker -t localhost/s0b-everything:1 -f "$WORK/Containerfile" "$WORK"
+  show pm image inspect -f '{{json .Config}}' localhost/s0b-everything:1
+  res IMG0 INFO "the image's config: $(one 400)"
+  # A shim stand-in: prints what it was started with, then execs.
+  cat > "$WORK/shim.c" <<'CEOF'
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/stat.h>
+extern char **environ;
+int main(int argc, char **argv) {
+  char cwd[256]; mode_t m = umask(0); umask(m);
+  printf("SHIM uid=%d gid=%d cwd=%s umask=%03o argv1=%s\n", (int)getuid(), (int)getgid(), getcwd(cwd, sizeof cwd) ? cwd : "?", (unsigned)m, argc > 1 ? argv[1] : "-");
+  for (char **e = environ; *e; e++) printf("SHIM env %s\n", *e);
+  fflush(stdout);
+  int i = 1; if (argc > 1 && argv[1][0] == 'e') i = 3; /* "exec --" */
+  if (i < argc) { execv(argv[i], argv + i); perror("exec"); return 127; }
+  return 0;
+}
+CEOF
+  install -d /usr/lib/os-s0b
+  gcc -static -O2 -o "$SHIM" "$WORK/shim.c" 2>"$WORK/gcc.err" || { res IMG1 INFO "no shim: $(head -1 "$WORK/gcc.err")"; return; }
+  chmod 0755 "$SHIM"
+  local vols0; vols0=$(pm volume ls -q | wc -l)
+  sed -e "s|@NAME@|s0b-img|" -e "s|@IMAGE@|localhost/s0b-everything:1|" -e "s|@SHIM@|$SHIM|" \
+      -e 's|@CMD@|echo WORKLOAD id=$(id -u):$(id -g) pwd=$(pwd) IMG_VAR=${IMG_VAR:-unset} PATH=$PATH; ls /vol 2>\&1; sleep 2|' \
+      "$FIXTURE" > "$WORK/body.json"
+  chmod 644 "$WORK/body.json"
+  show cat "$WORK/body.json"
+  show ashub curl -sS --unix-socket "$SOCKDIR/podman.sock" -H 'Content-Type: application/json' --data-binary "@$WORK/body.json" "http://d/$API/libpod/containers/create"
+  res IMG1 INFO "create: $(one 300)"
+  show ashub curl -sS -o /dev/null -w '%{http_code}\n' --unix-socket "$SOCKDIR/podman.sock" -X POST "http://d/$API/libpod/containers/s0b-img/start"
+  sleep 1
+  show bash -c "pm inspect s0b-img | jq -c '.[0] | {ep:.Config.Entrypoint, cmd:.Config.Cmd, user:.Config.User, wd:.Config.WorkingDir, stop:.Config.StopSignal, health:.Config.Healthcheck, hstate:.State.Health, labels:.Config.Labels, annotations:.Config.Annotations, mounts:[.Mounts[]? | {Type, Destination, Source}], env:.Config.Env, ports:.Config.ExposedPorts, ro:.HostConfig.ReadonlyRootfs, caps:.EffectiveCaps, log:.HostConfig.LogConfig.Type, umask:.Config.Umask, timeout:.Config.StopTimeout}'"
+  res IMG2 INFO "inspect while running: $(one 900)"
+  show bash -c "systemctl --user -M $RT@ list-timers --all --no-pager 2>/dev/null | grep -c -i health || true"
+  res IMG3 INFO "health-check timers of the runtime's manager: $(out | head -1)"
+  sleep 3
+  show pm logs s0b-img
+  local lg; lg=$(one 700)
+  res IMG4 INFO "the container's output (log driver none, so via podman exec below if empty): $lg"
+  show pm start -a s0b-img
+  local o; o=$(one 900)
+  res IMG5 INFO "started again attached: $o"
+  local vols1; vols1=$(pm volume ls -q | wc -l)
+  if ! echo "$o" | grep -q IMAGE-ENTRYPOINT-RAN && ! echo "$o" | grep -q IMAGE-CMD-RAN && ! echo "$o" | grep -q 'IMG_VAR=from-image' && echo "$o" | grep -q 'WORKLOAD id=10001:10001 pwd=/ ' && [ "$vols0" = "$vols1" ]; then
+    res IMG6 PASS "the planned body: the shim is the entrypoint, the image's command, environment, user and workdir are not in force, no anonymous volume (volumes $vols0 -> $vols1)"
+  else
+    res IMG6 FAIL "volumes $vols0 -> $vols1; output: $o"
+  fi
+  pm rm -f s0b-img >/dev/null 2>&1
+  # The same image through a plain create, to see what the defaults would
+  # have done.
+  pm rm -f s0b-img2 >/dev/null 2>&1
+  show ashub curl -sS --unix-socket "$SOCKDIR/podman.sock" -H 'Content-Type: application/json' -d '{"name":"s0b-img2","image":"localhost/s0b-everything:1","netns":{"nsmode":"none"}}' "http://d/$API/libpod/containers/create"
+  show bash -c "pm inspect s0b-img2 | jq -c '.[0] | {ep:.Config.Entrypoint, cmd:.Config.Cmd, user:.Config.User, wd:.Config.WorkingDir, stop:.Config.StopSignal, health:.Config.Healthcheck, labels:.Config.Labels, mounts:[.Mounts[]? | {Type, Destination}], env:.Config.Env}'"
+  res IMG7 INFO "a create with the defaults keeps: $(one 600); volumes now $(pm volume ls -q | wc -l)"
+  pm rm -f -v s0b-img2 >/dev/null 2>&1
+}
+
+########################################################################
+s_B1() {
+  sec "B1 (S0b-1): a build restores through the relay with no network"
+  local b; b=$(hid 10003)
+  local rtu; rtu=$(ruid)
+  ashub sh -c "umask 077; mkdir $R/b/bd1 && setfacl -m u:$rtu:x,u:$b:x $R/b/bd1"
+  ashub python3 -u "$WORK/proxy.py" "$R/b/bd1/proxy.sock" > "$WORK/proxy.log" 2>&1 &
+  local pp=$!
+  sleep 1
+  ashub setfacl -m "u:$b:rw" "$R/b/bd1/proxy.sock"
+  mkdir -p "$WORK/proj"
+  cat > "$WORK/proj/pyproject.toml" <<'EOF'
+[project]
+name = "s0b-fixture"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["six==1.16.0", "idna==3.7"]
+EOF
+  chmod -R a+rX "$WORK/proj"
+  T=600 H=60 show pm run --rm --network=none --user 10003:10003 --cap-drop=all --security-opt=no-new-privileges \
+    -v "$R/b/bd1:/run/openseat-proxy" -v "$WORK:$WORK:ro" --tmpfs /work:rw,exec,size=1g,mode=1777 -e HOME=/work "$PYTHON_TAG" sh -c '
+    python3 '"$WORK"'/relay.py 3128 /run/openseat-proxy/proxy.sock & sleep 1
+    export HTTPS_PROXY=http://127.0.0.1:3128 HTTP_PROXY=http://127.0.0.1:3128
+    cd /work && cp '"$WORK"'/proj/pyproject.toml . &&
+    pip install --no-cache-dir --target /work/uvp uv >/work/pip.log 2>&1 && echo uv-installed || tail -3 /work/pip.log
+    /work/uvp/bin/uv --version
+    UV_CACHE_DIR=/work/cache /work/uvp/bin/uv sync --python /usr/local/bin/python3 2>&1 | tail -5
+    /work/.venv/bin/python -c "import six, idna; print(\"RESTORED\", six.__version__, idna.__version__)"
+    unset HTTPS_PROXY HTTP_PROXY
+    python3 '"$WORK"'/probe.py direct=1.1.1.1:443 dnsname=dns:pypi.org'
+  local o; o=$(one 900)
+  if echo "$o" | grep -q 'RESTORED 1.16.0 3.7' && echo "$o" | grep -q 'direct REFUSED' && echo "$o" | grep -q 'dnsname REFUSED'; then
+    res B1 PASS "uv sync restored through the relay and the Unix-socket proxy in a container with no network; the direct connection and DNS failed; proxy saw $(grep -c CONNECT "$WORK/proxy.log") CONNECTs"
+  else
+    res B1 FAIL "$o; proxy: $(head -5 "$WORK/proxy.log" | tr '\n' ' ')"
+  fi
+  show asrt python3 "$WORK/probe.py" proxy="$R/b/bd1/proxy.sock"
+  res B1b INFO "the runtime user outside any container, to the build's proxy socket: $(one 120)"
+  show asother python3 "$WORK/probe.py" proxy="$R/b/bd1/proxy.sock"
+  res B1c INFO "a third user, to the build's proxy socket: $(one 120)"
+  kill $pp 2>/dev/null; pkill -u "$HUB" -f proxy.py 2>/dev/null
+  ashub rm -rf "$R/b/bd1"
+}
+
+########################################################################
+s_UNS() {
+  sec "UNS: can content create user namespaces inside a container"
+  local f
+  for f in "--cap-drop=all --security-opt=no-new-privileges" ""; do
+    # shellcheck disable=SC2086
+    show pm run --rm --network=none --user 10001:10001 $f "$PYTHON_TAG" python3 -c '
+import os
+for name, flags in (("user", os.CLONE_NEWUSER), ("user+net", os.CLONE_NEWUSER | os.CLONE_NEWNET), ("user+mount", os.CLONE_NEWUSER | os.CLONE_NEWNS)):
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.unshare(flags); print(name, "CREATED", open("/proc/self/uid_map").read().strip() or "(no map)")
+        except OSError as e:
+            print(name, "REFUSED", e)
+        os._exit(0)
+    os.waitpid(pid, 0)'
+    res "UNS[${f:-default flags}]" INFO "$(one 300)"
+  done
+  res UNS2 INFO "host: user.max_user_namespaces=$(sysctl -n user.max_user_namespaces) apparmor_restrict_unprivileged_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
+}
+
+########################################################################
+s_OOM() {
+  sec "OOM (S0b-2): the first process reads that its child was killed for memory"
+  show pm run --rm --network=none --user 10001:10001 --memory=64m --memory-swap=64m "$PYTHON_TAG" sh -c '
+    echo before: $(grep oom_kill /sys/fs/cgroup/memory.events)
+    python3 -c "a = bytearray(256 << 20); print(len(a))"; echo child-exit=$?
+    echo after: $(grep oom_kill /sys/fs/cgroup/memory.events)'
+  local o; o=$(one 300)
+  local b a
+  b=$(echo "$o" | sed -n 's/.*before: oom_kill \([0-9]*\).*/\1/p'); a=$(echo "$o" | sed -n 's/.*after: oom_kill \([0-9]*\).*/\1/p')
+  if [ -n "$b" ] && [ -n "$a" ] && [ "$a" -gt "$b" ] && echo "$o" | grep -q 'child-exit=137'; then
+    res OOM1 PASS "the first process survived and read oom_kill $b -> $a; child exit 137"
+  else
+    res OOM1 FAIL "$o"
+  fi
+}
+
+########################################################################
+s_LOG() {
+  sec "LOG (S0b-5): the Hub's file under a writing container and rotation"
+  ashub sh -c "umask 077; : > $P/logs/r5.log; chmod 0622 $P/logs/r5.log"
+  pm rm -f s0b-log >/dev/null 2>&1
+  pm run -d --name s0b-log --network=none --user 10001:10001 -v "$P/logs/r5.log:/log/out" "$PYTHON_TAG" python3 -c '
+import os, time
+fd = os.open("/log/out", os.O_WRONLY | os.O_APPEND)
+for i in range(1, 20001):
+    os.write(fd, b"line %d\n" % i)
+    if i % 50 == 0:
+        time.sleep(0.02)
+os.write(fd, b"END\n")' >/dev/null 2>&1
+  local g
+  for g in 1 2 3; do
+    sleep 2
+    # What logs::rotate does: copy, then truncate.
+    ashub sh -c "cp $P/logs/r5.log /tmp/os-s0b-g$g.log && truncate -s 0 $P/logs/r5.log"
+  done
+  pm wait s0b-log >/dev/null 2>&1
+  show pm run --rm --network=none --user 10001:10001 -v "$P/logs/r5.log:/log/out" "$ALPINE_TAG" sh -c 'rm /log/out; mv /log/out /log/x; echo tried'
+  res LOG0 INFO "the container removing or renaming the file: $(one 200)"
+  cat /tmp/os-s0b-g1.log /tmp/os-s0b-g2.log /tmp/os-s0b-g3.log "$P/logs/r5.log" 2>/dev/null > "$WORK/all.log"
+  local nul lines missing dup order
+  nul=$(tr -cd '\000' < "$WORK/all.log" | wc -c)
+  lines=$(grep -c '^line ' "$WORK/all.log")
+  missing=$(awk '/^line /{s[$2]=1} END{m=0; for(i=1;i<=20000;i++) if(!(i in s)) m++; print m}' "$WORK/all.log")
+  dup=$(grep '^line ' "$WORK/all.log" | sort | uniq -d | wc -l)
+  order=$(awk '/^line /{if ($2 < last) bad++; last=$2} END{print bad+0}' "$WORK/all.log")
+  local sizes; sizes=$(wc -c /tmp/os-s0b-g*.log "$P/logs/r5.log" 2>/dev/null | head -4 | awk '{print $1}' | tr '\n' ' ')
+  if [ "$nul" = 0 ] && [ "$order" = 0 ] && [ "$dup" = 0 ] && grep -q '^END' "$WORK/all.log"; then
+    res LOG1 PASS "no zero bytes, no line twice, none out of order; $missing of 20000 lines lost in the copy-then-truncate window ($lines kept); generation sizes $sizes"
+  else
+    res LOG1 FAIL "zero bytes $nul, duplicates $dup, out of order $order, missing $missing, lines $lines; sizes $sizes"
+  fi
+  pm rm -f s0b-log >/dev/null 2>&1
+  rm -f /tmp/os-s0b-g*.log; ashub rm -f "$P/logs/r5.log"
+}
+
+########################################################################
+s_N6() {
+  sec "N6 (S0b-6 extended): what pasta reaches, and the address rules on the runtime's manager"
+  local u lan gw lan6
+  u=$(ruid)
+  lan=$(ip -4 -o addr show dev "$(ip -4 route show default | awk '{print $5; exit}')" | awk '{sub("/.*","",$4); print $4; exit}')
+  gw=$(ip -4 route show default | awk '{print $3; exit}')
+  lan6=$(ip -6 -o addr show scope global 2>/dev/null | awk '{sub("/.*","",$4); print $4; exit}')
+  show sh -c 'cat /etc/resolv.conf | grep -v "^#"; ip -o addr; sysctl net.ipv6.conf.all.disable_ipv6'
+  # Targets on this host that an instance must not reach: a secondary
+  # address, a link-local address of each family and a unique local one,
+  # all on a dummy interface, with listeners; the cloud's metadata address.
+  ip link add os0b type dummy 2>/dev/null; ip link set os0b up
+  ip addr add 10.250.7.1/24 dev os0b; ip addr add 169.254.77.1/16 dev os0b
+  ip -6 addr add fe80::7:1/64 dev os0b nodad 2>/dev/null; ip -6 addr add fd00:7::1/64 dev os0b nodad 2>/dev/null
+  cat > "$WORK/listen.py" <<'EOF'
+import socket, select, time
+socks = []
+for fam, addr in ((socket.AF_INET, ("0.0.0.0", 18180)), (socket.AF_INET, ("127.0.0.1", 18181)), (socket.AF_INET6, ("::", 18180))):
+    try:
+        s = socket.socket(fam); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if fam == socket.AF_INET6:
+            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        s.bind(addr); s.listen(16); socks.append(s)
+    except OSError as e:
+        print("no listener", addr, e, flush=True)
+end = time.time() + 900
+while time.time() < end:
+    r, _, _ = select.select(socks, [], [], 1)
+    for s in r:
+        c, a = s.accept(); print("accepted from", a, flush=True); c.close()
+EOF
+  python3 "$WORK/listen.py" > "$WORK/listen.log" 2>&1 &
+  local lp=$!
+  sleep 1
+  local TARGETS="imds=169.254.169.254:80 ll4=169.254.77.1:18180 ll6=[fe80::7:1%auto]:18180 sec4=10.250.7.1:18180 ula6=[fd00:7::1]:18180 lan=$lan:18180 lan6=[${lan6:--}]:18180 host_lo=127.0.0.1:18181 gw=$gw:18180 docker0=172.17.0.1:18180 peer=$lan:18099 out4=1.1.1.1:443 out_name=pypi.org:443 dns=dns:pypi.org"
+  show python3 "$WORK/probe.py" $TARGETS
+  res N6-0 INFO "from the host itself: $(out | awk '{print $1"="$2}' | tr '\n' ' ')"
+  local NET="pasta:-t,none,-u,none,-T,none,-U,none,--no-map-gw,--dns-forward,169.254.1.1"
+  probe_round() {
+    local label=$1
+    pm rm -f s0b-peer s0b-probe >/dev/null 2>&1
+    pm run -d --name s0b-peer --network="$NET" "$PYTHON_TAG" python3 -m http.server 18099 >/dev/null 2>&1
+    pm run -d --name s0b-probe --network="$NET" --dns=169.254.1.1 -v "$WORK:$WORK:ro" "$PYTHON_TAG" sleep 120 >/dev/null 2>&1
+    sleep 2
+    show sh -c "ps -o args= -u $u | grep '^/usr/bin/pasta\|^pasta' | head -2"
+    res "N6-$label-pasta" INFO "$(one 400)"
+    T=120 show pm exec s0b-probe sh -c "cat /etc/resolv.conf | grep -v '^#'; python3 $WORK/probe.py $TARGETS"
+    res "N6-$label" INFO "$(out | grep -E 'REACHED|REFUSED|SKIPPED' | awk '{print $1"="$2}' | tr '\n' ' ')"
+    pm rm -f s0b-peer s0b-probe >/dev/null 2>&1
+  }
+  probe_round a
+  # The address rules: link-local of both families and every address of
+  # the host but loopback, on the runtime's whole manager, as the set-up
+  # would write them; the forwarded DNS address allowed.
+  local deny="169.254.0.0/16 fe80::/10"
+  local a
+  for a in $(ip -o addr show | awk '$2 != "lo" {print $4}' | sed 's|/.*||' | grep -v '^fe80'); do
+    case $a in *:*) deny="$deny $a/128" ;; *) deny="$deny $a/32" ;; esac
+  done
+  install -d "/etc/systemd/system/user@$u.service.d"
+  printf '[Service]\nIPAddressDeny=%s\nIPAddressAllow=169.254.1.1/32\n' "$deny" > "/etc/systemd/system/user@$u.service.d/openseat-podman.conf"
+  show cat "/etc/systemd/system/user@$u.service.d/openseat-podman.conf"
+  systemctl daemon-reload
+  show systemctl show "user@$u.service" -p IPAddressDeny -p IPAddressAllow
+  res N6-rules INFO "$(one 400)"
+  probe_round b-reload-only
+  systemctl restart "user@$u.service"; rt_up
+  probe_round c-restarted
+  T=300 H=3 show pm pull -q docker.io/library/busybox:1.37
+  res N6-pull INFO "a pull under the rules: $(one 120)"
+  show pm run --rm --network=none -v "$WORK:$WORK:ro" "$PYTHON_TAG" python3 "$WORK/probe.py" $TARGETS
+  res N6-deny INFO "network=none: $(out | awk '{print $1"="$2}' | tr '\n' ' ')"
+  show sh -c "tail -20 $WORK/listen.log"
+  rm -f "/etc/systemd/system/user@$u.service.d/openseat-podman.conf"; rmdir "/etc/systemd/system/user@$u.service.d" 2>/dev/null
+  systemctl daemon-reload; systemctl restart "user@$u.service"; rt_up
+  kill $lp 2>/dev/null
+  ip link del os0b 2>/dev/null
+}
+
+########################################################################
+s_R3() {
+  sec "R3 (S0b-3, short): what kills containers, and what is needed after"
+  local u ev; u=$(ruid)
+  for ev in "systemctl daemon-reexec" "systemctl --user -M $RT@ daemon-reexec" "systemctl restart user@$u.service"; do
+    pm rm -f s0b-r3 >/dev/null 2>&1
+    pm run -d --name s0b-r3 --network=none "$ALPINE_TAG" sleep 600 >/dev/null 2>&1
+    local p0; p0=$(cpid s0b-r3)
+    show sh -c "$ev"
+    sleep 3
+    local alive; alive=$( [ -n "$p0" ] && kill -0 "$p0" 2>/dev/null && echo alive || echo dead)
+    [ -S "/run/user/$u/bus" ] || systemctl start "user@$u.service"
+    sleep 2
+    show pm rm -f s0b-r3
+    local rmres; rmres=$(one 150)
+    res "R3[$ev]" INFO "container $alive; delete with force without system migrate: $rmres"
+    rt_up
+  done
+}
+
+########################################################################
+s_ZU() {
+  sec "ZU: the set-up undone"
+  pm rm -a -f >/dev/null 2>&1
+  usys disable --now s0b-podman.service >/dev/null 2>&1
+  loginctl disable-linger "$RT"
+  # The undo: the set-up's trees, its tmpfiles file, its socket directory.
+  rm -rf "$P" "$R" "$SOCKDIR"
+  rm -f /etc/tmpfiles.d/openseat-podman.conf
+  rm -f /var/lib/openseat/logs/instances/*.log
+  snapshot > "$WORK/undone"
+  if diff "$WORK/before" "$WORK/undone" > "$WORK/zudiff"; then
+    res ZU1 PASS "after the undo every path the package and the helper make is as before the set-up"
+  else
+    res ZU1 FAIL "differs: $(tr '\n' ' ' < "$WORK/zudiff" | cut -c1-300)"
+  fi
+}
+
+########################################################################
+cleanup() {
+  sec "cleanup"
+  pm rm -a -f >/dev/null 2>&1
+  usys stop s0b-podman.service >/dev/null 2>&1
+  loginctl disable-linger "$RT" >/dev/null 2>&1
+  ip link del os0b 2>/dev/null
+  pkill -u "$HUB" -f 'userve.py|proxy.py' 2>/dev/null
+  rm -f /etc/systemd/system/user@*.service.d/openseat-podman.conf
+  rm -rf "$WORK" /usr/lib/os-s0b
+}
+
+LOGF=/tmp/os-s0b-results.log
+exec > >(tee "$LOGF") 2>&1
+sections=("$@")
+[ ${#sections[@]} -gt 0 ] || sections=(V U A Z F8 S8 IMG B1 UNS OOM LOG N6 R3 ZU)
+for s in "${sections[@]}"; do
+  "s_$s"
+done
+cleanup
+echo
+echo "================ results ================"
+grep -a '^S0R|' "$LOGF"
+exit 0
