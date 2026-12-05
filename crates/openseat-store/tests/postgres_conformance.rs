@@ -20,8 +20,10 @@
 //! The administrative role must be a superuser. The tests drop and make
 //! the database `openseat_test` and the roles named `openseat_t_…`; each
 //! case gets a role and a schema of its own there. Without the variable
-//! every test that needs the server says so and passes, unless
-//! `OPENSEAT_REQUIRE_POSTGRES=1`, when it fails.
+//! every test that needs the server writes one line naming it to the
+//! terminal, past the harness's capture, and passes; with
+//! `OPENSEAT_REQUIRE_POSTGRES=1` the test
+//! `a_server_is_named_when_one_is_required` fails as well.
 
 use openseat_store::conformance::{self, schema::differences};
 use openseat_store::model::{
@@ -128,13 +130,35 @@ fn server() -> Option<&'static Server> {
             .map(|path| read_config(std::path::Path::new(&path)))
     });
     if server.is_none() {
-        assert!(
-            std::env::var("OPENSEAT_REQUIRE_POSTGRES").as_deref() != Ok("1"),
-            "OPENSEAT_REQUIRE_POSTGRES=1, and OPENSEAT_TEST_POSTGRES names no server"
-        );
-        eprintln!("skipped: OPENSEAT_TEST_POSTGRES names no Postgres server");
+        say_skipped();
     }
     server.as_ref()
+}
+
+/// One line per skipped test, written to the terminal itself: the test
+/// harness captures `eprintln!`, so a run without a server would look as
+/// if everything passed (B2-7 of the review of 5.1-B2).
+fn say_skipped() {
+    use std::io::Write;
+    let test = std::thread::current().name().unwrap_or("a test").to_owned();
+    let _ = writeln!(
+        std::io::stderr(),
+        "skipped: {test}: OPENSEAT_TEST_POSTGRES names no Postgres server"
+    );
+}
+
+/// The one test that fails without a server, and only when
+/// `OPENSEAT_REQUIRE_POSTGRES=1`, as CI sets it: the others skip with a
+/// line each.
+#[test]
+fn a_server_is_named_when_one_is_required() {
+    let required = std::env::var("OPENSEAT_REQUIRE_POSTGRES").as_deref() == Ok("1");
+    let named = std::env::var_os("OPENSEAT_TEST_POSTGRES").is_some();
+    assert!(
+        named || !required,
+        "OPENSEAT_REQUIRE_POSTGRES=1, and OPENSEAT_TEST_POSTGRES names no server: \
+         the Postgres tests did not run"
+    );
 }
 
 fn admin_options(server: &Server, database: &str) -> PgConnectOptions {
