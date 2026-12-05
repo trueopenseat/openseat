@@ -287,6 +287,44 @@ pub struct Helper {
     /// A second request for the same run is refused meanwhile, so the
     /// long walks of a run's own directories need no other lock.
     pub(crate) busy_runs: Mutex<HashSet<openseat_types::id::RunId>>,
+    /// The spaces a move or a start is working on. The operations of a
+    /// move are serialised per space by it, and a unit of a space is not
+    /// started while its data moves; see [`Helper::moving`] and
+    /// [`Helper::starting`].
+    spaces: Mutex<HashMap<SpaceId, SpaceUse>>,
+}
+
+/// What requests are working on one space.
+#[derive(Clone, Copy, Debug, Default)]
+struct SpaceUse {
+    /// An operation of a move.
+    moving: bool,
+    /// Starts of the space's units under way.
+    starting: u32,
+}
+
+/// A space taken by an operation of a move, or by a start of one of its
+/// units, until it is dropped.
+pub(crate) struct SpaceTaken<'a> {
+    helper: &'a Helper,
+    space: SpaceId,
+    moving: bool,
+}
+
+impl Drop for SpaceTaken<'_> {
+    fn drop(&mut self) {
+        let mut spaces = self.helper.spaces();
+        if let Some(entry) = spaces.get_mut(&self.space) {
+            if self.moving {
+                entry.moving = false;
+            } else {
+                entry.starting = entry.starting.saturating_sub(1);
+            }
+            if !entry.moving && entry.starting == 0 {
+                spaces.remove(&self.space);
+            }
+        }
+    }
 }
 
 /// The directories of one unit, kept open. See `Helper::hold`.
@@ -321,9 +359,11 @@ fn subject(operation: &Operation) -> Option<String> {
                 format!("(not a unit of the Hub, {} bytes)", unit.len())
             }
         }
-        Operation::PrepareSpace { space_id } | Operation::RemoveSpace { space_id } => {
-            format!("space {space_id}")
-        }
+        Operation::PrepareSpace { space_id }
+        | Operation::RemoveSpace { space_id }
+        | Operation::SpaceDataEmpty { space_id }
+        | Operation::HandOverSpace { space_id }
+        | Operation::TakeSpace { space_id } => format!("space {space_id}"),
         Operation::StartRun { instance_id, .. }
         | Operation::RunStatus { instance_id, .. }
         | Operation::FinishRun { instance_id, .. }
@@ -367,6 +407,7 @@ impl Helper {
             poll: Duration::from_millis(100),
             held: Mutex::new(HashMap::new()),
             busy_runs: Mutex::new(HashSet::new()),
+            spaces: Mutex::new(HashMap::new()),
         }
     }
 
@@ -494,6 +535,9 @@ impl Helper {
                 run_id,
                 instance_id,
             } => self.remove_run(*run_id, instance_id),
+            Operation::SpaceDataEmpty { space_id } => self.space_data_empty(*space_id),
+            Operation::HandOverSpace { space_id } => self.hand_over_space(*space_id),
+            Operation::TakeSpace { space_id } => self.take_space(*space_id),
         }
     }
 
@@ -603,6 +647,9 @@ impl Helper {
         else {
             unreachable!("called for `start_instance` only");
         };
+        // Held until the unit is started: a move of the space waits for
+        // it, and sees the unit.
+        let _starting = self.starting(*space_id)?;
         let policy = &self.policy;
         let layout = &policy.layout;
         let data = self.data_root()?;
@@ -1178,6 +1225,11 @@ impl Helper {
                 }
             }
         }
+        // The user of a space whose data is being handed over or taken:
+        // the top of the neutral form is the space's until its walk ends.
+        if let Ok(moving) = files::open_dir(data, OsStr::new("moving")) {
+            used.extend(files::entries(&moving)?.into_iter().map(|(_, s)| s.st_uid));
+        }
         // The users of a probe that is running.
         if let Ok(probes) = files::open_dir(data, OsStr::new("probes")) {
             for (name, _) in files::entries(&probes)? {
@@ -1221,6 +1273,7 @@ impl Helper {
     pub(crate) const ROOT: Owner = Owner { uid: 0, gid: 0 };
 
     fn prepare_space(&self, space: SpaceId) -> Done<Reply> {
+        self.refuse_while_moving(space)?;
         let _guard = self.lock();
         let data = self.data_root()?;
         let reply = Reply::Path {
@@ -1248,6 +1301,7 @@ impl Helper {
     }
 
     fn remove_space(&self, space: SpaceId) -> Done<Reply> {
+        self.refuse_while_moving(space)?;
         let _guard = self.lock();
         let data = self.data_root()?;
         let name = space.to_string();
@@ -1425,5 +1479,349 @@ impl Helper {
         }
         users::remove_account(&self.policy.userdb, user.uid);
         Ok(Reply::Done)
+    }
+}
+
+/// The operations of a move (protocol 4, C78): the space's data becomes the
+/// neutral form `moving/<space>` of the data directory, a tree of the Hub's
+/// user, and back.
+///
+/// The trees are hostile: the space's own user wrote the data, and the
+/// Hub's user wrote the neutral form. So every entry is reached through
+/// the descriptor of its parent without following a link, and every one
+/// that is changed is checked with `fstat` on the descriptor that is then
+/// changed (`files::give_space_tree`, the shim's walk). Only entries of the
+/// two users of the move are changed; anything else stops the walk.
+///
+/// Both moves are repeatable. A hand-over renames the data first and gives
+/// the top of the tree last: while the top is still the space's user's,
+/// a second call knows the user and finishes the walk. A take gives the top
+/// first, right after the rename and under the lock in which the user was
+/// chosen, so a second call finds the user there and nothing else is given
+/// the same id meanwhile.
+impl Helper {
+    fn spaces(&self) -> std::sync::MutexGuard<'_, HashMap<SpaceId, SpaceUse>> {
+        self.spaces.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes the space for an operation of a move: refused while another
+    /// one works on it or one of its units is being started.
+    fn moving(&self, space: SpaceId) -> Done<SpaceTaken<'_>> {
+        let mut spaces = self.spaces();
+        let entry = spaces.entry(space).or_default();
+        if entry.moving {
+            return Err(Refusal::refused(
+                "another request is moving this space's data; ask again when it is done",
+            ));
+        }
+        if entry.starting > 0 {
+            return Err(Refusal::refused(
+                "a unit of this space is being started; stop the space's instances and runs \
+                 first",
+            ));
+        }
+        entry.moving = true;
+        Ok(SpaceTaken {
+            helper: self,
+            space,
+            moving: true,
+        })
+    }
+
+    /// Takes the space for the start of one of its units: refused while
+    /// its data moves. Starts of one space do not exclude each other.
+    pub(crate) fn starting(&self, space: SpaceId) -> Done<SpaceTaken<'_>> {
+        let mut spaces = self.spaces();
+        let entry = spaces.entry(space).or_default();
+        if entry.moving {
+            return Err(Refusal::refused(
+                "the space's data is being moved; nothing of the space starts meanwhile",
+            ));
+        }
+        entry.starting += 1;
+        Ok(SpaceTaken {
+            helper: self,
+            space,
+            moving: false,
+        })
+    }
+
+    fn refuse_while_moving(&self, space: SpaceId) -> Done<()> {
+        if self.spaces().get(&space).is_some_and(|u| u.moving) {
+            return Err(Refusal::refused(
+                "the space's data is being moved; ask again when the move is done",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuses while a unit of the space's user runs, as systemd says.
+    fn refuse_while_running(&self, user: Owner) -> Done<()> {
+        use openseat_types::helper_protocol::UnitState;
+        let running = self.systemd.list()?.into_iter().any(|record| {
+            record.uid == Some(user.uid)
+                && matches!(record.info.state, UnitState::Activating | UnitState::Active)
+        });
+        if running {
+            return Err(Refusal::refused(
+                "a unit of this space is running; stop the space's instances and runs first",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The directory `spaces/<space>`, root's, if there is one.
+    fn space_home(&self, data: &OwnedFd, space: SpaceId) -> Done<Option<OwnedFd>> {
+        let spaces = match files::open_dir(data, OsStr::new("spaces")) {
+            Ok(spaces) => spaces,
+            Err(FileError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let home = match files::open_dir(&spaces, OsStr::new(&space.to_string())) {
+            Ok(home) => home,
+            Err(FileError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        Self::root_owned(&home)?;
+        Ok(Some(home))
+    }
+
+    fn root_owned(home: &OwnedFd) -> Done<()> {
+        if files::stat_fd(home)?.st_uid != 0 {
+            return Err(Refusal::refused(
+                "the space's directory was not made by the helper",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The directory `moving`, the Hub's, made when it is missing.
+    fn moving_dir(&self, data: &OwnedFd) -> Done<OwnedFd> {
+        let moving = files::ensure_dir(data, OsStr::new("moving"), self.policy.hub, 0o700)?;
+        self.hub_owned(&moving, "the directory `moving`")?;
+        Ok(moving)
+    }
+
+    /// The owner of the top of a tree of a move: a user of the range, the
+    /// Hub's user (`None`), or a refusal.
+    fn mover_of(&self, top: &OwnedFd, what: &str) -> Done<Option<Owner>> {
+        let stat = files::stat_fd(top)?;
+        if stat.st_uid == self.policy.hub.uid && stat.st_gid == self.policy.hub.gid {
+            return Ok(None);
+        }
+        self.user_of(top, what).map(Some)
+    }
+
+    fn same_dir(a: &OwnedFd, b: &OwnedFd) -> Done<bool> {
+        let (a, b) = (files::stat_fd(a)?, files::stat_fd(b)?);
+        Ok(a.st_dev == b.st_dev && a.st_ino == b.st_ino)
+    }
+
+    fn space_data_empty(&self, space: SpaceId) -> Done<Reply> {
+        let _taken = self.moving(space)?;
+        let _guard = self.lock();
+        let data = self.data_root()?;
+        let Some(home) = self.space_home(&data, space)? else {
+            return Ok(Reply::Empty { empty: true });
+        };
+        let dir = match files::open_dir(&home, OsStr::new("data")) {
+            Ok(dir) => dir,
+            Err(FileError::NotFound(_)) => return Ok(Reply::Empty { empty: true }),
+            Err(e) => return Err(e.into()),
+        };
+        let user = self.user_of(&dir, "the space's data directory")?;
+        self.refuse_while_running(user)?;
+        Ok(Reply::Empty {
+            empty: files::is_empty(&dir)?,
+        })
+    }
+
+    fn hand_over_space(&self, space: SpaceId) -> Done<Reply> {
+        let _taken = self.moving(space)?;
+        let name = space.to_string();
+        let hub = self.policy.hub;
+        let reply = Reply::Path {
+            path: self.policy.layout.moving(space),
+        };
+        // Where things are, under the lock.
+        let (tree, user, fresh) = {
+            let _guard = self.lock();
+            let data = self.data_root()?;
+            let moving = self.moving_dir(&data)?;
+            let home = self.space_home(&data, space)?;
+            let here = match &home {
+                Some(home) => files::stat_at(home, OsStr::new("data"))?.is_some(),
+                None => false,
+            };
+            let handed = files::stat_at(&moving, OsStr::new(&name))?.is_some();
+            match (home, here, handed) {
+                (Some(_), true, true) => {
+                    return Err(Refusal::refused(
+                        "the space has a data directory here and a neutral form in `moving` \
+                         both; one of them must be removed by the operator",
+                    ));
+                }
+                (Some(home), true, false) => {
+                    let tree = files::open_dir(&home, OsStr::new("data"))?;
+                    let user = self.user_of(&tree, "the space's data directory")?;
+                    self.refuse_while_running(user)?;
+                    (tree, Some(user), true)
+                }
+                (_, _, true) => {
+                    // Handed over before, or interrupted: finish or
+                    // confirm it.
+                    let tree = files::open_dir(&moving, OsStr::new(&name))?;
+                    let user = self.mover_of(&tree, "the neutral form of the space")?;
+                    if let Some(user) = user {
+                        self.refuse_while_running(user)?;
+                    }
+                    (tree, user, false)
+                }
+                _ => {
+                    return Err(Refusal::new(
+                        HelperErrorCode::NotFound,
+                        format!("space {space} has no data directory here to hand over"),
+                    ));
+                }
+            }
+        };
+        if fresh {
+            // The whole tree is checked before anything changes, so that
+            // a refused tree stays the space's, where it was. Without the
+            // lock: no unit of the space runs or starts meanwhile, and
+            // nobody else can write to the space's directory.
+            files::give_space_tree(&tree, user, hub, false)?;
+            let _guard = self.lock();
+            let data = self.data_root()?;
+            let moving = self.moving_dir(&data)?;
+            let home = self
+                .space_home(&data, space)?
+                .ok_or_else(|| Refusal::refused("the space's directory went away"))?;
+            let again = files::open_dir(&home, OsStr::new("data"))?;
+            if !Self::same_dir(&again, &tree)? {
+                return Err(Refusal::refused(
+                    "the space's data directory was replaced meanwhile",
+                ));
+            }
+            if let Some(user) = user {
+                self.refuse_while_running(user)?;
+            }
+            files::rename_new(&home, OsStr::new("data"), &moving, OsStr::new(&name))?;
+        }
+        // The walk: every entry of the space's user becomes the Hub's
+        // user's, the top last.
+        files::give_space_tree(&tree, user, hub, true)?;
+        files::give_top(&tree, user, hub)?;
+        let _guard = self.lock();
+        if let Some(user) = user {
+            users::remove_account(&self.policy.userdb, user.uid);
+        }
+        // `spaces/<space>`, root's and now empty, goes too: nothing of the
+        // space is left here. `prepare_space` and `take_space` make it.
+        let data = self.data_root()?;
+        if let Ok(spaces) = files::open_dir(&data, OsStr::new("spaces")) {
+            let _ = files::remove_empty_dir(&spaces, OsStr::new(&name));
+        }
+        Ok(reply)
+    }
+
+    fn take_space(&self, space: SpaceId) -> Done<Reply> {
+        let _taken = self.moving(space)?;
+        let name = space.to_string();
+        let hub = self.policy.hub;
+        let reply = Reply::Path {
+            path: self.policy.layout.space_data(space),
+        };
+        // Whether there is a neutral form to take, and its tree checked
+        // before anything changes: a refused tree stays the Hub's, where
+        // it was.
+        let neutral = {
+            let _guard = self.lock();
+            let data = self.data_root()?;
+            let moving = self.moving_dir(&data)?;
+            match files::open_dir(&moving, OsStr::new(&name)) {
+                Ok(tree) => {
+                    if self
+                        .mover_of(&tree, "the neutral form of the space")?
+                        .is_some()
+                    {
+                        return Err(Refusal::refused(
+                            "the neutral form of the space does not belong to the Hub's user; \
+                             it was not handed over",
+                        ));
+                    }
+                    Some(tree)
+                }
+                Err(FileError::NotFound(_)) => None,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        if let Some(tree) = &neutral {
+            // The user is not known yet: only the Hub's entries pass.
+            files::give_space_tree(tree, None, hub, false)?;
+        }
+        let (tree, user) = {
+            let _guard = self.lock();
+            let data = self.data_root()?;
+            let spaces = files::ensure_dir(&data, OsStr::new("spaces"), hub, 0o700)?;
+            let home = files::ensure_dir(&spaces, OsStr::new(&name), Self::ROOT, 0o755)?;
+            Self::root_owned(&home)?;
+            let existing = match files::open_dir(&home, OsStr::new("data")) {
+                Ok(dir) => Some(dir),
+                Err(FileError::NotFound(_)) => None,
+                Err(e) => return Err(e.into()),
+            };
+            match neutral {
+                Some(tree) => {
+                    let moving = self.moving_dir(&data)?;
+                    let again = files::open_dir(&moving, OsStr::new(&name))?;
+                    if !Self::same_dir(&again, &tree)? {
+                        return Err(Refusal::refused(
+                            "the neutral form of the space was replaced meanwhile",
+                        ));
+                    }
+                    // The data directory here must be absent or empty; an
+                    // empty one keeps its user.
+                    let user = match existing {
+                        Some(dir) => {
+                            let user = self.user_of(&dir, "the space's data directory")?;
+                            self.refuse_while_running(user)?;
+                            if !files::is_empty(&dir)? {
+                                return Err(Refusal::refused(
+                                    "the space's data directory here is not empty; a move \
+                                     takes data only into an absent or empty one",
+                                ));
+                            }
+                            files::remove_empty_dir(&home, OsStr::new("data"))?;
+                            user
+                        }
+                        None => self.free_id(&data, &name)?,
+                    };
+                    files::rename_new(&moving, OsStr::new(&name), &home, OsStr::new("data"))?;
+                    // The top first, under this lock: the id is the
+                    // space's from now on, and a second call finds it.
+                    files::give_top(&tree, Some(hub), user)?;
+                    (tree, user)
+                }
+                None => {
+                    let Some(dir) = existing else {
+                        return Err(Refusal::new(
+                            HelperErrorCode::NotFound,
+                            format!("nothing of space {space} is handed over to take"),
+                        ));
+                    };
+                    // Taken before, or interrupted: finish or confirm it.
+                    let user = match self.mover_of(&dir, "the space's data directory")? {
+                        Some(user) => user,
+                        None => self.free_id(&data, &name)?,
+                    };
+                    self.refuse_while_running(user)?;
+                    files::give_top(&dir, Some(hub), user)?;
+                    (dir, user)
+                }
+            }
+        };
+        files::give_space_tree(&tree, Some(hub), user, true)?;
+        Ok(reply)
     }
 }

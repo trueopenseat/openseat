@@ -4051,3 +4051,664 @@ fn a_resolution_reads_only_requirement_lines_and_runs_in_a_build_sandbox() {
         other => panic!("{other:?}"),
     }
 }
+
+// ---- Protocol 4: the three operations of a move (C78, C99) ----
+
+/// The neutral form of a space in the world's data directory.
+fn neutral(world: &World, space: SpaceId) -> PathBuf {
+    world.data.join("moving").join(space.to_string())
+}
+
+/// Gives every entry of `path`, links as links, to `owner`, and keeps
+/// every mode (a change of owner clears set-id bits).
+fn chown_tree(path: &Path, owner: Owner) {
+    for entry in walk(path) {
+        chown_keeping_mode(&entry, owner);
+    }
+}
+
+fn chown_keeping_mode(path: &Path, owner: Owner) {
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    chown(path, owner);
+    if !meta.file_type().is_symlink() {
+        chmod(path, meta.mode() & 0o7777);
+    }
+}
+
+/// A space's data as its unit would leave it: modes 0600 and 0755, a link
+/// leading out to the victim, a link to a directory outside, an empty
+/// directory and a nested file. Everything is the space's user's.
+fn fill_space(world: &World, data: &Path) -> Owner {
+    let uid = world.uid_of(data);
+    let user = Owner { uid, gid: uid };
+    std::fs::write(data.join("private"), b"only the owner reads this").unwrap();
+    chmod(&data.join("private"), 0o600);
+    std::fs::write(data.join("tool"), b"#!/bin/sh\n").unwrap();
+    chmod(&data.join("tool"), 0o755);
+    symlink(&world.victim.file, data.join("out")).unwrap();
+    symlink(&world.victim.dir, data.join("outdir")).unwrap();
+    std::fs::create_dir(data.join("empty")).unwrap();
+    std::fs::create_dir_all(data.join("a/b")).unwrap();
+    std::fs::write(data.join("a/b/deep"), b"deep").unwrap();
+    chmod(&data.join("a/b/deep"), 0o640);
+    chown_tree(data, user);
+    user
+}
+
+/// Every entry of the tree, by its path relative to the tree: its kind,
+/// its mode and what a file holds or a link points to.
+fn shape(tree: &Path) -> Vec<(PathBuf, u32, Vec<u8>)> {
+    let mut out: Vec<_> = walk(tree)
+        .into_iter()
+        .skip(1)
+        .map(|path| {
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let what = if meta.file_type().is_symlink() {
+                std::fs::read_link(&path)
+                    .unwrap()
+                    .into_os_string()
+                    .into_encoded_bytes()
+            } else if meta.is_file() {
+                std::fs::read(&path).unwrap()
+            } else {
+                Vec::new()
+            };
+            let relative = path.strip_prefix(tree).unwrap().to_path_buf();
+            (relative, meta.mode(), what)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The owners of every entry of the tree, the top included.
+fn owners(tree: &Path) -> std::collections::BTreeSet<(u32, u32)> {
+    walk(tree)
+        .iter()
+        .map(|p| {
+            let meta = std::fs::symlink_metadata(p).unwrap();
+            (meta.uid(), meta.gid())
+        })
+        .collect()
+}
+
+fn path_of(reply: Reply) -> PathBuf {
+    match reply {
+        Reply::Path { path } => path,
+        other => panic!("not a path: {other:?}"),
+    }
+}
+
+fn empty_of(world: &World, space: SpaceId) -> bool {
+    match world.done(Operation::SpaceDataEmpty { space_id: space }) {
+        Reply::Empty { empty } => empty,
+        other => panic!("not an answer about emptiness: {other:?}"),
+    }
+}
+
+#[test]
+fn a_space_is_handed_over_and_taken_back_unchanged() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    assert!(empty_of(&world, space), "a new space's data is empty");
+    let user = fill_space(&world, &data);
+    assert!(!empty_of(&world, space));
+    let before = shape(&data);
+
+    let moving = path_of(world.done(Operation::HandOverSpace { space_id: space }));
+    assert_eq!(moving, neutral(&world, space));
+    assert!(!data.exists(), "no data is left with the kind");
+    assert!(
+        !data.parent().unwrap().exists(),
+        "the space's directory is gone with it"
+    );
+    assert_eq!(shape(&moving), before, "modes, links and content are kept");
+    assert_eq!(
+        owners(&moving),
+        [(HUB.uid, HUB.gid)].into(),
+        "every entry, links included, is the Hub's user's"
+    );
+    world.victim.assert_untouched();
+    assert!(empty_of(&world, space), "nothing of the space is left here");
+    // A second call confirms.
+    assert_eq!(
+        path_of(world.done(Operation::HandOverSpace { space_id: space })),
+        moving
+    );
+
+    let taken = path_of(world.done(Operation::TakeSpace { space_id: space }));
+    assert_eq!(taken, data);
+    assert!(!moving.exists(), "the neutral form is gone");
+    assert_eq!(shape(&data), before);
+    let given = owners(&data);
+    assert_eq!(given.len(), 1, "{given:?}");
+    let (uid, gid) = given.into_iter().next().unwrap();
+    assert!(
+        (FIRST_ID..=LAST_ID).contains(&uid) && gid == uid,
+        "{uid}:{gid}"
+    );
+    // The id is the space's again: a later space gets another one.
+    let other = world.prepare_space(SpaceId::new());
+    assert_ne!(world.uid_of(&other), uid);
+    let _ = user;
+    // A second take confirms, and the space is not empty.
+    assert_eq!(
+        path_of(world.done(Operation::TakeSpace { space_id: space })),
+        data
+    );
+    assert!(!empty_of(&world, space));
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn a_link_leading_out_is_given_as_a_link_and_its_target_is_untouched() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    let moving = path_of(world.done(Operation::HandOverSpace { space_id: space }));
+    for link in ["out", "outdir"] {
+        let meta = std::fs::symlink_metadata(moving.join(link)).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!((meta.uid(), meta.gid()), (HUB.uid, HUB.gid));
+    }
+    world.victim.assert_untouched();
+    world.done(Operation::TakeSpace { space_id: space });
+    let meta = std::fs::symlink_metadata(data.join("out")).unwrap();
+    assert!(meta.file_type().is_symlink());
+    assert_eq!(meta.uid(), world.uid_of(&data));
+    world.victim.assert_untouched();
+}
+
+/// What one hostile entry is, and how it is planted in a space's data.
+type Hostile = Box<dyn Fn(&Path, &Victim)>;
+
+#[test]
+fn a_fifo_a_device_a_set_id_file_a_hard_link_or_a_stranger_s_file_stop_the_walk() {
+    let mut cases: Vec<(&str, Hostile)> = vec![
+        (
+            "a socket, a pipe or a device",
+            Box::new(|data, _| {
+                rustix::fs::mknodat(
+                    rustix::fs::CWD,
+                    data.join("pipe"),
+                    rustix::fs::FileType::Fifo,
+                    rustix::fs::Mode::from_bits_truncate(0o644),
+                    0,
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "set-user-id",
+            Box::new(|data, _| {
+                std::fs::write(data.join("sh"), b"#!/bin/sh\n").unwrap();
+                chmod(&data.join("sh"), 0o4755);
+            }),
+        ),
+        (
+            "set-user-id",
+            Box::new(|data, _| {
+                std::fs::create_dir(data.join("shared")).unwrap();
+                chmod(&data.join("shared"), 0o2775);
+            }),
+        ),
+        (
+            "more than one hard link",
+            Box::new(|data, _| {
+                std::fs::write(data.join("one"), b"1").unwrap();
+                std::fs::hard_link(data.join("one"), data.join("two")).unwrap();
+            }),
+        ),
+        (
+            "more than one hard link",
+            Box::new(|data, victim| {
+                std::fs::create_dir(data.join("deep")).unwrap();
+                std::fs::hard_link(&victim.file, data.join("deep/shadow")).unwrap();
+            }),
+        ),
+        (
+            "control character",
+            Box::new(|data, _| std::fs::write(data.join("a\nb"), b"").unwrap()),
+        ),
+    ];
+    // A device, where this machine lets root make one.
+    let probe = tempfile::tempdir().unwrap();
+    let device = rustix::fs::mknodat(
+        rustix::fs::CWD,
+        probe.path().join("null"),
+        rustix::fs::FileType::CharacterDevice,
+        rustix::fs::Mode::from_bits_truncate(0o666),
+        rustix::fs::makedev(1, 3),
+    );
+    if device.is_ok() {
+        cases.push((
+            "a socket, a pipe or a device",
+            Box::new(|data, _| {
+                rustix::fs::mknodat(
+                    rustix::fs::CWD,
+                    data.join("null"),
+                    rustix::fs::FileType::CharacterDevice,
+                    rustix::fs::Mode::from_bits_truncate(0o666),
+                    rustix::fs::makedev(1, 3),
+                )
+                .unwrap();
+            }),
+        ));
+    } else {
+        eprintln!("NOT TRIED HERE: a device in the tree; this machine refuses mknod: {device:?}");
+    }
+    for (n, (word, plant)) in cases.iter().enumerate() {
+        let world = World::new();
+        let space = SpaceId::new();
+        let data = world.prepare_space(space);
+        let user = fill_space(&world, &data);
+        plant(&data, &world.victim);
+        // Everything planted is the space's user's, but the victim's own
+        // name, which keeps its owner through its other name.
+        for entry in walk(&data) {
+            if std::fs::symlink_metadata(&entry).unwrap().ino()
+                != std::fs::metadata(&world.victim.file).unwrap().ino()
+            {
+                chown_keeping_mode(&entry, user);
+            }
+        }
+        let before = (shape(&data), owners(&data));
+        world.refused(
+            Operation::HandOverSpace { space_id: space },
+            HelperErrorCode::Refused,
+            word,
+        );
+        // Checked before anything changed: the data is where it was, as
+        // it was, and nothing is in `moving`.
+        assert_eq!((shape(&data), owners(&data)), before, "case {n}");
+        assert!(!neutral(&world, space).exists(), "case {n}");
+        world.victim.assert_untouched();
+
+        // The same entry in a neutral form stops a take, and the neutral
+        // form stays the Hub's.
+        let moving = neutral(&world, space);
+        std::fs::remove_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&moving).unwrap();
+        fill_space(&world, &moving);
+        plant(&moving, &world.victim);
+        for entry in walk(&moving) {
+            if std::fs::symlink_metadata(&entry).unwrap().ino()
+                != std::fs::metadata(&world.victim.file).unwrap().ino()
+            {
+                chown_keeping_mode(&entry, HUB);
+            }
+        }
+        chmod(&moving, 0o700);
+        world.refused(
+            Operation::TakeSpace { space_id: space },
+            HelperErrorCode::Refused,
+            word,
+        );
+        assert!(moving.exists() && !data.exists(), "case {n}");
+        assert_eq!(world.uid_of(&moving), HUB.uid, "case {n}");
+        world.victim.assert_untouched();
+    }
+}
+
+#[test]
+fn an_entry_of_another_user_stops_the_walk_and_root_s_files_are_never_given() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    std::fs::write(data.join("roots"), b"x").unwrap();
+    world.refused(
+        Operation::HandOverSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "belongs to user 0",
+    );
+    assert_eq!(world.uid_of(&data.join("roots")), 0);
+    // A link of another user too, though it is only a link.
+    std::fs::remove_file(data.join("roots")).unwrap();
+    symlink("/etc/passwd", data.join("strange")).unwrap();
+    chown(&data.join("strange"), HUB);
+    std::fs::write(data.join("hubs"), b"x").unwrap();
+    chown(
+        &data.join("hubs"),
+        Owner {
+            uid: 61186,
+            gid: 61186,
+        },
+    );
+    world.refused(
+        Operation::HandOverSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "neither the giver nor the receiver",
+    );
+}
+
+#[test]
+fn an_extended_attribute_stops_the_walk_and_an_acl_is_stripped() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    let user = fill_space(&world, &data);
+    // An ACL that lets user 61186 read a file: version 2, then entries
+    // of a tag, permissions and an id. USER_OBJ rw, USER 61186 r,
+    // GROUP_OBJ none, MASK r, OTHER none.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (0x01u16, 6u16, u32::MAX),
+        (0x02, 4, 61186),
+        (0x04, 0, u32::MAX),
+        (0x10, 4, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&perm.to_le_bytes());
+        acl.extend_from_slice(&id.to_le_bytes());
+    }
+    let acl_set = rustix::fs::setxattr(
+        data.join("private"),
+        "system.posix_acl_access",
+        &acl,
+        rustix::fs::XattrFlags::empty(),
+    );
+    let user_set = rustix::fs::setxattr(
+        data.join("tool"),
+        "user.origin",
+        b"x",
+        rustix::fs::XattrFlags::empty(),
+    );
+    if user_set.is_ok() {
+        world.refused(
+            Operation::HandOverSpace { space_id: space },
+            HelperErrorCode::Refused,
+            "extended attribute",
+        );
+        rustix::fs::removexattr(data.join("tool"), "user.origin").unwrap();
+    } else {
+        eprintln!("NOT TRIED HERE: a `user.` attribute; this file system refuses it: {user_set:?}");
+    }
+    let _ = user;
+    let moving = path_of(world.done(Operation::HandOverSpace { space_id: space }));
+    match acl_set {
+        Ok(()) => {
+            let mut buf = [0u8; 256];
+            let left = rustix::fs::getxattr(
+                moving.join("private"),
+                "system.posix_acl_access",
+                &mut buf[..],
+            );
+            assert_eq!(left, Err(rustix::io::Errno::NODATA), "the ACL is stripped");
+        }
+        Err(e) => eprintln!("NOT TRIED HERE: an ACL; this file system refuses it: {e}"),
+    }
+}
+
+#[test]
+fn an_interrupted_hand_over_is_finished_by_a_second_call() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    let user = fill_space(&world, &data);
+    let before = shape(&data);
+    // What a hand-over stopped halfway leaves: the data renamed, some
+    // entries the Hub's, the top still the space's user's.
+    let moving = neutral(&world, space);
+    std::fs::create_dir_all(moving.parent().unwrap()).unwrap();
+    chown(moving.parent().unwrap(), HUB);
+    chmod(moving.parent().unwrap(), 0o700);
+    std::fs::rename(&data, &moving).unwrap();
+    for half in ["private", "out", "a/b/deep", "a/b"] {
+        chown(&moving.join(half), HUB);
+    }
+    assert_eq!(owners(&moving).len(), 2);
+    assert_eq!(world.uid_of(&moving), user.uid);
+    // Nothing of the space starts meanwhile? It has no data directory.
+    let again = path_of(world.done(Operation::HandOverSpace { space_id: space }));
+    assert_eq!(again, moving);
+    assert_eq!(owners(&moving), [(HUB.uid, HUB.gid)].into());
+    assert_eq!(shape(&moving), before);
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn an_interrupted_take_is_finished_by_a_second_call() {
+    for top_given in [true, false] {
+        let world = World::new();
+        let space = SpaceId::new();
+        let data = world.prepare_space(space);
+        fill_space(&world, &data);
+        let before = shape(&data);
+        world.done(Operation::HandOverSpace { space_id: space });
+        let moving = neutral(&world, space);
+        // What a take stopped halfway leaves: the neutral form renamed
+        // into place, and, if it got that far, the top and some entries
+        // given to a user of the range.
+        let home = data.parent().unwrap();
+        std::fs::create_dir(home).unwrap();
+        chmod(home, 0o755);
+        std::fs::rename(&moving, &data).unwrap();
+        let user = Owner {
+            uid: 61185,
+            gid: 61185,
+        };
+        if top_given {
+            chown(&data, user);
+            for half in ["tool", "outdir", "a"] {
+                chown(&data.join(half), user);
+            }
+        }
+        let taken = path_of(world.done(Operation::TakeSpace { space_id: space }));
+        assert_eq!(taken, data);
+        assert_eq!(shape(&data), before, "top given: {top_given}");
+        let given = owners(&data);
+        assert_eq!(given.len(), 1, "{given:?}");
+        let (uid, _) = given.into_iter().next().unwrap();
+        if top_given {
+            assert_eq!(uid, user.uid, "the user that the first call chose");
+        }
+        assert!((FIRST_ID..=LAST_ID).contains(&uid));
+        world.victim.assert_untouched();
+    }
+}
+
+#[test]
+fn a_move_is_refused_while_a_unit_of_the_space_runs_and_nothing_of_it_starts_meanwhile() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let uid = world.uid_of(&instance.data_dir);
+    let unit = instance_unit(&instance.id);
+    world.systemd.insert(
+        UnitInfo {
+            unit: unit.clone(),
+            state: UnitState::Active,
+            exit_code: None,
+            signal: None,
+            oom_killed: false,
+        },
+        Some(uid),
+    );
+    for operation in [
+        Operation::SpaceDataEmpty {
+            space_id: instance.space,
+        },
+        Operation::HandOverSpace {
+            space_id: instance.space,
+        },
+    ] {
+        world.refused(operation, HelperErrorCode::Refused, "is running");
+    }
+    assert!(instance.data_dir.exists());
+    // Ended: the unit no longer counts.
+    world.systemd.set_state(&unit, UnitState::Failed, Some(1));
+    assert!(empty_of(&world, instance.space));
+    world.done(Operation::HandOverSpace {
+        space_id: instance.space,
+    });
+    // With the data handed over, a start of the space finds no data.
+    world.refused(
+        instance.start(),
+        HelperErrorCode::Refused,
+        "no data directory",
+    );
+}
+
+#[test]
+fn a_take_needs_an_absent_or_empty_data_directory_and_keeps_an_empty_one_s_user() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    world.done(Operation::HandOverSpace { space_id: space });
+    // The target prepared the space and something wrote to it.
+    let prepared = world.prepare_space(space);
+    let user = world.uid_of(&prepared);
+    std::fs::write(prepared.join("new"), b"x").unwrap();
+    chown(
+        &prepared.join("new"),
+        Owner {
+            uid: user,
+            gid: user,
+        },
+    );
+    world.refused(
+        Operation::TakeSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "not empty",
+    );
+    assert!(neutral(&world, space).exists());
+    std::fs::remove_file(prepared.join("new")).unwrap();
+    world.done(Operation::TakeSpace { space_id: space });
+    assert_eq!(owners(&data), [(user, user)].into());
+    // Nothing to take, and nothing to hand over, are said as such.
+    let other = SpaceId::new();
+    world.refused(
+        Operation::TakeSpace { space_id: other },
+        HelperErrorCode::NotFound,
+        "nothing",
+    );
+    world.refused(
+        Operation::HandOverSpace { space_id: other },
+        HelperErrorCode::NotFound,
+        "no data directory",
+    );
+    assert!(empty_of(&world, other), "an absent directory is empty");
+}
+
+#[test]
+fn a_neutral_form_planted_as_a_link_or_of_another_owner_is_refused() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let moving = neutral(&world, space);
+    std::fs::create_dir_all(moving.parent().unwrap()).unwrap();
+    chown(moving.parent().unwrap(), HUB);
+    // A link where the neutral form should be.
+    symlink(&world.victim.dir, &moving).unwrap();
+    world.refused(
+        Operation::TakeSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "link",
+    );
+    std::fs::remove_file(&moving).unwrap();
+    // A neutral form of root's: not handed over by anyone.
+    std::fs::create_dir(&moving).unwrap();
+    world.refused(
+        Operation::TakeSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "",
+    );
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn every_existing_operation_is_still_read_in_protocol_one_and_the_new_ones_only_in_four() {
+    let world = World::new();
+    let caller = Caller {
+        uid: Some(HUB.uid),
+        pid: Some(1),
+    };
+    let space = SpaceId::new();
+    let build = BuildId::new();
+    let run = openseat_types::id::RunId::new();
+    let instance = Instance::new(&world);
+    let key = "b".repeat(64);
+    let existing = vec![
+        instance.start(),
+        Operation::Stop {
+            unit: instance_unit(&instance.id),
+            grace_ms: 0,
+        },
+        Operation::List,
+        Operation::UnitStatus {
+            unit: instance_unit(&instance.id),
+        },
+        Operation::PrepareSpace { space_id: space },
+        Operation::RemoveSpace { space_id: space },
+        Operation::PrepareBuild {
+            build_id: build,
+            environment_key: key.clone(),
+        },
+        Operation::RemoveBuild {
+            build_id: build,
+            environment_key: key.clone(),
+        },
+        Operation::FinishBuild {
+            build_id: build,
+            environment_key: key,
+        },
+        Operation::RunStatus {
+            run_id: run,
+            instance_id: instance.id.clone(),
+        },
+        Operation::FinishRun {
+            run_id: run,
+            instance_id: instance.id.clone(),
+            keep_output: false,
+        },
+        Operation::RemoveRun {
+            run_id: run,
+            instance_id: instance.id.clone(),
+        },
+    ];
+    for operation in existing {
+        let name = operation.name();
+        assert_eq!(operation.introduced_in(), 1, "{name}");
+        assert_eq!(operation.version(), 2, "{name}");
+        let response = world.helper.handle(
+            &Request {
+                version: 1,
+                id: 9,
+                operation,
+            },
+            caller,
+        );
+        assert_eq!(response.version, 1, "{name}");
+        if let Outcome::Error { code, message } = &response.outcome {
+            // Refused or not found for what is on the disk, never for
+            // its version.
+            assert_ne!(*code, HelperErrorCode::UnsupportedVersion, "{name}");
+            assert!(!message.contains("protocol version"), "{name}: {message}");
+        }
+    }
+    // The three of a move need version 4.
+    for operation in [
+        Operation::SpaceDataEmpty { space_id: space },
+        Operation::HandOverSpace { space_id: space },
+        Operation::TakeSpace { space_id: space },
+    ] {
+        let name = operation.name();
+        for version in 1..4 {
+            let response = world.helper.handle(
+                &Request {
+                    version,
+                    id: 10,
+                    operation: operation.clone(),
+                },
+                caller,
+            );
+            assert!(
+                matches!(&response.outcome, Outcome::Error { code: HelperErrorCode::Invalid, message } if message.contains("protocol version 4")),
+                "{name} in {version}: {response:?}"
+            );
+        }
+    }
+}
