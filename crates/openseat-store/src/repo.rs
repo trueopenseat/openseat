@@ -864,6 +864,13 @@ pub trait RunRepo: Send + Sync {
     /// Every run that is `queued` or `running`, oldest first.
     fn list_unfinished_runs(&self) -> impl Future<Output = StoreResult<Vec<Run>>> + Send;
 
+    /// The runs of one space that are `queued` or `running`, oldest first:
+    /// what a move waits on (C119).
+    fn list_unfinished_runs_of(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Vec<Run>>> + Send;
+
     /// Writes the run if its stored revision is the given one and its
     /// stored state is `expected`. Returns the stored row.
     fn update_run(
