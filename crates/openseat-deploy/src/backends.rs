@@ -31,6 +31,7 @@ use openseat_types::event::Event;
 use openseat_types::id::{SpaceId, UserId};
 use openseat_types::project::ProjectFile;
 use serde_json::json;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How long an instance left on a stopped backend has to end by itself.
@@ -299,6 +300,19 @@ impl<S: Store + 'static> Deployer<S> {
                 format!("there is no backend `{name}`; `openseat admin backends` lists them"),
             )
         };
+        // The whole change, from the read of the state before it to the
+        // last instance stopped or space placed, is one at a time per
+        // backend: a stop and an open that overlap would otherwise leave
+        // an open backend whose spaces are not placed, or stop what the
+        // open just started.
+        let lock = {
+            let mut locks = inner
+                .state_changes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Arc::clone(locks.entry(name.to_owned()).or_default())
+        };
+        let _changing = lock.lock().await;
         let Some(before) = inner
             .store
             .backends()
@@ -333,10 +347,30 @@ impl<S: Store + 'static> Deployer<S> {
                     })),
             );
         }
-        if to == BackendState::Stopped {
-            self.stop_backend(name, by).await?;
+        // The state is written. What fails now is reported at the end,
+        // after the rest is done; the same command again does it again.
+        let failed = if to == BackendState::Stopped {
+            self.stop_backend(name, by).await
         } else if before.state == BackendState::Stopped {
-            self.resume_backend(name).await?;
+            self.resume_backend(name).await
+        } else {
+            Vec::new()
+        };
+        if let Some(first) = failed.first() {
+            return Err(Error::new(
+                first.code,
+                format!(
+                    "the backend `{name}` is {to}, but {} step(s) of the change failed: {}. \
+                     Give the same command again to try them again",
+                    failed.len(),
+                    failed
+                        .iter()
+                        .map(|e| e.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            )
+            .with_detail(json!({ "backend": name, "state": to.as_str() })));
         }
         Ok(stored)
     }
@@ -345,24 +379,59 @@ impl<S: Store + 'static> Deployer<S> {
     /// instances of its spaces, through the dispatcher, which forgets
     /// them; their runs, cancelled; and anything else the backend still
     /// lists on this node, such as an instance a move left draining.
-    async fn stop_backend(&self, name: &str, by: UserId) -> Result<()> {
+    /// Called under the backend's state lock. Goes on past a failure and
+    /// returns every failure.
+    async fn stop_backend(&self, name: &str, by: UserId) -> Vec<Error> {
         let inner = &self.inner;
-        let spaces = inner.store.spaces_on(name).await?;
-        for space in &spaces {
-            inner.dispatcher.remove_space(*space).await;
-        }
-        for run in inner.store.list_unfinished_runs().await? {
-            if !matches!(run.state, RunState::Queued | RunState::Running) {
-                continue;
+        let mut failed = Vec::new();
+        match inner.store.spaces_on(name).await {
+            Ok(spaces) => {
+                for space in &spaces {
+                    inner.dispatcher.remove_space(*space).await;
+                }
             }
-            let on = match inner.store.run_backend(run.id).await? {
-                Some(on) => Some(on),
-                None => inner.store.space_backend(run.space_id).await?,
-            };
-            if on.as_deref() == Some(name)
-                && let Err(e) = self.cancel_run(run.id, Some(by)).await
-            {
-                tracing::warn!(run = %run.id, backend = name, "a run on a stopped backend could not be cancelled: {}", e.message);
+            Err(e) => failed.push(Error::from(e)),
+        }
+        match inner.store.list_unfinished_runs().await {
+            Ok(runs) => {
+                for run in runs {
+                    if !matches!(run.state, RunState::Queued | RunState::Running) {
+                        continue;
+                    }
+                    let on = match inner.store.run_backend(run.id).await {
+                        Ok(Some(on)) => Some(on),
+                        Ok(None) => match inner.store.space_backend(run.space_id).await {
+                            Ok(on) => on,
+                            Err(e) => {
+                                failed.push(e.into());
+                                continue;
+                            }
+                        },
+                        Err(e) => {
+                            failed.push(e.into());
+                            continue;
+                        }
+                    };
+                    if on.as_deref() == Some(name)
+                        && let Err(e) = self.cancel_run(run.id, Some(by)).await
+                    {
+                        tracing::warn!(run = %run.id, backend = name, "a run on a stopped backend could not be cancelled: {}", e.message);
+                        failed.push(e);
+                    }
+                }
+            }
+            Err(e) => failed.push(e.into()),
+        }
+        // Nothing can change the state meanwhile (the lock is held), so
+        // nothing has started on the backend since it was written
+        // `stopped`. Read it again all the same: what is listed is
+        // stopped only while the backend is stopped.
+        match inner.backends.state_of(name).await {
+            Ok(BackendState::Stopped) => {}
+            Ok(_) => return failed,
+            Err(e) => {
+                failed.push(e);
+                return failed;
             }
         }
         match inner.backends.list_backend(name).await {
@@ -375,31 +444,59 @@ impl<S: Store + 'static> Deployer<S> {
                             "an instance on a stopped backend could not be stopped: {}",
                             e.message
                         );
+                        failed.push(e);
                     }
                 }
             }
-            Err(e) => tracing::warn!(
-                backend = name,
-                "the stopped backend's instances cannot be listed: {}; they are stopped at the \
-                 next start of the Hub",
-                e.message
-            ),
+            Err(e) => {
+                tracing::warn!(
+                    backend = name,
+                    "the stopped backend's instances cannot be listed: {}; they are stopped at \
+                     the next start of the Hub",
+                    e.message
+                );
+                failed.push(e);
+            }
         }
-        Ok(())
+        failed
     }
 
     /// Gives the spaces of a backend that is no longer stopped what they
-    /// want to run, each in a task of its own.
-    async fn resume_backend(&self, name: &str) -> Result<()> {
-        for space in self.inner.store.spaces_on(name).await? {
-            let Some(row) = self.inner.store.space(space).await? else {
-                continue;
-            };
-            if row.active_version_id.is_none() || self.platform_changed(space).await? {
-                continue;
+    /// want to run. The dispatcher is told before the lock is let go; the
+    /// instances start after. Goes on past a failure and returns every
+    /// failure.
+    async fn resume_backend(&self, name: &str) -> Vec<Error> {
+        let mut failed = Vec::new();
+        let spaces = match self.inner.store.spaces_on(name).await {
+            Ok(spaces) => spaces,
+            Err(e) => return vec![e.into()],
+        };
+        for space in spaces {
+            match self.resume_space(space).await {
+                Ok(()) => {}
+                Err(e) => {
+                    tracing::warn!(space = %space, backend = name, "a space of an opened backend could not be placed: {}", e.message);
+                    failed.push(e);
+                }
             }
-            let deployer = self.clone();
-            tokio::spawn(async move { deployer.resync(space).await });
+        }
+        failed
+    }
+
+    async fn resume_space(&self, space: SpaceId) -> Result<()> {
+        let Some(row) = self.inner.store.space(space).await? else {
+            return Ok(());
+        };
+        if row.active_version_id.is_none() || self.platform_changed(space).await? {
+            return Ok(());
+        }
+        if let Some(spec) = self.wanted_spec(space).await? {
+            // The handle is not waited for: the change goes on by itself.
+            drop(
+                self.inner
+                    .dispatcher
+                    .set_spec(space, spec, openseat_dispatch::Gate::ReadyFirst),
+            );
         }
         Ok(())
     }

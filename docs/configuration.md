@@ -714,6 +714,9 @@ the name is not configured (`400` `backend.unknown`), when the backend is
 closed (`409` `backend.closed`), when it is stopped (`503`
 `backend.stopped`), or when `publishers` does not admit the user (`403`
 `backend.not_allowed`). Nothing ever falls through to another backend.
+The name of a space's backend, and of the backend each version was built
+on, is shown to everyone who may see the space, in `openseat status` and
+`openseat versions`: do not put anything secret in a backend's name.
 
 ### Backend states
 
