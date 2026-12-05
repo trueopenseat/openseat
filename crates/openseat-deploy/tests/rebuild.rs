@@ -17,7 +17,7 @@ use openseat_store::model::{
     Attachment, DeploymentState, Integration, RebuildRow, RebuildSpaceRow, ServerRole, Space, User,
 };
 use openseat_store::repo::{
-    BackendRepo, DeploymentRepo, GroupRepo, IntegrationRepo, RebuildRepo, UserRepo,
+    BackendRepo, DeploymentRepo, GroupRepo, IntegrationRepo, RebuildRepo, SpaceRepo, UserRepo,
 };
 use openseat_types::api::deployments::DeploymentTrigger;
 use openseat_types::api::hub_socket::AttachedAs;
@@ -1186,4 +1186,163 @@ async fn an_owner_integration_attached_during_the_build_keeps_the_space_as_it_wa
     assert_eq!(now.active_version_id, a.active_version_id);
     let approved = next.store.space_hub(a.id).await.unwrap().approved;
     assert!(!openseat_deploy::approval::differing(&approved, &now).contains(&Part::Version));
+}
+
+/// Drives a rebuild to its end, moving the clock by a second only while
+/// no deployment of its spaces runs: the pauses of the task that tries
+/// again pass, and no deployment's time limit is reached.
+async fn ended_moving(hub: &Hub, id: RebuildId) -> Rebuild {
+    ended_moving_when(hub, id, 0).await
+}
+
+/// As [`ended_moving`], but the clock moves only while more than `idle`
+/// sleeps wait: the driver's pause after a failure, not a space between
+/// its mark and its end.
+async fn ended_moving_when(hub: &Hub, id: RebuildId, idle: usize) -> Rebuild {
+    for _ in 0..3000 {
+        let rebuild = hub.deployer.rebuild(id).await.unwrap().unwrap();
+        if rebuild.state != RebuildState::Running {
+            return rebuild;
+        }
+        let mut busy = false;
+        for space in &rebuild.spaces {
+            let space = hub
+                .store
+                .space_by_name(space.space.as_str())
+                .await
+                .unwrap()
+                .unwrap();
+            let newest = hub.store.list_deployments(space.id, None, 1).await.unwrap();
+            busy |= newest.iter().any(|d| !d.state.is_terminal());
+        }
+        if !busy && (idle == 0 || hub.clock.sleepers() > idle) {
+            hub.clock.advance(Duration::from_secs(1));
+        }
+        hub.breathe().await;
+    }
+    panic!("the rebuild did not end");
+}
+
+/// Short failures of the store, each gone at the first try again, with
+/// spaces rebuilt in between: they are not counted together, and the
+/// rebuild goes on to its end. (Failures in a row end it: see
+/// `a_store_that_fails_for_a_while_does_not_leave_a_rebuild_without_a_driver`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn separate_short_failures_of_the_store_do_not_end_a_long_rebuild() {
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    let names = ["a", "b", "c", "d", "e", "f"];
+    for name in names {
+        deployed(&hub, name).await;
+    }
+    // The end of each space fails once: when it is written at the moment
+    // the space was marked, which the clock does not pass until the task
+    // pauses.
+    hub.on_the_database("CREATE TABLE marked (space_id TEXT PRIMARY KEY, at INTEGER)")
+        .await;
+    hub.on_the_database(
+        "CREATE TRIGGER mark AFTER UPDATE ON rebuild_spaces
+         WHEN NEW.state = 'deploying' AND OLD.state = 'waiting'
+         BEGIN
+            INSERT OR REPLACE INTO marked VALUES
+                (NEW.space_id, (SELECT updated_at FROM rebuilds WHERE id = NEW.rebuild_id));
+         END",
+    )
+    .await;
+    hub.on_the_database(
+        "CREATE TRIGGER once BEFORE UPDATE ON rebuild_spaces
+         WHEN NEW.state = 'succeeded'
+           AND (SELECT at FROM marked WHERE space_id = NEW.space_id)
+               = (SELECT updated_at FROM rebuilds WHERE id = NEW.rebuild_id)
+         BEGIN SELECT RAISE(ABORT, 'the disk is busy'); END",
+    )
+    .await;
+    // The clock moves only while the driver pauses after a failure, so
+    // that each space's end fails exactly once.
+    let idle = hub.clock.sleepers();
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, named(&names))
+        .await
+        .unwrap();
+    let rebuild = ended_moving_when(&hub, rebuild.id, idle).await;
+    assert_eq!(rebuild.state, RebuildState::Finished, "{rebuild:?}");
+    for name in names {
+        assert_eq!(
+            state_of(&rebuild, name),
+            RebuildSpaceState::Succeeded,
+            "{rebuild:?}"
+        );
+    }
+    let event = hub.events.last("rebuild.finished").unwrap();
+    assert!(event.detail.get("error").is_none(), "{event:?}");
+    assert_eq!(event.detail["succeeded"], 6);
+}
+
+/// The write of a space's deployment and the write of its end both fail.
+/// The task that tries again records the deployment's outcome, from what
+/// it kept in memory; a Hub started meanwhile finds the deployment in the
+/// store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_whose_writes_failed_is_recorded_with_its_outcome() {
+    for restarted in [false, true] {
+        let hub = Hub::new().await;
+        let admin = admin(&hub).await;
+        let a = deployed(&hub, "a").await;
+        // Every write that names a deployment fails until a second has
+        // passed.
+        hub.on_the_database("CREATE TABLE fail_until (at INTEGER)")
+            .await;
+        hub.on_the_database(&format!(
+            "INSERT INTO fail_until VALUES ({})",
+            hub.now() + 500
+        ))
+        .await;
+        hub.on_the_database(
+            "CREATE TRIGGER busy BEFORE UPDATE ON rebuild_spaces
+             WHEN NEW.deployment_id IS NOT NULL
+               AND (SELECT updated_at FROM rebuilds WHERE id = NEW.rebuild_id)
+                   < (SELECT at FROM fail_until)
+             BEGIN SELECT RAISE(ABORT, 'the disk is busy'); END",
+        )
+        .await;
+        let rebuild = hub
+            .deployer
+            .start_rebuild(admin, named(&["a"]))
+            .await
+            .unwrap();
+        hub.until("a's deployment to end", || async {
+            let rows = hub.store.list_deployments(a.id, None, 10).await.unwrap();
+            rows.len() == 2 && rows.iter().all(|d| d.state.is_terminal())
+        })
+        .await;
+        for _ in 0..50 {
+            hub.breathe().await;
+        }
+        let deployment = hub.store.list_deployments(a.id, None, 1).await.unwrap()[0].clone();
+        assert_eq!(deployment.trigger, DeploymentTrigger::Rebuild);
+        assert_eq!(deployment.state, DeploymentState::Succeeded);
+        let now = hub.deployer.rebuild(rebuild.id).await.unwrap().unwrap();
+        assert_eq!(state_of(&now, "a"), RebuildSpaceState::Deploying);
+        assert_eq!(now.spaces[0].deployment_id, None);
+
+        let ended = if restarted {
+            // The next Hub has nothing in memory.
+            hub.on_the_database("DROP TRIGGER busy").await;
+            let next = started(&hub).await;
+            next.deployer.resume_rebuild().await.unwrap();
+            ended(&next, rebuild.id).await
+        } else {
+            ended_moving(&hub, rebuild.id).await
+        };
+        assert_eq!(ended.state, RebuildState::Finished, "{ended:?}");
+        assert_eq!(
+            state_of(&ended, "a"),
+            RebuildSpaceState::Succeeded,
+            "restarted: {restarted}, {ended:?}"
+        );
+        assert_eq!(ended.spaces[0].deployment_id, Some(deployment.id));
+        assert_eq!(ended.spaces[0].reason, None);
+        assert_eq!(hub.active_version(a.id).await.number, 2);
+    }
 }
