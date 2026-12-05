@@ -4,6 +4,7 @@
 //! shim maint empty <tree>
 //! shim maint clear <tree>
 //! shim maint mkdir <path> <uid> <gid> <mode>
+//! shim maint check-dir <path> <uid> <gid> <mode>
 //! shim maint remove <parent> <name>
 //! shim maint finish-build <tree>
 //! shim maint pack <tree> <archive> [<limits>]
@@ -19,6 +20,13 @@
 //! answers: 0 done (for `empty`: the tree has no entry), 1 refused or
 //! failed (for `empty`: the tree has an entry), 2 not understood. A
 //! refusal names the entry on standard error, one line.
+//!
+//! `mkdir` makes the directory and gives it its owner and mode; when it
+//! cannot give them, it removes the directory it made, so that a failed
+//! `mkdir` never leaves a directory of the wrong owner. `check-dir`
+//! answers whether `<path>` is a directory (not a link) with exactly that
+//! owner, group and mode: 0 yes, 1 no (absent, something else, or another
+//! owner or mode, said on standard error).
 //!
 //! `empty` only answers whether the tree has an entry. `clear` removes
 //! every entry of the tree and leaves the tree: what a runtime directory
@@ -39,7 +47,7 @@ pub const DEFAULT: Limits = Limits {
 };
 
 const USAGE: &str = "`maint` takes `empty <tree>`, `clear <tree>`, \
-    `mkdir <path> <uid> <gid> <mode>`, \
+    `mkdir <path> <uid> <gid> <mode>`, `check-dir <path> <uid> <gid> <mode>`, \
     `remove <parent> <name>`, `finish-build <tree>`, `pack <tree> <archive>` or \
     `unpack <archive> <tree> <uid> <gid>`";
 
@@ -123,6 +131,7 @@ pub fn run(args: &[OsString]) -> u8 {
         (Some("clear"), [tree]) => open_dir(Path::new(tree))
             .and_then(|dir| walk::empty_dir(dir.as_fd()).map_err(|e| e.to_string())),
         (Some("mkdir"), [path, uid, gid, mode]) => mkdir(Path::new(path), uid, gid, mode),
+        (Some("check-dir"), [path, uid, gid, mode]) => check_dir(Path::new(path), uid, gid, mode),
         (Some("remove"), [parent, name]) => open_dir(Path::new(parent))
             .and_then(|dir| walk::remove(dir.as_fd(), name).map_err(|e| e.to_string())),
         (Some("finish-build"), [tree]) => finish_build(Path::new(tree)),
@@ -140,7 +149,12 @@ pub fn run(args: &[OsString]) -> u8 {
     }
 }
 
-fn mkdir(path: &Path, uid: &OsString, gid: &OsString, mode: &OsString) -> Result<(), String> {
+/// The owner, group and mode of `mkdir` and `check-dir`.
+fn ids_and_mode(
+    uid: &OsString,
+    gid: &OsString,
+    mode: &OsString,
+) -> Result<(u32, u32, u32), String> {
     let uid: u32 = number(uid, "the user")?;
     let gid: u32 = number(gid, "the group")?;
     let mode = mode
@@ -148,15 +162,51 @@ fn mkdir(path: &Path, uid: &OsString, gid: &OsString, mode: &OsString) -> Result
         .and_then(|t| u32::from_str_radix(t, 8).ok())
         .filter(|m| *m <= 0o777)
         .ok_or("the mode is not an octal mode of at most 0777")?;
+    Ok((uid, gid, mode))
+}
+
+fn mkdir(path: &Path, uid: &OsString, gid: &OsString, mode: &OsString) -> Result<(), String> {
+    let (uid, gid, mode) = ids_and_mode(uid, gid, mode)?;
     let (parent, name) = parent_of(path)?;
     rustix::fs::mkdirat(&parent, name, Mode::from_bits_truncate(0o700))
         .map_err(|e| format!("cannot make {}: {e}", path.display()))?;
-    let dir = rustix::fs::openat(&parent, name, walk_dir_flags(), Mode::empty())
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    rustix::fs::fchown(&dir, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
-        .map_err(|e| format!("cannot give {} to {uid}:{gid}: {e}", path.display()))?;
-    rustix::fs::fchmod(&dir, Mode::from_bits_truncate(mode))
-        .map_err(|e| format!("cannot give {} its mode: {e}", path.display()))
+    let given = rustix::fs::openat(&parent, name, walk_dir_flags(), Mode::empty())
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))
+        .and_then(|dir| {
+            rustix::fs::fchown(&dir, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
+                .map_err(|e| format!("cannot give {} to {uid}:{gid}: {e}", path.display()))?;
+            rustix::fs::fchmod(&dir, Mode::from_bits_truncate(mode))
+                .map_err(|e| format!("cannot give {} its mode: {e}", path.display()))
+        });
+    if let Err(why) = given {
+        // Not left with the wrong owner or mode (C120(6)).
+        let removed = match rustix::fs::unlinkat(&parent, name, rustix::fs::AtFlags::REMOVEDIR) {
+            Ok(()) => "it was removed".to_owned(),
+            Err(e) => format!("it could not be removed: {e}"),
+        };
+        return Err(format!("{why}; {removed}"));
+    }
+    Ok(())
+}
+
+fn check_dir(path: &Path, uid: &OsString, gid: &OsString, mode: &OsString) -> Result<(), String> {
+    let (uid, gid, mode) = ids_and_mode(uid, gid, mode)?;
+    let (parent, name) = parent_of(path)?;
+    let stat = rustix::fs::statat(&parent, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| format!("cannot look at {}: {e}", path.display()))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Err(format!("{} is not a directory", path.display()));
+    }
+    let found = stat.st_mode & 0o7777;
+    if (stat.st_uid, stat.st_gid, found) != (uid, gid, mode) {
+        return Err(format!(
+            "{} is {}:{} with mode {found:04o}, not {uid}:{gid} with {mode:04o}",
+            path.display(),
+            stat.st_uid,
+            stat.st_gid
+        ));
+    }
+    Ok(())
 }
 
 fn walk_dir_flags() -> OFlags {

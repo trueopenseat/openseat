@@ -591,8 +591,10 @@ f8_shim() {
 # the mapping with the four capabilities, no network, a read-only root;
 # both roots of the kind's trees first a fresh, empty, read-only tmpfs of
 # the container (C116(1), unless F8_MASKS=0), then each bind at the same
-# path inside as outside. Usage: mt BIND... -- OPERATION ARGS..., a BIND
-# ending in :ro is read-only.
+# path inside as outside. As the kind's body (`read_only_tmpfs: false`),
+# Podman adds no tmpfs of its own (`/run`, `/tmp`, `/var/tmp`) to the
+# read-only root; `/tmp` is the body's. Usage: mt BIND... -- OPERATION
+# ARGS..., a BIND ending in :ro is read-only.
 F8_MASKS=1
 mt() {
   local -a v=() masks=()
@@ -609,7 +611,8 @@ mt() {
            --tmpfs "$R:ro,nosuid,nodev,noexec,notmpcopyup,mode=0755,size=65536")
   fi
   pm run --rm --network=none --user 0:0 --cap-drop=all --cap-add=CHOWN,DAC_OVERRIDE,FOWNER,FSETID \
-    --security-opt=no-new-privileges --read-only \
+    --security-opt=no-new-privileges --read-only --read-only-tmpfs=false \
+    --tmpfs /tmp:rw,nosuid,nodev,size=1048576 \
     -v "$MSHIM:/usr/lib/openseat/shim:ro" --entrypoint /usr/lib/openseat/shim \
     "${masks[@]}" "${v[@]}" "$ALPINE_TAG" maint "$@"
 }

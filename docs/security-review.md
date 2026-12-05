@@ -548,10 +548,14 @@ The check is therefore only as strong as the directories it admits.
     them (`spec::root_mask`: read-only, `notmpcopyup` so that Podman
     copies nothing of the image into them, `nosuid`, `nodev`, `noexec`),
     right after the shim. Instances, runs, builds, probes and the
-    self-test get them with piece 4.3-F, which also teaches `drift` to
-    expect them. A link the image holds at a parent of a root (`/var`,
-    `/var/lib`, `/run`) is not covered. Research section F8 (F8-15) tries
-    the masks on a real Podman; it has not run yet.
+    self-test get them with piece 4.3-F. Since the review of 4.3-M
+    (C120(1)) each maintenance container is inspected before it starts
+    and compared by `drift`, masks included; a difference deletes it
+    unstarted. How Podman 4.9.3 reports a mask is assumed
+    (`drift::MASK_OPTIONS`) until `record-podman-fixtures.sh` has
+    recorded `inspect-maint.json`. A link the image holds at a parent of
+    a root (`/var`, `/var/lib`, `/run`) is not covered. Research section
+    F8 (F8-15) tries the masks on a real Podman; it has not run yet.
 
 ## The `podman` kind's transfer directory (stage 4, pieces 4.3-E and 4.3-M, 2026-12-05)
 
@@ -589,9 +593,19 @@ What piece 4.3-M built (`crates/openseat-exec/src/podman/transfer.rs`):
     unpacked by `openseat_shim::archive`'s rules into an empty directory
     of the Hub's; a refusal names the entry and leaves that directory
     empty. The archive is removed whatever the outcome.
-*   An operation directory is removed with what it holds by
-    `openseat_shim::walk::remove` through the held descriptor, after its
-    operation and, for what a stopped Hub left, at the next start
-    (`Transfer::clean`, which leaves any other entry alone and lists it).
+*   An operation directory is removed with what it holds through the
+    held descriptor, after its operation and, for what a stopped Hub
+    left, at the next start. Since the review (C120(3)) the Hub first
+    gives it mode 0700 through its descriptor, so the runtime user can no
+    longer add to it by name, then removes it within bounded passes and
+    time (`walk::remove_within`): a writer that holds a descriptor of it
+    can still add, and the Hub then gives up, keeps it, counts it and
+    says so (`MaintError::OpDirKept`); housekeeping tries again.
+    `Transfer::clean` reads in batches within a time limit and counts any
+    other entry without keeping its name. Dropping an `OpDir` does
+    constant work only.
+*   `to_hub` unpacks only into an empty directory; after a refusal it
+    opens what it unpacked to the Hub's user and empties it, and says so
+    when it cannot.
 *   The paths of an operation directory appear only in a maintenance
     container's create body, as its mount; the Hub never opens them.
