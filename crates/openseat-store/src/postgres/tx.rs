@@ -1,0 +1,649 @@
+//! The retry wrapper of every write (C17), the guards (C16, C36) and, with
+//! the feature `race-hooks`, the hooks that make races deterministic and
+//! record what a method sends (C37).
+//!
+//! A write is written as
+//!
+//! ```ignore
+//! with_retry!(self, "method", |tx| {
+//!     tx.guard_row(sql(LOCK).bind(id)).await?;
+//!     …
+//!     Ok(End::Commit(value))
+//! })
+//! ```
+//!
+//! The body runs in a transaction at READ COMMITTED, and again from the
+//! start when the server answers `40001` or `40P01` (at most five times,
+//! with a random wait of 5 to 100 ms), or once more on a new connection
+//! when the connection failed before `COMMIT` was sent. A connection that
+//! fails while `COMMIT` is under way leaves the outcome unknown: the answer
+//! is `Unavailable`, "outcome unknown". An error that carries a SQLSTATE
+//! at `COMMIT`, such as a deferred constraint, is a known outcome and is
+//! answered as any error of the transaction. Only database work happens
+//! in the body.
+
+use super::{Failure, PgStore, Query, classify};
+use crate::repo::{StoreError, StoreResult};
+use sha2::{Digest, Sha256};
+use sqlx::postgres::{PgConnection, PgRow};
+use sqlx::{Postgres, Transaction};
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// How many times a transaction runs at most on `40001` and `40P01`.
+pub const MAX_TRIES: u32 = 5;
+
+/// The statement of an advisory guard; its key is bound.
+pub const ADVISORY_LOCK: &str = "SELECT pg_advisory_xact_lock($1)";
+
+/// Why a transaction ended without its value.
+#[derive(Debug)]
+pub(crate) enum TxError {
+    /// The store's answer: no retry.
+    Store(StoreError),
+    /// Run it again: the SQLSTATE says so.
+    Retry(&'static str),
+    /// The connection failed.
+    Connection(String),
+}
+
+impl From<StoreError> for TxError {
+    fn from(e: StoreError) -> TxError {
+        TxError::Store(e)
+    }
+}
+
+impl From<sqlx::Error> for TxError {
+    fn from(e: sqlx::Error) -> TxError {
+        match classify(&e) {
+            Failure::Store(e) => TxError::Store(e),
+            Failure::Retry(code) => TxError::Retry(code),
+            Failure::Connection(why) => TxError::Connection(why),
+        }
+    }
+}
+
+pub(crate) type TxResult<T> = Result<T, TxError>;
+
+/// How a transaction's body ends.
+pub(crate) enum End<T> {
+    /// Commit, and answer `T`.
+    Commit(T),
+    /// Roll back, and answer `T`: the body found that nothing may change.
+    Rollback(T),
+}
+
+/// The advisory key of a scope: the first 8 bytes of SHA-256 over
+/// `<installation id>:<kind>:<id>` (C36), computed here and bound.
+pub fn advisory_key(installation: &str, kind: &str, id: &str) -> i64 {
+    let mut hash = Sha256::new();
+    hash.update(installation.as_bytes());
+    hash.update(b":");
+    hash.update(kind.as_bytes());
+    hash.update(b":");
+    hash.update(id.as_bytes());
+    let digest = hash.finalize();
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&digest[..8]);
+    i64::from_be_bytes(first)
+}
+
+/// A wait of 5 to 100 ms before a transaction runs again.
+fn backoff() -> Duration {
+    use std::hash::{BuildHasher, Hasher};
+    // A fresh `RandomState` is seeded at random; no other source is needed
+    // for a wait.
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    Duration::from_millis(5 + random % 96)
+}
+
+/// What one run of the wrapper keeps between attempts.
+pub(crate) struct Attempt<'s> {
+    store: &'s PgStore,
+    method: &'static str,
+    tries: u32,
+    reconnected: bool,
+}
+
+impl<'s> Attempt<'s> {
+    pub(crate) fn new(store: &'s PgStore, method: &'static str) -> Attempt<'s> {
+        Attempt {
+            store,
+            method,
+            tries: 0,
+            reconnected: false,
+        }
+    }
+
+    pub(crate) async fn connection(&mut self) -> StoreResult<sqlx::pool::PoolConnection<Postgres>> {
+        self.tries += 1;
+        self.store.connection().await
+    }
+
+    /// Whether to answer or to run the transaction again.
+    pub(crate) async fn judge<T>(
+        &mut self,
+        ran: Result<TxResult<T>, tokio::time::error::Elapsed>,
+        committing: &AtomicBool,
+        conn: sqlx::pool::PoolConnection<Postgres>,
+    ) -> ControlFlow<StoreResult<T>> {
+        let committing = committing.load(Ordering::SeqCst);
+        match ran {
+            Ok(Ok(value)) => ControlFlow::Break(Ok(value)),
+            Ok(Err(TxError::Store(e))) => ControlFlow::Break(Err(e)),
+            Ok(Err(TxError::Retry(code))) => {
+                if self.tries >= MAX_TRIES {
+                    return ControlFlow::Break(Err(StoreError::Unavailable(format!(
+                        "`{}` failed {MAX_TRIES} times on SQLSTATE {code}",
+                        self.method
+                    ))));
+                }
+                drop(conn);
+                tokio::time::sleep(backoff()).await;
+                ControlFlow::Continue(())
+            }
+            Ok(Err(TxError::Connection(why))) => {
+                drop(conn.detach());
+                if committing {
+                    return ControlFlow::Break(Err(unknown_outcome(&why)));
+                }
+                if self.reconnected {
+                    return ControlFlow::Break(Err(StoreError::Unavailable(why)));
+                }
+                self.reconnected = true;
+                ControlFlow::Continue(())
+            }
+            Err(_) => {
+                drop(conn.detach());
+                let why = format!(
+                    "the database did not answer within {} s",
+                    self.store.client_timeout().as_secs()
+                );
+                ControlFlow::Break(Err(if committing {
+                    unknown_outcome(&why)
+                } else {
+                    StoreError::Unavailable(why)
+                }))
+            }
+        }
+    }
+}
+
+/// A commit whose answer was lost: it may or may not have happened.
+fn unknown_outcome(why: &str) -> StoreError {
+    StoreError::Unavailable(format!(
+        "outcome unknown: {why} while the commit was under way; read again to learn it"
+    ))
+}
+
+/// Runs `$body` in the retry wrapper as the method `$method`, with `$tx`
+/// the transaction. The body is an expression of type
+/// `TxResult<End<T>>`; the wrapper answers `StoreResult<T>`.
+macro_rules! with_retry {
+    ($store:expr, $method:literal, |$tx:ident| $body:block) => {{
+        let __store: &$crate::postgres::PgStore = $store;
+        let mut __attempt = $crate::postgres::tx::Attempt::new(__store, $method);
+        loop {
+            let mut __conn = match __attempt.connection().await {
+                Ok(conn) => conn,
+                Err(e) => break Err(e),
+            };
+            let __committing = ::std::sync::atomic::AtomicBool::new(false);
+            let __ran = ::tokio::time::timeout(__store.client_timeout(), async {
+                let mut __tx =
+                    $crate::postgres::tx::Tx::begin(&mut __conn, __store, $method).await?;
+                let __end: $crate::postgres::tx::TxResult<$crate::postgres::tx::End<_>> = {
+                    let $tx = &mut __tx;
+                    async { $body }.await
+                };
+                __tx.end(__end, &__committing).await
+            })
+            .await;
+            match __attempt.judge(__ran, &__committing, __conn).await {
+                ::std::ops::ControlFlow::Break(answer) => break answer,
+                ::std::ops::ControlFlow::Continue(()) => continue,
+            }
+        }
+    }};
+}
+
+/// One transaction of the wrapper.
+pub(crate) struct Tx<'c> {
+    tx: Transaction<'c, Postgres>,
+    store: &'c PgStore,
+    method: &'static str,
+    /// The statements run so far that are not guards.
+    done: usize,
+}
+
+impl<'c> Tx<'c> {
+    pub(crate) async fn begin(
+        conn: &'c mut PgConnection,
+        store: &'c PgStore,
+        method: &'static str,
+    ) -> TxResult<Tx<'c>> {
+        let tx = sqlx::Connection::begin(conn).await?;
+        let mut tx = Tx {
+            tx,
+            store,
+            method,
+            done: 0,
+        };
+        tx.note("BEGIN");
+        tx.fault_at_begin().await?;
+        Ok(tx)
+    }
+
+    /// Records the statement, when recording.
+    #[allow(unused_variables)]
+    fn note(&self, sql: &str) {
+        #[cfg(feature = "race-hooks")]
+        self.store.inner.hooks.note(self.method, sql);
+    }
+
+    pub(crate) async fn execute(&mut self, query: Query<'_>) -> TxResult<u64> {
+        self.note(sqlx::Execute::sql(&query));
+        let changed = query.execute(&mut *self.tx).await?.rows_affected();
+        self.ran().await;
+        Ok(changed)
+    }
+
+    pub(crate) async fn optional<T>(
+        &mut self,
+        query: Query<'_>,
+        from: fn(&PgRow) -> StoreResult<T>,
+    ) -> TxResult<Option<T>> {
+        self.note(sqlx::Execute::sql(&query));
+        let row = query.fetch_optional(&mut *self.tx).await?;
+        self.ran().await;
+        Ok(row.as_ref().map(from).transpose()?)
+    }
+
+    pub(crate) async fn one<T>(
+        &mut self,
+        query: Query<'_>,
+        from: fn(&PgRow) -> StoreResult<T>,
+    ) -> TxResult<T> {
+        self.note(sqlx::Execute::sql(&query));
+        let row = query.fetch_one(&mut *self.tx).await?;
+        self.ran().await;
+        Ok(from(&row)?)
+    }
+
+    pub(crate) async fn all<T>(
+        &mut self,
+        query: Query<'_>,
+        from: fn(&PgRow) -> StoreResult<T>,
+    ) -> TxResult<Vec<T>> {
+        self.note(sqlx::Execute::sql(&query));
+        let rows = query.fetch_all(&mut *self.tx).await?;
+        self.ran().await;
+        Ok(rows.iter().map(from).collect::<StoreResult<Vec<T>>>()?)
+    }
+
+    /// Counts a statement that is not a guard, and holds the transaction
+    /// there if a test asks.
+    async fn ran(&mut self) {
+        self.done += 1;
+        self.reached(Point::AfterStatement(self.done)).await;
+    }
+
+    /// Takes a row guard: `query` is a `SELECT … FOR UPDATE` or `FOR NO KEY
+    /// UPDATE` of the row that owns the decision. Whether the row exists is
+    /// read after it, by a statement of its own, so that a test may take
+    /// the guard out.
+    pub(crate) async fn guard_row(&mut self, query: Query<'_>) -> TxResult<()> {
+        if !self.unguarded() {
+            self.note(sqlx::Execute::sql(&query));
+            query.fetch_all(&mut *self.tx).await?;
+        }
+        self.reached(Point::AfterGuard).await;
+        Ok(())
+    }
+
+    /// Takes the advisory guards of the scopes `(kind, id)`, in ascending
+    /// order of their keys, one statement each (C36).
+    pub(crate) async fn guard_keys(&mut self, scopes: &[(&str, &str)]) -> TxResult<()> {
+        if !self.unguarded() {
+            let installation = self.store.inner.installation.as_str();
+            let mut keys: Vec<i64> = scopes
+                .iter()
+                .map(|(kind, id)| advisory_key(installation, kind, id))
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for key in keys {
+                self.note(ADVISORY_LOCK);
+                sqlx::query(ADVISORY_LOCK)
+                    .bind(key)
+                    .execute(&mut *self.tx)
+                    .await?;
+            }
+        }
+        self.reached(Point::AfterGuard).await;
+        Ok(())
+    }
+
+    /// Ends the transaction as the body says.
+    pub(crate) async fn end<T>(
+        mut self,
+        end: TxResult<End<T>>,
+        committing: &AtomicBool,
+    ) -> TxResult<T> {
+        match end? {
+            End::Commit(value) => {
+                self.reached(Point::BeforeCommit).await;
+                self.fault_before_commit().await?;
+                self.note("COMMIT");
+                committing.store(true, Ordering::SeqCst);
+                let Tx {
+                    tx, store, method, ..
+                } = self;
+                tx.commit().await?;
+                Tx::fault_after_commit(store, method)?;
+                Ok(value)
+            }
+            End::Rollback(value) => {
+                self.note("ROLLBACK");
+                self.tx.rollback().await?;
+                Ok(value)
+            }
+        }
+    }
+
+    #[cfg(not(feature = "race-hooks"))]
+    fn unguarded(&self) -> bool {
+        false
+    }
+
+    #[cfg(not(feature = "race-hooks"))]
+    async fn reached(&self, _point: Point) {}
+
+    #[cfg(not(feature = "race-hooks"))]
+    async fn fault_at_begin(&mut self) -> TxResult<()> {
+        Ok(())
+    }
+
+    #[cfg(not(feature = "race-hooks"))]
+    async fn fault_before_commit(&mut self) -> TxResult<()> {
+        Ok(())
+    }
+
+    #[cfg(not(feature = "race-hooks"))]
+    fn fault_after_commit(_store: &PgStore, _method: &'static str) -> TxResult<()> {
+        Ok(())
+    }
+}
+
+/// A point of a transaction where a test may hold it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Point {
+    /// Right after its guard (or where the guard would be).
+    AfterGuard,
+    /// Before `COMMIT` is sent.
+    BeforeCommit,
+    /// After the `n`th statement that is not a guard, counted from 1;
+    /// the same whether the guard is taken or not.
+    AfterStatement(usize),
+}
+
+#[cfg(feature = "race-hooks")]
+pub(crate) use hooks::Hooks;
+#[cfg(feature = "race-hooks")]
+pub use hooks::{Fault, Pause, Statement};
+
+#[cfg(feature = "race-hooks")]
+mod hooks {
+    //! For tests only (C37).
+
+    use super::{Point, Tx, TxError, TxResult};
+    use crate::postgres::PgStore;
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+    use tokio::sync::watch;
+
+    /// A statement a method sent, as recorded. `BEGIN`, `COMMIT` and
+    /// `ROLLBACK` are recorded by name.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Statement {
+        pub method: &'static str,
+        pub sql: String,
+    }
+
+    /// A fault a test makes a method's next transaction meet, once.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Fault {
+        /// The server raises `40001` before `COMMIT`.
+        Serialization,
+        /// The server ends the connection before `COMMIT`.
+        Terminate,
+        /// Every constraint is checked at `COMMIT`.
+        DeferConstraints,
+        /// `COMMIT` is sent and its answer lost: the connection reports an
+        /// I/O error.
+        LoseCommitAnswer,
+    }
+
+    struct Held {
+        method: &'static str,
+        point: Point,
+        reached: watch::Sender<bool>,
+        released: watch::Receiver<bool>,
+    }
+
+    #[derive(Default)]
+    struct State {
+        held: Vec<Held>,
+        unguarded: BTreeSet<&'static str>,
+        faults: Vec<(&'static str, Fault)>,
+        recording: bool,
+        recorded: Vec<Statement>,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct Hooks {
+        state: Mutex<State>,
+    }
+
+    impl Hooks {
+        fn state(&self) -> std::sync::MutexGuard<'_, State> {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        pub(crate) fn note(&self, method: &'static str, sql: &str) {
+            let mut state = self.state();
+            if state.recording {
+                state.recorded.push(Statement {
+                    method,
+                    sql: sql.to_owned(),
+                });
+            }
+        }
+
+        fn take_fault(&self, method: &'static str, fault: Fault) -> bool {
+            let mut state = self.state();
+            match state
+                .faults
+                .iter()
+                .position(|(m, f)| *m == method && *f == fault)
+            {
+                Some(at) => {
+                    state.faults.remove(at);
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+
+    /// A transaction a test holds at a point. Dropping it lets it go on.
+    pub struct Pause {
+        reached: watch::Receiver<bool>,
+        release: watch::Sender<bool>,
+    }
+
+    impl Pause {
+        /// Waits until a transaction of the method is held.
+        pub async fn reached(&mut self) {
+            let _ = self.reached.wait_for(|reached| *reached).await;
+        }
+
+        /// Lets the held transaction go on.
+        pub fn release(&self) {
+            let _ = self.release.send(true);
+        }
+    }
+
+    impl Drop for Pause {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    impl PgStore {
+        /// Holds the next transaction of `method` that reaches `point`,
+        /// until the answer is released or dropped.
+        pub fn pause(&self, method: &'static str, point: Point) -> Pause {
+            let (reached_tx, reached_rx) = watch::channel(false);
+            let (release_tx, release_rx) = watch::channel(false);
+            self.inner.hooks.state().held.push(Held {
+                method,
+                point,
+                reached: reached_tx,
+                released: release_rx,
+            });
+            Pause {
+                reached: reached_rx,
+                release: release_tx,
+            }
+        }
+
+        /// Takes `method`'s guard out, to show what it prevents.
+        pub fn without_guard(&self, method: &'static str) {
+            self.inner.hooks.state().unguarded.insert(method);
+        }
+
+        /// Makes the next transaction of `method` meet `fault`.
+        pub fn inject(&self, method: &'static str, fault: Fault) {
+            self.inner.hooks.state().faults.push((method, fault));
+        }
+
+        /// Starts or stops recording the statements of transactions.
+        pub fn record(&self, on: bool) {
+            self.inner.hooks.state().recording = on;
+        }
+
+        /// What was recorded, and forgets it.
+        pub fn recorded(&self) -> Vec<Statement> {
+            std::mem::take(&mut self.inner.hooks.state().recorded)
+        }
+    }
+
+    impl Tx<'_> {
+        pub(super) fn unguarded(&self) -> bool {
+            self.store
+                .inner
+                .hooks
+                .state()
+                .unguarded
+                .contains(self.method)
+        }
+
+        pub(super) async fn reached(&self, point: Point) {
+            let held = {
+                let mut state = self.store.inner.hooks.state();
+                state
+                    .held
+                    .iter()
+                    .position(|h| h.method == self.method && h.point == point)
+                    .map(|at| state.held.remove(at))
+            };
+            if let Some(mut held) = held {
+                let _ = held.reached.send(true);
+                let _ = held.released.wait_for(|released| *released).await;
+            }
+        }
+
+        pub(super) async fn fault_at_begin(&mut self) -> TxResult<()> {
+            if self
+                .store
+                .inner
+                .hooks
+                .take_fault(self.method, Fault::DeferConstraints)
+            {
+                self.execute(crate::postgres::sql("SET CONSTRAINTS ALL DEFERRED"))
+                    .await?;
+            }
+            Ok(())
+        }
+
+        pub(super) async fn fault_before_commit(&mut self) -> TxResult<()> {
+            let hooks = &self.store.inner.hooks;
+            if hooks.take_fault(self.method, Fault::Serialization) {
+                self.execute(crate::postgres::sql(
+                    "DO $$ BEGIN RAISE EXCEPTION 'injected' USING ERRCODE = '40001'; END $$",
+                ))
+                .await?;
+            }
+            if hooks.take_fault(self.method, Fault::Terminate) {
+                self.execute(crate::postgres::sql(
+                    "SELECT pg_terminate_backend(pg_backend_pid())",
+                ))
+                .await?;
+            }
+            Ok(())
+        }
+
+        pub(super) fn fault_after_commit(store: &PgStore, method: &'static str) -> TxResult<()> {
+            if store
+                .inner
+                .hooks
+                .take_fault(method, Fault::LoseCommitAnswer)
+            {
+                let lost = sqlx::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "injected: the answer to COMMIT was lost",
+                ));
+                return Err(TxError::from(lost));
+            }
+            Ok(())
+        }
+    }
+
+    impl std::fmt::Debug for Pause {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Pause")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_is_the_first_eight_bytes_of_the_hash() {
+        // SHA-256 of "i:k:x" begins with these bytes.
+        let digest = Sha256::digest(b"i:k:x");
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&digest[..8]);
+        assert_eq!(advisory_key("i", "k", "x"), i64::from_be_bytes(first));
+        assert_ne!(
+            advisory_key("one", "device_codes", ""),
+            advisory_key("two", "device_codes", "")
+        );
+    }
+
+    #[test]
+    fn a_wait_is_5_to_100_ms() {
+        for _ in 0..1000 {
+            let wait = backoff();
+            assert!(wait >= Duration::from_millis(5) && wait <= Duration::from_millis(100));
+        }
+    }
+}

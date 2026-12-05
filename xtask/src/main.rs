@@ -108,7 +108,10 @@ const RESTRICTED: &[(&str, &[&str])] = &[
 
 /// Features that are for tests only: (crate, feature). A dev-dependency may
 /// turn them on; a normal or build dependency may not.
-const TEST_ONLY_FEATURES: &[(&str, &str)] = &[("openseat-auth", "testing")];
+const TEST_ONLY_FEATURES: &[(&str, &str)] = &[
+    ("openseat-auth", "testing"),
+    ("openseat-store", "race-hooks"),
+];
 
 /// One dependency of a workspace crate, as `cargo metadata` lists it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

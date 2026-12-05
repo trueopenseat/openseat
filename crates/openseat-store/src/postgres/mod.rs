@@ -1,0 +1,964 @@
+//! The Postgres implementation (stage 5, milestone 5.1): one schema in a
+//! database that the operator runs, used by one Hub at a time.
+//!
+//! What it keeps that SQLite keeps by having one writer, it keeps with a
+//! guard taken first in each transaction that reads, decides and writes,
+//! as [`kinds::KINDS`] lists per method. Every write runs in the retry
+//! wrapper of [`tx`]. Every statement is a text written in the source, and
+//! every value a bound parameter.
+//!
+//! Connecting follows P1 to P5 of the design: options are built field by
+//! field and never from the environment, `~/.pgpass` is never read, the
+//! password is never formatted, and a database error becomes the store's
+//! own text with its SQLSTATE, without the server's detail, which can hold
+//! a row's values.
+
+#[macro_use]
+pub mod tx;
+
+mod accounts;
+mod environments;
+mod events;
+mod host_accounts;
+pub mod kinds;
+mod leases;
+mod migrate;
+mod providers;
+mod saml;
+mod schema;
+mod sessions;
+mod stubs;
+
+pub use leases::HubLease;
+#[cfg(feature = "race-hooks")]
+pub use tx::{Fault, Pause, Point, Statement};
+
+use crate::model::Millis;
+use crate::repo::{StoreError, StoreResult};
+use sqlx::postgres::{
+    PgArguments, PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgRow, PgSslMode,
+};
+use sqlx::{ConnectOptions, Connection, Row};
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The environment variables sqlx reads into connection options even when
+/// every option is set by hand (E-4). The store refuses to open while one
+/// is set, so that none of them reaches a connection.
+pub const PG_VARIABLES: [&str; 13] = [
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPORT",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGPASSFILE",
+    "PGDATABASE",
+    "PGSSLMODE",
+    "PGSSLROOTCERT",
+    "PGSSLCERT",
+    "PGSSLKEY",
+    "PGAPPNAME",
+    "PGOPTIONS",
+];
+
+/// The oldest server the schema runs on: 15, for `NULLS NOT DISTINCT`.
+pub const OLDEST_SERVER: i32 = 150_000;
+
+/// A password, held for the life of the pool, which may connect again at
+/// any time. It is never formatted: its `Debug` names no character of it.
+pub struct Password(String);
+
+impl Password {
+    pub fn new(password: String) -> Password {
+        Password(password)
+    }
+}
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password(hidden)")
+    }
+}
+
+/// How the connection is protected (P2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsMode {
+    /// The server's certificate chains to a trusted CA and names the host.
+    VerifyFull,
+    /// The certificate chains to a trusted CA; its names are not meant to be
+    /// checked. With sqlx 0.8.6 and the rustls of the lock file they are
+    /// checked all the same, as by `VerifyFull`.
+    VerifyCa,
+    /// No TLS: only for a Unix socket directory.
+    Disable,
+}
+
+impl TlsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TlsMode::VerifyFull => "verify-full",
+            TlsMode::VerifyCa => "verify-ca",
+            TlsMode::Disable => "disable",
+        }
+    }
+}
+
+/// A client certificate and its key, as PEM files.
+pub struct ClientCertificate {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+/// Where the database is and how to use it. Filled from the Hub's
+/// `[database]` table; it has no `Debug`, since it holds the password.
+pub struct PgSettings {
+    /// A host name or address, or the absolute path of a Unix socket
+    /// directory.
+    pub host: String,
+    pub port: u16,
+    /// The database.
+    pub name: String,
+    /// The role.
+    pub user: String,
+    /// The schema the role's `search_path` must name, alone. Never written
+    /// into SQL.
+    pub schema: String,
+    /// The password, read from its file by the caller; none for
+    /// certificate or socket sign-in.
+    pub password: Option<Password>,
+    pub tls: TlsMode,
+    /// The trusted CAs, added to the system's.
+    pub ca: Option<PathBuf>,
+    pub client: Option<ClientCertificate>,
+    /// Connections in all: three quarters for requests, the rest for
+    /// background work; the `hub` lease has one more of its own.
+    pub pool_size: u32,
+    /// To connect, and to wait for a free connection.
+    pub connect_timeout: Duration,
+    /// Sent at connection; the store's own limit on a call is this and 5 s.
+    pub statement_timeout: Duration,
+    /// Sent at connection: how long a guard waits.
+    pub lock_timeout: Duration,
+}
+
+impl PgSettings {
+    /// The settings with the defaults of the design (§1, Configuration)
+    /// for a server at `host`.
+    pub fn new(host: impl Into<String>) -> PgSettings {
+        PgSettings {
+            host: host.into(),
+            port: 5432,
+            name: "openseat".to_owned(),
+            user: "openseat_hub".to_owned(),
+            schema: "openseat".to_owned(),
+            password: None,
+            tls: TlsMode::VerifyFull,
+            ca: None,
+            client: None,
+            pool_size: 16,
+            connect_timeout: Duration::from_secs(5),
+            statement_timeout: Duration::from_secs(30),
+            lock_timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// What may be logged about the connection: host, port, database,
+    /// role and TLS mode (P5).
+    pub fn describe(&self) -> String {
+        format!(
+            "postgres host {} port {} database {} role {} schema {} tls {}",
+            self.host,
+            self.port,
+            self.name,
+            self.user,
+            self.schema,
+            self.tls.as_str()
+        )
+    }
+}
+
+/// Which pool a store's calls use (C42).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    Requests,
+    Background,
+}
+
+struct Inner {
+    requests: PgPool,
+    background: PgPool,
+    /// For the `hub` lease's own connection. Never formatted.
+    options: PgConnectOptions,
+    /// The limit on one call: the statement timeout and 5 s (C42).
+    client_timeout: Duration,
+    connect_timeout: Duration,
+    /// What advisory keys are computed from: the schema's name until the
+    /// installation id exists (5.1-C2).
+    installation: String,
+    #[cfg(feature = "race-hooks")]
+    hooks: tx::Hooks,
+}
+
+/// A store over one schema of a Postgres database.
+#[derive(Clone)]
+pub struct PgStore {
+    inner: Arc<Inner>,
+    lane: Lane,
+}
+
+/// Refuses settings that the store does not use from the environment.
+fn refuse_environment() -> StoreResult<()> {
+    match PG_VARIABLES
+        .iter()
+        .find(|name| std::env::var_os(name).is_some())
+    {
+        None => Ok(()),
+        Some(name) => Err(StoreError::Unsupported(format!(
+            "the environment variable {name} is set; the Hub takes no database setting from \
+             the environment: unset it"
+        ))),
+    }
+}
+
+/// The connection options: every field set from `settings`, none from the
+/// environment or `~/.pgpass`; statements never logged.
+fn options(settings: &PgSettings) -> StoreResult<PgConnectOptions> {
+    refuse_environment()?;
+    let socket = settings.host.starts_with('/');
+    if settings.tls == TlsMode::Disable && !socket {
+        return Err(StoreError::Unsupported(
+            "TLS may be disabled only for a Unix socket directory; the host is not one".to_owned(),
+        ));
+    }
+    let millis = |d: Duration| d.as_millis().to_string();
+    let mut options = PgConnectOptions::new_without_pgpass()
+        .host(&settings.host)
+        .port(settings.port)
+        .username(&settings.user)
+        .database(&settings.name)
+        .application_name("openseat-hub")
+        .ssl_mode(match settings.tls {
+            TlsMode::VerifyFull => PgSslMode::VerifyFull,
+            TlsMode::VerifyCa => PgSslMode::VerifyCa,
+            TlsMode::Disable => PgSslMode::Disable,
+        })
+        .options([
+            ("statement_timeout", millis(settings.statement_timeout)),
+            ("lock_timeout", millis(settings.lock_timeout)),
+            ("idle_in_transaction_session_timeout", "60000".to_owned()),
+            // A space inside an option is escaped for the server.
+            (
+                "default_transaction_isolation",
+                "read\\ committed".to_owned(),
+            ),
+        ])
+        .log_statements(log::LevelFilter::Off)
+        .log_slow_statements(log::LevelFilter::Off, Duration::from_secs(1));
+    if let Some(password) = &settings.password {
+        options = options.password(&password.0);
+    }
+    if let Some(ca) = &settings.ca {
+        options = options.ssl_root_cert(ca);
+    }
+    if let Some(client) = &settings.client {
+        options = options
+            .ssl_client_cert(&client.cert)
+            .ssl_client_key(&client.key);
+    }
+    Ok(options)
+}
+
+/// What the start checks read, in one statement (`$1` the schema).
+const START_CHECKS: &str = "SELECT current_setting('server_version_num')::integer AS version,
+        current_setting('server_version') AS version_text,
+        current_setting('server_encoding') AS encoding,
+        current_setting('default_transaction_isolation') AS isolation,
+        (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS superuser,
+        current_user::text AS role,
+        current_schemas(false)::text[] AS schemas,
+        current_setting('search_path') AS search_path,
+        (SELECT pg_get_userbyid(nspowner)::text FROM pg_namespace WHERE nspname = $1) AS owner,
+        EXISTS (SELECT 1 FROM pg_collation WHERE collname = 'C') AS byte_order";
+
+/// The schemas a new connection's `search_path` gives.
+const SEARCH_PATH: &str = "SELECT current_schemas(false)::text[] AS schemas, current_setting('search_path') AS search_path";
+
+/// Refuses a server older than 15.
+pub(crate) fn supported_version(number: i32, text: &str) -> StoreResult<()> {
+    if number < OLDEST_SERVER {
+        return Err(StoreError::Unsupported(format!(
+            "the server is PostgreSQL {text}; the Hub needs 15 or newer"
+        )));
+    }
+    Ok(())
+}
+
+/// The names of a `search_path` setting, without their quotes.
+fn path_names(setting: &str) -> Vec<String> {
+    setting
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(
+            |name| match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+                Some(quoted) => quoted.replace("\"\"", "\""),
+                None => name.to_owned(),
+            },
+        )
+        .collect()
+}
+
+/// Refuses a `search_path` that names anything but the schema, or gives
+/// anything but it (C46). Both are read: `current_schemas` leaves out a
+/// schema that does not exist yet, which could be made later.
+fn only_the_schema(schemas: &[String], setting: &str, schema: &str) -> StoreResult<()> {
+    let names = path_names(setting);
+    if schemas.len() == 1 && schemas[0] == schema && names.len() == 1 && names[0] == schema {
+        return Ok(());
+    }
+    Err(StoreError::Unsupported(format!(
+        "the role's search_path is `{setting}` and gives the schemas {schemas:?}; it must name \
+         `{schema}` alone: ALTER ROLE <role> SET search_path = {schema}"
+    )))
+}
+
+/// The checks of a new store (P3, C24, C46): the server's version and
+/// encoding, a role that is not a superuser and owns the schema, which its
+/// search path gives alone.
+async fn start_checks(conn: &mut PgConnection, schema: &str) -> StoreResult<()> {
+    let row = sqlx::query(START_CHECKS)
+        .bind(schema)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    let version: i32 = get(&row, "version")?;
+    let version_text: String = get(&row, "version_text")?;
+    supported_version(version, &version_text)?;
+    if get::<Option<bool>, _>(&row, "superuser")?.unwrap_or(false) {
+        return Err(StoreError::Unsupported(
+            "the role is a superuser; the Hub uses a role that only owns its schema".to_owned(),
+        ));
+    }
+    let encoding: String = get(&row, "encoding")?;
+    if encoding != "UTF8" {
+        return Err(StoreError::Unsupported(format!(
+            "the database's encoding is {encoding}; the Hub needs UTF8"
+        )));
+    }
+    if !get::<bool, _>(&row, "byte_order")? {
+        return Err(StoreError::Unsupported(
+            "the database has no collation \"C\", which orders text by its bytes".to_owned(),
+        ));
+    }
+    let isolation: String = get(&row, "isolation")?;
+    if isolation != "read committed" {
+        return Err(StoreError::Unsupported(format!(
+            "transactions start at {isolation}; the store needs read committed"
+        )));
+    }
+    let role: String = get(&row, "role")?;
+    match get::<Option<String>, _>(&row, "owner")? {
+        None => {
+            return Err(StoreError::Unsupported(format!(
+                "there is no schema `{schema}` in the database; create it, owned by the role"
+            )));
+        }
+        Some(owner) if owner != role => {
+            return Err(StoreError::Unsupported(format!(
+                "the schema `{schema}` is owned by another role; the role `{role}` must own it"
+            )));
+        }
+        Some(_) => {}
+    }
+    only_the_schema(
+        &get::<Vec<String>, _>(&row, "schemas")?,
+        &get::<String, _>(&row, "search_path")?,
+        schema,
+    )
+}
+
+/// Why a new connection was refused, carried through sqlx's error.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+impl PgStore {
+    /// The number of the newest migration this release knows; the same as
+    /// SQLite's.
+    pub const SCHEMA_VERSION: i64 = migrate::SCHEMA_VERSION;
+
+    /// Opens the store: connects as `settings` say, checks the server and
+    /// the role, and applies pending migrations under the migration lock.
+    ///
+    /// [`StoreError::Unsupported`] for a server, role, schema or
+    /// environment the store does not use; [`StoreError::Unavailable`]
+    /// when the server cannot be reached or was migrated by a newer
+    /// release.
+    pub async fn open(settings: &PgSettings, now: Millis) -> StoreResult<PgStore> {
+        let options = options(settings)?;
+        let schema: Arc<str> = Arc::from(settings.schema.as_str());
+        let mut conn = tokio::time::timeout(
+            settings.connect_timeout,
+            PgConnection::connect_with(&options),
+        )
+        .await
+        .map_err(|_| {
+            StoreError::Unavailable(format!(
+                "no connection to the database within {} s",
+                settings.connect_timeout.as_secs()
+            ))
+        })?
+        .map_err(map_error)?;
+        let checked = async {
+            start_checks(&mut conn, &schema).await?;
+            migrate::migrate(&mut conn, &schema, now).await
+        }
+        .await;
+        let _ = conn.close().await;
+        checked?;
+        let pool = |size: u32| {
+            let schema = Arc::clone(&schema);
+            PgPoolOptions::new()
+                .max_connections(size.max(1))
+                .acquire_timeout(settings.connect_timeout)
+                .after_connect(move |conn, _| {
+                    let schema = Arc::clone(&schema);
+                    Box::pin(async move {
+                        let (schemas, setting): (Vec<String>, String) =
+                            sqlx::query_as(SEARCH_PATH).fetch_one(&mut *conn).await?;
+                        only_the_schema(&schemas, &setting, &schema).map_err(|e| {
+                            let why = match e {
+                                StoreError::Unsupported(why) => why,
+                                other => other.to_string(),
+                            };
+                            sqlx::Error::Configuration(Box::new(Refused(why)))
+                        })
+                    })
+                })
+                .connect_lazy_with(options.clone())
+        };
+        let size = settings.pool_size.max(2);
+        let background = (size * 3 / 16).max(1);
+        Ok(PgStore {
+            inner: Arc::new(Inner {
+                requests: pool(size - background),
+                background: pool(background),
+                options,
+                client_timeout: settings.statement_timeout + Duration::from_secs(5),
+                connect_timeout: settings.connect_timeout,
+                installation: settings.schema.clone(),
+                #[cfg(feature = "race-hooks")]
+                hooks: tx::Hooks::default(),
+            }),
+            lane: Lane::Requests,
+        })
+    }
+
+    /// The same store on the pool kept for background work and readiness
+    /// (C42), so that requests cannot take every connection from it.
+    pub fn background(&self) -> PgStore {
+        PgStore {
+            inner: Arc::clone(&self.inner),
+            lane: Lane::Background,
+        }
+    }
+
+    /// Whether the database answers a query now.
+    pub async fn ping(&self) -> bool {
+        self.fetch_one(sql("SELECT 1 AS one"), |row| get::<i32, _>(row, "one"))
+            .await
+            .is_ok()
+    }
+
+    /// Closes the connections. Outstanding clones stop working.
+    pub async fn close(&self) {
+        self.inner.requests.close().await;
+        self.inner.background.close().await;
+    }
+
+    fn pool(&self) -> &PgPool {
+        match self.lane {
+            Lane::Requests => &self.inner.requests,
+            Lane::Background => &self.inner.background,
+        }
+    }
+
+    pub(crate) fn client_timeout(&self) -> Duration {
+        self.inner.client_timeout
+    }
+
+    /// A connection of the store's pool, within the pool's wait.
+    pub(crate) async fn connection(
+        &self,
+    ) -> StoreResult<sqlx::pool::PoolConnection<sqlx::Postgres>> {
+        self.pool().acquire().await.map_err(map_error)
+    }
+
+    /// Runs a read on a connection of the pool, under the client-side
+    /// timeout; a connection that does not answer in time is dropped.
+    async fn rows(&self, query: Query<'_>) -> StoreResult<Vec<PgRow>> {
+        let mut conn = self.connection().await?;
+        let answered =
+            tokio::time::timeout(self.client_timeout(), query.fetch_all(&mut *conn)).await;
+        match answered {
+            Ok(rows) => rows.map_err(map_error),
+            Err(_) => {
+                drop(conn.detach());
+                Err(StoreError::Unavailable(format!(
+                    "the database did not answer within {} s",
+                    self.client_timeout().as_secs()
+                )))
+            }
+        }
+    }
+
+    pub(crate) async fn fetch_opt<T>(
+        &self,
+        query: Query<'_>,
+        from: fn(&PgRow) -> StoreResult<T>,
+    ) -> StoreResult<Option<T>> {
+        self.rows(query).await?.first().map(from).transpose()
+    }
+
+    pub(crate) async fn fetch_list<T>(
+        &self,
+        query: Query<'_>,
+        from: fn(&PgRow) -> StoreResult<T>,
+    ) -> StoreResult<Vec<T>> {
+        self.rows(query).await?.iter().map(from).collect()
+    }
+
+    pub(crate) async fn fetch_one<T>(
+        &self,
+        query: Query<'_>,
+        from: fn(&PgRow) -> StoreResult<T>,
+    ) -> StoreResult<T> {
+        match self.rows(query).await?.first() {
+            Some(row) => from(row),
+            None => Err(map_error(sqlx::Error::RowNotFound)),
+        }
+    }
+}
+
+pub(crate) type Query<'q> = sqlx::query::Query<'q, sqlx::Postgres, PgArguments>;
+
+/// A script of several statements, as a migration: a text written in the
+/// source (P4).
+pub(crate) fn script(text: &'static str) -> sqlx::RawSql<'static> {
+    sqlx::raw_sql(text)
+}
+
+/// A statement: always a text written in the source (P4).
+pub(crate) fn sql<'q>(text: &'static str) -> Query<'q> {
+    sqlx::query(text)
+}
+
+/// SQLSTATEs the store gives a meaning of its own (C17, C39, P5).
+pub(crate) mod sqlstate {
+    pub const SERIALIZATION_FAILURE: &str = "40001";
+    pub const DEADLOCK: &str = "40P01";
+    pub const UNIQUE: &str = "23505";
+    pub const FOREIGN_KEY: &str = "23503";
+    pub const NUL_IN_TEXT: &str = "22021";
+    pub const UNSUPPORTED_ESCAPE: &str = "22P05";
+    pub const TOO_LONG_TO_INDEX: &str = "54000";
+    pub const DISK_FULL: &str = "53100";
+    pub const TOO_MANY_CONNECTIONS: &str = "53300";
+    pub const CANCELED: &str = "57014";
+    pub const LOCK_NOT_AVAILABLE: &str = "55P03";
+}
+
+/// What a unique key that refuses a row means, by its name: the error the
+/// SQLite store gives for the same key. Every unique key of the baseline
+/// is listed; the test `every_unique_key_is_named` keeps it so.
+pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
+    ("access_rules_pkey", UniqueMeans::NameTaken),
+    (
+        "access_rules_space_id_principal_kind_principal_id_key",
+        UniqueMeans::NameTaken,
+    ),
+    ("addresses_pkey", UniqueMeans::NameTaken),
+    ("addresses_value_key", UniqueMeans::NameTaken),
+    ("addresses_one_generated", UniqueMeans::NameTaken),
+    ("addresses_one_primary", UniqueMeans::NameTaken),
+    ("auth_codes_pkey", UniqueMeans::NameTaken),
+    ("auth_codes_code_hash_key", UniqueMeans::NameTaken),
+    ("backends_pkey", UniqueMeans::NameTaken),
+    ("bundles_pkey", UniqueMeans::NameTaken),
+    ("bundles_space_id_content_hash_key", UniqueMeans::NameTaken),
+    ("changes_pkey", UniqueMeans::NameTaken),
+    ("connections_pkey", UniqueMeans::NameTaken),
+    (
+        "connections_user_id_integration_id_key",
+        UniqueMeans::NameTaken,
+    ),
+    ("content_sessions_pkey", UniqueMeans::NameTaken),
+    ("content_sessions_value_hash_key", UniqueMeans::NameTaken),
+    ("deployments_pkey", UniqueMeans::NameTaken),
+    ("device_codes_pkey", UniqueMeans::NameTaken),
+    ("device_codes_device_code_hash_key", UniqueMeans::NameTaken),
+    ("device_codes_user_code_hash_key", UniqueMeans::NameTaken),
+    ("environments_pkey", UniqueMeans::NameTaken),
+    ("environments_key_key", UniqueMeans::NameTaken),
+    ("events_pkey", UniqueMeans::NameTaken),
+    ("external_ids_pkey", UniqueMeans::NameTaken),
+    ("foreign_bundles_pkey", UniqueMeans::NameTaken),
+    ("grants_pkey", UniqueMeans::NameTaken),
+    (
+        "grants_user_id_space_id_integration_id_key",
+        UniqueMeans::NameTaken,
+    ),
+    ("group_members_pkey", UniqueMeans::NameTaken),
+    ("group_members_group_id_user_id_key", UniqueMeans::NameTaken),
+    ("groups_pkey", UniqueMeans::NameTaken),
+    ("groups_name_key", UniqueMeans::NameTaken),
+    ("identities_pkey", UniqueMeans::NameTaken),
+    ("identities_provider_subject_key", UniqueMeans::NameTaken),
+    ("integrations_pkey", UniqueMeans::NameTaken),
+    ("integrations_name_key", UniqueMeans::NameTaken),
+    ("leases_pkey", UniqueMeans::NameTaken),
+    ("leases_name_key", UniqueMeans::NameTaken),
+    ("login_attempts_pkey", UniqueMeans::NameTaken),
+    (
+        "login_attempts_user_name_client_addr_key",
+        UniqueMeans::NameTaken,
+    ),
+    ("mail_counts_space_id_hour_key", UniqueMeans::NameTaken),
+    ("mail_outbox_pkey", UniqueMeans::NameTaken),
+    ("outputs_pkey", UniqueMeans::NameTaken),
+    ("outputs_run_id_key", UniqueMeans::NameTaken),
+    ("protection_checks_pkey", UniqueMeans::NameTaken),
+    ("providers_pkey", UniqueMeans::NameTaken),
+    ("providers_provider_id_key", UniqueMeans::NameTaken),
+    ("rebuild_spaces_pkey", UniqueMeans::NameTaken),
+    ("rebuilds_pkey", UniqueMeans::NameTaken),
+    ("rebuilds_running", UniqueMeans::NameTaken),
+    ("retired_connect_keys_pkey", UniqueMeans::NameTaken),
+    ("runs_pkey", UniqueMeans::NameTaken),
+    ("saml_assertions_pkey", UniqueMeans::NameTaken),
+    ("saml_requests_pkey", UniqueMeans::NameTaken),
+    ("schedules_pkey", UniqueMeans::NameTaken),
+    ("schema_migrations_pkey", UniqueMeans::NameTaken),
+    ("secrets_pkey", UniqueMeans::NameTaken),
+    ("secrets_space_id_name_key", UniqueMeans::NameTaken),
+    ("sessions_pkey", UniqueMeans::NameTaken),
+    ("sessions_value_hash_key", UniqueMeans::NameTaken),
+    ("sources_pkey", UniqueMeans::NameTaken),
+    ("space_hub_pkey", UniqueMeans::NameTaken),
+    ("space_integrations_pkey", UniqueMeans::NameTaken),
+    ("space_mail_pkey", UniqueMeans::NameTaken),
+    ("spaces_pkey", UniqueMeans::NameTaken),
+    ("spaces_name_key", UniqueMeans::NameTaken),
+    ("spaces_external_id", UniqueMeans::NameTaken),
+    ("spaces_owner_external_name", UniqueMeans::ExternalNameTaken),
+    ("stray_units_pkey", UniqueMeans::NameTaken),
+    ("tokens_pkey", UniqueMeans::NameTaken),
+    ("tokens_hash_key", UniqueMeans::NameTaken),
+    ("users_pkey", UniqueMeans::NameTaken),
+    ("users_name_key", UniqueMeans::NameTaken),
+    ("users_number", UniqueMeans::NameTaken),
+    ("variant_outputs_pkey", UniqueMeans::NameTaken),
+    ("variants_gone_pkey", UniqueMeans::NameTaken),
+    ("versions_pkey", UniqueMeans::NameTaken),
+    ("versions_space_id_number_key", UniqueMeans::NameTaken),
+];
+
+/// What a refused unique key means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UniqueMeans {
+    NameTaken,
+    ExternalNameTaken,
+}
+
+/// The error of a refused unique key, by the key's name. A key the list
+/// does not name is a name taken, as SQLite reports every one.
+fn unique_error(constraint: Option<&str>) -> StoreError {
+    match UNIQUE_KEYS
+        .iter()
+        .find(|(name, _)| Some(*name) == constraint)
+        .map(|(_, means)| *means)
+    {
+        Some(UniqueMeans::ExternalNameTaken) => StoreError::ExternalNameTaken,
+        Some(UniqueMeans::NameTaken) | None => StoreError::NameTaken,
+    }
+}
+
+/// How a database error is handled.
+pub(crate) enum Failure {
+    /// The store's answer.
+    Store(StoreError),
+    /// The transaction may be run again: `40001` or `40P01` (C17).
+    Retry(&'static str),
+    /// The connection failed; nothing more is known.
+    Connection(String),
+}
+
+/// Whether an error says the connection is gone.
+fn connection_lost(code: &str) -> bool {
+    code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03")
+}
+
+/// Sorts a database error. The server's message and detail are not kept:
+/// they can hold a value of a row (P5). The store's text names the
+/// SQLSTATE, and the table or the key where the server names them.
+pub(crate) fn classify(e: &sqlx::Error) -> Failure {
+    use sqlstate::*;
+    match e {
+        sqlx::Error::Database(db) => {
+            let code = db.code().map(|c| c.into_owned()).unwrap_or_default();
+            let named = match (db.table(), db.constraint()) {
+                (_, Some(key)) => format!(" (key {key})"),
+                (Some(table), None) => format!(" (table {table})"),
+                (None, None) => String::new(),
+            };
+            match code.as_str() {
+                SERIALIZATION_FAILURE => Failure::Retry(SERIALIZATION_FAILURE),
+                DEADLOCK => Failure::Retry(DEADLOCK),
+                UNIQUE => Failure::Store(unique_error(db.constraint())),
+                FOREIGN_KEY => Failure::Store(StoreError::InUse),
+                NUL_IN_TEXT => {
+                    Failure::Store(StoreError::Invalid("a text holds the character U+0000"))
+                }
+                UNSUPPORTED_ESCAPE => Failure::Store(StoreError::Invalid(
+                    "a text holds an escape the database cannot store",
+                )),
+                TOO_LONG_TO_INDEX => {
+                    Failure::Store(StoreError::Invalid("a value is too long for its index"))
+                }
+                DISK_FULL => Failure::Store(StoreError::NoSpace),
+                c if connection_lost(c) => {
+                    Failure::Connection(format!("the connection was ended (SQLSTATE {c})"))
+                }
+                CANCELED => Failure::Store(StoreError::Unavailable(
+                    "a statement ran longer than the statement timeout (SQLSTATE 57014)".to_owned(),
+                )),
+                LOCK_NOT_AVAILABLE => Failure::Store(StoreError::Unavailable(
+                    "a lock was not granted within the lock timeout (SQLSTATE 55P03)".to_owned(),
+                )),
+                TOO_MANY_CONNECTIONS => Failure::Store(StoreError::Unavailable(
+                    "the server has no connection left (SQLSTATE 53300)".to_owned(),
+                )),
+                "28P01" | "28000" => Failure::Store(StoreError::Unavailable(format!(
+                    "the server refused the role's sign-in (SQLSTATE {code})"
+                ))),
+                _ => Failure::Store(StoreError::Unavailable(format!(
+                    "the database refused a statement (SQLSTATE {code}){named}"
+                ))),
+            }
+        }
+        sqlx::Error::Configuration(why) => match why.downcast_ref::<Refused>() {
+            Some(refused) => Failure::Store(StoreError::Unsupported(refused.0.clone())),
+            None => Failure::Store(StoreError::Unsupported(format!(
+                "the connection settings were refused: {why}"
+            ))),
+        },
+        sqlx::Error::Io(io) => Failure::Connection(format!("the connection failed: {io}")),
+        sqlx::Error::Tls(why) => Failure::Store(StoreError::Unavailable(format!(
+            "TLS with the database failed: {why}"
+        ))),
+        sqlx::Error::Protocol(_) => {
+            Failure::Connection("the connection broke the protocol".to_owned())
+        }
+        sqlx::Error::PoolTimedOut => Failure::Store(StoreError::Unavailable(
+            "no database connection became free or could be made in time".to_owned(),
+        )),
+        sqlx::Error::PoolClosed => {
+            Failure::Store(StoreError::Unavailable("the store is closed".to_owned()))
+        }
+        sqlx::Error::WorkerCrashed => {
+            Failure::Connection("the connection's worker stopped".to_owned())
+        }
+        other => Failure::Store(StoreError::Unavailable(format!(
+            "the database could not be used: {}",
+            other_kind(other)
+        ))),
+    }
+}
+
+/// A short name for an error the store does not expect, without values.
+fn other_kind(e: &sqlx::Error) -> &'static str {
+    match e {
+        sqlx::Error::RowNotFound => "a row was expected and none came",
+        sqlx::Error::ColumnNotFound(_) => "a column was not found",
+        sqlx::Error::ColumnIndexOutOfBounds { .. } => "a column index was out of bounds",
+        sqlx::Error::ColumnDecode { .. } => "a column held a value of another type",
+        sqlx::Error::Decode(_) => "a value could not be decoded",
+        sqlx::Error::Encode(_) => "a value could not be encoded",
+        sqlx::Error::TypeNotFound { .. } => "a type was not found",
+        _ => "an unexpected error",
+    }
+}
+
+/// The store's error for a database error outside a transaction.
+pub(crate) fn map_error(e: sqlx::Error) -> StoreError {
+    match classify(&e) {
+        Failure::Store(e) => e,
+        Failure::Retry(code) => StoreError::Unavailable(format!(
+            "the database could not serialise a statement (SQLSTATE {code})"
+        )),
+        Failure::Connection(why) => StoreError::Unavailable(why),
+    }
+}
+
+/// A stored value that does not have the form its column must have. The
+/// value is not named (P5).
+pub(crate) fn corrupt(column: &str) -> StoreError {
+    StoreError::Unavailable(format!("the database holds an invalid value in `{column}`"))
+}
+
+pub(crate) fn get<'r, T, I>(row: &'r PgRow, column: I) -> StoreResult<T>
+where
+    T: sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
+    I: sqlx::ColumnIndex<PgRow>,
+{
+    row.try_get(column).map_err(map_error)
+}
+
+/// Reads a text column and parses it.
+pub(crate) fn parsed<T: FromStr>(row: &PgRow, column: &str) -> StoreResult<T> {
+    let text: String = get(row, column)?;
+    text.parse().map_err(|_| corrupt(column))
+}
+
+/// Reads a nullable text column and parses it.
+pub(crate) fn parsed_opt<T: FromStr>(row: &PgRow, column: &str) -> StoreResult<Option<T>> {
+    let text: Option<String> = get(row, column)?;
+    text.map(|t| t.parse().map_err(|_| corrupt(column)))
+        .transpose()
+}
+
+/// Reads a text column that holds one of a fixed set of words.
+pub(crate) fn word<T>(row: &PgRow, column: &str, parse: fn(&str) -> Option<T>) -> StoreResult<T> {
+    let text: String = get(row, column)?;
+    parse(&text).ok_or_else(|| corrupt(column))
+}
+
+/// Reads a text column that holds JSON.
+pub(crate) fn json<T: serde::de::DeserializeOwned>(row: &PgRow, column: &str) -> StoreResult<T> {
+    let text: String = get(row, column)?;
+    serde_json::from_str(&text).map_err(|_| corrupt(column))
+}
+
+/// What an insert that changed no row means: the id is already stored.
+/// That is success if the stored row is the one being inserted, and a
+/// conflict otherwise.
+pub(crate) fn repeated_insert<T: PartialEq>(stored: Option<T>, inserted: &T) -> StoreResult<()> {
+    match stored {
+        Some(row) if row == *inserted => Ok(()),
+        _ => Err(StoreError::Conflict),
+    }
+}
+
+/// What a write that matched no row means, for a write that compares
+/// revisions.
+pub(crate) fn unmatched<T>(stored: Option<T>) -> StoreError {
+    match stored {
+        Some(_) => StoreError::Conflict,
+        None => StoreError::NotFound,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_older_than_15_is_refused_and_15_is_not() {
+        let refused = supported_version(140_025, "14.25").unwrap_err();
+        assert!(
+            matches!(&refused, StoreError::Unsupported(why) if why.contains("14.25")
+                && why.contains("15 or newer")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            openseat_types::Error::from(refused).code,
+            openseat_types::ErrorCode::StorageDatabaseUnsupported
+        );
+        supported_version(150_020, "15.20").unwrap();
+        supported_version(190_000, "19.0").unwrap();
+    }
+
+    #[test]
+    fn no_statement_is_logged() {
+        // sqlx logs a statement slower than its limit with its text; the
+        // store logs none, so that no value of a row reaches a log.
+        let mut settings = PgSettings::new("/run/postgresql");
+        settings.tls = TlsMode::Disable;
+        let described = format!("{:?}", options(&settings).unwrap());
+        assert!(described.contains("statements_level: Off"), "{described}");
+        assert!(described.contains("slow_statements_level: Off"), "{described}");
+    }
+
+    #[test]
+    fn the_search_path_must_give_the_schema_alone() {
+        let one = ["openseat".to_owned()];
+        only_the_schema(&one, "openseat", "openseat").unwrap();
+        only_the_schema(&one, "\"openseat\"", "openseat").unwrap();
+        for (wrong, setting) in [
+            (vec![], "openseat"),
+            (vec!["public".to_owned()], "public"),
+            (
+                vec!["openseat".to_owned(), "other".to_owned()],
+                "openseat, other",
+            ),
+            (
+                vec!["other".to_owned(), "openseat".to_owned()],
+                "other, openseat",
+            ),
+            // A schema on the path that does not exist yet.
+            (vec!["openseat".to_owned()], "openseat, other"),
+            (vec!["openseat".to_owned()], "\"$user\", openseat"),
+        ] {
+            assert!(
+                matches!(
+                    only_the_schema(&wrong, setting, "openseat"),
+                    Err(StoreError::Unsupported(_))
+                ),
+                "{wrong:?} {setting}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_password_is_never_formatted() {
+        let password = Password::new("s3cret-Value".to_owned());
+        assert!(!format!("{password:?}").contains("s3cret"));
+        let mut settings = PgSettings::new("db.example");
+        settings.password = Some(password);
+        assert!(!settings.describe().contains("s3cret"));
+    }
+
+    #[test]
+    fn tls_is_disabled_only_for_a_socket() {
+        let mut settings = PgSettings::new("db.example");
+        settings.tls = TlsMode::Disable;
+        // Only when no PG* variable is set does the check reach TLS.
+        if PG_VARIABLES.iter().all(|v| std::env::var_os(v).is_none()) {
+            assert!(matches!(
+                options(&settings),
+                Err(StoreError::Unsupported(why)) if why.contains("Unix socket")
+            ));
+            settings.host = "/run/postgresql".to_owned();
+            assert!(options(&settings).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_key_is_mapped_by_its_name() {
+        assert_eq!(unique_error(Some("users_name_key")), StoreError::NameTaken);
+        assert_eq!(
+            unique_error(Some("spaces_owner_external_name")),
+            StoreError::ExternalNameTaken
+        );
+        assert_eq!(unique_error(None), StoreError::NameTaken);
+    }
+}
