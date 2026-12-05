@@ -445,6 +445,7 @@ impl RunRepo for SqliteStore {
         )
         .await?
         .ok_or(StoreError::NotFound)?;
+        super::spaces::check_active_version(&mut tx, space, before.active_version_id).await?;
         if let Some(output) = &output {
             let of_space: Option<i64> =
                 sqlx::query_scalar("SELECT 1 FROM outputs WHERE id = ? AND space_id = ?")
@@ -457,7 +458,7 @@ impl RunRepo for SqliteStore {
                 return Err(StoreError::NotFound);
             }
         }
-        execute(
+        let changed = execute(
             super::spaces::update_query(space)
                 .bind(output.clone())
                 .bind(id.clone())
@@ -465,6 +466,12 @@ impl RunRepo for SqliteStore {
             &mut *tx,
         )
         .await?;
+        // The compare-and-set decides; the revision read above only gives
+        // the early answer. Nothing below runs for an activation that did
+        // not happen: dropping the transaction undoes it.
+        if changed == 0 {
+            return Err(StoreError::Conflict);
+        }
         super::schedules::sync_schedule(&mut tx, space).await?;
         let moved = super::variants::gone_and_returned(&mut tx, &before, space).await?;
         drop_changed_variants(&mut tx, space, space.updated_at).await?;

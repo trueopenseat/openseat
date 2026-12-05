@@ -113,6 +113,12 @@ pub async fn spaces<S: Store>(store: &S) {
     changed.secrets_revision = 3;
     changed.visibility = Visibility::Public;
     changed.updated_at = T0 + 9;
+    // The active version must be a stored version of the space.
+    assert_eq!(
+        store.update_space(&changed).await,
+        Err(StoreError::NotFound)
+    );
+    changed.active_version_id = None;
     let stored = store.update_space(&changed).await.unwrap();
     assert_eq!(stored.revision, 2);
     assert_eq!(store.space(sales.id).await.unwrap(), Some(stored.clone()));
@@ -3250,4 +3256,67 @@ pub async fn user_numbers_token_forms_and_sign_in_times<S: Store>(store: &S) {
         store.session(old.id).await.unwrap().unwrap().signed_in_at,
         None
     );
+}
+
+/// A version deleted first is refused by every write that would make it
+/// active, and so is a version of another space; the space keeps the
+/// version it had.
+pub async fn a_deleted_version_is_never_made_active<S: Store>(store: &S) {
+    use super::runs::job_plan;
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let mut report = space("report", &ada);
+    report.kind = crate::model::SpaceKind::Job;
+    report.content_type = "quarto".to_owned();
+    store.insert_space(&report).await.unwrap();
+    let other = space("other", &ada);
+    store.insert_space(&other).await.unwrap();
+    let files = bundle(&report, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    let elsewhere = bundle(&other, "sha256:aaaa");
+    store.insert_bundle(&elsewhere).await.unwrap();
+    let job = |of: &crate::model::Bundle| {
+        let mut v = version(of);
+        v.plan = job_plan();
+        v
+    };
+    let kept = store.insert_version(&job(&files)).await.unwrap();
+    let gone = store.insert_version(&job(&files)).await.unwrap();
+    let foreign = store.insert_version(&job(&elsewhere)).await.unwrap();
+    let mut active = store.space(report.id).await.unwrap().unwrap();
+    active.active_version_id = Some(kept.id);
+    store.activate_job_version(&active, None).await.unwrap();
+    store.delete_version(gone.id, T0 + 1).await.unwrap();
+
+    let read = store.space(report.id).await.unwrap().unwrap();
+    for target in [gone.id, foreign.id] {
+        let mut next = read.clone();
+        next.active_version_id = Some(target);
+        next.updated_at = T0 + 2;
+        assert_eq!(
+            store.update_space(&next).await,
+            Err(StoreError::NotFound),
+            "update_space"
+        );
+        assert_eq!(
+            store.activate_job_version(&next, None).await,
+            Err(StoreError::NotFound),
+            "activate_job_version"
+        );
+        assert_eq!(
+            store
+                .activate_job_version_with(&next, None, &[])
+                .await
+                .map(|done| done.space),
+            Err(StoreError::NotFound),
+            "activate_job_version_with"
+        );
+        assert_eq!(store.space(report.id).await.unwrap(), Some(read.clone()));
+    }
+    // A write that leaves the active version as it is needs no check, and
+    // one to a stored version of the space passes.
+    let mut titled = read.clone();
+    titled.title = Some("Report".to_owned());
+    let titled = store.update_space(&titled).await.unwrap();
+    assert_eq!(titled.active_version_id, Some(kept.id));
 }

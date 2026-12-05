@@ -495,6 +495,11 @@ pub trait SpaceRepo: Send + Sync {
     fn space_by_name(&self, name: &str) -> impl Future<Output = StoreResult<Option<Space>>> + Send;
     /// All spaces, ordered by name.
     fn list_spaces(&self) -> impl Future<Output = StoreResult<Vec<Space>>> + Send;
+    /// Stores `space` if its `revision` is the stored one. A write that
+    /// changes the active version to one that is not a stored version of
+    /// the space is refused with [`StoreError::NotFound`], checked in the
+    /// same transaction, and nothing is stored. Returns the space as
+    /// stored.
     fn update_space(&self, space: &Space) -> impl Future<Output = StoreResult<Space>> + Send;
     /// Deletes the space and its addresses if `revision` is the stored one.
     /// Deleting a space that does not exist succeeds, so that the delete is safe to repeat.
@@ -904,6 +909,8 @@ pub trait RunRepo: Send + Sync {
     /// serves: `output`, or nothing. A variant whose complete values the
     /// update changes loses its current output in the same update (C30). For a deployment and a rollback,
     /// which make a version active and its output current at once.
+    /// [`StoreError::NotFound`] when the version made active, or `output`,
+    /// is not stored for the space; nothing is stored then.
     fn activate_job_version(
         &self,
         space: &Space,

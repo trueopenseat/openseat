@@ -2359,9 +2359,11 @@ their harness, scripts and CI only; the Hub is unchanged.
     attachment; a grant against a detach or a disconnect.
   - Two methods that read, decide and write without a guard, kept in the
     SQLite test file, fail the mail count and the foreign bundle races.
-- A race of a version made active while it is deleted is written and
-  not yet run: SQLite fails it, with one writer as well, because nothing
-  checks that a space's active version exists.
+- A race of a version made active while it is deleted, and a case that
+  deletes a version and then tries every way to make it active. Both run
+  for every store.
+- A case that changes a space's settings and then activates a version
+  with the space read before: it is refused and writes nothing.
 - A description of a schema (tables, columns, indexes with their
   conditions, uniqueness rules, references with their actions, CHECK
   constraints) and a comparison of two, with `SqliteStore::schema`
@@ -2419,3 +2421,14 @@ their harness, scripts and CI only; the Hub is unchanged.
 - The conformance suite asks every kind for the three operations of a
   move: a kind that has them passes a round trip, any other answers
   unsupported for all three.
+
+#### Fixed
+
+- SQLite could make a deleted version, or another space's version,
+  active: a deployment racing a delete, or a rollback to a version just
+  removed, left the space pointing at nothing. Each write of a space's
+  active version now checks it in the same transaction. A deployment
+  then ends with `deploy.interrupted` and asks to deploy again; a
+  rollback answers `request.not_found`.
+- An activation with a stale space now checks how many rows it changed
+  and writes nothing when the space has moved on.
