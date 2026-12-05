@@ -1,6 +1,6 @@
 {
-  "source": "recorded",
-  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
+  "source": "documentation",
+  "note": "Written from the documentation, not recorded. The answer was recorded from Podman 4.9.3 on x86_64 for a container made with the create body before the second review of piece 4.3-C added `oom_score_adj` and `r_limits`; a container of the current body has the OOM score 500 instead of 0. Run tests/research/record-podman-fixtures.sh to record it again.",
   "call": "inspect",
   "args": {
     "id": "openseat-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f"
