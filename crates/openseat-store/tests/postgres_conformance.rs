@@ -630,6 +630,50 @@ async fn two_stores_opened_at_once_migrate_once() {
     assert_eq!(applied, [PgStore::SCHEMA_VERSION]);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_waits_for_a_migration_longer_than_the_lock_timeout() {
+    // Review B1-7: the migration lock is held longer than the role's
+    // `lock_timeout` (5 s); a store that opens waits for it.
+    let Some(case) = case().await else { return };
+    let settings = case.settings();
+    assert!(settings.lock_timeout < Duration::from_secs(6));
+    let mut holder = case.admin().await;
+    let key = openseat_store::postgres::tx::advisory_key(&case.schema, "migrations", "");
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(key)
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    // Not spawned: the future of `open` is not `Send` for every lifetime
+    // (a limit of the compiler with sqlx's executors).
+    let opened = std::sync::atomic::AtomicBool::new(false);
+    let (store, ()) = tokio::join!(
+        async {
+            let store = PgStore::open(&settings, NOW).await;
+            opened.store(true, std::sync::atomic::Ordering::SeqCst);
+            store
+        },
+        async {
+            tokio::time::sleep(settings_lock_timeout() + Duration::from_secs(2)).await;
+            assert!(
+                !opened.load(std::sync::atomic::Ordering::SeqCst),
+                "the store did not wait for the lock"
+            );
+            sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(key)
+                .execute(&mut holder)
+                .await
+                .unwrap();
+        }
+    );
+    store.unwrap().close().await;
+}
+
+/// The role's lock timeout the tests' stores send.
+fn settings_lock_timeout() -> Duration {
+    PgSettings::new("localhost").lock_timeout
+}
+
 // ---------------------------------------------------------------------
 // The start checks (P3, C24, C46).
 

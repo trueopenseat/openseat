@@ -209,6 +209,8 @@ struct Inner {
     /// What advisory keys are computed from: the schema's name until the
     /// installation id exists (5.1-C2).
     installation: String,
+    /// The schema, which every connection's `search_path` gives alone.
+    schema: Arc<str>,
     #[cfg(feature = "race-hooks")]
     hooks: tx::Hooks,
 }
@@ -297,6 +299,15 @@ const START_CHECKS: &str = "SELECT current_setting('server_version_num')::intege
 /// The schemas a new connection's `search_path` gives.
 const SEARCH_PATH: &str = "SELECT current_schemas(false)::text[] AS schemas, current_setting('search_path') AS search_path";
 
+/// The connections of the requests' pool and of the background pool for
+/// `pool_size` in all: the `hub` lease's own connection is one of them;
+/// of the rest, a fifth is kept for background work: 12, 3 and 1 of 16.
+pub(crate) fn split_pool(pool_size: u32) -> (u32, u32) {
+    let pooled = pool_size.max(3) - 1;
+    let background = (pooled / 5).max(1);
+    (pooled - background, background)
+}
+
 /// Refuses a server older than 15.
 pub(crate) fn supported_version(number: i32, text: &str) -> StoreResult<()> {
     if number < OLDEST_SERVER {
@@ -334,6 +345,16 @@ fn only_the_schema(schemas: &[String], setting: &str, schema: &str) -> StoreResu
         "the role's search_path is `{setting}` and gives the schemas {schemas:?}; it must name \
          `{schema}` alone: ALTER ROLE <role> SET search_path = {schema}"
     )))
+}
+
+/// Refuses a connection whose `search_path` gives anything but the
+/// schema (C46).
+pub(crate) async fn check_search_path(conn: &mut PgConnection, schema: &str) -> StoreResult<()> {
+    let (schemas, setting): (Vec<String>, String) = sqlx::query_as(SEARCH_PATH)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    only_the_schema(&schemas, &setting, schema)
 }
 
 /// The checks of a new store (P3, C24, C46): the server's version and
@@ -430,9 +451,29 @@ impl PgStore {
             ))
         })?
         .map_err(map_error)?;
+        // Each under a limit of the client's (C42): a server that stops
+        // answering after the connection does not hang the start.
+        let client_timeout = settings.statement_timeout + Duration::from_secs(5);
         let checked = async {
-            start_checks(&mut conn, &schema).await?;
-            migrate::migrate(&mut conn, &schema, now).await
+            tokio::time::timeout(client_timeout, start_checks(&mut conn, &schema))
+                .await
+                .map_err(|_| {
+                    StoreError::Unavailable(format!(
+                        "the database did not answer the start checks within {} s",
+                        client_timeout.as_secs()
+                    ))
+                })??;
+            tokio::time::timeout(
+                migrate::MIGRATION_LIMIT,
+                migrate::migrate(&mut conn, &schema, now),
+            )
+            .await
+            .map_err(|_| {
+                StoreError::Unavailable(format!(
+                    "the migration did not end within {} minutes",
+                    migrate::MIGRATION_LIMIT.as_secs() / 60
+                ))
+            })?
         }
         .await;
         let _ = conn.close().await;
@@ -458,16 +499,16 @@ impl PgStore {
                 })
                 .connect_lazy_with(options.clone())
         };
-        let size = settings.pool_size.max(2);
-        let background = (size * 3 / 16).max(1);
+        let (requests, background) = split_pool(settings.pool_size);
         Ok(PgStore {
             inner: Arc::new(Inner {
-                requests: pool(size - background),
+                requests: pool(requests),
                 background: pool(background),
                 options,
-                client_timeout: settings.statement_timeout + Duration::from_secs(5),
+                client_timeout,
                 connect_timeout: settings.connect_timeout,
                 installation: settings.schema.clone(),
+                schema: Arc::clone(&schema),
                 #[cfg(feature = "race-hooks")]
                 hooks: tx::Hooks::default(),
             }),
@@ -901,6 +942,19 @@ mod tests {
         );
         supported_version(150_020, "15.20").unwrap();
         supported_version(190_000, "19.0").unwrap();
+    }
+
+    #[test]
+    fn the_pools_and_the_lease_take_pool_size_connections_in_all() {
+        // Review B1-9: 12 for requests, 3 for background work, 1 for the
+        // lease, of 16.
+        assert_eq!(split_pool(16), (12, 3));
+        for size in 3..=64 {
+            let (requests, background) = split_pool(size);
+            assert_eq!(requests + background + 1, size, "{size}");
+            assert!(requests >= 1 && background >= 1, "{size}");
+        }
+        assert_eq!(split_pool(0), (1, 1));
     }
 
     #[test]
