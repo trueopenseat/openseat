@@ -9,7 +9,6 @@ use crate::files::{self, Owner};
 use crate::probe::{self, Printed, Reached, Role};
 use crate::request::{Caller, Done, Helper, Refusal};
 use crate::unit::{self, Handles, ProbeParams, ProbeProfile};
-use crate::users;
 use openseat_types::config::Protection;
 use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome, ProbeScope, Reply, UnitState};
 use openseat_types::settings::Network;
@@ -573,7 +572,7 @@ impl Helper {
             run.users = self.free_ids(&data, &name, Role::ALL.len())?;
             for role in Role::ALL {
                 let user = run.user(role);
-                self.account_held(user)?;
+                self.account(user)?;
                 files::create_dir(&run.dir, OsStr::new(role.name()), user, 0o700)?;
                 // As an instance's runtime directory: the unit's group may
                 // add names, nobody else may enter.
@@ -632,7 +631,7 @@ impl Helper {
             }
         }
         // A clean-up has no answer to give "busy" in: it goes ahead.
-        let _guard = self.lock_even_if_busy();
+        let _guard = self.mutex();
         let _ = files::remove_tree(&run.probes, OsStr::new(&run.name));
         for role in Role::ALL {
             let _ = files::remove_tree(
@@ -641,7 +640,7 @@ impl Helper {
             );
         }
         for user in &run.users {
-            users::remove_account(&self.policy.userdb, user.uid);
+            self.remove_account_even_if_busy(user.uid);
         }
     }
 

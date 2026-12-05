@@ -2049,7 +2049,7 @@ program could read and change the space's files, and the space its.
     under its lock. Start `openseat-helper-accounts.service` by hand only
     while the helper is stopped: both take one lock on the accounts, and
     a request of the helper that waits for it longer than 10 seconds is
-    answered "busy".
+    answered "busy", with what the holder noted it was doing.
 3.  Restart the service that holds the id (`systemctl restart <unit>`).
     systemd then gives it another id: it sees the helper's account now.
     Stop a process that is not a service's.

@@ -6153,8 +6153,12 @@ fn restoring_the_accounts_waits_for_the_helper_and_the_helper_for_it() {
     world.prepare_space(SpaceId::new());
     let policy = world.helper.policy();
     let wait = |what: &dyn Fn()| {
-        let held = openseat_helper::users::lock_accounts(&policy.userdb, policy.accounts_lock_wait)
-            .unwrap();
+        let held = openseat_helper::users::lock_accounts(
+            &policy.userdb,
+            policy.accounts_lock_wait,
+            "a test",
+        )
+        .unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 std::thread::sleep(Duration::from_millis(400));
@@ -6320,12 +6324,127 @@ fn a_start_waits_for_the_lock_on_the_accounts_and_then_answers_busy() {
     let world = World::with(|policy| policy.accounts_lock_wait = Duration::from_millis(300));
     let instance = Instance::new(&world);
     let policy = world.helper.policy();
-    let held =
-        openseat_helper::users::lock_accounts(&policy.userdb, Duration::from_secs(10)).unwrap();
+    let held = openseat_helper::users::lock_accounts(
+        &policy.userdb,
+        Duration::from_secs(10),
+        "a hostile test",
+    )
+    .unwrap();
     let started = std::time::Instant::now();
-    world.refused(instance.start(), HelperErrorCode::Busy, "being written");
+    // It says that the accounts are locked, and what its holder noted.
+    world.refused(
+        instance.start(),
+        HelperErrorCode::Busy,
+        "are locked: another writer of the accounts held their lock",
+    );
     assert!(started.elapsed() >= Duration::from_millis(300));
+    world.refused(
+        instance.start(),
+        HelperErrorCode::Busy,
+        "its holder: a hostile test",
+    );
     drop(held);
+    world.done(instance.start());
+}
+
+/// The lock file on the accounts is held only while accounts are written:
+/// a long step under the helper's lock, here the removal of another space
+/// that waits on its look at the processes, does not make a start answer
+/// "busy" (C130(4)). The stand-in `status` of a process is a pipe, so the
+/// removal waits there, holding the helper's lock, until the test writes.
+#[test]
+fn a_start_during_a_long_removal_of_another_space_is_not_busy() {
+    let world = World::with(|policy| policy.accounts_lock_wait = Duration::from_millis(300));
+    let (build, key, dir) = hub_build(&world, "uv.lock");
+    world.done(Operation::PrepareBuild {
+        build_id: build,
+        environment_key: key.clone(),
+    });
+    let (_proxy_dir, _proxy) = hub_proxy(&world, build);
+    let other = SpaceId::new();
+    world.prepare_space(other);
+    // Planted last: every earlier request reads the processes too.
+    let process = world.helper.policy().proc_dir.join("5151");
+    std::fs::create_dir(&process).unwrap();
+    set_state(&process, 'S');
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        process.join("status"),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_bits_truncate(0o600),
+        0,
+    )
+    .unwrap();
+    let (opened, removal_waits) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        // On a thread of its own, as the server's threads do.
+        let helper = &world.helper;
+        let removal = scope.spawn(move || {
+            let request = Request {
+                version: PROTOCOL_VERSION,
+                id: 9_999,
+                operation: Operation::RemoveSpace { space_id: other },
+            };
+            let caller = Caller {
+                uid: Some(HUB.uid),
+                pid: Some(1),
+            };
+            helper.handle(&request, caller).outcome
+        });
+        scope.spawn(|| {
+            // Opens once the removal opened it to read: it then waits
+            // in the read, under the helper's lock.
+            let mut pipe = std::fs::OpenOptions::new()
+                .write(true)
+                .open(process.join("status"))
+                .unwrap();
+            opened.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+            pipe.write_all(b"Name:\tpython\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n")
+                .unwrap();
+        });
+        removal_waits
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the removal did not read the processes");
+        let started = std::time::Instant::now();
+        let answer = world.call(start_build(&world, build, &key, &dir, "uv.lock"));
+        assert!(
+            matches!(answer, Outcome::Ok { .. }),
+            "{answer:?} after {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(removal.join().unwrap(), Outcome::Ok { .. }));
+    });
+}
+
+/// A thread of a process that runs as the space's id holds it, whatever
+/// the first thread runs as (C130(3)): the start is refused.
+#[test]
+fn a_thread_that_runs_as_the_space_s_id_holds_it() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let uid = world.uid_of(&instance.data_dir);
+    let process = plant_process(&world, 4949, 0);
+    std::fs::write(
+        process.join("status"),
+        "Name:\tserver\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t2\n",
+    )
+    .unwrap();
+    in_unit(&process, "elsewhere.service");
+    let thread = process.join("task/4950");
+    std::fs::create_dir_all(&thread).unwrap();
+    std::fs::write(
+        thread.join("status"),
+        format!("Name:\tworker\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t0\t0\t0\t0\n"),
+    )
+    .unwrap();
+    world.refused(
+        instance.start(),
+        HelperErrorCode::Refused,
+        "process 4949 (unit `elsewhere.service`)",
+    );
+    // The thread ended: nothing of the process runs as the id.
+    std::fs::remove_file(thread.join("status")).unwrap();
     world.done(instance.start());
 }
 
