@@ -183,9 +183,10 @@ fn unknown_outcome(why: &str) -> StoreError {
 /// the transaction. The body is an expression of type
 /// `TxResult<End<T>>`; the wrapper answers `StoreResult<T>`.
 macro_rules! with_retry {
-    ($store:expr, $method:literal, |$tx:ident| $body:block) => {{
+    ($store:expr, $method:expr, |$tx:ident| $body:block) => {{
+        let __method: &'static str = $method;
         let __store: &$crate::postgres::PgStore = $store;
-        let mut __attempt = $crate::postgres::tx::Attempt::new(__store, $method);
+        let mut __attempt = $crate::postgres::tx::Attempt::new(__store, __method);
         loop {
             let mut __conn = match __attempt.connection().await {
                 Ok(conn) => conn,
@@ -194,7 +195,7 @@ macro_rules! with_retry {
             let __committing = ::std::sync::atomic::AtomicBool::new(false);
             let __ran = ::tokio::time::timeout(__store.client_timeout(), async {
                 let mut __tx =
-                    $crate::postgres::tx::Tx::begin(&mut __conn, __store, $method).await?;
+                    $crate::postgres::tx::Tx::begin(&mut __conn, __store, __method).await?;
                 let __end: $crate::postgres::tx::TxResult<$crate::postgres::tx::End<_>> = {
                     let $tx = &mut __tx;
                     async { $body }.await

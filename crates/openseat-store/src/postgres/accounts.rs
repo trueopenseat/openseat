@@ -52,7 +52,7 @@ const ADD_MEMBER: &str = "INSERT INTO group_members (id, created_at, group_id, u
      VALUES ($1, $2, $3, $4)
      ON CONFLICT (group_id, user_id) DO NOTHING";
 
-fn user_from(row: &PgRow) -> StoreResult<User> {
+pub(super) fn user_from(row: &PgRow) -> StoreResult<User> {
     Ok(User {
         id: parsed(row, "id")?,
         created_at: get(row, "created_at")?,

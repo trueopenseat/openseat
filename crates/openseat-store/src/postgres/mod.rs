@@ -17,17 +17,28 @@
 pub mod tx;
 
 mod accounts;
+mod addresses;
+mod backends;
+mod deploys;
 mod environments;
 mod events;
+mod foreign;
 mod host_accounts;
+mod hub_socket;
+mod integrations;
 pub mod kinds;
 mod leases;
+mod mail;
 mod migrate;
 mod providers;
+mod rebuilds;
+mod runs;
 mod saml;
+mod schedules;
 mod schema;
 mod sessions;
-mod stubs;
+mod spaces;
+mod variants;
 
 pub use leases::HubLease;
 #[cfg(feature = "race-hooks")]

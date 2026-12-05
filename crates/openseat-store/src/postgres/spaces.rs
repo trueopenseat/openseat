@@ -1,0 +1,704 @@
+//! `spaces`, `access_rules` and `secrets`.
+
+use super::accounts::LOCK_USER;
+use super::tx::{End, Tx, TxResult};
+use super::{PgStore, corrupt, get, parsed, parsed_opt, repeated_insert, sql, word};
+use crate::model::{
+    AccessRule, External, Millis, Principal, Secret, SecretChange, Space, SpaceKind, SpaceRole,
+};
+use crate::repo::{AccessRepo, SpaceRepo, StoreError, StoreResult};
+use openseat_types::id::{AddressId, EventId, SpaceId, UserId, VersionId};
+use openseat_types::project::Visibility;
+use sqlx::postgres::PgRow;
+
+/// The guard of every transaction that reads or writes what a space owns
+/// (kind S): its row, `FOR NO KEY UPDATE`, which does not hold back rows
+/// that refer to it.
+pub(crate) const LOCK_SPACE: &str = "SELECT 1 FROM spaces WHERE id = $1 FOR NO KEY UPDATE";
+/// The guard of a space deleted (kind P): `FOR UPDATE` also holds back
+/// every new row that would refer to it.
+pub(crate) const LOCK_SPACE_TO_DELETE: &str = "SELECT 1 FROM spaces WHERE id = $1 FOR UPDATE";
+/// The first statement of a change of secrets: the space's
+/// compare-and-set, which also locks its row (kind R).
+pub(crate) const RAISE_SECRETS_REVISION: &str =
+    "UPDATE spaces SET secrets_revision = secrets_revision + 1, revision = revision + 1,
+        updated_at = $1
+     WHERE id = $2
+     RETURNING secrets_revision";
+
+pub(super) const SPACE: &str = "SELECT * FROM spaces WHERE id = $1";
+const SPACE_EXISTS: &str = "SELECT id FROM spaces WHERE id = $1";
+const REVISION_OF_SPACE: &str = "SELECT revision FROM spaces WHERE id = $1";
+const BACKEND_OF_SPACE: &str = "SELECT backend FROM spaces WHERE id = $1";
+const VERSION_OF_SPACE: &str = "SELECT id FROM versions WHERE id = $1 AND space_id = $2";
+
+/// Every column a space's own row holds, with the pointer to its output.
+const UPDATE_SPACE_AND_OUTPUT: &str = "UPDATE spaces SET updated_at = $1, revision = revision + 1,
+        name = $2, type = $3, kind = $4, title = $5, owner_id = $6, visibility = $7,
+        settings = $8, active_version_id = $9, secrets_revision = $10, node_id = $11,
+        current_output_id = $12
+     WHERE id = $13 AND revision = $14";
+
+const UPDATE_SPACE: &str = "UPDATE spaces SET updated_at = $1, revision = revision + 1,
+        name = $2, type = $3, kind = $4, title = $5, owner_id = $6, visibility = $7,
+        settings = $8, active_version_id = $9, secrets_revision = $10, node_id = $11
+     WHERE id = $12 AND revision = $13";
+
+fn visibility_text(v: Visibility) -> &'static str {
+    match v {
+        Visibility::Private => "private",
+        Visibility::AllUsers => "all_users",
+        Visibility::Public => "public",
+    }
+}
+
+/// The stored kind: the empty text while the space has no type.
+pub(super) fn kind_text(space: &Space) -> &'static str {
+    if space.has_type() {
+        space.kind.as_str()
+    } else {
+        ""
+    }
+}
+
+pub(super) fn space_from(row: &PgRow) -> StoreResult<Space> {
+    let kind: String = get(row, "kind")?;
+    let external_name: Option<String> = get(row, "external_name")?;
+    let external_id: Option<i64> = get(row, "external_id")?;
+    let visibility: String = get(row, "visibility")?;
+    let settings: String = get(row, "settings")?;
+    Ok(Space {
+        id: parsed(row, "id")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+        revision: get(row, "revision")?,
+        name: parsed(row, "name")?,
+        content_type: get(row, "type")?,
+        kind: if kind.is_empty() {
+            SpaceKind::Service
+        } else {
+            SpaceKind::parse(&kind).ok_or_else(|| corrupt("kind"))?
+        },
+        title: get(row, "title")?,
+        external: match (external_name, external_id) {
+            (Some(name), Some(id)) => Some(External { name, id }),
+            _ => None,
+        },
+        owner_id: parsed(row, "owner_id")?,
+        visibility: match visibility.as_str() {
+            "private" => Visibility::Private,
+            "all_users" => Visibility::AllUsers,
+            "public" => Visibility::Public,
+            _ => return Err(corrupt("visibility")),
+        },
+        settings: serde_json::from_str(&settings).map_err(|_| corrupt("settings"))?,
+        active_version_id: parsed_opt(row, "active_version_id")?,
+        secrets_revision: get(row, "secrets_revision")?,
+        node_id: get(row, "node_id")?,
+        backend: get(row, "backend")?,
+    })
+}
+
+pub(super) fn settings_json(space: &Space) -> String {
+    serde_json::to_string(&space.settings).expect("settings serialise to JSON")
+}
+
+fn revision_from(row: &PgRow) -> StoreResult<i64> {
+    get(row, "revision")
+}
+
+/// The backend the store records for a space. A write of the space's own
+/// row never changes it, so the row written is given it back.
+pub(super) async fn stored_backend(tx: &mut Tx<'_>, id: SpaceId) -> TxResult<Option<String>> {
+    let backend = tx
+        .optional(sql(BACKEND_OF_SPACE).bind(id.to_string()), |row| {
+            get::<Option<String>, _>(row, "backend")
+        })
+        .await?;
+    Ok(backend.flatten())
+}
+
+/// The compare-and-set of a space's own row and its output pointer, as
+/// an activation writes it. The caller checks the row count.
+pub(super) async fn update_with_output(
+    tx: &mut Tx<'_>,
+    space: &Space,
+    output: Option<String>,
+) -> TxResult<u64> {
+    tx.execute(
+        sql(UPDATE_SPACE_AND_OUTPUT)
+            .bind(space.updated_at)
+            .bind(space.name.to_string())
+            .bind(space.content_type.clone())
+            .bind(kind_text(space))
+            .bind(space.title.clone())
+            .bind(space.owner_id.to_string())
+            .bind(visibility_text(space.visibility))
+            .bind(settings_json(space))
+            .bind(space.active_version_id.map(|v| v.to_string()))
+            .bind(space.secrets_revision)
+            .bind(space.node_id.clone())
+            .bind(output)
+            .bind(space.id.to_string())
+            .bind(space.revision),
+    )
+    .await
+}
+
+/// Refuses, with [`StoreError::NotFound`], a write that makes active a
+/// version that is not a stored version of the space. `before` is the
+/// active version read under the space's guard: a pointer the write does
+/// not change is not checked again, as `delete_version` never deletes the
+/// active version. `spaces.active_version_id` is not a declared
+/// reference, so the database would not refuse it by itself.
+pub(super) async fn check_active_version(
+    tx: &mut Tx<'_>,
+    space: &Space,
+    before: Option<VersionId>,
+) -> TxResult<()> {
+    let Some(version) = space.active_version_id else {
+        return Ok(());
+    };
+    if before == Some(version) {
+        return Ok(());
+    }
+    let of_space = tx
+        .optional(
+            sql(VERSION_OF_SPACE)
+                .bind(version.to_string())
+                .bind(space.id.to_string()),
+            |_| Ok(()),
+        )
+        .await?;
+    match of_space {
+        Some(()) => Ok(()),
+        None => Err(StoreError::NotFound.into()),
+    }
+}
+
+/// Before a space is deleted: its rows of rebuilds keep its name as it is
+/// now, and in a running rebuild those still waiting or deploying are
+/// skipped, so that the rebuild goes on without it.
+async fn keep_rebuild_rows(tx: &mut Tx<'_>, id: &str) -> TxResult<()> {
+    tx.execute(
+        sql("UPDATE rebuild_spaces
+             SET space_name = (SELECT name FROM spaces WHERE spaces.id = rebuild_spaces.space_id)
+             WHERE space_id = $1")
+        .bind(id.to_owned()),
+    )
+    .await?;
+    tx.execute(
+        sql("UPDATE rebuild_spaces SET state = 'skipped', reason = $1
+             WHERE space_id = $2
+               AND state IN ('waiting', 'deploying')
+               AND rebuild_id IN (SELECT id FROM rebuilds WHERE state = 'running')")
+        .bind(crate::model::REBUILD_SPACE_DELETED)
+        .bind(id.to_owned()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The revision of a space to be deleted, read under its guard: `None`
+/// when it is gone, a conflict when it moved on.
+async fn revision_to_delete(tx: &mut Tx<'_>, id: &str, revision: i64) -> TxResult<Option<()>> {
+    match tx
+        .optional(sql(REVISION_OF_SPACE).bind(id.to_owned()), revision_from)
+        .await?
+    {
+        None => Ok(None),
+        Some(stored) if stored != revision => Err(StoreError::Conflict.into()),
+        Some(_) => Ok(Some(())),
+    }
+}
+
+impl SpaceRepo for PgStore {
+    async fn insert_space(&self, space: &Space) -> StoreResult<()> {
+        // A version refers to its space, so none can be stored before it.
+        if space.active_version_id.is_some() {
+            return Err(StoreError::NotFound);
+        }
+        let id = space.id.to_string();
+        let owner = space.owner_id.to_string();
+        with_retry!(self, "insert_space", |tx| {
+            // The owner owns its external names: of two spaces claiming one
+            // at once, the second finds the first's (and takes no number).
+            tx.guard_row(sql(LOCK_USER).bind(&owner)).await?;
+            if let Some(stored) = tx.optional(sql(SPACE).bind(&id), space_from).await? {
+                // The external number is the store's; a repeat cannot know it.
+                let mut given = space.clone();
+                if let (Some(given), Some(stored)) =
+                    (given.external.as_mut(), stored.external.as_ref())
+                {
+                    given.id = stored.id;
+                }
+                return Ok(End::Rollback(repeated_insert(Some(stored), &given)));
+            }
+            let external = match &space.external {
+                None => None,
+                Some(external) => {
+                    if !external.name.is_empty() {
+                        let taken = tx
+                            .optional(
+                                sql("SELECT id FROM spaces WHERE owner_id = $1
+                                     AND external_name = $2")
+                                .bind(&owner)
+                                .bind(&external.name),
+                                |_| Ok(()),
+                            )
+                            .await?;
+                        if taken.is_some() {
+                            return Err(StoreError::ExternalNameTaken.into());
+                        }
+                    }
+                    let number: i64 = tx
+                        .one(
+                            sql("UPDATE external_ids SET last = last + 1 WHERE \"only\" = 1
+                                 RETURNING last"),
+                            |r| get(r, "last"),
+                        )
+                        .await?;
+                    Some((external.name.clone(), number))
+                }
+            };
+            let changed = tx
+                .execute(
+                    sql(
+                        "INSERT INTO spaces (id, created_at, updated_at, revision, name, type,
+                            kind, title, owner_id, visibility, settings, active_version_id,
+                            secrets_revision, node_id, external_name, external_id, backend)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, $12, $13,
+                            $14, $15, $16)
+                         ON CONFLICT (id) DO NOTHING",
+                    )
+                    .bind(&id)
+                    .bind(space.created_at)
+                    .bind(space.updated_at)
+                    .bind(space.revision)
+                    .bind(space.name.as_str())
+                    .bind(&space.content_type)
+                    .bind(kind_text(space))
+                    .bind(&space.title)
+                    .bind(&owner)
+                    .bind(visibility_text(space.visibility))
+                    .bind(settings_json(space))
+                    .bind(space.secrets_revision)
+                    .bind(&space.node_id)
+                    .bind(external.as_ref().map(|(name, _)| name.clone()))
+                    .bind(external.as_ref().map(|(_, number)| *number))
+                    .bind(&space.backend),
+                )
+                .await?;
+            if changed == 0 {
+                // Stored by another writer since it was read above.
+                let stored = tx.optional(sql(SPACE).bind(&id), space_from).await?;
+                return Ok(End::Rollback(repeated_insert(stored, space)));
+            }
+            // The address made from the name. Its value is unique over all
+            // addresses, so a name that is an alias of another space fails
+            // here, and the space is not inserted either.
+            tx.execute(
+                sql(
+                    "INSERT INTO addresses (id, created_at, updated_at, revision, space_id, kind,
+                        value, is_primary)
+                     VALUES ($1, $2, $2, 1, $3, 'generated', $4, true)",
+                )
+                .bind(AddressId::new().to_string())
+                .bind(space.created_at)
+                .bind(&id)
+                .bind(space.name.as_str()),
+            )
+            .await?;
+            super::schedules::sync_schedule(tx, space).await?;
+            Ok(End::Commit(Ok(())))
+        })?
+    }
+
+    async fn space(&self, id: SpaceId) -> StoreResult<Option<Space>> {
+        self.fetch_opt(sql(SPACE).bind(id.to_string()), space_from)
+            .await
+    }
+
+    async fn space_by_name(&self, name: &str) -> StoreResult<Option<Space>> {
+        self.fetch_opt(
+            sql("SELECT * FROM spaces WHERE name = $1").bind(name),
+            space_from,
+        )
+        .await
+    }
+
+    async fn list_spaces(&self) -> StoreResult<Vec<Space>> {
+        self.fetch_list(sql("SELECT * FROM spaces ORDER BY name"), space_from)
+            .await
+    }
+
+    async fn update_space(&self, space: &Space) -> StoreResult<Space> {
+        let id = space.id.to_string();
+        with_retry!(self, "update_space", |tx| {
+            // Every write of the active version is under the space's guard,
+            // so that the version checked here is not deleted meanwhile.
+            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            // The space as it was, for the variants that leave its settings.
+            let before = tx.optional(sql(SPACE).bind(&id), space_from).await?;
+            if let Some(before) = &before
+                && before.revision == space.revision
+            {
+                check_active_version(tx, space, before.active_version_id).await?;
+            }
+            let changed = tx
+                .execute(
+                    sql(UPDATE_SPACE)
+                        .bind(space.updated_at)
+                        .bind(space.name.as_str())
+                        .bind(&space.content_type)
+                        .bind(kind_text(space))
+                        .bind(&space.title)
+                        .bind(space.owner_id.to_string())
+                        .bind(visibility_text(space.visibility))
+                        .bind(settings_json(space))
+                        .bind(space.active_version_id.map(|v| v.to_string()))
+                        .bind(space.secrets_revision)
+                        .bind(&space.node_id)
+                        .bind(&id)
+                        .bind(space.revision),
+                )
+                .await?;
+            if changed == 0 {
+                return Err(match before {
+                    Some(_) => StoreError::Conflict,
+                    None => StoreError::NotFound,
+                }
+                .into());
+            }
+            super::schedules::sync_schedule(tx, space).await?;
+            // A variant that leaves by this write is kept for seven days, as
+            // one that leaves by an activation (C9, C30).
+            if let Some(before) = &before {
+                super::variants::record_gone(tx, before, space).await?;
+            }
+            super::runs::drop_changed_variants(tx, space, space.updated_at).await?;
+            let backend = stored_backend(tx, space.id).await?;
+            Ok(End::Commit(Space {
+                revision: space.revision + 1,
+                backend,
+                ..space.clone()
+            }))
+        })
+    }
+
+    async fn delete_space(&self, id: SpaceId, revision: i64) -> StoreResult<()> {
+        let id = id.to_string();
+        with_retry!(self, "delete_space", |tx| {
+            // The space locked to be deleted: no row that refers to it can
+            // be inserted meanwhile.
+            tx.guard_row(sql(LOCK_SPACE_TO_DELETE).bind(&id)).await?;
+            if revision_to_delete(tx, &id, revision).await?.is_none() {
+                return Ok(End::Rollback(()));
+            }
+            keep_rebuild_rows(tx, &id).await?;
+            // If anything else still refers to the space, the delete of the
+            // space fails and its addresses stay with it.
+            for text in [
+                "DELETE FROM addresses WHERE space_id = $1",
+                "DELETE FROM sources WHERE space_id = $1",
+                "DELETE FROM grants WHERE space_id = $1",
+                "DELETE FROM space_integrations WHERE space_id = $1",
+                "DELETE FROM space_hub WHERE space_id = $1",
+                "DELETE FROM stray_units WHERE space_id = $1",
+                "DELETE FROM schedules WHERE space_id = $1",
+                "DELETE FROM space_mail WHERE space_id = $1",
+                "DELETE FROM mail_outbox WHERE space_id = $1",
+                "DELETE FROM mail_counts WHERE space_id = $1",
+                "DELETE FROM foreign_bundles WHERE space_id = $1",
+                "DELETE FROM variant_outputs WHERE space_id = $1",
+                "DELETE FROM variants_gone WHERE space_id = $1",
+                "DELETE FROM spaces WHERE id = $1",
+            ] {
+                tx.execute(sql(text).bind(&id)).await?;
+            }
+            Ok(End::Commit(()))
+        })
+    }
+
+    async fn delete_space_cascade(&self, id: SpaceId, revision: i64) -> StoreResult<()> {
+        let id = id.to_string();
+        with_retry!(self, "delete_space_cascade", |tx| {
+            tx.guard_row(sql(LOCK_SPACE_TO_DELETE).bind(&id)).await?;
+            if revision_to_delete(tx, &id, revision).await?.is_none() {
+                return Ok(End::Rollback(()));
+            }
+            keep_rebuild_rows(tx, &id).await?;
+            // In the order that leaves no row referring to a deleted one.
+            for text in [
+                "DELETE FROM auth_codes WHERE space_id = $1",
+                "DELETE FROM content_sessions WHERE space_id = $1",
+                "DELETE FROM addresses WHERE space_id = $1",
+                "DELETE FROM access_rules WHERE space_id = $1",
+                "DELETE FROM secrets WHERE space_id = $1",
+                "DELETE FROM sources WHERE space_id = $1",
+                "DELETE FROM grants WHERE space_id = $1",
+                "DELETE FROM space_integrations WHERE space_id = $1",
+                "DELETE FROM space_hub WHERE space_id = $1",
+                "DELETE FROM stray_units WHERE space_id = $1",
+                "DELETE FROM schedules WHERE space_id = $1",
+                "DELETE FROM space_mail WHERE space_id = $1",
+                "DELETE FROM mail_outbox WHERE space_id = $1",
+                "DELETE FROM mail_counts WHERE space_id = $1",
+                "DELETE FROM foreign_bundles WHERE space_id = $1",
+                "DELETE FROM changes WHERE space_id = $1",
+                "DELETE FROM variant_outputs WHERE space_id = $1",
+                "DELETE FROM variants_gone WHERE space_id = $1",
+                "DELETE FROM outputs WHERE space_id = $1",
+                "DELETE FROM deployments WHERE space_id = $1",
+                "DELETE FROM runs WHERE space_id = $1",
+                "DELETE FROM versions WHERE space_id = $1",
+                "DELETE FROM bundles WHERE space_id = $1",
+                "DELETE FROM environments WHERE private_space_id = $1",
+                "DELETE FROM spaces WHERE id = $1",
+            ] {
+                tx.execute(sql(text).bind(&id)).await?;
+            }
+            Ok(End::Commit(()))
+        })
+    }
+}
+
+fn principal_columns(principal: Principal) -> (&'static str, String) {
+    match principal {
+        Principal::User(id) => ("user", id.to_string()),
+        Principal::Group(id) => ("group", id.to_string()),
+    }
+}
+
+fn access_rule_from(row: &PgRow) -> StoreResult<AccessRule> {
+    let kind: String = get(row, "principal_kind")?;
+    Ok(AccessRule {
+        created_at: get(row, "created_at")?,
+        space_id: parsed(row, "space_id")?,
+        principal: match kind.as_str() {
+            "user" => Principal::User(parsed(row, "principal_id")?),
+            "group" => Principal::Group(parsed(row, "principal_id")?),
+            _ => return Err(corrupt("principal_kind")),
+        },
+        role: word(row, "role", SpaceRole::parse)?,
+    })
+}
+
+pub(super) fn secret_from(row: &PgRow) -> StoreResult<Secret> {
+    Ok(Secret {
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+        revision: get(row, "revision")?,
+        space_id: parsed(row, "space_id")?,
+        name: get(row, "name")?,
+        key_id: get(row, "key_id")?,
+        ciphertext: get(row, "ciphertext")?,
+    })
+}
+
+const PUT_RULE: &str = "INSERT INTO access_rules (id, created_at, space_id, principal_kind,
+        principal_id, role)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (space_id, principal_kind, principal_id) DO UPDATE SET role = EXCLUDED.role";
+
+fn put_rule(rule: &AccessRule) -> super::Query<'static> {
+    let (kind, principal) = principal_columns(rule.principal);
+    sql(PUT_RULE)
+        // Any unique text serves as the row's id; a rule is found by its
+        // space and principal.
+        .bind(EventId::new().to_string())
+        .bind(rule.created_at)
+        .bind(rule.space_id.to_string())
+        .bind(kind)
+        .bind(principal)
+        .bind(rule.role.as_str())
+}
+
+impl AccessRepo for PgStore {
+    async fn list_access_rules(&self, space: SpaceId) -> StoreResult<Vec<AccessRule>> {
+        self.fetch_list(
+            sql("SELECT * FROM access_rules WHERE space_id = $1
+                 ORDER BY principal_kind DESC, principal_id")
+            .bind(space.to_string()),
+            access_rule_from,
+        )
+        .await
+    }
+
+    async fn list_access_rules_of_user(&self, user: UserId) -> StoreResult<Vec<AccessRule>> {
+        self.fetch_list(
+            sql("SELECT * FROM access_rules
+                 WHERE (principal_kind = 'user' AND principal_id = $1)
+                    OR (principal_kind = 'group' AND principal_id IN
+                        (SELECT group_id FROM group_members WHERE user_id = $1))
+                 ORDER BY space_id, principal_kind DESC, principal_id")
+            .bind(user.to_string()),
+            access_rule_from,
+        )
+        .await
+    }
+
+    async fn put_access_rule(&self, rule: &AccessRule) -> StoreResult<()> {
+        with_retry!(self, "put_access_rule", |tx| {
+            tx.execute(put_rule(rule)).await?;
+            Ok(End::Commit(()))
+        })
+    }
+
+    async fn delete_access_rule(&self, space: SpaceId, principal: Principal) -> StoreResult<()> {
+        let (kind, principal) = principal_columns(principal);
+        with_retry!(self, "delete_access_rule", |tx| {
+            tx.execute(
+                sql("DELETE FROM access_rules
+                     WHERE space_id = $1 AND principal_kind = $2 AND principal_id = $3")
+                .bind(space.to_string())
+                .bind(kind)
+                .bind(&principal),
+            )
+            .await?;
+            Ok(End::Commit(()))
+        })
+    }
+
+    async fn replace_access_rules(&self, space: SpaceId, rules: &[AccessRule]) -> StoreResult<()> {
+        if rules.iter().any(|rule| rule.space_id != space) {
+            return Err(StoreError::Conflict);
+        }
+        let id = space.to_string();
+        with_retry!(self, "replace_access_rules", |tx| {
+            // Two replacements at once end as one of them, never as a
+            // mixture.
+            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.execute(sql("DELETE FROM access_rules WHERE space_id = $1").bind(&id))
+                .await?;
+            for rule in rules {
+                tx.execute(put_rule(rule)).await?;
+            }
+            Ok(End::Commit(()))
+        })
+    }
+
+    async fn secret(&self, space: SpaceId, name: &str) -> StoreResult<Option<Secret>> {
+        self.fetch_opt(
+            sql("SELECT * FROM secrets WHERE space_id = $1 AND name = $2")
+                .bind(space.to_string())
+                .bind(name),
+            secret_from,
+        )
+        .await
+    }
+
+    async fn list_secrets(&self, space: SpaceId) -> StoreResult<Vec<Secret>> {
+        self.fetch_list(
+            sql("SELECT * FROM secrets WHERE space_id = $1 ORDER BY name").bind(space.to_string()),
+            secret_from,
+        )
+        .await
+    }
+
+    async fn change_secret(
+        &self,
+        space: SpaceId,
+        change: &SecretChange,
+        now: Millis,
+    ) -> StoreResult<i64> {
+        self.secret_changes(
+            "change_secret",
+            space,
+            std::slice::from_ref(change),
+            now,
+            true,
+        )
+        .await
+    }
+
+    async fn change_secrets(
+        &self,
+        space: SpaceId,
+        changes: &[SecretChange],
+        now: Millis,
+    ) -> StoreResult<i64> {
+        self.secret_changes("change_secrets", space, changes, now, false)
+            .await
+    }
+}
+
+impl PgStore {
+    /// Applies the changes in one transaction and raises the revisions
+    /// once. With `strict`, deleting a secret that is not set undoes all.
+    async fn secret_changes(
+        &self,
+        method: &'static str,
+        space: SpaceId,
+        changes: &[SecretChange],
+        now: Millis,
+        strict: bool,
+    ) -> StoreResult<i64> {
+        let space = space.to_string();
+        with_retry!(self, method, |tx| {
+            // The space's own revision rises too, so that a writer holding
+            // the space as it was cannot store the old `secrets_revision`
+            // again. This statement locks the space's row first.
+            let Some(secrets_revision) = tx
+                .optional(sql(RAISE_SECRETS_REVISION).bind(now).bind(&space), |r| {
+                    get::<i64, _>(r, "secrets_revision")
+                })
+                .await?
+            else {
+                return Err(StoreError::NotFound.into());
+            };
+            for change in changes {
+                match change {
+                    SecretChange::Set {
+                        name,
+                        key_id,
+                        ciphertext,
+                    } => {
+                        tx.execute(
+                            sql("INSERT INTO secrets (id, created_at, updated_at, revision,
+                                    space_id, name, key_id, ciphertext)
+                                 VALUES ($1, $2, $2, 1, $3, $4, $5, $6)
+                                 ON CONFLICT (space_id, name) DO UPDATE SET
+                                    updated_at = EXCLUDED.updated_at,
+                                    revision = secrets.revision + 1,
+                                    key_id = EXCLUDED.key_id,
+                                    ciphertext = EXCLUDED.ciphertext")
+                            // Any unique text serves as the row's id; a
+                            // secret is found by its space and name.
+                            .bind(EventId::new().to_string())
+                            .bind(now)
+                            .bind(&space)
+                            .bind(name)
+                            .bind(key_id)
+                            .bind(ciphertext),
+                        )
+                        .await?;
+                    }
+                    SecretChange::Delete { name } => {
+                        let deleted = tx
+                            .execute(
+                                sql("DELETE FROM secrets WHERE space_id = $1 AND name = $2")
+                                    .bind(&space)
+                                    .bind(name),
+                            )
+                            .await?;
+                        if deleted == 0 && strict {
+                            // The transaction is rolled back, with the
+                            // space's revisions.
+                            return Err(StoreError::NotFound.into());
+                        }
+                    }
+                }
+            }
+            Ok(End::Commit(secrets_revision))
+        })
+    }
+}
+
+/// Whether the space exists, read in a transaction after its guard.
+pub(super) async fn space_exists(tx: &mut Tx<'_>, id: &str) -> TxResult<bool> {
+    Ok(tx
+        .optional(sql(SPACE_EXISTS).bind(id.to_owned()), |_| Ok(()))
+        .await?
+        .is_some())
+}

@@ -1,5 +1,5 @@
-//! The Postgres store (stage 5, piece 5.1-B1): the conformance cases of
-//! its repositories, by name, and what is specific to Postgres: P1 to P5,
+//! The Postgres store (stage 5, pieces 5.1-B1 and 5.1-B2): every
+//! conformance case, by name, and what is specific to Postgres: P1 to P5,
 //! the start checks, the retry wrapper, the guards and the schema.
 //!
 //! The server is described by the file that `OPENSEAT_TEST_POSTGRES`
@@ -51,6 +51,9 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
+
+#[path = "postgres_calls/mod.rs"]
+mod calls;
 
 const NOW: i64 = 1_800_000_000_000;
 const DATABASE: &str = "openseat_test";
@@ -297,7 +300,7 @@ async fn fresh() -> Option<PgStore> {
 }
 
 // ---------------------------------------------------------------------
-// The conformance cases of B1's repositories, by name.
+// The conformance cases, by name: `conformance::run` whole.
 
 macro_rules! cases {
     ($($name:ident => $case:path),* $(,)?) => {
@@ -311,68 +314,83 @@ macro_rules! cases {
     };
 }
 
-/// The conformance cases of B1's repositories that reach a repository of
-/// B2, still "not in this build", and so are not in `cases!`: each name,
-/// and the first method of B2 it reaches. `left_out_cases_still_reach_a_stub` fails as soon
-/// as one of them passes, so that it is moved into `cases!` then.
-const LEFT_OUT: &[(&str, &str)] = &[
-    ("crud::groups_and_identities", "insert_space"),
-    ("crud::sessions", "insert_space"),
-    ("crud::environments", "insert_space"),
-    ("crud::deleting_a_user", "insert_space"),
-    // Its user, group, identity and subject parts pass first.
-    ("types::a_text_with_nul", "insert_space"),
-    ("types::long_texts_in_indexed_columns", "insert_space"),
-];
-
-/// Runs one case of `LEFT_OUT` on a fresh store.
-async fn left_out(name: &str, store: PgStore) {
-    let refused = conformance::Outcome::Refused;
-    match name {
-        "crud::groups_and_identities" => conformance::crud::groups_and_identities(&store).await,
-        "crud::sessions" => conformance::crud::sessions(&store).await,
-        "crud::environments" => conformance::crud::environments(&store).await,
-        "crud::deleting_a_user" => conformance::crud::deleting_a_user(&store).await,
-        "types::a_text_with_nul" => conformance::types::a_text_with_nul(&store, refused).await,
-        "types::long_texts_in_indexed_columns" => {
-            conformance::types::long_texts_in_indexed_columns(&store, refused).await
-        }
-        other => panic!("no case {other}"),
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn left_out_cases_still_reach_a_stub() {
-    for (name, _) in LEFT_OUT {
-        let Some(store) = fresh().await else { return };
-        let outcome = tokio::spawn(left_out(name, store)).await;
-        let Err(failure) = outcome else {
-            panic!("{name} passes on Postgres now: move it into `cases!`")
-        };
-        let payload = failure.into_panic();
-        let message = payload
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-            .unwrap_or_default();
-        assert!(
-            message.contains("not in this build"),
-            "{name} fails for another reason than a stub: {message}"
-        );
-    }
-}
-
+// Every case of `conformance::run`, each on a fresh schema; the two
+// cases that take an expectation follow, with Postgres's.
 cases! {
     crud_users => conformance::crud::users,
+    crud_spaces => conformance::crud::spaces,
+    crud_addresses => conformance::crud::addresses,
+    crud_content_sessions_of_addresses => conformance::crud::content_sessions_of_addresses,
     crud_leases => conformance::crud::leases,
     crud_events => conformance::crud::events,
+    crud_groups_and_identities => conformance::crud::groups_and_identities,
     crud_groups_of_a_source => conformance::crud::groups_of_a_source,
     crud_provider_records => conformance::crud::provider_records,
-    crud_device_code_starts => conformance::crud::device_code_starts,
     crud_device_codes => conformance::crud::device_codes,
+    crud_device_code_starts => conformance::crud::device_code_starts,
     crud_tokens => conformance::crud::tokens,
     crud_login_attempts => conformance::crud::login_attempts,
     crud_reserved_login_attempts => conformance::crud::reserved_login_attempts,
+    crud_sessions => conformance::crud::sessions,
+    crud_access_rules => conformance::crud::access_rules,
+    crud_secrets => conformance::crud::secrets,
+    crud_bundles_and_deployments => conformance::crud::bundles_and_deployments,
+    crud_changes => conformance::crud::changes,
+    crud_versions => conformance::crud::versions,
+    crud_typeless_spaces_and_external_names =>
+        conformance::crud::typeless_spaces_and_external_names,
+    crud_foreign_bundles => conformance::crud::foreign_bundles,
+    crud_secrets_changed_together => conformance::crud::secrets_changed_together,
+    runs_runs => conformance::runs::runs,
+    runs_a_runs_values_are_kept => conformance::runs::a_runs_values_are_kept,
+    runs_outputs_and_the_pointer => conformance::runs::outputs_and_the_pointer,
+    runs_an_old_run_never_replaces_newer_output =>
+        conformance::runs::an_old_run_never_replaces_newer_output,
+    runs_a_job_plan_is_stored_as_it_is => conformance::runs::a_job_plan_is_stored_as_it_is,
+    runs_pruning_runs => conformance::runs::pruning_runs,
+    runs_a_cancelled_runs_output_is_not_published =>
+        conformance::runs::a_cancelled_runs_output_is_not_published,
+    runs_stray_units => conformance::runs::stray_units,
+    runs_a_variant_publishes_only_with_its_present_values =>
+        conformance::runs::a_variant_publishes_only_with_its_present_values,
+    runs_an_activation_refreshes_and_keeps_a_removed_variant =>
+        conformance::runs::an_activation_refreshes_and_keeps_a_removed_variant,
+    schedules_the_row_follows_the_settings => conformance::schedules::the_row_follows_the_settings,
+    schedules_a_firing_moves_the_mark_once => conformance::schedules::a_firing_moves_the_mark_once,
+    schedules_a_look_reads_only_the_schedules_that_are_due =>
+        conformance::schedules::a_look_reads_only_the_schedules_that_are_due,
+    schedules_each_variant_has_a_schedule_of_its_own =>
+        conformance::schedules::each_variant_has_a_schedule_of_its_own,
+    mail_settings_and_the_outbox_written_with_a_run_s_end =>
+        conformance::mail::settings_and_the_outbox_written_with_a_run_s_end,
+    mail_a_follow_mail_has_no_run => conformance::mail::a_follow_mail_has_no_run,
+    mail_a_space_with_a_full_outbox_gets_no_more_rows =>
+        conformance::mail::a_space_with_a_full_outbox_gets_no_more_rows,
+    mail_hourly_counts_and_the_switch_of_a_user =>
+        conformance::mail::hourly_counts_and_the_switch_of_a_user,
+    mail_a_variant_has_mail_settings_of_its_own =>
+        conformance::mail::a_variant_has_mail_settings_of_its_own,
+    crud_environments => conformance::crud::environments,
+    integrations_integrations_and_connections =>
+        conformance::integrations::integrations_and_connections,
+    integrations_sources_and_removal => conformance::integrations::sources_and_removal,
+    integrations_following_a_source => conformance::integrations::following_a_source,
+    integrations_attachments_and_grants => conformance::integrations::attachments_and_grants,
+    integrations_what_removes_grants_and_attachments =>
+        conformance::integrations::what_removes_grants_and_attachments,
+    integrations_self_access_and_approval => conformance::integrations::self_access_and_approval,
+    crud_deleting_a_space_with_all_it_owns => conformance::crud::deleting_a_space_with_all_it_owns,
+    crud_deleting_a_user => conformance::crud::deleting_a_user,
+    backends_backends_and_their_states => conformance::backends::backends_and_their_states,
+    backends_the_backend_of_a_space_version_run_and_environment =>
+        conformance::backends::the_backend_of_a_space_version_run_and_environment,
+    backends_assigning_what_has_no_backend => conformance::backends::assigning_what_has_no_backend,
+    backends_one_running_rebuild => conformance::backends::one_running_rebuild,
+    backends_deleting_what_a_rebuild_names => conformance::backends::deleting_what_a_rebuild_names,
+    backends_a_rebuild_locks_a_space_as_a_request_does =>
+        conformance::backends::a_rebuild_locks_a_space_as_a_request_does,
+    backends_ending_a_rebuild_with_its_waiting_spaces =>
+        conformance::backends::ending_a_rebuild_with_its_waiting_spaces,
     crud_user_numbers_token_forms_and_sign_in_times =>
         conformance::crud::user_numbers_token_forms_and_sign_in_times,
     host_accounts_several_counts_in_one_step =>
@@ -385,35 +403,101 @@ cases! {
         conformance::concurrency::a_retry_after_a_conflict_succeeds,
     concurrency_a_write_repeated_after_an_unknown_outcome =>
         conformance::concurrency::a_write_repeated_after_an_unknown_outcome,
+    concurrency_two_deployments_to_one_space =>
+        conformance::concurrency::two_deployments_to_one_space,
+    concurrency_one_code_used_twice => conformance::concurrency::one_code_used_twice,
+    concurrency_one_alias_claimed_for_many_spaces =>
+        conformance::concurrency::one_alias_claimed_for_many_spaces,
+    concurrency_aliases_added_at_one_moment_stay_within_the_limit =>
+        conformance::concurrency::aliases_added_at_one_moment_stay_within_the_limit,
+    concurrency_a_name_claimed_as_a_space_and_as_an_alias =>
+        conformance::concurrency::a_name_claimed_as_a_space_and_as_an_alias,
     concurrency_one_device_code_decided_and_polled_by_many =>
         conformance::concurrency::one_device_code_decided_and_polled_by_many,
     concurrency_device_codes_started_at_one_moment_stay_within_the_limit =>
         conformance::concurrency::device_codes_started_at_one_moment_stay_within_the_limit,
+    concurrency_version_numbers_are_distinct_and_consecutive =>
+        conformance::concurrency::version_numbers_are_distinct_and_consecutive,
     concurrency_users_created_at_once_get_distinct_numbers =>
         conformance::concurrency::users_created_at_once_get_distinct_numbers,
     concurrency_no_failed_sign_in_is_lost => conformance::concurrency::no_failed_sign_in_is_lost,
     concurrency_attempts_at_one_moment_pass_only_while_free =>
         conformance::concurrency::attempts_at_one_moment_pass_only_while_free,
-    concurrency_sign_in_failures_for_one_name_and_for_the_hub =>
-        conformance::concurrency::sign_in_failures_for_one_name_and_for_the_hub,
+    concurrency_every_secret_change_raises_the_revision =>
+        conformance::concurrency::every_secret_change_raises_the_revision,
+    concurrency_two_schedulers_one_firing => conformance::concurrency::two_schedulers_one_firing,
+    concurrency_one_external_name_claimed_by_many =>
+        conformance::concurrency::one_external_name_claimed_by_many,
+    concurrency_one_held_bundle_under_many_uploads =>
+        conformance::concurrency::one_held_bundle_under_many_uploads,
     saml_waiting_requests_and_their_caps => conformance::saml::waiting_requests_and_their_caps,
-    saml_refusals_of_a_request_are_counted =>
-        conformance::saml::refusals_of_a_request_are_counted,
+    saml_refusals_of_a_request_are_counted => conformance::saml::refusals_of_a_request_are_counted,
     saml_a_finished_sign_in_is_one_transaction =>
         conformance::saml::a_finished_sign_in_is_one_transaction,
     saml_one_request_and_one_assertion_finished_by_many =>
         conformance::saml::one_request_and_one_assertion_finished_by_many,
     saml_starts_at_one_moment_stay_within_the_caps =>
         conformance::saml::starts_at_one_moment_stay_within_the_caps,
+    types_values_come_back_as_written => conformance::types::values_come_back_as_written,
+    types_every_flag_both_ways => conformance::types::every_flag_both_ways,
+    types_names_are_ordered_by_bytes => conformance::types::names_are_ordered_by_bytes,
+    mail_the_hubs_hourly_count_under_many_writers =>
+        conformance::mail::the_hubs_hourly_count_under_many_writers,
+    concurrency_sign_in_failures_for_one_name_and_for_the_hub =>
+        conformance::concurrency::sign_in_failures_for_one_name_and_for_the_hub,
+    concurrency_a_space_s_foreign_bundles_raced_at_their_limit =>
+        conformance::concurrency::a_space_s_foreign_bundles_raced_at_their_limit,
+    concurrency_version_numbers_round_after_round =>
+        conformance::concurrency::version_numbers_round_after_round,
+    races_one_deployment_at_a_time_round_after_round =>
+        conformance::races::one_deployment_at_a_time_round_after_round,
     races_a_device_grant_is_given_once_round_after_round =>
         conformance::races::a_device_grant_is_given_once_round_after_round,
     races_device_codes_from_many_networks_stay_within_every_limit =>
         conformance::races::device_codes_from_many_networks_stay_within_every_limit,
     races_saml_sign_ins_from_many_networks_stay_within_every_cap =>
         conformance::races::saml_sign_ins_from_many_networks_stay_within_every_cap,
+    races_an_activation_and_a_change_of_settings_at_once =>
+        conformance::races::an_activation_and_a_change_of_settings_at_once,
+    races_a_space_never_serves_an_output_that_is_gone =>
+        conformance::races::a_space_never_serves_an_output_that_is_gone,
+    races_an_active_version_is_never_deleted =>
+        conformance::races::an_active_version_is_never_deleted,
+    crud_a_deleted_version_is_never_made_active =>
+        conformance::crud::a_deleted_version_is_never_made_active,
+    runs_a_stale_activation_writes_nothing => conformance::runs::a_stale_activation_writes_nothing,
+    races_a_purge_and_a_variant_coming_back_at_once =>
+        conformance::races::a_purge_and_a_variant_coming_back_at_once,
+    races_following_and_an_owner_attachment_at_once =>
+        conformance::races::following_and_an_owner_attachment_at_once,
+    races_a_grant_and_a_detach_or_a_disconnect_at_once =>
+        conformance::races::a_grant_and_a_detach_or_a_disconnect_at_once,
     races_a_delete_and_an_insert_that_refers_to_it =>
         conformance::races::a_delete_and_an_insert_that_refers_to_it,
     races_replacements_of_members_at_once => conformance::races::replacements_of_members_at_once,
+    races_a_removal_and_a_content_session_at_once =>
+        conformance::races::a_removal_and_a_content_session_at_once,
+    races_a_pruning_and_a_retry_at_once => conformance::races::a_pruning_and_a_retry_at_once,
+    races_a_delete_and_a_deployment_at_once =>
+        conformance::races::a_delete_and_a_deployment_at_once,
+    races_mail_settings_written_at_once => conformance::races::mail_settings_written_at_once,
+    races_an_activation_and_a_publication_at_once =>
+        conformance::races::an_activation_and_a_publication_at_once,
+    races_one_rebuild_of_many_started_at_once =>
+        conformance::races::one_rebuild_of_many_started_at_once,
+    races_backends_recorded_at_once => conformance::races::backends_recorded_at_once,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn types_a_text_with_nul() {
+    let Some(store) = fresh().await else { return };
+    conformance::types::a_text_with_nul(&store, conformance::Outcome::Refused).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn types_long_texts_in_indexed_columns() {
+    let Some(store) = fresh().await else { return };
+    conformance::types::long_texts_in_indexed_columns(&store, conformance::Outcome::Refused).await;
 }
 
 // ---------------------------------------------------------------------
@@ -827,7 +911,7 @@ async fn every_write_method_sends_its_guard_first() {
     );
 }
 
-/// Every write method of B1's repositories.
+/// Every write method of the store.
 const WRITE_METHODS: &[&str] = &[
     "insert_user",
     "update_user",
@@ -881,6 +965,92 @@ const WRITE_METHODS: &[&str] = &[
     "set_environment_state",
     "touch_environment",
     "delete_environment",
+    "insert_space",
+    "update_space",
+    "delete_space",
+    "delete_space_cascade",
+    "put_access_rule",
+    "delete_access_rule",
+    "replace_access_rules",
+    "change_secret",
+    "change_secrets",
+    "insert_address",
+    "delete_address",
+    "set_primary_address",
+    "insert_bundle",
+    "delete_bundle",
+    "lock_space",
+    "update_deployment",
+    "insert_change",
+    "update_change",
+    "insert_version",
+    "delete_version",
+    "put_foreign_bundle",
+    "delete_foreign_bundle",
+    "put_attachment",
+    "delete_attachment",
+    "owner_changed",
+    "put_grant",
+    "delete_grant",
+    "touch_grant",
+    "set_self_access",
+    "update_title_settings_and_self_access",
+    "set_approved",
+    "insert_integration",
+    "update_integration",
+    "delete_integration",
+    "put_connection",
+    "replace_connection_tokens",
+    "set_connection_state",
+    "delete_connection",
+    "put_source",
+    "try_followed_commit",
+    "undo_followed_try",
+    "note_tried_commit",
+    "give_up_tried_commit",
+    "stop_following",
+    "record_sign_in",
+    "delete_source",
+    "set_deployment_source",
+    "reseal_secret",
+    "reseal_integration_secret",
+    "reseal_connection",
+    "put_mail_settings",
+    "end_run",
+    "enqueue_follow_mail",
+    "mark_mail_done",
+    "delete_mail",
+    "postpone_mail",
+    "add_mail_count",
+    "delete_mail_counts_before",
+    "set_mail_off",
+    "insert_run",
+    "update_run",
+    "prune_runs",
+    "set_deployment_run",
+    "insert_output",
+    "publish_output",
+    "activate_job_version",
+    "activate_job_version_with",
+    "delete_output",
+    "put_stray_unit",
+    "delete_stray_unit",
+    "forget_schedule_nexts",
+    "set_schedule_next",
+    "set_schedule_paused",
+    "fire_schedule",
+    "reset_schedule_mark",
+    "purge_gone_variants",
+    "sync_backends",
+    "set_backend_state",
+    "assign_unassigned",
+    "record_space_backend",
+    "set_space_backend",
+    "record_protections",
+    "insert_rebuild",
+    "update_rebuild_space",
+    "finish_rebuild",
+    "end_rebuild",
 ];
 
 const POLICY: AttemptPolicy = AttemptPolicy {
@@ -989,8 +1159,20 @@ async fn call(store: &PgStore, method: &str) {
             ignore(store.delete_expired_content_sessions(NOW).await.unwrap())
         }
         "insert_auth_code" => {
-            // An auth code names a space; none exists in this half.
-            let _ = store.insert_auth_code(&auth_code(&s)).await;
+            store.record(false);
+            let sp =
+                openseat_store::conformance::space(&format!("a{}", &random_hex()[..12]), &owner);
+            openseat_store::repo::SpaceRepo::insert_space(store, &sp)
+                .await
+                .unwrap();
+            store.record(true);
+            store
+                .insert_auth_code(&AuthCode {
+                    space_id: sp.id,
+                    ..auth_code(&s)
+                })
+                .await
+                .unwrap();
         }
         "use_auth_code" => ignore(store.use_auth_code(&random_hex(), NOW).await.unwrap()),
         "delete_expired_auth_codes" => ignore(store.delete_expired_auth_codes(NOW).await.unwrap()),
@@ -1084,7 +1266,11 @@ async fn call(store: &PgStore, method: &str) {
             .delete_environment(openseat_types::id::EnvironmentId::new(), 1)
             .await
             .unwrap(),
-        other => panic!("the test does not call `{other}`: add it"),
+        other => {
+            if !calls::call(store, &owner, other).await {
+                panic!("the test does not call `{other}`: add it")
+            }
+        }
     }
 }
 
@@ -1713,6 +1899,7 @@ fn content_session(of: &Session) -> ContentSession {
     }
 }
 
+/// An auth code of `of`'s, for a space the caller puts in.
 fn auth_code(of: &Session) -> AuthCode {
     AuthCode {
         id: AuthCodeId::new(),
