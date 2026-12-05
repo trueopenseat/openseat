@@ -3,10 +3,11 @@
   "sources": {
     "recorded": "recorded from Podman 4.9.3 by tests/research/record-podman-fixtures.sh",
     "documentation": "written from the documentation, not recorded",
-    "reference": "the create body of an instance, from tests/research/fixtures/podman-create.json (IMG); not an answer"
+    "reference": "a create body made by the kind, not an answer: an instance's from tests/research/fixtures/podman-create.json (IMG), a maintenance container's from the kind's own plan"
   },
   "fixtures": {
     "create-instance.json": "reference",
+    "maint-body.json": "reference",
     "create-absent-image.json": "recorded",
     "create-network.json": "recorded",
     "create.json": "recorded",

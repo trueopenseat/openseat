@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Records the answers of Podman's API that the libpod client's tests read
 # (piece 4.3-C, C72): the fifteen calls of the client, the answer to a
-# create naming an absent image, and the create and inspect of a container
-# whose network is allowed (pasta). Not a test of the Hub: nothing of the Hub
+# create naming an absent image, the create and inspect of a container
+# whose network is allowed (pasta), and the create and inspect of a
+# maintenance container with the kind's own body (C120(1): the roots'
+# masks, a category bound beneath one, `notmpcopyup`), with yes/no lines
+# on what that container sees. Not a test of the Hub: nothing of the Hub
 # is built or run. The requests are made with curl, as the Hub's user,
 # over the runtime's socket set up as in Step 0b, and are exactly the
 # requests the client makes, so that its tests can compare them.
@@ -27,7 +30,9 @@
 #       member (another name, a directory but the archive's own `./`, a
 #       link, a device) refuses the whole block and nothing is copied.
 #       Then list the recorded names in `RECORDED` of
-#       crates/openseat-exec/tests/podman_api.rs.
+#       crates/openseat-exec/tests/podman_api.rs (`create-maint` and
+#       `inspect-maint` included: the tests then compare the recorded
+#       maintenance answer in place of the assumed one).
 
 set -u
 export LC_ALL=C
@@ -35,7 +40,8 @@ export LC_ALL=C
 # The files the recorder writes, and the only ones --extract takes.
 ACCEPTED="ping.json info.json version.json image-inspect.json images.json tag.json untag.json
   create.json start.json stop.json kill.json wait.json inspect.json list.json delete.json
-  create-absent-image.json create-network.json inspect-network.json manifest.json"
+  create-absent-image.json create-network.json inspect-network.json create-maint.json
+  inspect-maint.json manifest.json"
 
 if [ "${1:-}" = "--extract" ]; then
   [ $# -eq 3 ] || { echo "usage: $0 --extract <job log> <dir>" >&2; exit 2; }
@@ -99,6 +105,11 @@ KEEP=localhost/openseat/keep
 SHIM=/usr/lib/openseat/shim
 SECCOMP=/usr/lib/openseat/seccomp.json
 TEMPLATE=$ROOT/crates/openseat-exec/tests/fixtures/podman/4.9.3/create-instance.json
+# A maintenance container's body as the kind makes it (`shim maint mkdir`
+# of a space's directory, the category `data/spaces` mounted beneath the
+# masked roots): the reference the client's tests compare `create_body`
+# with.
+MTEMPLATE=$ROOT/crates/openseat-exec/tests/fixtures/podman/4.9.3/maint-body.json
 WORK=$(mktemp -d /tmp/os-rec.XXXXXX)
 chmod 755 "$WORK"
 OUT=$WORK/fixtures
@@ -254,11 +265,12 @@ keep_service_limits() {
     "$file" > "$file.tmp" && mv "$file.tmp" "$file"
 }
 
-# The create body: the template with its placeholders filled.
+# The create body: the template ($2, the instance's by default) with its
+# placeholders filled.
 body_for() {
   jq --arg image "$1" --arg shim "$SHIM" --arg seccomp "$SECCOMP" '
     walk(if . == "@IMAGE@" then $image elif . == "@SHIM@" then $shim
-         elif . == "@SECCOMP@" then $seccomp else . end)' "$TEMPLATE"
+         elif . == "@SECCOMP@" then $seccomp else . end)' "${2:-$TEMPLATE}"
 }
 body_for "$IMAGE" > "$WORK/create.json"
 # The limits are sent as 18446744073709551615 (Go reads it as -1, the
@@ -271,6 +283,9 @@ body_for "$ABSENT" > "$WORK/create-absent.json"
 body_for "$IMAGE" | jq '.netns = {nsmode: "pasta"}
   | .network_options = {pasta: ["-t","none","-u","none","-T","none","-U","none","--no-map-gw","--dns-forward","169.254.1.1"]}
   | .dns_server = ["169.254.1.1"]' > "$WORK/create-network.json"
+body_for "$IMAGE" "$MTEMPLATE" > "$WORK/create-maint.json"
+grep -q 18446744073709551615 "$WORK/create-maint.json" \
+  || die "jq changed the number of the limits in the maintenance body"
 mkdir -p "$WORK/raw"
 [ -n "$DRY" ] || chown "$HUB" "$WORK/raw"
 chmod 0644 "$WORK"/*.json
@@ -408,17 +423,112 @@ if [ -z "$DRY" ]; then
   pm rmi -f "$annotated" >/dev/null 2>&1
 fi
 
+# A maintenance container (C120(1)): the kind's body as it is, created and
+# inspected before it starts, as `Maint::run` does; then started. Then a
+# probe with the same body but its command (the stand-in shim runs what
+# follows `--`), to see from inside what the masks are; and the same probe
+# of an image that has content where the masks lie, for `notmpcopyup`.
+# Yes, no or a count only, and the masks' option words.
+echo "================ a maintenance container ================"
+MNAME=$(jq -r .name "$MTEMPLATE")
+MROOTS="/var/lib/openseat-podman /run/openseat-ctr"
+MBIND=$(jq -r '.mounts[] | select(.type == "bind" and .source != "@SHIM@") | .destination' "$MTEMPLATE")
+if [ -z "$DRY" ]; then
+  # The category is the runtime user's (C118(2)); its parents are the
+  # set-up's, traversable.
+  install -d -m 0755 "$(dirname "$MBIND")"
+  install -d -m 0700 -o "$(ruid)" -g "$(id -g "$RT")" "$MBIND"
+  pm rm -f "$MNAME" "$MNAME-probe" >/dev/null 2>&1
+fi
+record create-maint create "$(jq -cn --arg i "$IMAGE" '{image: $i}')" \
+  POST "$PREFIX/containers/create" "$WORK/create-maint.json"
+echo "the maintenance create was accepted: $(yesno "$(jq -r .response.status "$OUT/create-maint.json")" 201)"
+echo "its warnings: $(jq -r '.response.body.Warnings // [] | length' "$OUT/create-maint.json")"
+record inspect-maint inspect "$(jq -cn --arg n "$MNAME" '{id: $n}')" GET "$PREFIX/containers/$MNAME/json"
+[ -n "$DRY" ] || keep_service_limits inspect-maint
+# How the answer reports the masks.
+I=$OUT/inspect-maint.json
+for root in $MROOTS; do
+  echo "HostConfig.Tmpfs has $root: $(yesno "$(jq -r --arg r "$root" '.response.body.HostConfig.Tmpfs // {} | has($r)' "$I")" true)"
+  echo "its options there: $(jq -r --arg r "$root" '.response.body.HostConfig.Tmpfs[$r] // "absent"' "$I")"
+  echo "Mounts has $root: $(yesno "$(jq -r --arg r "$root" '[.response.body.Mounts // [] | .[] | select(.Destination == $r)] | length > 0' "$I")" true)"
+done
+echo "HostConfig.Tmpfs has /tmp: $(yesno "$(jq -r '.response.body.HostConfig.Tmpfs // {} | has("/tmp")' "$I")" true)"
+echo "tmpcopyup in a mask's options: $(yesno "$(jq -r '[.response.body.HostConfig.Tmpfs // {} | to_entries[] | select(.key != "/tmp") | .value | split(",") | index("tmpcopyup")] | map(select(. != null)) | length > 0' "$I")" true)"
+echo "notmpcopyup in a mask's options: $(yesno "$(jq -r '[.response.body.HostConfig.Tmpfs // {} | to_entries[] | select(.key != "/tmp") | .value | split(",") | index("notmpcopyup")] | map(select(. != null)) | length > 0' "$I")" true)"
+echo "Mounts has $MBIND: $(yesno "$(jq -r --arg d "$MBIND" '[.response.body.Mounts // [] | .[] | select(.Destination == $d and .RW == true)] | length' "$I")" 1)"
+echo "Mounts holds a tmpfs: $(yesno "$(jq -r '[.response.body.Mounts // [] | .[] | select(.Type == "tmpfs")] | length > 0' "$I")" true)"
+mstart=$(ashub curl -sS -o "$WORK/raw/start-maint" -w '%{http_code}' -X POST --unix-socket "$SOCK" \
+  "http://d$PREFIX/containers/$MNAME/start") || mstart=0
+echo "the maintenance start was accepted: $(yesno "$mstart" 204)"
+[ "$mstart" = 204 ] || echo "its answer: $(jq -r '.cause // .message // empty' "$WORK/raw/start-maint" 2>/dev/null | head -c 300)"
+mcode=$(ashub curl -sS -m 60 -X POST --unix-socket "$SOCK" "http://d$PREFIX/containers/$MNAME/wait?condition=exited" 2>/dev/null)
+echo "it ended with status 0: $(yesno "$mcode" 0)"
+ashub curl -sS -o /dev/null -X DELETE --unix-socket "$SOCK" "http://d$PREFIX/containers/$MNAME?force=true"
+
+# What a probe of the body sees: $1 the image, $2 the name.
+MSEEN='
+yn() { if "$@" >/dev/null 2>&1; then echo yes; else echo no; fi; }
+opts() { awk -v m="$1" "\$2 == m { o = \$4; t = \$3 } END { print t \" \" o }" /proc/mounts; }
+for root in '"$MROOTS"'; do
+  set -- $(opts "$root")
+  echo "$root is a tmpfs: $(yn test "$1" = tmpfs)"
+  echo "$root is read-only: $(yn sh -c "echo ,$2, | grep -q ,ro,")"
+  echo "$root is noexec: $(yn sh -c "echo ,$2, | grep -q ,noexec,")"
+  echo "$root is nosuid and nodev: $(yn sh -c "echo ,$2, | grep -q ,nosuid, && echo ,$2, | grep -q ,nodev,")"
+  echo "a new name in $root is refused: $(yn sh -c "! touch $root/.probe 2>/dev/null")"
+  echo "$root shows what the image holds there: $(yn test -e $root/planted)"
+done
+echo "the category beneath the mask is there: $(yn test -d '"$MBIND"')"
+set -- $(opts '"$MBIND"')
+echo "it is a mount: $(yn test -n "$1")"
+echo "it is read-write: $(yn sh -c "echo ,$2, | grep -q ,rw,")"
+echo "it is writable: $(yn sh -c "touch '"$MBIND"'/.probe && rm '"$MBIND"'/.probe")"
+echo "the mask holds only the way to the category: $(yn test "$(ls -A /var/lib/openseat-podman)" = data)"
+echo "a new name beside the category is refused: $(yn sh -c "! mkdir /var/lib/openseat-podman/data/other 2>/dev/null")"
+echo "/tmp is writable: $(yn sh -c "touch /tmp/.probe && rm /tmp/.probe")"
+'
+probe_maint() {
+  local image=$1 probe=$2
+  body_for "$image" "$MTEMPLATE" | jq --arg n "$probe" '.name = $n | .command = ["--", "/bin/sleep", "300"]' \
+    > "$WORK/create-probe.json"
+  chmod 0644 "$WORK/create-probe.json"
+  local status
+  status=$(ashub curl -sS -o /dev/null -w '%{http_code}' -X POST --unix-socket "$SOCK" \
+    -H 'Content-Type: application/json' --data-binary "@$WORK/create-probe.json" "http://d$PREFIX/containers/create")
+  echo "the probe was made: $(yesno "$status" 201)"
+  status=$(ashub curl -sS -o /dev/null -w '%{http_code}' -X POST --unix-socket "$SOCK" "http://d$PREFIX/containers/$probe/start")
+  echo "the probe started: $(yesno "$status" 204)"
+  sleep 1
+  pm exec "$probe" /bin/sh -c "$MSEEN"
+  ashub curl -sS -o /dev/null -X DELETE --unix-socket "$SOCK" "http://d$PREFIX/containers/$probe?force=true"
+}
+if [ -z "$DRY" ]; then
+  echo "================ a maintenance container, from inside ================"
+  probe_maint "$IMAGE" "$MNAME-probe"
+  echo "================ a maintenance container of an image with content under the roots ================"
+  mkdir -p "$WORK/planted" && printf 'x\n' > "$WORK/planted/planted"
+  printf 'FROM %s\nCOPY planted /var/lib/openseat-podman/planted\nCOPY planted /run/openseat-ctr/planted\n' "$IMAGE" \
+    > "$WORK/planted/Containerfile"
+  chmod -R a+rX "$WORK/planted"
+  planted=$(pm build -q --pull=never -f "$WORK/planted/Containerfile" "$WORK/planted" 2>/dev/null | tail -n 1)
+  planted=${planted#sha256:}
+  echo "the image was made: $(yesno "${#planted}" 64)"
+  [ "${#planted}" = 64 ] && probe_maint "$planted" "$MNAME-probe"
+  pm rmi -f "$planted" >/dev/null 2>&1
+fi
+
 ########################################################################
-# The manifest: every answer recorded; the template stays the reference.
+# The manifest: every answer recorded; the templates stay the references.
 names=$(cd "$OUT" && ls -- *.json | jq -R . | jq -s 'map({(.): "recorded"}) | add')
 jq -n --arg v "$VERSION" --argjson names "$names" '{
   podman: "4.9.3",
   sources: {
     recorded: ("recorded from Podman " + $v + " by tests/research/record-podman-fixtures.sh"),
     documentation: "written from the documentation, not recorded",
-    reference: "the create body of an instance, from tests/research/fixtures/podman-create.json (IMG); not an answer"
+    reference: "a create body made by the kind, not an answer: an instance'"'"'s from tests/research/fixtures/podman-create.json (IMG), a maintenance container'"'"'s from the kind'"'"'s own plan"
   },
-  fixtures: ({"create-instance.json": "reference"} + $names)
+  fixtures: ({"create-instance.json": "reference", "maint-body.json": "reference"} + $names)
 }' > "$WORK/manifest.json"
 mv "$WORK/manifest.json" "$OUT/manifest.json"
 
