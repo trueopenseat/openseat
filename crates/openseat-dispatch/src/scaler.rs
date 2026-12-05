@@ -188,7 +188,11 @@ impl SpaceCore {
         let Some(spec) = &self.current else {
             return false;
         };
-        if self.removed || self.backoff.is_active() || self.refused.is_some() {
+        if self.removed
+            || self.backoff.is_active()
+            || self.refused.is_some()
+            || self.ctx.held_back(self.space, spec.version_id)
+        {
             return false;
         }
         self.have() < u64::from(spec.settings.max_instances)
@@ -204,6 +208,10 @@ impl SpaceCore {
             return;
         };
         if self.removed || self.start_refused(now) {
+            return;
+        }
+        // A move holds the space: nothing starts, and requests wait.
+        if self.ctx.held_back(self.space, spec.version_id) {
             return;
         }
         let s = &spec.settings;

@@ -398,9 +398,11 @@ async fn a_stopped_backend_starts_nothing_and_still_stops_lists_and_removes() {
     set.stop_run(&r, grace()).await.unwrap();
     set.finish_run(&r, false).await.unwrap();
     set.remove_run(&r).await.unwrap();
-    set.remove_space(space_b).await.unwrap();
-    set.space_data_empty(space_b).await.unwrap();
+    two.b.write_space_file(space_b, "data", "kept");
+    assert!(!set.space_data_empty(space_b).await.unwrap());
+    assert!(!set.space_data_empty_on("b", space_b).await.unwrap());
     set.hand_over_space("b", space_b).await.unwrap();
+    set.remove_space(space_b).await.unwrap();
     for (_, dirs) in set.hub_socket_dirs().await {
         dirs.unwrap();
     }
@@ -1443,4 +1445,73 @@ async fn the_log_of_an_unknown_instance_is_read_only_where_there_is_no_other_bac
             fake.calls()
         );
     }
+}
+
+#[tokio::test]
+async fn a_move_reaches_its_target_by_name_while_the_record_names_the_source() {
+    let mut two = Two::new();
+    two.required_b = vec![Protection::PeerIsolation];
+    let set = two.set();
+    let (space, _) = two.space_on("a");
+    assert!(set.moves("a").await.unwrap());
+    assert!(set.moves("b").await.unwrap());
+    assert_eq!(
+        refusal(set.moves("gone").await),
+        BackendError::Missing("gone".into())
+    );
+    two.clear();
+
+    // The target's data directory and environment, by name.
+    set.prepare_space_on("b", space).await.unwrap();
+    set.prepare_on("b", env_spec(space), LogSink::discard())
+        .await
+        .unwrap();
+    assert!(set.space_data_empty_on("b", space).await.unwrap());
+    assert!(two.a.calls().is_empty(), "{:?}", two.a.calls());
+    assert!(two.b.calls().contains(&Call::PrepareSpace { space }));
+    assert!(
+        two.b
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Prepare { .. }))
+    );
+    // The space's own operations still go to its record.
+    two.clear();
+    set.prepare_space(space).await.unwrap();
+    assert!(two.b.calls().is_empty());
+
+    // The target's own requirements, and its state.
+    set.require_on("b").unwrap();
+    set.require_on("a").unwrap();
+    two.b.set_protection(
+        Protection::PeerIsolation,
+        Established::missing("not here"),
+        Established::missing("not here"),
+    );
+    assert_eq!(
+        set.require_on("b").unwrap_err().code,
+        ErrorCode::IsolationProtectionMissing
+    );
+    assert_eq!(
+        set.prepare_on("b", env_spec(space), LogSink::discard())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::IsolationProtectionMissing
+    );
+    two.records.set_state("b", BackendState::Stopped);
+    assert_eq!(
+        refusal(set.prepare_space_on("b", space).await),
+        BackendError::Stopped("b".into())
+    );
+
+    // A kind that does not move answers so, without being asked about any
+    // real space.
+    two.a.set_moves(false);
+    two.clear();
+    assert!(!set.moves("a").await.unwrap());
+    assert!(
+        !two.a.calls().contains(&Call::SpaceDataEmpty { space }),
+        "the probe asks about no real space"
+    );
 }

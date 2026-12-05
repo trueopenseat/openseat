@@ -907,6 +907,15 @@ impl BackendRepo for PgStore {
         Err(not_in_this_build())
     }
 
+    async fn update_space_moved(
+        &self,
+        _space: &Space,
+        _from: &str,
+        _to: &str,
+    ) -> StoreResult<Space> {
+        Err(not_in_this_build())
+    }
+
     async fn spaces_on(&self, _name: &str) -> StoreResult<Vec<SpaceId>> {
         Err(not_in_this_build())
     }

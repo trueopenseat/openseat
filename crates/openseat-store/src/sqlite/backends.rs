@@ -4,7 +4,7 @@
 use super::{
     SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt, word,
 };
-use crate::model::{BackendRow, KindClash, Millis, ProtectionCheck};
+use crate::model::{BackendRow, KindClash, Millis, ProtectionCheck, Space};
 use crate::repo::{BackendRepo, StoreError, StoreResult};
 use openseat_types::api::backends::BackendState;
 use openseat_types::id::{RunId, SpaceId, UserId, VersionId};
@@ -288,6 +288,33 @@ impl BackendRepo for SqliteStore {
             });
         }
         tx.commit().await.map_err(map_error)
+    }
+
+    async fn update_space_moved(&self, space: &Space, from: &str, to: &str) -> StoreResult<Space> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let changed = execute(
+            sqlx::query("UPDATE spaces SET backend = ? WHERE id = ? AND backend = ?")
+                .bind(to.to_owned())
+                .bind(space.id.to_string())
+                .bind(from.to_owned()),
+            &mut *tx,
+        )
+        .await?;
+        if changed == 0 {
+            let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM spaces WHERE id = ?")
+                .bind(space.id.to_string())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+            return Err(match exists {
+                Some(_) => StoreError::Conflict,
+                None => StoreError::NotFound,
+            });
+        }
+        // Dropped without a commit on a refusal: the backend stays.
+        let stored = self.update_space_on(&mut tx, space).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(stored)
     }
 
     async fn spaces_on(&self, name: &str) -> StoreResult<Vec<SpaceId>> {
