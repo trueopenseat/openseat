@@ -348,6 +348,17 @@ impl SpaceListQuery {
     }
 }
 
+/// The answer of a deletion of a space when things of it could not be
+/// removed yet (stage 4, C126(5)): the space is deleted; `remains` things
+/// of it wait, `openseat admin status` names them, and the Hub tries
+/// again in its housekeeping. A deletion that removed everything answers
+/// `204` with no body.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceDeleted {
+    pub remains: u64,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateSpace {

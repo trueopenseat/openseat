@@ -22,6 +22,10 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
         18,
         include_str!("../../migrations/postgres/0018_podman.sql"),
     ),
+    (
+        19,
+        include_str!("../../migrations/postgres/0019_remains.sql"),
+    ),
 ];
 
 /// The number of the newest migration.

@@ -1397,6 +1397,70 @@ pub struct RebuildSpaceRow {
     /// Not a reference: the deployment may be deleted with its space.
     pub deployment_id: Option<DeploymentId>,
     pub reason: Option<String>,
+    /// Since when a move holds the space: set by the caller with the
+    /// move's first phase and kept while it has one (C126(10)).
+    pub held_since: Option<Millis>,
+}
+
+text_enum! {
+    /// What a row of remains names (C126): a space's data on a backend, a
+    /// private environment on its backend, or the Hub's own files of a
+    /// deleted space (its logs, held archives, outputs and bundles).
+    RemainKind { Data => "data", Environment => "environment", Files => "files" }
+}
+
+/// One thing a deletion or a move still has to remove (C126): a row of
+/// remains. It is not a row of a rebuild, and no end of a move writes it.
+/// A row is named by its space, backend, kind and key together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Remain {
+    /// Not a reference: the row outlives the space.
+    pub space_id: SpaceId,
+    /// The space's name when the row was written.
+    pub space_name: String,
+    /// `None` for the Hub's own files.
+    pub backend: Option<String>,
+    pub kind: RemainKind,
+    /// The environment's key; `None` for the others.
+    pub key: Option<String>,
+    /// When the row was written.
+    pub since: Millis,
+    /// How often its removal was tried and failed.
+    pub tries: i64,
+    pub tried_at: Option<Millis>,
+    pub last_error: Option<String>,
+}
+
+impl Remain {
+    /// A row not tried yet.
+    pub fn new(
+        space_id: SpaceId,
+        space_name: &str,
+        backend: Option<&str>,
+        kind: RemainKind,
+        key: Option<&str>,
+        since: Millis,
+    ) -> Remain {
+        Remain {
+            space_id,
+            space_name: space_name.to_owned(),
+            backend: backend.map(str::to_owned),
+            kind,
+            key: key.map(str::to_owned),
+            since,
+            tries: 0,
+            tried_at: None,
+            last_error: None,
+        }
+    }
+
+    /// Whether `other` names the same thing.
+    pub fn same(&self, other: &Remain) -> bool {
+        self.space_id == other.space_id
+            && self.backend == other.backend
+            && self.kind == other.kind
+            && self.key == other.key
+    }
 }
 
 /// The reason a running rebuild gives a space deleted before its turn

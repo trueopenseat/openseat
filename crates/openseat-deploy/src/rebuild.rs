@@ -240,6 +240,7 @@ impl<S: Store + 'static> Deployer<S> {
                     phase: None,
                     deployment_id: None,
                     reason,
+                    held_since: None,
                 },
             )
             .collect();
@@ -409,6 +410,20 @@ impl<S: Store + 'static> Deployer<S> {
     /// next space.
     pub async fn resume_rebuild(&self) -> Result<()> {
         let settled = self.settle_rebuilds(true).await;
+        // What deletions and moves still have to remove is tried again at
+        // once, by a task of its own: the start waits for none of it
+        // (C126(4)).
+        let deployer = self.clone();
+        tokio::spawn(async move {
+            match deployer.remains_pass().await {
+                Ok(pass) => {
+                    for error in pass.errors {
+                        tracing::warn!("{error}; the housekeeping tries again");
+                    }
+                }
+                Err(e) => tracing::warn!("the rows of remains could not be read: {}", e.message),
+            }
+        });
         // Driven in any case: the task tries again what failed here.
         self.drive_rebuild();
         settled
@@ -601,16 +616,6 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<()> {
         let store = &self.inner.store;
         let over = (rebuild.state != RebuildState::Running).then_some(rebuild.state);
-        // A deleted space whose data is left: the housekeeping tries again
-        // (C122), and `admin status` names it.
-        if space
-            .phase
-            .as_deref()
-            .is_some_and(|p| p.starts_with(crate::moving::LEFT))
-        {
-            self.note_left_row(space);
-            return Ok(());
-        }
         // A move a stopped Hub left, or one whose data could not be given
         // back: it finishes or is undone by its phase (C57).
         if space.state == RebuildSpaceState::Deploying
@@ -1086,6 +1091,7 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         row.phase = None;
+        row.held_since = None;
         self.store_rebuild_space(row).await?;
         self.forget_move(row.space_id);
         Ok(())

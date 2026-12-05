@@ -398,50 +398,11 @@ impl SpaceRepo for SqliteStore {
     }
 
     async fn delete_space_cascade(&self, id: SpaceId, revision: i64) -> StoreResult<()> {
-        let id = id.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        let stored: Option<i64> = sqlx::query_scalar("SELECT revision FROM spaces WHERE id = ?")
-            .bind(&id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_error)?;
-        match stored {
-            None => return Ok(()),
-            Some(stored) if stored != revision => return Err(StoreError::Conflict),
-            Some(_) => {}
+        if delete_cascade_in(&mut tx, &id.to_string(), revision).await? {
+            tx.commit().await.map_err(map_error)?;
         }
-        keep_rebuild_rows(&mut tx, &id).await?;
-        // In the order that leaves no row referring to a deleted one.
-        for sql in [
-            "DELETE FROM auth_codes WHERE space_id = ?",
-            "DELETE FROM content_sessions WHERE space_id = ?",
-            "DELETE FROM addresses WHERE space_id = ?",
-            "DELETE FROM access_rules WHERE space_id = ?",
-            "DELETE FROM secrets WHERE space_id = ?",
-            "DELETE FROM sources WHERE space_id = ?",
-            "DELETE FROM grants WHERE space_id = ?",
-            "DELETE FROM space_integrations WHERE space_id = ?",
-            "DELETE FROM space_hub WHERE space_id = ?",
-            "DELETE FROM stray_units WHERE space_id = ?",
-            "DELETE FROM schedules WHERE space_id = ?",
-            "DELETE FROM space_mail WHERE space_id = ?",
-            "DELETE FROM mail_outbox WHERE space_id = ?",
-            "DELETE FROM mail_counts WHERE space_id = ?",
-            "DELETE FROM foreign_bundles WHERE space_id = ?",
-            "DELETE FROM changes WHERE space_id = ?",
-            "DELETE FROM variant_outputs WHERE space_id = ?",
-            "DELETE FROM variants_gone WHERE space_id = ?",
-            "DELETE FROM outputs WHERE space_id = ?",
-            "DELETE FROM deployments WHERE space_id = ?",
-            "DELETE FROM runs WHERE space_id = ?",
-            "DELETE FROM versions WHERE space_id = ?",
-            "DELETE FROM bundles WHERE space_id = ?",
-            "DELETE FROM environments WHERE private_space_id = ?",
-            "DELETE FROM spaces WHERE id = ?",
-        ] {
-            execute(sqlx::query(sql).bind(&id), &mut *tx).await?;
-        }
-        tx.commit().await.map_err(map_error)
+        Ok(())
     }
 
     async fn container_uid(&self, space: SpaceId) -> StoreResult<Option<u32>> {
@@ -789,4 +750,55 @@ async fn keep_rebuild_rows(
     )
     .await?;
     Ok(())
+}
+
+/// [`SpaceRepo::delete_space_cascade`] in the caller's transaction:
+/// `false`, and nothing deleted, when the space does not exist.
+pub(crate) async fn delete_cascade_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    id: &str,
+    revision: i64,
+) -> StoreResult<bool> {
+    let stored: Option<i64> = sqlx::query_scalar("SELECT revision FROM spaces WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_error)?;
+    match stored {
+        None => return Ok(false),
+        Some(stored) if stored != revision => return Err(StoreError::Conflict),
+        Some(_) => {}
+    }
+    keep_rebuild_rows(tx, id).await?;
+    // In the order that leaves no row referring to a deleted one.
+    for sql in [
+        "DELETE FROM auth_codes WHERE space_id = ?",
+        "DELETE FROM content_sessions WHERE space_id = ?",
+        "DELETE FROM addresses WHERE space_id = ?",
+        "DELETE FROM access_rules WHERE space_id = ?",
+        "DELETE FROM secrets WHERE space_id = ?",
+        "DELETE FROM sources WHERE space_id = ?",
+        "DELETE FROM grants WHERE space_id = ?",
+        "DELETE FROM space_integrations WHERE space_id = ?",
+        "DELETE FROM space_hub WHERE space_id = ?",
+        "DELETE FROM stray_units WHERE space_id = ?",
+        "DELETE FROM schedules WHERE space_id = ?",
+        "DELETE FROM space_mail WHERE space_id = ?",
+        "DELETE FROM mail_outbox WHERE space_id = ?",
+        "DELETE FROM mail_counts WHERE space_id = ?",
+        "DELETE FROM foreign_bundles WHERE space_id = ?",
+        "DELETE FROM changes WHERE space_id = ?",
+        "DELETE FROM variant_outputs WHERE space_id = ?",
+        "DELETE FROM variants_gone WHERE space_id = ?",
+        "DELETE FROM outputs WHERE space_id = ?",
+        "DELETE FROM deployments WHERE space_id = ?",
+        "DELETE FROM runs WHERE space_id = ?",
+        "DELETE FROM versions WHERE space_id = ?",
+        "DELETE FROM bundles WHERE space_id = ?",
+        "DELETE FROM environments WHERE private_space_id = ?",
+        "DELETE FROM spaces WHERE id = ?",
+    ] {
+        execute(sqlx::query(sql).bind(id), &mut **tx).await?;
+    }
+    Ok(true)
 }

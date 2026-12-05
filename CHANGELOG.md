@@ -5219,6 +5219,62 @@ These changes follow C122 and C124(8).
   is empty and its preparation refuse while a space is half taken, as
   the helper does.
 
+### Stage 4, piece 4.1-E: changed after its fourth review
+
+These changes follow C126.
+
+- A new table, `remains` (migration `0019_remains.sql`, SQLite and
+  Postgres), holds one row for each thing a deletion or a move still has
+  to remove: a space's data on a backend, a private environment, or the
+  Hub's own files of a deleted space (held archives, outputs, bundles).
+  The store has a new trait, `RemainsRepo`: `delete_space_leaving`,
+  `insert_remain`, `list_remains`, `remains_of`, `note_remain_try`,
+  `delete_remain` and `update_rebuild_space_towards`. The column
+  `rebuild_spaces.held_since` keeps since when a move holds its space;
+  `openseat admin status` says that time, not the time of the last start.
+- A deletion makes all its refusals first: it reads the space, its move,
+  its environments, its logs and its earlier rows, and only then cancels
+  its deployments. Then one step of the store deletes the space's
+  records, writes the event `space.deleted` and writes the rows. Only
+  after that is each thing removed, each on its own, and its row deleted
+  once it is gone; one failure keeps none of the others. A refused or
+  cut-off deletion changes nothing on the backends. The deletion answers
+  that the space was deleted also when things wait, with how many and what
+  (`openseat_deploy::Deleted`); the API answers `200` with `SpaceDeleted`
+  (`remains`, `message`) then, `204` otherwise, and `openseat delete`
+  prints it. A second deletion answers `404`. The phase `left:` of a
+  move's row, `openseat_deploy::moving::LEFT` and
+  `RetentionReport::deleted_data` are gone; the report counts `remains`.
+- A move that cannot remove the space's data on the backend it leaves
+  writes a row: on its old backend when it ends, on its new backend when
+  it is undone. That data is removed only while nothing names the backend
+  for the space; a move towards the backend ends the row in the write of
+  its phase.
+- The housekeeping and the start work on the rows: at most 20 a pass, the
+  one tried longest ago first, the failures in the report. A row whose
+  backend is no longer configured is dropped, with the event
+  `space.remains_dropped`. `openseat admin status` names each row with
+  its time, tries and error.
+- On the way forward of a move, `busy` is asked again for five minutes,
+  each answer noted in the rebuild's row of the space; then the move is
+  undone. In the earlier round it was asked again without end.
+- Ending a deleted space's runs waits for each run's end, without a time
+  limit, as the cancel of its deployments does.
+- `Deployer::release_space_id` is where the id a space's data had on a
+  backend is let go once the data is removed there (C126(7)); it does
+  nothing yet.
+- The fake backend answers `failed` for a first hand-over refused after
+  its walk, as the helper does, and answers `busy` for the preparation of
+  the destination (`busy_times("prepare_space")`).
+- Tests: the conformance tests `a_deletion_leaves_its_rows_in_one_step`
+  and `a_move_towards_a_backend_ends_its_remains_there`; in
+  `tests/moving.rs`, a deletion while a move builds (gate taken, source
+  silent), a deletion cut off after its store step, a store error at each
+  read before it, busy asked again and staying busy, the move's remains
+  on both sides, and busy for five minutes; in `tests/retention.rs`, one
+  environment that cannot be removed; `delete_says_what_could_not_be_removed_yet`
+  for the command line.
+
 ### Stage 4, piece 4.3-J: changed after its fourth review
 
 - A process the helper listed and that ended before it read its control

@@ -5,13 +5,14 @@
 use openseat_store::conformance::{self as fx, backends, integrations, mail, runs};
 use openseat_store::model::{
     AccessRule, Approved, BackendsAtStart, ChangeKind, DeploymentSource, EndWrites, Firing,
-    ForeignBundle, MailCount, Principal, ProtectionCheck, RebuildSpaceRow, SecretChange, Source,
-    Space, SpaceRole, StrayUnit, User,
+    ForeignBundle, MailCount, Principal, ProtectionCheck, RebuildSpaceRow, Remain, RemainKind,
+    SecretChange, Source, Space, SpaceRole, StrayUnit, User,
 };
 use openseat_store::postgres::PgStore;
 use openseat_store::repo::{
     AccessRepo, AddressRepo, BackendRepo, DeploymentRepo, ForeignBundleRepo, ImageRepo,
-    IntegrationRepo, MailRepo, RebuildRepo, RunRepo, ScheduleRepo, SpaceRepo, VariantRepo,
+    IntegrationRepo, MailRepo, RebuildRepo, RemainsRepo, RunRepo, ScheduleRepo, SpaceRepo,
+    VariantRepo,
 };
 use openseat_types::ErrorCode;
 use openseat_types::api::backends::BackendState;
@@ -567,6 +568,48 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
             .record_image(&fx::images::image(&hex(), "default"))
             .await
             .unwrap(),
+        "delete_space_leaving" => {
+            store.record(false);
+            let other = a_space(store, owner).await;
+            store.record(true);
+            let left = Remain::new(other.id, "x", Some("b"), RemainKind::Data, None, NOW);
+            let event = openseat_types::event::Event::new("space.deleted", NOW).space(other.id);
+            assert!(
+                store
+                    .delete_space_leaving(other.id, other.revision, &[left], &event)
+                    .await
+                    .unwrap()
+            );
+        }
+        "insert_remain" => ignore(
+            store
+                .insert_remain(&Remain::new(
+                    sp.id,
+                    "x",
+                    Some("b"),
+                    RemainKind::Data,
+                    None,
+                    NOW,
+                ))
+                .await
+                .unwrap(),
+        ),
+        "note_remain_try" => {
+            // No such row: refused, after the statement.
+            let left = Remain::new(sp.id, "x", Some("c"), RemainKind::Data, None, NOW);
+            let _ = store.note_remain_try(&left, NOW, "busy").await;
+        }
+        "delete_remain" => ignore(
+            store
+                .delete_remain(&Remain::new(sp.id, "x", None, RemainKind::Files, None, NOW))
+                .await
+                .unwrap(),
+        ),
+        "update_rebuild_space_towards" => {
+            let row: RebuildSpaceRow = backends::rebuild_space(&backends::rebuild(owner), &sp, 0);
+            // No such rebuild: refused, after the statements.
+            let _ = store.update_rebuild_space_towards(&row, NOW, "b").await;
+        }
         _ => return false,
     }
     true

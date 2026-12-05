@@ -39,6 +39,7 @@ pub mod outbox;
 pub mod output;
 pub mod rebuild;
 pub mod records;
+pub mod remains;
 pub mod retention;
 pub mod runner;
 pub mod scheduler;
@@ -58,6 +59,8 @@ pub use follower::{FollowParts, FollowReport, HEAD_DEADLINE, MAX_FETCHES, MAX_TR
 pub use outbox::{Compose, ComposeFollow, FOLLOW_FAILURES_PER_HOUR, MailParts, OutboxReport};
 pub use output::OutputIndex;
 pub use records::StoreRecords;
+pub use remains::RemainsPass;
+pub use retention::Deleted;
 pub use retention::RetentionReport;
 pub use runner::{JobStatus, ResumeReport, RunRequest, SweepReport, Values};
 pub use scheduler::TickReport;
