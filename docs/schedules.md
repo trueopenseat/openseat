@@ -211,12 +211,15 @@ openseat schedule -s sales-report --variant apac --resume
     `openseat schedule --variant` neither sets nor clears one.
 *   `GET`, `pause` and `resume` take `?variant=<name>`; without it they
     are the default's.
-*   The space's schedules share one budget: the firings per day of the
-    default and of every variant together may not exceed
-    `limits.schedule_firings_per_day`. A deployment, or a `PUT` of the
-    default's schedule, over it is refused with `schedule.too_frequent`,
-    though each schedule alone would pass. Schedules that stay as they
-    were are not checked again after the operator lowers the limit.
+*   The space's schedules share one budget. When any schedule of the
+    space changes, by a deployment, a rollback or a `PUT` of the
+    default's, the firings per day of all of them, the default's and the
+    variants' together, must be within `limits.schedule_firings_per_day`;
+    otherwise the change is refused with `schedule.too_frequent`, though
+    each schedule alone would pass. While nothing changes, nothing is
+    checked: a space left over a limit the operator lowered keeps firing,
+    and its next change of a schedule must bring the total under the
+    limit in one step.
 *   A deployment that removes a variant deletes its schedule. One that
     brings it back starts it afresh, not paused.
 *   Each firing renders that variant. `concurrency` applies to the

@@ -281,7 +281,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// the revision of that variant's own settings (0 when it has none).
     /// Two empty lists remove them, and the variant falls back on the
     /// default's `on_failure` again. `space.mail_changed` names the
-    /// variant.
+    /// variant. The caller has checked that `actor` owns the space.
     ///
     /// Errors: those of [`Self::set_mail_settings`], and
     /// `variants.unknown` for a variant the space's settings do not have.
@@ -364,6 +364,7 @@ impl<S: Store + 'static> Deployer<S> {
             on_failure: stored.on_failure,
             set_by,
             revision: stored.revision,
+            ..MailSettings::default()
         })
     }
 

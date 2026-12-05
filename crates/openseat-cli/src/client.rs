@@ -492,7 +492,19 @@ impl Client {
             .into_iter()
             .chain([("Accept", "application/json".to_owned())])
             .collect();
-        let mut response = self.open(wait, method, path, payload, &headers, auth)?;
+        self.send_headers(wait, method, path, payload, &headers, auth)
+    }
+
+    fn send_headers(
+        &self,
+        wait: Wait,
+        method: Method,
+        path: &str,
+        payload: Payload<'_>,
+        headers: &[(&str, String)],
+        auth: Auth<'_>,
+    ) -> Result<Reply> {
+        let mut response = self.open(wait, method, path, payload, headers, auth)?;
         let status = response.status().as_u16();
         let body = response
             .body_mut()
@@ -518,6 +530,27 @@ impl Client {
     ) -> Result<T> {
         self.send(method, path, Payload::json(body)?, if_match, Auth::Token)?
             .parse()
+    }
+
+    /// As [`Client::call`], with an `If-Match` value that is more than a
+    /// revision: that of a variant's mail settings, such as `apac:1`.
+    pub fn call_tagged<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+        tag: String,
+    ) -> Result<T> {
+        let headers = [(IF_MATCH, tag), ("Accept", "application/json".to_owned())];
+        self.send_headers(
+            Wait::Short,
+            method,
+            path,
+            Payload::json(body)?,
+            &headers,
+            Auth::Token,
+        )?
+        .parse()
     }
 
     /// As [`Client::call`], waiting as long as a deployment from a Git

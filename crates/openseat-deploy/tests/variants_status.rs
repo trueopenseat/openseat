@@ -10,6 +10,7 @@ use openseat_deploy::RunRequest;
 use openseat_deploy::deployment::DeployFrom;
 use openseat_exec::fake::RunBehaviour;
 use openseat_store::model::{DeploymentState, Run, Space};
+use openseat_store::repo::RunRepo;
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::foreign::{Conversion, ForeignConverter, Lock, ReadFile, Refusal};
 use openseat_types::id::{RunId, SpaceId};
@@ -54,6 +55,20 @@ async fn ended(hub: &Hub, id: RunId) -> Run {
     panic!("run {id} did not end");
 }
 
+/// Waits until the runs an activation queued, the variants' refreshes
+/// among them, have ended (piece 3d.2-A2).
+async fn settle(hub: &Hub, space: SpaceId) {
+    for _ in 0..4000 {
+        let going = hub.store.list_unfinished_runs().await.unwrap();
+        if !going.iter().any(|run| run.space_id == space) {
+            return;
+        }
+        hub.clock.advance(Duration::from_millis(500));
+        hub.breathe().await;
+    }
+    panic!("the runs of the activation did not end");
+}
+
 async fn run_apac(hub: &Hub, space: SpaceId, behaviour: RunBehaviour) -> Run {
     hub.fake.push_run_behaviour(behaviour);
     let run = hub
@@ -83,6 +98,7 @@ async fn a_documents_status_is_that_of_its_default_rendering() {
         &[("openseat.toml", PROJECT), ("report.qmd", "# Report\n")],
     )
     .await;
+    settle(&hub, space.id).await;
     let space = hub.reload(space.id).await;
     let before = hub.deployer.job_status(&space).await.unwrap().unwrap();
     let deployed = before.last_run.clone().unwrap();
@@ -154,6 +170,7 @@ async fn a_document_published_from_connect_keeps_its_variant_across_a_republish(
         &[("openseat.toml", PROJECT), ("report.qmd", "# Report\n")],
     )
     .await;
+    settle(&hub, space.id).await;
     let rendered = run_apac(
         &hub,
         space.id,
@@ -195,6 +212,7 @@ async fn a_document_published_from_connect_keeps_its_variant_across_a_republish(
         "{:?}",
         hub.deployer.deployment_error(&ended_deployment)
     );
+    settle(&hub, space.id).await;
     let after = hub.reload(space.id).await;
     assert_eq!(after.settings.variants, before);
     assert_eq!(hub.active_version(space.id).await.params.len(), 1);

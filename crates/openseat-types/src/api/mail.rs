@@ -49,7 +49,30 @@ impl MailQuery {
     }
 }
 
-/// A space's mail settings.
+/// The `If-Match` value of a variant's own mail settings (stage 3d): the
+/// variant's name and the revision read, `apac:1`. Each variant's
+/// revisions count on their own, so a bare revision could be taken for
+/// another variant's. The space's own settings keep the bare revision.
+pub fn variant_if_match(variant: &str, revision: i64) -> String {
+    format!("{variant}:{revision}")
+}
+
+/// Reads a value of [`variant_if_match`], quoted or not: the variant's
+/// name and the revision. `None` for anything else.
+pub fn parse_variant_if_match(value: &str) -> Option<(&str, i64)> {
+    let value = value.trim();
+    let value = value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(value);
+    let (variant, revision) = value.rsplit_once(':')?;
+    if variant.is_empty() || revision.is_empty() || !revision.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((variant, revision.parse().ok()?))
+}
+
+/// A space's mail settings, or a variant's own (stage 3d).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailSettings {
     /// Whom a run that succeeded is mailed to: `owner`, `collaborators`,
@@ -61,8 +84,18 @@ pub struct MailSettings {
     /// when that account was deleted.
     pub set_by: Option<String>,
     /// Raised by each change; `0` when none are set. A change sends it in
-    /// `If-Match`.
+    /// `If-Match`; for a variant's, as [`variant_if_match`] writes it.
     pub revision: i64,
+    /// The variant these are of; absent for the space's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    /// For a variant: whether it has settings of its own. Without them
+    /// its failures are mailed to the space's `on_failure` list and its
+    /// successes to nobody; with them, only its own lists count, so an
+    /// empty `on_failure` mails its failures to nobody. Absent for the
+    /// space's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<bool>,
 }
 
 /// The body of `PUT .../mail`. A list that is absent is empty.
@@ -118,9 +151,23 @@ mod tests {
                 on_failure: vec!["owner".into()],
                 set_by: Some("bob".into()),
                 revision: 3,
+                variant: None,
+                own: None,
             },
             json!({"on_success": ["viewers", "finance@example.com"],
                    "on_failure": ["owner"], "set_by": "bob", "revision": 3}),
+        );
+        round_trip(
+            &MailSettings {
+                on_success: Vec::new(),
+                on_failure: Vec::new(),
+                set_by: None,
+                revision: 0,
+                variant: Some("apac".into()),
+                own: Some(false),
+            },
+            json!({"on_success": [], "on_failure": [], "set_by": null, "revision": 0,
+                   "variant": "apac", "own": false}),
         );
         let set: SetMailSettings =
             serde_json::from_value(json!({"on_failure": ["owner"]})).unwrap();
@@ -136,6 +183,18 @@ mod tests {
             },
             json!({"accepted": false, "error": "connection refused"}),
         );
+        assert_eq!(variant_if_match("apac", 1), "apac:1");
+        for (value, read) in [
+            ("apac:1", Some(("apac", 1))),
+            ("\"emea:12\"", Some(("emea", 12))),
+            ("1", None),
+            (":1", None),
+            ("apac:", None),
+            ("apac:x", None),
+            ("apac:-1", None),
+        ] {
+            assert_eq!(parse_variant_if_match(value), read, "{value}");
+        }
         assert_eq!(
             mail_path(&"sales-report".parse().unwrap()),
             "/api/v1/spaces/sales-report/mail"

@@ -46,6 +46,8 @@ def plan(ctx):
 const RENDER: &str = r#"#!/bin/bash
 set -eu
 out="$1"
+# A value with which the rendering fails, for a variant with no output.
+if [ "$OPENSEAT_PARAM_region" = "FAIL" ]; then exit 3; fi
 mkdir -p "$out/site_libs"
 printf '<html><head><script src="site_libs/app.js"></script></head><body><p>region=%s variant=%s</p></body></html>\n' \
     "$OPENSEAT_PARAM_region" "${OPENSEAT_VARIANT:-}" > "$out/index.html"
@@ -103,9 +105,14 @@ impl Site {
         let holder = types_dir::new();
         std::fs::write(holder.path().join("page.star"), PAGE_STAR).unwrap();
         let mut config = std::fs::read_to_string(hub.config_path()).unwrap();
+        // A mail server that is never reached: no run here is mailed,
+        // and mail settings can be set only on a Hub that has one.
         config.push_str(&format!(
-            "\n[content_types]\ndir = \"{}\"\n",
-            holder.path().display()
+            "\n[content_types]\ndir = \"{}\"\n\n[email]\nhost = \"127.0.0.1\"\nport = {}\n\
+             encryption = \"none\"\nfrom = \"Hub <hub@example.com>\"\n\
+             allowed_domains = [\"example.com\"]\n",
+            holder.path().display(),
+            common::free_port()
         ));
         std::fs::write(hub.config_path(), config).unwrap();
         let otp = hub.operator(&["init-admin"]).ok().stdout.trim().to_owned();
@@ -113,6 +120,7 @@ impl Site {
         hub.login("admin", "admin", &otp, Some(ADMIN_PASSWORD), true)
             .ok();
         add_user(&hub, "bob", "viewer", BOB_PASSWORD);
+        add_user(&hub, "carol", "publisher", BOB_PASSWORD);
         Site {
             hub,
             _types: holder,
@@ -145,9 +153,21 @@ impl Site {
         dir
     }
 
+    /// Deploys, and waits until the runs the activation queued (the
+    /// default's and each variant's refresh) have ended.
     fn deploy(&self, dir: &Path) -> Ran {
         let ran = self.admin(Some(dir), &["deploy"]);
         assert_eq!(ran.code, 0, "the deployment failed:\n{}", ran.all());
+        self.hub
+            .wait_for("the runs of the activation to end", LONG, || {
+                let reply = self.api("GET", &format!("/api/v1/spaces/{SPACE}/runs"), None);
+                assert_eq!(reply.status, 200, "{}", reply.text());
+                let items = reply.json()["items"].as_array().unwrap().clone();
+                items
+                    .iter()
+                    .all(|run| !matches!(run["state"].as_str(), Some("queued" | "running")))
+                    .then_some(())
+            });
         ran
     }
 
@@ -220,11 +240,20 @@ fn a_variant_is_served_after_the_access_check(site: &Site) {
             .ends_with(&format!("{}/.openseat/variants/apac/", site.base())),
         "{listed:?}"
     );
-    if listed[0]["output"].is_null() {
-        let empty = site.get("/.openseat/variants/apac/");
-        assert_eq!(empty.status, 404, "{}", empty.text());
-        assert!(empty.text().contains("no output yet"), "{}", empty.text());
-    }
+    // The activation's refresh rendered the variant: a run of it with
+    // the trigger `refresh`, and its page.
+    assert!(!listed[0]["output"].is_null(), "{listed:?}");
+    let reply = site.api("GET", &format!("/api/v1/spaces/{SPACE}/runs"), None);
+    let runs = reply.json()["items"].as_array().unwrap().clone();
+    assert!(
+        runs.iter()
+            .any(|run| run["trigger"] == "refresh" && run["variant"] == "apac"),
+        "{runs:?}"
+    );
+    let page = site.get("/.openseat/variants/apac/");
+    assert!(page.text().contains("region=APAC"), "{}", page.text());
+    let ran = site.admin(Some(&dir), &["runs", SPACE]).ok();
+    assert!(ran.stdout.contains("refresh"), "{}", ran.all());
 
     let ran = site.admin(Some(&dir), &["run", SPACE, "--variant", "apac", "--wait"]);
     assert_eq!(ran.code, 0, "{}", ran.all());
@@ -407,6 +436,18 @@ fn a_variant_is_served_at_its_address_and_the_access_check_comes_first() {
     let site = Site::start(false);
     a_variant_is_served_after_the_access_check(&site);
 
+    // A deployment that changes the variant's values: its earlier page is
+    // of other values, and its refresh fails, so it shows "no output yet".
+    let dir = site.project("\n[variants.apac]\nparams = { region = \"FAIL\" }\n");
+    site.deploy(&dir);
+    let empty = site.get("/.openseat/variants/apac/");
+    assert_eq!(empty.status, 404, "{}", empty.text());
+    assert!(empty.text().contains("no output yet"), "{}", empty.text());
+    assert!(!empty.text().contains("region="), "{}", empty.text());
+    assert!(site.variants()[0]["output"].is_null());
+    let ran = site.admin(Some(&dir), &["variants", SPACE]).ok();
+    assert!(ran.stdout.contains("no output yet"), "{}", ran.all());
+
     // A deployment without the variant: its address is 404 at once, and
     // the API shows no output of it, though the Hub keeps them for a
     // while (L2 of the review).
@@ -474,4 +515,125 @@ fn hostile_values_given_as_a_variants_values_arrive_as_those_exact_strings() {
     for value in &values[..3] {
         assert!(!log.contains(value.as_str()), "{value} is in the log");
     }
+}
+
+/// The `?variant=` forms of the schedule's and the mail's routes ask
+/// exactly what the default's ask: reading the mail settings needs a
+/// collaborator and `read`, setting them the owner and `deploy`, pausing
+/// a schedule a collaborator and `deploy`. A variant's `If-Match` names
+/// the variant, and one read for another variant is refused.
+#[test]
+fn a_variants_schedule_and_mail_ask_what_the_defaults_ask() {
+    let site = Site::start(false);
+    let extra = format!(
+        "{APAC}\n[variants.emea]\nparams = {{ region = \"EMEA\" }}\n\
+         schedule = \"0 7 * * 1\"\n"
+    );
+    let dir = site.project(&extra);
+    site.deploy(&dir);
+    site.admin(
+        Some(&dir),
+        &[
+            "access",
+            "grant",
+            "--user",
+            "carol",
+            "--role",
+            "collaborator",
+            "--space",
+            SPACE,
+        ],
+    )
+    .ok();
+    let as_user = |profile: &str, method: &str, path: &str, json: Option<&str>| {
+        site.hub
+            .api(method, path, Some(&site.hub.token(profile)), json)
+    };
+    let mail = format!("/api/v1/spaces/{SPACE}/mail?variant=apac");
+    let pause = format!("/api/v1/spaces/{SPACE}/schedule/pause?variant=apac");
+    let body = r#"{"on_success": ["apac@example.com"], "on_failure": []}"#;
+
+    // Bob has no role on the space: refused, as for the default.
+    for (method, path) in [("GET", &mail), ("POST", &pause)] {
+        let reply = as_user("bob", method, path, None);
+        assert!(
+            matches!(reply.status, 403 | 404),
+            "{path}: {}",
+            reply.text()
+        );
+    }
+    // Carol, a collaborator: she reads and pauses, but does not set mail.
+    let reply = as_user("carol", "GET", &mail, None);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let read = reply.json();
+    assert_eq!(read["variant"], "apac", "{read}");
+    assert_eq!(read["own"], false, "{read}");
+    let reply = as_user("carol", "POST", &pause, None);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let mut headers = vec![
+        (
+            "Authorization",
+            format!("Bearer {}", site.hub.token("carol")),
+        ),
+        ("Content-Type", "application/json".to_owned()),
+        ("If-Match", "apac:0".to_owned()),
+    ];
+    let put = |headers: &[(&str, String)]| {
+        let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        http(
+            site.hub.port,
+            "PUT",
+            &site.hub.hub_host(),
+            &mail,
+            &headers,
+            Some(body.as_bytes()),
+        )
+    };
+    let reply = put(&headers);
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    // The owner, with a token of the `read` scope only: refused.
+    let reply = site.api(
+        "POST",
+        "/api/v1/tokens",
+        Some(r#"{"label": "read only", "scopes": ["read"]}"#),
+    );
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    let read_only = reply.json()["value"].as_str().unwrap().to_owned();
+    headers[0].1 = format!("Bearer {read_only}");
+    let reply = put(&headers);
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    let reply = site.hub.api("POST", &pause, Some(&read_only), None);
+    assert_eq!(reply.status, 403, "{}", reply.text());
+
+    // The owner with `deploy`: a bare revision, or one of another variant,
+    // is refused; the variant's own is taken.
+    headers[0].1 = format!("Bearer {}", site.hub.token("admin"));
+    for (tag, status, code) in [
+        ("0", 400, "request.invalid"),
+        ("emea:0", 409, "conflict.revision"),
+    ] {
+        headers[2].1 = tag.to_owned();
+        let reply = put(&headers);
+        assert_eq!(reply.status, status, "{tag}: {}", reply.text());
+        assert_eq!(reply.json()["code"], code, "{tag}: {}", reply.text());
+    }
+    headers[2].1 = "apac:0".to_owned();
+    let reply = put(&headers);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let set = reply.json();
+    assert_eq!(set["own"], true, "{set}");
+    assert_eq!(set["revision"], 1, "{set}");
+    // emea's revision 1 is not apac's: once emea has its own, a tag read
+    // for it does not pass for apac.
+    let emea = format!("/api/v1/spaces/{SPACE}/mail?variant=emea");
+    let reply = site.api("GET", &emea, None);
+    assert_eq!(reply.json()["own"], false, "{}", reply.text());
+    headers[2].1 = "emea:1".to_owned();
+    let reply = put(&headers);
+    assert_eq!(reply.status, 409, "{}", reply.text());
+    // The space's own settings keep their bare revision.
+    let reply = site.api("GET", &format!("/api/v1/spaces/{SPACE}/mail"), None);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert!(reply.json().get("own").is_none(), "{}", reply.text());
+    assert_eq!(reply.json()["revision"], 0, "{}", reply.text());
 }

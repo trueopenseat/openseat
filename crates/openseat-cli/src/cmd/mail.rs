@@ -101,9 +101,17 @@ pub fn mail(ctx: &Ctx, args: MailArgs) -> Result<()> {
             on_success: args.on_success.as_deref().map_or(success, entries),
             on_failure: args.on_failure.as_deref().map_or(failure, entries),
         };
-        client
-            .call(Method::Put, &path, &body, Some(current.revision))
-            .map_err(|e| older_hub(&client, e))?
+        match &args.variant {
+            // Each variant's revisions count on their own: the tag names it.
+            Some(variant) => client.call_tagged(
+                Method::Put,
+                &path,
+                &body,
+                mail::variant_if_match(variant, current.revision),
+            ),
+            None => client.call(Method::Put, &path, &body, Some(current.revision)),
+        }
+        .map_err(|e| older_hub(&client, e))?
     } else {
         client.get(&path).map_err(|e| older_hub(&client, e))?
     };
@@ -111,7 +119,12 @@ pub fn mail(ctx: &Ctx, args: MailArgs) -> Result<()> {
         print_settings(&space, &shown);
         if let Some(variant) = &args.variant {
             println!("variant:    {}", output::clean(variant));
-            if shown.revision == 0 {
+            if shown.own == Some(true) {
+                println!("It has settings of its own; the space's lists do not count for it.");
+                if shown.on_failure.is_empty() {
+                    println!("Its failures are mailed to nobody.");
+                }
+            } else {
                 println!(
                     "It has no settings of its own: its failures go to the space's on-failure \
                      list, and its successes to nobody."

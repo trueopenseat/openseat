@@ -285,7 +285,7 @@ openseat mail sales-report --on-success viewers,finance@example.com --on-failure
 | `--on-success <LIST>` | Whom a run that succeeded is mailed to: entries separated by commas, each `owner`, `collaborators`, `viewers` or an address. An empty list mails nobody. |
 | `--on-failure <LIST>` | Whom a run that failed, timed out or was lost is mailed to. |
 | `--clear` | Mail nobody about the space's runs. |
-| `--variant <NAME>` | A variant's own settings. A variant without them mails its failures to the default's `on_failure` list. |
+| `--variant <NAME>` | A variant's own settings. The command says whether the variant has settings of its own. Without them it mails its failures to the space's `on_failure` list and its successes to nobody; with them only its own lists count. |
 
 Without options it shows both lists and who set them. A list not given
 keeps what it was.

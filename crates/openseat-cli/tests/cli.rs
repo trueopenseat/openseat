@@ -3272,6 +3272,7 @@ fn a_variants_schedule_and_mail_are_asked_for_by_name_and_never_from_an_older_hu
     });
     let mail = serde_json::json!({
         "on_success": [], "on_failure": [], "set_by": null, "revision": 0,
+        "variant": "apac", "own": false,
     });
     let mock = Mock::start(move |r| {
         if r.is("GET", "/api/v1/spaces/sales/variants") {
@@ -3297,7 +3298,7 @@ fn a_variants_schedule_and_mail_are_asked_for_by_name_and_never_from_an_older_hu
                 200,
                 serde_json::json!({
                     "on_success": ["apac@example.com"], "on_failure": [],
-                    "set_by": "admin", "revision": 1,
+                    "set_by": "admin", "revision": 1, "variant": "apac", "own": true,
                 }),
             ));
         }
@@ -3344,7 +3345,25 @@ fn a_variants_schedule_and_mail_are_asked_for_by_name_and_never_from_an_older_hu
     assert_eq!(read[0].query, "variant=apac", "{read:?}");
     let put = mock.calls("PUT", "/api/v1/spaces/sales/mail");
     assert_eq!(put[0].query, "variant=apac", "{put:?}");
-    assert_eq!(put[0].header("if-match"), Some("0"), "{put:?}");
+    // The tag names the variant: a revision read for another is refused.
+    assert_eq!(put[0].header("if-match"), Some("apac:0"), "{put:?}");
+    // Its own lists only, and none for failures: it says so.
+    assert!(ran.stdout.contains("settings of its own"), "{ran:#?}");
+    assert!(
+        ran.stdout.contains("failures are mailed to nobody"),
+        "{ran:#?}"
+    );
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["mail", "sales", "--variant", "apac"]),
+        "",
+    )
+    .expect(0);
+    assert!(
+        ran.stdout
+            .contains("failures go to the space's on-failure list"),
+        "{ran:#?}"
+    );
 
     // An older Hub would pause or change the default's instead: nothing
     // is sent to it but the question whether it knows variants.

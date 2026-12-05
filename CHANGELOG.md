@@ -1665,7 +1665,18 @@ Departures from the design, where it was silent or simpler was safer:
   rendering only: a run of a variant is not the space's last run (L3).
 - `PUT` and `DELETE /spaces/{name}/schedule?variant=<name>` are refused
   with `request.invalid`: a variant's schedule is set in the project
-  file.
+  file. `GET`, `pause` and `resume` take `?variant=`, as `GET` and `PUT
+  .../mail` do, each with the default's role and scope. `openseat
+  schedule --variant` shows, pauses and resumes a variant's schedule, and
+  `openseat mail --variant` shows and sets its mail; both first check
+  that the Hub knows variants, so an older Hub never acts on the
+  default's instead. The variants list shows each schedule's state.
+- A variant's mail settings say whether they are the variant's own
+  (`own`, `variant`), and the CLI says where its failures go. A change
+  sends `If-Match` with the variant's name, `apac:1`; a revision read
+  for another variant is refused with `conflict.revision`.
+- `openseat runs` shows the trigger `refresh` of the runs an activation
+  queues.
 - Documents: `docs/reports.md` (new), and variants in
   `docs/project-file.md`, `docs/schedules.md`, `docs/mail.md`,
   `docs/cli.md`, `docs/jobs.md`, `docs/from-connect.md`,

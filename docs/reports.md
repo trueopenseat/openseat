@@ -213,9 +213,11 @@ A firing that finds a run of the same variant going, with
 `concurrency = "skip"`, or the space's queue full, is refused with
 `schedule.firing_refused` and not made up.
 
-The firings per day of the space's schedules, the default's and the
-variants' together, may not exceed `limits.schedule_firings_per_day`;
-otherwise the deployment fails with `schedule.too_frequent`.
+When any schedule of the space changes, the firings per day of all its
+schedules, the default's and the variants' together, must be within
+`limits.schedule_firings_per_day`; otherwise the change fails with
+`schedule.too_frequent`. A space left over a lowered limit gets under it
+in one step.
 
 ## Mail
 
@@ -228,7 +230,11 @@ openseat mail sales-report --variant apac --on-success apac-sales@example.com
 *   A variant without settings of its own mails its failures to the
     default's `on_failure` list, and sends nothing when a run succeeds.
     Readers of the default report are not sent other regions' reports.
-*   A variant with settings of its own mails those lists only.
+*   A variant with settings of its own mails those lists only: with an
+    empty `on_failure`, its failures go to nobody. `openseat mail
+    --variant` says whether a variant has settings of its own.
+*   Through the API, a change of a variant's settings sends `If-Match`
+    with the variant's name and revision, `apac:1`.
 *   A mail about a variant's run names the space and the variant in its
     subject (`sales-report, variant apac: run succeeded`) and body, and
     links to the variant's address. It never holds a value.
@@ -322,8 +328,11 @@ the kept settings, the variants. Declare both with the Hub's CLI. See
     of the default only, and a Connect republish that keeps a variant.
 *   `crates/openseat-hub/tests/e2e_variants.rs`: a variant rendered with
     the CLI and served beside the default by the `openseat-hub` binary,
-    in `subdomain` and in `host` mode; the same refusal at both addresses
-    for a user without access; hostile values given as a variant's
-    values; a variant removed by a deployment.
+    in `subdomain` and in `host` mode; the refresh at activation; the
+    "no output yet" page after a change of values whose refresh failed;
+    the same refusal at both addresses for a user without access; hostile
+    values given as a variant's values; a variant removed by a
+    deployment; the schedule and mail of a variant with the roles, scopes
+    and `If-Match` of the default's.
 *   `crates/openseat-hub/tests/integrations.rs`: the owner's token after
     a collaborator's variant.
