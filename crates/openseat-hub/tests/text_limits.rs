@@ -28,13 +28,16 @@ struct Fixture {
     admin: String,
 }
 
+/// The tests store a secret, which a `process` Hub takes only with
+/// `allow_unprotected`.
 fn config(dir: &std::path::Path) -> HubConfig {
     HubConfig::parse(&format!(
         "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8443\"\n\
          data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
          [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
-         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
+         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n\
+         [safeguards]\nallow_unprotected = true\n",
         dir.display(),
     ))
     .unwrap()
