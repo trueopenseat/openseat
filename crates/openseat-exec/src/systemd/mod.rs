@@ -458,6 +458,16 @@ impl Backend for SystemdBackend {
         Ok(Backend::capabilities(self))
     }
 
+    /// Nothing of its own: the helper cleans up after its units.
+    async fn housekeeping(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// No images.
+    async fn images(&self) -> Result<Vec<crate::backend::FoundImage>> {
+        Ok(Vec::new())
+    }
+
     fn attempts(&self) -> Option<Vec<ProbeCheck>> {
         self.attempts
             .read()
@@ -1275,6 +1285,12 @@ impl SystemdBackend {
     /// build unit left is removed by the helper.
     pub async fn heal_environment(&self, key: &str) -> Result<()> {
         self.builder.heal(key, &self.build_runner()).await
+    }
+
+    /// [`crate::env::EnvBuilder::remove`] with this kind's runner, which
+    /// puts right first what a build that was cut off left.
+    pub async fn remove_environment(&self, key: &str) -> Result<()> {
+        self.builder.remove(key, &self.build_runner()).await
     }
 
     /// [`crate::env::EnvBuilder::heal_all`] with the helper's runner.

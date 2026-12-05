@@ -206,6 +206,8 @@ codes! {
     SafeguardsBackendUnprotected => "safeguards.backend_unprotected", Some(409), Operator;
     // Stage 4, rebuilding.
     RebuildInProgress => "rebuild.in_progress", Some(409), Caller;
+    // Stage 4, builds in place (C124(4)).
+    DeployUncheckedReplace => "deploy.unchecked_replace", None, Hub;
     // Stage 4.3, the `podman` kind and its images.
     BackendImageUnknown => "backend.image_unknown", Some(400), Bundle;
     BackendImageUnusable => "backend.image_unusable", Some(409), Operator;
@@ -301,7 +303,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 136);
+        assert_eq!(seen.len(), 137);
     }
 
     #[test]

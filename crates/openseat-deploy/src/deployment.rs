@@ -1691,6 +1691,9 @@ impl<S: Store + 'static> Deployer<S> {
             });
         };
         let environments = Arc::clone(&named.backend);
+        // The backend that builds: asked whether the environment at the
+        // key's place was built for another platform (C124(4)).
+        let building = Arc::clone(&named.backend);
         let dir = bundle_dir.to_path_buf();
         let space_id = space.id;
         // Reading the lockfile and asking the tool for its version block.
@@ -1791,10 +1794,12 @@ impl<S: Store + 'static> Deployer<S> {
         // use it: checked now, and again under the key's lock right before
         // it is moved aside. A deployment that waited for the hold asks
         // again: another one may have built it meanwhile.
+        // The backend that builds is asked, not the one recorded for the
+        // key, which is the same one or none.
         let mut spec = spec;
-        if inner.backends.platform_changed(&spec.key).await? == Some(true) {
+        if building.platform_changed(&spec.key) == Some(true) {
             let hold = inner.backends.hold_environment(&spec.key).await;
-            if inner.backends.platform_changed(&spec.key).await? == Some(true) {
+            if building.platform_changed(&spec.key) == Some(true) {
                 self.refuse_while_used(row.id, &spec.key).await?;
                 let (deployer, environment, key) = (self.clone(), row.id, spec.key.clone());
                 spec.before_replacing = Some(

@@ -1648,6 +1648,42 @@ async fn built_before_and_started(hub: &Hub, space: SpaceId) -> Hub {
     next
 }
 
+/// C124(4): an environment built for another platform whose row names no
+/// backend is still built again in its place, with the check of what uses
+/// it: the check is asked of the backend that builds, not of the record,
+/// so the build is not refused with `deploy.unchecked_replace`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_in_place_of_an_environment_recorded_nowhere_is_checked() {
+    use openseat_store::repo::EnvironmentRepo;
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    let a = deployed(&hub, "a").await;
+    let environment_id = hub.active_version(a.id).await.environment_id.unwrap();
+    let next = built_before_and_started(&hub, a.id).await;
+    next.on_the_database("UPDATE environments SET backend = NULL")
+        .await;
+    let row = next
+        .store
+        .environment(environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.backend, None);
+    assert_eq!(next.envs.platform_changed(&row.key), Some(true));
+
+    let rebuild = next
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    let rebuild = ended(&next, rebuild.id).await;
+    assert_eq!(
+        state_of(&rebuild, "a"),
+        RebuildSpaceState::Succeeded,
+        "{rebuild:?}"
+    );
+}
+
 /// A build in place that a stop of the Hub cut off, under a key that is
 /// never deployed again, is put right at the next start (C121(7)): the
 /// earlier environment is back, and neither the note of the build nor

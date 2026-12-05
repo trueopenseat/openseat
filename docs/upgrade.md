@@ -460,7 +460,11 @@ openseat admin rebuild --all
 The spaces are taken one after another; each is a deployment of its
 active version by the administrator, with the trigger `rebuild`. A space
 whose build fails keeps what it had and is listed as `failed`; the cause
-is in its deployment's log. An environment built again in its place is
+is in its deployment's log. The deployment a rebuild names for a space is
+found by the order of the ids the Hub gives, which follow the clock: after
+a restart of the Hub with its clock set back, it can name the deployment
+of a neighbouring rebuild; this only labels the history and decides
+nothing. An environment built again in its place is
 kept beside it until the new one is finished, and put back if the build
 fails, is cancelled, or is cut off by a stop of the Hub. Meanwhile no
 instance or run starts from it on this server: such starts wait for the

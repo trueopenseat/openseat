@@ -1193,8 +1193,7 @@ impl Backends {
             .await
     }
 
-    /// Removes an environment on the backend recorded for it, off the
-    /// runtime's threads. An environment with none recorded is removed
+    /// Removes an environment on the backend recorded for it. An environment with none recorded is removed
     /// nowhere.
     pub async fn remove_environment(&self, key: &str) -> Result<()> {
         let name = self.records.environment(key).await?;
@@ -1211,15 +1210,9 @@ impl Backends {
         };
         let backend = Arc::clone(&self.named(name)?.backend);
         backend.heal(key).await?;
-        let key = key.to_owned();
-        tokio::task::spawn_blocking(move || backend.remove(&key))
-            .await
-            .map_err(|e| {
-                Error::new(
-                    ErrorCode::DeployInterrupted,
-                    format!("removing an environment ended early: {e}"),
-                )
-            })?
+        // Under the key's lock, which puts right again what a build cut
+        // off meanwhile left.
+        backend.remove(key).await
     }
 
     /// Puts right, on every backend, what builds that were cut off left
