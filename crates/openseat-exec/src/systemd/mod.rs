@@ -1144,7 +1144,22 @@ fn move_error(operation: &str, error: HelperError) -> Error {
         // Asked again by the frame of a move; a refusal by a rule is not.
         crate::error::busy("the space's data", format!("`{operation}`: {error}"))
     } else {
-        error.into()
+        // The helper answers `refused`, `invalid` and `not_found` only
+        // before the request changed anything (C117, C119): the frame of a
+        // move goes on past them. Everything else, a walk stopped part-way
+        // (`failed`) or a helper that did not answer, may have changed
+        // something, and the same request is asked again.
+        match &error {
+            HelperError::Refused {
+                code: protocol::HelperErrorCode::Refused | protocol::HelperErrorCode::Invalid,
+                ..
+            } => crate::error::refused(format!("`{operation}`"), error.to_string()),
+            HelperError::Refused {
+                code: protocol::HelperErrorCode::NotFound,
+                ..
+            } => crate::error::not_found(format!("`{operation}`"), error.to_string()),
+            _ => error.into(),
+        }
     }
 }
 
@@ -1790,7 +1805,11 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::InstanceLost);
         assert!(err.message.contains("is running"), "{}", err.message);
-        assert_eq!(crate::error::Error::of(&err), None);
+        // A refusal by a rule changed nothing (C119).
+        assert_eq!(
+            crate::error::Error::of(&err),
+            Some(crate::error::Error::Refused("`space_data_empty`".into()))
+        );
     }
 
     /// Busy is asked again by the frame of a move; a refusal by a rule is
@@ -1837,8 +1856,69 @@ mod tests {
             BuildSettings::default(),
         );
         let err = Backend::hand_over_space(&backend, space).await.unwrap_err();
-        assert_eq!(crate::error::Error::of(&err), None);
+        assert_eq!(
+            crate::error::Error::of(&err),
+            Some(crate::error::Error::Refused("`hand_over_space`".into()))
+        );
+        assert!(!crate::error::Error::of(&err).unwrap().retryable());
         assert_ne!(err.code, ErrorCode::DeployInProgress);
+    }
+
+    /// What a move's frame reads of each answer of the helper (C119):
+    /// `not_found`, `refused` and `invalid` changed nothing; `failed`, a
+    /// walk stopped part-way, and a helper that cannot be reached may have
+    /// changed something, and carry no mark.
+    #[tokio::test]
+    async fn the_answers_of_a_move_say_whether_nothing_was_changed() {
+        use crate::error::Error as Marked;
+        let dir = tempfile::Builder::new()
+            .prefix("oss")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let space = SpaceId::new();
+        for (at, code, read) in [
+            (
+                "n",
+                HelperErrorCode::NotFound,
+                Some(Marked::NotFound("`take_space`".into())),
+            ),
+            (
+                "r",
+                HelperErrorCode::Refused,
+                Some(Marked::Refused("`take_space`".into())),
+            ),
+            (
+                "i",
+                HelperErrorCode::Invalid,
+                Some(Marked::Refused("`take_space`".into())),
+            ),
+            ("f", HelperErrorCode::Failed, None),
+        ] {
+            let helper = FakeHelper::start(Arc::new(move |_: &Request| Outcome::Error {
+                code,
+                message: "the helper's words".into(),
+            }));
+            let backend = SystemdBackend::new(
+                Layout::new(dir.path().join(at).join("d"), dir.path().join(at).join("r")),
+                HelperClient::new(&helper.socket),
+                BuildSettings::default(),
+            );
+            let err = Backend::take_space(&backend, space).await.unwrap_err();
+            assert_eq!(crate::error::Error::of(&err), read, "{code:?}");
+            assert!(
+                err.message.contains("the helper's words"),
+                "{}",
+                err.message
+            );
+        }
+        // Nobody answers at all.
+        let backend = SystemdBackend::new(
+            Layout::new(dir.path().join("u/d"), dir.path().join("u/r")),
+            HelperClient::new(dir.path().join("no-socket")),
+            BuildSettings::default(),
+        );
+        let err = Backend::hand_over_space(&backend, space).await.unwrap_err();
+        assert_eq!(crate::error::Error::of(&err), None);
     }
 
     #[tokio::test]
