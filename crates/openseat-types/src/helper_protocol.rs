@@ -32,12 +32,20 @@ use std::path::{Component, Path, PathBuf};
 /// The version of this format. Version 2 added the directory of a unit's
 /// Hub socket to `start_instance` and `start_run` (stage 2b). Version 3
 /// added `start_resolve`, the resolution of a Python package file (stage
-/// 3b).
-pub const PROTOCOL_VERSION: u32 = 3;
+/// 3b). Version 4 added the three operations of a move:
+/// `space_data_empty`, `hand_over_space` and `take_space` (stage 4, C78).
+pub const PROTOCOL_VERSION: u32 = 4;
+
+/// The version that added `start_resolve`.
+pub const RESOLVE_PROTOCOL_VERSION: u32 = 3;
+
+/// The version that added the three operations of a move.
+pub const MOVE_PROTOCOL_VERSION: u32 = 4;
 
 /// The version the Hub names in a request of every operation that version
-/// 2 has, so that a helper of the earlier release still answers them; only
-/// `start_resolve` is sent as version 3 ([`Operation::version`]).
+/// 2 has, so that a helper of an earlier release still answers them;
+/// `start_resolve` is sent as version 3 and the operations of a move as
+/// version 4 ([`Operation::version`]).
 pub const PREVIOUS_PROTOCOL_VERSION: u32 = 2;
 
 /// The oldest version the helper still answers. A request of version 1
@@ -236,6 +244,21 @@ pub enum Operation {
     /// of a build, that attempt the forbidden actions. Takes no value: it
     /// is written with braces so that a message with any field is refused.
     Probe {},
+    /// Whether the space's data directory has no entry (version 4). An
+    /// absent directory is empty. Refused while a unit of the space runs.
+    /// Answered with `Reply::Empty`.
+    SpaceDataEmpty { space_id: SpaceId },
+    /// Hand the space's data directory to the Hub's user (version 4): it
+    /// is renamed to `moving/<space>` of the data directory
+    /// (`Layout::moving`) and every entry is given to the Hub's user.
+    /// Repeatable: a second call finishes or confirms the first. Answered
+    /// with `Reply::Path`, the neutral form's path.
+    HandOverSpace { space_id: SpaceId },
+    /// Take the neutral form `moving/<space>` back as the space's data
+    /// directory, every entry given to the space's user (version 4). The
+    /// data directory must be absent or empty. Repeatable. Answered with
+    /// `Reply::Path`, the data directory's path.
+    TakeSpace { space_id: SpaceId },
 }
 
 /// What a probe was the sandbox of.
@@ -328,6 +351,10 @@ pub enum Reply {
     /// The answer to `finish_run`.
     RunFinished {
         finished: RunFinished,
+    },
+    /// The answer to `space_data_empty` (version 4).
+    Empty {
+        empty: bool,
     },
 }
 
@@ -706,22 +733,40 @@ impl Operation {
             Operation::RunStatus { .. } => "run_status",
             Operation::FinishRun { .. } => "finish_run",
             Operation::RemoveRun { .. } => "remove_run",
+            Operation::SpaceDataEmpty { .. } => "space_data_empty",
+            Operation::HandOverSpace { .. } => "hand_over_space",
+            Operation::TakeSpace { .. } => "take_space",
         }
     }
 
+    /// Whether this is one of the three operations of a move (version 4).
+    pub fn is_move(&self) -> bool {
+        matches!(
+            self,
+            Operation::SpaceDataEmpty { .. }
+                | Operation::HandOverSpace { .. }
+                | Operation::TakeSpace { .. }
+        )
+    }
+
     /// The protocol version a request of this operation names: the
-    /// oldest that has it, from version 2 on.
+    /// oldest that has it, from version 2 on. An operation added later
+    /// keeps its own (C99): a helper of an earlier release still answers
+    /// every operation it has.
     pub fn version(&self) -> u32 {
         match self {
-            Operation::StartResolve { .. } => PROTOCOL_VERSION,
+            Operation::StartResolve { .. } => RESOLVE_PROTOCOL_VERSION,
+            op if op.is_move() => MOVE_PROTOCOL_VERSION,
             _ => PREVIOUS_PROTOCOL_VERSION,
         }
     }
 
-    /// The oldest protocol version that has this operation.
+    /// The oldest protocol version that has this operation. The helper
+    /// refuses a request that names an older version (C99).
     pub fn introduced_in(&self) -> u32 {
         match self {
-            Operation::StartResolve { .. } => 3,
+            Operation::StartResolve { .. } => RESOLVE_PROTOCOL_VERSION,
+            op if op.is_move() => MOVE_PROTOCOL_VERSION,
             _ => OLDEST_PROTOCOL_VERSION,
         }
     }
@@ -947,7 +992,10 @@ impl Operation {
             Operation::List
             | Operation::Probe {}
             | Operation::PrepareSpace { .. }
-            | Operation::RemoveSpace { .. } => Ok(()),
+            | Operation::RemoveSpace { .. }
+            | Operation::SpaceDataEmpty { .. }
+            | Operation::HandOverSpace { .. }
+            | Operation::TakeSpace { .. } => Ok(()),
         }
     }
 }
@@ -1823,5 +1871,228 @@ mod tests {
         let long = format!("/usr/bin/{}", "x".repeat(300));
         assert_eq!(step_program_name(&[long]).len(), 64);
         assert_eq!(step_program_name(&command(&["/usr/bin/a\nb"])), "a\\nb");
+    }
+
+    /// One operation of every kind that existed before version 4, with
+    /// the version and the oldest version each names.
+    fn existing_operations() -> Vec<(Operation, u32, u32)> {
+        let build_id = BuildId::new();
+        let run_id = RunId::new();
+        let instance_id: InstanceId = "abcdefghijkl".parse().unwrap();
+        let key = "a".repeat(64);
+        let mut instance = Start::new();
+        // Version 1 names no Hub socket directory.
+        instance.hub_socket_dir = None;
+        let mut run = start_run(false);
+        if let Operation::StartRun { hub_socket_dir, .. } = &mut run {
+            *hub_socket_dir = None;
+        }
+        vec![
+            (instance.operation(), 2, 1),
+            (
+                Operation::StartBuild {
+                    build_id,
+                    lockfile: format!("/var/lib/openseat/builds/{build_id}/project/uv.lock").into(),
+                    interpreter_path: "/opt/python/3.13.1/bin/python3".into(),
+                    environment_key: key.clone(),
+                    procedure: Procedure::PythonUvLock,
+                    proxy_port: 40000,
+                    steps: Vec::new(),
+                    bundle_path: None,
+                },
+                2,
+                1,
+            ),
+            (
+                Operation::StartResolve {
+                    resolve_id: build_id,
+                    environment_key: key.clone(),
+                    package_file: format!(
+                        "/var/lib/openseat/builds/{build_id}/project/requirements.txt"
+                    )
+                    .into(),
+                    python_version: "3.12".into(),
+                    interpreter_path: "/opt/python/3.13.1/bin/python3".into(),
+                    proxy_port: 40000,
+                },
+                3,
+                3,
+            ),
+            (
+                Operation::Stop {
+                    unit: "openseat-i-abcdefghijkl.service".into(),
+                    grace_ms: 1,
+                },
+                2,
+                1,
+            ),
+            (Operation::List, 2, 1),
+            (
+                Operation::UnitStatus {
+                    unit: "openseat-i-abcdefghijkl.service".into(),
+                },
+                2,
+                1,
+            ),
+            (
+                Operation::PrepareSpace {
+                    space_id: SpaceId::new(),
+                },
+                2,
+                1,
+            ),
+            (
+                Operation::RemoveSpace {
+                    space_id: SpaceId::new(),
+                },
+                2,
+                1,
+            ),
+            (
+                Operation::PrepareBuild {
+                    build_id,
+                    environment_key: key.clone(),
+                },
+                2,
+                1,
+            ),
+            (
+                Operation::RemoveBuild {
+                    build_id,
+                    environment_key: key.clone(),
+                },
+                2,
+                1,
+            ),
+            (
+                Operation::FinishBuild {
+                    build_id,
+                    environment_key: key,
+                },
+                2,
+                1,
+            ),
+            (run, 2, 1),
+            (
+                Operation::RunStatus {
+                    run_id,
+                    instance_id: instance_id.clone(),
+                },
+                2,
+                1,
+            ),
+            (
+                Operation::FinishRun {
+                    run_id,
+                    instance_id: instance_id.clone(),
+                    keep_output: true,
+                },
+                2,
+                1,
+            ),
+            (
+                Operation::RemoveRun {
+                    run_id,
+                    instance_id,
+                },
+                2,
+                1,
+            ),
+            (Operation::Probe {}, 2, 1),
+        ]
+    }
+
+    #[test]
+    fn every_existing_operation_keeps_its_versions_and_is_read_in_version_one() {
+        // C99: version 4 changes neither function for an operation that
+        // existed before it, so a helper of an earlier release still reads
+        // each, and a Hub of protocol 1 is still served.
+        let operations = existing_operations();
+        let names: std::collections::BTreeSet<&str> =
+            operations.iter().map(|(op, _, _)| op.name()).collect();
+        assert_eq!(names.len(), 16, "one of every operation before version 4");
+        assert_eq!(OLDEST_PROTOCOL_VERSION, 1);
+        assert_eq!(PREVIOUS_PROTOCOL_VERSION, 2);
+        assert_eq!(PROTOCOL_VERSION, 4);
+        for (op, version, introduced) in operations {
+            let name = op.name();
+            assert_eq!(op.version(), version, "{name}");
+            assert_eq!(op.introduced_in(), introduced, "{name}");
+            assert!(!op.is_move(), "{name}");
+            // A request of version 1 of each that has it is read, and its
+            // version is one the helper answers and not older than the
+            // operation: the two checks the helper makes before the work.
+            let request = Request {
+                version: OLDEST_PROTOCOL_VERSION,
+                id: 7,
+                operation: op.clone(),
+            };
+            let read: Request = decode_body(&encode_frame(&request).unwrap()[4..]).unwrap();
+            assert_eq!(read, request, "{name}");
+            assert!(is_supported_version(read.version));
+            assert_eq!(
+                read.version >= read.operation.introduced_in(),
+                name != "start_resolve",
+                "{name}"
+            );
+            op.validate(&ctx())
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+
+    #[test]
+    fn the_three_operations_of_a_move_are_of_version_four_and_round_trip() {
+        let space_id = SpaceId::new();
+        let moves = [
+            (Operation::SpaceDataEmpty { space_id }, "space_data_empty"),
+            (Operation::HandOverSpace { space_id }, "hand_over_space"),
+            (Operation::TakeSpace { space_id }, "take_space"),
+        ];
+        for (op, name) in moves {
+            assert_eq!(op.name(), name);
+            assert!(op.is_move());
+            assert_eq!(op.version(), 4, "{name}");
+            assert_eq!(op.introduced_in(), 4, "{name}");
+            op.validate(&ctx()).unwrap();
+            let request = Request {
+                version: op.version(),
+                id: 3,
+                operation: op.clone(),
+            };
+            let text = serde_json::to_string(&request).unwrap();
+            assert_eq!(
+                text,
+                format!(
+                    r#"{{"version":4,"id":3,"operation":{{"op":"{name}","space_id":"{space_id}"}}}}"#
+                )
+            );
+            assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+            // Nothing else may ride along, and the space id is checked.
+            for bad in [
+                format!(
+                    r#"{{"version":4,"id":3,"operation":{{"op":"{name}","space_id":"{space_id}","uid":0}}}}"#
+                ),
+                format!(
+                    r#"{{"version":4,"id":3,"operation":{{"op":"{name}","space_id":"../../etc"}}}}"#
+                ),
+                format!(r#"{{"version":4,"id":3,"operation":{{"op":"{name}"}}}}"#),
+            ] {
+                assert!(decode_body::<Request>(bad.as_bytes()).is_err(), "{bad}");
+            }
+        }
+        for reply in [
+            Reply::Empty { empty: true },
+            Reply::Empty { empty: false },
+            Reply::Path {
+                path: Layout::default().moving(space_id),
+            },
+        ] {
+            let text = serde_json::to_string(&reply).unwrap();
+            assert_eq!(serde_json::from_str::<Reply>(&text).unwrap(), reply);
+        }
+        assert_eq!(
+            serde_json::to_string(&Reply::Empty { empty: true }).unwrap(),
+            r#"{"kind":"empty","empty":true}"#
+        );
     }
 }
