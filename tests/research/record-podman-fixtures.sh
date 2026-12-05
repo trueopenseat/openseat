@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# Records the answers of Podman's API that the libpod client's tests read
+# (piece 4.3-C, C72): the fifteen calls of the client, and the answer to a
+# create naming an absent image. Not a test of the Hub: nothing of the Hub
+# is built or run. The requests are made with curl, as the Hub's user,
+# over the runtime's socket set up as in Step 0b, and are exactly the
+# requests the client makes, so that its tests can compare them.
+#
+#   sudo tests/research/record-podman-fixtures.sh
+#       Run as root on a disposable, normally booted Ubuntu 24.04 (the
+#       research workflow's runners). It creates users, changes
+#       /etc/subuid, installs packages and files under /usr/lib/openseat
+#       and /var/lib/openseat-podman. Each answer is printed between the
+#       lines
+#           ===== FIXTURE <file> BEGIN
+#           ===== FIXTURE <file> END
+#       and all of them, with a manifest, as one base64 tar.gz between
+#           ===== FIXTURES BASE64 BEGIN
+#           ===== FIXTURES BASE64 END
+#
+#   tests/research/record-podman-fixtures.sh --extract <job log> <dir>
+#       Takes the tar.gz block out of a saved job log (the timestamps a
+#       GitHub log puts before each line are removed) and unpacks it into
+#       <dir>, normally crates/openseat-exec/tests/fixtures/podman/4.9.3.
+#       Then list the recorded names in `RECORDED` of
+#       crates/openseat-exec/tests/podman_api.rs.
+
+set -u
+export LC_ALL=C
+
+if [ "${1:-}" = "--extract" ]; then
+  [ $# -eq 3 ] || { echo "usage: $0 --extract <job log> <dir>" >&2; exit 2; }
+  log=$2; dir=$3
+  [ -d "$dir" ] || { echo "$dir is not a directory" >&2; exit 2; }
+  sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //' "$log" \
+    | sed -n '/^===== FIXTURES BASE64 BEGIN$/,/^===== FIXTURES BASE64 END$/p' \
+    | sed '1d;$d' | base64 -d | tar -xzf - -C "$dir" --no-same-owner --no-same-permissions \
+    || { echo "no complete block of fixtures in $log" >&2; exit 1; }
+  echo "unpacked into $dir:"
+  ls -l "$dir"
+  exit 0
+fi
+
+# --dry-run <socket> <image id>: against a stand-in server on <socket>,
+# with no set-up and no Podman; for checking this script itself.
+DRY=
+if [ "${1:-}" = "--dry-run" ]; then
+  [ $# -eq 3 ] || { echo "usage: $0 --dry-run <socket> <image id>" >&2; exit 2; }
+  DRY=1
+elif [ "$(id -u)" != 0 ]; then
+  echo "run as root" >&2
+  exit 2
+fi
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+ARCH=$(uname -m)
+HUB=openseat
+RT=openseat-runtime
+SUB_START=1000000
+SUB_COUNT=65536
+SOCKDIR=/run/openseat-podman
+SOCK=$SOCKDIR/podman.sock
+PREFIX=/v4.0.0/libpod
+REFERENCE=docker.io/library/alpine:3.20
+KEEP=localhost/openseat/keep
+SHIM=/usr/lib/openseat/shim
+SECCOMP=/usr/lib/openseat/seccomp.json
+TEMPLATE=$ROOT/crates/openseat-exec/tests/fixtures/podman/4.9.3/create-instance.json
+WORK=$(mktemp -d /tmp/os-rec.XXXXXX)
+chmod 755 "$WORK"
+OUT=$WORK/fixtures
+mkdir -p "$OUT"
+CLEAN_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+ruid() { id -u "$RT"; }
+asrt() {
+  local u
+  u=$(ruid)
+  (cd / && sudo -u "$RT" env -i PATH="$CLEAN_PATH" HOME="/var/lib/$RT" USER="$RT" LOGNAME="$RT" \
+    XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" "$@")
+}
+pm() { asrt podman "$@"; }
+ashub() { (cd / && sudo -u "$HUB" env -i PATH="$CLEAN_PATH" HOME=/ "$@"); }
+usys() { env -i PATH="$CLEAN_PATH" systemctl --user -M "$RT@" "$@"; }
+# One path segment or query value, encoded as the client encodes it:
+# everything but A-Z a-z 0-9 - . _ ~ as %XX.
+enc() { jq -rn --arg v "$1" '$v | @uri'; }
+die() { echo "record: $*" >&2; exit 1; }
+
+NAME=$(jq -r .name "$TEMPLATE")
+HUBLABEL=$(jq -r '.labels["openseat.hub"]' "$TEMPLATE")
+ABSENT=0000000000000000000000000000000000000000000000000000000000000000
+
+########################################################################
+setup() {
+echo "================ set-up (as Step 0b's sections V, U and A) ================"
+DEBIAN_FRONTEND=noninteractive apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+  podman uidmap slirp4netns passt crun jq gcc libc6-dev curl dbus-user-session >/dev/null \
+  || die "packages not installed"
+dpkg-query -W -f='${Package}=${Version}\n' podman crun conmon passt
+
+getent passwd "$HUB" >/dev/null || useradd --system --no-create-home --home-dir /var/lib/openseat --shell /usr/sbin/nologin "$HUB"
+getent passwd "$RT" >/dev/null || useradd --system --create-home --home-dir "/var/lib/$RT" --shell /usr/sbin/nologin "$RT"
+chmod 0700 "/var/lib/$RT"
+grep -q "^$RT:" /etc/subuid || usermod --add-subuids "$SUB_START-$((SUB_START + SUB_COUNT - 1))" --add-subgids "$SUB_START-$((SUB_START + SUB_COUNT - 1))" "$RT"
+# U0: the runner's /etc/environment would give the user manager another
+# user's runtime directory.
+sed -i -E '/^(XDG_|DBUS_)/d' /etc/environment
+loginctl enable-linger "$RT"
+for _ in $(seq 1 30); do [ -S "/run/user/$(ruid)/bus" ] && break; sleep 1; done
+pm pull -q "$REFERENCE" >/dev/null || die "cannot pull $REFERENCE"
+
+install -d -m 0750 -o "$RT" -g "$HUB" "$SOCKDIR"
+units=/var/lib/$RT/.config/systemd/user
+install -d -o "$RT" -g "$RT" "/var/lib/$RT/.config" "/var/lib/$RT/.config/systemd" "$units"
+printf '[Unit]\nDescription=Podman API for the Hub\n\n[Service]\nType=exec\nKillMode=process\nDelegate=true\nExecStart=/usr/bin/podman system service --time=0 unix://%s\nExecStartPost=/bin/sh -c "for i in $(seq 1 100); do [ -S %s ] && chmod 0666 %s && exit 0; sleep 0.1; done; exit 1"\n\n[Install]\nWantedBy=default.target\n' \
+  "$SOCK" "$SOCK" "$SOCK" > "$units/os-rec-podman.service"
+chown "$RT:$RT" "$units/os-rec-podman.service"
+usys daemon-reload
+usys enable --now os-rec-podman.service || die "the API service did not start"
+sleep 2
+
+# The shim's stand-in: runs what follows `--`.
+cat > "$WORK/shim.c" <<'CEOF'
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  for (int i = 1; i < argc; i++)
+    if (strcmp(argv[i], "--") == 0 && i + 1 < argc) { execv(argv[i + 1], argv + i + 1); perror("exec"); return 127; }
+  return 0;
+}
+CEOF
+install -d -m 0755 /usr/lib/openseat
+gcc -static -O2 -o "$SHIM" "$WORK/shim.c" || die "no shim"
+chmod 0755 "$SHIM"
+# The Hub's filter (C101), as Step 0b made it.
+jq '.syscalls |= map(.names |= map(select(. != "unshare" and . != "clone" and . != "clone3")))
+  | .syscalls |= map(select((.names | length) > 0))
+  | .syscalls += [
+      {"names": ["unshare"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1},
+      {"names": ["clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": 38},
+      {"names": ["clone"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 0, "value": 268435456, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ"}]}
+    ]' /usr/share/containers/seccomp.json > "$SECCOMP" || die "no filter"
+chmod 0644 "$SECCOMP"
+# Every source the instance's body mounts: directories, and the log file.
+for path in $(jq -r '.mounts[] | select(.type == "bind" and .source != "@SHIM@") | .source' "$TEMPLATE"); do
+  case "$path" in
+    *.log) install -d -m 0755 "$(dirname "$path")"; install -m 0666 /dev/null "$path" ;;
+    *) install -d -m 0755 "$path" ;;
+  esac
+done
+
+IMAGE=$(pm image inspect -f '{{.Id}}' "$REFERENCE") || die "no image id"
+VERSION=$(pm version -f '{{.Server.Version}}' 2>/dev/null || pm version -f '{{.Client.Version}}')
+pm rm -f "$NAME" >/dev/null 2>&1
+}
+
+if [ -n "$DRY" ]; then
+  SOCK=$2
+  IMAGE=$3
+  VERSION=dry-run
+  ashub() { (cd / && "$@"); }
+else
+  setup
+fi
+echo "podman $VERSION on $ARCH; image $IMAGE"
+
+# The create body: the template with its placeholders filled.
+body_for() {
+  jq --arg image "$1" --arg shim "$SHIM" --arg seccomp "$SECCOMP" '
+    walk(if . == "@IMAGE@" then $image elif . == "@SHIM@" then $shim
+         elif . == "@SECCOMP@" then $seccomp else . end)' "$TEMPLATE"
+}
+body_for "$IMAGE" > "$WORK/create.json"
+body_for "$ABSENT" > "$WORK/create-absent.json"
+mkdir -p "$WORK/raw"
+[ -n "$DRY" ] || chown "$HUB" "$WORK/raw"
+chmod 0644 "$WORK"/*.json
+
+########################################################################
+# record <file> <call> <args as JSON> <method> <target> [<body file>]
+record() {
+  local file=$1 call=$2 args=$3 method=$4 target=$5 body=${6:-}
+  local raw=$WORK/raw/$file status
+  local data=()
+  [ -n "$body" ] && data=(-H 'Content-Type: application/json' --data-binary "@$body")
+  status=$(ashub curl -sS -m 60 -X "$method" --unix-socket "$SOCK" -D "$raw.head" -o "$raw.body" \
+    -w '%{http_code}' "${data[@]}" "http://d$target") || status=0
+  local request
+  if [ -n "$body" ]; then
+    request=$(jq -c --arg m "$method" --arg t "$target" '{method: $m, target: $t, body: .}' "$body")
+  else
+    request=$(jq -cn --arg m "$method" --arg t "$target" '{method: $m, target: $t, body: null}')
+  fi
+  # The headers, but the date and the length, which differ every time.
+  local headers
+  headers=$(tr -d '\r' < "$raw.head" | sed '1d;/^$/d' \
+    | jq -R -s 'split("\n") | map(select(length > 0) | capture("^(?<key>[^:]+):[ ]*(?<value>.*)$"))
+                | map(select((.key | ascii_downcase) as $k | $k != "date" and $k != "content-length"))
+                | from_entries')
+  local response
+  if [ -s "$raw.body" ] && jq -e . "$raw.body" >/dev/null 2>&1; then
+    response=$(jq -c --argjson s "$status" --argjson h "$headers" '{status: $s, headers: $h, body: .}' "$raw.body")
+  else
+    response=$(jq -cn --argjson s "$status" --argjson h "$headers" --rawfile t "$raw.body" \
+      'if $t == "" then {status: $s, headers: $h} else {status: $s, headers: $h, text: $t} end')
+  fi
+  jq -n --arg note "Recorded from Podman $VERSION on $ARCH by tests/research/record-podman-fixtures.sh." \
+    --arg call "$call" --argjson args "$args" --argjson request "$request" --argjson response "$response" \
+    '{source: "recorded", note: $note, call: $call, args: $args, request: $request, response: $response}' \
+    > "$OUT/$file.json"
+  # A runner's own name is not kept.
+  if [ "$file" = info ]; then
+    jq '.response.body.host.hostname = "recorded-runner"' "$OUT/$file.json" > "$OUT/$file.tmp" && mv "$OUT/$file.tmp" "$OUT/$file.json"
+  fi
+  [ -s "$OUT/$file.json" ] || echo "record: the answer of $file could not be written" >&2
+  echo "===== FIXTURE $file.json BEGIN"
+  cat "$OUT/$file.json"
+  echo "===== FIXTURE $file.json END"
+}
+
+echo "================ the answers ================"
+record ping ping '{}' GET "$PREFIX/_ping"
+record info info '{}' GET "$PREFIX/info"
+record version version '{}' GET "$PREFIX/version"
+record image-inspect image_inspect "$(jq -cn --arg n "$REFERENCE" '{name: $n}')" \
+  GET "$PREFIX/images/$(enc "$REFERENCE")/json"
+record images images '{}' GET "$PREFIX/images/json"
+tagargs=$(jq -cn --arg i "$IMAGE" --arg r "$KEEP" '{image: $i, repo: $r, tag: $i}')
+record tag tag "$tagargs" POST "$PREFIX/images/$IMAGE/tag?repo=$(enc "$KEEP")&tag=$IMAGE"
+record untag untag "$tagargs" POST "$PREFIX/images/$IMAGE/untag?repo=$(enc "$KEEP")&tag=$IMAGE"
+record create create "$(jq -cn --arg i "$IMAGE" '{image: $i}')" POST "$PREFIX/containers/create" "$WORK/create.json"
+idargs=$(jq -cn --arg n "$NAME" '{id: $n}')
+record start start "$idargs" POST "$PREFIX/containers/$NAME/start"
+sleep 1
+record inspect inspect "$idargs" GET "$PREFIX/containers/$NAME/json"
+filters=$(jq -cn --arg l "openseat.hub=$HUBLABEL" '{label: [$l]}')
+record list list "$(jq -cn --arg v "$HUBLABEL" '{key: "openseat.hub", value: $v}')" \
+  GET "$PREFIX/containers/json?all=true&filters=$(enc "$filters")"
+record stop stop "$(jq -cn --arg n "$NAME" '{id: $n, grace_seconds: 2}')" POST "$PREFIX/containers/$NAME/stop?timeout=2"
+# Running again, to be killed and waited for.
+ashub curl -sS -o /dev/null -X POST --unix-socket "$SOCK" "http://d$PREFIX/containers/$NAME/start"
+sleep 1
+record kill kill "$(jq -cn --arg n "$NAME" '{id: $n, signal: 9}')" POST "$PREFIX/containers/$NAME/kill?signal=9"
+record wait wait "$idargs" POST "$PREFIX/containers/$NAME/wait?condition=exited"
+record delete delete "$idargs" DELETE "$PREFIX/containers/$NAME?force=true"
+record create-absent-image create "$(jq -cn --arg i "$ABSENT" '{image: $i}')" \
+  POST "$PREFIX/containers/create" "$WORK/create-absent.json"
+
+########################################################################
+# The manifest: every answer recorded; the template stays the reference.
+names=$(cd "$OUT" && ls -- *.json | jq -R . | jq -s 'map({(.): "recorded"}) | add')
+jq -n --arg v "$VERSION" --argjson names "$names" '{
+  podman: "4.9.3",
+  sources: {
+    recorded: ("recorded from Podman " + $v + " by tests/research/record-podman-fixtures.sh"),
+    documentation: "written from the documentation, not recorded",
+    reference: "the create body of an instance, from tests/research/fixtures/podman-create.json (IMG); not an answer"
+  },
+  fixtures: ({"create-instance.json": "reference"} + $names)
+}' > "$WORK/manifest.json"
+mv "$WORK/manifest.json" "$OUT/manifest.json"
+
+echo
+echo "================ summary ================"
+for f in "$OUT"/*.json; do
+  [ "$(basename "$f")" = manifest.json ] && continue
+  echo "RECORDED|$ARCH|$(basename "$f")|$(jq -r '.response.status' "$f")"
+done
+echo "===== FIXTURES BASE64 BEGIN"
+tar -czf - -C "$OUT" . | base64 -w 76
+echo "===== FIXTURES BASE64 END"
+
+if [ -z "$DRY" ]; then
+  pm rm -a -f >/dev/null 2>&1
+  usys disable --now os-rec-podman.service >/dev/null 2>&1
+  loginctl disable-linger "$RT" >/dev/null 2>&1
+fi
+rm -rf "$WORK"
+exit 0
