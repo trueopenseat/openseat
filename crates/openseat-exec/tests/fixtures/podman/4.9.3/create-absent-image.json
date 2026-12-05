@@ -1,6 +1,6 @@
 {
-  "source": "documentation",
-  "note": "Written from the documentation, not recorded. Step 0 saw `image not known` from the command line (G2). Whether the API answers 404 or 500 is what recording decides.",
+  "source": "recorded",
+  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
   "call": "create",
   "args": {
     "image": "0000000000000000000000000000000000000000000000000000000000000000"
@@ -183,11 +183,15 @@
   "response": {
     "status": 404,
     "headers": {
-      "Content-Type": "application/json"
+      "Api-Version": "1.41",
+      "Content-Type": "application/json",
+      "Libpod-Api-Version": "4.9.3",
+      "Server": "Libpod/4.9.3 (linux)",
+      "X-Reference-Id": "0xc00089c010"
     },
     "body": {
       "cause": "image not known",
-      "message": "0000000000000000000000000000000000000000000000000000000000000000: image not known",
+      "message": "no such image: 0000000000000000000000000000000000000000000000000000000000000000: image not known",
       "response": 404
     }
   }

@@ -1,6 +1,6 @@
 {
-  "source": "documentation",
-  "note": "Written from the documentation, not recorded. Body `OK` and `Libpod-API-Version: 4.9.3` were seen by Step 0 (A8); the other headers are from the documentation.",
+  "source": "recorded",
+  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
   "call": "ping",
   "args": {},
   "request": {
@@ -12,13 +12,17 @@
     "status": 200,
     "headers": {
       "Api-Version": "1.41",
+      "Builder-Version": "",
       "Buildkit-Version": "",
       "Cache-Control": "no-cache",
-      "Content-Type": "text/plain; charset=utf-8",
       "Docker-Experimental": "true",
       "Libpod-Api-Version": "4.9.3",
       "Libpod-Buildah-Version": "1.33.7",
-      "Pragma": "no-cache"
+      "Ostype": "linux",
+      "Pragma": "no-cache",
+      "Server": "Libpod/4.9.3 (linux)",
+      "X-Reference-Id": "0xc000077198",
+      "Content-Type": "text/plain; charset=utf-8"
     },
     "text": "OK"
   }

@@ -1,6 +1,6 @@
 {
-  "source": "documentation",
-  "note": "Written from the documentation, not recorded.",
+  "source": "recorded",
+  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
   "call": "delete",
   "args": {
     "id": "openseat-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f"
@@ -13,13 +13,15 @@
   "response": {
     "status": 200,
     "headers": {
-      "Content-Type": "application/json"
+      "Api-Version": "1.41",
+      "Content-Type": "application/json",
+      "Libpod-Api-Version": "4.9.3",
+      "Server": "Libpod/4.9.3 (linux)",
+      "X-Reference-Id": "0xc0001302c0"
     },
     "body": [
       {
-        "Id": "f391021204b23aa2123e34afa1c6f5170e1417572283709bee253fb9fa0fd3e2",
-        "Err": null,
-        "RawInput": "openseat-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f"
+        "Id": "c3c2e7a7071a3e66f807c2decc446e7eb18430108a176c7f17fa2b5a321cbaf7"
       }
     ]
   }

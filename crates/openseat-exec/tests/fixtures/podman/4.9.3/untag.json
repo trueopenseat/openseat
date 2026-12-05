@@ -1,19 +1,26 @@
 {
-  "source": "documentation",
-  "note": "Written from the documentation, not recorded.",
+  "source": "recorded",
+  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
   "call": "untag",
   "args": {
-    "image": "e3cc35665ff89db570c6c2a9bf58c672cf016faf77aead5acdbd0e07d23a6b93",
+    "image": "bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731",
     "repo": "localhost/openseat/keep",
-    "tag": "e3cc35665ff89db570c6c2a9bf58c672cf016faf77aead5acdbd0e07d23a6b93"
+    "tag": "bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731"
   },
   "request": {
     "method": "POST",
-    "target": "/v4.0.0/libpod/images/e3cc35665ff89db570c6c2a9bf58c672cf016faf77aead5acdbd0e07d23a6b93/untag?repo=localhost%2Fopenseat%2Fkeep&tag=e3cc35665ff89db570c6c2a9bf58c672cf016faf77aead5acdbd0e07d23a6b93",
+    "target": "/v4.0.0/libpod/images/bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731/untag?repo=localhost%2Fopenseat%2Fkeep&tag=bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731",
     "body": null
   },
   "response": {
     "status": 201,
-    "headers": {}
+    "headers": {
+      "Api-Version": "1.41",
+      "Content-Type": "text/plain; charset=us-ascii",
+      "Libpod-Api-Version": "4.9.3",
+      "Server": "Libpod/4.9.3 (linux)",
+      "X-Reference-Id": "0xc000790050"
+    },
+    "text": "\n"
   }
 }

@@ -3377,3 +3377,19 @@ later piece.
   `podman::spec::{ContainerPlan, Role, Mount, ImageEnv, Limits, Net,
   create_body, check, FIELDS, SHIM_PATH, SECCOMP_PATH, PASTA_OPTIONS,
   MAINT_CAPABILITIES}`.
+
+### Stage 4, piece 4.3-C: the answers are recorded
+
+- The sixteen answers in `crates/openseat-exec/tests/fixtures/podman/4.9.3`
+  are now recorded from Podman 4.9.3 on x86_64 by
+  `tests/research/record-podman-fixtures.sh`, on a hosted runner. None is
+  written from the documentation any more; the manifest and the test's
+  `RECORDED` list say so.
+- What the recording showed: Podman accepts the whole create body, with
+  every field the client sets, and answers `201`. A create that names an
+  absent image answers `404` with "image not known". `kill` takes the
+  signal as a number. The client reads every recorded answer as it is.
+- Podman sends `info` and `inspect` in chunks. The stand-in server of the
+  tests now sends an answer in chunks when its fixture says it was
+  chunked; before, it sent the header of a chunked answer with a body
+  that was not.

@@ -1,6 +1,6 @@
 {
-  "source": "documentation",
-  "note": "Written from the documentation, not recorded.",
+  "source": "recorded",
+  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
   "call": "list",
   "args": {
     "key": "openseat.hub",
@@ -14,7 +14,11 @@
   "response": {
     "status": 200,
     "headers": {
-      "Content-Type": "application/json"
+      "Api-Version": "1.41",
+      "Content-Type": "application/json",
+      "Libpod-Api-Version": "4.9.3",
+      "Server": "Libpod/4.9.3 (linux)",
+      "X-Reference-Id": "0xc00089c010"
     },
     "body": [
       {
@@ -32,24 +36,25 @@
           "-c",
           "exec sleep 300"
         ],
-        "Created": "2026-12-05T10:00:00.000000000Z",
+        "Created": "2026-12-05T11:50:21.205841162Z",
         "CreatedAt": "",
+        "CIDFile": "",
         "Exited": false,
         "ExitedAt": -62135596800,
         "ExitCode": 0,
-        "Id": "f391021204b23aa2123e34afa1c6f5170e1417572283709bee253fb9fa0fd3e2",
-        "Image": "e3cc35665ff89db570c6c2a9bf58c672cf016faf77aead5acdbd0e07d23a6b93",
-        "ImageID": "e3cc35665ff89db570c6c2a9bf58c672cf016faf77aead5acdbd0e07d23a6b93",
+        "Id": "c3c2e7a7071a3e66f807c2decc446e7eb18430108a176c7f17fa2b5a321cbaf7",
+        "Image": "docker.io/library/alpine:3.20",
+        "ImageID": "bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731",
         "IsInfra": false,
         "Labels": {
+          "openseat.container_uid": "10001",
           "openseat.hub": "fixture-hub",
-          "openseat.role": "instance",
           "openseat.instance_id": "3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
+          "openseat.role": "instance",
           "openseat.space_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
-          "openseat.version_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
           "openseat.spec_hash": "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
           "openseat.started_at": "1764936000000",
-          "openseat.container_uid": "10001"
+          "openseat.version_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
         },
         "Mounts": [
           "/usr/lib/openseat/shim",
@@ -58,20 +63,21 @@
           "/var/lib/openseat-podman/data/spaces/7c9e6679-7425-40de-944b-e07fc1f90ae7",
           "/run/openseat-ctr/i/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
           "/run/openseat-ctr/h/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
-          "/var/lib/openseat-podman/logs/instance-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f.log"
+          "/var/lib/openseat-podman/logs/instance-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f.log",
+          "/tmp"
         ],
         "Names": [
           "openseat-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f"
         ],
         "Namespaces": {},
         "Networks": [],
-        "Pid": 4321,
+        "Pid": 3011,
         "Pod": "",
         "PodName": "",
         "Ports": null,
         "Restarts": 0,
         "Size": null,
-        "StartedAt": 1764928800,
+        "StartedAt": 1796471421,
         "State": "running",
         "Status": ""
       }

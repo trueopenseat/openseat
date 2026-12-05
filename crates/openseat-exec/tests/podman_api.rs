@@ -64,11 +64,10 @@ const ANSWERS: [&str; 16] = [
 ];
 
 /// The fixtures that were recorded from a real Podman 4.9.3 by
-/// `tests/research/record-podman-fixtures.sh`. Every other answer was
-/// written from the documentation; the manifest says the same, file by
-/// file. When the recorder's output replaces a fixture, its name moves
-/// here and its manifest entry becomes `recorded`.
-const RECORDED: &[&str] = &[];
+/// `tests/research/record-podman-fixtures.sh`: all of them, on x86_64. An
+/// answer written from the documentation would be left out here; the
+/// manifest says the same, file by file.
+const RECORDED: &[&str] = &ANSWERS;
 
 fn call_named(name: &str) -> Call {
     match name {
@@ -232,16 +231,42 @@ async fn answer(stream: &mut tokio::net::UnixStream, reply: Reply) {
             headers,
             body,
         } => {
+            // An answer recorded as chunked is sent in chunks, as Podman
+            // sent it: its `Transfer-Encoding` header is among `headers`.
+            let chunked = headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("transfer-encoding")
+                    && value.eq_ignore_ascii_case("chunked")
+            });
             let mut out = format!("HTTP/1.1 {status} X\r\n");
             for (name, value) in headers {
                 out.push_str(&format!("{name}: {value}\r\n"));
             }
-            out.push_str(&format!(
-                "Content-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            ));
+            if chunked {
+                out.push_str("Connection: close\r\n\r\n");
+            } else {
+                out.push_str(&format!(
+                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                ));
+            }
             let _ = stream.write_all(out.as_bytes()).await;
-            let _ = stream.write_all(&body).await;
+            if chunked {
+                // Two chunks, so that the client joins them.
+                let (first, rest) = body.split_at(body.len() / 2);
+                for part in [first, rest] {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let _ = stream
+                        .write_all(format!("{:x}\r\n", part.len()).as_bytes())
+                        .await;
+                    let _ = stream.write_all(part).await;
+                    let _ = stream.write_all(b"\r\n").await;
+                }
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+            } else {
+                let _ = stream.write_all(&body).await;
+            }
             let _ = stream.shutdown().await;
         }
         Reply::Raw(bytes) => {

@@ -1,16 +1,16 @@
 {
-  "source": "documentation",
-  "note": "Written from the documentation, not recorded. The answer's `Id` was read by Step 0's script (P1); the body sent is create-instance.json.",
+  "source": "recorded",
+  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
   "call": "create",
   "args": {
-    "image": "e3cc35665ff89db570c6c2a9bf58c672cf016faf77aead5acdbd0e07d23a6b93"
+    "image": "bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731"
   },
   "request": {
     "method": "POST",
     "target": "/v4.0.0/libpod/containers/create",
     "body": {
       "name": "openseat-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
-      "image": "e3cc35665ff89db570c6c2a9bf58c672cf016faf77aead5acdbd0e07d23a6b93",
+      "image": "bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731",
       "entrypoint": [
         "/usr/lib/openseat/shim"
       ],
@@ -183,10 +183,14 @@
   "response": {
     "status": 201,
     "headers": {
-      "Content-Type": "application/json"
+      "Api-Version": "1.41",
+      "Content-Type": "application/json",
+      "Libpod-Api-Version": "4.9.3",
+      "Server": "Libpod/4.9.3 (linux)",
+      "X-Reference-Id": "0xc000790078"
     },
     "body": {
-      "Id": "f391021204b23aa2123e34afa1c6f5170e1417572283709bee253fb9fa0fd3e2",
+      "Id": "c3c2e7a7071a3e66f807c2decc446e7eb18430108a176c7f17fa2b5a321cbaf7",
       "Warnings": []
     }
   }

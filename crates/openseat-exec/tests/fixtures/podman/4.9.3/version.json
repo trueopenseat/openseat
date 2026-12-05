@@ -1,6 +1,6 @@
 {
-  "source": "documentation",
-  "note": "Written from the documentation, not recorded.",
+  "source": "recorded",
+  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
   "call": "version",
   "args": {},
   "request": {
@@ -11,7 +11,11 @@
   "response": {
     "status": 200,
     "headers": {
-      "Content-Type": "application/json"
+      "Api-Version": "1.41",
+      "Content-Type": "application/json",
+      "Libpod-Api-Version": "4.9.3",
+      "Server": "Libpod/4.9.3 (linux)",
+      "X-Reference-Id": "0xc000076638"
     },
     "body": {
       "Platform": {
@@ -28,7 +32,7 @@
             "Experimental": "false",
             "GitCommit": "",
             "GoVersion": "go1.22.2",
-            "KernelVersion": "6.8.0-1017-azure",
+            "KernelVersion": "7.0.0-1018-aws",
             "MinAPIVersion": "4.0.0",
             "Os": "linux"
           }
@@ -42,7 +46,7 @@
         },
         {
           "Name": "OCI Runtime (crun)",
-          "Version": "crun version 1.14.1",
+          "Version": "crun version 1.14.1\ncommit: de537a7965bfbe9992e2cfae0baeb56a08128171\nrundir: /run/user/997/crun\nspec: 1.0.0\n+SYSTEMD +SELINUX +APPARMOR +CAP +SECCOMP +EBPF +WASM:wasmedge +YAJL",
           "Details": {
             "Package": "crun_1.14.1-1_amd64"
           }
@@ -55,7 +59,7 @@
       "GoVersion": "go1.22.2",
       "Os": "linux",
       "Arch": "amd64",
-      "KernelVersion": "6.8.0-1017-azure",
+      "KernelVersion": "7.0.0-1018-aws",
       "BuildTime": "1970-01-01T00:00:00Z"
     }
   }

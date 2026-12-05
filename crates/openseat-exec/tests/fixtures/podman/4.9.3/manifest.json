@@ -6,22 +6,22 @@
     "reference": "the create body of an instance, from tests/research/fixtures/podman-create.json (IMG); not an answer"
   },
   "fixtures": {
-    "create-absent-image.json": "documentation",
     "create-instance.json": "reference",
-    "create.json": "documentation",
-    "delete.json": "documentation",
-    "image-inspect.json": "documentation",
-    "images.json": "documentation",
-    "info.json": "documentation",
-    "inspect.json": "documentation",
-    "kill.json": "documentation",
-    "list.json": "documentation",
-    "ping.json": "documentation",
-    "start.json": "documentation",
-    "stop.json": "documentation",
-    "tag.json": "documentation",
-    "untag.json": "documentation",
-    "version.json": "documentation",
-    "wait.json": "documentation"
+    "create-absent-image.json": "recorded",
+    "create.json": "recorded",
+    "delete.json": "recorded",
+    "image-inspect.json": "recorded",
+    "images.json": "recorded",
+    "info.json": "recorded",
+    "inspect.json": "recorded",
+    "kill.json": "recorded",
+    "list.json": "recorded",
+    "ping.json": "recorded",
+    "start.json": "recorded",
+    "stop.json": "recorded",
+    "tag.json": "recorded",
+    "untag.json": "recorded",
+    "version.json": "recorded",
+    "wait.json": "recorded"
   }
 }

@@ -1,6 +1,6 @@
 {
-  "source": "documentation",
-  "note": "Written from the documentation, not recorded. libpod writes the exit code as text.",
+  "source": "recorded",
+  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
   "call": "wait",
   "args": {
     "id": "openseat-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f"
@@ -13,8 +13,12 @@
   "response": {
     "status": 200,
     "headers": {
-      "Content-Type": "text/plain; charset=us-ascii"
+      "Api-Version": "1.41",
+      "Content-Type": "text/plain; charset=us-ascii",
+      "Libpod-Api-Version": "4.9.3",
+      "Server": "Libpod/4.9.3 (linux)",
+      "X-Reference-Id": "0xc00089c718"
     },
-    "text": "137\n"
+    "body": 137
   }
 }
