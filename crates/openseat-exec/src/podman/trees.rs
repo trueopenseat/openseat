@@ -428,14 +428,17 @@ async fn owned(
 
 /// The end of a call with a time limit for the whole (C127(7)).
 struct Deadline {
-    end: tokio::time::Instant,
+    /// `None` when the limit reaches past what the clock can say: no end.
+    end: Option<tokio::time::Instant>,
     limit: Duration,
 }
 
 impl Deadline {
+    /// Any duration is accepted (C130(1)): one too long for the clock
+    /// (`Duration::MAX`) is no end at all, never an overflow.
     fn new(limit: Duration) -> Deadline {
         Deadline {
-            end: tokio::time::Instant::now() + limit,
+            end: tokio::time::Instant::now().checked_add(limit),
             limit,
         }
     }
@@ -443,9 +446,10 @@ impl Deadline {
     /// What is left of the whole, at most `most`; [`MaintError::OutOfTime`]
     /// when nothing is.
     fn left(&self, most: Duration) -> Result<Duration, MaintError> {
-        let left = self
-            .end
-            .saturating_duration_since(tokio::time::Instant::now());
+        let Some(end) = self.end else {
+            return Ok(most);
+        };
+        let left = end.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
             Err(MaintError::OutOfTime {
                 what: "removing the space",
@@ -484,7 +488,8 @@ async fn remove_spaces_run(
 /// C120(4), C122(7) and C127(2), C127(7)). `uid` is the space's
 /// container-side id. `limit` bounds the whole call: each container waits
 /// at most what is left of it, and once nothing is left, what is not done
-/// stays and the call is [`MaintError::OutOfTime`].
+/// stays and the call is [`MaintError::OutOfTime`]. Any duration is
+/// accepted; one longer than the clock can count is no limit.
 ///
 /// 1.  `data/spaces/<space>` is checked first: when something else is
 ///     there (another id's directory, a link, not a directory), the call
@@ -497,9 +502,13 @@ async fn remove_spaces_run(
 ///     the space's instances and runs that are still there: emptied only
 ///     when it is empty already or every entry in it is `uid`'s, else
 ///     [`MaintError::NotOwned`] and nothing of it is removed (the Hub
-///     removes each directory itself afterwards);
+///     removes each directory itself afterwards). One that is gone
+///     already is covered, with no container (C130(1));
 /// 4.  `data/bundles/<space>` (the runtime user's);
-/// 5.  `data/spaces/<space>`, last.
+/// 5.  `data/spaces/<space>`, last, and only when every earlier step of
+///     this call succeeded (C130(1)): it is what ties the space to its
+///     id, so after a failure it stays, and a repeat of the call finishes.
+///     `SpaceRemoved::data` is then `false`.
 ///
 /// The checks look at the owner, the group and the type, never the mode:
 /// the space owns its trees and may change their modes, and maintenance
@@ -551,7 +560,7 @@ pub async fn remove_space(
     let data_there = owned(maint, &spaces, &name, uid, &[], deadline.left(SHORT_LIMIT)?).await?;
     let mut covered = SpaceRemoved::default();
     let mut first: Option<MaintError> = None;
-    let mut note = |done: Result<(), MaintError>| match done {
+    let note = |first: &mut Option<MaintError>, done: Result<(), MaintError>| match done {
         Ok(()) => true,
         Err(e) => {
             first.get_or_insert(e);
@@ -559,7 +568,10 @@ pub async fn remove_space(
         }
     };
     for run in runs {
-        if note(remove_spaces_run(maint, run, uid, &deadline).await) {
+        if note(
+            &mut first,
+            remove_spaces_run(maint, run, uid, &deadline).await,
+        ) {
             covered.runs.push(run.clone());
         }
     }
@@ -568,7 +580,7 @@ pub async fn remove_space(
             Ok(left) => clear_owned_run_dir(maint, id, uid, left).await,
             Err(e) => Err(e),
         };
-        if note(done) {
+        if note(&mut first, done) {
             covered.run_dirs.push(id.clone());
         }
     }
@@ -597,9 +609,12 @@ pub async fn remove_space(
         Ok(())
     }
     .await;
-    covered.bundles = note(done);
+    covered.bundles = note(&mut first, done);
+    // The proof goes last, and only when everything else went (C130(1)):
+    // after a failure it stays, and the call is repeated.
+    let earlier_failed = first.is_some();
     let done = async {
-        if data_there {
+        if data_there && !earlier_failed {
             let limit = deadline.left(Duration::MAX)?;
             maint
                 .run_ok(
@@ -613,7 +628,7 @@ pub async fn remove_space(
         Ok(())
     }
     .await;
-    covered.data = note(done);
+    covered.data = note(&mut first, done) && !earlier_failed;
     match first {
         None => Ok(covered),
         Some(e) => Err(e),
@@ -630,6 +645,12 @@ async fn clear_owned_run_dir(
     uid: u32,
     limit: Duration,
 ) -> Result<(), MaintError> {
+    // One that is gone already (the Hub removed it after an earlier call)
+    // is covered, and no container is made for it: its mount would be
+    // refused (C130(1)).
+    if !maint.run_dir_there(id).await? {
+        return Ok(());
+    }
     let tree = Tree::RunDir(id.to_owned());
     let ended = maint
         .run(&MaintOp::ClearOwned { uid }, &tree, None, limit)

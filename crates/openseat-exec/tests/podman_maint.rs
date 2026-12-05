@@ -82,15 +82,19 @@ struct Script {
     start_refused: Option<u16>,
     /// `wait` never answers in time.
     wait_hangs: bool,
+    /// `wait` answers only after this long.
+    wait_delay: Option<Duration>,
     /// Containers `list` answers besides those the fake made and that are
     /// not deleted.
     listed: Vec<Value>,
     /// What changes the inspect answer from what Podman is assumed to
     /// report for the body (`support/assumed_inspect.rs`).
     inspect_change: Option<fn(&mut Value)>,
-    /// When the create body mounts an operation directory, a writer that
-    /// keeps adding files in it, as the runtime user could (stopped by
-    /// [`Fake::stop_writers`]): (the transfer directory's host path).
+    /// When the create body mounts an operation directory, [`Writers`]
+    /// that keep adding files in it, as the runtime user could, with a
+    /// head start before `create` answers (stopped by
+    /// [`Fake::stop_writers`], by the fake's end, or after
+    /// [`WRITE_TIME`]): (the transfer directory's host path).
     fill_op_dir: Option<PathBuf>,
     /// `create` makes the container and then answers only after 30 s.
     create_hangs: bool,
@@ -117,6 +121,7 @@ impl Default for Script {
             init_refused: None,
             start_refused: None,
             wait_hangs: false,
+            wait_delay: None,
             listed: Vec::new(),
             inspect_change: None,
             fill_op_dir: None,
@@ -140,6 +145,9 @@ struct World {
     /// The operation directories a `maint clear` emptied, each with its
     /// mode when the container was made.
     cleared: Vec<(String, u32)>,
+    /// Why the writers of [`Script::fill_op_dir`] did not get their head
+    /// start, if they did not.
+    writers_failed: Option<String>,
 }
 
 struct Fake {
@@ -225,46 +233,157 @@ fn recorded(name: &str) -> Value {
     serde_json::from_str::<Value>(&text).unwrap()["response"]["body"].clone()
 }
 
-/// Keeps adding files to the operation directory a create body mounts,
-/// as the runtime user could, until `stop`.
-fn start_writer(body: &Value, transfer: &Path, stop: Arc<AtomicBool>) {
-    let Some(op) = mounted_op_dir(body) else {
-        return;
-    };
-    // Through a descriptor of the operation directory itself, as a writer
-    // that opened it before the Hub closed it would; four of them, so the
-    // directory is never found empty.
-    let dir = transfer.join(op);
-    let written = Arc::new(AtomicU64::new(0));
-    for writer in 0..4 {
-        let written = written.clone();
-        let fd = rustix::fs::open(
-            &dir,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
-            rustix::fs::Mode::empty(),
-        )
-        .unwrap();
-        let stop = stop.clone();
-        std::thread::spawn(move || {
-            let mut n = 0u64;
-            while !stop.load(Ordering::Relaxed) {
-                n += 1;
-                let name = format!("w{writer}-{n}");
-                let r = rustix::fs::openat(
-                    &fd,
-                    name.as_str(),
-                    rustix::fs::OFlags::CREATE | rustix::fs::OFlags::WRONLY,
-                    rustix::fs::Mode::from_bits_truncate(0o644),
-                );
-                if r.is_ok() {
-                    written.fetch_add(1, Ordering::Relaxed);
+/// How long a test of this program may run at most: past it, the program
+/// stops with a message (see [`hard_limit`]).
+const TEST_LIMIT: Duration = Duration::from_secs(300);
+
+/// The hard limit of the test on this thread: unless what this returns is
+/// dropped (the test ended, or failed) within [`TEST_LIMIT`], the program
+/// says which test did not end and exits with a failure. A test that is
+/// stuck, even with every thread of its runtime blocked, so fails with a
+/// message and never hangs the job.
+fn hard_limit() -> std::sync::mpsc::Sender<()> {
+    use std::io::Write as _;
+    let name = std::thread::current().name().unwrap_or("a test").to_owned();
+    let (ended, watch) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = watch.recv_timeout(TEST_LIMIT) {
+            // Straight to the standard error: what a test prints is
+            // captured, and lost when the program exits.
+            let _ = writeln!(
+                std::io::stderr(),
+                "\nthe test `{name}` did not end within its hard limit of {TEST_LIMIT:?}; the \
+                 test program stops"
+            );
+            std::process::exit(101);
+        }
+    });
+    ended
+}
+
+/// How long writers add files at most, whatever else happens: what they
+/// write stays bounded even when a test fails before it stops them.
+const WRITE_TIME: Duration = Duration::from_secs(120);
+
+/// How many files the writers make before the Hub begins, so that the
+/// directory is already full, and how long that may take at most.
+const HEAD_START: u64 = 20_000;
+const HEAD_START_TIME: Duration = Duration::from_secs(60);
+
+/// Four threads that keep adding files to a directory through descriptors
+/// of it, as the runtime user could, until `stop` and for at most
+/// [`WRITE_TIME`]. A writer whose create fails stops and says why.
+struct Writers {
+    written: Arc<AtomicU64>,
+    failed: Arc<Mutex<Option<String>>>,
+    started: Instant,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Writers {
+    fn start(dir: &Path, stop: &Arc<AtomicBool>) -> Writers {
+        let written = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(Mutex::new(None));
+        let started = Instant::now();
+        let mut threads = Vec::new();
+        // Through a descriptor of the directory itself, as a writer that
+        // opened it before the Hub closed it would; four of them, so the
+        // directory is never found empty.
+        for writer in 0..4 {
+            let fd = rustix::fs::open(
+                dir,
+                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap();
+            let (stop, written, failed) = (stop.clone(), written.clone(), failed.clone());
+            threads.push(std::thread::spawn(move || {
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) && started.elapsed() < WRITE_TIME {
+                    n += 1;
+                    let name = format!("w{writer}-{n}");
+                    match rustix::fs::openat(
+                        &fd,
+                        name.as_str(),
+                        rustix::fs::OFlags::CREATE | rustix::fs::OFlags::WRONLY,
+                        rustix::fs::Mode::from_bits_truncate(0o644),
+                    ) {
+                        Ok(_) => {
+                            written.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            failed
+                                .lock()
+                                .unwrap()
+                                .get_or_insert_with(|| format!("cannot make `{name}`: {e}"));
+                            return;
+                        }
+                    }
                 }
-            }
-        });
+            }));
+        }
+        Writers {
+            written,
+            failed,
+            started,
+            threads,
+        }
     }
-    // A head start: the directory is already full when the Hub begins.
-    while written.load(Ordering::Relaxed) < 20_000 {
-        std::thread::sleep(Duration::from_millis(5));
+
+    /// The head start: `None` while it runs; then whether the writers made
+    /// [`HEAD_START`] files, or why they did not within [`HEAD_START_TIME`].
+    fn head_start(&self) -> Option<Result<(), String>> {
+        let written = self.written.load(Ordering::Relaxed);
+        if written >= HEAD_START {
+            return Some(Ok(()));
+        }
+        if let Some(why) = self.failed.lock().unwrap().clone() {
+            return Some(Err(format!(
+                "a writer stopped after {written} files of the head start: {why}"
+            )));
+        }
+        if self.started.elapsed() >= HEAD_START_TIME {
+            return Some(Err(format!(
+                "the writers made {written} files of the head start of {HEAD_START} within \
+                 {HEAD_START_TIME:?}"
+            )));
+        }
+        None
+    }
+
+    /// Waits for the writers to end (they must have been stopped).
+    fn join(self) {
+        for thread in self.threads {
+            thread.join().unwrap();
+        }
+    }
+}
+
+/// Sets its flag when dropped: writers stop also when a test fails.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Starts [`Writers`] in the operation directory a create body mounts,
+/// and waits for their head start without blocking the runtime's thread.
+/// A head start that fails stops them and is said by
+/// [`Fake::writers_failed`].
+async fn start_writer(body: &Value, transfer: &Path, stop: &Arc<AtomicBool>) -> Option<String> {
+    let op = mounted_op_dir(body)?;
+    let writers = Writers::start(&transfer.join(op), stop);
+    loop {
+        match writers.head_start() {
+            None => tokio::time::sleep(Duration::from_millis(5)).await,
+            Some(Ok(())) => return None,
+            Some(Err(why)) => {
+                stop.store(true, Ordering::Relaxed);
+                return Some(why);
+            }
+        }
     }
 }
 
@@ -284,18 +403,28 @@ fn mounted_op_dir(body: &Value) -> Option<String> {
 /// whatever the runtime user made there), and returns its name and mode;
 /// an `unpack` or a `pack` gets `plant` directories in it, each holding
 /// an empty one.
-fn act_on_op_dir(body: &Value, transfer: &Path, plant: usize) -> Option<(String, u32)> {
+///
+/// The fake empties it quickly, within the create's time limit even on a
+/// slow file system: files are removed, and directories are moved to
+/// `trash` (the fake's own, removed with it), not removed one by one.
+fn act_on_op_dir(
+    body: &Value,
+    transfer: &Path,
+    plant: usize,
+    trash: &Path,
+) -> Option<(String, u32)> {
     let op = mounted_op_dir(body)?;
     let host = transfer.join(&op);
     match body["command"][1].as_str() {
         Some("clear") => {
             let mode = std::fs::metadata(&host).unwrap().mode() & 0o7777;
-            for entry in std::fs::read_dir(&host).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    std::fs::remove_dir_all(&path).unwrap();
+            std::fs::create_dir_all(trash).unwrap();
+            for (n, entry) in std::fs::read_dir(&host).unwrap().enumerate() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    std::fs::rename(entry.path(), trash.join(format!("{op}-{n}"))).unwrap();
                 } else {
-                    std::fs::remove_file(&path).unwrap();
+                    std::fs::remove_file(entry.path()).unwrap();
                 }
             }
             Some((op, mode))
@@ -325,11 +454,13 @@ impl Fake {
         let stopping = stop.clone();
         // The kind compares once initialised.
         let inspected = recorded("inspect-initialized");
+        let trash = dir.join("trash");
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
+                let trash = trash.clone();
                 let log = log.clone();
                 let script = script.clone();
                 let world = shared.clone();
@@ -375,11 +506,20 @@ impl Fake {
                                 world.bodies.insert(id.clone(), body.clone());
                                 id
                             };
-                            if let Some(transfer) = &script.fill_op_dir {
-                                start_writer(&body, transfer, stopping.clone());
+                            if let Some(transfer) = &script.fill_op_dir
+                                && let Some(why) = start_writer(&body, transfer, &stopping).await
+                            {
+                                world.lock().unwrap().writers_failed.get_or_insert(why);
                             }
-                            if let Some(transfer) = &script.transfer {
-                                let cleared = act_on_op_dir(&body, transfer, script.plant_dirs);
+                            if let Some(transfer) = script.transfer.clone() {
+                                // On a thread for blocking work: the
+                                // runtime's thread, the test's, stays free.
+                                let (plant, trash) = (script.plant_dirs, trash.clone());
+                                let cleared = tokio::task::spawn_blocking(move || {
+                                    act_on_op_dir(&body, &transfer, plant, &trash)
+                                })
+                                .await
+                                .expect("the fake's work on the operation directory");
                                 world.lock().unwrap().cleared.extend(cleared);
                             }
                             if script.create_hangs {
@@ -430,6 +570,9 @@ impl Fake {
                     } else if path.ends_with("/wait") {
                         if script.wait_hangs {
                             tokio::time::sleep(Duration::from_secs(30)).await;
+                        }
+                        if let Some(delay) = script.wait_delay {
+                            tokio::time::sleep(delay).await;
                         }
                         let n = world.lock().unwrap().made;
                         let code = script
@@ -506,6 +649,12 @@ impl Fake {
         self.stop.store(true, Ordering::Relaxed);
     }
 
+    /// Why the writers [`Script::fill_op_dir`] started did not get their
+    /// head start, if they did not.
+    fn writers_failed(&self) -> Option<String> {
+        self.world.lock().unwrap().writers_failed.clone()
+    }
+
     /// The containers made and not deleted.
     fn alive(&self) -> usize {
         self.world.lock().unwrap().alive.len()
@@ -564,6 +713,9 @@ fn layout() -> Layout {
         std::fs::create_dir_all(dir).unwrap();
     }
     std::fs::set_permissions(&trees.transfer, PermissionsExt::from_mode(0o3730)).unwrap();
+    // The runtime directory the tests of `remove_space` name: there (the
+    // Hub looks before it makes a container for it).
+    std::fs::create_dir(trees.run_i.join("i1")).unwrap();
     Layout { _root: root, trees }
 }
 
@@ -615,6 +767,7 @@ fn maint(fake: &Fake, layout: &Layout) -> Maint {
         HUB.into(),
         MaintLimits::default(),
         Transfer::open(&layout.trees, me()).unwrap(),
+        layout.trees.run_i.clone(),
     )
 }
 
@@ -738,6 +891,7 @@ fn strs(words: &[String]) -> Vec<&str> {
 
 #[tokio::test]
 async fn prepare_categories_mounts_data_and_makes_the_four() {
+    let _limit = hard_limit();
     // Each category: nothing there (3), then made (0).
     let fake = Fake::start(Script {
         codes: vec![3, 0, 3, 0, 3, 0, 3, 0],
@@ -772,6 +926,7 @@ async fn prepare_categories_mounts_data_and_makes_the_four() {
 
 #[tokio::test]
 async fn prepare_space_mounts_the_category_only() {
+    let _limit = hard_limit();
     let fake = Fake::start(Script {
         codes: vec![3, 0],
         ..Script::default()
@@ -800,6 +955,7 @@ async fn prepare_space_mounts_the_category_only() {
 /// only with the owner and mode asked for.
 #[tokio::test]
 async fn prepare_space_takes_a_directory_only_as_asked() {
+    let _limit = hard_limit();
     // There, as asked (0): one container, read-only, nothing made.
     let fake = Fake::start(Script::default());
     let layout = layout();
@@ -893,6 +1049,7 @@ async fn prepare_space_takes_a_directory_only_as_asked() {
 
 #[tokio::test]
 async fn a_spaces_bundles_and_a_runs_directory_are_the_runtime_users() {
+    let _limit = hard_limit();
     let fake = Fake::start(Script {
         codes: vec![3, 0, 3, 0, 3, 0, 3, 0, 0],
         ..Script::default()
@@ -943,6 +1100,7 @@ async fn a_spaces_bundles_and_a_runs_directory_are_the_runtime_users() {
 
 #[tokio::test]
 async fn remove_space_removes_both_trees_by_their_categories() {
+    let _limit = hard_limit();
     let fake = Fake::start(Script::default());
     let layout = layout();
     let m = maint(&fake, &layout);
@@ -992,6 +1150,7 @@ async fn remove_space_removes_both_trees_by_their_categories() {
 /// other tree is still tried.
 #[tokio::test]
 async fn remove_space_removes_its_runs_and_a_left_run_keeps_the_id() {
+    let _limit = hard_limit();
     let runs = vec!["r1".to_owned(), "r2".to_owned()];
     let dirs = vec!["i1".to_owned()];
     let fake = Fake::start(Script::default());
@@ -1029,7 +1188,8 @@ async fn remove_space_removes_its_runs_and_a_left_run_keeps_the_id() {
         &["maint", "clear", &dir, "10001"],
     );
     // The first run's removal fails: not `Ok`, so the caller keeps the
-    // space's container id (C104); the rest was still removed.
+    // space's container id (C104); the rest was still removed, but the
+    // data directory, which stays after a failure (C130(1)).
     let fake = Fake::start(Script {
         codes: vec![0, 0, 1, 0],
         ..Script::default()
@@ -1042,11 +1202,18 @@ async fn remove_space_removes_its_runs_and_a_left_run_keeps_the_id() {
         matches!(&err, MaintError::Failed { op: "remove", status: 1, tree } if tree == Path::new(&data("runs"))),
         "{err}"
     );
-    assert_eq!(fake.creates().len(), 9, "every tree was still tried");
+    assert_eq!(fake.creates().len(), 8, "every other tree was still tried");
+    assert!(
+        fake.creates()
+            .iter()
+            .all(|b| b["command"][1] != "remove" || b["command"][2] != json!(data("spaces"))),
+        "the data directory stays"
+    );
 }
 
 #[tokio::test]
 async fn remove_space_fails_while_a_tree_is_left() {
+    let _limit = hard_limit();
     // The bundles' removal is refused: not `Ok`, so the caller keeps the
     // space's container id (C104).
     let fake = Fake::start(Script {
@@ -1076,6 +1243,7 @@ async fn remove_space_fails_while_a_tree_is_left() {
 /// there".
 #[tokio::test]
 async fn remove_space_removes_only_what_is_the_spaces() {
+    let _limit = hard_limit();
     let layout = layout();
     let words = |fake: &Fake| -> Vec<(String, String)> {
         fake.creates()
@@ -1139,7 +1307,8 @@ async fn remove_space_removes_only_what_is_the_spaces() {
     );
     assert_eq!(fake.creates().len(), 1);
     // A run whose `output` is another id's (4 for the run's one check):
-    // nothing of that run is removed; the space's own trees still are.
+    // nothing of that run is removed; the bundles still are, and the data
+    // directory stays (C130(1)).
     let fake = Fake::start(Script {
         codes: vec![0, 4, 0],
         ..Script::default()
@@ -1157,9 +1326,13 @@ async fn remove_space_removes_only_what_is_the_spaces() {
         .filter(|(word, _)| word == "remove")
         .map(|(_, name)| name)
         .collect();
-    assert_eq!(removed, [name.clone(), name.clone()]);
+    assert_eq!(removed, std::slice::from_ref(&name));
+    assert_eq!(
+        fake.creates().last().unwrap()["command"][2],
+        json!(data("bundles"))
+    );
     // A runtime directory with an entry of another id (4): refused and
-    // left; the rest still goes.
+    // left; the bundles still go, the data directory stays.
     let fake = Fake::start(Script {
         codes: vec![0, 4, 0],
         ..Script::default()
@@ -1178,7 +1351,6 @@ async fn remove_space_removes_only_what_is_the_spaces() {
         [
             ("clear".to_owned(), dir.clone()),
             ("owns".to_owned(), data(&format!("bundles/{name}"))),
-            ("remove".to_owned(), name.clone()),
             ("remove".to_owned(), name.clone()),
         ]
     );
@@ -1225,6 +1397,7 @@ async fn remove_space_removes_only_what_is_the_spaces() {
 /// container's own timeout).
 #[tokio::test]
 async fn remove_space_ends_within_its_limit() {
+    let _limit = hard_limit();
     let layout = layout();
     let fake = Fake::start(Script {
         wait_hangs: true,
@@ -1243,6 +1416,34 @@ async fn remove_space_ends_within_its_limit() {
     assert!(began.elapsed() < limit + LIMIT, "{:?}", began.elapsed());
     assert!(matches!(err, MaintError::TimedOut { .. }), "{err}");
     assert_eq!(fake.creates().len(), 1);
+    // [C130(1); review M4] Each container answers in 1.5 s: the data
+    // directory's check ends in time, the next container gets only what is
+    // left of the 2 s and does not end in it, and nothing more is made.
+    let fake = Fake::start(Script {
+        wait_delay: Some(Duration::from_millis(1500)),
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let began = Instant::now();
+    let err = trees::remove_space(&m, space(), 10001, &runs, &[], limit)
+        .await
+        .unwrap_err();
+    assert!(began.elapsed() < limit + LIMIT, "{:?}", began.elapsed());
+    assert!(
+        matches!(
+            err,
+            MaintError::TimedOut { .. } | MaintError::OutOfTime { .. }
+        ),
+        "{err}"
+    );
+    let made = fake.creates().len();
+    assert!((2..=3).contains(&made), "{made}");
+    // [review M5] Any duration is a limit, the longest included.
+    let fake = Fake::start(Script::default());
+    let m = maint(&fake, &layout);
+    trees::remove_space(&m, space(), 10001, &[], &[], Duration::MAX)
+        .await
+        .unwrap();
     // With no time left, nothing is made: out of time, to be tried again.
     let fake = Fake::start(Script::default());
     let m = maint(&fake, &layout);
@@ -1256,6 +1457,7 @@ async fn remove_space_ends_within_its_limit() {
 
 #[tokio::test]
 async fn empty_run_dir_mounts_that_directory_alone() {
+    let _limit = hard_limit();
     let fake = Fake::start(Script::default());
     let layout = layout();
     let m = maint(&fake, &layout);
@@ -1278,6 +1480,7 @@ async fn empty_run_dir_mounts_that_directory_alone() {
 
 #[tokio::test]
 async fn crossing_in_and_out_mount_one_tree_and_one_operation_directory() {
+    let _limit = hard_limit();
     let fake = Fake::start(Script::default());
     let layout = layout();
     let m = maint(&fake, &layout);
@@ -1344,6 +1547,7 @@ async fn crossing_in_and_out_mount_one_tree_and_one_operation_directory() {
 
 #[tokio::test]
 async fn an_operation_directory_is_removed_after_a_failed_operation() {
+    let _limit = hard_limit();
     let hub = tempfile::tempdir().unwrap();
     let from = hub.path().join("bundle");
     std::fs::create_dir(&from).unwrap();
@@ -1416,6 +1620,7 @@ async fn an_operation_directory_is_removed_after_a_failed_operation() {
 
 #[tokio::test]
 async fn at_start_left_over_containers_and_operation_directories_are_removed() {
+    let _limit = hard_limit();
     let mine = |n: usize, role: &str| {
         json!({
             "Id": container_id(1000 + n),
@@ -1501,6 +1706,7 @@ fn other_entrypoint(answer: &mut Value) {
 
 #[tokio::test]
 async fn a_maintenance_container_that_differs_is_deleted_before_it_starts() {
+    let _limit = hard_limit();
     for (change, what) in [
         (copied_up as fn(&mut Value), "the memory-backed mounts"),
         (other_entrypoint, "the entrypoint"),
@@ -1545,6 +1751,7 @@ async fn a_maintenance_container_that_differs_is_deleted_before_it_starts() {
 /// it is left but never ran (as after a refused start).
 #[tokio::test]
 async fn a_refused_init_is_deleted_and_never_started() {
+    let _limit = hard_limit();
     let layout = layout();
     let fake = Fake::start(Script {
         init_refused: Some(500),
@@ -1573,6 +1780,7 @@ async fn a_refused_init_is_deleted_and_never_started() {
 
 #[tokio::test]
 async fn a_refused_start_is_deleted_and_a_lost_create_is_counted() {
+    let _limit = hard_limit();
     let layout = layout();
     // A start the runtime refused: the container is deleted, nothing is
     // left.
@@ -1626,6 +1834,7 @@ async fn a_refused_start_is_deleted_and_a_lost_create_is_counted() {
 
 #[tokio::test]
 async fn a_container_that_may_still_run_keeps_its_tree_busy() {
+    let _limit = hard_limit();
     let layout = layout();
     let fake = Fake::start(Script {
         wait_hangs: true,
@@ -1709,6 +1918,7 @@ async fn a_container_that_may_still_run_keeps_its_tree_busy() {
 /// start then fails, and the other space waits).
 #[tokio::test]
 async fn a_leftover_beneath_one_name_stops_no_other() {
+    let _limit = hard_limit();
     let layout = layout();
     let other: SpaceId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
     let mine = data(&format!("spaces/{}", space()));
@@ -1767,6 +1977,7 @@ async fn a_leftover_beneath_one_name_stops_no_other() {
 
 #[tokio::test]
 async fn above_the_bound_of_leftovers_nothing_is_made() {
+    let _limit = hard_limit();
     let layout = layout();
     let fake = Fake::start(Script::default());
     fake.deletes_fail(true);
@@ -1813,6 +2024,7 @@ fn listed(n: usize, state: &str, mounts: &[String]) -> Value {
 /// counted or busy), or `may_run` taking every state as ended.
 #[tokio::test]
 async fn a_left_over_that_cannot_be_deleted_is_counted_across_a_restart() {
+    let _limit = hard_limit();
     let layout = layout();
     let x = |id: &str| format!("{RUN_ROOT}/i/{id}");
     let fake = Fake::start(Script {
@@ -1866,6 +2078,7 @@ async fn a_left_over_that_cannot_be_deleted_is_counted_across_a_restart() {
 /// drop not keeping the name (`dropped` is then empty).
 #[tokio::test]
 async fn an_operation_dropped_after_its_create_counts_its_container() {
+    let _limit = hard_limit();
     let layout = layout();
     let hub = tempfile::tempdir().unwrap();
     let from = hub.path().join("bundle");
@@ -1954,6 +2167,7 @@ async fn an_operation_dropped_after_its_create_counts_its_container() {
 /// counting only what is left (the ninth is then made).
 #[tokio::test]
 async fn operations_under_way_count_against_the_bound() {
+    let _limit = hard_limit();
     // Eight left at most, inside the reserve of containers per entry; the
     // rest of the reserve is for probes and self-tests (4.3-D, 4.3-F).
     assert_eq!(maint::CONTAINER_RESERVE, 32);
@@ -2004,6 +2218,7 @@ async fn operations_under_way_count_against_the_bound() {
 
 #[tokio::test]
 async fn a_crossing_whose_operation_directory_keeps_filling_ends_and_says_so() {
+    let _limit = hard_limit();
     let layout = layout();
     let hub = tempfile::tempdir().unwrap();
     let from = hub.path().join("bundle");
@@ -2019,18 +2234,25 @@ async fn a_crossing_whose_operation_directory_keeps_filling_ends_and_says_so() {
     });
     let m = maint(&fake, &layout);
     let started = Instant::now();
-    let err = m
-        .cross_in(
+    // The crossing ends by its own bound; one that does not fails here,
+    // with what it was doing, and does not hang.
+    let crossing = tokio::time::timeout(
+        HEAD_START_TIME + transfer::REMOVE_TIME + Duration::from_secs(60),
+        m.cross_in(
             &from,
             &Tree::Bundle(space(), "b1".into()),
             (0, 0),
             LIMITS,
             LIMIT,
-        )
-        .await
-        .unwrap_err();
+        ),
+    )
+    .await;
     // The writers stop at once: what follows does not race them.
     fake.stop_writers();
+    assert_eq!(fake.writers_failed(), None, "the writers' head start");
+    let err = crossing
+        .expect("the crossing did not end by its bound")
+        .unwrap_err();
     assert!(
         started.elapsed() < transfer::REMOVE_TIME + Duration::from_secs(10),
         "the removal was bounded"
@@ -2084,6 +2306,7 @@ async fn a_crossing_whose_operation_directory_keeps_filling_ends_and_says_so() {
 /// mode 0700).
 #[tokio::test]
 async fn an_operation_directory_the_hub_cannot_empty_is_handed_to_maintenance() {
+    let _limit = hard_limit();
     let layout = layout();
     let hub = tempfile::tempdir().unwrap();
     let from = hub.path().join("bundle");
@@ -2144,6 +2367,7 @@ async fn an_operation_directory_the_hub_cannot_empty_is_handed_to_maintenance() 
 
 #[test]
 fn clean_counts_what_is_not_the_hubs_and_keeps_no_name_of_it() {
+    let _limit = hard_limit();
     let layout = layout();
     let transfer = Transfer::open(&layout.trees, me()).unwrap();
     for n in 0..5000 {
@@ -2164,6 +2388,7 @@ fn clean_counts_what_is_not_the_hubs_and_keeps_no_name_of_it() {
 
 #[test]
 fn an_operation_directory_is_the_hubs_random_and_0770() {
+    let _limit = hard_limit();
     let layout = layout();
     let transfer = Transfer::open(&layout.trees, me()).unwrap();
     let a = OpDir::make(&transfer).unwrap();
@@ -2196,6 +2421,7 @@ fn an_operation_directory_is_the_hubs_random_and_0770() {
 
 #[test]
 fn transfer_is_refused_unless_it_is_the_set_ups() {
+    let _limit = hard_limit();
     let layout = layout();
     // Not sticky.
     std::fs::set_permissions(&layout.trees.transfer, PermissionsExt::from_mode(0o2730)).unwrap();
@@ -2224,6 +2450,7 @@ fn transfer_is_refused_unless_it_is_the_set_ups() {
 
 #[test]
 fn an_archive_crosses_both_ways_by_the_rules() {
+    let _limit = hard_limit();
     let layout = layout();
     let transfer = Transfer::open(&layout.trees, me()).unwrap();
     let hub = tempfile::tempdir().unwrap();
@@ -2256,6 +2483,7 @@ fn an_archive_crosses_both_ways_by_the_rules() {
 /// unpacked made a directory the Hub cannot write.
 #[test]
 fn a_refused_archive_leaves_its_directory_empty() {
+    let _limit = hard_limit();
     let layout = layout();
     let transfer = Transfer::open(&layout.trees, me()).unwrap();
     let hub = tempfile::tempdir().unwrap();
@@ -2329,6 +2557,7 @@ fn planted(op: &OpDir, bytes: &[u8]) {
 
 #[test]
 fn the_hubs_side_refuses_a_hostile_archive_naming_the_entry() {
+    let _limit = hard_limit();
     let layout = layout();
     let transfer = Transfer::open(&layout.trees, me()).unwrap();
     let hub = tempfile::tempdir().unwrap();
@@ -2403,6 +2632,7 @@ fn the_hubs_side_refuses_a_hostile_archive_naming_the_entry() {
 
 #[test]
 fn the_archive_itself_must_be_one_regular_file_of_bounded_size() {
+    let _limit = hard_limit();
     let layout = layout();
     let transfer = Transfer::open(&layout.trees, me()).unwrap();
     let hub = tempfile::tempdir().unwrap();
@@ -2463,6 +2693,7 @@ fn the_archive_itself_must_be_one_regular_file_of_bounded_size() {
 
 #[test]
 fn a_record_is_a_claim_and_anything_refused_is_no_record() {
+    let _limit = hard_limit();
     let dir = tempfile::tempdir().unwrap();
     let fd = rustix::fs::open(
         dir.path(),
@@ -2522,6 +2753,7 @@ fn a_record_is_a_claim_and_anything_refused_is_no_record() {
 
 #[test]
 fn the_trees_are_checked_against_the_set_ups_modes() {
+    let _limit = hard_limit();
     let root = tempfile::tempdir().unwrap();
     let trees = Trees::at(&root.path().join("d"), &root.path().join("r"));
     let socket_dir = root.path().join("s");
@@ -2614,6 +2846,7 @@ fn the_trees_are_checked_against_the_set_ups_modes() {
 
 #[test]
 fn categories_are_mounted_by_maintenance_only() {
+    let _limit = hard_limit();
     let plan_for = |role| {
         let mut labels = BTreeMap::new();
         labels.insert("openseat.hub".to_owned(), HUB.to_owned());
@@ -2701,6 +2934,7 @@ fn categories_are_mounted_by_maintenance_only() {
 /// its tree free).
 #[tokio::test]
 async fn a_housekeeping_overlapping_an_operation_keeps_its_leftover() {
+    let _limit = hard_limit();
     let layout = layout();
     let fake = Fake::start(Script {
         wait_hangs: true,
@@ -2743,6 +2977,7 @@ async fn a_housekeeping_overlapping_an_operation_keeps_its_leftover() {
 /// the skip (the crossing's directory is then removed under it).
 #[tokio::test]
 async fn a_housekeeping_during_a_crossing_leaves_its_directory() {
+    let _limit = hard_limit();
     let layout = layout();
     let hub = tempfile::tempdir().unwrap();
     let from = hub.path().join("bundle");
@@ -2805,43 +3040,25 @@ async fn a_housekeeping_during_a_crossing_leaves_its_directory() {
 /// then 1, and the dropped operation's directory is not counted).
 #[test]
 fn a_clean_keeps_what_was_counted_while_it_ran() {
+    let _limit = hard_limit();
     let layout = layout();
     let transfer = Transfer::open(&layout.trees, me()).unwrap();
     // Left by a stopped Hub, and kept filling by the runtime user.
     let stopped = Transfer::open(&layout.trees, me()).unwrap();
     let left = OpDir::make(&stopped).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    let written = Arc::new(AtomicU64::new(0));
-    let mut writers = Vec::new();
-    for writer in 0..4 {
-        let fd = rustix::fs::open(
-            left.host_path(),
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
-            rustix::fs::Mode::empty(),
-        )
-        .unwrap();
-        let (stop, written) = (stop.clone(), written.clone());
-        writers.push(std::thread::spawn(move || {
-            let mut n = 0u64;
-            while !stop.load(Ordering::Relaxed) {
-                n += 1;
-                let name = format!("w{writer}-{n}");
-                if rustix::fs::openat(
-                    &fd,
-                    name.as_str(),
-                    rustix::fs::OFlags::CREATE | rustix::fs::OFlags::WRONLY,
-                    rustix::fs::Mode::from_bits_truncate(0o644),
-                )
-                .is_ok()
-                {
-                    written.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }));
-    }
+    // The writers stop also when this test fails.
+    let _stop = StopOnDrop(stop.clone());
+    let writers = Writers::start(&left.host_path(), &stop);
     std::mem::forget(left);
-    while written.load(Ordering::Relaxed) < 20_000 {
-        std::thread::sleep(Duration::from_millis(5));
+    let head_start = loop {
+        match writers.head_start() {
+            None => std::thread::sleep(Duration::from_millis(5)),
+            Some(done) => break done,
+        }
+    };
+    if let Err(why) = head_start {
+        panic!("the writers' head start: {why}");
     }
     // This process counted one before the clean began.
     let before = OpDir::make(&transfer).unwrap();
@@ -2858,9 +3075,7 @@ fn a_clean_keeps_what_was_counted_while_it_ran() {
     drop(during);
     let cleaned = cleaning.join().unwrap().unwrap();
     stop.store(true, Ordering::Relaxed);
-    for writer in writers {
-        writer.join().unwrap();
-    }
+    writers.join();
     assert_eq!(cleaned.kept, 1, "{cleaned:?}");
     // Counted before, kept by the clean, counted during it: what the clean
     // found replaces the first, the last stays.
@@ -2875,6 +3090,7 @@ fn a_clean_keeps_what_was_counted_while_it_ran() {
 /// counted at once, and a ninth container can be made).
 #[tokio::test]
 async fn a_lost_create_stays_counted_until_its_time_limit_has_passed() {
+    let _limit = hard_limit();
     let layout = layout();
     let fake = Fake::start(Script {
         create_lost_unmade: true,
@@ -2908,6 +3124,7 @@ async fn a_lost_create_stays_counted_until_its_time_limit_has_passed() {
 /// then left full, and the error says so).
 #[test]
 fn a_refused_archive_with_many_directories_leaves_its_directory_empty() {
+    let _limit = hard_limit();
     let layout = layout();
     let transfer = Transfer::open(&layout.trees, me()).unwrap();
     let hub = tempfile::tempdir().unwrap();
@@ -2933,4 +3150,78 @@ fn a_refused_archive_with_many_directories_leaves_its_directory_empty() {
     );
     assert_eq!(std::fs::read_dir(&into).unwrap().count(), 0);
     op.remove().unwrap();
+}
+
+/// [C130(1); review M1] The data directory, which ties the space to its
+/// id, is removed only when every earlier step of the call succeeded: when
+/// the bundles' removal fails it stays, and a repeat finishes. Mutation
+/// caught: the data directory removed after an earlier failure (the first
+/// call then sends its `remove`).
+#[tokio::test]
+async fn remove_space_keeps_its_data_directory_after_a_failure() {
+    let _limit = hard_limit();
+    let layout = layout();
+    let name = space().to_string();
+    // The data directory's check (0), the bundles' check (0), the bundles'
+    // removal refused (1).
+    let fake = Fake::start(Script {
+        codes: vec![0, 0, 1, 0],
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let err = trees::remove_space(&m, space(), 10001, &[], &[], LIMIT)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, MaintError::Failed { op: "remove", tree, .. } if tree == Path::new(&data("bundles"))),
+        "{err}"
+    );
+    let removed: Vec<Value> = fake
+        .creates()
+        .iter()
+        .filter(|b| b["command"][1] == "remove")
+        .map(|b| b["command"][2].clone())
+        .collect();
+    assert_eq!(
+        removed,
+        [json!(data("bundles"))],
+        "the data directory stays"
+    );
+    assert_eq!(fake.creates().len(), 3);
+    // The repeat finds it there, still the space's, and finishes.
+    let fake = Fake::start(Script::default());
+    let m = maint(&fake, &layout);
+    let covered = trees::remove_space(&m, space(), 10001, &[], &[], LIMIT)
+        .await
+        .unwrap();
+    assert!(covered.data && covered.bundles);
+    assert_eq!(
+        fake.creates().last().unwrap()["command"],
+        json!(["maint", "remove", data("spaces"), name])
+    );
+}
+
+/// [C130(1); review M2] A runtime directory that is gone already is
+/// covered, and no container is made for it (its mount would be refused).
+/// Mutation caught: the look before the container left out (a `clear` of
+/// it is then sent).
+#[tokio::test]
+async fn remove_space_skips_a_runtime_directory_that_is_gone() {
+    let _limit = hard_limit();
+    let layout = layout();
+    let fake = Fake::start(Script::default());
+    let m = maint(&fake, &layout);
+    let dirs = vec!["i1".to_owned(), "gone".to_owned()];
+    let covered = trees::remove_space(&m, space(), 10001, &[], &dirs, LIMIT)
+        .await
+        .unwrap();
+    assert_eq!(covered.run_dirs, dirs);
+    let cleared: Vec<Value> = fake
+        .creates()
+        .iter()
+        .filter(|b| b["command"][1] == "clear")
+        .map(|b| b["command"][2].clone())
+        .collect();
+    assert_eq!(cleared, [json!(format!("{RUN_ROOT}/i/i1"))]);
+    assert_eq!(fake.creates().len(), 5);
 }

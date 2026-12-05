@@ -5733,3 +5733,49 @@ Decision C130, points (3) to (6).
   The owner check that `record_result` repeated on the descriptor
   `result_dir` had checked already is gone; the one in `result_dir` has
   its test.
+
+### Stage 4, piece 4.3-M: changed after its fourth review
+
+- `trees::remove_space` removes the space's data directory only when
+  every earlier step of the same call succeeded (C130(1)). The data
+  directory is what ties the space to its id; after a failure it stays,
+  `SpaceRemoved::data` is `false`, and a repeat of the call finishes.
+- A runtime directory that is already gone is covered, and no container
+  is made for it: the Hub looks first, without following a link.
+  `Maint::new` takes the host's path of `<RUN_ROOT>/i` (`Trees::run_i`)
+  for that.
+- `remove_space` accepts any duration as its limit; one too long for the
+  clock (`Duration::MAX`) means no limit instead of a panic.
+- The recorder's guard against facts of the runner no longer searches a
+  user's name as a word, which also matched ordinary values (`ubuntu` as
+  the distribution, `docker` in `docker.io`). It finds a user's name
+  where one leaks: as a whole path component, before `@`, as a whole
+  variable's value, or as the whole value of a key that names a user or
+  an owner.
+- New tests: `remove_space_keeps_its_data_directory_after_a_failure`,
+  `remove_space_skips_a_runtime_directory_that_is_gone`. The test of the
+  whole-call limit now reaches a second container, and passes
+  `Duration::MAX`.
+
+### Stage 4, piece 4.3-M: tests of the `podman` kind's file work that cannot hang
+
+- `podman_maint.rs`: the fake runtime's writers, which keep adding files
+  to an operation directory, waited for a head start of 20,000 files with
+  no limit, on the test's only runtime thread. When the writers could not
+  make that many files (a file system without room for them), the test
+  never ended, and four writer threads kept running at full speed. The
+  head start now has a limit (60 s) and does not block the runtime; a
+  writer whose create fails stops and says why; writers stop after
+  120 s whatever happens, and also when a test fails.
+- The fake's work on an operation directory runs on a thread for
+  blocking work, and its `maint clear` moves directories away instead of
+  removing them one by one. On a slow file system the clear took longer
+  than the create's time limit, and
+  `an_operation_directory_the_hub_cannot_empty_is_handed_to_maintenance`
+  failed under load. The code under test was right: it gave up at its
+  limit and said so.
+- Every test of the program has a hard limit (300 s). A test that does
+  not end within it stops the test program with a message that names the
+  test, so a fault fails the job instead of hanging it. The crossing of
+  `a_crossing_whose_operation_directory_keeps_filling_ends_and_says_so`
+  also has a limit of its own.
