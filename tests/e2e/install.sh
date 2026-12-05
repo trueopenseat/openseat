@@ -54,6 +54,14 @@
 #                       so; it checks instead that the package has none of
 #                       its files. upgrade.sh checks what the new package
 #                       brings. Every other installation must have them.
+#   OPENSEAT_E2E_WITHOUT_SHIM=1
+#                       The package is a release from before the shim of
+#                       the `podman` kind (stage 4), as tests/e2e/upgrade.sh
+#                       installs first when it upgrades from stage 1. The
+#                       script then checks that the package has no
+#                       /usr/lib/openseat/shim, and says so; upgrade.sh
+#                       checks that the new package brings it. Every other
+#                       installation must have it.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -65,6 +73,7 @@ fi
 dist=${1:-$repo/target/dist}
 rehearsal=${OPENSEAT_E2E_REHEARSAL:-0}
 without_pam=${OPENSEAT_E2E_WITHOUT_PAM:-0}
+without_shim=${OPENSEAT_E2E_WITHOUT_SHIM:-0}
 port=${OPENSEAT_E2E_PORT:-8080}
 
 hub_host=localhost
@@ -211,7 +220,15 @@ expect_path /usr/bin/openseat-hub root:root 755
 expect_path /usr/bin/openseat root:root 755
 expect_path /usr/lib/openseat/openseat-helper root:root 755
 expect_path /usr/lib/openseat/uv root:root 755
-expect_path /usr/lib/openseat/shim root:root 755
+if [ "$without_shim" = 1 ]; then
+    say "NOT CHECKED: the shim. OPENSEAT_E2E_WITHOUT_SHIM=1 says that $package is from before it (stage 4)"
+    # Said, and seen: asked of the package file, as for openseat-pam below.
+    if dpkg-deb -c "$dist/$package" | awk '$NF == "./usr/lib/openseat/shim" { found = 1 } END { exit !found }'; then
+        fail "OPENSEAT_E2E_WITHOUT_SHIM=1, but the package has /usr/lib/openseat/shim"
+    fi
+else
+    expect_path /usr/lib/openseat/shim root:root 755
+fi
 expect_path /usr/share/openseat/hub.toml.example root:root 644
 for unit in "${units[@]}"; do
     expect_path "/usr/lib/systemd/system/$unit" root:root 644
