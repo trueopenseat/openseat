@@ -17,3 +17,4 @@ hub-second-assertion-id	As hub-mapping without SessionNotOnOrAfter, another asse
 hub-later-no-groups	As hub-no-groups, another assertion id
 hub-later-empty-groups	As hub-empty-groups, another assertion id
 hub-other-subject	As hub-mapping for the name id member-0099, another assertion id
+hub-long-assertion-id	As hub-mapping with an assertion id of 1025 bytes

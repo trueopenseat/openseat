@@ -128,6 +128,10 @@ case("hub-later-empty-groups", "As hub-empty-groups, another assertion id", sign
 a = assertion(aid="_a-0005", subject="member-0099"); attrs(a, FULL)
 case("hub-other-subject", "As hub-mapping for the name id member-0099, another assertion id", signed(a))
 
+# Stage 5 (C39): an assertion id longer than the 1024 bytes the Hub stores.
+a = assertion(aid="_" + "a" * 1024); attrs(a, FULL)
+case("hub-long-assertion-id", "As hub-mapping with an assertion id of 1025 bytes", signed(a))
+
 with open(f"{OUT}/hub-cases.tsv", "w") as f:
     for n, d in CASES:
         f.write(f"{n}\t{d}\n")

@@ -216,6 +216,16 @@ impl ProjectFile {
                 )));
             }
         }
+        // Text with U+0000 is stored by neither database (C39).
+        if crate::text::table_holds_nul(&table) {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                format!(
+                    "{FILE_NAME} holds the character U+0000 (NUL), which the Hub does not \
+                     store; remove it"
+                ),
+            ));
+        }
         let file: ProjectFile = table
             .try_into()
             .map_err(|e| bad(format!("{FILE_NAME} is not valid: {e}")))?;
@@ -327,6 +337,22 @@ visibility = "all_users"
     fn a_written_file_reads_back_the_same() {
         let p = ProjectFile::parse(EXAMPLE).unwrap();
         assert_eq!(ProjectFile::parse(&p.to_toml()).unwrap(), p);
+    }
+
+    #[test]
+    fn a_nul_anywhere_in_the_file_is_refused() {
+        let head = "schema_version = 1\n[space]\nname = \"api\"\ntype = \"fastapi\"\n";
+        for added in [
+            "title = \"a\\u0000b\"\n",
+            "[env]\n\"A\\u0000\" = \"1\"\n",
+            "[env]\nA = \"\\U00000000\"\n",
+        ] {
+            let e = ProjectFile::parse(&format!("{head}{added}")).unwrap_err();
+            assert_eq!(e.code, ErrorCode::RequestInvalid, "{added}");
+            assert!(e.message.contains("U+0000"), "{}", e.message);
+        }
+        // In a literal string `\u0000` is six characters, not a NUL.
+        ProjectFile::parse(&format!("{head}title = '\\u0000'\n")).unwrap();
     }
 
     #[test]

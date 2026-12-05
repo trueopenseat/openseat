@@ -420,6 +420,14 @@ pub fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> ApiResult<T> {
     } else {
         bytes
     };
+    // Neither database stores U+0000 in text (C39): refused in any text of
+    // the body, before anything reads it.
+    if openseat_types::text::json_holds_nul(bytes) {
+        return Err(invalid(
+            "The request body holds the character U+0000 (NUL) in a text, which the Hub does not \
+             store. Remove it.",
+        ));
+    }
     serde_json::from_slice(bytes).map_err(|e| {
         invalid(format!(
             "The request body is not what this request takes: {e}."

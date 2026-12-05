@@ -339,6 +339,20 @@ impl Setup {
             ));
         };
         let mapped = map_identity(&self.provider, &self.mapping, &identity)?;
+        // Text neither database stores (C39), before anything is stored:
+        // the assertion id is kept against a replay.
+        if mapped.text_problem().is_some() {
+            return Err(Refusal::new(
+                Reason::Structure,
+                "a value holds U+0000 or is too long",
+            ));
+        }
+        if openseat_types::text::indexed_problem(identity.assertion_id()).is_some() {
+            return Err(Refusal::new(
+                Reason::Structure,
+                "the assertion id holds U+0000 or is longer than 1024 bytes",
+            ));
+        }
         if let Some(end) = identity.session_not_on_or_after()
             && end <= at
         {
