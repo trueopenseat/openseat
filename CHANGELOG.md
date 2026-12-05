@@ -3116,3 +3116,87 @@ Connecting to an instance without following links (C74).
   space still `waiting` or `deploying`), with a conformance case. The
   PostgreSQL store does not have them yet. The SQLite pins are taken
   again for `src/sqlite/rebuilds.rs`.
+
+### Stage 4, piece 4.1-B: changed after its review
+
+- A start that the set of backends refuses before any backend is asked
+  (the backend is stopped, not configured, recorded nowhere, or lacks a
+  protection it requires) leaves nothing to stop: the instance is
+  forgotten, its room in the budget is given back at once, and no stop is
+  tried again and again. Starts of the space wait five seconds before the
+  next try. Requests get the refusal's own code, such as
+  `backend.stopped`, `backend.missing` or `isolation.protection_missing`.
+  Such a refusal is not a crash: it does not put the space into its
+  crash-loop wait and is not reported as `instance.exited_at_start`. A
+  backend stopped after a deployment began and just before its new
+  instance starts fails the deployment with `backend.stopped`; what ran
+  before still serves (C59).
+- A start that the set refuses only after the instance exists (the
+  backend was stopped meanwhile) stops it; if that stop fails, the
+  instance is reported as possibly running, so that the caller stops it
+  again. The same holds for runs, which are also removed. `prepare` and
+  `resolve` hold the backend's start lock, so that a stop of the backend
+  waits for them. The clean-up of a run recorded nowhere asks every
+  backend, also after one of them fails.
+- Rows of an upgraded installation that have no backend yet are waited
+  for, never given up. At start the instances of a space whose spec
+  cannot be read (no backend recorded for its version, or a backend that
+  is not configured) are held: left running, counted in the budget, and
+  not stopped as unknown. `Dispatcher::adopt_spaces` adopts them once
+  their space has a spec; piece 4.1-C calls it after its assignment
+  (C60). A queued run of a version with no backend stays queued. A run
+  found running after a restart whose version has no backend is not given
+  up after its time limit. The Hub socket directories of such runs are
+  not removed by the sweep at start.
+- Retention keeps the row of an unused environment that has no backend
+  recorded, since it cannot remove its directory; it logs why. Deleting a
+  space that has no backend recorded and has versions with none is
+  refused with `instance.lost` until the backend is recorded; nothing is
+  deleted. A space with no backend and no such version (its first
+  deployment failed before anything was prepared) is deleted as before.
+  The run lookup of the deployer no longer takes the space's backend for
+  a stored version that has none (C53); only a run whose version was
+  never stored, a render, goes by its space.
+- The run queue counts per budget again as it did before the set: the
+  oldest run that does not fit in its budget keeps its turn, and smaller
+  runs on the same budget do not start before it. Runs on another budget
+  are not held up (C48).
+- A run on a stopped or missing backend fails with that backend's code,
+  not `run.lost`, and is not tried again.
+- `cargo xtask check-kinds` also refuses `BackendKind` imported under
+  another name or aliased with `type`, and calls of `testing_only()`,
+  `is_test()`, `uses_helper()` and `uses_host_limits()` outside the kinds'
+  code. It reads to the end of a file and skips only the `#[cfg(test)]`
+  module itself, ignores comments, strings and characters, and reads
+  `build.rs`, `benches`, `examples` and the xtask too. Each exception
+  allows an exact number of uses in its file: one more is refused, and
+  one less asks for the exception to be lowered.
+- Differences on a Hub of one backend, now listed in
+  [Upgrading](docs/upgrade.md):
+  - renaming the backend's entry leaves the spaces on a backend that is
+    not configured: the instances drain, and putting the name back puts
+    everything back (C53: a name recorded on a space is never served by
+    another);
+  - while the backend cannot list its instances at start, requests get
+    `node.at_capacity` with a message that names the backend, where stage
+    3d answered `space.not_deployed`;
+  - a refused rebuild has the field `backend` in its detail, and is
+    refused in the same cases as before;
+  - the log of an instance this Hub no longer knows is read on the one
+    backend, as before; with several backends it is not;
+  - a deployment refused for a missing protection fails in the Restore
+    phase for content with and without an environment.
+- Environments: the store records one backend per environment key. This
+  is right only while no two configured backends can plan the same key,
+  which holds while each kind is configured once (the key names the kind,
+  C63). Before two backends of one kind may share a Hub, the backend's
+  name must become part of the key, or environments must be recorded and
+  routed per key and backend. The deployer's tests with two `test` fakes
+  plan each fake's environments for a platform of its own, so that they
+  never share a key.
+- For later pieces: `Dispatcher::adopt_with(wanted, held)`,
+  `Dispatcher::adopt_spaces(wanted)`, `AdoptionReport::kept`,
+  `SocketBackend::sweep(kept)`, `openseat_exec::error::refused_before_start`
+  and, for tests, `FakeBackend::hold_prepares`.
+- The test `a_typeless_space_with_an_upload_under_way_is_kept` waits for
+  the upload's writer to end instead of assuming it has.

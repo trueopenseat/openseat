@@ -5,9 +5,11 @@ mod common;
 
 use common::*;
 use openseat_deploy::{DeployConfig, RunLimits};
+use openseat_dispatch::DispatchOptions;
 use openseat_exec::fake::{Call, FakeOutput, RunBehaviour};
 use openseat_store::model::{ChangeState, DeploymentState, Output, Run, Space, SpaceKind};
-use openseat_store::repo::{DeploymentRepo, RunRepo};
+use openseat_store::repo::{BackendRepo, DeploymentRepo, RunRepo};
+use openseat_types::api::backends::BackendState;
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::spaces::SpaceState;
 use openseat_types::error::{Error, ErrorCode};
@@ -2262,4 +2264,203 @@ async fn a_fault_in_an_operator_s_definition_reaches_the_publisher_without_lines
     // The log of the deployment, which the publisher reads, has no more.
     let log = hub.log_lines(begun.id).join("\n");
     assert!(!log.contains("registry.internal.example"), "{log}");
+}
+
+/// [4.1-B] F5: on a Hub of one backend the run queue behaves as it did
+/// before the set of backends: the oldest run that does not fit in the
+/// budget keeps its turn, and a smaller run asked for after it does not
+/// start before it (C48).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_does_not_fit_keeps_its_turn_before_smaller_runs() {
+    const MIB: u64 = 1 << 20;
+    let hub = Hub::with_dispatch(
+        config(),
+        DispatchOptions {
+            host_memory: Some(1024 * MIB),
+            ..DispatchOptions::default()
+        },
+    )
+    .await;
+    let big = script(&hub, "big", "[resources]\nmemory = \"768MiB\"\n").await;
+    let small = script(&hub, "small", "[resources]\nmemory = \"128MiB\"\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    // Half the memory is taken: the big run does not fit, the small one
+    // would.
+    let taken = hub
+        .dispatcher
+        .reserve_run(common::DEFAULT, 512 * MIB)
+        .unwrap();
+    let first = request(&hub, big.id).await;
+    let second = request(&hub, small.id).await;
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    assert!(hub.fake.running_runs().is_empty());
+    for id in [first.id, second.id] {
+        assert_eq!(hub.deployer.run(id).await.unwrap().state, RunState::Queued);
+    }
+
+    // Room is made: the big run starts, and the small one fits beside it.
+    drop(taken);
+    for _ in 0..20 {
+        if hub.fake.running_runs().len() == 2 {
+            break;
+        }
+        tick(&hub).await;
+    }
+    until_running(&hub, first.id).await;
+    until_running(&hub, second.id).await;
+}
+
+/// Sets the backend recorded for every space and version back to none,
+/// as migration 0017 leaves the rows of an upgraded installation until
+/// they are assigned (C60).
+async fn unassigned(hub: &Hub) {
+    for table in ["spaces", "versions"] {
+        hub.on_the_database(&format!("UPDATE {table} SET backend = NULL"))
+            .await;
+    }
+}
+
+/// [4.1-B] F6: a run of a version recorded on no backend waits, queued:
+/// it is not failed for a record that is missing, and it starts once the
+/// version has a backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_of_a_version_on_no_backend_waits_until_it_has_one() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    unassigned(&hub).await;
+    let run = request(&hub, space.id).await;
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    let waiting = hub.deployer.run(run.id).await.unwrap();
+    assert_eq!(waiting.state, RunState::Queued, "{waiting:?}");
+    assert!(hub.fake.run_specs().is_empty());
+
+    hub.store
+        .assign_unassigned(common::DEFAULT, hub.now())
+        .await
+        .unwrap();
+    assert_eq!(ended(&hub, run.id).await.state, RunState::Succeeded);
+}
+
+/// [4.1-B] F6: a run that a restarted Hub finds going, of a version
+/// recorded on no backend, is not given up long after its time limit:
+/// nothing was asked about it. Once the version is assigned, it ends as
+/// it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_on_no_backend_found_by_a_restarted_hub_is_not_given_up() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nrun_timeout = \"10s\"\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    unassigned(&hub).await;
+
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    let report = hub.deployer.resume_runs().await.unwrap();
+    assert_eq!(report.watched, vec![going.id]);
+    hub.deployer.load_outputs().await.unwrap();
+    hub.deployer.start_runner();
+    // Far past the time limit, its stop's grace and the margin after it.
+    for _ in 0..600 {
+        tick(&hub).await;
+    }
+    let run = hub.deployer.run(going.id).await.unwrap();
+    assert_eq!(run.state, RunState::Running, "{run:?}");
+    assert!(hub.fake.running_runs().contains(&going.id));
+
+    hub.store
+        .assign_unassigned(common::DEFAULT, hub.now())
+        .await
+        .unwrap();
+    hub.fake.end_run(going.id, RunEnd::Success, Some(0));
+    assert_eq!(ended(&hub, going.id).await.state, RunState::Succeeded);
+}
+
+/// [4.1-B] F11: a run asked for while its backend is stopped fails with
+/// `backend.stopped`, not `run.lost`; nothing is asked of the backend and
+/// the run is not tried again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_on_a_stopped_backend_fails_with_backend_stopped() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nretries = 2\n").await;
+    hub.store
+        .sync_backends(
+            &[(common::DEFAULT.to_owned(), "process".to_owned())],
+            hub.now(),
+        )
+        .await
+        .unwrap();
+    hub.store
+        .set_backend_state(common::DEFAULT, BackendState::Stopped, None, hub.now())
+        .await
+        .unwrap();
+    let run = request(&hub, space.id).await;
+    let run = ended(&hub, run.id).await;
+    assert_eq!(run.state, RunState::Failed, "{run:?}");
+    assert_eq!(run.reason, Some(ErrorCode::BackendStopped), "{run:?}");
+    assert!(hub.fake.run_specs().is_empty());
+    assert!(
+        !hub.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::StartRun { .. })),
+        "{:?}",
+        hub.fake.calls()
+    );
+    for _ in 0..40 {
+        tick(&hub).await;
+    }
+    assert_eq!(
+        hub.store.list_runs(space.id, None, 50).await.unwrap().len(),
+        1
+    );
+}
+
+/// [4.1-B] F10: content without an environment on a backend that lacks a
+/// protection it requires fails in the Restore phase, as content with an
+/// environment does, and nothing is prepared or started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_on_a_backend_without_a_required_protection_fails_in_restore() {
+    let first = Hub::new().await;
+    first
+        .backend
+        .require(&[openseat_exec::Protection::FsIsolation]);
+    let hub = Hub::on(first.host.clone(), config());
+    hub.fake
+        .set_capabilities(openseat_exec::Capabilities::uniform(
+            "fake",
+            &openseat_exec::Established::missing("the helper is not running"),
+        ));
+    let space = job_space(&hub, "nightly", "script-bash").await;
+    let project = job_project("nightly", "script-bash", "");
+    let begun = hub
+        .begin(
+            space.id,
+            &[("openseat.toml", &project), ("main.sh", "echo hello\n")],
+        )
+        .await;
+    let ended = hub.finish(begun.id).await;
+    let error = hub
+        .assert_failed(
+            &ended,
+            ErrorCode::IsolationProtectionMissing,
+            openseat_types::api::Phase::Restore,
+        )
+        .await;
+    assert!(error.message.contains("`default`"), "{}", error.message);
+    assert!(
+        !hub.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::PrepareSpace { .. })),
+        "{:?}",
+        hub.fake.calls()
+    );
 }

@@ -1444,6 +1444,10 @@ impl<S: Store + 'static> Deployer<S> {
             .await?;
         let backend = named.name.clone();
         let Some(env_plan) = planned.plan.environment().cloned() else {
+            // A backend that lacks a protection it requires refuses here,
+            // in the Restore phase, as it does for content with an
+            // environment when the environment is prepared.
+            inner.backends.require_for(space.id).await?;
             log.hub("this content needs no environment; nothing is restored");
             return Ok(Restored {
                 backend,
@@ -1500,6 +1504,15 @@ impl<S: Store + 'static> Deployer<S> {
         ));
 
         let now = self.now();
+        // One row per key, recorded on the backend that first built it.
+        // This holds only while no two configured backends can plan the
+        // same key, which is true while every kind is configured at most
+        // once (the key's `backend` part is the kind, C63). Before two
+        // backends of one kind may share a Hub, either the backend's name
+        // must be part of the key, or environments must be recorded and
+        // routed per key and backend: otherwise a space on one backend
+        // reuses, and retention and recovery remove, the environment of
+        // another, whose content may have changed it.
         let row = match inner.store.environment_by_key(&spec.key).await? {
             Some(row) => row,
             None => {

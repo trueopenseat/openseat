@@ -528,6 +528,7 @@ fn clone_host(hub: &Hub) -> Host {
         keys: hub.host.keys.clone(),
         user: hub.host.user,
         registry: hub.host.registry.clone(),
+        dispatch: hub.host.dispatch.clone(),
     }
 }
 

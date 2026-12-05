@@ -90,13 +90,18 @@ impl SocketBackend {
 
     /// Removes the directories of units on this backend that are not
     /// served. Called once every running unit of the backend was adopted.
-    pub async fn sweep(&self) -> usize {
+    /// The directories of `kept`, units that may still run though no
+    /// backend could be named for them, stay.
+    pub async fn sweep(&self, kept: &std::collections::HashSet<InstanceId>) -> usize {
         let Ok(dirs) = self.inner.hub_socket_dirs().await else {
             return 0;
         };
         let mut removed = 0;
         for id in dirs {
-            if !self.sockets.is_bound(&id) && self.inner.remove_hub_socket_dir(&id).await.is_ok() {
+            if !self.sockets.is_bound(&id)
+                && !kept.contains(&id)
+                && self.inner.remove_hub_socket_dir(&id).await.is_ok()
+            {
                 removed += 1;
             }
         }
@@ -327,5 +332,31 @@ impl Environments for SocketBackend {
 
     fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>> {
         self.inner.discard_resolution(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openseat_exec::fake::FakeBackend;
+    use std::collections::HashSet;
+
+    /// [4.1-B] F6: the sweep after adoption keeps the directory of a unit
+    /// that no backend could be named for (a run whose version is recorded
+    /// on no backend may still run), and removes the others that nothing
+    /// serves.
+    #[tokio::test]
+    async fn a_sweep_keeps_the_directories_it_is_told_to_keep() {
+        let fake = FakeBackend::new();
+        let inner: Arc<dyn KindBackend> = Arc::new(fake.clone());
+        let backend = SocketBackend::new(inner.clone(), Arc::new(HubSockets::new()));
+        let space = SpaceId::new();
+        let (kept, gone) = (InstanceId::new(), InstanceId::new());
+        for id in [&kept, &gone] {
+            inner.hub_socket_dir(space, id).await.unwrap();
+        }
+        let removed = backend.sweep(&HashSet::from([kept.clone()])).await;
+        assert_eq!(removed, 1);
+        assert_eq!(inner.hub_socket_dirs().await.unwrap(), vec![kept]);
     }
 }

@@ -87,7 +87,8 @@ pub async fn backend_infos(app: &App) -> Result<Vec<BackendInfo>, ApiError> {
             kind: entry.kind.as_str().to_owned(),
             state,
             default: name == app.backends.default_name(),
-            testing_only: entry.kind.testing_only(),
+            // What the backend declares (C38), not what its kind is.
+            testing_only: caps.as_ref().is_some_and(|caps| caps.testing_only),
             // Whether content could read what the Hub holds is 4.1-D's.
             unprotected: false,
             warning: caps.as_ref().and_then(|caps| caps.warning.clone()),

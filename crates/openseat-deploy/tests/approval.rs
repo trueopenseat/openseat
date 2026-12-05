@@ -7,7 +7,7 @@ mod common;
 use common::*;
 use openseat_deploy::approval::{self, Part};
 use openseat_store::model::{Approved, ServerRole, Space, User};
-use openseat_store::repo::{BackendRepo, IntegrationRepo, UserRepo};
+use openseat_store::repo::{BackendRepo, EnvironmentRepo, IntegrationRepo, UserRepo};
 use openseat_types::config::DEFAULT_BACKEND_NAME;
 use openseat_types::id::{SpaceId, UserId};
 
@@ -100,6 +100,16 @@ async fn a_space_moved_to_another_backend_needs_the_owners_approval_again() {
         Some("b")
     );
     assert_eq!(starts(&b.fake), 1);
+    // Its environment is one of `b`'s, recorded on `b`: no key is shared
+    // with what `a` built.
+    let version = hub.active_version(space.id).await;
+    let environment = hub
+        .store
+        .environment(version.environment_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(environment.backend.as_deref(), Some("b"));
     let after = approved(&hub, space.id).await;
     assert_eq!(after.version_id, deployed.active_version_id);
     assert_eq!(after.backend.as_deref(), Some("a"));

@@ -114,6 +114,9 @@ struct Node {
     dirs: HashMap<InstanceId, String>,
     /// Instances stopped or removed, newest last.
     forgotten: VecDeque<(InstanceId, String)>,
+    /// Instances whose start the set refused before any backend was asked,
+    /// newest last. A stop of one stops nothing, and succeeds.
+    refused: VecDeque<InstanceId>,
 }
 
 impl Node {
@@ -133,6 +136,22 @@ impl Node {
         if self.runs(instance).is_none() {
             self.instances.insert(instance.clone(), name.to_owned());
         }
+    }
+
+    /// Notes a start refused before any backend was asked, unless the
+    /// instance runs somewhere already.
+    fn refuse(&mut self, instance: &InstanceId) {
+        if self.runs(instance).is_none() {
+            self.refused.push_back(instance.clone());
+            while self.refused.len() > FORGOTTEN {
+                self.refused.pop_front();
+            }
+        }
+    }
+
+    /// Whether the instance's start was refused and it never ran here.
+    fn was_refused(&self, instance: &InstanceId) -> bool {
+        self.runs(instance).is_none() && self.refused.contains(instance)
     }
 
     fn forget(&mut self, instance: &InstanceId) {
@@ -394,8 +413,10 @@ impl Backends {
     /// ([`Backends::change_state`]); the second read is for a state written
     /// on another node.
     pub async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
-        let named = self.of_version(spec.version_id).await?;
-        self.start_with(named, spec).await
+        match self.of_version(spec.version_id).await {
+            Ok(named) => self.start_with(named, spec).await,
+            Err(e) => Err(self.refused(&spec.instance_id, e)),
+        }
     }
 
     /// Starts an instance on the backend `name`, which the caller read
@@ -404,21 +425,34 @@ impl Backends {
     /// records on another backend is refused with `Mismatch`, so the name
     /// given can never send an instance elsewhere.
     pub async fn start_on(&self, name: &str, spec: InstanceSpec) -> Result<InstanceRef> {
-        let named = self.named_for_version(name, spec.version_id).await?;
-        self.start_with(named, spec).await
+        match self.named_for_version(name, spec.version_id).await {
+            Ok(named) => self.start_with(named, spec).await,
+            Err(e) => Err(self.refused(&spec.instance_id, e)),
+        }
+    }
+
+    /// Notes that the start of `instance` was refused before any backend
+    /// was asked, and passes the refusal on. A stop of the instance then
+    /// stops nothing and succeeds, so that a caller that asks for one is
+    /// not answered `instance.lost` for ever.
+    fn refused(&self, instance: &InstanceId, error: Error) -> Error {
+        self.node().refuse(instance);
+        error
     }
 
     async fn start_with(&self, named: &Named, spec: InstanceSpec) -> Result<InstanceRef> {
         let _starting = self.starting(named).await;
-        self.check_starting(named).await?;
+        let id = spec.instance_id.clone();
+        if let Err(e) = self.check_starting(named).await {
+            return Err(self.refused(&id, e));
+        }
         if let Some(refused) = named
             .backend
             .capabilities()
             .refuses_instance(&named.required)
         {
-            return Err(protection_missing(named, &refused));
+            return Err(self.refused(&id, protection_missing(named, &refused)));
         }
-        let id = spec.instance_id.clone();
         self.node().decide(&id, &named.name);
         let started = match named.backend.start(spec).await {
             Ok(started) => started,
@@ -428,10 +462,17 @@ impl Backends {
             }
         };
         if let Err(e) = self.check_starting(named).await {
-            if named.backend.stop(&started, Duration::ZERO).await.is_ok() {
-                self.node().forget(&id);
-            }
-            return Err(e);
+            return match named.backend.stop(&started, Duration::ZERO).await {
+                // Stopped and forgotten: nothing is left of it.
+                Ok(()) => {
+                    self.node().forget(&id);
+                    Err(e)
+                }
+                // It may still run: the answer is not a refusal made before
+                // the start, so the caller stops it again, here, until it
+                // is gone.
+                Err(stop) => Err(started_then_refused(&e, &stop)),
+            };
         }
         Ok(started)
     }
@@ -481,18 +522,34 @@ impl Backends {
             }
         };
         if let Err(e) = self.check_starting(named).await {
-            let _ = named.backend.stop_run(&started, Duration::ZERO).await;
-            return Err(e);
+            let stopped = match named.backend.stop_run(&started, Duration::ZERO).await {
+                Ok(()) => named.backend.remove_run(&started).await,
+                Err(stop) => Err(stop),
+            };
+            return match stopped {
+                // Stopped and removed: nothing is left of it.
+                Ok(()) => {
+                    let mut node = self.node();
+                    node.forget(&id);
+                    node.dirs.remove(&id);
+                    Err(e)
+                }
+                // It may still run, and this node still knows where: the
+                // caller stops and removes it as a run whose start is not
+                // known to have failed.
+                Err(stop) => Err(started_then_refused(&e, &stop)),
+            };
         }
         Ok(started)
     }
 
     /// Builds an environment on the backend of the space it is for.
     /// Refused on a stopped backend and while a required protection is not
-    /// present. A build that was admitted just before a stop still ends;
-    /// it starts no content.
+    /// present. The build holds the backend's gate as a start does: a stop
+    /// of the backend waits until it ends, and none begins after.
     pub async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
         let named = self.of_space(spec.space_id).await?;
+        let _starting = self.starting(named).await;
         self.check_starting(named).await?;
         require(named)?;
         named.backend.prepare(spec, log).await
@@ -592,8 +649,15 @@ impl Backends {
 
     /// Stops the instance on the backend it runs on. It is then forgotten,
     /// but a second stop still reaches the same backend.
+    ///
+    /// An instance whose start the set refused before any backend was
+    /// asked ran nowhere: its stop succeeds and stops nothing.
     pub async fn stop(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
-        let named = self.of_instance(&instance.instance_id)?;
+        let named = match self.of_instance(&instance.instance_id) {
+            Ok(named) => named,
+            Err(_) if self.node().was_refused(&instance.instance_id) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         named.backend.stop(instance, grace).await?;
         self.node().forget(&instance.instance_id);
         Ok(())
@@ -626,10 +690,19 @@ impl Backends {
         from_offset: u64,
         follow: bool,
     ) -> Result<LogStream> {
-        self.of_instance(&instance.instance_id)?
-            .backend
-            .logs(instance, from_offset, follow)
-            .await
+        let named = match self.of_instance(&instance.instance_id) {
+            Ok(named) => named,
+            // An instance this node does not know (it ended before a
+            // restart, or was forgotten long ago) left its log on a
+            // backend. With one backend there is no other to read it
+            // from, as before the set; with several, nothing says which,
+            // and none is guessed.
+            Err(e) => match self.named.as_slice() {
+                [only] => only,
+                _ => return Err(e),
+            },
+        };
+        named.backend.logs(instance, from_offset, follow).await
     }
 
     /// Removes a Hub socket directory on the backend that holds it.
@@ -676,10 +749,15 @@ impl Backends {
     pub async fn remove_left_run(&self, run: &RunRef) -> Result<()> {
         match self.remove_run(run).await {
             Err(e) if matches!(BackendError::of(&e), Some(BackendError::Unassigned(_))) => {
+                // Every backend is asked, also after one failed: the first
+                // failure is answered once all were asked.
+                let mut first = None;
                 for named in &self.named {
-                    named.backend.remove_run(run).await?;
+                    if let Err(e) = named.backend.remove_run(run).await {
+                        first.get_or_insert(e);
+                    }
                 }
-                Ok(())
+                first.map_or(Ok(()), Err)
             }
             other => other,
         }
@@ -791,6 +869,7 @@ impl Backends {
         log: LogSink,
     ) -> Result<Resolved> {
         let named = self.of_space(space).await?;
+        let _starting = self.starting(named).await;
         self.check_starting(named).await?;
         named.backend.resolve(request, log).await
     }
@@ -866,9 +945,11 @@ fn require(named: &Named) -> Result<()> {
     }
 }
 
+/// The refusal of a start because `named` lacks a protection it requires.
+/// It carries the mark of a refusal made before the start.
 fn protection_missing(named: &Named, missing: &[Protection]) -> Error {
     let names: Vec<&str> = missing.iter().map(|p| p.as_str()).collect();
-    Error::new(
+    let refusal = Error::new(
         ErrorCode::IsolationProtectionMissing,
         format!(
             "the backend `{}` cannot provide: {}. Fix its host, or remove these from its \
@@ -877,7 +958,21 @@ fn protection_missing(named: &Named, missing: &[Protection]) -> Error {
             names.join(", ")
         ),
     )
-    .with_detail(names)
+    .with_detail(names);
+    crate::error::mark_protection(refusal, &named.name)
+}
+
+/// The answer of a start that made something, found its backend stopped
+/// meanwhile, and could not stop what it made. It keeps the refusal's code
+/// but not its mark: something may run, and the caller must stop it.
+fn started_then_refused(refusal: &Error, stop: &Error) -> Error {
+    Error::new(
+        refusal.code,
+        format!(
+            "{} It was started before the stop and could not be stopped yet: {}",
+            refusal.message, stop.message
+        ),
+    )
 }
 
 /// [`Records`] in memory, for tests. A run's backend is its version's, as

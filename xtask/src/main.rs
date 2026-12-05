@@ -119,15 +119,20 @@ const TEST_ONLY_FEATURES: &[(&str, &str)] = &[
 ];
 
 /// The names that only the code of a backend kind may use (C37, C53): the
-/// kinds' types, the kinds by variant, and the helper's socket. Other code
-/// reaches a backend through the set of backends, and displays a kind by
-/// its name (`BackendKind::as_str`), never by matching it.
+/// kinds' types, the kinds by variant, the helper's socket, and the
+/// methods of `BackendKind` that tell kinds apart. Other code reaches a
+/// backend through the set of backends, and displays a kind by its name
+/// (`BackendKind::as_str`), never by matching it.
 const KIND_NAMES: &[&str] = &[
     "ProcessBackend",
     "SystemdBackend",
     "FakeBackend",
     "BackendKind::",
     "HELPER_SOCKET",
+    ".testing_only(",
+    ".is_test(",
+    ".uses_helper(",
+    ".uses_host_limits(",
 ];
 
 /// Where those names may be used: a file, or every file under a directory
@@ -142,12 +147,25 @@ const KIND_CODE: &[&str] = &[
     "crates/openseat-helper/",
 ];
 
-/// Single uses allowed elsewhere: (file, name, why).
-const KIND_EXCEPTIONS: &[(&str, &str, &str)] = &[(
-    "crates/openseat-hub/src/startup.rs",
-    "HELPER_SOCKET",
-    "the refusal of a testing backend beside the helper only looks for the socket (C22)",
-)];
+/// Uses allowed elsewhere: (file, name, how many uses, why). The count is
+/// exact: one use more is reported, and so is one use less, so that the
+/// exception never covers a use nobody looked at.
+const KIND_EXCEPTIONS: &[(&str, &str, usize, &str)] = &[
+    (
+        "crates/openseat-hub/src/startup.rs",
+        "HELPER_SOCKET",
+        2,
+        "the refusal of a testing backend beside the helper only looks for the socket (C22): \
+         its import and its one use",
+    ),
+    (
+        "crates/openseat-hub/src/startup.rs",
+        ".testing_only(",
+        1,
+        "the refusal of a testing backend beside the helper looks for the kind that offers no \
+         protection (C22)",
+    ),
+];
 
 /// One dependency of a workspace crate, as `cargo metadata` lists it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -186,9 +204,11 @@ fn main() -> ExitCode {
     }
 }
 
-/// Reads every `.rs` file under each crate's `src` and reports each use of
-/// a kind's name outside the kind's code. Tests (`tests/` directories and
-/// a `#[cfg(test)] mod` at the end of a file) are not read.
+/// Reads every `.rs` file of the workspace that is built into a program
+/// or a library (each crate's `src`, `build.rs`, `benches` and `examples`,
+/// and the `xtask`), and reports each use of a kind's name outside the
+/// kind's code. Tests (`tests/` directories and `#[cfg(test)]` modules)
+/// are not read.
 fn check_kinds() -> Result<(), Vec<String>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -198,8 +218,16 @@ fn check_kinds() -> Result<(), Vec<String>> {
         .map_err(|e| vec![format!("cannot read the crates: {e}")])?;
     let mut files = Vec::new();
     for entry in crates.flatten() {
-        rust_files(&entry.path().join("src"), &mut files);
+        let dir = entry.path();
+        for part in ["src", "benches", "examples"] {
+            rust_files(&dir.join(part), &mut files);
+        }
+        let build = dir.join("build.rs");
+        if build.is_file() {
+            files.push(build);
+        }
     }
+    rust_files(&root.join("xtask").join("src"), &mut files);
     files.sort();
     let mut problems = Vec::new();
     for file in files {
@@ -209,7 +237,7 @@ fn check_kinds() -> Result<(), Vec<String>> {
             .to_string_lossy()
             .replace('\\', "/");
         match std::fs::read_to_string(&file) {
-            Ok(text) => problems.extend(kind_violations(&relative, &text)),
+            Ok(text) => problems.extend(kind_problems(&relative, &text)),
             Err(e) => problems.push(format!("cannot read {relative}: {e}")),
         }
     }
@@ -236,54 +264,265 @@ fn rust_files(dir: &Path, into: &mut Vec<PathBuf>) {
 
 /// Returns one message per use of a kind's name in `text`, the file at
 /// `path` (relative to the repository), unless that file is a kind's code
-/// or the use is an exception. Comments are not read; reading stops at a
-/// `#[cfg(test)]` module.
+/// or the use is one of its exceptions. Comments, string and character
+/// literals are not read, and neither is a `#[cfg(test)]` module, wherever
+/// it is in the file: the code after it is read.
+#[cfg(test)]
 fn kind_violations(path: &str, text: &str) -> Vec<String> {
+    kind_uses(path, text).0
+}
+
+/// The violations of [`kind_violations`], and how many times each name is
+/// used in the file.
+fn kind_uses(path: &str, text: &str) -> (Vec<String>, BTreeMap<&'static str, usize>) {
     if KIND_CODE
         .iter()
         .any(|allowed| path == *allowed || (allowed.ends_with('/') && path.starts_with(allowed)))
     {
-        return Vec::new();
+        return (Vec::new(), BTreeMap::new());
     }
+    let code = code_only(text);
+    let lines: Vec<&str> = code.lines().collect();
     let mut problems = Vec::new();
-    let mut lines = text.lines().enumerate().peekable();
-    while let Some((number, line)) = lines.next() {
-        let code = line.split("//").next().unwrap_or_default();
-        if code.trim() == "#[cfg(test)]"
-            && lines
-                .peek()
-                .is_some_and(|(_, next)| next.trim_start().starts_with("mod "))
-        {
-            break;
+    let mut used: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut at = 0;
+    while at < lines.len() {
+        if let Some(end) = test_module_end(&lines, at) {
+            at = end + 1;
+            continue;
+        }
+        let line = lines[at];
+        let number = at + 1;
+        at += 1;
+        if renames_the_kind(line) {
+            problems.push(format!(
+                "{path}:{number}: `BackendKind` is given another name: name it as it is, so that \
+                 a match on its variants is seen (C37)"
+            ));
         }
         for name in KIND_NAMES {
-            if !names(code, name) {
-                continue;
+            for _ in 0..uses(line, name) {
+                let count = used.entry(name).or_default();
+                *count += 1;
+                let allowed = KIND_EXCEPTIONS
+                    .iter()
+                    .find(|(file, allowed, _, _)| *file == path && allowed == name)
+                    .map_or(0, |(_, _, count, _)| *count);
+                if *count > allowed {
+                    problems.push(format!(
+                        "{path}:{number}: `{name}` is named outside the code of a backend kind: \
+                         reach the backend through the set of backends (C37, C53)"
+                    ));
+                }
             }
-            if KIND_EXCEPTIONS
-                .iter()
-                .any(|(file, allowed, _)| *file == path && allowed == name)
-            {
-                continue;
-            }
+        }
+    }
+    (problems, used)
+}
+
+/// What [`kind_violations`] reports, and each exception of the file that
+/// allows more uses than the file has.
+fn kind_problems(path: &str, text: &str) -> Vec<String> {
+    let (mut problems, used) = kind_uses(path, text);
+    for (file, name, count, _) in KIND_EXCEPTIONS {
+        let found = used.get(name).copied().unwrap_or(0);
+        if *file == path && found < *count {
             problems.push(format!(
-                "{path}:{}: `{name}` is named outside the code of a backend kind: \
-                 reach the backend through the set of backends (C37, C53)",
-                number + 1
+                "{path}: the exception for `{name}` allows {count} uses and {found} are left: \
+                 lower it in `KIND_EXCEPTIONS`"
             ));
         }
     }
     problems
 }
 
-/// Whether `code` uses `name` as a whole identifier (or path).
-fn names(code: &str, name: &str) -> bool {
+/// If a `#[cfg(test)]` module begins at line `at` (its attribute, any
+/// attributes after it, and the `mod` item), the line where it ends:
+/// where its braces close, or the `mod` line itself for `mod name;`.
+/// `lines` is code with comments and literals blanked.
+fn test_module_end(lines: &[&str], at: usize) -> Option<usize> {
+    if lines[at].trim() != "#[cfg(test)]" {
+        return None;
+    }
+    let mut next = at + 1;
+    while next < lines.len() && {
+        let line = lines[next].trim();
+        line.is_empty() || line.starts_with("#[")
+    } {
+        next += 1;
+    }
+    let item = lines.get(next)?.trim_start();
+    let item = item
+        .strip_prefix("pub(crate) ")
+        .or_else(|| item.strip_prefix("pub(super) "))
+        .or_else(|| item.strip_prefix("pub "))
+        .unwrap_or(item);
+    if !item.starts_with("mod ") {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut opened = false;
+    for (index, line) in lines.iter().enumerate().skip(next) {
+        for c in line.chars() {
+            match c {
+                '{' => {
+                    depth += 1;
+                    opened = true;
+                }
+                '}' => depth = depth.saturating_sub(1),
+                ';' if !opened => return Some(index),
+                _ => {}
+            }
+        }
+        if opened && depth == 0 {
+            return Some(index);
+        }
+    }
+    // A module that never closes runs to the end of the file.
+    Some(lines.len() - 1)
+}
+
+/// Whether `code` names `BackendKind` under another name: `BackendKind as
+/// K` in a `use`, or a `type` alias of it.
+fn renames_the_kind(code: &str) -> bool {
+    let words: Vec<&str> = code
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let renamed = words
+        .windows(2)
+        .any(|pair| pair[0] == "BackendKind" && pair[1] == "as");
+    let aliased = words.first().is_some_and(|w| *w == "type")
+        || (words.first().is_some_and(|w| *w == "pub") && words.contains(&"type"));
+    renamed || (aliased && words.contains(&"BackendKind"))
+}
+
+/// How many times `code` uses `name` as a whole identifier, path or method
+/// call: a name that begins or ends with a letter must not be part of a
+/// longer identifier there.
+fn uses(code: &str, name: &str) -> usize {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
-    code.match_indices(name).any(|(at, _)| {
-        let before = code[..at].chars().next_back();
-        let after = code[at + name.len()..].chars().next();
-        !before.is_some_and(ident) && (name.ends_with(':') || !after.is_some_and(ident))
-    })
+    let open_start = name.starts_with(ident);
+    let open_end = name.ends_with(ident);
+    code.match_indices(name)
+        .filter(|(at, _)| {
+            let before = code[..*at].chars().next_back();
+            let after = code[at + name.len()..].chars().next();
+            !(open_start && before.is_some_and(ident)) && !(open_end && after.is_some_and(ident))
+        })
+        .count()
+}
+
+/// `text` with its comments and its string and character literals made
+/// spaces, line breaks kept: what is left is code.
+fn code_only(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let blank = |c: char| if c == '\n' { '\n' } else { ' ' };
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        // A line comment.
+        if c == '/' && next == Some('/') {
+            while i < chars.len() && chars[i] != '\n' {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        // A block comment, which may hold others.
+        if c == '/' && next == Some('*') {
+            let mut depth = 0usize;
+            while i < chars.len() {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    out.push_str("  ");
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    out.push_str("  ");
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    out.push(blank(chars[i]));
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let starts_word = i == 0 || !ident(chars[i - 1]);
+        // A raw string: `r"…"`, `r#"…"#`, and the same after `b` or `c`.
+        if starts_word && (c == 'r' || ((c == 'b' || c == 'c') && next == Some('r'))) {
+            let mut j = if c == 'r' { i + 1 } else { i + 2 };
+            let mut hashes = 0;
+            while chars.get(j) == Some(&'#') {
+                hashes += 1;
+                j += 1;
+            }
+            if chars.get(j) == Some(&'"') {
+                out.extend(&chars[i..=j]);
+                i = j + 1;
+                while i < chars.len() {
+                    if chars[i] == '"' && (1..=hashes).all(|h| chars.get(i + h) == Some(&'#')) {
+                        out.push('"');
+                        out.extend(std::iter::repeat_n('#', hashes));
+                        i += 1 + hashes;
+                        break;
+                    }
+                    out.push(blank(chars[i]));
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        // A string.
+        if c == '"' {
+            out.push('"');
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                if chars[i] == '\\' {
+                    out.push(' ');
+                    i += 1;
+                }
+                if let Some(&escaped) = chars.get(i) {
+                    out.push(blank(escaped));
+                }
+                i += 1;
+            }
+            if i < chars.len() {
+                out.push('"');
+                i += 1;
+            }
+            continue;
+        }
+        // A character literal; a lifetime is code.
+        if c == '\'' {
+            let end = if next == Some('\\') {
+                (i + 2..chars.len().min(i + 12)).find(|&k| chars[k] == '\'')
+            } else if chars.get(i + 2) == Some(&'\'') {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(end) = end {
+                out.push('\'');
+                for _ in i + 1..end {
+                    out.push(' ');
+                }
+                i = end;
+                out.push('\'');
+                i += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 fn check_deps() -> Result<(), Vec<String>> {
@@ -539,16 +778,99 @@ mod tests {
         );
     }
 
+    /// The exceptions as the tree has them: exactly that many uses.
+    const STARTUP: &str = "crates/openseat-hub/src/startup.rs";
+    const STARTUP_USES: &str = "use openseat_types::helper_protocol::HELPER_SOCKET;\n\
+                                let t = config.backends.iter().find(|b| b.kind.testing_only());\n\
+                                connect(HELPER_SOCKET);\n";
+
     #[test]
-    fn comments_tests_and_longer_names_are_not_uses() {
+    fn an_exception_is_for_a_number_of_uses_not_for_the_file() {
+        assert!(kind_problems(STARTUP, STARTUP_USES).is_empty());
+        // One use more is reported, at its line.
+        let more = format!("{STARTUP_USES}let again = HELPER_SOCKET;\n");
+        let found = kind_violations(STARTUP, &more);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with(&format!("{STARTUP}:4:")), "{found:?}");
+        let more = format!("{STARTUP_USES}if kind.testing_only() {{}}\n");
+        assert_eq!(kind_violations(STARTUP, &more).len(), 1);
+        // One use less leaves the exception wider than the code.
+        let less = STARTUP_USES.replace("connect(HELPER_SOCKET);", "");
+        let found = kind_problems(STARTUP, &less);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("allows 2 uses and 1 are left"),
+            "{found:?}"
+        );
+        // Elsewhere, the same uses are reported.
+        let found = kind_violations("crates/openseat-hub/src/check.rs", STARTUP_USES);
+        assert_eq!(found.len(), 3, "{found:?}");
+    }
+
+    #[test]
+    fn a_renamed_kind_is_reported() {
         let path = "crates/openseat-hub/src/state.rs";
-        assert!(kind_violations(path, "// once a SystemdBackend").is_empty());
-        assert!(kind_violations(path, "struct SocketProcessBackendish;").is_empty());
-        assert!(kind_violations(path, "let x = MY_HELPER_SOCKET_DIR;").is_empty());
-        let text = "fn f() {}\n#[cfg(test)]\nmod tests {\n    use FakeBackend;\n}\n";
+        for line in [
+            "use openseat_types::config::BackendKind as K;",
+            "use openseat_types::config::{BackendKind as Kind, Protection};",
+            "type K = openseat_types::config::BackendKind;",
+            "pub(crate) type K = BackendKind;",
+        ] {
+            assert_eq!(kind_violations(path, line).len(), 1, "{line}");
+        }
+        // Named as it is, and displayed by its name: not a match.
+        for line in [
+            "use openseat_types::config::BackendKind;",
+            "pub kind: BackendKind,",
+            "let name = kind.as_str();",
+        ] {
+            assert!(kind_violations(path, line).is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_methods_that_tell_kinds_apart_are_matches() {
+        let path = "crates/openseat-hub/src/state.rs";
+        for line in [
+            "if entry.kind.testing_only() {",
+            "let shared = kind.is_test();",
+            "if kind.uses_helper() {",
+            "let own = !kind.uses_host_limits();",
+        ] {
+            assert_eq!(kind_violations(path, line).len(), 1, "{line}");
+        }
+        // A field of the same name, such as a capability, is not one.
+        assert!(kind_violations(path, "caps.testing_only = true;").is_empty());
+        assert!(kind_violations(path, "if caps.testing_only {").is_empty());
+    }
+
+    #[test]
+    fn code_after_a_string_or_a_test_module_is_read() {
+        let path = "crates/openseat-hub/src/state.rs";
+        // `//` inside a string does not end the line's code.
+        let line = r#"let url = "https://example.test/"; let b = FakeBackend::new();"#;
+        assert_eq!(kind_violations(path, line).len(), 1);
+        let line = r##"let s = r#"a // b"#; let b = FakeBackend::new();"##;
+        assert_eq!(kind_violations(path, line).len(), 1);
+        // A name inside a string or a character literal is not a use.
+        assert!(kind_violations(path, r#"let s = "FakeBackend";"#).is_empty());
+        assert!(kind_violations(path, "let s = r\"use FakeBackend\";").is_empty());
+        assert!(kind_violations(path, "let c = '{'; let d = '\\'';").is_empty());
+        // A test module early in the file hides nothing after it.
+        let text = "#[cfg(test)]\nmod tests {\n    fn f() { let s = \"}\"; }\n    use \
+                    FakeBackend;\n}\n\nfn real() { FakeBackend::new(); }\n";
+        let found = kind_violations(path, text);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with(&format!("{path}:7:")), "{found:?}");
+        // A test module in a file of its own is one line here.
+        let text = "#[cfg(test)]\nmod tests;\nuse FakeBackend;\n";
+        assert_eq!(kind_violations(path, text).len(), 1);
+        // Attributes between `cfg(test)` and the module are passed over.
+        let text = "#[cfg(test)]\n#[allow(dead_code)]\npub(crate) mod t {\n    use \
+                    FakeBackend;\n}\n";
         assert!(kind_violations(path, text).is_empty());
-        // A test attribute on one item does not end the reading.
-        let text = "#[cfg(test)]\nfn helper() {}\nuse FakeBackend;\n";
+        // A block comment, nested, is not read; the code after it is.
+        let text = "/* a /* FakeBackend */ b */ let x = FakeBackend::new();";
         assert_eq!(kind_violations(path, text).len(), 1);
     }
 

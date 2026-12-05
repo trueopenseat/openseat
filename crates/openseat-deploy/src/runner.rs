@@ -18,6 +18,7 @@ use crate::util::internal;
 use crate::{Deployer, locked};
 use openseat_dispatch::RunReservation;
 use openseat_exec::RunRef;
+use openseat_exec::set::Budget;
 use openseat_store::model::{
     EndWrites, EndedRun, Firing, Millis, Output, Run, Space, SpaceKind, StrayUnit, Version,
 };
@@ -156,6 +157,15 @@ fn backend_of(version: &Version) -> Result<&str> {
 /// counts against the host; its run is refused at its start.
 fn budget_of(version: &Version) -> &str {
     version.backend.as_deref().unwrap_or_default()
+}
+
+/// Whether `error` says that the run's backend is not recorded, or not
+/// configured: the backend was not asked, and nothing is known of the run.
+fn on_no_backend(error: &Error) -> bool {
+    matches!(
+        openseat_exec::error::Error::of(error),
+        Some(openseat_exec::error::Error::Unassigned(_) | openseat_exec::error::Error::Missing(_))
+    )
 }
 
 /// How long after a run's time limit and the grace of its stop the Hub
@@ -1136,6 +1146,11 @@ impl<S: Store + 'static> Deployer<S> {
             });
         }
         let mut contexts: HashMap<RunId, Option<Context>> = HashMap::new();
+        // The budgets that had no room in this pass. The oldest run that
+        // did not fit keeps its turn: no later run on the same budget
+        // starts before it, so that small runs cannot starve a large one.
+        // Runs on another budget are not held up by it.
+        let mut full: HashSet<Budget> = HashSet::new();
         loop {
             if total >= usize::try_from(limits.concurrent).unwrap_or(usize::MAX) {
                 return;
@@ -1208,6 +1223,14 @@ impl<S: Store + 'static> Deployer<S> {
                         // `limits.runs_per_space`.
                         _ => of_variant == 0 && here < per_space,
                     };
+                    // A version recorded on no backend (a row of an upgraded
+                    // installation that is not assigned yet) starts nowhere:
+                    // its run waits, queued, until the version has one. It
+                    // is not failed for a record that is missing.
+                    if context.version.backend.is_none() {
+                        held.insert(run.variant.clone());
+                        continue;
+                    }
                     if room {
                         chosen = Some((at, context));
                         break;
@@ -1224,11 +1247,18 @@ impl<S: Store + 'static> Deployer<S> {
                 };
                 let run = waiting[at].clone();
                 // A run counts as one instance against the budget of its
-                // backend. A full one holds up only its own runs.
+                // backend. A full one holds up only the runs counted
+                // against it; on one budget, as on a Hub of one backend,
+                // the pass ends there as it always did.
+                let budget = inner.backends.budget_of(budget_of(&context.version));
+                if full.contains(&budget) {
+                    continue;
+                }
                 let Some(reservation) = inner.dispatcher.reserve_run(
                     budget_of(&context.version),
                     context.settings.memory.as_bytes(),
                 ) else {
+                    full.insert(budget);
                     continue;
                 };
                 waiting.remove(at);
@@ -1375,18 +1405,10 @@ impl<S: Store + 'static> Deployer<S> {
             // when a stop finds nothing, and the run is not tried again
             // beside it.
             // A refusal of the set of backends (a backend stopped, not
-            // configured, or none recorded) came before any backend was
-            // asked: nothing was made, and nothing is asked of a backend
-            // that is not open.
-            let refused = matches!(
-                openseat_exec::error::Error::of(&error),
-                Some(
-                    openseat_exec::error::Error::Stopped(_)
-                        | openseat_exec::error::Error::Missing(_)
-                        | openseat_exec::error::Error::Unassigned(_)
-                        | openseat_exec::error::Error::Mismatch { .. }
-                )
-            );
+            // configured, none recorded, or lacking a protection it
+            // requires) came before any backend was asked: nothing was
+            // made, and nothing is asked of a backend that is not open.
+            let refused = openseat_exec::error::refused_before_start(&error);
             let unknown = !made_nothing && !refused;
             if unknown {
                 let _ = inner.backends.stop_run(&target, Duration::ZERO).await;
@@ -1402,9 +1424,11 @@ impl<S: Store + 'static> Deployer<S> {
                 self.remove_run(&target).await;
             }
             // What the Hub or the host got wrong is not the bundle's
-            // failure.
+            // failure. A refusal of the set keeps its own code, such as
+            // `backend.stopped`: the run is not lost, it was not started.
             let reason = match error.code {
                 ErrorCode::RunFailed => ErrorCode::RunFailed,
+                code if refused => code,
                 _ => ErrorCode::RunLost,
             };
             let mut message = format!("the run could not be started: {}", error.message);
@@ -1466,9 +1490,14 @@ impl<S: Store + 'static> Deployer<S> {
                 // The backend was reached and could not find out, long
                 // after the unit's time limit ended it: what is in the way
                 // does not pass, and would keep the space from running
-                // again for ever.
+                // again for ever. A run whose backend is not recorded, or
+                // not configured, was not asked about at all: it is held,
+                // running in the store, until its record or the backend's
+                // entry is there (C60), and never given up for a record
+                // that is missing.
                 Err(error)
                     if error.code != ErrorCode::IsolationProtectionMissing
+                        && !on_no_backend(&error)
                         && self.now() >= ends_by =>
                 {
                     unread += 1;

@@ -18,6 +18,15 @@ use std::time::Duration;
 const FALLBACK_DRAIN_MS: u64 = 30 * 60 * 1000;
 const FALLBACK_STOP_GRACE: Duration = Duration::from_secs(10);
 
+/// A start the set of backends refused before any backend was asked, and
+/// until when no other start is tried.
+#[derive(Debug)]
+pub(crate) struct Refused {
+    pub until: u64,
+    pub code: ErrorCode,
+    pub message: String,
+}
+
 /// The user an instance is started for, with what the instance is told
 /// about them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -384,6 +393,10 @@ impl SpaceCore {
         if let Err(error) = result
             && instance.state == InstanceState::Starting
         {
+            if openseat_exec::error::refused_before_start(&error) {
+                self.refuse_start(id, &error, now);
+                return;
+            }
             self.event(
                 "instance.start_failed",
                 Some(error.code),
@@ -395,6 +408,55 @@ impl SpaceCore {
                 "start_failed",
                 now,
             );
+        }
+    }
+
+    /// The set of backends refused the start before any backend was asked
+    /// (C52, C59): nothing runs, so nothing is stopped, and the budget's
+    /// room is given back at once. It is no crash: the space does not back
+    /// off. Those waiting are told the refusal's own code, and the next
+    /// start waits a moment, so that a backend that stays stopped is not
+    /// asked again without pause.
+    fn refuse_start(&mut self, id: &InstanceId, error: &openseat_types::Error, now: u64) {
+        let Some(instance) = self.instances.get(id) else {
+            return;
+        };
+        let role = instance.role;
+        let user = instance.user;
+        self.event(
+            "instance.start_failed",
+            Some(error.code),
+            json!({ "instance": id.as_str(), "message": error.message, "refused": true }),
+        );
+        self.detach(id);
+        match role {
+            Role::Candidate => self.candidate_refused(id, error),
+            Role::Probe => self.backoff.probe_refused(),
+            Role::Normal => {}
+        }
+        if let Some(theirs) = user.and_then(|u| self.user_backoff.get_mut(&u)) {
+            theirs.probe_refused();
+        }
+        self.refused = Some(Refused {
+            until: now.saturating_add(stop_retry_ms()),
+            code: error.code,
+            message: error.message.clone(),
+        });
+        self.refuse_waiters(error.code, &error.message);
+        self.page_demand.clear();
+        self.rollout_output(id, Vec::new());
+        self.retire(id, InstanceState::Exited);
+    }
+
+    /// Whether starts wait after a refusal; one whose time is over ends.
+    pub(crate) fn start_refused(&mut self, now: u64) -> bool {
+        match &self.refused {
+            Some(refused) if now < refused.until => true,
+            Some(_) => {
+                self.refused = None;
+                false
+            }
+            None => false,
         }
     }
 

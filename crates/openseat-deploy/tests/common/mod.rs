@@ -393,6 +393,8 @@ pub struct Host {
     pub user: UserId,
     /// The content types the Hub has.
     pub registry: Arc<Registry>,
+    /// The dispatcher's options, such as the host's budget.
+    pub dispatch: DispatchOptions,
 }
 
 /// One Hub process as far as deploying goes.
@@ -497,7 +499,16 @@ impl Hub {
             keys,
             user: user.id,
             registry: Arc::new(registry),
+            dispatch: DispatchOptions::default(),
         }
+    }
+
+    /// A Hub whose dispatcher has these options, such as a host budget of
+    /// memory.
+    pub async fn with_dispatch(config: DeployConfig, dispatch: DispatchOptions) -> Self {
+        let mut host = Self::host(Registry::builtin().unwrap()).await;
+        host.dispatch = dispatch;
+        Self::on(host, config)
     }
 
     /// A Hub process on a host: the first one, or one started after
@@ -536,8 +547,8 @@ impl Hub {
         let events = Arc::new(EventLog::default());
         let envs = Arc::new(EnvBuilder::with_platform(
             host.layout.clone(),
-            settings,
-            platform,
+            settings.clone(),
+            platform.clone(),
         ));
         *host.backend.envs.lock().unwrap() = Some(envs.clone());
         let mut set = vec![Named {
@@ -546,7 +557,20 @@ impl Hub {
             backend: Arc::new(host.backend.clone()),
         }];
         for (name, other) in others {
-            *other.envs.lock().unwrap() = Some(envs.clone());
+            // Each other backend plans for a platform of its own, so that
+            // no environment key is shared between two backends of the
+            // `test` kind: the store records one backend per key, and
+            // two backends of one kind must not share keys (see
+            // `restore` in the deployer).
+            let own = Platform {
+                os_version: format!("{}-{name}", platform.os_version),
+                ..platform.clone()
+            };
+            *other.envs.lock().unwrap() = Some(Arc::new(EnvBuilder::with_platform(
+                host.layout.clone(),
+                settings.clone(),
+                own,
+            )));
             let required = other.required.lock().unwrap().clone();
             set.push(Named {
                 name: name.to_owned(),
@@ -568,7 +592,7 @@ impl Hub {
             events.clone(),
             Arc::new(host.keys.signer()),
             None,
-            DispatchOptions::default(),
+            host.dispatch.clone(),
         );
         let registry = host.registry.clone();
         let deployer = Deployer::new(Parts {

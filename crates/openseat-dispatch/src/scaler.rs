@@ -136,6 +136,11 @@ impl Budgets {
         self.held.remove(backend);
     }
 
+    /// Whether the backend's instances are held: it could not list them.
+    pub fn is_held(&self, backend: &str) -> bool {
+        self.held.contains(backend)
+    }
+
     pub fn held(&self) -> Vec<String> {
         let mut held: Vec<String> = self.held.iter().cloned().collect();
         held.sort();
@@ -183,7 +188,7 @@ impl SpaceCore {
         let Some(spec) = &self.current else {
             return false;
         };
-        if self.removed || self.backoff.is_active() {
+        if self.removed || self.backoff.is_active() || self.refused.is_some() {
             return false;
         }
         self.have() < u64::from(spec.settings.max_instances)
@@ -198,7 +203,7 @@ impl SpaceCore {
         let Some(spec) = self.current.clone() else {
             return;
         };
-        if self.removed {
+        if self.removed || self.start_refused(now) {
             return;
         }
         let s = &spec.settings;

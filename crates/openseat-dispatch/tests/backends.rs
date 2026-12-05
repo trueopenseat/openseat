@@ -6,7 +6,7 @@
 mod common;
 
 use common::{App, Hub, Scripted, secs};
-use openseat_dispatch::{DispatchOptions, FakeClock, Gate, InstanceState, Request};
+use openseat_dispatch::{Acquired, DispatchOptions, FakeClock, Gate, InstanceState, Request};
 use openseat_exec::InstanceRef;
 use openseat_exec::backend::{Capacity, Established, Protection};
 use openseat_exec::fake::{Call, FakeBackend};
@@ -296,6 +296,18 @@ async fn a_backend_that_cannot_list_holds_its_spaces_until_it_lists_again() {
         h.d.acquire(on_b.space, Request::page()).await.refused(),
         Some(ErrorCode::NodeAtCapacity)
     );
+    // The answer says why: the backend has not listed, the host is not
+    // full.
+    match h.d.acquire(on_b.space, Request::page()).await {
+        Acquired::AtCapacity(refusal) => assert!(
+            refusal
+                .message
+                .contains("`b` could not list its instances yet"),
+            "{}",
+            refusal.message
+        ),
+        other => panic!("{other:?}"),
+    }
 
     // Still failing: still held.
     let again = h.d.adopt_held().await;
@@ -321,7 +333,8 @@ async fn a_backend_that_cannot_list_holds_its_spaces_until_it_lists_again() {
 /// [4.1-B] A `systemd`-like fake whose protections are `Pending`, with the
 /// default `require`: a space scaled to zero starts again on a request
 /// (C52). One established `Missing` refuses the start before the backend
-/// is reached; the dispatcher reports it as a start that failed.
+/// is reached: the change fails with the protection's own code, and no
+/// room of the budget stays taken (F4).
 #[tokio::test]
 async fn a_pending_protection_does_not_keep_a_space_from_starting_again() {
     let mut two = Two::new();
@@ -356,9 +369,106 @@ async fn a_pending_protection_does_not_keep_a_space_from_starting_again() {
     h.settle().await;
     let error = change.wait().await.unwrap_err();
     assert_eq!(
-        error.reason,
-        Some(ErrorCode::InstanceExitedAtStart),
+        error.code,
+        ErrorCode::IsolationProtectionMissing,
         "{error:?}"
     );
+    assert_eq!(
+        error.reason,
+        Some(ErrorCode::IsolationProtectionMissing),
+        "{error:?}"
+    );
+    assert!(error.message.contains("`b`"), "{}", error.message);
     assert_eq!(starts(&two.b.fake), 0);
+    h.settle().await;
+    assert_eq!(h.d.host_instances(), 1, "only the instance on `a`");
+    assert!(h.live(refused.space).is_empty());
+    assert!(h.events.of("space.crash_loop").is_empty());
+}
+
+/// Asks for a slot of `space` as a request that waits, and answers what
+/// the dispatcher gave: `Ok` with a lease, or the refusal's code.
+async fn ask(h: &Hub, space: openseat_types::id::SpaceId) -> Result<(), ErrorCode> {
+    let d = h.d.clone();
+    let asked = tokio::spawn(async move { d.acquire(space, Request::held()).await });
+    h.settle().await;
+    let acquired = asked.await.unwrap();
+    match acquired.refused() {
+        Some(code) => Err(code),
+        None => {
+            assert!(acquired.lease().is_some());
+            Ok(())
+        }
+    }
+}
+
+/// [4.1-B] F1: a space on a stopped backend, scaled to zero, asked for
+/// again and again over two hours. Each start is refused by the set before
+/// the backend is reached: requests get `backend.stopped`, no room of the
+/// host's budget stays taken, nothing is stopped or retried, and the space
+/// does not back off as if it crashed. A space on `a` still starts, and
+/// `b`'s space starts once `b` is open again.
+#[tokio::test]
+async fn starts_the_set_refuses_cost_nothing_and_keep_their_code() {
+    let two = Two::new();
+    let options = DispatchOptions {
+        host_instances: 3,
+        ..DispatchOptions::default()
+    };
+    let h = two.hub(FakeClock::new(), options);
+    let (on_b, spec_b) = app_on("b");
+    let change =
+        h.d.set_spec(on_b.space, spec_b(&on_b, "z"), Gate::ReadyFirst);
+    h.settle().await;
+    change.wait().await.unwrap();
+    two.records.set_state("b", BackendState::Stopped);
+    for _ in 0..12 {
+        assert_eq!(ask(&h, on_b.space).await, Err(ErrorCode::BackendStopped));
+        h.run(secs(10 * 60)).await;
+        assert_eq!(h.d.host_instances(), 0);
+    }
+    assert!(two.b.fake.calls().is_empty(), "{:?}", two.b.fake.calls());
+    assert!(h.live(on_b.space).is_empty());
+    assert!(h.events.of("space.crash_loop").is_empty());
+    assert!(h.events.of("instance.crashed").is_empty());
+
+    let (on_a, spec_a) = app_on("a");
+    let change =
+        h.d.set_spec(on_a.space, spec_a(&on_a, "a"), Gate::ReadyFirst);
+    h.settle().await;
+    change.wait().await.unwrap();
+    assert_eq!(ask(&h, on_a.space).await, Ok(()));
+    assert_eq!(h.d.host_instances(), 1);
+
+    two.records.set_state("b", BackendState::Open);
+    h.run(secs(10)).await;
+    assert_eq!(ask(&h, on_b.space).await, Ok(()));
+    assert_eq!(starts(&two.b.fake), 1);
+}
+
+/// [4.1-B] C59: `b` is stopped after a deployment began and just before
+/// its new instance starts. The change fails with `backend.stopped`, not as
+/// a crash at start, and what ran before still serves.
+#[tokio::test]
+async fn a_change_whose_instance_is_refused_fails_with_the_backend_s_code() {
+    let two = Two::new();
+    let h = two.hub(FakeClock::new(), DispatchOptions::default());
+    let (on_b, spec_b) = app_on("b");
+    let change = h.d.set_spec(on_b.space, spec_b(&on_b, "1"), Gate::Deploy);
+    h.settle().await;
+    change.wait().await.unwrap();
+    let serving = h.in_state(on_b.space, InstanceState::Ready);
+    assert_eq!(serving.len(), 1);
+    // The change is begun; the stop lands before its instance starts.
+    let change = h.d.set_spec(on_b.space, spec_b(&on_b, "2"), Gate::Deploy);
+    two.records.set_state("b", BackendState::Stopped);
+    h.settle().await;
+    let error = change.wait().await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::BackendStopped, "{error:?}");
+    assert_eq!(error.reason, Some(ErrorCode::BackendStopped));
+    assert!(error.message.contains("`b`"), "{}", error.message);
+    assert_eq!(h.in_state(on_b.space, InstanceState::Ready), serving);
+    assert_eq!(starts(&two.b.fake), 1);
+    assert!(h.events.of("instance.crashed").is_empty());
+    assert!(h.events.of("space.crash_loop").is_empty());
 }

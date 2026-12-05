@@ -778,7 +778,18 @@ async fn a_typeless_space_with_an_upload_under_way_is_kept() {
     assert!(report.errors.is_empty(), "{report:?}");
     assert_eq!(report.typeless_spaces, 0, "{report:?}");
     drop(upload);
-    let report = hub.deployer.run_once(later).await;
+    // The upload counts as under way until the thread that checks its
+    // archive has ended, which may be a moment after the upload is
+    // dropped: the clean-up is asked again until that thread is over.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let report = loop {
+        let report = hub.deployer.run_once(later).await;
+        assert!(report.errors.is_empty(), "{report:?}");
+        if report.typeless_spaces > 0 || std::time::Instant::now() >= deadline {
+            break report;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     assert_eq!(report.typeless_spaces, 1, "{report:?}");
     assert!(hub.store.space(space.id).await.unwrap().is_none());
 }

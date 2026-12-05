@@ -738,6 +738,13 @@ example after a restart of the Hub or of the host. The Hub starts a new
 instance when a request needs one. Sessions on the lost instance ended. If
 it happens without a restart, the operator looks at the Hub's log.
 
+On a Hub upgraded to stage 4 the same code says that a space, a version
+or an environment has no backend recorded yet. The Hub records one at its
+first start after the upgrade. Until then such a space is not started,
+its running instances and runs are left alone, its unused environments
+are kept, and deleting it is refused, so that nothing it has on the host
+is forgotten. Restart the Hub, and try again.
+
 ## Runs
 
 A run is one execution of a script or one render of a document.

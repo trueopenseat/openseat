@@ -423,7 +423,7 @@ fn after_a_restart_a_run_on_b_is_stopped_and_removed_on_b() {
 
 /// [4.1-B] Retention removes an environment on the backend recorded for
 /// it, and none on the other; one recorded on none is removed nowhere
-/// (C53).
+/// (C53), and its row is kept, so that its directory is not forgotten.
 #[test]
 fn retention_removes_an_environment_on_its_own_backend_only() {
     let dir = temp();
@@ -464,7 +464,7 @@ fn retention_removes_an_environment_on_its_own_backend_only() {
     assert_eq!(removed(&fakes.a), vec![on_a.key.clone()]);
     assert_eq!(removed(&fakes.b), vec![on_b.key.clone()]);
     hub.on(async {
-        for environment in [&on_a, &on_b, &on_none] {
+        for environment in [&on_a, &on_b] {
             assert!(
                 hub.app
                     .store
@@ -474,6 +474,10 @@ fn retention_removes_an_environment_on_its_own_backend_only() {
                     .is_none()
             );
         }
+        // Its directory could not be removed: the row stays, and says
+        // where the directory is once a backend is recorded for it.
+        let kept = hub.app.store.environment(on_none.id).await.unwrap();
+        assert_eq!(kept.map(|e| e.key), Some(on_none.key.clone()));
     });
     hub.stop();
 }

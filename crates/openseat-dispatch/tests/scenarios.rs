@@ -2039,3 +2039,46 @@ async fn many_tasks_opening_and_ending_sessions_keep_the_slot_counts_right() {
     assert!(h.starts() <= 3);
     assert_slots_in_range(&h, space, 4);
 }
+
+/// [4.1-B] F2: a restarted Hub that cannot read what a space should run
+/// (its version is recorded on no backend yet) holds the space: its
+/// instance is left running, untouched and counted, however long it
+/// takes. Once the space has a spec, the instance is adopted as usual.
+#[tokio::test]
+async fn an_instance_of_a_space_whose_spec_cannot_be_read_is_held_not_stopped() {
+    let h = Hub::new();
+    let app = App::session();
+    let instance = deployed(&h, &app, "h1").await;
+    h.d.shutdown();
+    h.settle().await;
+    let stops_before = h.stops().len();
+
+    let h2 = Hub::over(
+        h.backend.clone(),
+        h.clock.clone(),
+        DispatchOptions::default(),
+    );
+    let report = h2.d.adopt_with(Vec::new(), vec![app.space]).await.unwrap();
+    h2.settle().await;
+    assert_eq!(report.kept, vec![instance.clone()]);
+    assert!(report.stopped.is_empty(), "{:?}", report.stopped);
+    assert!(report.draining.is_empty());
+    // It is counted against the budget while it is held.
+    assert_eq!(h2.d.host_instances(), 1);
+    h2.run(mins(30)).await;
+    assert_eq!(h2.stops().len(), stops_before, "{:?}", h2.stops());
+    assert_eq!(h2.fake.instance_count(), 1);
+
+    // The space's record is assigned: its instance is adopted, not
+    // started again.
+    let starts = h2.starts();
+    let report = h2.d.adopt_spaces(vec![(app.space, app.spec("h1"))]).await;
+    h2.settle().await;
+    assert_eq!(report.ready, vec![instance.clone()]);
+    assert_eq!(h2.starts(), starts);
+    let lease = h2.lease(app.space, Browser::new().page()).await;
+    assert_eq!(lease.instance_id(), &instance);
+    drop(lease);
+    assert_eq!(h2.d.host_instances(), 1);
+    h2.check(app.space);
+}

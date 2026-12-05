@@ -151,6 +151,40 @@ impl From<Error> for CodedError {
     }
 }
 
+/// The mark of a refusal for a required protection that the backend lacks
+/// (C52). It is not one of [`Error`]: its code is the protection's own.
+const PROTECTION: &str = "protection";
+
+/// Marks `error`, the refusal of the set of backends for a protection that
+/// the backend `backend` lacks, as made before anything was asked of the
+/// backend.
+pub(crate) fn mark_protection(mut error: CodedError, backend: &str) -> CodedError {
+    error.internal = serde_json::to_value(Detail {
+        backend_error: PROTECTION.to_owned(),
+        backend: Some(backend.to_owned()),
+        chosen: None,
+    })
+    .ok();
+    error
+}
+
+/// Whether `error` is a refusal of the set of backends made before any
+/// backend was asked to start something: the backend is stopped, missing,
+/// not the one recorded, not recorded at all, or lacks a protection it
+/// requires. Nothing was made, so nothing is left to stop or remove.
+pub fn refused_before_start(error: &CodedError) -> bool {
+    let Some(internal) = error.internal.clone() else {
+        return false;
+    };
+    let Ok(detail) = serde_json::from_value::<Detail>(internal) else {
+        return false;
+    };
+    matches!(
+        detail.backend_error.as_str(),
+        "stopped" | "missing" | "unassigned" | "mismatch" | PROTECTION
+    )
+}
+
 /// The error of an operation the kind does not implement.
 pub fn unsupported(operation: &str) -> CodedError {
     Error::Unsupported.coded(format!(
