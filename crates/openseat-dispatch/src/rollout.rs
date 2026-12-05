@@ -59,6 +59,7 @@ impl SpaceCore {
         self.name = Some(spec.space_name.clone());
         self.current = Some(spec);
         self.generation += 1;
+        self.refused = None;
         self.end_backoff("spec_changed");
     }
 
@@ -287,6 +288,34 @@ impl SpaceCore {
         if let Some(instance) = self.instances.get_mut(id) {
             instance.want_tail = true;
         }
+    }
+
+    /// The start of the change's instance was refused before any backend
+    /// was asked: the backend is stopped or missing, or lacks a protection
+    /// it requires. The change fails with that refusal's own code. What ran
+    /// before keeps serving.
+    pub(crate) fn candidate_refused(&mut self, id: &InstanceId, error: &openseat_types::Error) {
+        let Some(rollout) = &mut self.rollout else {
+            return;
+        };
+        if !matches!(&rollout.phase, Phase::Waiting(waiting) if waiting == id) {
+            return;
+        }
+        let kept = if rollout.committed {
+            "the earlier instances were stopped before, as the change was forced"
+        } else {
+            "what ran before still runs"
+        };
+        let mut failure = ChangeFailure::new(
+            error.code,
+            format!(
+                "{} The new instance was not started; {kept}.",
+                error.message
+            ),
+        );
+        failure.instance = Some(id.clone());
+        failure.reason = Some(error.code);
+        rollout.phase = Phase::Failed(id.clone(), failure);
     }
 
     /// The failed instance of a change has been stopped, or is gone:

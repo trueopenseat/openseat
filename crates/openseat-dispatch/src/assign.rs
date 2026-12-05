@@ -105,6 +105,9 @@ impl SpaceCore {
                 "the space has no active version; deploy it first",
             );
         }
+        if let Some(refused) = &self.refused {
+            return self.refusal(refused.code, &refused.message);
+        }
         if self.backoff.is_active() {
             return self.refusal(
                 ErrorCode::SpaceCrashLoop,
@@ -115,6 +118,21 @@ impl SpaceCore {
             .current
             .as_ref()
             .is_some_and(|s| self.have() < u64::from(s.settings.max_instances));
+        // The space's backend could not list its instances at start: the
+        // host is not full, the backend is not adopted yet.
+        if below_max
+            && let Some(spec) = &self.current
+            && self.ctx.is_held(&spec.backend)
+        {
+            return self.refusal(
+                ErrorCode::NodeAtCapacity,
+                &format!(
+                    "the backend `{}` could not list its instances yet, so none is started \
+                     for this space; try again later",
+                    spec.backend
+                ),
+            );
+        }
         if self.node_blocked || (below_max && !self.can_grow()) {
             self.refusal(
                 ErrorCode::NodeAtCapacity,

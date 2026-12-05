@@ -453,6 +453,11 @@ pub struct AdoptionReport {
     /// instances is taken as gone, until [`Dispatcher::adopt_held`] lists
     /// them.
     pub held: Vec<(String, String)>,
+    /// Instances of spaces whose spec could not be read (their version
+    /// is recorded on no backend, or on one that is not configured). They
+    /// are left running and untouched, and counted against their budget,
+    /// until their space gets a spec: see [`Dispatcher::adopt_with`].
+    pub kept: Vec<InstanceId>,
 }
 
 /// How long a user's own instance is safe from being stopped for another
@@ -599,6 +604,9 @@ impl Dispatcher {
                 None => return ChangeHandle::done(Ok(())),
             },
         };
+        if let Change::Spec(spec, _) = &change {
+            self.place_held(&shared, spec);
+        }
         let handle = {
             let mut core = shared.lock();
             let now = self.ctx.clock.now();
@@ -645,6 +653,22 @@ impl Dispatcher {
     /// Stops everything of a space and forgets it. Returns when its
     /// instances have been stopped.
     pub async fn remove_space(&self, space: SpaceId) {
+        // The instances of a held space go with it, on the backend that
+        // listed them.
+        let held = self
+            .ctx
+            .held_spaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&space);
+        for (backend, listed) in held.unwrap_or_default() {
+            self.ctx.release(&backend, 0);
+            let _ = self
+                .ctx
+                .backend
+                .stop(&listed.instance, Duration::from_secs(10))
+                .await;
+        }
         let Some(shared) = self.find(space) else {
             return;
         };

@@ -98,6 +98,15 @@ impl Backoff {
         }
     }
 
+    /// The probe was refused before it started (its backend is stopped,
+    /// say): it says nothing of the application. The interval stays, and
+    /// another probe may start once one is asked for.
+    pub fn probe_refused(&mut self) {
+        if let Some(active) = &mut self.active {
+            active.probing = false;
+        }
+    }
+
     /// Whether nothing would be lost by forgetting this history: no crash
     /// within the window, and no back-off, or one whose probe has been due
     /// for longer than the longest interval and was never asked for.

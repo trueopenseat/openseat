@@ -62,6 +62,31 @@ impl Dispatcher {
     /// backends' instances are adopted and served. [`Dispatcher::adopt_held`]
     /// lists the held backends again.
     pub async fn adopt(&self, wanted: Vec<(SpaceId, WantedSpec)>) -> Result<AdoptionReport> {
+        self.adopt_with(wanted, Vec::new()).await
+    }
+
+    /// [`Dispatcher::adopt`], and the instances of the spaces in `held`
+    /// are left running and untouched: spaces whose spec could not be read
+    /// (their version is recorded on no backend, as rows of an upgraded
+    /// installation are until they are assigned, or on one that is not
+    /// configured). Nothing is stopped because a record is missing. Each
+    /// such instance is counted against its backend's budget.
+    ///
+    /// They are taken over when their space gets a spec: by
+    /// [`Dispatcher::adopt_spaces`] once the records are there, or by a
+    /// change of the space ([`Dispatcher::set_spec`]), which drains them as
+    /// instances of an earlier spec.
+    pub async fn adopt_with(
+        &self,
+        wanted: Vec<(SpaceId, WantedSpec)>,
+        held: Vec<SpaceId>,
+    ) -> Result<AdoptionReport> {
+        {
+            let mut spaces = self.held_spaces();
+            for space in held {
+                spaces.entry(space).or_default();
+            }
+        }
         let wanted: HashMap<SpaceId, Arc<WantedSpec>> = wanted
             .into_iter()
             .map(|(space, spec)| (space, Arc::new(spec)))
@@ -87,11 +112,93 @@ impl Dispatcher {
                 &shared,
                 spec,
                 by_space.remove(space).unwrap_or_default(),
+                true,
                 &mut report,
             );
         }
         sort(&mut report);
         Ok(report)
+    }
+
+    /// Takes over the instances of held spaces (see
+    /// [`Dispatcher::adopt_with`]) that now have a spec, as
+    /// [`Dispatcher::adopt`] would have at start: for a caller that has
+    /// recorded what was missing, such as the assignment of an upgraded
+    /// installation's rows. Spaces not held are left as they are.
+    pub async fn adopt_spaces(&self, wanted: Vec<(SpaceId, WantedSpec)>) -> AdoptionReport {
+        let mut report = AdoptionReport::default();
+        let mut found: HashMap<String, Vec<ListedInstance>> = HashMap::new();
+        let mut specs: HashMap<SpaceId, Arc<WantedSpec>> = HashMap::new();
+        for (space, spec) in wanted {
+            let Some(listed) = self.held_spaces().remove(&space) else {
+                continue;
+            };
+            specs.insert(space, Arc::new(spec));
+            for (backend, instance) in listed {
+                self.ctx.release(&backend, 0);
+                found.entry(backend).or_default().push(instance);
+            }
+        }
+        report.spaces = specs.len();
+        let kept = self
+            .take_over(
+                found.into_iter().collect(),
+                |space| specs.get(&space).cloned(),
+                &mut report,
+            )
+            .await;
+        let mut by_space = by_space(kept);
+        for (space, spec) in &specs {
+            let shared = self.find_or_create(*space);
+            self.place(
+                &shared,
+                spec,
+                by_space.remove(space).unwrap_or_default(),
+                true,
+                &mut report,
+            );
+        }
+        sort(&mut report);
+        report
+    }
+
+    /// A change of a held space: its instances, of no spec it wants, drain
+    /// and are then stopped on the backend that listed them.
+    pub(crate) fn place_held(&self, shared: &Arc<crate::space::Shared>, spec: &Arc<WantedSpec>) {
+        let Some(listed) = self.held_spaces().remove(&shared.id) else {
+            return;
+        };
+        let mut found = Vec::new();
+        for (
+            backend,
+            ListedInstance {
+                instance, metadata, ..
+            },
+        ) in listed
+        {
+            self.ctx.release(&backend, 0);
+            if let Some(metadata) = metadata {
+                found.push(Kept {
+                    instance,
+                    metadata,
+                    spec: Arc::clone(spec),
+                    backend,
+                    current: false,
+                    ready: false,
+                });
+            }
+        }
+        let mut report = AdoptionReport::default();
+        self.place(shared, spec, found, false, &mut report);
+    }
+
+    fn held_spaces(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<SpaceId, Vec<(String, ListedInstance)>>> {
+        self.ctx
+            .held_spaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Lists each held backend again. The instances of one that answers
@@ -124,7 +231,7 @@ impl Dispatcher {
         for (space, found) in by_space(kept) {
             if let Some(shared) = self.find(space) {
                 let spec = Arc::clone(&found[0].spec);
-                self.place(&shared, &spec, found, &mut report);
+                self.place(&shared, &spec, found, true, &mut report);
             }
         }
         {
@@ -181,12 +288,30 @@ impl Dispatcher {
                     unwanted.push((instance, None, "metadata_unreadable"));
                     continue;
                 };
-                let Some(spec) = wanted(metadata.space_id) else {
-                    unwanted.push((instance, Some(metadata.space_id), "space_unknown"));
+                let space = metadata.space_id;
+                if !status.is_exited()
+                    && let Some(listed) = self.held_spaces().get_mut(&space)
+                {
+                    // Its space's spec could not be read: it is left
+                    // running, counted against the budget of its backend.
+                    self.ctx.reserve(&name, 0);
+                    report.kept.push(instance.instance_id.clone());
+                    listed.push((
+                        name.clone(),
+                        ListedInstance {
+                            instance,
+                            metadata: Some(metadata),
+                            status,
+                        },
+                    ));
+                    continue;
+                }
+                let Some(spec) = wanted(space) else {
+                    unwanted.push((instance, Some(space), "space_unknown"));
                     continue;
                 };
                 if status.is_exited() {
-                    unwanted.push((instance, Some(metadata.space_id), "exited"));
+                    unwanted.push((instance, Some(space), "exited"));
                     continue;
                 }
                 let per_user = spec.settings.identity == Identity::Start;
@@ -268,18 +393,22 @@ impl Dispatcher {
 
     /// Gives a space the spec it wants, if it has none yet, and the
     /// instances that were kept for it.
+    ///
+    /// `wants` is false for the instances of a held space that a change
+    /// takes over: the change sets what the space wants.
     fn place(
         &self,
         shared: &Arc<crate::space::Shared>,
         spec: &Arc<WantedSpec>,
         found: Vec<Kept>,
+        wants: bool,
         report: &mut AdoptionReport,
     ) {
         {
             let mut core = shared.lock();
             let now = self.ctx.clock.now();
             let wall = self.ctx.clock.wall_ms();
-            if core.current.is_none() {
+            if wants && core.current.is_none() {
                 core.name = Some(spec.space_name.clone());
                 core.current = Some(Arc::clone(spec));
                 core.generation += 1;
@@ -373,4 +502,5 @@ fn sort(report: &mut AdoptionReport) {
     report.draining.sort();
     report.stopped.sort();
     report.held.sort();
+    report.kept.sort();
 }

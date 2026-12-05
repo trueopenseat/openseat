@@ -45,6 +45,11 @@ pub(crate) struct Ctx {
     pub metrics: Option<Metrics>,
     pub options: crate::api::DispatchOptions,
     budgets: Mutex<Budgets>,
+    /// The listed instances of spaces whose spec could not be read when
+    /// they were adopted, by space, each with the backend that listed it.
+    /// They are left running, untouched and counted against their budget,
+    /// until their space gets a spec (see [`crate::api::Dispatcher::adopt_with`]).
+    pub held_spaces: Mutex<HashMap<SpaceId, Vec<(String, openseat_exec::ListedInstance)>>>,
     /// Backend calls in flight.
     pub in_flight: AtomicUsize,
     /// Set by `shutdown`.
@@ -69,6 +74,7 @@ impl Ctx {
             metrics,
             options,
             budgets: Mutex::new(budgets),
+            held_spaces: Mutex::new(HashMap::new()),
             in_flight: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
         }
@@ -98,6 +104,12 @@ impl Ctx {
     pub fn reserve(&self, backend: &str, memory: u64) {
         let budget = self.backend.budget_of(backend);
         self.budgets().reserve(&budget, memory);
+    }
+
+    /// Whether the backend could not list its instances yet: nothing
+    /// starts on it until it does.
+    pub fn is_held(&self, backend: &str) -> bool {
+        self.budgets().is_held(backend)
     }
 
     pub fn release(&self, backend: &str, memory: u64) {
@@ -218,6 +230,11 @@ pub(crate) struct SpaceCore {
     /// The scaler wanted to start an instance and the host budget had no
     /// room.
     pub node_blocked: bool,
+    /// The set of backends refused the last start before any backend was
+    /// asked (the backend is stopped or missing, or lacks a protection it
+    /// requires): no instance starts before `until`, and requests are
+    /// answered with that refusal's code meanwhile.
+    pub refused: Option<crate::instance::Refused>,
     pub removed: bool,
     pub halted: bool,
     pub effects: Vec<Effect>,
@@ -264,6 +281,7 @@ impl SpaceCore {
             rollout: None,
             backoff,
             node_blocked: false,
+            refused: None,
             removed: false,
             halted: false,
             effects: Vec::new(),
@@ -329,7 +347,8 @@ impl SpaceCore {
             && self.user_backoff.is_empty()
             && self.rollout.is_none()
             && !self.backoff.is_active()
-            && !self.node_blocked;
+            && !self.node_blocked
+            && self.refused.is_none();
         if at_rest {
             return None;
         }
