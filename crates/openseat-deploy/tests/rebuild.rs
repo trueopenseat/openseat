@@ -1346,3 +1346,104 @@ async fn a_deployment_whose_writes_failed_is_recorded_with_its_outcome() {
         assert_eq!(hub.active_version(a.id).await.number, 2);
     }
 }
+
+/// An environment whose record names another platform while spaces still
+/// run from it (only a record changed while the Hub runs leaves it so) is
+/// not built again in its place under them: the deployment is refused,
+/// names them and says what to do, and they go on. A Hub started since
+/// does not run them, and the rebuild then goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_environment_still_in_use_is_not_built_again_in_its_place() {
+    use openseat_exec::env::{EnvRecord, RECORD_FILE};
+    use openseat_store::repo::EnvironmentRepo;
+    use openseat_types::api::instances::InstanceState;
+
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    let a = deployed(&hub, "a").await;
+    let b = deployed(&hub, "b").await;
+    let environment_id = hub.active_version(a.id).await.environment_id.unwrap();
+    assert_eq!(
+        hub.active_version(b.id).await.environment_id,
+        Some(environment_id),
+        "the two spaces share one environment"
+    );
+    let key = hub
+        .store
+        .environment(environment_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .key;
+    let mut before = platform();
+    before.os_version = "0".into();
+    let dir = hub.layout.environment(&key);
+    std::fs::create_dir_all(&dir).unwrap();
+    let record = EnvRecord {
+        key: key.clone(),
+        kind: openseat_exec::EnvKind::PythonUvLock,
+        platform: before,
+        interpreter: openseat_exec::Interpreter {
+            version: "3.12.0".into(),
+            path: "/usr/bin/python3".into(),
+        },
+        private_space_id: None,
+        built_at: 0,
+    };
+    std::fs::write(dir.join(RECORD_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(hub.deployer.platform_changed(a.id).await.unwrap());
+    let serving = hub.instances(a.id, InstanceState::Ready);
+    assert_eq!(serving.len(), 1);
+    let builds = hub.backend.prepares_begun();
+
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, named(&["b"]))
+        .await
+        .unwrap();
+    let rebuild = ended(&hub, rebuild.id).await;
+    assert_eq!(
+        state_of(&rebuild, "b"),
+        RebuildSpaceState::Failed,
+        "{rebuild:?}"
+    );
+    let deployment = hub
+        .deployment(rebuild.spaces[0].deployment_id.unwrap())
+        .await;
+    assert_eq!(deployment.error_code, Some(ErrorCode::DeployCancelled));
+    let reason = rebuild.spaces[0].reason.clone().unwrap();
+    for part in ["a, b", "restart the Hub", "deploy again"] {
+        assert!(reason.contains(part), "{reason}");
+    }
+    assert_eq!(hub.backend.prepares_begun(), builds, "nothing was built");
+    assert_eq!(
+        hub.instances(a.id, InstanceState::Ready),
+        serving,
+        "a still serves from it"
+    );
+    assert_eq!(hub.active_version(b.id).await.number, 1);
+
+    // The next Hub on this host does not start them; the rebuild goes
+    // through then.
+    let next = Hub::on(hub.host.clone(), config());
+    next.deployer.recover().await.unwrap();
+    let specs = next.deployer.wanted_specs().await.unwrap();
+    assert_eq!(specs.platform_changed.len(), 2, "{specs:?}");
+    next.dispatcher.adopt(specs.wanted).await.unwrap();
+    next.until("a's instance to stop", || async {
+        next.instances(a.id, InstanceState::Ready).is_empty()
+    })
+    .await;
+    let rebuild = next
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    let rebuild = ended(&next, rebuild.id).await;
+    assert_eq!(
+        state_of(&rebuild, "a"),
+        RebuildSpaceState::Succeeded,
+        "{rebuild:?}"
+    );
+    assert_eq!(next.backend.prepares_begun(), builds + 1);
+}

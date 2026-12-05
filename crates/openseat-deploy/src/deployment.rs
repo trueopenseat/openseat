@@ -22,7 +22,7 @@ use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::deployments::{
     DeploymentState as ApiState, DeploymentTrigger, PhaseStatus,
 };
-use openseat_types::api::runs::RunTrigger;
+use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::{ErrorBody, LogStream, Phase};
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::OutputId;
@@ -1583,6 +1583,12 @@ impl<S: Store + 'static> Deployer<S> {
                 .await?;
         }
 
+        // An environment built for another platform is built again in its
+        // place, which takes it from whatever still runs from it.
+        if inner.backends.platform_changed(&spec.key).await? == Some(true) {
+            self.refuse_while_used(row.id, &spec.key).await?;
+        }
+
         let sink = {
             let log = log.clone();
             LogSink::new(move |line| log.line(LogStream::Stdout, line))
@@ -2330,6 +2336,81 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         Ok(specs)
+    }
+
+    /// Refuses to build an environment again in its place while an
+    /// instance or a run on this node uses it. On `process` they use its
+    /// directory as it is; under `systemd` they keep the earlier tree bound
+    /// into their units, but the Hub cannot tell when they end, and spaces
+    /// sharing it could not start until the new one is finished. Only a
+    /// record changed while the Hub ran leaves them running: a Hub that
+    /// starts does not start spaces whose environment was built for
+    /// another platform.
+    async fn refuse_while_used(&self, environment: EnvironmentId, key: &str) -> Result<()> {
+        let inner = &self.inner;
+        let mut users = std::collections::BTreeSet::new();
+        let mut uses = std::collections::HashMap::new();
+        let mut used_by = async |version: VersionId| -> Result<bool> {
+            if let Some(used) = uses.get(&version) {
+                return Ok(*used);
+            }
+            let used = inner
+                .store
+                .version(version)
+                .await?
+                .is_some_and(|v| v.environment_id == Some(environment));
+            uses.insert(version, used);
+            Ok(used)
+        };
+        let mut instances = false;
+        for space in inner.dispatcher.spaces() {
+            let Some(status) = inner.dispatcher.status(space) else {
+                continue;
+            };
+            for instance in status.instances {
+                if !instance.state.is_terminal() && used_by(instance.version_id).await? {
+                    instances = true;
+                    users.insert(space);
+                }
+            }
+        }
+        let mut runs = false;
+        for run in inner.store.list_unfinished_runs().await? {
+            if run.state == RunState::Running && used_by(run.version_id).await? {
+                runs = true;
+                users.insert(run.space_id);
+            }
+        }
+        if users.is_empty() {
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        for space in users {
+            match inner.store.space(space).await? {
+                Some(space) => names.push(space.name.to_string()),
+                None => names.push(space.to_string()),
+            }
+        }
+        let mut ways = Vec::new();
+        if instances {
+            ways.push(
+                "restart the Hub, which does not start spaces whose environment was built for \
+                 another platform",
+            );
+        }
+        if runs {
+            ways.push("cancel their runs under way (`openseat runs cancel`)");
+        }
+        Err(Error::new(
+            ErrorCode::DeployCancelled,
+            format!(
+                "environment {} was built for another platform and must be built again in its \
+                 place, but it is still in use on this node by {}: {}, then deploy again",
+                &key[..key.len().min(12)],
+                names.join(", "),
+                ways.join(", or ")
+            ),
+        ))
     }
 
     /// Whether the space's active version has an environment that was
