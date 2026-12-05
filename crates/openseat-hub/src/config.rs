@@ -8,7 +8,7 @@ use openseat_exec::Interpreter;
 use openseat_exec::env::BuildSettings;
 use openseat_telemetry::TelemetryConfig;
 use openseat_types::api::meta::{Addressing, ContentMode};
-use openseat_types::config::{BackendKind, HubConfig, ProviderConfig, ProviderKind};
+use openseat_types::config::{HubConfig, ProviderConfig, ProviderKind};
 use openseat_types::paths::{DEFAULT_RUN_DIR, Layout};
 use std::path::Path;
 
@@ -37,10 +37,10 @@ pub fn load(path: &Path) -> Result<HubConfig, String> {
 /// no `/run/openseat`.
 pub fn layout(config: &HubConfig) -> Layout {
     let data = &config.server.data_dir;
-    match config.default_backend().kind {
-        BackendKind::Systemd => Layout::new(data, DEFAULT_RUN_DIR),
-        // `process`, and the `test` kind of test builds.
-        _ => Layout::new(data, data.join("run")),
+    if config.default_backend().kind.uses_helper() {
+        Layout::new(data, DEFAULT_RUN_DIR)
+    } else {
+        Layout::new(data, data.join("run"))
     }
 }
 

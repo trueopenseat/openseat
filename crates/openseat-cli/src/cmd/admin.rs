@@ -901,6 +901,10 @@ fn rebuild(ctx: &Ctx, request: RebuildRequest, no_wait: bool) -> Result<()> {
                         output::clean(&opt(space.reason.as_ref()))
                     ),
                     RebuildSpaceState::Waiting => continue,
+                    RebuildSpaceState::Unknown => format!(
+                        "{}: in a state this client does not know; a newer client shows it",
+                        space.space
+                    ),
                 };
                 ctx.out.progress(&line);
                 match before {

@@ -206,8 +206,13 @@ pub struct Space {
     /// never ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
-    /// The protections its backend lacks (stage 4).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The protections its backend lacks (stage 4). A client leaves out
+    /// those it does not know, from a newer Hub.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "super::backends::known"
+    )]
     pub unprotected: Vec<crate::config::Protection>,
     /// Why the space is in its state, where the state alone does not say
     /// (stage 4).
@@ -221,6 +226,10 @@ pub struct Space {
 pub enum StateDetail {
     /// `platform_changed`: the space's backend is no longer configured.
     BackendMissing,
+    /// A value this program does not know, from a newer Hub: a client
+    /// reads it instead of failing. The Hub never stores or sends it.
+    #[serde(other)]
+    Unknown,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
@@ -560,6 +569,16 @@ mod tests {
         json["unprotected"] = json!(["fs_isolation"]);
         json["state_detail"] = json!("backend_missing");
         round_trip(&space, json);
+    }
+
+    #[test]
+    fn a_detail_or_protection_of_a_newer_hub_is_read() {
+        let mut json = space_json();
+        json["unprotected"] = json!(["fs_isolation", "gpu_isolation"]);
+        json["state_detail"] = json!("image_missing");
+        let space: Space = serde_json::from_value(json).unwrap();
+        assert_eq!(space.unprotected, [crate::config::Protection::FsIsolation]);
+        assert_eq!(space.state_detail, Some(StateDetail::Unknown));
     }
 
     fn space_json() -> serde_json::Value {

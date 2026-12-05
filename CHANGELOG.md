@@ -2639,8 +2639,8 @@ unprivileged user (C64).
   `versions.backend`, `environments.backend` and
   `space_hub.approved_backend`. Every existing row has no backend; the
   Hub assigns them at its first start after the migration (a later
-  piece). Deleting a space deletes its rows of a rebuild first, in both
-  deletions. No row refers to the account that changed a backend's
+  piece). Deleting a space keeps its rows of rebuilds (see the changes
+  after the review below). No row refers to the account that changed a backend's
   state or started a rebuild, so the account can be deleted.
 - The store: `BackendRepo` (the recorded backends and their states,
   what each space, version, run and environment runs on, the assignment
@@ -2663,7 +2663,8 @@ unprivileged user (C64).
   `state_detail`; a version's `backend`; a deployment's `warnings` and
   the trigger `rebuild`; `admin status`'s `backends`; an owner
   approval's `backend` and `backend_unprotected`. Each is left out when
-  empty, so an answer without them is as before. Five routes:
+  empty, so an answer without them is as before, except `admin
+  status`'s `backends`, which is always there (`[]` for now). Five routes:
   `GET /admin/backends`, `POST /admin/backends/{name}/state`,
   `POST /admin/rebuilds`, `GET /admin/rebuilds/{id}` and
   `POST /admin/rebuilds/{id}/cancel`; they answer `501` until their
@@ -2843,3 +2844,46 @@ Connecting to an instance without following links (C74).
   given apart). The guard test now searches every crate of the workspace
   for more ways of connecting a Unix socket, with an explicit list of
   the files allowed to connect and why.
+
+### Stage 4, piece 4.0-B: changed after its review
+
+- `docs/upgrade.md` has the note for migration 17 and for the
+  configuration that stage 4 refuses: a second `systemd` entry, a backend
+  name that is not a lower-case label. It also says that an `openseat`
+  client of stage 3d cannot read a deployment or a version that a
+  rebuild made, so the client is upgraded with the Hub.
+- Migration 0017, before its release: `rebuild_spaces` has no key to
+  `spaces` or `deployments`, holds `space_name`, and has a position
+  unique within a rebuild. Deleting a space keeps its rows: they keep
+  the name it had, and in a running rebuild a space still waiting or
+  deploying is `skipped` with the reason "the space was deleted".
+- The store: of two rebuilds started at once the second gets `false`
+  from its insert's own conflict, not from a check before it.
+  `insert_rebuild`'s errors are pinned: other content under the same id,
+  a row of another rebuild, an unknown space, a space or a position
+  given twice. `update_rebuild_space` takes `now`, moves the rebuild's
+  `updated_at` and revision, and refuses a rebuild that is over, with one
+  exception that the rebuild of piece 4.0-C needs: a space that had not
+  ended takes its end, so the deployment under way when a rebuild is
+  cancelled is recorded. A rebuild's answer lists a space deleted
+  meanwhile as `skipped`, under the name it had; before, the space left
+  the list.
+  `finish_rebuild` refuses `running`. A backend's state is a
+  `BackendState`, and `missing` is never stored.
+- The configuration: a backend name is a lower-case label;
+  `max_instances` and `max_memory` are refused for `systemd` and
+  `process`, and `max_memory = 0` is refused. `credential_files` lists
+  the keys of `content.certificates`, and a test puts every path of
+  the shipped example on one side. `BackendKind::is_test` names `test`
+  alone, and the Hub's run directory follows
+  `BackendKind::uses_helper`, so a kind added later must be classified.
+  The feature `test-kind` is refused in a build without debug
+  assertions.
+- The API: `DeploymentTrigger`, `StateDetail`, `BackendState`,
+  `RebuildState`, `RebuildSpaceState` and `ProtectionLevel` read a value
+  of a newer Hub as `unknown`, and a protection of a newer Hub is left
+  out of a list; the Hub never writes them.
+- `docs/configuration.md` describes the new keys of `[[backends]]` and
+  `[safeguards]`; `docs/troubleshooting.md` gives the second case of
+  `safeguards.backend_unprotected`, and says that a `rebuild.in_progress`
+  answer names the running rebuild.

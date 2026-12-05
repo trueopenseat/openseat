@@ -1,6 +1,7 @@
 //! Row types, shared by every implementation.
 
 use openseat_types::api::addresses::AddressKind;
+use openseat_types::api::backends::BackendState;
 use openseat_types::api::deployments::DeploymentTrigger;
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::api::integrations::{ConnectionState, Endpoints, IntegrationKind, Template};
@@ -1261,8 +1262,9 @@ pub struct BackendRow {
     pub name: String,
     /// The kind it was first recorded with.
     pub kind: String,
-    /// `open`, `closed` or `stopped`.
-    pub state: String,
+    /// `open`, `closed` or `stopped`; never `missing`, which is shown
+    /// only.
+    pub state: BackendState,
     pub created_at: Millis,
     pub updated_at: Millis,
     pub revision: i64,
@@ -1314,12 +1316,22 @@ pub struct RebuildRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RebuildSpaceRow {
     pub rebuild_id: RebuildId,
+    /// Not a reference: the row stays when the space is deleted.
     pub space_id: SpaceId,
-    /// The order in which the spaces are rebuilt, from 0.
+    /// The space's name when the rebuild was made; when the space is
+    /// deleted, its name as it was then.
+    pub space_name: SpaceName,
+    /// The order in which the spaces are rebuilt, from 0; unique within a
+    /// rebuild.
     pub position: i64,
     pub state: RebuildSpaceState,
     /// A move's phase; checked by the caller, not by the store.
     pub phase: Option<String>,
+    /// Not a reference: the deployment may be deleted with its space.
     pub deployment_id: Option<DeploymentId>,
     pub reason: Option<String>,
 }
+
+/// The reason a running rebuild gives a space deleted before its turn
+/// came or while it was deployed.
+pub const REBUILD_SPACE_DELETED: &str = "the space was deleted";

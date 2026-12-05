@@ -58,6 +58,10 @@ pub enum RebuildState {
     Running,
     Finished,
     Cancelled,
+    /// A value this program does not know, from a newer Hub: a client
+    /// reads it instead of failing. The Hub never stores or sends it.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The state of one space of a rebuild.
@@ -70,15 +74,23 @@ pub enum RebuildSpaceState {
     Failed,
     /// Not rebuilt; `reason` says why.
     Skipped,
+    /// A value this program does not know, from a newer Hub: a client
+    /// reads it instead of failing. The Hub never stores or sends it.
+    #[serde(other)]
+    Unknown,
 }
 
 macro_rules! text_enum {
     ($name:ident { $( $variant:ident => $text:literal, )* }) => {
         impl $name {
             pub const fn as_str(self) -> &'static str {
-                match self { $( $name::$variant => $text, )* }
+                match self {
+                    $( $name::$variant => $text, )*
+                    $name::Unknown => "unknown",
+                }
             }
 
+            /// The value a stored or written text names; never `Unknown`.
             pub fn parse(text: &str) -> Option<$name> {
                 [ $( $name::$variant, )* ].into_iter().find(|s| s.as_str() == text)
             }
@@ -144,6 +156,17 @@ mod tests {
     use super::super::testing::*;
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn states_of_a_newer_hub_are_read_and_never_parsed() {
+        let state: RebuildState = serde_json::from_value(json!("paused")).unwrap();
+        assert_eq!(state, RebuildState::Unknown);
+        let state: RebuildSpaceState = serde_json::from_value(json!("queued")).unwrap();
+        assert_eq!(state, RebuildSpaceState::Unknown);
+        assert_eq!(RebuildState::parse("unknown"), None);
+        assert_eq!(RebuildSpaceState::parse("unknown"), None);
+        assert_eq!(RebuildState::parse("running"), Some(RebuildState::Running));
+    }
 
     const ID: &str = "0193a5b0-0000-7000-8000-0000000000a1";
     const DEPLOYMENT: &str = "0193a5b0-0000-7000-8000-0000000000a2";

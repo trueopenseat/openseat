@@ -268,6 +268,36 @@ What happens, and what the test checks:
     (`a_database_before_the_sixteenth_migration_keeps_its_output_schedule_and_mail`).
     The way back is the backup taken before the upgrade: a Hub of an
     earlier release refuses a schema with the sixteenth migration.
+    The seventeenth migration, `0017_backends.sql`, adds what several
+    backends need: the tables `backends` (each backend the Hub has
+    known, with its state), `protection_checks` (what a backend last
+    established of its protections), `rebuilds` and `rebuild_spaces`
+    (rebuilds of spaces by an administrator), and the columns
+    `spaces.backend`, `versions.backend`, `environments.backend` and
+    `space_hub.approved_backend`. It only adds tables and empty columns,
+    and changes no row. At the first start after it, the Hub assigns
+    every deployed space, its versions and environments, and each
+    approval of a space's owner, to the default backend, which is named
+    `default` when there is no `[[backends]]` table. Nothing else
+    changes until a second backend is configured: unit names, paths,
+    plans and environment keys stay as they were. The store's tests
+    apply it to a database of stage 3d with spaces, versions,
+    environments and an owner's approval
+    (`a_database_of_stage_3d_takes_backends_and_changes_nothing_until_assigned`).
+    The way back is the backup taken before the upgrade: a Hub of an
+    earlier release refuses a schema with the seventeenth migration.
+*   **The configuration (stage 4).** A configuration that stage 3d
+    accepted is refused in two cases. Run `openseat-hub check` with the
+    new program before the upgrade: it names the key and what to change.
+    *   Two `[[backends]]` entries of kind `systemd`. Only one is allowed,
+        since one helper serves the host. Keep the entry that has
+        `default = true` and remove the other: in stage 3d no space named
+        a backend, so every space ran on the default one, and the Hub
+        assigns them to its name.
+    *   A backend `name` that is not a lower-case label: upper-case
+        letters, a `-` at the start or the end, `--`, or a digit at the
+        start. Rename the entry, for example `GPU` to `gpu`. Stage 3d
+        stored no backend name, so nothing else changes.
 *   **The helper's protocol.** The Hub of stage 2b, milestone 3, speaks
     version 2 of the helper's protocol, which names each unit's Hub socket
     directory. The new helper answers a request of version 1 in version 1,
@@ -375,6 +405,15 @@ different releases":
   with `openseat deploy --follow <id>`, which fails on such a deployment.
 
 The Hub's answers keep this form; only a client of this release reads them.
+
+Upgrade the `openseat` client together with a Hub of stage 4 as well. A
+client of stage 3d cannot read a deployment or a version that a rebuild
+made: its `trigger` is `rebuild`, which that client does not know. Such a
+version makes `openseat versions` fail with "the server's answer could
+not be read", and so does `openseat deploy --follow <id>` for such a
+deployment. A client of stage 4 or later reads a trigger, a state or a
+protection it does not know and shows it as `unknown`, or leaves the
+protection out.
 
 ## If the upgrade fails
 

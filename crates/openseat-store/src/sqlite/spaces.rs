@@ -336,10 +336,10 @@ impl SpaceRepo for SqliteStore {
             Some(stored) if stored != revision => return Err(StoreError::Conflict),
             Some(_) => {}
         }
+        keep_rebuild_rows(&mut tx, &id.to_string()).await?;
         // If anything else still refers to the space, the delete of the
         // space fails and its addresses stay with it.
         for sql in [
-            "DELETE FROM rebuild_spaces WHERE space_id = ?",
             "DELETE FROM addresses WHERE space_id = ?",
             "DELETE FROM sources WHERE space_id = ?",
             "DELETE FROM grants WHERE space_id = ?",
@@ -373,9 +373,9 @@ impl SpaceRepo for SqliteStore {
             Some(stored) if stored != revision => return Err(StoreError::Conflict),
             Some(_) => {}
         }
+        keep_rebuild_rows(&mut tx, &id).await?;
         // In the order that leaves no row referring to a deleted one.
         for sql in [
-            "DELETE FROM rebuild_spaces WHERE space_id = ?",
             "DELETE FROM auth_codes WHERE space_id = ?",
             "DELETE FROM content_sessions WHERE space_id = ?",
             "DELETE FROM addresses WHERE space_id = ?",
@@ -655,4 +655,36 @@ impl SqliteStore {
             .map(space_from)
             .transpose()
     }
+}
+
+/// Before a space is deleted: its rows of rebuilds keep its name as it is
+/// now, and in a running rebuild those still waiting or deploying are
+/// skipped, so that the rebuild goes on without it.
+async fn keep_rebuild_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    id: &str,
+) -> StoreResult<()> {
+    execute(
+        sqlx::query(
+            "UPDATE rebuild_spaces
+             SET space_name = (SELECT name FROM spaces WHERE spaces.id = rebuild_spaces.space_id)
+             WHERE space_id = ?",
+        )
+        .bind(id.to_owned()),
+        &mut **tx,
+    )
+    .await?;
+    execute(
+        sqlx::query(
+            "UPDATE rebuild_spaces SET state = 'skipped', reason = ?
+             WHERE space_id = ?
+               AND state IN ('waiting', 'deploying')
+               AND rebuild_id IN (SELECT id FROM rebuilds WHERE state = 'running')",
+        )
+        .bind(crate::model::REBUILD_SPACE_DELETED)
+        .bind(id.to_owned()),
+        &mut **tx,
+    )
+    .await?;
+    Ok(())
 }
