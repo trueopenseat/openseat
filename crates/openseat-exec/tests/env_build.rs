@@ -309,7 +309,7 @@ async fn an_environment_is_built_from_uv_lock_reused_and_imported_by_an_instance
         .await
         .unwrap();
 
-    backend.remove_environment(&spec.key).await.unwrap();
+    backend.remove_environment(&spec.key, None).await.unwrap();
     assert!(!built.path.exists());
 }
 

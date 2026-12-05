@@ -18,7 +18,7 @@ use openseat_exec::{
 use openseat_hub::state::App;
 use openseat_hub::{listener, startup};
 use openseat_store::model::{Environment, EnvironmentKind, EnvironmentState, Space};
-use openseat_store::repo::{BackendRepo, EnvironmentRepo, SpaceRepo, UserRepo};
+use openseat_store::repo::{BackendRepo, EnvironmentRepo, EventRepo, SpaceRepo, UserRepo};
 use openseat_types::api::runs::RunState;
 use openseat_types::config::HubConfig;
 use openseat_types::error::{ErrorCode, Result};
@@ -64,6 +64,7 @@ impl Environments for Planner {
             bundle: None,
             image: None,
             before_replacing: None,
+            taking_up: None,
         })
     }
 
@@ -95,8 +96,17 @@ impl Environments for Planner {
     }
 
     // It builds nothing, so nothing is cut off or removed.
-    fn remove(&self, _key: &str) -> BoxFuture<'_, openseat_types::error::Result<()>> {
-        Box::pin(async { Ok(()) })
+    fn remove(
+        &self,
+        _key: &str,
+        still_unused: Option<openseat_exec::ReplaceCheck>,
+    ) -> BoxFuture<'_, openseat_types::error::Result<()>> {
+        Box::pin(async move {
+            match still_unused {
+                Some(check) => check.run().await,
+                None => Ok(()),
+            }
+        })
     }
 
     fn heal(&self, _key: &str) -> BoxFuture<'_, openseat_types::error::Result<()>> {
@@ -552,6 +562,29 @@ fn an_environment_with_no_backend_is_given_the_default_at_start() {
             .unwrap(),
         Some("a".to_owned())
     );
+    // C129(4): not silently; the event says how many, and to which.
+    let given: Vec<serde_json::Value> = hub
+        .on(hub.app.store.list_events(None, None, 500))
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "backend.assigned" && e.detail.get("environments").is_some())
+        .map(|e| e.detail)
+        .collect();
+    assert_eq!(
+        given,
+        [serde_json::json!({"backend": "a", "environments": 1})]
+    );
+    hub.stop();
+
+    // Given once: the next start finds none without one.
+    let hub = Hub::start(dir.path(), &fakes, true, "");
+    let given = hub
+        .on(hub.app.store.list_events(None, None, 500))
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "backend.assigned" && e.detail.get("environments").is_some())
+        .count();
+    assert_eq!(given, 1);
     hub.stop();
 }
 

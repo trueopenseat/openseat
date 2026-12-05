@@ -240,13 +240,36 @@ impl BackendRepo for PgStore {
             }
             // An environment that has no backend still is given the
             // default at every start, so that what is asked of its backend
-            // is never left unanswered (C124(4)).
-            tx.execute(
-                sql("UPDATE environments SET backend = $1 WHERE backend IS NULL")
-                    .bind(start.default),
-            )
-            .await?;
-            Ok(End::Commit(AtStart::Recorded { assigned }))
+            // is never left unanswered (C124(4)), and the event says so
+            // (C129(4)).
+            let environments = tx
+                .execute(
+                    sql("UPDATE environments SET backend = $1 WHERE backend IS NULL")
+                        .bind(start.default),
+                )
+                .await?;
+            if environments > 0 {
+                let event = Event::new("backend.assigned", start.now).detail(serde_json::json!({
+                    "backend": start.default,
+                    "environments": environments,
+                }));
+                tx.execute(
+                    sql(
+                        "INSERT INTO events (id, created_at, space_id, actor_id, kind, reason,
+                            detail, source_addr)
+                         VALUES ($1, $2, NULL, NULL, $3, NULL, $4, NULL)",
+                    )
+                    .bind(event.id.to_string())
+                    .bind(event.created_at)
+                    .bind(event.kind.clone())
+                    .bind(event.detail.to_string()),
+                )
+                .await?;
+            }
+            Ok(End::Commit(AtStart::Recorded {
+                assigned,
+                environments,
+            }))
         })
     }
 

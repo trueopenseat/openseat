@@ -820,6 +820,18 @@ fn status(ctx: &Ctx) -> Result<()> {
         );
         println!("content:  {}", word(&s.content_mode));
         print_status_backends(&s.backends);
+        // Held because they could not be put right (C129(1), (3)).
+        for held in &s.environments_held {
+            println!(
+                "held:     environment {} on {}, since {} ({} tries): {}: {}",
+                output::clean(&held.key),
+                output::clean(held.backend.as_deref().unwrap_or("an unknown backend")),
+                held.since,
+                held.tries,
+                held.code.as_str(),
+                output::clean(&held.message),
+            );
+        }
         for warning in &s.warnings {
             println!("warning:  {}", output::clean(warning));
         }

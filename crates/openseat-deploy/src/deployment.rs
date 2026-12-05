@@ -1628,6 +1628,48 @@ impl<S: Store + 'static> Deployer<S> {
         Err(StoreError::Conflict.into())
     }
 
+    /// The check a deployment runs, under the environment key's lock, when
+    /// it takes the environment `row` up (C129(2)). A row that the
+    /// clean-up marked for removal is `building` again, so that the
+    /// clean-up, which reads under the same lock whether it is still
+    /// unused, leaves it; a row it deleted meanwhile is stored again, and
+    /// the environment is built anew, since its files are gone.
+    fn taking_up(&self, row: &Environment) -> ReplaceCheck {
+        let (deployer, row) = (self.clone(), row.clone());
+        ReplaceCheck::new(move || {
+            let (deployer, row) = (deployer.clone(), row.clone());
+            Box::pin(async move {
+                let store = &deployer.inner.store;
+                match store.environment(row.id).await? {
+                    Some(current) if current.state == EnvironmentState::Deleting => {
+                        deployer
+                            .set_environment_state(row.id, EnvironmentState::Building, None)
+                            .await?;
+                    }
+                    Some(_) => {}
+                    None => {
+                        let now = deployer.now();
+                        let again = Environment {
+                            created_at: now,
+                            updated_at: now,
+                            revision: 1,
+                            state: EnvironmentState::Building,
+                            size: None,
+                            last_used_at: now,
+                            ..row
+                        };
+                        match store.insert_environment(&again).await {
+                            // Another deployment stored the key just now.
+                            Ok(()) | Err(StoreError::NameTaken) => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                }
+                Ok(())
+            })
+        })
+    }
+
     /// The lines a deployment of the space is told about its backend
     /// ([`crate::deploy_log::backend_lines`]): the backend recorded for the
     /// space, or for a space on none yet the default, where the restore
@@ -1798,8 +1840,13 @@ impl<S: Store + 'static> Deployer<S> {
         // The backend that builds is asked, not the one recorded for the
         // key, which is the same one or none.
         let mut spec = spec;
+        // Taken up under the key's lock, right before the builder reads
+        // whether it is there and whole (C129(2)): a removal by the
+        // clean-up reads, under the same lock, whether it is still unused.
+        // One that finds it being removed, or removed, builds it anew.
+        spec.taking_up = Some(self.taking_up(&row));
         if building.platform_changed(&spec.key) == Some(true) {
-            let hold = inner.backends.hold_environment(&spec.key).await;
+            let hold = inner.backends.hold_environment(&backend, &spec.key).await?;
             if building.platform_changed(&spec.key) == Some(true) {
                 self.refuse_while_used(row.id, &spec.key).await?;
                 let (deployer, environment, key) = (self.clone(), row.id, spec.key.clone());
@@ -2564,7 +2611,10 @@ impl<S: Store + 'static> Deployer<S> {
                     continue;
                 }
             }
-            let _ = inner.backends.remove_environment(&environment.key).await;
+            let _ = inner
+                .backends
+                .remove_environment(&environment.key, None)
+                .await;
             self.set_environment_state(environment.id, EnvironmentState::Failed, None)
                 .await?;
             report.environments += 1;

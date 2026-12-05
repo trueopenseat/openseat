@@ -207,6 +207,7 @@ mod tests {
             steps: Vec::new(),
             bundle: None,
             before_replacing: None,
+            taking_up: None,
             key: "a".repeat(64),
             kind,
             lockfile: "/bundle/uv.lock".into(),

@@ -598,7 +598,7 @@ Administration. Needs the admin role and a token from `openseat login
 | `admin tokens list [--user <NAME>]` | List tokens: your own, or another user's. |
 | `admin tokens create --label <LABEL> --scope <SCOPE> [--user <NAME>] [--expires <TIME>]` | Create a token, for yourself or another user. The scope is `read`, `deploy`, `deploy:<space>`, `run`, `run:<space>` or `admin`, and may be repeated. `--expires` is a time or a duration from now. The value is printed once. A token for Posit Connect's clients is made only by its user, with `openseat tokens create --connect`. |
 | `admin tokens revoke <ID>` | Revoke a token by its id. |
-| `admin status` | The node, backend, protections, database, versions and host budget. |
+| `admin status` | The node, backend, protections, database, versions and host budget, and each environment held because it could not be put right (`held:`). |
 | `admin backends` | The backends: kind, state, how many spaces and instances, and who may deploy to each. A backend the database records and the configuration no longer has is shown as `missing`. |
 | `admin backends open\|close\|stop <NAME>` | Change a backend's state. `close`: it takes no new space, and its spaces go on; the default backend cannot be closed (`backend.is_default`). `stop`: its instances and runs under way are stopped, and its spaces are unavailable (`backend.stopped`). `open`: it takes new spaces again and its spaces start again. See [configuration.md](./configuration.md#backend-states). |
 | `admin mail test <ADDRESS>` | Send one mail to the address now, without the outbox, and print the server's answer or the error. Ends with exit code 1 when the mail was not sent. See [mail.md](./mail.md). |

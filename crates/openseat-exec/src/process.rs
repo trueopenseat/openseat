@@ -1033,8 +1033,12 @@ impl ProcessBackend {
 
     /// [`crate::env::EnvBuilder::remove`] with this kind's runner, which
     /// puts right first what a build that was cut off left.
-    pub async fn remove_environment(&self, key: &str) -> Result<()> {
-        self.builder.remove(key, &LocalRunner).await
+    pub async fn remove_environment(
+        &self,
+        key: &str,
+        still_unused: Option<crate::backend::ReplaceCheck>,
+    ) -> Result<()> {
+        self.builder.remove(key, still_unused, &LocalRunner).await
     }
 
     /// [`crate::env::EnvBuilder::heal_all`] with this kind's runner.

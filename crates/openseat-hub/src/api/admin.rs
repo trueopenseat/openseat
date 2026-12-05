@@ -9,8 +9,8 @@ use openseat_exec::env::Platform;
 use openseat_exec::{Capabilities, Established};
 use openseat_store::sqlite::SqliteStore;
 use openseat_types::api::admin::{
-    AdminStatus, BackendStatus, DatabaseStatus, HostBudget, NodeStatus, ProtectionStatus,
-    VersionsStatus,
+    AdminStatus, BackendStatus, DatabaseStatus, HeldEnvironment, HostBudget, NodeStatus,
+    ProtectionStatus, VersionsStatus,
 };
 use openseat_types::config::Protection;
 use openseat_types::plan::PLAN_VERSION;
@@ -154,6 +154,19 @@ pub async fn status_of(app: &App) -> AdminStatus {
         // What the store cannot say is left at nothing: the status is shown
         // also while the database is not reachable.
         backends: super::backends::status_backend_infos(app).await,
+        environments_held: app
+            .backends
+            .held_environments()
+            .into_iter()
+            .map(|(key, failure)| HeldEnvironment {
+                key,
+                backend: failure.backend,
+                code: failure.error.code,
+                message: failure.error.message,
+                since: openseat_types::api::Timestamp::from_millis(failure.since),
+                tries: failure.tries,
+            })
+            .collect(),
     }
 }
 

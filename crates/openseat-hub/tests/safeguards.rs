@@ -491,6 +491,7 @@ impl Environments for Planner {
             bundle: None,
             image: None,
             before_replacing: None,
+            taking_up: None,
         })
     }
 
@@ -522,8 +523,17 @@ impl Environments for Planner {
     }
 
     // It builds nothing, so nothing is cut off or removed.
-    fn remove(&self, _key: &str) -> BoxFuture<'_, openseat_types::error::Result<()>> {
-        Box::pin(async { Ok(()) })
+    fn remove(
+        &self,
+        _key: &str,
+        still_unused: Option<openseat_exec::ReplaceCheck>,
+    ) -> BoxFuture<'_, openseat_types::error::Result<()>> {
+        Box::pin(async move {
+            match still_unused {
+                Some(check) => check.run().await,
+                None => Ok(()),
+            }
+        })
     }
 
     fn heal(&self, _key: &str) -> BoxFuture<'_, openseat_types::error::Result<()>> {

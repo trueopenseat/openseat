@@ -36,6 +36,10 @@ use tokio::sync::watch;
 
 /// How often the clean-up runs.
 const HOUSEKEEPING: Duration = Duration::from_secs(60 * 60);
+/// How often the housekeeping looks at the environment keys held because
+/// they could not be put right; each is tried again only once its own
+/// pause, which grows to a bound, has passed (C129(1)).
+const HELD_PASS: Duration = Duration::from_secs(15);
 /// How long to wait before adoption is tried again after it failed.
 const ADOPT_RETRY: Duration = Duration::from_secs(10);
 /// How often the instances are looked at for log files to export.
@@ -1273,6 +1277,13 @@ async fn sweep_runs(app: &App) {
     }
 }
 
+/// Tries again the environment keys held because they could not be put
+/// right, each once its pause has passed, without an end (C129(1)). The
+/// set of backends logs each key put right and each failure.
+pub async fn heal_held(app: &App) {
+    let _healed = app.backends.heal_held().await;
+}
+
 pub async fn housekeeping(app: &App) {
     let report = app.deployer.run_once(now_ms()).await;
     tracing::info!(?report, "clean-up done");
@@ -1281,6 +1292,7 @@ pub async fn housekeeping(app: &App) {
         tracing::warn!("removing expired sessions failed: {}", e.message);
     }
     app.integrations.sweep(now_ms()).await;
+    heal_held(app).await;
     // Each kind's own clean-up: the `process` kind rotates its
     // instances' logs.
     for (name, done) in app.backends.housekeeping_all().await {
@@ -1501,9 +1513,13 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(HOUSEKEEPING);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut held = tokio::time::interval(HELD_PASS);
+            held.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tick.tick().await;
-                housekeeping(&app).await;
+                tokio::select! {
+                    _ = tick.tick() => housekeeping(&app).await,
+                    _ = held.tick() => heal_held(&app).await,
+                }
             }
         })
     };

@@ -332,9 +332,13 @@ impl Environments for Scripted {
     fn platform_changed(&self, key: &str) -> Option<bool> {
         Environments::platform_changed(&*self.envs(), key)
     }
-    fn remove(&self, key: &str) -> openseat_exec::backend::BoxFuture<'_, Result<()>> {
+    fn remove(
+        &self,
+        key: &str,
+        still_unused: Option<openseat_exec::ReplaceCheck>,
+    ) -> openseat_exec::backend::BoxFuture<'_, Result<()>> {
         let (envs, key) = (self.envs(), key.to_owned());
-        Box::pin(async move { Environments::remove(&*envs, &key).await })
+        Box::pin(async move { Environments::remove(&*envs, &key, still_unused).await })
     }
     fn resolve(
         &self,
@@ -484,6 +488,8 @@ pub struct Hub {
     pub events: Arc<EventLog>,
     pub dispatcher: Dispatcher,
     pub envs: Arc<EnvBuilder>,
+    /// The set of backends the deployer goes through.
+    pub backends: Arc<Backends>,
     pub deployer: Deployer<SqliteStore>,
     /// The content types the deployer plans with.
     pub registry: Arc<Registry>,
@@ -718,7 +724,7 @@ impl Hub {
         let registry = host.registry.clone();
         let deployer = Deployer::new(Parts {
             store: host.store.clone(),
-            backends,
+            backends: backends.clone(),
             dispatcher: dispatcher.clone(),
             registry: host.registry.clone(),
             sealer: host.keys.sealer(),
@@ -745,6 +751,7 @@ impl Hub {
             events,
             dispatcher,
             envs,
+            backends,
             deployer,
             registry,
         }

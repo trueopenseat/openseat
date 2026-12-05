@@ -708,6 +708,56 @@ The build took longer than `builds.timeout`. Deploy again: what was
 downloaded may be cached. If it repeats, the operator raises
 `builds.timeout`, or `builds.cpu` and `builds.memory`.
 
+### `restore.build_note_unknown`
+
+HTTP none. Fault: operator.
+
+The Hub writes a note, `envs/.building-<key>` in the data directory,
+before it builds an environment, and removes it when the build is
+finished or put right. The note holds the build's id. This note is empty
+or does not hold an id the Hub understands, so the Hub does not know which
+build wrote the tree at `envs/<key>`. It leaves the tree, the note and any
+earlier environment (`envs/.replaced-<key>`) as they are, and discards
+nothing.
+
+Until this is cleared, the environment is held: no instance or run starts
+from it, and each deployment that needs it is refused with this code.
+`openseat admin status` names the key, the error and since when, on a line
+that starts with `held:`. The Hub's log has the same error.
+
+To clear it, as root on the Hub's host, with `<data>` the data directory
+(`server.data_dir`, by default `/var/lib/openseat`) and `<key>` the key:
+
+1.  Make sure no build of the key runs. On the `systemd` kind,
+    `systemctl list-units 'openseat-b-*'` lists the build units; stop one
+    that still runs with `systemctl stop`.
+2.  On the `systemd` kind only, the tree at `<data>/envs/<key>` may belong
+    to the build's own user, which the Hub cannot remove. Note its owner
+    (`stat -c %u <data>/envs/<key>`). If there is a directory under
+    `<data>/builds/` with the same owner, remove it too. Then remove the
+    build's account, the four files
+    `/run/userdb/openseat-u<uid>.user`, `openseat-u<uid>.group`,
+    `<uid>.user` and `<uid>.group`, with `<uid>` the owner.
+3.  Remove `<data>/envs/<key>`, `<data>/envs/.building-<key>` and,
+    if it is there, `<data>/envs/.building-<key>.new`. On the `process`
+    kind, these are all you remove.
+4.  Leave `<data>/envs/.replaced-<key>` if it is there: the Hub puts it
+    back at the key's place at its next try, which is within a few
+    minutes, at the next start or deployment of the key, or at the Hub's
+    next start.
+
+The hold then goes, and `openseat admin status` no longer names the key.
+Deploy again if a deployment was refused.
+
+The same hold, with the code of the error it met, is kept when the Hub
+could not put back the earlier environment after a build in its place
+failed or was cancelled, for example because the helper did not answer.
+Starts and deployments of the key are refused with a message that says
+the environment "is being put right". The Hub tries again at each start
+or deployment of the key and in its housekeeping, with pauses that grow
+from one second to five minutes, without an end. Fix what the error names
+(often: the helper is not running); the next try puts it right.
+
 ## Instances
 
 These codes are the reason of an event, or the error of a deployment whose

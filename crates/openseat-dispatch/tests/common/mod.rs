@@ -192,8 +192,12 @@ impl Environments for Scripted {
         let _ = (plan, bundle_dir, space, steps, bundle, image);
         Err(openseat_exec::backend::no_images())
     }
-    fn remove(&self, key: &str) -> openseat_exec::BoxFuture<'_, Result<()>> {
-        Environments::remove(&self.fake, key)
+    fn remove(
+        &self,
+        key: &str,
+        still_unused: Option<openseat_exec::ReplaceCheck>,
+    ) -> openseat_exec::BoxFuture<'_, Result<()>> {
+        Environments::remove(&self.fake, key, still_unused)
     }
     // Nothing it builds is cut off, and it chooses no versions.
     fn heal(&self, key: &str) -> openseat_exec::BoxFuture<'_, Result<()>> {

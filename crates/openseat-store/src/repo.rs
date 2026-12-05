@@ -1657,7 +1657,9 @@ pub trait BackendRepo: Send + Sync {
     /// 3. The configured backends the store does not know are recorded,
     ///    `open`; a name recorded with another kind refuses (`Clash`).
     /// 4. Every environment that still has no backend is given the
-    ///    default (C124(4)).
+    ///    default (C124(4)); when there was one, the event
+    ///    `backend.assigned` (`backend`, `environments`) is stored
+    ///    (C129(4)).
     ///
     /// A refusal, an error or a stop at any point changes nothing, so the
     /// next start decides again.

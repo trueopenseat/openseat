@@ -1137,7 +1137,12 @@ impl<S: Store + 'static> Deployer<S> {
             None => store.space_backend(run.space_id).await?,
         };
         Ok(match on {
-            Some(name) => self.inner.backends.state_of(&name).await? == BackendState::Stopped,
+            // One whose state is not known is treated as stopped, as
+            // elsewhere (C129(4)).
+            Some(name) => matches!(
+                self.inner.backends.state_of(&name).await?,
+                BackendState::Stopped | BackendState::Unknown
+            ),
             None => false,
         })
     }

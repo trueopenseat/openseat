@@ -1314,8 +1314,13 @@ pub struct BackendsAtStart<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AtStart {
     /// The backends are recorded. `assigned` is how many spaces of before
-    /// the upgrade went to the default, when an assignment was made.
-    Recorded { assigned: Option<u64> },
+    /// the upgrade went to the default, when an assignment was made;
+    /// `environments`, how many environments that still had no backend
+    /// were given the default (C129(4)).
+    Recorded {
+        assigned: Option<u64>,
+        environments: u64,
+    },
     /// The default backend is recorded as `closed`.
     DefaultClosed,
     /// A configured name is recorded with another kind.
