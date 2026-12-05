@@ -796,7 +796,7 @@ fn status(ctx: &Ctx) -> Result<()> {
                 .map_or_else(|| "unchecked".to_owned(), |m| m.to_string()),
         );
         println!("content:  {}", word(&s.content_mode));
-        print_backends(&s.backends);
+        print_status_backends(&s.backends);
         for warning in &s.warnings {
             println!("warning:  {}", output::clean(warning));
         }
@@ -807,7 +807,7 @@ fn status(ctx: &Ctx) -> Result<()> {
 /// Each backend of `admin status` (stage 4): its state, whether it is for
 /// testing only or unprotected, its standing warning, and when its
 /// protections were last established.
-fn print_backends(backends: &[openseat_types::api::backends::BackendInfo]) {
+fn print_status_backends(backends: &[BackendInfo]) {
     for b in backends {
         let mut marks = Vec::new();
         if b.default {
@@ -1050,6 +1050,12 @@ fn print_backends(list: &[BackendInfo]) {
     for b in list {
         if b.testing_only {
             println!("{}: for testing only.", output::clean(&b.name));
+        }
+        if b.unprotected {
+            println!(
+                "{}: UNPROTECTED; `openseat-hub check` says what it lacks.",
+                output::clean(&b.name)
+            );
         }
         if let Some(warning) = &b.warning {
             println!("{}: {}", output::clean(&b.name), output::clean(warning));
