@@ -16,15 +16,20 @@
 //! The workload runs as the same id as the shim and can write in the same
 //! directory, so whatever the record says is a claim of the workload's
 //! about its own end: the Hub takes the exit status from Podman, and the
-//! rest from here only as claims (C94). The shim makes the record hard to
-//! get wrong all the same: it writes it only after the workload and every
-//! other process of the container has ended and been reaped, into a new
-//! file of its own (`O_CREAT | O_EXCL | O_NOFOLLOW`) whose name has 128
-//! random bits from the kernel, so that content cannot take it in advance,
-//! and then renames it over the record's name: a link or file the content
-//! left at that name is replaced, never followed or appended to. Where the
-//! shim is not the first process of a pid namespace, a process of the
-//! workload that it could not end may still change the record afterwards. [`read_claims`] reads without
+//! rest from here only as claims (C94). No record is better than a
+//! planted one (C115): before the command starts the shim reserves the
+//! record, a new file of its own (`O_CREAT | O_EXCL | O_NOFOLLOW`) whose
+//! name has 128 random bits from the kernel, with its full size
+//! ([`RESERVED_SIZE`]) written, and holds it open. When the workload and
+//! every other process of the container have ended and been reaped, it
+//! removes whatever lies at the record's name, checks that its own name
+//! still leads to the file it holds (same device and inode, one link),
+//! writes the record through the descriptor and renames it over the
+//! record's name. So a full file system cannot stop the write once the
+//! command runs, and if any step fails there is no record at all: a
+//! record the command left is never what remains. Where the shim is not
+//! the first process of a pid namespace, a process of the workload that
+//! it could not end may still change the record afterwards. [`read_claims`] reads without
 //! following a link or blocking, and only a regular file of the expected
 //! owner.
 
@@ -32,7 +37,7 @@ use crate::names;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use std::io::{self, Read, Write};
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 /// The largest record.
 pub const MAX_SIZE: u64 = 4096;
@@ -139,43 +144,158 @@ impl ExitRecord {
         Ok(record)
     }
 
-    /// Writes the record as `name` in `dir`: into a new file with a random
-    /// name (`.<name>.<32 hex digits>`; a name that is taken is replaced
-    /// by another random one, as often as needed), then renamed over
-    /// `name`, so that whatever was at that name is replaced and not
-    /// followed. A directory at that name is removed first. The file is
-    /// mode 0640, so that the Hub's entry on the directory (C91) reaches
-    /// it.
+    /// Writes the record as `name` in `dir` at once: [`reserve`], then
+    /// [`Reservation::commit`].
     pub fn write(&self, dir: BorrowedFd<'_>, name: &str) -> io::Result<()> {
-        single(name)?;
-        let flags =
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let (fresh, fd) = loop {
-            let fresh = format!(".{name}.{}", random_hex()?);
-            match rustix::fs::openat(dir, fresh.as_str(), flags, Mode::from_bits_truncate(0o600)) {
-                Ok(fd) => break (fresh, fd),
-                // Taken: content cannot guess the next one.
-                Err(Errno::EXIST) => {}
+        reserve(dir.try_clone_to_owned()?, name)?.commit(self)
+    }
+}
+
+/// The size of a reserved record: every record fits (the longest is
+/// under 100 bytes), so writing it never needs more room.
+pub const RESERVED_SIZE: usize = 256;
+
+/// A record's place, taken before the command starts (C115): a new file
+/// of the shim's under a random name, with [`RESERVED_SIZE`] bytes
+/// written, held open.
+#[derive(Debug)]
+pub struct Reservation {
+    dir: OwnedFd,
+    name: String,
+    temporary: String,
+    file: OwnedFd,
+    device: u64,
+    inode: u64,
+}
+
+/// Reserves the record `name` in `dir`: a new file
+/// `.<name>.<32 hex digits>` (`O_CREAT | O_EXCL | O_NOFOLLOW`; a name that
+/// is taken is replaced by another random one, as often as needed), with
+/// its full size written and synced, kept open. On failure nothing is
+/// left of it.
+pub fn reserve(dir: OwnedFd, name: &str) -> io::Result<Reservation> {
+    single(name)?;
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let (temporary, file) = loop {
+        let temporary = format!(".{name}.{}", random_hex()?);
+        match rustix::fs::openat(
+            &dir,
+            temporary.as_str(),
+            flags,
+            Mode::from_bits_truncate(0o600),
+        ) {
+            Ok(file) => break (temporary, file),
+            // Taken: content cannot guess the next one.
+            Err(Errno::EXIST) => {}
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let filled = (|| {
+        let mut out = std::fs::File::from(file.try_clone()?);
+        out.write_all(&[b'\n'; RESERVED_SIZE])?;
+        out.sync_all()?;
+        let stat = rustix::fs::fstat(&file)?;
+        Ok::<_, io::Error>((stat.st_dev, stat.st_ino))
+    })();
+    match filled {
+        Ok((device, inode)) => Ok(Reservation {
+            dir,
+            name: name.to_owned(),
+            temporary,
+            file,
+            device,
+            inode,
+        }),
+        Err(e) => {
+            let _ = rustix::fs::unlinkat(&dir, temporary.as_str(), AtFlags::empty());
+            Err(e)
+        }
+    }
+}
+
+/// Removes whatever lies at `name` in `dir`, a directory and what it
+/// holds too, without following a link.
+pub fn clear(dir: BorrowedFd<'_>, name: &str) -> io::Result<()> {
+    single(name)?;
+    crate::walk::remove(dir, std::ffi::OsStr::new(name))
+}
+
+impl Reservation {
+    /// Writes `record` into the reserved file and makes it the record:
+    ///
+    /// 1.  whatever lies at the record's name is removed (a file, a link,
+    ///     a directory with what it holds);
+    /// 2.  the reserved name must still lead to the file held open: same
+    ///     device and inode, one link;
+    /// 3.  the record is written through the descriptor from the start,
+    ///     the file cut to its length, given mode 0640 and no ACL, and
+    ///     synced;
+    /// 4.  it is renamed over the record's name, and that name must then
+    ///     lead to it.
+    ///
+    /// If any step fails there is no record: the reserved name and the
+    /// record's name are removed as far as they can be, and the error is
+    /// returned. A record the command left is never what remains.
+    pub fn commit(self, record: &ExitRecord) -> io::Result<()> {
+        let done = self.steps(record);
+        if done.is_err() {
+            self.discard();
+        }
+        done
+    }
+
+    /// Gives the reservation up: no record. The reserved name and
+    /// whatever lies at the record's name are removed as far as they can
+    /// be.
+    pub fn discard(&self) {
+        let _ = rustix::fs::unlinkat(&self.dir, self.temporary.as_str(), AtFlags::empty());
+        let _ = clear(self.dir.as_fd(), &self.name);
+    }
+
+    fn is_ours(&self, name: &str) -> io::Result<()> {
+        let stat = rustix::fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            || stat.st_dev != self.device
+            || stat.st_ino != self.inode
+            || stat.st_nlink != 1
+        {
+            return Err(invalid(format!(
+                "`{name}` is no longer the file the shim reserved"
+            )));
+        }
+        Ok(())
+    }
+
+    fn steps(&self, record: &ExitRecord) -> io::Result<()> {
+        clear(self.dir.as_fd(), &self.name)?;
+        self.is_ours(&self.temporary)?;
+        let text = record.to_text();
+        let bytes = text.as_bytes();
+        if bytes.len() > RESERVED_SIZE {
+            return Err(invalid("the record is larger than its reservation"));
+        }
+        let mut at = 0;
+        while let Some(rest) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
+            match rustix::io::pwrite(&self.file, rest, at as u64) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                Ok(n) => at += n,
+                Err(Errno::INTR) => {}
                 Err(e) => return Err(e.into()),
             }
-        };
-        let written = (|| {
-            rustix::fs::fchmod(&fd, Mode::from_bits_truncate(0o640))?;
-            let mut file = std::fs::File::from(fd);
-            file.write_all(self.to_text().as_bytes())?;
-            file.sync_all()?;
-            match rustix::fs::renameat(dir, fresh.as_str(), dir, name) {
-                Err(Errno::ISDIR | Errno::NOTEMPTY | Errno::EXIST) => {
-                    crate::walk::remove(dir, std::ffi::OsStr::new(name))?;
-                    rustix::fs::renameat(dir, fresh.as_str(), dir, name).map_err(io::Error::from)
-                }
-                other => other.map_err(io::Error::from),
-            }
-        })();
-        if written.is_err() {
-            let _ = rustix::fs::unlinkat(dir, fresh.as_str(), AtFlags::empty());
         }
-        written
+        rustix::fs::ftruncate(&self.file, bytes.len() as u64)?;
+        for acl in ["system.posix_acl_access", "system.posix_acl_default"] {
+            let _ = rustix::fs::fremovexattr(&self.file, acl);
+        }
+        rustix::fs::fchmod(&self.file, Mode::from_bits_truncate(0o640))?;
+        rustix::fs::fsync(&self.file)?;
+        rustix::fs::renameat(
+            &self.dir,
+            self.temporary.as_str(),
+            &self.dir,
+            self.name.as_str(),
+        )?;
+        self.is_ours(&self.name)
     }
 }
 
@@ -270,6 +390,19 @@ mod tests {
             );
         }
         assert!(ExitRecord::default().to_text().contains("deadline=false\n"));
+    }
+
+    #[test]
+    fn the_longest_record_fits_its_reservation() {
+        let longest = ExitRecord {
+            status: Some(i32::MIN),
+            signal: Some(i32::MIN),
+            oom_kills: u64::MAX,
+            deadline: false,
+            failed: Some(Failure::Relay),
+        };
+        assert!(longest.to_text().len() < 100, "{}", longest.to_text());
+        assert!(longest.to_text().len() <= RESERVED_SIZE);
     }
 
     #[test]

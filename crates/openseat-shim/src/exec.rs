@@ -9,6 +9,10 @@
 //!
 //! In this order, before the workload starts:
 //!
+//! 0.  The exit record's place is reserved (C115, see `exit`): a new file
+//!     of a random name with the record's full size written, held open.
+//!     If that fails there will be no record, and whatever lies at its
+//!     name is removed at the end.
 //! 1.  The log file, which the Hub made and mounted (C69, C96), is opened
 //!     with `O_WRONLY | O_APPEND | O_NOFOLLOW` and must be a regular file.
 //!     It becomes the workload's standard output and error, and the
@@ -38,14 +42,14 @@
 //! first process has ended, the rest of its group is killed and, as the
 //! first process, every other process of the container; all of them are
 //! reaped. Then `oom_kill` is read again, the
-//! exit record is written (C94), and the shim exits with the workload's
+//! exit record is written into its place (C94, C115), and the shim exits with the workload's
 //! status: its exit status, or 128 plus the signal that ended it. A
 //! command that cannot be run ends the shim with 127 (not found) or 126.
 //!
 use crate::signals::{self, Group};
 use crate::sweep;
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus};
-use openseat_shim::exit::{ExitRecord, Failure};
+use openseat_shim::exit::{self, ExitRecord, Failure};
 use openseat_shim::{envfile, relay};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
@@ -336,30 +340,75 @@ fn prepare(options: &Options, say: &mut Say) -> Result<(File, Vec<(OsString, OsS
     }
 }
 
-fn write_record(options: &Options, record: &ExitRecord, say: &mut Say) {
+/// The exit record's place, taken before the command starts (C115).
+enum Place {
+    /// No `--exit`.
+    None,
+    Reserved(exit::Reservation),
+    /// It could not be reserved: there will be no record, and whatever
+    /// lies at its name is removed at the end.
+    Unreserved {
+        at: Option<(OwnedFd, String)>,
+        why: String,
+    },
+}
+
+fn reserve(options: &Options) -> Place {
     let Some(path) = &options.exit else {
-        return;
+        return Place::None;
     };
-    let written = split(path)
-        .ok_or_else(|| "the exit record's path has no name".to_owned())
-        .and_then(|(dir, name)| {
-            let dir = open_dir(dir).map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
-            let name = name.to_str().ok_or("the exit record's name is not text")?;
-            record.write(dir.as_fd(), name).map_err(|e| e.to_string())
-        });
-    if let Err(why) = written {
-        say.line(&format!("the exit record cannot be written: {why}"));
+    let unreserved = |at, why: String| Place::Unreserved { at, why };
+    let Some((dir, name)) = split(path) else {
+        return unreserved(None, "the exit record's path has no name".to_owned());
+    };
+    let dir = match open_dir(dir) {
+        Ok(dir) => dir,
+        Err(e) => return unreserved(None, format!("cannot open {}: {e}", dir.display())),
+    };
+    let Some(name) = name.to_str() else {
+        return unreserved(None, "the exit record's name is not text".to_owned());
+    };
+    let held = match dir.try_clone() {
+        Ok(held) => held,
+        Err(e) => return unreserved(Some((dir, name.to_owned())), e.to_string()),
+    };
+    match exit::reserve(held, name) {
+        Ok(reservation) => Place::Reserved(reservation),
+        Err(e) => unreserved(Some((dir, name.to_owned())), e.to_string()),
+    }
+}
+
+/// Writes the record into its place; where that fails, or it had none,
+/// there is no record.
+fn write_record(place: Place, record: &ExitRecord, say: &mut Say) {
+    match place {
+        Place::None => {}
+        Place::Reserved(reservation) => {
+            if let Err(e) = reservation.commit(record) {
+                say.line(&format!(
+                    "the exit record cannot be written, so there is none: {e}"
+                ));
+            }
+        }
+        Place::Unreserved { at, why } => {
+            if let Some((dir, name)) = at {
+                let _ = exit::clear(dir.as_fd(), &name);
+            }
+            say.line(&format!(
+                "the exit record could not be reserved, so there is none: {why}"
+            ));
+        }
     }
 }
 
 /// Ends the mode before the command ran: the record says what failed.
-fn failed(options: &Options, say: &mut Say, failure: Failure, status: u8) -> u8 {
+fn failed(place: Place, say: &mut Say, failure: Failure, status: u8) -> u8 {
     let record = ExitRecord {
         status: Some(i32::from(status)),
         failed: Some(failure),
         ..ExitRecord::default()
     };
-    write_record(options, &record, say);
+    write_record(place, &record, say);
     status
 }
 
@@ -370,17 +419,19 @@ pub fn run(options: &Options) -> u8 {
     // Orphans of the workload become this process's children, so that it
     // reaps them as the first process of a container would.
     sweep::become_reaper();
+    // The record's place is taken before anything of the command's runs.
+    let place = reserve(options);
     let oom_before = oom_kills();
     let (log, vars) = match prepare(options, &mut say) {
         Ok(prepared) => prepared,
-        Err(failure) => return failed(options, &mut say, failure, 126),
+        Err(failure) => return failed(place, &mut say, failure, 126),
     };
     rustix::process::umask(Mode::from_bits_truncate(WORKLOAD_MASK));
     if let Some((socket, port)) = &options.relay
         && let Err(e) = relay::listen(*port, socket.clone())
     {
         say.line(&format!("the relay cannot listen on 127.0.0.1:{port}: {e}"));
-        return failed(options, &mut say, Failure::Relay, 126);
+        return failed(place, &mut say, Failure::Relay, 126);
     }
     let Some((program, rest)) = options.command.split_first() else {
         return 2;
@@ -396,7 +447,7 @@ pub fn run(options: &Options) -> u8 {
     command.envs(vars);
     let (Ok(out), Ok(err)) = (log.try_clone(), log.try_clone()) else {
         say.line("cannot give the log file to the command");
-        return failed(options, &mut say, Failure::Start, 126);
+        return failed(place, &mut say, Failure::Start, 126);
     };
     command
         .stdin(Stdio::null())
@@ -408,13 +459,13 @@ pub fn run(options: &Options) -> u8 {
         Ok(child) => child,
         Err(e) => {
             say.line(&format!("cannot run `{}`: {e}", program.to_string_lossy()));
-            return failed(options, &mut say, Failure::Start, 126);
+            return failed(place, &mut say, Failure::Start, 126);
         }
     };
     let Some(leader) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
         say.line("the command has no process id");
         sweep::end_all();
-        return failed(options, &mut say, Failure::Start, 126);
+        return failed(place, &mut say, Failure::Start, 126);
     };
     let group = Arc::new(Group::default());
     group.set(leader.as_raw_nonzero().get());
@@ -481,7 +532,7 @@ pub fn run(options: &Options) -> u8 {
     if !init && !sweep::descendants().is_empty() {
         say.line("a process of the command could not be ended");
     }
-    write_record(options, &record, &mut say);
+    write_record(place, &record, &mut say);
     status
 }
 

@@ -88,8 +88,11 @@ async fn infos(app: &App, strict: bool) -> Result<Vec<BackendInfo>, ApiError> {
         // A state the store cannot give is shown as not known.
         let state = read(strict, BackendState::Unknown, app.backends.state_of(&name)).await?;
         // What the safeguards read: a protection a probe left pending
-        // shows what the last probe that decided it found.
+        // shows what the last probe that decided it found when that was
+        // missing or partial, and `pending` otherwise, which is what a
+        // deployment that requires it reads (C109).
         let caps = app.protection_caps(&name);
+        let live = app.capabilities(&name);
         let required = app.required_protections(&name);
         let protections = caps
             .as_ref()
@@ -100,11 +103,24 @@ async fn infos(app: &App, strict: bool) -> Result<Vec<BackendInfo>, ApiError> {
                         let name = config_protections(&[report.protection])
                             .into_iter()
                             .next()?;
+                        let now = live
+                            .as_ref()
+                            .and_then(|live| live.report(report.protection));
+                        let at = |builds| {
+                            app.safeguards
+                                .decided_at(&entry.name, report.protection, builds)
+                                .map(Timestamp::from_millis)
+                        };
                         Some(ProtectionInfo {
                             name,
-                            instances: level(&report.instances),
-                            builds: level(&report.builds),
+                            instances: shown(
+                                &report.instances,
+                                now.map(|r| &r.instances),
+                                at(false),
+                            ),
+                            builds: shown(&report.builds, now.map(|r| &r.builds), at(true)),
                             required: required.contains(&name),
+                            decided_at: at(false).or_else(|| at(true)),
                         })
                     })
                     .collect()
@@ -172,6 +188,27 @@ async fn instances_on(app: &App, name: &str) -> Result<u32, ApiError> {
         }
     }
     Ok(count)
+}
+
+/// What is shown of a protection: `decided`, as the safeguards read it,
+/// unless `live`, what the backend declares now and deployments read, is
+/// `Pending` while `decided` is present. That is shown `Pending`, with
+/// what was last decided and when, not as present (C109).
+pub(crate) fn shown(
+    decided: &Established,
+    live: Option<&Established>,
+    at: Option<Timestamp>,
+) -> ProtectionLevel {
+    match live {
+        Some(Established::Pending { reason }) if decided.is_present() => {
+            let was = crate::state::established_text(decided);
+            let when = at.map(|at| format!(" at {at}")).unwrap_or_default();
+            ProtectionLevel::Pending {
+                reason: format!("{reason}; last decided {was}{when}"),
+            }
+        }
+        _ => level(decided),
+    }
 }
 
 fn level(state: &Established) -> ProtectionLevel {

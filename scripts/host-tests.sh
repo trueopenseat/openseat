@@ -143,6 +143,7 @@ PACKAGE_PATHS='/etc/openseat root:root 755
 /var/lib/openseat/envs openseat:openseat 700
 /var/lib/openseat/builds openseat:openseat 700
 /var/lib/openseat/spaces openseat:openseat 700
+/var/lib/openseat/moving openseat:openseat 700
 /var/lib/openseat/logs openseat:openseat 700
 /var/lib/openseat/logs/instances openseat:openseat 700
 /var/lib/openseat/logs/builds openseat:openseat 700
@@ -290,7 +291,7 @@ if [ -n "$inner" ]; then
   install -m 0755 "$repo/tests/fixtures/hostile/build/build-step.py" "$state/bin/hostile-build-step"
   for data in data hostile-data; do
     install -d -o openseat -g openseat -m 0700 "$state/$data"
-    for d in bundles envs builds spaces runs logs logs/instances logs/builds logs/deployments logs/runs; do
+    for d in bundles envs builds spaces moving runs logs logs/instances logs/builds logs/deployments logs/runs; do
       install -d -o openseat -g openseat -m 0700 "$state/$data/$d"
     done
   done

@@ -82,6 +82,10 @@ pub struct App {
     pub mail: Option<Arc<openseat_mail::Smtp>>,
     /// The protections each backend's probes last decided (stage 4).
     pub safeguards: Arc<crate::safeguards::Decided>,
+    /// Set at start when the Hub's user can change the configuration file
+    /// on a Hub whose content runs as that user
+    /// ([`crate::check::writable_config_warning`]).
+    pub config_file_warning: std::sync::OnceLock<String>,
 }
 
 impl App {
@@ -168,7 +172,9 @@ impl App {
     /// What an operator is warned about: the configuration's warnings,
     /// with the backends' own standing warnings first.
     pub fn warnings(&self) -> Vec<String> {
-        warnings(&self.config, &self.all_capabilities())
+        let mut all = warnings(&self.config, &self.all_capabilities());
+        all.extend(self.config_file_warning.get().cloned());
+        all
     }
 
     /// Forgets what is cached about a space after it changed.

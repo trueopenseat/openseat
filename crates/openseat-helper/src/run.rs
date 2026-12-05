@@ -431,6 +431,9 @@ impl Helper {
         else {
             unreachable!("called for `start_run` only");
         };
+        // Held until the unit is started: a move of the space waits for
+        // it, and sees the unit.
+        let _starting = self.starting(*space_id)?;
         let policy = &self.policy;
         let layout = &policy.layout;
         let data = self.data_root()?;

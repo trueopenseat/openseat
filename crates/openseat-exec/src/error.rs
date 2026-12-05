@@ -185,6 +185,15 @@ pub fn refused_before_start(error: &CodedError) -> bool {
     )
 }
 
+/// The error of an operation that this backend cannot do as it is set up,
+/// with the reason and what to change: a kind whose part on the host is of
+/// an earlier release, for one (the `systemd` kind with an older
+/// `openseat-helper` does not move spaces). It counts as an operation the
+/// kind does not implement.
+pub fn unsupported_here(message: impl Into<String>) -> CodedError {
+    Error::Unsupported.coded(message.into())
+}
+
 /// The error of an operation the kind does not implement.
 pub fn unsupported(operation: &str) -> CodedError {
     Error::Unsupported.coded(format!(
@@ -216,6 +225,9 @@ mod tests {
             Error::of(&unsupported("take_space")),
             Some(Error::Unsupported)
         );
+        let here = unsupported_here("upgrade openseat-helper");
+        assert_eq!(Error::of(&here), Some(Error::Unsupported));
+        assert_eq!(here.message, "upgrade openseat-helper");
         // Only a stopped or missing backend may answer otherwise later. A
         // run recorded on no backend does not carry the code the runner
         // asks again for without end.

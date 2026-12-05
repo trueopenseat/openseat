@@ -10,14 +10,14 @@ use openseat_types::api::backends::BackendState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::id::{RebuildId, SpaceId};
 
-pub(crate) fn configured(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+pub fn configured(entries: &[(&str, &str)]) -> Vec<(String, String)> {
     entries
         .iter()
         .map(|(name, kind)| ((*name).to_owned(), (*kind).to_owned()))
         .collect()
 }
 
-pub(crate) fn rebuild(by: &User) -> RebuildRow {
+pub fn rebuild(by: &User) -> RebuildRow {
     RebuildRow {
         id: RebuildId::new(),
         created_at: T0,
@@ -31,7 +31,7 @@ pub(crate) fn rebuild(by: &User) -> RebuildRow {
     }
 }
 
-pub(crate) fn rebuild_space(of: &RebuildRow, space: &Space, position: i64) -> RebuildSpaceRow {
+pub fn rebuild_space(of: &RebuildRow, space: &Space, position: i64) -> RebuildSpaceRow {
     RebuildSpaceRow {
         rebuild_id: of.id,
         space_id: space.id,

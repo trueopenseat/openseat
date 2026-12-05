@@ -35,17 +35,56 @@ const RECORDED: &str = "SELECT number FROM schema_migrations ORDER BY number";
 
 const RECORD: &str = "INSERT INTO schema_migrations (number, applied_at) VALUES ($1, $2)";
 
+/// How long a store that opens waits for another to finish a migration:
+/// the migration lock's own wait, longer than the role's `lock_timeout`.
+pub(crate) const LOCK_WAIT: &str = "SET LOCAL lock_timeout = '10min'";
+/// The wait of `LOCK_WAIT`, for messages.
+const LOCK_WAIT_MINUTES: u32 = 10;
+/// A migration's script may take longer than one request's statement.
+pub(crate) const SCRIPT_TIME: &str = "SET LOCAL statement_timeout = '1h'";
+/// The client's limit on all of the migration (C42): the lock's wait, and
+/// the script's time, and a margin.
+pub(crate) const MIGRATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(75 * 60);
+
+/// Who holds the migration lock, when the role may see it.
+const LOCK_HOLDER: &str = "SELECT pid FROM pg_locks
+    WHERE locktype = 'advisory' AND granted AND database = (
+        SELECT oid FROM pg_database WHERE datname = current_database())
+      AND classid::bigint = (($1::bigint >> 32) & 4294967295)
+      AND objid::bigint = ($1::bigint & 4294967295) AND objsubid = 1
+    LIMIT 1";
+
 /// Applies the pending migrations, each in its own transaction under the
 /// migration lock.
 pub(crate) async fn migrate(conn: &mut PgConnection, schema: &str, now: Millis) -> StoreResult<()> {
     let key = advisory_key(schema, "migrations", "");
     loop {
         let mut tx = conn.begin().await.map_err(map_error)?;
-        sql(ADVISORY_LOCK)
-            .bind(key)
+        sql(LOCK_WAIT).execute(&mut *tx).await.map_err(map_error)?;
+        sql(SCRIPT_TIME)
             .execute(&mut *tx)
             .await
             .map_err(map_error)?;
+        if let Err(e) = sql(ADVISORY_LOCK).bind(key).execute(&mut *tx).await {
+            let refused = map_error(e);
+            if !matches!(&refused, StoreError::Unavailable(why) if why.contains("55P03")) {
+                return Err(refused);
+            }
+            tx.rollback().await.map_err(map_error)?;
+            let holder: Option<i32> = sqlx::query_scalar(LOCK_HOLDER)
+                .bind(key)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_error)?;
+            let by = match holder {
+                Some(pid) => format!("the server process {pid}"),
+                None => "a session this role cannot see".to_owned(),
+            };
+            return Err(StoreError::Unavailable(format!(
+                "the migration lock was held for {LOCK_WAIT_MINUTES} minutes by {by}: another \
+                 Hub is migrating the schema, or a migration hangs"
+            )));
+        }
         sql(CREATE_RECORD)
             .execute(&mut *tx)
             .await

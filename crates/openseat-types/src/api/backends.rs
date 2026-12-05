@@ -119,6 +119,12 @@ pub struct ProtectionInfo {
     pub builds: ProtectionLevel,
     /// Whether the backend requires it.
     pub required: bool,
+    /// When the probe that decided the state shown, or the last decided
+    /// state behind a `pending` one, ran; for instances, or for builds
+    /// when instances were never decided. Not the time of a later probe
+    /// that decided nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<Timestamp>,
 }
 
 /// Reads a list and leaves out the items this program cannot read, such
@@ -165,7 +171,8 @@ pub struct BackendInfo {
     /// Hub.
     #[serde(deserialize_with = "known")]
     pub protections: Vec<ProtectionInfo>,
-    /// When the protections were last established.
+    /// When a probe that answered last established the protections; what
+    /// each one decided is from [`ProtectionInfo::decided_at`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub established_at: Option<Timestamp>,
     /// The spaces on it.
@@ -201,6 +208,7 @@ mod tests {
                             from: "own user".into(),
                         },
                         required: true,
+                        decided_at: Some(ts("2026-12-05T09:00:00Z")),
                     },
                     ProtectionInfo {
                         name: Protection::NetworkPolicy,
@@ -211,6 +219,7 @@ mod tests {
                             reason: "no pasta".into(),
                         },
                         required: false,
+                        decided_at: None,
                     },
                 ],
                 established_at: Some(ts("2026-12-05T10:00:00Z")),
@@ -223,7 +232,8 @@ mod tests {
                 "testing_only": false, "unprotected": false,
                 "protections": [
                     {"name": "fs_isolation", "instances": {"state": "tested"},
-                     "builds": {"state": "derived", "from": "own user"}, "required": true},
+                     "builds": {"state": "derived", "from": "own user"}, "required": true,
+                     "decided_at": "2026-12-05T09:00:00.000Z"},
                     {"name": "network_policy",
                      "instances": {"state": "pending", "reason": "not probed yet"},
                      "builds": {"state": "missing", "reason": "no pasta"}, "required": false}

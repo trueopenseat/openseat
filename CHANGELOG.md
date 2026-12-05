@@ -3927,6 +3927,342 @@ container is started yet, and a `podman` entry is still refused.
   use of these constants in place of its own (4.3-F), and every check
   the Hub makes of the set-up (4.3-F).
 
+### Stage 5, piece 5.1-B2: the second half of the Postgres store
+
+- `PgStore` now implements every method of `Store`: spaces, addresses,
+  deployments and versions, runs and outputs, schedules, mail, variants,
+  foreign bundles, integrations and connections, the Hub socket's rows,
+  backends and rebuilds. No method answers "not in this build" any more.
+  The Hub does not use the Postgres store yet (piece 5.1-C2).
+- Each write method takes the guard that `postgres::kinds` names for it,
+  as the first statement of its transaction, and runs in the retry
+  wrapper. The rules of the SQLite store are kept: a deployment waits
+  for the space and is refused while another runs or while the space
+  follows a branch; a deleted space keeps the rows of rebuilds, and a
+  running rebuild skips the space with "the space was deleted"; a
+  backend's state cannot be set to `missing` or `unknown`.
+- Tests: `tests/postgres_conformance.rs` runs every case of the
+  conformance suite on Postgres; the list `LEFT_OUT` is gone. The kinds
+  test calls every write method of the store, and fails for one the
+  table leaves out. Thirteen more races, for the guards of this half
+  where a second writer can show the anomaly. A test asks the server to
+  prepare every statement of `src/postgres`, with no type given for its
+  parameters.
+- `record_backends_at_start` and `assign_before_first_start` on Postgres
+  take an advisory key first, so that of two Hubs that start at once, or
+  a start and `openseat-hub backend assign`, exactly one gives the spaces
+  of before the upgrade to the default backend; a race test shows the
+  second finds the assignment made.
+- `prune_runs` locks the runs it deletes after it lists them, and lists
+  them again among the locked ones, so that an output made in between
+  keeps its run.
+- Fixed after the review of piece 5.1-B1:
+  - The deletes of sessions delete only the sessions their guard locked,
+    and `delete_user` locks the user's sessions right after the user. A
+    content session made at the same moment no longer makes the delete
+    fail with `InUse`.
+  - A sign-in counter deleted between its placing and its lock runs the
+    transaction again, instead of answering `storage.database_unavailable`.
+  - A race test learns that a writer waits from the server
+    (`pg_stat_activity`), not from a 300 ms clock.
+  - The connection of the `hub` lease gets the `search_path` check that
+    every pooled connection gets.
+  - The start checks run under the client's time limit. A store that
+    opens waits up to 10 minutes for another to finish a migration, and
+    a migration may run for an hour; if the lock is not granted, the
+    message names the server process that holds it.
+  - `pool_size` counts the lease's connection: of 16, 12 for requests,
+    3 for background work and 1 for the lease.
+  - The trigger test deletes a connect token through a search path that
+    names another schema first; the test of a certificate for another
+    name fails, instead of passing, when `OPENSEAT_REQUIRE_POSTGRES=1`
+    and the server's file has no `other_name` or no TLS.
+  - The scanner for SQL made at run time reads the whole crate, except
+    `ident.rs` and the SQLite code, and knows more ways to pass a text.
+  - `SSL_CERT_FILE` and `SSL_CERT_DIR` are not refused: like OpenSSL,
+    the system's CAs are read from them when either is set, as
+    `PgSettings::ca` says.
+
+### Stage 4, piece 4.3-J: the helper's protocol 4
+
+- The helper speaks protocol 4 (C78, C99). It adds three operations:
+  `space_data_empty` (answered with `Reply::Empty { empty }`),
+  `hand_over_space` and `take_space` (each answered with a path). These
+  three are sent as version 4, and a request of an older version for them
+  is refused. Every older operation keeps both `version()` (2, and 3 for
+  `start_resolve`) and `introduced_in()` (1, and 3 for `start_resolve`):
+  a helper of an earlier release still answers them, and a Hub of
+  protocol 1 is still served. `PREVIOUS_PROTOCOL_VERSION` stays 2.
+- `Layout::moving(space)` is `<data_dir>/moving/<space>`, the neutral
+  form of a space while it moves. `packaging/openseat.tmpfiles` makes
+  `/var/lib/openseat/moving`, `openseat:openseat`, 0700;
+  `scripts/host-tests.sh` lists it among the package's paths.
+- The helper's `hand_over_space` renames `spaces/<space>/data` to
+  `moving/<space>` and gives every entry of the space's user to the Hub's
+  user, the top last. `take_space` renames the neutral form into an
+  absent or empty data directory, gives the top to the space's user first
+  (the empty directory's user, or a free id), then every entry. Both
+  check the whole tree before they change anything, and both finish or
+  confirm an earlier call that was interrupted. All three are refused
+  while a unit of the space is activating or active, and are serialised
+  per space; a start of a unit of the space, `prepare_space` and
+  `remove_space` are refused while one of them works on it.
+- The walk is the shim's: `openseat_shim::walk::{give_between, give_one,
+  Ids}` are new. Links are changed as links through a descriptor; every
+  changed entry is checked with `fstat` on the descriptor that is changed;
+  ACLs are removed; a socket, pipe or device, a set-user-id or
+  set-group-id bit (on a directory too), a hard link, a mount point, a
+  name with a control character, a `user.` or `trusted.` attribute and an
+  entry of another owner stop the walk. The helper's
+  `files::{give_space_tree, give_top, is_empty, rename_new,
+  remove_empty_dir}` wrap it.
+- The `systemd` kind implements `space_data_empty`, `hand_over_space` and
+  `take_space` through the helper, with a time limit of 30 minutes each
+  (`helper_client::MOVE_TIMEOUT`). A helper of an earlier release makes
+  the kind one that does not move spaces: its error counts as
+  `Unsupported` and says to upgrade `openseat-helper`
+  (`error::unsupported_here`). `kind_version()` is now "helper protocol
+  4". Real moves stay refused until piece 4.3-K: no other kind moves, and
+  a Hub has at most one `systemd` backend.
+- The conformance suite's `run_all` runs a round trip with data on a kind
+  that moves (`lifecycle::moves_data_unchanged`): modes 0600 and 0755, a
+  link leading out, an empty directory and a nested file are taken and
+  handed over again unchanged. On `systemd` it runs in the host job.
+- `docs/security-review.md` has the root review of the three operations;
+  `troubleshooting.md` and `upgrade.md` say what an older helper means.
+
+### Stage 4, piece 4.3-C: changed after its second review
+
+Fixes of the second review of the libpod client and the create body
+(C113).
+
+- Image labels (C113(4)): `api::check_image` refuses an image whose
+  labels (`Labels` and `Config.Labels` together, a key counted once with
+  its longer value) are over 16 KiB as Go writes them
+  (`spec::MAX_IMAGE_LABEL_BYTES`, `spec::labels_len`), or hold a key
+  under `openseat.`, with the new `ApiError::ImageUnusable`. Pieces 4.3-G
+  and 4.3-H call it on the image's `image-inspect` answer. The image's
+  labels now count in the sizes: one container is at most 35 KiB of
+  `list`'s answer (`spec::MAX_LISTED_BYTES`), so the 32 MiB `list` may
+  read holds 936 containers (`spec::MAX_LISTED_CONTAINERS`, was 1,820);
+  an inspect answer is at most 256 KiB (`spec::MAX_INSPECTED_BYTES`).
+- The body pins two more things `containers.conf` would decide
+  (C113(2)): `oom_score_adj` 500 (`spec::OOM_SCORE_ADJ`) and `r_limits`
+  for open files and processes, each at the runtime service's own hard
+  limit (sent as 18446744073709551615, which Go reads as -1). The time
+  zone, the AppArmor profile and SELinux options are left out on purpose:
+  a time zone makes Podman rewrite `/etc/localtime` from the host's
+  files, and the other two depend on the host. Sysctls, annotations,
+  devices and volumes from the file cannot be removed by any value of the
+  body.
+- `podman::drift::differences` compares a container's inspect answer, the
+  runtime's `info` answer and the plan, and lists every difference: the
+  AppArmor profile, the process label, the annotations, the time zone,
+  the limits, sysctls, devices, privilege, `/tmp` and the binds. Piece
+  4.3-F calls it before the start. The new fields of `ContainerInspect`
+  (`apparmor_profile`, `process_label`, `mounts`, `host_config`) and
+  `ContainerConfig` (`annotations`, `timezone`) feed it.
+- The create fixtures and the two inspect fixtures are marked
+  "documentation" again: their bodies now carry the two new fields, and
+  the recorded containers have OOM score 0. `RECORDED` and the manifest
+  agree (13 recorded). The drift test expects exactly that one
+  difference until the recorder runs again, and none after.
+- Mounts: the check is lexical; the module's documentation and
+  `docs/security-review.md` say what that means. A deeper tree under
+  `data` is now only `data/bundles/<space>` or `data/runs/<run>`, for
+  maintenance. The category directories stay refused, which breaks the
+  planned maintenance operations that create a category's first entry;
+  piece 4.3-M decides.
+- `create`: every failure after Podman made a container deletes it. A
+  201 answer without a valid id deletes by the plan's name. A failed
+  delete is the new `ApiError::LeftOver`, naming the container; a delete
+  that worked keeps the error `Warning` or `Decode`. The swap warning of
+  a host without swap accounting carries advice for the operator
+  (`api::SWAP_WARNING`, `api::warning_advice`); the plan cannot leave
+  swap out, because Podman then sets it to twice the memory and still
+  warns.
+- `list` refuses an answer that lists a container without the label
+  asked for. `delete` refuses a 200 answer with no report or with more
+  than one, and a report whose id is not a container id, by name too.
+- A connection closed or reset after it was made and before the answer's
+  head is whole is `Unavailable` again (a socket-activated service that
+  stops). What was read and is not HTTP stays `Decode`.
+- The recorder sends the new body and stops if jq changed the limit's
+  number. It no longer prints a container's `/etc/hosts`, resolver or
+  environment values: only yes, no or a count. It keeps pasta's
+  arguments without the program and the namespace's path
+  (`observed.pasta_arguments`), which a test reads.
+- Changed tests: an empty answer and a 1xx followed by a closed
+  connection are now `Unavailable`, not `Decode`; `{space}/sub` is
+  refused for every role.
+
+### Stage 4, piece 4.3-B: changed after its second review
+
+The second review of the shim found one medium finding (S1) and lows (S3
+to S8). `docs/platforms.md` ("The shim") says what holds where.
+
+- S1 (C115(1), no record is better than a planted one): the shim
+  reserves its exit record before the command starts, as a new file of a
+  random name (`O_CREAT | O_EXCL | O_NOFOLLOW`) with 256 bytes written
+  and held open. After the sweep it removes whatever lies at `exit`,
+  checks that its own name still leads to the file it holds (same device
+  and inode, one link), writes through the descriptor, cuts the file to
+  the record's length and renames it, then checks `exit` is that file.
+  If any step fails, or the record could not be reserved, there is no
+  record and whatever lies at `exit` is removed. New in `exit`:
+  `reserve`, `Reservation::{commit, discard}`, `clear`, `RESERVED_SIZE`;
+  `ExitRecord::write` is now `reserve` then `commit`.
+- S3: `probe open`, `write` and `ids` follow no link in any part of a
+  path: `openat2` with `RESOLVE_NO_SYMLINKS`, or one part at a time with
+  `O_NOFOLLOW` on a kernel without it. A link gives `ELOOP` and
+  `"refused":"link"` (`"dir_refused":"link"` for `ids`).
+- S4: `selftest` reads `os-release` only as a regular file (opened with
+  `O_NONBLOCK | O_NOFOLLOW`, checked with `fstat`), within 10 s.
+- S5: the documentation said the relay in a `systemd` unit used the
+  shim's sweep; the unit runs `openseat-helper relay`, and is guarded by
+  its control group and its system call filter. Outside pid 1 (the
+  tests) the sweep signals each process through a `pidfd`, and only
+  while its start time is the one it listed.
+- S6: `pack` refuses a tree whose sparse files hold more than 64 MiB of
+  holes together (`archive::MAX_HOLES`), found with `SEEK_DATA` and
+  `SEEK_HOLE`, so that a sparse file is not written out as zeros.
+- S7: `unpack` refuses an archive that comes back to a directory it has
+  left; a link with a second hard link is refused by the walk and by
+  `chown_link_at`.
+- S8: no change: `ptrace` stays allowed in the seccomp filter, so that a
+  debugger inside a workload works; the shim is not dumpable
+  (documented).
+- Changed test statement: `probe_write_says_what_the_kernel_answered`
+  expected `ENOTDIR` for `write` on a link to a directory; it is now
+  `ELOOP` with `"refused":"link"`.
+- New tests: `a_planted_record_does_not_stand_when_the_command_fills_the_file_system`,
+  `a_planted_record_is_removed_when_no_record_can_be_reserved` and
+  `selftest_does_not_wait_on_a_pipe_at_os_release` (as root, on a small
+  `tmpfs` or in a mount namespace; with `OPENSEAT_TEST_AS_ROOT` set they
+  fail rather than skip without root),
+  `the_command_cannot_make_the_reserved_record_its_own` (also as pid 1)
+  in `tests/exec.rs`; `a_sparse_file_is_not_written_out_as_zeros`,
+  `an_archive_that_comes_back_to_a_directory_it_left_is_refused` and
+  `a_link_with_a_second_name_is_refused` in `tests/hostile.rs`; unit
+  tests `no_link_is_followed_in_any_component_either_way` (both ways of
+  resolving), `only_the_process_that_was_listed_is_signalled` and
+  `the_longest_record_fits_its_reservation`.
+
+### Stage 4, piece 4.3-E: changed after its review
+
+- The socket's directory (C115(3)): its name must start with `openseat-`
+  and it must lie directly under `/run`; the set-up refuses one that
+  exists unless its own `tmpfiles.d` file names it. The undo takes the
+  directory from that file and removes it only when the runtime user
+  owns it. `/run/dbus`, `/run/lock`, `/run/sshd` and the like are
+  refused.
+- Podman's configuration (C113): `containers.conf` sets `hooks_dir = []`
+  and `http_proxy = false` and an annotation `io.openseat.containers-conf`
+  with the set-up's version. `default_mounts_file` cannot be set in that
+  file, so the service's drop-in replaces `ExecStart` and passes
+  `--default-mounts-file` naming an empty file of root's,
+  `/etc/openseat/podman-mounts.conf`. The check of the service reads
+  `systemctl show` without splitting on spaces, checks `ExecStart`, the
+  manager's `CONTAINERS_` variables and the running process's
+  environment and command, and stops a service that runs otherwise or
+  ran before the file changed.
+- The address rules also deny `fd00:ec2::254` and `100.100.100.200`, and
+  apply to the runtime user's slice `user-<uid>.slice` as well as to its
+  manager; every entry is checked on both. The runtime user is added to
+  `/etc/cron.deny` and `/etc/at.deny` (step 11); the undo removes exactly
+  its own lines.
+- `/var/lib/openseat-podman/transfer` is 3730 (sticky). The security
+  review record says what piece 4.3-M must do there.
+- The kind's runtime root `/run/openseat-ctr` is a tmpfs of its own
+  (C115(2), step 12): a mount unit the set-up writes and enables, before
+  `systemd-tmpfiles-setup.service`; 512 MiB and 1,048,576 inodes, and
+  where the kernel's tmpfs has user quotas 64 MiB and 163,840 inodes per
+  user. Without quotas the set-up warns. The undo stops, disables and
+  removes it.
+- Lows: messages and the runtime user's output reach root's terminal
+  without control characters; an unreadable `if_inet6` or a `fib_trie`
+  without loopback is refused; the undo stops the runtime user's manager
+  and waits for its processes before it removes the trees; the runtime
+  user is refused with any group besides its own, a login shell, or over
+  an old home; the check that the kind's paths are apart from the Hub's
+  compares canonical paths; `scripts/seccomp.sh` keeps x86_64 and
+  aarch64 only, pins the packaged filter's SHA-256 in
+  `verify-release.sh`, and `--check` refuses another architecture.
+- `docs/podman.md`: the new steps and order, whom C113 guards against,
+  that members of `openseat` can use Podman's API, the runtime root's
+  limits and their arithmetic, rotating addresses as a limit, and what
+  the address rules do not cover.
+- New in `openseat-types` for later pieces: `MOUNTS_FILE`,
+  `CONF_CANARY_KEY`, `CONF_CANARY_VALUE`, `METADATA_ADDRESSES`,
+  `RUN_ROOT_UNIT` and the runtime root's limits, `check_run_root_mount`
+  and `uncovered_addresses`.
+- `research.yml` runs `tests/research/podman-step0b.sh` with all its
+  sections, with a timeout of 120 minutes.
+
+### Stage 4, piece 4.1-D: changed after its second review
+
+- `public` is asked again when a deployment becomes active (N-D1). The
+  plan asks the check of `public` spaces, as before. The activation asks
+  again where it applies `[access]`: if a protection was found missing
+  while the deployment was built, the space keeps its visibility, the
+  deployment still succeeds, and its log says
+  ``[access] visibility = "public"` was not applied``. A deployer with no
+  check set now refuses every `public` (`isolation.protection_missing`).
+  `Deployer::set_public_check` replaces an earlier check. New:
+  `Deployer::has_public_check` and `openseat_deploy::allow_public()`,
+  which the deployer's own tests set explicitly. The Hub sets its check
+  when it is built, `startup::recover` refuses to start deployments
+  without one, and the Hub's check refuses once the Hub is going away.
+- A restart no longer forgets a recorded "missing" (N-D2).
+  - A recorded check that exists but cannot be read (a store error, or a
+    `result` that no longer parses) holds `distinct_identity` and
+    `fs_isolation` missing ("the last recorded check cannot be read")
+    until a probe decides them. This is logged as an error and shown by
+    `check` and `admin status`.
+  - What a probe decided is recorded before the safeguards act on it. A
+    protection decided missing or partial stays so, even while the
+    backend declares it present, until a probe that finds otherwise has
+    been recorded. When the record cannot be written, the Hub logs an
+    error and takes only what is stricter than before.
+- Decision times (N-D4).
+  - The recorded check keeps `decided_at`: for each protection, for
+    instances and for builds, the time of the probe that decided it. A
+    record without it counts its time of check.
+  - `check` says `as decided by an earlier probe (<protection> at
+    <time>)`.
+  - `admin status` (`backend.protections`) is now read from what the
+    backend declares, as deployments read it. A protection pending there
+    is `present: false` with the new `pending: true`, never present. The
+    new `decided_at` says when the protection was last decided, and the
+    CLI shows `PENDING: not established yet, last decided at <time>`.
+  - `GET /admin/backends` and `admin status` `backends` show a
+    protection that is pending now, but was decided present before, as
+    `pending`, with "last decided present (...) at <time>" in its
+    reason. Each `ProtectionInfo` has the new `decided_at`.
+    `established_at` stays the time of the last probe that answered.
+- `docs/troubleshooting.md`, `isolation.protection_missing`, now covers
+  the cases beyond `process` (N-D3):
+  - a `systemd` backend found unprotected, or whose record cannot be
+    read;
+  - every way a space becomes public, including the project file at
+    plan and at activation;
+  - a backend that is only undecided.
+- The warning about a configuration file the Hub's user can change (F9)
+  is now also in the start log and in the warnings of `admin status`
+  (`startup::note_config_file`, `App::config_file_warning`).
+  - It checks every directory up to the root.
+  - For a symbolic link, it checks both the directory of the link and
+    that of its target.
+  - It counts the Hub user's supplementary groups. These are this
+    process's own groups when the Hub user runs it, and otherwise come
+    from `/etc/passwd` and `/etc/group`.
+  - It still applies only to backends whose content runs as the Hub's
+    user.
+- Changed test: `a_protection_found_missing_stays_so_while_probes_fail`
+  now expects `check`'s new wording (`as decided by an earlier probe
+  (distinct_identity.instances at <time>`). The time is the same as
+  before.
+
 ### Stage 4, piece 4.0-C: changed after its third review
 
 - On `systemd`, a build in place that is cancelled (a backend stop) or
@@ -3960,9 +4296,9 @@ container is started yet, and a `podman` entry is still refused.
 - The deployment of a space whose id could not be stored with its rebuild
   is now found among that rebuild's own. It is the first deployment of
   the space with the trigger `rebuild` made since the rebuild began and
-  before the next rebuild was made (`RebuildRepo::next_rebuild`; SQLite,
-  and a stub on PostgreSQL as the other rebuild methods). Before, it was
-  the newest one, which could be a later rebuild's.
+  before the next rebuild was made (`RebuildRepo::next_rebuild`, on
+  SQLite and PostgreSQL). Before, it was the newest one, which could be
+  a later rebuild's.
 - Tests: `a_build_in_place_cut_off_is_discarded_by_its_runner_before_the_earlier_one_is_back`
   and `a_record_the_hub_did_not_leave_is_not_believed` (`env/mod.rs`),
   `a_cancelled_build_is_stopped_and_discarded_through_the_helper`

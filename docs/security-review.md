@@ -329,3 +329,170 @@ reader should look at these points.
     name, on any host, without sign-in, with a fixed short text and no
     log line. They reveal whether the Hub runs and whether its database
     answered recently, nothing else.
+
+## The helper's protocol 4: moving a space (stage 4, piece 4.3-J, 2026-12-05)
+
+**Not read by either reading.** Piece 4.3-J adds three operations to the
+root helper (C78, C99): `space_data_empty`, `hand_over_space` and
+`take_space`. They run as root and change the owner of every entry of a
+space's data. This section is the review of them that the plan asks for;
+it was written by the author of the code, not by a second reader, and a
+reading by a person is advised before a release.
+
+### What the three operations do as root
+
+*   **`space_data_empty`** opens `spaces/<space>/data` and says whether it
+    has an entry. It changes nothing.
+*   **`hand_over_space`** renames `spaces/<space>/data` to
+    `moving/<space>` of the data directory, then gives every entry of the
+    tree that belongs to the space's user and group to the Hub's user and
+    group, the top last. It removes the space's account from the helper's
+    `userdb` directory and the empty, root-owned `spaces/<space>`.
+*   **`take_space`** renames `moving/<space>` to `spaces/<space>/data`
+    (absent, or empty and then removed first), gives the top to the
+    space's user (the one of the empty directory, or a free id of
+    `isolation.uid_range`), then every entry of the Hub's user to it.
+
+Nothing else is changed: no mode, no content, nothing outside the tree.
+Each operation is refused while a unit of the space's user is activating
+or active, as systemd says. The helper refuses to start a unit of a space
+while one of the three works on it, and refuses the three while a start
+of one of its units is under way. Two operations of a move on one space
+never run at once.
+
+### Why the walk cannot be turned against root
+
+The trees are hostile: the space's user wrote the data, and the Hub's user
+wrote the neutral form. The walk is the shim's (`openseat_shim::walk`,
+`give_between`), the one set of tree rules both kinds use:
+
+*   Every directory is opened relative to its open parent with
+    `O_DIRECTORY | O_NOFOLLOW`, and compared by device and inode with
+    what `statat(AT_SYMLINK_NOFOLLOW)` saw. No path string is resolved
+    twice.
+*   Every entry that is changed is checked with `fstat` on the descriptor
+    that is then changed: a regular file opened with `O_NOFOLLOW |
+    O_NONBLOCK | O_NOCTTY`, a directory through its own descriptor, a link
+    through an `O_PATH | O_NOFOLLOW` descriptor of the link itself
+    (`fchownat(AT_EMPTY_PATH)`). The check is the owner (exactly the
+    giving user and group, or already the receiving ones), the set-id bits
+    and, for a file, one hard link. A name swapped after the look cannot
+    redirect a change: the change goes to the inode that was checked.
+*   A link is changed as a link. What it points to is never opened or
+    looked at.
+*   A socket, a pipe or a device, a set-user-id or set-group-id bit (on a
+    file or a directory), a file with more than one hard link, a mount
+    point (device, or statx `MOUNT_ROOT`), a name with a control
+    character, more than 128 levels, an extended attribute of the `user`
+    or `trusted` namespace, and an entry of any other owner stop the walk.
+    A file with a hard link to a file outside the tree is refused before
+    it is changed, so root never gives away a file it was not meant to.
+*   POSIX ACLs of what is given are removed, so that no other user keeps
+    a right that the old owner granted.
+*   Before the rename, the whole tree is checked once without changing
+    anything. A tree that breaks a rule is refused where it is, unchanged.
+
+The rename uses `RENAME_NOREPLACE` between two open directories:
+`spaces/<space>` is root's, `moving` is the Hub's, mode 0700.
+
+What a tree can still do, accepted: the Hub's user owns `moving` and the
+Hub-owned directories of a neutral form, and can change them while a take
+walks them. It can only change its own files, and the walk then gives the
+space's user only inodes that were the Hub's user's when they were
+checked. A hard link it adds after the check of a file makes a file of its
+own the space's: it gives away its own file, which it could copy to the
+space anyway (below).
+
+### Why this does not widen K-2
+
+K-2 is that a Hub that has been taken over can already run commands of
+its choosing as any space (the systemd kind starts its units as the
+space's user). Such a Hub can read and change every space's data today.
+The three operations give it nothing beyond that:
+
+*   A hand-over gives the Hub's user a space's data: the Hub could read it
+    through a unit of the space.
+*   A take gives a space's user files that were the Hub's user's: the Hub
+    could write the same files into the space through a unit of the space.
+*   The space's user, the less trusted side, gains nothing: its units do
+    not run during a move, and the files it receives were given to it on
+    purpose.
+*   Root never changes an entry of any other owner, never follows a link,
+    never crosses a mount point and never changes a mode. No file outside
+    `spaces/<space>/data` and `moving/<space>` is touched, but the
+    space's account in `userdb`, which the helper writes anyway.
+
+So the new operations do not widen what root does for the Hub's user.
+
+### Tests
+
+`crates/openseat-helper/tests/hostile.rs`, as root with a recording
+systemd: a round trip that keeps modes 0600 and 0755, links and an empty
+directory; a link leading out changed as a link with its target
+untouched; a fifo, a device, a set-user-id file, a set-group-id directory,
+a hard link inside the tree and one to a file outside, a name with a
+newline, a `user.` attribute and an entry of root or of another user each
+stop the walk, with nothing changed; an ACL stripped; an interrupted
+hand-over and an interrupted take finished by a second call; refusals
+while a unit runs. The systemd host job runs the round trip through the
+real helper (`lifecycle::moves_data_unchanged`).
+
+## Known gap: the `podman` mount check is lexical (stage 4, piece 4.3-C, 2026-12-05)
+
+`spec::check` and `spec::place_of` (in `crates/openseat-exec`) decide
+which host directories a container may mount by reading the paths as
+text. They open nothing. Podman and crun follow symbolic links: on the
+host along a bind's source, and inside the image's root along a target.
+The check is therefore only as strong as the directories it admits.
+
+*   **On the host.** Every admitted source is a place of the mount table
+    in the kind's trees (C89), made by the set-up or by maintenance. What
+    lies below a place is content's, so no source may reach below one.
+    Since the second review of 4.3-C, the deeper trees under `data` are
+    limited to `data/bundles/<space>` and `data/runs/<run>`, for
+    maintenance only; a category directory itself (`data/bundles`,
+    `data/spaces`, ...) and anything deeper are refused. This holds only
+    if piece 4.3-M makes `bundles/<space>` and `runs/<run>` the runtime
+    user's, with only `work` and `output` writable by the space: if
+    `runs/<run>` were the space's, content could replace `work` with a
+    link before a later mount of it.
+*   **What this narrowing breaks.** The plan's maintenance operations that
+    create a first entry of a category (a space's first data directory,
+    its first bundle directory, the run directory of a new run, an
+    environment's directory) need the category's directory mounted. It is
+    refused, as it has been since the first review round. Piece 4.3-M must
+    create these entries from the Hub's side (as the runtime user, through
+    the set-up's helper) or the table must name the category directories
+    as places for maintenance, with the ownership rule above.
+*   **In the container.** A target equals its source, so it lies under
+    `/var/lib/openseat-podman` or `/run/openseat-ctr` in the image's root.
+    An image may hold a link at such a path, and crun follows it within
+    the root, so a bind may land elsewhere inside that container. Podman
+    orders mounts by the depth of the target as written, so such a bind is
+    made after the shim's mount and can hide `/usr/lib/openseat`: the
+    container would then run, at the shim's path, a file of content's.
+    Nothing outside that container is reached, and its sandbox
+    (namespaces, no capability, the seccomp filter, the limits) is
+    unchanged; what is lost is the shim's own work. Only an image the
+    operator configured can hold such a link (C81: nothing is pulled).
+    `inspect` reports targets as written, so the check after the create
+    (`podman::drift`) cannot see it. Not tried on a host.
+*   **What would close the second point.** Fresh memory-backed mounts at
+    `/var/lib/openseat-podman` and `/run/openseat-ctr` before the binds:
+    the binds' targets then lie in directories the image cannot hold
+    links in. This changes the body and the mount table, so it is left to
+    the plan.
+
+## Planned: the `podman` kind's transfer directory (stage 4, piece 4.3-E, 2026-12-05)
+
+**Not read by either reading; nothing uses it yet.** The set-up of the
+`podman` kind makes `/var/lib/openseat-podman/transfer`, the Hub's user's
+and the runtime user's group, mode 3730 (C115(6)): the runtime user may
+create entries there but may not remove or rename the Hub's, and cannot
+list it. The runtime user is content's side: anything it can reach, a
+container that escapes may reach. Piece 4.3-M, which puts files there,
+must open each operation's directory with `O_NOFOLLOW | O_DIRECTORY`,
+relative to a descriptor of `transfer` the Hub holds open, never by a
+path, and must give each operation a name content cannot guess, so that
+a link or directory the runtime user planted there in advance is refused
+instead of followed. A reader of 4.3-M should check exactly this.

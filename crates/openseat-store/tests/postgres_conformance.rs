@@ -1,5 +1,5 @@
-//! The Postgres store (stage 5, piece 5.1-B1): the conformance cases of
-//! its repositories, by name, and what is specific to Postgres: P1 to P5,
+//! The Postgres store (stage 5, pieces 5.1-B1 and 5.1-B2): every
+//! conformance case, by name, and what is specific to Postgres: P1 to P5,
 //! the start checks, the retry wrapper, the guards and the schema.
 //!
 //! The server is described by the file that `OPENSEAT_TEST_POSTGRES`
@@ -51,6 +51,11 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
+
+#[path = "postgres_calls/mod.rs"]
+mod calls;
+#[path = "postgres_races/mod.rs"]
+mod races;
 
 const NOW: i64 = 1_800_000_000_000;
 const DATABASE: &str = "openseat_test";
@@ -297,7 +302,7 @@ async fn fresh() -> Option<PgStore> {
 }
 
 // ---------------------------------------------------------------------
-// The conformance cases of B1's repositories, by name.
+// The conformance cases, by name: `conformance::run` whole.
 
 macro_rules! cases {
     ($($name:ident => $case:path),* $(,)?) => {
@@ -311,68 +316,87 @@ macro_rules! cases {
     };
 }
 
-/// The conformance cases of B1's repositories that reach a repository of
-/// B2, still "not in this build", and so are not in `cases!`: each name,
-/// and the first method of B2 it reaches. `left_out_cases_still_reach_a_stub` fails as soon
-/// as one of them passes, so that it is moved into `cases!` then.
-const LEFT_OUT: &[(&str, &str)] = &[
-    ("crud::groups_and_identities", "insert_space"),
-    ("crud::sessions", "insert_space"),
-    ("crud::environments", "insert_space"),
-    ("crud::deleting_a_user", "insert_space"),
-    // Its user, group, identity and subject parts pass first.
-    ("types::a_text_with_nul", "insert_space"),
-    ("types::long_texts_in_indexed_columns", "insert_space"),
-];
-
-/// Runs one case of `LEFT_OUT` on a fresh store.
-async fn left_out(name: &str, store: PgStore) {
-    let refused = conformance::Outcome::Refused;
-    match name {
-        "crud::groups_and_identities" => conformance::crud::groups_and_identities(&store).await,
-        "crud::sessions" => conformance::crud::sessions(&store).await,
-        "crud::environments" => conformance::crud::environments(&store).await,
-        "crud::deleting_a_user" => conformance::crud::deleting_a_user(&store).await,
-        "types::a_text_with_nul" => conformance::types::a_text_with_nul(&store, refused).await,
-        "types::long_texts_in_indexed_columns" => {
-            conformance::types::long_texts_in_indexed_columns(&store, refused).await
-        }
-        other => panic!("no case {other}"),
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn left_out_cases_still_reach_a_stub() {
-    for (name, _) in LEFT_OUT {
-        let Some(store) = fresh().await else { return };
-        let outcome = tokio::spawn(left_out(name, store)).await;
-        let Err(failure) = outcome else {
-            panic!("{name} passes on Postgres now: move it into `cases!`")
-        };
-        let payload = failure.into_panic();
-        let message = payload
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-            .unwrap_or_default();
-        assert!(
-            message.contains("not in this build"),
-            "{name} fails for another reason than a stub: {message}"
-        );
-    }
-}
-
+// Every case of `conformance::run`, each on a fresh schema; the two
+// cases that take an expectation follow, with Postgres's.
 cases! {
     crud_users => conformance::crud::users,
+    crud_spaces => conformance::crud::spaces,
+    crud_addresses => conformance::crud::addresses,
+    crud_content_sessions_of_addresses => conformance::crud::content_sessions_of_addresses,
     crud_leases => conformance::crud::leases,
     crud_events => conformance::crud::events,
+    crud_groups_and_identities => conformance::crud::groups_and_identities,
     crud_groups_of_a_source => conformance::crud::groups_of_a_source,
     crud_provider_records => conformance::crud::provider_records,
-    crud_device_code_starts => conformance::crud::device_code_starts,
     crud_device_codes => conformance::crud::device_codes,
+    crud_device_code_starts => conformance::crud::device_code_starts,
     crud_tokens => conformance::crud::tokens,
     crud_login_attempts => conformance::crud::login_attempts,
     crud_reserved_login_attempts => conformance::crud::reserved_login_attempts,
+    crud_sessions => conformance::crud::sessions,
+    crud_access_rules => conformance::crud::access_rules,
+    crud_secrets => conformance::crud::secrets,
+    crud_bundles_and_deployments => conformance::crud::bundles_and_deployments,
+    crud_changes => conformance::crud::changes,
+    crud_versions => conformance::crud::versions,
+    crud_typeless_spaces_and_external_names =>
+        conformance::crud::typeless_spaces_and_external_names,
+    crud_foreign_bundles => conformance::crud::foreign_bundles,
+    crud_secrets_changed_together => conformance::crud::secrets_changed_together,
+    runs_runs => conformance::runs::runs,
+    runs_a_runs_values_are_kept => conformance::runs::a_runs_values_are_kept,
+    runs_outputs_and_the_pointer => conformance::runs::outputs_and_the_pointer,
+    runs_an_old_run_never_replaces_newer_output =>
+        conformance::runs::an_old_run_never_replaces_newer_output,
+    runs_a_job_plan_is_stored_as_it_is => conformance::runs::a_job_plan_is_stored_as_it_is,
+    runs_pruning_runs => conformance::runs::pruning_runs,
+    runs_a_cancelled_runs_output_is_not_published =>
+        conformance::runs::a_cancelled_runs_output_is_not_published,
+    runs_stray_units => conformance::runs::stray_units,
+    runs_a_variant_publishes_only_with_its_present_values =>
+        conformance::runs::a_variant_publishes_only_with_its_present_values,
+    runs_an_activation_refreshes_and_keeps_a_removed_variant =>
+        conformance::runs::an_activation_refreshes_and_keeps_a_removed_variant,
+    schedules_the_row_follows_the_settings => conformance::schedules::the_row_follows_the_settings,
+    schedules_a_firing_moves_the_mark_once => conformance::schedules::a_firing_moves_the_mark_once,
+    schedules_a_look_reads_only_the_schedules_that_are_due =>
+        conformance::schedules::a_look_reads_only_the_schedules_that_are_due,
+    schedules_each_variant_has_a_schedule_of_its_own =>
+        conformance::schedules::each_variant_has_a_schedule_of_its_own,
+    mail_settings_and_the_outbox_written_with_a_run_s_end =>
+        conformance::mail::settings_and_the_outbox_written_with_a_run_s_end,
+    mail_a_follow_mail_has_no_run => conformance::mail::a_follow_mail_has_no_run,
+    mail_a_space_with_a_full_outbox_gets_no_more_rows =>
+        conformance::mail::a_space_with_a_full_outbox_gets_no_more_rows,
+    mail_hourly_counts_and_the_switch_of_a_user =>
+        conformance::mail::hourly_counts_and_the_switch_of_a_user,
+    mail_a_variant_has_mail_settings_of_its_own =>
+        conformance::mail::a_variant_has_mail_settings_of_its_own,
+    crud_environments => conformance::crud::environments,
+    integrations_integrations_and_connections =>
+        conformance::integrations::integrations_and_connections,
+    integrations_sources_and_removal => conformance::integrations::sources_and_removal,
+    integrations_following_a_source => conformance::integrations::following_a_source,
+    integrations_attachments_and_grants => conformance::integrations::attachments_and_grants,
+    integrations_what_removes_grants_and_attachments =>
+        conformance::integrations::what_removes_grants_and_attachments,
+    integrations_self_access_and_approval => conformance::integrations::self_access_and_approval,
+    crud_deleting_a_space_with_all_it_owns => conformance::crud::deleting_a_space_with_all_it_owns,
+    crud_deleting_a_user => conformance::crud::deleting_a_user,
+    backends_backends_and_their_states => conformance::backends::backends_and_their_states,
+    backends_the_backend_of_a_space_version_run_and_environment =>
+        conformance::backends::the_backend_of_a_space_version_run_and_environment,
+    backends_assigning_what_has_no_backend => conformance::backends::assigning_what_has_no_backend,
+    backends_one_running_rebuild => conformance::backends::one_running_rebuild,
+    backends_deleting_what_a_rebuild_names => conformance::backends::deleting_what_a_rebuild_names,
+    backends_a_move_activates_and_changes_the_backend_at_once =>
+        conformance::backends::a_move_activates_and_changes_the_backend_at_once,
+    backends_a_rebuild_locks_a_space_as_a_request_does =>
+        conformance::backends::a_rebuild_locks_a_space_as_a_request_does,
+    backends_ending_a_rebuild_with_its_waiting_spaces =>
+        conformance::backends::ending_a_rebuild_with_its_waiting_spaces,
+    backends_the_next_rebuild_by_creation_time_and_id =>
+        conformance::backends::the_next_rebuild_by_creation_time_and_id,
     crud_user_numbers_token_forms_and_sign_in_times =>
         conformance::crud::user_numbers_token_forms_and_sign_in_times,
     host_accounts_several_counts_in_one_step =>
@@ -385,35 +409,101 @@ cases! {
         conformance::concurrency::a_retry_after_a_conflict_succeeds,
     concurrency_a_write_repeated_after_an_unknown_outcome =>
         conformance::concurrency::a_write_repeated_after_an_unknown_outcome,
+    concurrency_two_deployments_to_one_space =>
+        conformance::concurrency::two_deployments_to_one_space,
+    concurrency_one_code_used_twice => conformance::concurrency::one_code_used_twice,
+    concurrency_one_alias_claimed_for_many_spaces =>
+        conformance::concurrency::one_alias_claimed_for_many_spaces,
+    concurrency_aliases_added_at_one_moment_stay_within_the_limit =>
+        conformance::concurrency::aliases_added_at_one_moment_stay_within_the_limit,
+    concurrency_a_name_claimed_as_a_space_and_as_an_alias =>
+        conformance::concurrency::a_name_claimed_as_a_space_and_as_an_alias,
     concurrency_one_device_code_decided_and_polled_by_many =>
         conformance::concurrency::one_device_code_decided_and_polled_by_many,
     concurrency_device_codes_started_at_one_moment_stay_within_the_limit =>
         conformance::concurrency::device_codes_started_at_one_moment_stay_within_the_limit,
+    concurrency_version_numbers_are_distinct_and_consecutive =>
+        conformance::concurrency::version_numbers_are_distinct_and_consecutive,
     concurrency_users_created_at_once_get_distinct_numbers =>
         conformance::concurrency::users_created_at_once_get_distinct_numbers,
     concurrency_no_failed_sign_in_is_lost => conformance::concurrency::no_failed_sign_in_is_lost,
     concurrency_attempts_at_one_moment_pass_only_while_free =>
         conformance::concurrency::attempts_at_one_moment_pass_only_while_free,
-    concurrency_sign_in_failures_for_one_name_and_for_the_hub =>
-        conformance::concurrency::sign_in_failures_for_one_name_and_for_the_hub,
+    concurrency_every_secret_change_raises_the_revision =>
+        conformance::concurrency::every_secret_change_raises_the_revision,
+    concurrency_two_schedulers_one_firing => conformance::concurrency::two_schedulers_one_firing,
+    concurrency_one_external_name_claimed_by_many =>
+        conformance::concurrency::one_external_name_claimed_by_many,
+    concurrency_one_held_bundle_under_many_uploads =>
+        conformance::concurrency::one_held_bundle_under_many_uploads,
     saml_waiting_requests_and_their_caps => conformance::saml::waiting_requests_and_their_caps,
-    saml_refusals_of_a_request_are_counted =>
-        conformance::saml::refusals_of_a_request_are_counted,
+    saml_refusals_of_a_request_are_counted => conformance::saml::refusals_of_a_request_are_counted,
     saml_a_finished_sign_in_is_one_transaction =>
         conformance::saml::a_finished_sign_in_is_one_transaction,
     saml_one_request_and_one_assertion_finished_by_many =>
         conformance::saml::one_request_and_one_assertion_finished_by_many,
     saml_starts_at_one_moment_stay_within_the_caps =>
         conformance::saml::starts_at_one_moment_stay_within_the_caps,
+    types_values_come_back_as_written => conformance::types::values_come_back_as_written,
+    types_every_flag_both_ways => conformance::types::every_flag_both_ways,
+    types_names_are_ordered_by_bytes => conformance::types::names_are_ordered_by_bytes,
+    mail_the_hubs_hourly_count_under_many_writers =>
+        conformance::mail::the_hubs_hourly_count_under_many_writers,
+    concurrency_sign_in_failures_for_one_name_and_for_the_hub =>
+        conformance::concurrency::sign_in_failures_for_one_name_and_for_the_hub,
+    concurrency_a_space_s_foreign_bundles_raced_at_their_limit =>
+        conformance::concurrency::a_space_s_foreign_bundles_raced_at_their_limit,
+    concurrency_version_numbers_round_after_round =>
+        conformance::concurrency::version_numbers_round_after_round,
+    races_one_deployment_at_a_time_round_after_round =>
+        conformance::races::one_deployment_at_a_time_round_after_round,
     races_a_device_grant_is_given_once_round_after_round =>
         conformance::races::a_device_grant_is_given_once_round_after_round,
     races_device_codes_from_many_networks_stay_within_every_limit =>
         conformance::races::device_codes_from_many_networks_stay_within_every_limit,
     races_saml_sign_ins_from_many_networks_stay_within_every_cap =>
         conformance::races::saml_sign_ins_from_many_networks_stay_within_every_cap,
+    races_an_activation_and_a_change_of_settings_at_once =>
+        conformance::races::an_activation_and_a_change_of_settings_at_once,
+    races_a_space_never_serves_an_output_that_is_gone =>
+        conformance::races::a_space_never_serves_an_output_that_is_gone,
+    races_an_active_version_is_never_deleted =>
+        conformance::races::an_active_version_is_never_deleted,
+    crud_a_deleted_version_is_never_made_active =>
+        conformance::crud::a_deleted_version_is_never_made_active,
+    runs_a_stale_activation_writes_nothing => conformance::runs::a_stale_activation_writes_nothing,
+    races_a_purge_and_a_variant_coming_back_at_once =>
+        conformance::races::a_purge_and_a_variant_coming_back_at_once,
+    races_following_and_an_owner_attachment_at_once =>
+        conformance::races::following_and_an_owner_attachment_at_once,
+    races_a_grant_and_a_detach_or_a_disconnect_at_once =>
+        conformance::races::a_grant_and_a_detach_or_a_disconnect_at_once,
     races_a_delete_and_an_insert_that_refers_to_it =>
         conformance::races::a_delete_and_an_insert_that_refers_to_it,
     races_replacements_of_members_at_once => conformance::races::replacements_of_members_at_once,
+    races_a_removal_and_a_content_session_at_once =>
+        conformance::races::a_removal_and_a_content_session_at_once,
+    races_a_pruning_and_a_retry_at_once => conformance::races::a_pruning_and_a_retry_at_once,
+    races_a_delete_and_a_deployment_at_once =>
+        conformance::races::a_delete_and_a_deployment_at_once,
+    races_mail_settings_written_at_once => conformance::races::mail_settings_written_at_once,
+    races_an_activation_and_a_publication_at_once =>
+        conformance::races::an_activation_and_a_publication_at_once,
+    races_one_rebuild_of_many_started_at_once =>
+        conformance::races::one_rebuild_of_many_started_at_once,
+    races_backends_recorded_at_once => conformance::races::backends_recorded_at_once,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn types_a_text_with_nul() {
+    let Some(store) = fresh().await else { return };
+    conformance::types::a_text_with_nul(&store, conformance::Outcome::Refused).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn types_long_texts_in_indexed_columns() {
+    let Some(store) = fresh().await else { return };
+    conformance::types::long_texts_in_indexed_columns(&store, conformance::Outcome::Refused).await;
 }
 
 // ---------------------------------------------------------------------
@@ -486,8 +576,6 @@ async fn the_trigger_retires_a_connect_token_s_hash_in_the_store_s_schema() {
     store.delete_tokens_of_user(owner.id).await.unwrap();
     assert!(store.connect_key_known("connect-hash").await.unwrap());
     assert!(!store.connect_key_known("hub-hash").await.unwrap());
-    // Run by a role whose search path names another schema first, the
-    // function still writes into its own.
     let mut conn = case.admin().await;
     let hash: Option<String> =
         sqlx::query_scalar("SELECT hash FROM retired_connect_keys WHERE hash = $1")
@@ -496,7 +584,46 @@ async fn the_trigger_retires_a_connect_token_s_hash_in_the_store_s_schema() {
             .await
             .unwrap();
     assert_eq!(hash.as_deref(), Some("connect-hash"));
+    // Run by a role whose search path names another schema first, one
+    // with a table of the same name, the function still writes into its
+    // own (review B1-4).
+    let other = format!("o_{}", random_hex());
+    sqlx::raw_sql(MAKE_OTHER).execute(&mut conn).await.unwrap();
+    sqlx::query("SELECT pg_temp.make_other($1)")
+        .bind(&other)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let late = Token {
+        form: TokenForm::Connect,
+        ..token(&owner, "late-hash")
+    };
+    store.insert_token(&late).await.unwrap();
+    sqlx::query("SELECT set_config('search_path', $1, false)")
+        .bind(format!("{other}, {}", case.schema))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM tokens WHERE hash = $1")
+        .bind("late-hash")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let in_other: i64 = sqlx::query_scalar("SELECT count(*) FROM retired_connect_keys")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(in_other, 0, "the trigger wrote into the other schema");
+    assert!(store.connect_key_known("late-hash").await.unwrap());
 }
+
+/// Makes a schema with a table named as the store's retired keys.
+const MAKE_OTHER: &str = "CREATE FUNCTION pg_temp.make_other(schema text) RETURNS void
+    LANGUAGE plpgsql AS $$
+    BEGIN
+        EXECUTE format('CREATE SCHEMA %I', schema);
+        EXECUTE format('CREATE TABLE %I.retired_connect_keys (hash text PRIMARY KEY)', schema);
+    END $$";
 
 #[tokio::test]
 async fn every_unique_key_is_named_in_the_mapping() {
@@ -544,6 +671,50 @@ async fn two_stores_opened_at_once_migrate_once() {
         .await
         .unwrap();
     assert_eq!(applied, [PgStore::SCHEMA_VERSION]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_waits_for_a_migration_longer_than_the_lock_timeout() {
+    // Review B1-7: the migration lock is held longer than the role's
+    // `lock_timeout` (5 s); a store that opens waits for it.
+    let Some(case) = case().await else { return };
+    let settings = case.settings();
+    assert!(settings.lock_timeout < Duration::from_secs(6));
+    let mut holder = case.admin().await;
+    let key = openseat_store::postgres::tx::advisory_key(&case.schema, "migrations", "");
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(key)
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    // Not spawned: the future of `open` is not `Send` for every lifetime
+    // (a limit of the compiler with sqlx's executors).
+    let opened = std::sync::atomic::AtomicBool::new(false);
+    let (store, ()) = tokio::join!(
+        async {
+            let store = PgStore::open(&settings, NOW).await;
+            opened.store(true, std::sync::atomic::Ordering::SeqCst);
+            store
+        },
+        async {
+            tokio::time::sleep(settings_lock_timeout() + Duration::from_secs(2)).await;
+            assert!(
+                !opened.load(std::sync::atomic::Ordering::SeqCst),
+                "the store did not wait for the lock"
+            );
+            sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(key)
+                .execute(&mut holder)
+                .await
+                .unwrap();
+        }
+    );
+    store.unwrap().close().await;
+}
+
+/// The role's lock timeout the tests' stores send.
+fn settings_lock_timeout() -> Duration {
+    PgSettings::new("localhost").lock_timeout
 }
 
 // ---------------------------------------------------------------------
@@ -634,9 +805,19 @@ fn a_pg_variable_in_the_environment_is_refused() {
 #[tokio::test]
 async fn a_certificate_for_another_name_is_refused() {
     let Some(case) = case().await else { return };
-    let Some(other) = case.server.other_name.clone() else {
-        eprintln!("skipped: the server's file names no `other_name`");
-        return;
+    let required = std::env::var("OPENSEAT_REQUIRE_POSTGRES").as_deref() == Ok("1");
+    let other = match (&case.server.other_name, case.server.tls) {
+        (Some(other), TlsMode::VerifyFull | TlsMode::VerifyCa) => other.clone(),
+        _ => {
+            // Review B1-5: a run that must test Postgres must test this.
+            assert!(
+                !required,
+                "OPENSEAT_REQUIRE_POSTGRES=1, and the server's file names no \
+                 `other_name` or has `tls = disable`"
+            );
+            eprintln!("skipped: the server's file names no `other_name`, or no TLS");
+            return;
+        }
     };
     // The certificate's own name connects in both modes.
     for tls in [TlsMode::VerifyFull, TlsMode::VerifyCa] {
@@ -827,7 +1008,7 @@ async fn every_write_method_sends_its_guard_first() {
     );
 }
 
-/// Every write method of B1's repositories.
+/// Every write method of the store.
 const WRITE_METHODS: &[&str] = &[
     "insert_user",
     "update_user",
@@ -881,6 +1062,95 @@ const WRITE_METHODS: &[&str] = &[
     "set_environment_state",
     "touch_environment",
     "delete_environment",
+    "insert_space",
+    "update_space",
+    "delete_space",
+    "delete_space_cascade",
+    "put_access_rule",
+    "delete_access_rule",
+    "replace_access_rules",
+    "change_secret",
+    "change_secrets",
+    "insert_address",
+    "delete_address",
+    "set_primary_address",
+    "insert_bundle",
+    "delete_bundle",
+    "lock_space",
+    "update_deployment",
+    "insert_change",
+    "update_change",
+    "insert_version",
+    "delete_version",
+    "put_foreign_bundle",
+    "delete_foreign_bundle",
+    "put_attachment",
+    "delete_attachment",
+    "owner_changed",
+    "put_grant",
+    "delete_grant",
+    "touch_grant",
+    "set_self_access",
+    "update_title_settings_and_self_access",
+    "set_approved",
+    "insert_integration",
+    "update_integration",
+    "delete_integration",
+    "put_connection",
+    "replace_connection_tokens",
+    "set_connection_state",
+    "delete_connection",
+    "put_source",
+    "try_followed_commit",
+    "undo_followed_try",
+    "note_tried_commit",
+    "give_up_tried_commit",
+    "stop_following",
+    "record_sign_in",
+    "delete_source",
+    "set_deployment_source",
+    "reseal_secret",
+    "reseal_integration_secret",
+    "reseal_connection",
+    "put_mail_settings",
+    "end_run",
+    "enqueue_follow_mail",
+    "mark_mail_done",
+    "delete_mail",
+    "postpone_mail",
+    "add_mail_count",
+    "delete_mail_counts_before",
+    "set_mail_off",
+    "insert_run",
+    "update_run",
+    "prune_runs",
+    "set_deployment_run",
+    "insert_output",
+    "publish_output",
+    "activate_job_version",
+    "activate_job_version_with",
+    "delete_output",
+    "put_stray_unit",
+    "delete_stray_unit",
+    "forget_schedule_nexts",
+    "set_schedule_next",
+    "set_schedule_paused",
+    "fire_schedule",
+    "reset_schedule_mark",
+    "purge_gone_variants",
+    "sync_backends",
+    "set_backend_state",
+    "assign_unassigned",
+    "record_backends_at_start",
+    "assign_before_first_start",
+    "record_space_backend",
+    "set_space_backend",
+    "update_space_moved",
+    "record_protections",
+    "insert_rebuild",
+    "update_rebuild_space",
+    "finish_rebuild",
+    "end_rebuild",
 ];
 
 const POLICY: AttemptPolicy = AttemptPolicy {
@@ -989,8 +1259,20 @@ async fn call(store: &PgStore, method: &str) {
             ignore(store.delete_expired_content_sessions(NOW).await.unwrap())
         }
         "insert_auth_code" => {
-            // An auth code names a space; none exists in this half.
-            let _ = store.insert_auth_code(&auth_code(&s)).await;
+            store.record(false);
+            let sp =
+                openseat_store::conformance::space(&format!("a{}", &random_hex()[..12]), &owner);
+            openseat_store::repo::SpaceRepo::insert_space(store, &sp)
+                .await
+                .unwrap();
+            store.record(true);
+            store
+                .insert_auth_code(&AuthCode {
+                    space_id: sp.id,
+                    ..auth_code(&s)
+                })
+                .await
+                .unwrap();
         }
         "use_auth_code" => ignore(store.use_auth_code(&random_hex(), NOW).await.unwrap()),
         "delete_expired_auth_codes" => ignore(store.delete_expired_auth_codes(NOW).await.unwrap()),
@@ -1084,7 +1366,11 @@ async fn call(store: &PgStore, method: &str) {
             .delete_environment(openseat_types::id::EnvironmentId::new(), 1)
             .await
             .unwrap(),
-        other => panic!("the test does not call `{other}`: add it"),
+        other => {
+            if !calls::call(store, &owner, other).await {
+                panic!("the test does not call `{other}`: add it")
+            }
+        }
     }
 }
 
@@ -1093,9 +1379,24 @@ async fn call(store: &PgStore, method: &str) {
 // held at a point; with its guard the second waits, without it the
 // anomaly the guard prevents appears.
 
+tokio::task_local! {
+    /// The role of the store a race runs on: its waits are watched.
+    static RACE_ROLE: String;
+}
+
+/// Whether a connection of `role` waits for a lock.
+const WAITS_FOR_A_LOCK: &str = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+    WHERE usename = $1 AND wait_event_type = 'Lock')";
+
+/// How long a race may take before the test fails: long, since nothing is
+/// decided by it.
+const RACE_LIMIT: Duration = Duration::from_secs(120);
+
 /// Runs `first` until it is held at `point`, then `second` beside it.
-/// Returns both answers, and whether `second` was still waiting 300 ms
-/// after it started.
+/// Returns both answers, and whether `second` waited for a lock while
+/// `first` was held: the server says so (`pg_stat_activity`), not a
+/// clock. A `second` that neither finishes nor waits for a lock within
+/// `RACE_LIMIT` fails the test.
 async fn race<A, B>(
     store: &PgStore,
     method: &'static str,
@@ -1107,17 +1408,38 @@ where
     A: Send + 'static,
     B: Send + 'static,
 {
+    let role = RACE_ROLE
+        .try_with(Clone::clone)
+        .expect("a race runs inside `both_ways`");
+    let mut watcher = admin(server().expect("a server"), DATABASE).await;
     let mut pause = store.pause(method, point);
     let first = tokio::spawn(first);
     pause.reached().await;
-    let mut second = tokio::spawn(second);
-    let early = tokio::time::timeout(Duration::from_millis(300), &mut second).await;
+    let second = tokio::spawn(second);
+    let started = std::time::Instant::now();
+    let waited = loop {
+        if second.is_finished() {
+            break false;
+        }
+        let waits: bool = sqlx::query_scalar(WAITS_FOR_A_LOCK)
+            .bind(&role)
+            .fetch_one(&mut watcher)
+            .await
+            .unwrap();
+        if waits {
+            break true;
+        }
+        assert!(
+            started.elapsed() < RACE_LIMIT,
+            "`{method}`: the second neither finished nor waited for a lock"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
     pause.release();
     let first = first.await.unwrap();
-    match early {
-        Ok(second) => (first, second.unwrap(), false),
-        Err(_) => (first, second.await.unwrap(), true),
-    }
+    let second = second.await.unwrap();
+    let _ = watcher.close().await;
+    (first, second, waited)
 }
 
 /// Both ways: with the guard, and with it taken out.
@@ -1127,8 +1449,11 @@ where
     Fut: Future<Output = ()>,
 {
     for guarded in [true, false] {
-        let Some(store) = fresh().await else { return };
-        test(store, guarded).await;
+        let Some(case) = case().await else { return };
+        let store = case.open().await;
+        RACE_ROLE
+            .scope(case.role.clone(), test(store, guarded))
+            .await;
     }
 }
 
@@ -1318,6 +1643,129 @@ async fn deleted_sessions_are_locked_before_their_content_sessions_go() {
         }
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_comes_after_the_guard_is_not_deleted() {
+    // Review B1-1, probe 1: the guard locks the sessions there are; one
+    // inserted after it is listed, but not locked, so a content session
+    // can come for it before the delete. Only the locked sessions go.
+    both_ways(|store, guarded| async move {
+        let u = user("u");
+        store.insert_user(&u).await.unwrap();
+        store.insert_session(&session(&u, "s1")).await.unwrap();
+        if !guarded {
+            store.without_guard("delete_sessions_of_user");
+        }
+        let mut after_guard = store.pause("delete_sessions_of_user", Point::AfterGuard);
+        // After the list, the delete of codes and of content sessions.
+        let mut after_list = store.pause("delete_sessions_of_user", Point::AfterStatement(3));
+        let a = store.clone();
+        let deleting = tokio::spawn(async move { a.delete_sessions_of_user(u.id, None).await });
+        after_guard.reached().await;
+        let late = session(&u, "s2");
+        store.insert_session(&late).await.unwrap();
+        after_guard.release();
+        after_list.reached().await;
+        let opened = content_session(&late);
+        store.insert_content_session(&opened).await.unwrap();
+        after_list.release();
+        let deleted = deleting.await.unwrap();
+        if guarded {
+            assert_eq!(deleted, Ok(1));
+            assert!(store.session(late.id).await.unwrap().is_some());
+        } else {
+            assert_eq!(deleted, Err(StoreError::InUse));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_user_s_sessions_are_locked_before_their_content_sessions_go() {
+    // Review B1-1, probe 2: a content session refers to a session, not to
+    // the user, so the user's lock alone does not hold it back.
+    both_ways(|store, guarded| async move {
+        let u = user("u");
+        store.insert_user(&u).await.unwrap();
+        let s = session(&u, "s");
+        store.insert_session(&s).await.unwrap();
+        if !guarded {
+            store.without_guard("delete_user");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        // Held once the content sessions are deleted: statement 3, after
+        // the read of the revision and the delete of codes.
+        let (deleted, inserted, waited) = race(
+            &store,
+            "delete_user",
+            Point::AfterStatement(3),
+            async move { a.delete_user(u.id, 1).await },
+            async move { b.insert_content_session(&content_session(&s)).await },
+        )
+        .await;
+        assert_eq!(waited, guarded);
+        if guarded {
+            deleted.unwrap();
+            assert_eq!(inserted, Err(StoreError::InUse));
+        } else {
+            inserted.unwrap();
+            assert_eq!(deleted, Err(StoreError::InUse));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_counter_deleted_before_its_lock_is_placed_again() {
+    // Review B1-2: the counter goes between its placing and its lock; the
+    // transaction runs again, and the failure is counted.
+    let Some(store) = fresh().await else { return };
+    store
+        .reserve_login_attempt("ada", addr(), NOW, POLICY)
+        .await
+        .unwrap();
+    let mut placed = store.pause("reserve_login_attempt", Point::AfterStatement(1));
+    let a = store.clone();
+    let reserving =
+        tokio::spawn(async move { a.reserve_login_attempt("ada", addr(), NOW, POLICY).await });
+    placed.reached().await;
+    store.delete_login_attempt("ada", addr()).await.unwrap();
+    placed.release();
+    assert!(matches!(
+        reserving.await.unwrap().unwrap(),
+        LoginReservation::Allowed(_)
+    ));
+    let failures = store
+        .login_attempt("ada", addr())
+        .await
+        .unwrap()
+        .unwrap()
+        .failures;
+    assert_eq!(failures, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn counters_deleted_before_their_locks_are_placed_again() {
+    // Review B1-2, for several names at once.
+    let Some(store) = fresh().await else { return };
+    let keys = vec![
+        ("ada".to_owned(), addr(), POLICY),
+        ("hub".to_owned(), addr(), POLICY),
+    ];
+    store.reserve_login_attempts(&keys, NOW).await.unwrap();
+    let mut placed = store.pause("reserve_login_attempts", Point::AfterStatement(2));
+    let (a, k) = (store.clone(), keys.clone());
+    let reserving = tokio::spawn(async move { a.reserve_login_attempts(&k, NOW).await });
+    placed.reached().await;
+    store.delete_login_attempt("hub", addr()).await.unwrap();
+    placed.release();
+    assert!(matches!(
+        reserving.await.unwrap().unwrap(),
+        LoginReservations::Allowed(_)
+    ));
+    let hub = store.login_attempt("hub", addr()).await.unwrap().unwrap();
+    assert_eq!(hub.failures, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1541,21 +1989,43 @@ async fn the_hub_lease_has_one_holder_by_the_server_s_clock() {
 // P4: no SQL from outside. Every query of `src/postgres` is a text
 // written in the source.
 
+/// Every `.rs` file under `dir`, at any depth.
+fn rust_files(dir: &std::path::Path, into: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_files(&path, into);
+        } else if path.extension().is_some_and(|x| x == "rs") {
+            into.push(path);
+        }
+    }
+}
+
+/// What of the crate the scanner leaves out (P4): `ident.rs`, whose
+/// function quotes the identifiers of `db copy`, and the SQLite code,
+/// which builds texts at run time today (lists of `?`, statements chosen
+/// from arrays).
+const NOT_SCANNED: &[&str] = &["src/ident.rs", "src/sqlite/", "tests/sqlite_"];
+
 #[test]
 fn no_query_is_built_at_run_time() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dir = root.join("src/postgres");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-        .collect();
-    files.push(root.join("src/events.rs"));
-    files.push(root.join("tests/postgres_conformance.rs"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    rust_files(&root.join("tests"), &mut files);
+    files.retain(|f| {
+        let relative = f
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        !NOT_SCANNED.iter().any(|left| relative.starts_with(left))
+    });
     files.sort();
+    assert!(files.len() > 40, "{} files", files.len());
     // `sql` takes only a `&'static str`: a text made at run time cannot
     // reach it without being leaked.
-    let module = std::fs::read_to_string(dir.join("mod.rs")).unwrap();
+    let module = std::fs::read_to_string(root.join("src/postgres/mod.rs")).unwrap();
     // So does `script`, the one way to a migration's text. Their bodies
     // are the only calls with a text that is not written there.
     const WRAPPERS: [(&str, &str); 2] = [
@@ -1571,9 +2041,35 @@ fn no_query_is_built_at_run_time() {
     for (signature, _) in WRAPPERS {
         assert!(module.contains(signature), "{signature}");
     }
+    // The functions that take a query's text; a bare name is refused
+    // where it is imported, so that each is called by its path.
+    const CALLS: [&str; 8] = [
+        "query(",
+        "query_as(",
+        "query_scalar(",
+        "query_with(",
+        "query_as_with(",
+        "query_scalar_with(",
+        "raw_sql(",
+        "PgConnection::execute(",
+    ];
+    // Methods of an executor that also take a text: a text made at run
+    // time would show as one of these forms of their argument.
+    const METHODS: [&str; 7] = [
+        ".execute(",
+        ".fetch(",
+        ".fetch_all(",
+        ".fetch_one(",
+        ".fetch_optional(",
+        ".prepare(",
+        ".execute_many(",
+    ];
+    const MADE: [&str; 5] = ["&*", "format!", "&format!", "&s)", "s.as_str()"];
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
-        // This scanner names what it looks for; it is not scanned.
+        // This scanner names what it looks for; it is not scanned, nor is
+        // what follows it: the test that prepares every text of the
+        // source, which reads them from the files.
         let text = match text.find("#[test]\nfn no_query_is_built_at_run_time") {
             Some(at) => &text[..at],
             None => &text[..],
@@ -1589,22 +2085,32 @@ fn no_query_is_built_at_run_time() {
                 continue;
             }
             let code = line.split("//").next().unwrap_or("");
+            let at = format!("{name}:{}", n + 1);
             assert!(
                 !code.contains(".leak(") && !code.contains("Box::leak"),
-                "{name}:{}: a leaked text",
-                n + 1
+                "{at}: a leaked text"
             );
-            assert!(!code.contains("concat!("), "{name}:{}: concat!", n + 1);
-            for call in [
-                "sqlx::query(",
-                "sqlx::query_as(",
-                "sqlx::query_scalar(",
-                "sqlx::raw_sql(",
-                "PgConnection::execute(",
-            ] {
+            assert!(!code.contains("concat!("), "{at}: concat!");
+            if code.trim_start().starts_with("use sqlx") {
+                for bare in ["query", "query_as", "query_scalar", "raw_sql"] {
+                    let imported = code
+                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .any(|word| word == bare || word.starts_with("query_"));
+                    assert!(!imported, "{at}: `{bare}` imported by its bare name");
+                }
+            }
+            for call in CALLS {
                 let mut rest = code;
-                while let Some(at) = rest.find(call) {
-                    let argument = rest[at + call.len()..].trim_start();
+                while let Some(found) = rest.find(call) {
+                    let before = rest[..found].chars().last();
+                    let after = &rest[found + call.len()..];
+                    rest = after;
+                    // `sqlx::query(` and the bare `query(`; not `.query(`
+                    // or a longer name that ends so.
+                    if before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.') {
+                        continue;
+                    }
+                    let argument = after.trim_start();
                     let literal = argument.is_empty()
                         || argument.starts_with('"')
                         || argument.starts_with("r\"")
@@ -1613,16 +2119,102 @@ fn no_query_is_built_at_run_time() {
                             .chars()
                             .take_while(|c| *c != ')' && *c != ',')
                             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-                    assert!(
-                        literal,
-                        "{name}:{}: a query that is not a text of the source",
-                        n + 1
-                    );
-                    rest = &rest[at + call.len()..];
+                    assert!(literal, "{at}: a query that is not a text of the source");
                 }
+            }
+            for method in METHODS {
+                let mut rest = code;
+                while let Some(found) = rest.find(method) {
+                    let argument = rest[found + method.len()..].trim_start();
+                    rest = &rest[found + method.len()..];
+                    assert!(
+                        !MADE.iter().any(|form| argument.starts_with(form)),
+                        "{at}: a text made at run time given to `{method}`"
+                    );
+                }
+            }
+            for path in ["Executor::", "sqlx::Executor::"] {
+                assert!(
+                    !code.contains(path) || code.contains("sqlx::Executor::prepare(&mut"),
+                    "{at}: an executor's method called by its path"
+                );
             }
         }
     }
+}
+
+/// The texts of `src/postgres/` that are statements: every string literal
+/// that starts with a statement's first word, as the compiler reads it.
+fn statements_of_the_source() -> Vec<(String, String)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/postgres");
+    let mut files = Vec::new();
+    rust_files(&dir, &mut files);
+    files.sort();
+    let mut found = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        let mut chars = text.chars().peekable();
+        let mut in_comment = false;
+        let mut previous = ' ';
+        while let Some(c) = chars.next() {
+            if in_comment {
+                in_comment = c != '\n';
+                previous = c;
+                continue;
+            }
+            if c == '/' && chars.peek() == Some(&'/') {
+                in_comment = true;
+                continue;
+            }
+            // A character literal such as '"' is not a string.
+            if c != '"' || previous == '\'' {
+                previous = c;
+                continue;
+            }
+            let mut literal = String::new();
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    '\\' => match chars.next() {
+                        Some('n') => literal.push('\n'),
+                        Some('\n') => {
+                            while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                                chars.next();
+                            }
+                        }
+                        Some(other) => literal.push(other),
+                        None => {}
+                    },
+                    other => literal.push(other),
+                }
+            }
+            previous = '"';
+            let first = literal.split_whitespace().next().unwrap_or("");
+            if ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH"].contains(&first) {
+                found.push((name.clone(), literal));
+            }
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn every_statement_of_the_source_is_prepared_by_the_server() {
+    // L-2: each text is parsed and planned against a migrated schema, with
+    // no type given for its parameters, as the server sees it first.
+    let Some(case) = case().await else { return };
+    let _store = case.open().await;
+    let mut conn = case.admin().await;
+    let statements = statements_of_the_source();
+    assert!(statements.len() > 300, "{} statements", statements.len());
+    let mut refused = Vec::new();
+    for (file, text) in &statements {
+        if let Err(e) = sqlx::Executor::prepare(&mut conn, text.as_str()).await {
+            refused.push(format!("{file}: {e}: {text}"));
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n\n"));
 }
 
 // ---------------------------------------------------------------------
@@ -1713,6 +2305,7 @@ fn content_session(of: &Session) -> ContentSession {
     }
 }
 
+/// An auth code of `of`'s, for a space the caller puts in.
 fn auth_code(of: &Session) -> AuthCode {
     AuthCode {
         id: AuthCodeId::new(),

@@ -974,6 +974,7 @@ fn stopped_at(stop: Stop) -> bool {
             user,
             registry,
             dispatch,
+            allow_public,
         } = host;
         drop(store);
         let mut opened = None;
@@ -997,6 +998,7 @@ fn stopped_at(stop: Stop) -> bool {
             user,
             registry,
             dispatch,
+            allow_public,
         };
         // What waited is let go: the next Hub's calls go through.
         for op in ["space_data_empty", "hand_over_space", "take_space"] {

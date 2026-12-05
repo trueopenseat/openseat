@@ -7,6 +7,7 @@
 //! the set-up script that `openseat-hub containers setup --print` prints,
 //! which root runs once (C70, C89).
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 /// The runtime's API socket, served by the runtime user's `podman.socket`.
@@ -35,6 +36,63 @@ pub const SETUP_VERSION: u32 = 1;
 /// configuration file. 4.3-F compares it with what `info` reports, where
 /// `info` reports it.
 pub const CONTAINERS_CONF: &str = "/etc/openseat/podman-containers.conf";
+/// The empty mounts file the API service is started with
+/// (`--default-mounts-file`), so that no `mounts.conf` of the host or of
+/// the runtime user adds a mount to a container (C115(4)). Root's, 0644,
+/// written by the set-up. `containers.conf` cannot name it: containers
+/// 0.57 does not read `default_mounts_file` from the file.
+pub const MOUNTS_FILE: &str = "/etc/openseat/podman-mounts.conf";
+/// The annotation [`CONTAINERS_CONF`] gives every container (C115(4)).
+/// 4.3-F reads it back from a probe container's `inspect`: present with
+/// [`CONF_CANARY_VALUE`], the API read that file.
+pub const CONF_CANARY_KEY: &str = "io.openseat.containers-conf";
+/// The canary's value: [`SETUP_VERSION`], as text.
+pub const CONF_CANARY_VALUE: &str = "1";
+
+/// The address the DNS of a container with an allowed network comes
+/// from, through pasta (C92). Allowed by the address rules.
+pub const DNS_ADDRESS: &str = "169.254.1.1/32";
+/// What the address rules deny besides the host's own addresses (C92,
+/// C115(5)): both link-local ranges, AWS's IPv6 metadata address and
+/// Alibaba Cloud's metadata address, which lie outside them.
+pub const DENIED_RANGES: [&str; 4] = [
+    "169.254.0.0/16",
+    "fe80::/10",
+    "fd00:ec2::254/128",
+    "100.100.100.200/32",
+];
+/// The metadata addresses establishment's probe must find unreachable
+/// (4.3-F): each is inside [`DENIED_RANGES`].
+pub const METADATA_ADDRESSES: [&str; 3] = ["169.254.169.254", "fd00:ec2::254", "100.100.100.200"];
+
+/// The systemd unit that mounts the kind's runtime root (C115(2)): the
+/// escaped form of [`RUN_ROOT`].
+pub const RUN_ROOT_UNIT: &str = "run-openseat\\x2dctr.mount";
+/// The runtime root's total size. What lies there per container: the
+/// shim's exit record and its temporary twin (2 x 4 KiB); the environment
+/// file (at most 1 MiB) only while a container starts, before the shim
+/// removes it; directories and sockets take no blocks. At the largest
+/// counts of 4.3-D (51,001 containers: 50,001 space ids and 1,000 build
+/// ids) that is 51,001 x 8 KiB = 399 MiB, plus 64 environment files at
+/// once = 64 MiB: 463 MiB, rounded up to 512 MiB. A tmpfs takes memory
+/// only as it is written, and each page is charged to the writer's
+/// control group, so a container's memory limit also bounds what it
+/// writes there.
+pub const RUN_ROOT_SIZE_MIB: u64 = 512;
+/// The runtime root's inodes. Per container at most 9: `i/<id>`, `env`,
+/// `exit` and its temporary twin, the shim's socket, `h/<id>` and its
+/// socket, `b/<build>` and its socket. 51,001 x 9 = 459,009; doubled and
+/// rounded up to a power of two.
+pub const RUN_ROOT_INODES: u64 = 1_048_576;
+/// The per-user hard limit on blocks, where the kernel's tmpfs has user
+/// quotas. The default applies to every user alike, the Hub's user too,
+/// which owns every directory and every environment file there: its need
+/// sets the limit. A space can then use at most an eighth of the size.
+pub const RUN_ROOT_USER_MIB: u64 = 64;
+/// The per-user hard limit on inodes: the Hub's three directories per
+/// container (153,003 at the largest counts), rounded up. A space can use
+/// at most 16% of the inodes.
+pub const RUN_ROOT_USER_INODES: u64 = 163_840;
 /// The shim, mounted read-only into every container (C82).
 pub const SHIM_PATH: &str = "/usr/lib/openseat/shim";
 /// The system-call filter of every container (C101).
@@ -104,11 +162,13 @@ pub const TREE_MODES: [(&str, Party, Party, u32); 9] = [
         Party::Runtime,
         0o700,
     ),
+    // Sticky (C115(6)): the runtime user may make entries, and may not
+    // rename or remove the Hub's.
     (
         "/var/lib/openseat-podman/transfer",
         Party::Hub,
         Party::Runtime,
-        0o2730,
+        0o3730,
     ),
     (
         "/var/lib/openseat-podman/logs",
@@ -160,6 +220,152 @@ impl Default for Trees {
     }
 }
 
+/// The runtime root as the kernel has it mounted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunRootMount {
+    /// The size limit, in bytes.
+    pub size: u64,
+    /// The inode limit.
+    pub inodes: u64,
+    /// Whether the mount has user quotas (`usrquota`).
+    pub user_quota: bool,
+}
+
+/// What 4.3-F checks at start (C115(2)): the last mount at `run_root` in
+/// the text of `/proc/self/mountinfo` is a tmpfs of its own, `nosuid`,
+/// `nodev` and `noexec`, with a size limit and an inode limit no larger
+/// than the set-up's. Says what is wrong otherwise.
+pub fn check_run_root_mount(mountinfo: &str, run_root: &Path) -> Result<RunRootMount, String> {
+    let root = run_root.to_str().unwrap_or_default();
+    let line = mountinfo
+        .lines()
+        .rfind(|l| l.split(' ').nth(4).map(unescape_mount) == Some(root.to_owned()))
+        .ok_or_else(|| {
+            format!(
+                "{root} is not a mount point: the host's /run would hold what containers write; \
+                 run the set-up again (openseat-hub containers setup --print)"
+            )
+        })?;
+    let fields: Vec<&str> = line.split(' ').collect();
+    let dash = fields.iter().position(|f| *f == "-").ok_or_else(|| {
+        format!("cannot read the mount of {root} in /proc/self/mountinfo: {line}")
+    })?;
+    let mount_options = fields.get(5).copied().unwrap_or_default();
+    let fstype = fields.get(dash + 1).copied().unwrap_or_default();
+    let super_options = fields.get(dash + 3).copied().unwrap_or_default();
+    if fstype != "tmpfs" {
+        return Err(format!(
+            "{root} is a {fstype} mount, not the set-up's tmpfs ({RUN_ROOT_UNIT})"
+        ));
+    }
+    for flag in ["nosuid", "nodev", "noexec"] {
+        if !mount_options.split(',').any(|o| o == flag) {
+            return Err(format!("the tmpfs at {root} is mounted without {flag}"));
+        }
+    }
+    let option = |name: &str| {
+        super_options
+            .split(',')
+            .find_map(|o| o.strip_prefix(name)?.strip_prefix('='))
+    };
+    let size = option("size")
+        .and_then(parse_size)
+        .filter(|s| *s > 0)
+        .ok_or_else(|| format!("the tmpfs at {root} has no size limit"))?;
+    let inodes = option("nr_inodes")
+        .and_then(parse_size)
+        .filter(|n| *n > 0)
+        .ok_or_else(|| format!("the tmpfs at {root} has no inode limit"))?;
+    if size > RUN_ROOT_SIZE_MIB << 20 || inodes > RUN_ROOT_INODES {
+        return Err(format!(
+            "the tmpfs at {root} is larger than the set-up makes it ({size} bytes, {inodes} \
+             inodes; at most {RUN_ROOT_SIZE_MIB} MiB and {RUN_ROOT_INODES} inodes)"
+        ));
+    }
+    let user_quota = super_options.split(',').any(|o| o == "usrquota");
+    Ok(RunRootMount {
+        size,
+        inodes,
+        user_quota,
+    })
+}
+
+/// A path field of mountinfo, with its octal escapes undone.
+fn unescape_mount(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && let Ok(v) = u8::from_str_radix(&field[i + 1..i + 4], 8)
+        {
+            out.push(v);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A number as the kernel shows a tmpfs option: plain, or with `k`, `m`
+/// or `g`.
+fn parse_size(text: &str) -> Option<u64> {
+    let (digits, shift) = match text.as_bytes().last()? {
+        b'k' | b'K' => (&text[..text.len() - 1], 10),
+        b'm' | b'M' => (&text[..text.len() - 1], 20),
+        b'g' | b'G' => (&text[..text.len() - 1], 30),
+        _ => (text, 0),
+    };
+    digits.parse::<u64>().ok()?.checked_mul(1 << shift)
+}
+
+/// The addresses of `addresses` that the address rules do not deny:
+/// those outside every entry of `shown`, the text of `systemctl show
+/// --property=IPAddressDeny --value` (entries `ADDRESS/PREFIX`, separated
+/// by spaces). Loopback and unspecified addresses are left out, as the
+/// set-up leaves them out. For 4.3-F's warning at start, and its refusal
+/// before a start with an allowed network (C92): an address added since
+/// the rules were printed.
+pub fn uncovered_addresses(shown: &str, addresses: &[IpAddr]) -> Vec<IpAddr> {
+    let entries: Vec<(IpAddr, u32)> = shown
+        .split_whitespace()
+        .filter_map(|e| {
+            let (a, p) = e.split_once('/').unwrap_or((e, ""));
+            let address: IpAddr = a.parse().ok()?;
+            let full = if address.is_ipv4() { 32 } else { 128 };
+            let prefix = if p.is_empty() { full } else { p.parse().ok()? };
+            (prefix <= full).then_some((address, prefix))
+        })
+        .collect();
+    addresses
+        .iter()
+        .copied()
+        .filter(|a| !a.is_loopback() && !a.is_unspecified())
+        .filter(|a| {
+            !entries
+                .iter()
+                .any(|(net, prefix)| contains(*net, *prefix, *a))
+        })
+        .collect()
+}
+
+fn contains(net: IpAddr, prefix: u32, address: IpAddr) -> bool {
+    match (net, address) {
+        (IpAddr::V4(n), IpAddr::V4(a)) => {
+            let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+            u32::from(n) & mask == u32::from(a) & mask
+        }
+        (IpAddr::V6(n), IpAddr::V6(a)) => {
+            let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
+            u128::from(n) & mask == u128::from(a) & mask
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,9 +403,10 @@ mod tests {
                 .map(|t| (t.1, t.2, t.3))
         };
         assert_eq!(mode(DATA_ROOT), Some((Party::Root, Party::Root, 0o711)));
+        // Sticky and set-gid (C115(6)).
         assert_eq!(
             mode("/var/lib/openseat-podman/transfer"),
-            Some((Party::Hub, Party::Runtime, 0o2730))
+            Some((Party::Hub, Party::Runtime, 0o3730))
         );
         assert_eq!(mode(SOCKET_DIR), Some((Party::Runtime, Party::Hub, 0o750)));
         // Nobody else enters any of them.
@@ -219,5 +426,97 @@ mod tests {
                 assert!(!Path::new(path).starts_with(package), "{path}");
             }
         }
+    }
+
+    #[test]
+    fn the_canary_is_the_setup_version() {
+        assert_eq!(CONF_CANARY_VALUE, SETUP_VERSION.to_string());
+    }
+
+    #[test]
+    fn every_metadata_address_is_denied() {
+        let probes: Vec<IpAddr> = METADATA_ADDRESSES
+            .iter()
+            .map(|a| a.parse().unwrap())
+            .collect();
+        assert!(uncovered_addresses(&DENIED_RANGES.join(" "), &probes).is_empty());
+        // Without the two added entries, two are reachable (C115(5)).
+        let old = uncovered_addresses("169.254.0.0/16 fe80::/10", &probes);
+        assert_eq!(old.len(), 2, "{old:?}");
+    }
+
+    #[test]
+    fn an_address_added_since_the_rules_is_named() {
+        let shown = "169.254.0.0/16 fe80::/10 192.0.2.10/32 2001:db8::5/128";
+        let now: Vec<IpAddr> = [
+            "127.0.0.1",
+            "192.0.2.10",
+            "192.0.2.11",
+            "2001:db8::5",
+            "2001:db8::6",
+            "::1",
+        ]
+        .iter()
+        .map(|a| a.parse().unwrap())
+        .collect();
+        let missing = uncovered_addresses(shown, &now);
+        assert_eq!(
+            missing,
+            vec![
+                "192.0.2.11".parse::<IpAddr>().unwrap(),
+                "2001:db8::6".parse().unwrap()
+            ]
+        );
+        assert!(uncovered_addresses("192.0.2.0/24", &now[1..3]).is_empty());
+        assert_eq!(uncovered_addresses("", &now[1..2]).len(), 1);
+    }
+
+    const TMPFS: &str = "36 25 0:32 / /run rw,nosuid,nodev,noexec,relatime shared:5 - tmpfs tmpfs rw,size=401096k,mode=755\n\
+        90 36 0:50 / /run/openseat-ctr rw,nosuid,nodev,noexec,relatime shared:40 - tmpfs tmpfs rw,size=524288k,nr_inodes=1048576,mode=710,usrquota\n";
+
+    #[test]
+    fn the_run_root_must_be_a_bounded_tmpfs_of_its_own() {
+        let root = Path::new(RUN_ROOT);
+        let got = check_run_root_mount(TMPFS, root).unwrap();
+        assert_eq!(
+            got,
+            RunRootMount {
+                size: 512 << 20,
+                inodes: RUN_ROOT_INODES,
+                user_quota: true
+            }
+        );
+        let no_quota = TMPFS.replace(",usrquota", "");
+        assert!(!check_run_root_mount(&no_quota, root).unwrap().user_quota);
+        // Only /run: the host's file system.
+        let only_run = TMPFS.lines().next().unwrap();
+        assert!(
+            check_run_root_mount(only_run, root)
+                .unwrap_err()
+                .contains("not a mount point")
+        );
+        for (from, to, said) in [
+            ("nr_inodes=1048576,", "", "no inode limit"),
+            ("size=524288k,", "", "no size limit"),
+            ("size=524288k", "size=0", "no size limit"),
+            ("size=524288k", "size=2g", "larger"),
+            ("noexec,relatime shared:40", "relatime shared:40", "noexec"),
+            (
+                "- tmpfs tmpfs rw,size=524288k",
+                "- ext4 /dev/sda1 rw,size=524288k",
+                "ext4",
+            ),
+        ] {
+            let text = TMPFS.replace(from, to);
+            assert_ne!(text, TMPFS, "{from}");
+            let err = check_run_root_mount(&text, root).unwrap_err();
+            assert!(err.contains(said), "{said}: {err}");
+        }
+        // A later mount over it counts, not the first.
+        let over =
+            format!("{TMPFS}99 90 8:1 / /run/openseat-ctr rw,relatime - ext4 /dev/sda1 rw\n");
+        assert!(check_run_root_mount(&over, root).is_err());
+        assert_eq!(unescape_mount("/run/a\\040b"), "/run/a b");
+        assert_eq!(parse_size("64m"), Some(64 << 20));
     }
 }

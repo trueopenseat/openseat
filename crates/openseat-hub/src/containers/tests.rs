@@ -103,6 +103,11 @@ fn the_recovery_is_c98s_text_exactly() {
         uid_in_passwd("openseat-runtimex:x:5:5::/:/bin/sh\n", "openseat-runtime"),
         None
     );
+    // Only digits are a user id (L10).
+    for odd in ["+990", "-1", "", "99a", " 990"] {
+        let passwd = format!("openseat-runtime:x:{odd}:990::/:/usr/sbin/nologin\n");
+        assert_eq!(uid_in_passwd(&passwd, "openseat-runtime"), None, "{odd:?}");
+    }
 }
 
 /// Each step of §2's table, by what does it, is in the set-up once.
@@ -124,15 +129,27 @@ fn each_step_of_the_table_is_in_the_setup_once() {
         "base_hosts_file = \"none\"",
         "Environment=CONTAINERS_CONF=$CONTAINERS_CONF",
         "write_file \"$CONTAINERS_CONF\" 0644",
+        "write_file \"$MOUNTS_FILE\" 0644",
+        "hooks_dir = []",
+        "http_proxy = false",
+        "annotations = [\"$CONF_CANARY_KEY=$CONF_CANARY_VALUE\"]",
+        "ExecStart=$PODMAN_SERVICE",
+        "deny_add /etc/cron.deny",
+        "deny_add /etc/at.deny",
+        "Where=$RUN_ROOT",
+        "systemctl enable --now -- \"$RUN_ROOT_UNIT\"",
+        "  check_socket_dir\n",
     ] {
         assert_eq!(script.matches(step).count(), 1, "{step}");
     }
     let main = script.split("\nmain() {").nth(1).unwrap();
     for call in [
         "step_user",
+        "step_jobs",
         "step_subids",
         "step_delegate",
         "step_network",
+        "step_run_root",
         "step_trees",
         "step_linger",
         "step_environment",
@@ -144,6 +161,22 @@ fn each_step_of_the_table_is_in_the_setup_once() {
     }
     // No group for the socket (A7), and the user not in the Hub's group.
     assert!(!script.contains("SocketGroup"));
+    // The tmpfs is mounted before the directories are made in it.
+    let order: Vec<usize> = ["  step_run_root\n", "  step_trees\n"]
+        .iter()
+        .map(|c| main.find(c).unwrap())
+        .collect();
+    assert!(order[0] < order[1]);
+    assert!(script.contains(&format!("PODMAN_SERVICE='/usr/bin/podman --log-level=info --default-mounts-file={MOUNTS_FILE} system service'")));
+    assert!(
+        script.contains(
+            "RUN_ROOT_OPTIONS='mode=0710,nosuid,nodev,noexec,size=512m,nr_inodes=1048576'"
+        )
+    );
+    assert!(script.contains(
+        "RUN_ROOT_QUOTA='usrquota,usrquota_block_hardlimit=64m,usrquota_inode_hardlimit=163840'"
+    ));
+    assert!(script.contains("CONF_CANARY_KEY='io.openseat.containers-conf'"));
 }
 
 #[test]
@@ -154,7 +187,7 @@ fn the_tmpfiles_file_has_exactly_the_lines_of_tree_modes() {
         "d /run/openseat-podman 0750 openseat-runtime openseat -",
         "d /var/lib/openseat-podman 0711 root root -",
         "d /var/lib/openseat-podman/data 0700 openseat-runtime openseat-runtime -",
-        "d /var/lib/openseat-podman/transfer 2730 openseat openseat-runtime -",
+        "d /var/lib/openseat-podman/transfer 3730 openseat openseat-runtime -",
         "d /var/lib/openseat-podman/logs 0710 openseat openseat-runtime -",
         "d /run/openseat-ctr 0710 openseat openseat-runtime -",
         "d /run/openseat-ctr/i 0710 openseat openseat-runtime -",
@@ -163,7 +196,7 @@ fn the_tmpfiles_file_has_exactly_the_lines_of_tree_modes() {
     ];
     assert_eq!(lines, expected);
     assert!(script.contains(
-        "check_tree '/var/lib/openseat-podman/transfer' 'openseat' 'openseat-runtime' '2730'"
+        "check_tree '/var/lib/openseat-podman/transfer' 'openseat' 'openseat-runtime' '3730'"
     ));
 }
 
@@ -182,7 +215,8 @@ fn the_setup_names_no_path_of_the_package() {
     for script in [setup(), undo(), rules()] {
         let script = script
             .replace(SETUP_FILE, "<the record>")
-            .replace(CONTAINERS_CONF, "<the configuration>");
+            .replace(CONTAINERS_CONF, "<the configuration>")
+            .replace(MOUNTS_FILE, "<the mounts file>");
         for path in &package {
             for (at, _) in script.match_indices(path) {
                 let next = script[at + path.len()..].chars().next();
@@ -200,12 +234,15 @@ fn the_setup_names_no_path_of_the_package() {
 fn the_address_rules_hold_every_address_but_loopback() {
     let script = rules();
     assert!(script.contains(
-        "ADDRESS_DENY='169.254.0.0/16 fe80::/10 192.0.2.10/32 198.51.100.7/32 2001:db8::5/128'"
+        "ADDRESS_DENY='169.254.0.0/16 fe80::/10 fd00:ec2::254/128 100.100.100.200/32 \
+         192.0.2.10/32 198.51.100.7/32 2001:db8::5/128'"
     ));
     assert!(script.contains("ADDRESS_ALLOW='169.254.1.1/32'"));
     assert!(script.contains("ADDRESS_COUNT='3'"));
     // The set-up holds the same step, with the same values.
-    assert!(setup().contains("ADDRESS_DENY='169.254.0.0/16 fe80::/10 192.0.2.10/32"));
+    assert!(setup().contains(
+        "ADDRESS_DENY='169.254.0.0/16 fe80::/10 fd00:ec2::254/128 100.100.100.200/32 192.0.2.10/32"
+    ));
 }
 
 #[test]
@@ -226,6 +263,20 @@ fn the_hosts_addresses_are_read_from_proc() {
     assert_eq!(found, ["::1", "2001:db8::5", "fe80::1"]);
     // This machine's own: at least loopback.
     assert!(host_addresses().unwrap().iter().any(|a| a.is_loopback()));
+    // L2: only a missing if_inet6 means no IPv6; a fib_trie without
+    // 127.0.0.1 is not read.
+    use std::io::{Error, ErrorKind};
+    let missing = || Err(Error::from(ErrorKind::NotFound));
+    let all = addresses_from(Ok(trie.to_owned()), missing()).unwrap();
+    assert_eq!(all.len(), 2);
+    let denied = addresses_from(
+        Ok(trie.to_owned()),
+        Err(Error::from(ErrorKind::PermissionDenied)),
+    );
+    assert!(denied.unwrap_err().contains("if_inet6"));
+    let unknown = addresses_from(Ok("a format of another kernel\n".to_owned()), missing());
+    assert!(unknown.unwrap_err().contains("127.0.0.1"));
+    assert!(addresses_from(missing(), Ok(inet6.to_owned())).is_err());
 }
 
 #[test]
@@ -249,6 +300,7 @@ fn hostile_values_are_refused() {
         "a\nb",
         "rünt",
         "abcdefghijklmnopqrstuvwxyzabcdefg",
+        "nobody",
     ] {
         let s = with(user, DEFAULT_SOCKET);
         assert!(setup_script(&s, (61184, 65519), &[]).is_err(), "{user:?}");
@@ -273,13 +325,27 @@ fn hostile_values_are_refused() {
         "/run/user/podman.sock",
         "/run/x\n/podman.sock",
         "/run/$(id)/podman.sock",
+        // System directories: the set-up would give them to the runtime
+        // user, and the undo remove them (C115(3)).
+        "/run/dbus/podman.sock",
+        "/run/lock/podman.sock",
+        "/run/sshd/podman.sock",
+        "/run/-x/podman.sock",
+        "/run/podman/podman.sock",
+        "/run/containers/podman.sock",
+        "/run/openseat-/podman.sock",
+        "/run/openseatx/podman.sock",
+        "/run/openseat-netns/podman.sock",
+        "/run/openseat-pam/podman.sock",
     ] {
         let s = with(DEFAULT_RUNTIME_USER, socket);
         assert!(setup_script(&s, (61184, 65519), &[]).is_err(), "{socket:?}");
         assert!(undo_script(&s).is_err(), "{socket:?}");
     }
     let mut s = Settings::default();
-    for version in ["4.9.3;id", "4.9.3 x", "", "$(id)", "5.4'"] {
+    for version in [
+        "4.9.3;id", "4.9.3 x", "", "$(id)", "5.4'", "-5.4", "--help", "x5",
+    ] {
         s.accept_version = Some(version.to_owned());
         assert!(
             setup_script(&s, (61184, 65519), &[]).is_err(),
@@ -299,10 +365,10 @@ fn hostile_values_are_refused() {
         );
     }
     // A plain other name and socket are taken, quoted.
-    let s = with("podrun_2", "/run/podrun/api.sock");
+    let s = with("podrun_2", "/run/openseat-podrun/api.sock");
     let script = setup_script(&s, (61184, 65519), &[]).unwrap();
     assert!(script.contains("RUNTIME_USER='podrun_2'"));
-    assert!(script.contains("d /run/podrun 0750 podrun_2 openseat -"));
+    assert!(script.contains("d /run/openseat-podrun 0750 podrun_2 openseat -"));
     assert_eq!(quote("a'b"), r"'a'\''b'");
 }
 
@@ -319,6 +385,17 @@ fn the_hubs_directories_and_the_kinds_are_apart() {
         config.server.data_dir = PathBuf::from(bad);
         assert!(check_apart(&Settings::default(), &config).is_err(), "{bad}");
     }
+    // L8: `..` is refused, and a link is followed.
+    config.server.data_dir = PathBuf::from("/var/lib/x/../openseat-podman");
+    assert!(check_apart(&Settings::default(), &config).is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::os::unix::fs::symlink(&tree, dir.path().join("link")).unwrap();
+    let hub = dir.path().join("link").join("hub");
+    assert!(paths_apart(&[hub.as_path()], &[tree.as_path()]).is_err());
+    let elsewhere = dir.path().join("elsewhere");
+    assert!(paths_apart(&[elsewhere.as_path()], &[tree.as_path()]).is_ok());
 }
 
 /// Runs `choose_subids` of the set-up on the files given.
@@ -438,17 +515,41 @@ usermod() { echo "openseat-runtime:${2%-*}:65536" >>"$PWD/sub"; }
 loginctl() { echo "ran loginctl $*" >>"$LOG"; }
 systemctl() {
   case "$1" in
-    show) echo "169.254.0.0/16 fe80::/10" ;;
+    show) echo "$ADDRESS_DENY" ;;
+    enable) echo "made /etc/systemd/system/local-fs.target.wants/$4" >>"$LOG" ;;
+    disable) echo "removed /etc/systemd/system/local-fs.target.wants/$4" >>"$LOG" ;;
+    stop) echo "ran systemctl stop $2" >>"$LOG" ;;
     *) : ;;
   esac
 }
 user_manager() {
-  case "$1" in
+  case "$*" in
     show-environment) echo "XDG_RUNTIME_DIR=/run/user/990" ;;
+    "enable podman.socket")
+      echo "made $RUNTIME_HOME/.config/systemd/user/sockets.target.wants/podman.socket" >>"$LOG"
+      echo "made $RUNTIME_HOME/.config/systemd/user/sockets.target.wants" >>"$LOG" ;;
     *) : ;;
   esac
 }
-stat() { echo "openseat-runtime 666"; }
+stat() {
+  case "$2" in
+    '%F %U') echo "directory openseat-runtime" ;;
+    *) echo "openseat-runtime 666" ;;
+  esac
+}
+mountpoint() { return 1; }
+findmnt() { echo tmpfs; }
+tmpfs_has_quota() { return 0; }
+installed_socket_dir() { echo /run/openseat-podman; }
+check_socket_dir() { :; }
+remove_socket_dir() { echo "removed $1" >>"$LOG"; }
+stop_runtime_user() { echo "ran stop_runtime_user" >>"$LOG"; }
+deny_add() { echo "made $1:$RUNTIME_USER" >>"$LOG"; }
+deny_remove() { echo "removed $1:$RUNTIME_USER" >>"$LOG"; }
+remove_runtime_link() {
+  echo "removed $RUNTIME_HOME/$1/$2" >>"$LOG"
+  echo "removed $RUNTIME_HOME/$1" >>"$LOG"
+}
 wait_for_socket() { :; }
 check_controllers() { :; }
 check_containers_conf() { :; }
@@ -513,7 +614,14 @@ fn the_undo_removes_exactly_what_the_setup_makes() {
         "/etc/systemd/system/user@990.service.d/openseat-network.conf",
         "/var/lib/openseat-runtime/.config/systemd/user/podman.socket.d/openseat.conf",
         "/var/lib/openseat-runtime/.config/systemd/user/podman.service.d/openseat.conf",
+        "/var/lib/openseat-runtime/.config/systemd/user/sockets.target.wants/podman.socket",
         CONTAINERS_CONF,
+        MOUNTS_FILE,
+        "/etc/systemd/system/user-990.slice.d/openseat-network.conf",
+        "/etc/systemd/system/run-openseat\\x2dctr.mount",
+        "/etc/systemd/system/local-fs.target.wants/run-openseat\\x2dctr.mount",
+        "/etc/cron.deny:openseat-runtime",
+        "/etc/at.deny:openseat-runtime",
     ] {
         assert!(made.contains(Path::new(path)), "{path}: {made:?}\n{out}");
     }
@@ -544,6 +652,16 @@ fn the_undo_removes_exactly_what_the_setup_makes() {
         "{out}"
     );
     assert!(out.contains("the home /var/lib/openseat-runtime"), "{out}");
+    // L5, C115(2): every process of the runtime user ends, and the
+    // runtime root is unmounted, before the trees go.
+    let at = |line: &str| out.find(line).unwrap_or_else(|| panic!("{line}: {out}"));
+    let gone = at("removed /var/lib/openseat-podman\n");
+    assert!(at("ran stop_runtime_user") < gone);
+    assert!(at("removed /etc/systemd/system/local-fs.target.wants/run-openseat") < gone);
+    assert!(
+        at("removed /etc/systemd/system/local-fs.target.wants/run-openseat")
+            < at("removed /run/openseat-ctr\n")
+    );
 }
 
 #[test]
@@ -563,116 +681,665 @@ fn the_scripts_need_only_the_keys_they_take() {
     assert!(print_setup(&path, Script::Undo).is_err());
 }
 
-/// C113: the set-up's check of the one configuration file refuses each
-/// way another file could be read, and a file others could change.
+/// Runs `commands` after the script's functions, sourced, and `prelude`
+/// (stubs and values) in a directory of the test's own.
+fn run_in(script: &str, prelude: &str, commands: &str) -> (bool, String, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("body"), body(script)).unwrap();
+    let harness = format!("set -eu\n. ./body\n{prelude}\n{commands}\n");
+    std::fs::write(dir.path().join("harness"), harness).unwrap();
+    let (ok, out) = bash(&["harness"], dir.path());
+    (ok, out, dir)
+}
+
+const EXEC_SHOWN: &str = "{ path=/usr/bin/podman ; argv[]=/usr/bin/podman --log-level=info \
+    --default-mounts-file=/etc/openseat/podman-mounts.conf system service ; ignore_errors=no ; \
+    start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }";
+
+/// C113, C115(4), M6: the set-up's check of the configuration refuses
+/// each way another file could be read, a second start command, and files
+/// others could change; it reads the unit's variables as whole tokens.
 #[test]
 fn the_check_of_the_configuration_file_names_what_is_wrong() {
-    let dir = tempfile::tempdir().unwrap();
-    let conf = dir.path().join("etc").join("podman-containers.conf");
-    std::fs::create_dir(dir.path().join("etc")).unwrap();
-    std::fs::write(&conf, "x\n").unwrap();
-    std::fs::write(dir.path().join("body"), body(&setup())).unwrap();
     // One case: ENV is podman.service's Environment, MGR the manager's
-    // environment, FILES its EnvironmentFiles, STAT the file's owner and
-    // mode, DSTAT its directory's.
-    let case = |env: &str, mgr: &str, files: &str, stat: &str, dstat: &str| {
-        let harness = format!(
+    // environment, FILES its EnvironmentFiles, EXEC its ExecStart, STAT
+    // the files' owner and mode, DSTAT their directory's, MOUNTS the
+    // mounts file's content.
+    let case = |env: &str,
+                mgr: &str,
+                files: &str,
+                exec: &str,
+                stat: &str,
+                dstat: &str,
+                mounts: &str| {
+        let prelude = format!(
             r#"
-set -eu
-. ./body
-CONTAINERS_CONF={conf}
+mkdir -p etc
+: > etc/podman-containers.conf
+printf '%s' {mounts} > etc/podman-mounts.conf
+CONTAINERS_CONF=$PWD/etc/podman-containers.conf
+MOUNTS_FILE=$PWD/etc/podman-mounts.conf
 user_manager() {{
   case "$*" in
-    "show --property=Environment --value podman.service") printf '%s\n' {env} ;;
+    "show --property=Environment --value podman.service") printf '%s\n' "$(printf '%s' {env} | sed "s|@|$CONTAINERS_CONF|g")" ;;
     "show --property=EnvironmentFiles --value podman.service") printf '%s\n' {files} ;;
+    "show --property=ExecStart --value podman.service") printf '%s\n' {exec} ;;
     show-environment) printf '%s\n' {mgr} ;;
     *) exit 9 ;;
   esac
 }}
 stat() {{
   case "$4" in
-    "$CONTAINERS_CONF") echo {stat} ;;
+    "$CONTAINERS_CONF" | "$MOUNTS_FILE") echo {stat} ;;
     *) echo {dstat} ;;
   esac
-}}
-check_containers_conf
-echo checked
-"#,
-            conf = quote(&conf.display().to_string()),
-            env = quote(&env.replace("@", &conf.display().to_string())),
+}}"#,
+            env = quote(env),
             mgr = quote(mgr),
             files = quote(files),
+            exec = quote(exec),
             stat = quote(stat),
             dstat = quote(dstat),
+            mounts = quote(mounts),
         );
-        std::fs::write(dir.path().join("harness"), harness).unwrap();
-        bash(&["harness"], dir.path())
+        let (ok, out, _dir) = run_in(&setup(), &prelude, "check_containers_conf\necho checked");
+        (ok, out)
     };
-    let good = "CONTAINERS_CONF=@";
-    let (ok, out) = case(good, "HOME=/x", "", "root root 644", "root 755");
+    let good = "LOGGING=--log-level=info CONTAINERS_CONF=@";
+    let r = "root root 644";
+    let d = "root 755";
+    let (ok, out) = case(good, "HOME=/x", "", EXEC_SHOWN, r, d, "");
     assert!(ok && out.contains("checked"), "{out}");
-    for (env, mgr, files, stat, dstat, said) in [
-        ("", "", "", "root root 644", "root 755", "not "),
+    let two_execs = format!("{EXEC_SHOWN} {EXEC_SHOWN}");
+    let hooks = EXEC_SHOWN.replace("--log-level=info", "--hooks-dir=/x");
+    for (env, mgr, files, exec, stat, dstat, mounts, said) in [
+        ("", "", "", EXEC_SHOWN, r, d, "", "0 times"),
         (
             "CONTAINERS_CONF=@ CONTAINERS_CONF=/home/x.conf",
             "",
             "",
-            "root root 644",
-            "root 755",
-            "/home/x.conf",
+            EXEC_SHOWN,
+            r,
+            d,
+            "",
+            "sets CONTAINERS_CONF;",
+        ),
+        (
+            "CONTAINERS_CONF=@ CONTAINERS_CONF=@",
+            "",
+            "",
+            EXEC_SHOWN,
+            r,
+            d,
+            "",
+            "2 times",
         ),
         (
             "CONTAINERS_CONF=@ CONTAINERS_CONF_OVERRIDE=/x",
             "",
             "",
-            "root root 644",
-            "root 755",
+            EXEC_SHOWN,
+            r,
+            d,
+            "",
             "CONTAINERS_CONF_OVERRIDE",
+        ),
+        (
+            "CONTAINERS_CONF=@ CONTAINERS_STORAGE_CONF=/x",
+            "",
+            "",
+            EXEC_SHOWN,
+            r,
+            d,
+            "",
+            "CONTAINERS_STORAGE_CONF",
+        ),
+        (
+            "CONTAINERS_CONF=@ CONTAINERS_REGISTRIES_CONF=/x",
+            "",
+            "",
+            EXEC_SHOWN,
+            r,
+            d,
+            "",
+            "CONTAINERS_REGISTRIES_CONF",
+        ),
+        // A value with a space, as systemd may quote it, and as it may not.
+        (
+            "\"CONTAINERS_CONF=/x/a CONTAINERS_CONF=@\"",
+            "",
+            "",
+            EXEC_SHOWN,
+            r,
+            d,
+            "",
+            "unambiguously",
+        ),
+        (
+            "CONTAINERS_CONF=@ LOGGING=--log-level=info --hooks-dir=/x",
+            "",
+            "",
+            EXEC_SHOWN,
+            r,
+            d,
+            "",
+            "sets --hooks-dir",
+        ),
+        (
+            "CONTAINERS_CONF=@ HTTP_PROXY=x",
+            "",
+            "",
+            EXEC_SHOWN,
+            r,
+            d,
+            "",
+            "sets HTTP_PROXY",
         ),
         (
             good,
             "CONTAINERS_CONF_OVERRIDE=/x",
             "",
-            "root root 644",
-            "root 755",
-            "CONTAINERS_CONF_OVERRIDE",
+            EXEC_SHOWN,
+            r,
+            d,
+            "",
+            "CONTAINERS_ variable",
+        ),
+        (
+            good,
+            "CONTAINERS_STORAGE_CONF=/x",
+            "",
+            EXEC_SHOWN,
+            r,
+            d,
+            "",
+            "CONTAINERS_ variable",
         ),
         (
             good,
             "",
             "/etc/x.env",
-            "root root 644",
-            "root 755",
+            EXEC_SHOWN,
+            r,
+            d,
+            "",
             "environment file",
         ),
+        (good, "", "", &two_execs, r, d, "", "alone"),
+        (good, "", "", &hooks, r, d, "", "alone"),
+        (good, "", "", "", r, d, "", "alone"),
         (
             good,
             "",
             "",
+            EXEC_SHOWN,
             "openseat-runtime root 644",
-            "root 755",
+            d,
+            "",
             "root root 644",
         ),
-        (good, "", "", "root root 664", "root 755", "root root 644"),
         (
             good,
             "",
             "",
+            EXEC_SHOWN,
+            "root root 664",
+            d,
+            "",
             "root root 644",
+        ),
+        (
+            good,
+            "",
+            "",
+            EXEC_SHOWN,
+            r,
             "root 775",
+            "",
             "writable by root alone",
         ),
         (
             good,
             "",
             "",
-            "root root 644",
+            EXEC_SHOWN,
+            r,
             "openseat 755",
+            "",
             "writable by root alone",
         ),
+        (good, "", "", EXEC_SHOWN, r, d, "/etc:/x\n", "not empty"),
     ] {
-        let (ok, out) = case(env, mgr, files, stat, dstat);
-        assert!(!ok, "accepted {env} {mgr} {files} {stat} {dstat}: {out}");
+        let (ok, out) = case(env, mgr, files, exec, stat, dstat, mounts);
+        assert!(
+            !ok,
+            "accepted {env} {mgr} {files} {exec} {stat} {dstat}: {out}"
+        );
         assert!(out.contains(said), "{said}: {out}");
     }
+}
+
+/// M6, L4: an API service that runs with another variable of Podman's,
+/// another command, or a configuration file that changed since it started
+/// is stopped; one that runs as step 9 says is left.
+#[test]
+fn a_service_that_runs_otherwise_is_stopped() {
+    let case = |env: &str, changed: &str| {
+        let prelude = format!(
+            r#"
+PODMAN_SERVICE="sleep 30"
+CONF_CHANGED={changed}
+env -i {env} sleep 30 &
+PID=$!
+user_manager() {{
+  case "$*" in
+    "show --property=MainPID --value podman.service") echo "$PID" ;;
+    "stop podman.service") echo "ran stop" ;;
+    *) exit 9 ;;
+  esac
+}}"#
+        );
+        let (ok, out, _dir) = run_in(
+            &setup(),
+            &prelude,
+            "sleep 0.2\ncheck_running_service\nkill $PID",
+        );
+        assert!(ok, "{out}");
+        out.contains("ran stop")
+    };
+    let conf = format!("CONTAINERS_CONF={CONTAINERS_CONF}");
+    assert!(!case(&conf, "0"));
+    assert!(case(&conf, "1"));
+    assert!(case("A=b", "0"));
+    assert!(case(&format!("{conf} CONTAINERS_CONF_OVERRIDE=/x"), "0"));
+    assert!(case(&format!("{conf} CONTAINERS_STORAGE_CONF=/x"), "0"));
+    // A command other than the one the drop-in starts.
+    let (ok, out, _dir) = run_in(
+        &setup(),
+        &format!(
+            r#"
+PODMAN_SERVICE="/usr/bin/podman system service"
+CONF_CHANGED=0
+env -i {conf} sleep 30 &
+PID=$!
+user_manager() {{ case "$*" in "show --property=MainPID --value podman.service") echo "$PID" ;; *) echo "ran $*" ;; esac; }}"#
+        ),
+        "sleep 0.2\ncheck_running_service\nkill $PID",
+    );
+    assert!(ok && out.contains("ran stop podman.service"), "{out}");
+    // Step 9 records whether either file changed.
+    for (first, second, expected) in [("0", "0", "0"), ("1", "0", "1"), ("0", "1", "1")] {
+        let prelude = format!(
+            r#"
+N=0
+write_file() {{ cat >/dev/null; N=$((N + 1)); if [ "$N" = 1 ]; then CHANGED={first}; else CHANGED={second}; fi; }}
+write_runtime_file() {{ cat >/dev/null; }}
+user_manager() {{ :; }}
+check_containers_conf() {{ :; }}"#
+        );
+        let (ok, out, _dir) = run_in(
+            &setup(),
+            &prelude,
+            "step_containers_conf\necho \"conf changed $CONF_CHANGED\"",
+        );
+        assert!(
+            ok && out.contains(&format!("conf changed {expected}")),
+            "{out}"
+        );
+    }
+}
+
+/// C115(5): the runtime user is added to cron.deny and at.deny once, after
+/// the set-up's mark; the undo removes those two lines and no other.
+#[test]
+fn the_deny_files_get_one_line_and_lose_only_it() {
+    let prelude = r#"
+install() { : > "${@: -1}"; chmod 0644 "${@: -1}"; }
+say() { :; }"#;
+    let commands = r#"
+printf 'daemon\nbin\n' > deny
+cp deny deny.before
+printf 'nobody' > nonl
+deny_add deny
+deny_add deny
+deny_add new
+deny_add nonl
+printf 'openseat-runtime\n' > own
+deny_add own
+cat deny; echo ---; cat new; echo ---; cat nonl; echo ---
+deny_remove deny
+deny_remove new
+deny_remove nonl
+deny_remove own
+cmp deny deny.before && echo same
+printf '[%s]\n' "$(cat new)" "$(cat nonl)" "$(cat own)"
+ln -s deny link
+deny_add link"#;
+    // The set-up's deny_add, then the undo's deny_remove.
+    let both = format!("{}\n{}", body(&setup()), undo());
+    let (ok, out, _dir) = run_in(&both, prelude, commands);
+    assert!(!ok, "a link was taken: {out}");
+    let mark = DENY_MARK;
+    assert!(
+        out.starts_with(&format!(
+            "daemon\nbin\n{mark}\nopenseat-runtime\n---\n{mark}\nopenseat-runtime\n---\nnobody\n{mark}\nopenseat-runtime\n---\n"
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains("same\n[]\n[nobody]\n[openseat-runtime]\n"),
+        "{out}"
+    );
+    assert!(out.contains("link is not a plain file"), "{out}");
+    // The undo has the same remover.
+    let (ok, out, _dir) = run_in(
+        &undo(),
+        "say() { :; }",
+        &format!("printf 'a\\n%s\\nopenseat-runtime\\nb\\n' '{mark}' > f\ndeny_remove f\ncat f"),
+    );
+    assert!(ok && out == "a\nb\n", "{out}");
+}
+
+/// C115(3): the socket's directory is one the installed set-up made, or
+/// new; the undo takes it from the installed tmpfiles file and removes
+/// only a directory of the set-up's names.
+#[test]
+fn the_socket_directory_is_only_the_setups_own() {
+    let case = |tmpfiles: &str, socket_dir: &str| {
+        let prelude = format!(
+            "TMPFILES_FILE=$PWD/tmpfiles\nSOCKET_DIR={}\nprintf '%s' {} > tmpfiles",
+            quote(socket_dir),
+            quote(tmpfiles)
+        );
+        let (ok, out, _dir) = run_in(&setup(), &prelude, "check_socket_dir\necho fine");
+        (ok, out)
+    };
+    let mark = SETUP_MARK;
+    let ours = format!("{mark}\nd /run/openseat-podman 0750 openseat-runtime openseat -\n");
+    // New, and not yet installed.
+    assert!(case("", "/run/openseat-nothing-here").0);
+    assert!(
+        case(&ours, "/run/openseat-nothing-here")
+            .1
+            .contains("the set-up made /run/openseat-podman")
+    );
+    // An existing directory the set-up did not make (/run exists here).
+    let (ok, out) = case("", "/run");
+    assert!(!ok && out.contains("this set-up did not make it"), "{out}");
+    // A tmpfiles file naming a system directory is not believed.
+    let (ok, out) = case(
+        &format!("{mark}\nd /run/dbus 0750 x y -\n"),
+        "/run/openseat-podman",
+    );
+    assert!(!ok && out.contains("not one the set-up makes"), "{out}");
+    // A file without the set-up's mark names nothing.
+    let (ok, out, _dir) = run_in(
+        &undo(),
+        "TMPFILES_FILE=$PWD/t\nprintf 'd /run/openseat-x 0750 a b -\\n' > t",
+        "echo \"[$(installed_socket_dir)]\"",
+    );
+    assert!(ok && out.contains("[]"), "{out}");
+    let (ok, out, _dir) = run_in(
+        &undo(),
+        &format!("TMPFILES_FILE=$PWD/t\nprintf '%s' {} > t", quote(&ours)),
+        "echo \"[$(installed_socket_dir)]\"",
+    );
+    assert!(ok && out.contains("[/run/openseat-podman]"), "{out}");
+    // The undo's remover refuses any other directory.
+    for path in [
+        "/run/dbus",
+        "/run/openseat-x/y",
+        "/run",
+        "/var/lib/openseat",
+    ] {
+        let (ok, out, _dir) = run_in(&undo(), "", &format!("remove_tree {path}"));
+        assert!(!ok && out.contains("will not remove"), "{path}: {out}");
+    }
+    // A socket directory owned by another user is left.
+    let (ok, out, _dir) = run_in(
+        &undo(),
+        "stat() { echo 'directory root'; }\nremove_tree() { echo \"removed $1\"; }",
+        "remove_socket_dir /run",
+    );
+    assert!(
+        ok && out.contains("left /run") && !out.contains("removed"),
+        "{out}"
+    );
+}
+
+/// L6, L11: an existing runtime user with other groups, a group with other
+/// members, a login shell, another account's home, or an old home without
+/// its user is refused.
+#[test]
+fn the_runtime_user_is_alone_in_its_group() {
+    let case = |passwd: &str, groups: &str, members: &str, others: &str, home_exists: bool| {
+        let prelude = format!(
+            r#"
+RUNTIME_HOME=$PWD/home
+{mkhome}
+getent() {{
+  case "$1 ${{2-}}" in
+    "passwd openseat-runtime") [ -n {passwd} ] && printf '%s\n' {passwd} | sed "s|@|$RUNTIME_HOME|" ;;
+    "passwd openseat") echo "openseat:x:991:991::/var/lib/openseat:/usr/sbin/nologin" ;;
+    "group openseat-runtime") echo "openseat-runtime:x:990:"{members} ;;
+    "group openseat") echo "openseat:x:991:" ;;
+    "passwd ") printf 'root:x:0:0\nopenseat-runtime:x:990:990\n%s' {others} ;;
+    *) return 2 ;;
+  esac
+}}
+id() {{ echo {groups}; }}
+groupadd() {{ :; }}
+useradd() {{ echo "ran useradd"; }}
+install() {{ :; }}
+say() {{ echo "$*"; }}"#,
+            mkhome = if home_exists { "mkdir home" } else { "" },
+            passwd = quote(passwd),
+            groups = quote(groups),
+            members = quote(members),
+            others = quote(others),
+        );
+        let (ok, out, _dir) = run_in(&setup(), &prelude, "step_user");
+        (ok, out)
+    };
+    let user = "openseat-runtime:x:990:990::@:/usr/sbin/nologin";
+    let (ok, out) = case(user, "openseat-runtime", "", "", true);
+    assert!(ok, "{out}");
+    for (passwd, groups, members, others, home, said) in [
+        (
+            user,
+            "openseat-runtime sudo",
+            "",
+            "",
+            true,
+            "in the groups openseat-runtime sudo",
+        ),
+        (
+            user,
+            "openseat-runtime openseat",
+            "",
+            "",
+            true,
+            "member of the group openseat",
+        ),
+        (
+            user,
+            "openseat-runtime",
+            "alice",
+            "",
+            true,
+            "has the members alice",
+        ),
+        (
+            user,
+            "openseat-runtime",
+            "",
+            "bob:x:1001:990\n",
+            true,
+            "the users bob",
+        ),
+        (
+            "openseat-runtime:x:990:990::@:/bin/bash",
+            "openseat-runtime",
+            "",
+            "",
+            true,
+            "login shell",
+        ),
+        (
+            "openseat-runtime:x:990:990::/usr/sbin:/usr/sbin/nologin",
+            "openseat-runtime",
+            "",
+            "",
+            true,
+            "the home of",
+        ),
+        // No user yet, and an old home: refused before useradd.
+        (
+            "",
+            "openseat-runtime",
+            "",
+            "",
+            true,
+            "the home of an earlier runtime user",
+        ),
+    ] {
+        let (ok, out) = case(passwd, groups, members, others, home);
+        assert!(!ok, "accepted {said}: {out}");
+        assert!(out.contains(said), "{said}: {out}");
+        assert!(!out.contains("ran useradd"), "{out}");
+    }
+}
+
+/// L1: a value the runtime user controls reaches root's terminal as
+/// printable text only, from a message and from a command run as it.
+#[test]
+fn escape_sequences_do_not_reach_roots_terminal() {
+    let prelude = r#"
+runtime_uid() { echo 990; }
+systemd-run() { printf 'out\033]0;x\007put\n'; printf 'err\033[2Jor\n' >&2; return 3; }"#;
+    let commands = r#"
+say "a $(printf '\033[31m')b"
+( die "c $(printf '\033')d" ) || echo "died $?"
+rc=0
+as_runtime true || rc=$?
+echo "rc $rc""#;
+    let (ok, out, _dir) = run_in(&setup(), prelude, commands);
+    assert!(ok, "{out}");
+    assert!(!out.contains('\u{1b}') && !out.contains('\u{7}'), "{out:?}");
+    assert!(out.contains("a [31mb") && out.contains("died 1"), "{out}");
+    assert!(
+        out.contains("out]0;xput") && out.contains("err[2Jor"),
+        "{out}"
+    );
+    assert!(out.contains("rc 3"), "{out}");
+}
+
+/// L2, C115(5): step 5 writes the rules on the manager and on the slice,
+/// and requires every entry in what systemd shows for each.
+#[test]
+fn every_entry_of_the_address_rules_is_checked() {
+    let case = |missing: &str| {
+        let prelude = format!(
+            r#"
+runtime_uid() {{ echo 990; }}
+make_dir() {{ :; }}
+write_file() {{ echo "wrote $1"; cat; }}
+systemctl() {{
+  case "$1" in
+    show) printf '%s\n' "$ADDRESS_DENY" | tr ' ' '\n' | grep -vxF -- {missing} | tr '\n' ' ' ;;
+    *) : ;;
+  esac
+}}"#,
+            missing = quote(missing)
+        );
+        let (ok, out, _dir) = run_in(&rules(), &prelude, "step_network");
+        (ok, out)
+    };
+    let (ok, out) = case("none-missing");
+    assert!(ok, "{out}");
+    assert!(out.contains("wrote /etc/systemd/system/user@990.service.d/openseat-network.conf"));
+    assert!(out.contains("wrote /etc/systemd/system/user-990.slice.d/openseat-network.conf"));
+    assert!(
+        out.contains("[Service]") && out.contains("[Slice]"),
+        "{out}"
+    );
+    for entry in [
+        "198.51.100.7/32",
+        "fd00:ec2::254/128",
+        "100.100.100.200/32",
+        "2001:db8::5/128",
+    ] {
+        let (ok, out) = case(entry);
+        assert!(
+            !ok && out.contains(&format!("{entry} is missing")),
+            "{entry}: {out}"
+        );
+    }
+}
+
+/// C115(2): the runtime root's unit, with quotas where the kernel has
+/// them, the warning where it has not; a changed mount is not replaced
+/// under running containers; the undo refuses a root still mounted.
+#[test]
+fn the_runtime_root_is_a_bounded_tmpfs() {
+    let case = |quota: bool, mounted: bool, changed: &str| {
+        let prelude = format!(
+            r#"
+tmpfs_has_quota() {{ {quota}; }}
+mountpoint() {{ {mounted}; }}
+findmnt() {{ echo tmpfs; }}
+write_file() {{ cat; CHANGED={changed}; }}
+systemctl() {{ echo "ran systemctl $*"; }}"#,
+            quota = if quota { "true" } else { "false" },
+            mounted = if mounted { "true" } else { "false" },
+        );
+        let (ok, out, _dir) = run_in(&setup(), &prelude, "step_run_root");
+        (ok, out)
+    };
+    let (ok, out) = case(true, false, "1");
+    assert!(ok, "{out}");
+    assert!(
+        out.contains(
+            "Options=mode=0710,nosuid,nodev,noexec,size=512m,nr_inodes=1048576,usrquota,\
+         usrquota_block_hardlimit=64m,usrquota_inode_hardlimit=163840"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("Before=local-fs.target umount.target systemd-tmpfiles-setup.service"));
+    assert!(
+        out.contains("ran systemctl enable --now -- run-openseat\\x2dctr.mount"),
+        "{out}"
+    );
+    assert!(!out.contains("WARNING"));
+    let (ok, out) = case(false, false, "1");
+    assert!(
+        ok && out.contains("Options=mode=0710,nosuid,nodev,noexec,size=512m,nr_inodes=1048576\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("WARNING: this kernel's tmpfs has no user quotas"),
+        "{out}"
+    );
+    // Mounted, unchanged: kept. Mounted and changed: refused.
+    assert!(case(true, true, "0").0);
+    let (ok, out) = case(true, true, "1");
+    assert!(!ok && out.contains("Stop the Hub"), "{out}");
+    // Not a tmpfs after the start.
+    let (ok, out, _dir) = run_in(
+        &setup(),
+        "tmpfs_has_quota() { true; }\nmountpoint() { false; }\nfindmnt() { echo ext4; }\nwrite_file() { cat >/dev/null; CHANGED=1; }\nsystemctl() { :; }",
+        "step_run_root",
+    );
+    assert!(!ok && out.contains("is not the set-up's tmpfs"), "{out}");
+    // The undo: a root still mounted after the unit stopped is refused.
+    let (ok, out, _dir) = run_in(
+        &undo(),
+        "systemctl() { echo \"ran systemctl $*\"; }\nmountpoint() { true; }",
+        "unmount_run_root",
+    );
+    assert!(!ok && out.contains("still a mount point"), "{out}");
+    assert!(
+        out.contains("ran systemctl disable --now -- run-openseat\\x2dctr.mount"),
+        "{out}"
+    );
 }

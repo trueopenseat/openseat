@@ -817,6 +817,66 @@ async fn a_first_deployment_makes_its_space_public_only_where_the_hub_allows_it(
     assert_eq!(hub.reload(space.id).await.visibility, Visibility::AllUsers);
 }
 
+/// The check of `public` spaces is asked again when the deployment
+/// becomes active (C50): a protection found missing while it was built
+/// keeps the space from becoming public. The deployment still succeeds,
+/// and its log says why the visibility was not applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_protection_found_missing_during_the_build_keeps_the_space_from_becoming_public() {
+    let hub = Hub::new().await;
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = asked.clone();
+    // The plan asks first and is let through; the activation is refused.
+    hub.deployer.set_public_check(std::sync::Arc::new(move || {
+        if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorCode::IsolationProtectionMissing,
+                "public spaces are not available here",
+            ))
+        }
+    }));
+    let space = hub.space("sales").await;
+    let public = project("sales", "[access]\nvisibility = \"public\"\n");
+    let begun = hub.begin(space.id, &fastapi_files(&public, MAIN_PY)).await;
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Succeeded, "{ended:?}");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let stored = hub.reload(space.id).await;
+    assert_eq!(stored.visibility, Visibility::Private);
+    assert!(stored.active_version_id.is_some());
+    let lines = hub.log_lines(begun.id);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("was not applied")
+                && l.contains("public spaces are not available here")),
+        "{lines:?}"
+    );
+}
+
+/// A deployer that was given no check of `public` spaces makes none
+/// public (C50): the Hub always gives its deployer one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployer_without_a_check_of_public_spaces_makes_none_public() {
+    let hub = Hub::without_public_check().await;
+    assert!(!hub.deployer.has_public_check());
+    let space = hub.space("sales").await;
+    let public = project("sales", "[access]\nvisibility = \"public\"\n");
+    let begun = hub.begin(space.id, &fastapi_files(&public, MAIN_PY)).await;
+    let ended = hub.finish(begun.id).await;
+    let error = hub
+        .assert_failed(&ended, ErrorCode::IsolationProtectionMissing, Phase::Plan)
+        .await;
+    assert!(
+        error.message.contains("no check of public spaces"),
+        "{}",
+        error.message
+    );
+    assert_eq!(hub.reload(space.id).await.visibility, Visibility::Private);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backend_without_a_required_protection_fails_before_anything_is_built_on_it() {
     let first = Hub::new().await;

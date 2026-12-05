@@ -998,3 +998,84 @@ fn an_archive_is_unpacked_only_into_an_empty_directory() {
     assert!(!into.join("d/x").exists());
     scene.untouched();
 }
+
+// ------------------------------------------- attacks of the second review
+
+/// S6: a sparse file of 512 MiB that takes no room is not written out as
+/// 512 MiB of zeros; a small hole is.
+#[test]
+fn a_sparse_file_is_not_written_out_as_zeros() {
+    let scene = Scene::new();
+    std::fs::write(scene.tree.join("small"), b"x").unwrap();
+    let small = std::fs::OpenOptions::new()
+        .write(true)
+        .open(scene.tree.join("small"))
+        .unwrap();
+    small.set_len(1024 * 1024).unwrap();
+    let (packed, _) = scene.pack();
+    assert!(packed.is_ok(), "{packed:?}");
+
+    let big = std::fs::File::create(scene.tree.join("big")).unwrap();
+    big.set_len(512 << 20).unwrap();
+    assert!(
+        big.metadata().unwrap().blocks() < 64,
+        "the file system made it whole"
+    );
+    let started = std::time::Instant::now();
+    let (packed, bytes) = scene.pack();
+    let refusal = packed.unwrap_err();
+    assert_eq!(refusal.entry, "big", "{refusal}");
+    assert!(refusal.reason.contains("sparse"), "{refusal}");
+    assert!(
+        bytes.len() < 4 * 1024 * 1024,
+        "{} bytes written",
+        bytes.len()
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    scene.untouched();
+}
+
+/// S7: an archive that comes back to a directory it has left would write
+/// into it after it was given its owner and mode.
+#[test]
+fn an_archive_that_comes_back_to_a_directory_it_left_is_refused() {
+    let scene = Scene::new();
+    let bytes = archive_of(&[
+        (b"a/", b'5', 0o755, b"", b""),
+        (b"a/x", b'0', 0o644, b"x", b""),
+        (b"b/", b'5', 0o755, b"", b""),
+        (b"a/y", b'0', 0o644, b"y", b""),
+    ]);
+    scene.unpack_refused(&bytes, "a/y", "has left already");
+    assert!(!scene.root.join("into/a/y").exists());
+}
+
+/// S7: a second name of a link, outside the tree, is not changed by
+/// giving the tree away: the link is refused.
+#[test]
+fn a_link_with_a_second_name_is_refused() {
+    let scene = Scene::new();
+    std::os::unix::fs::symlink("canary", scene.tree.join("l")).unwrap();
+    std::fs::hard_link(scene.tree.join("l"), scene.outside.join("l2")).unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(scene.outside.join("l2"))
+            .unwrap()
+            .nlink(),
+        2
+    );
+    let scene = Scene {
+        before: snapshot(&scene.outside),
+        ..scene
+    };
+    scene.refused("l", "hard link");
+    let other = if is_root() {
+        65534
+    } else {
+        rustix::process::getuid().as_raw()
+    };
+    let given = walk::give_to(scene.tree_fd().as_fd(), other, other).unwrap_err();
+    assert!(given.to_string().contains("`l`"), "{given}");
+    let finished = walk::make_read_only(scene.tree_fd().as_fd()).unwrap_err();
+    assert!(finished.to_string().contains("`l`"), "{finished}");
+    scene.untouched();
+}

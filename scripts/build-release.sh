@@ -222,6 +222,9 @@ put 0755 "$shim" usr/lib/openseat/shim
 # made by scripts/seccomp.sh; CI checks that it is what the script makes.
 jq -e '.defaultAction and (.syscalls | length > 0)' packaging/seccomp.json >/dev/null ||
     die "packaging/seccomp.json is not a system-call filter; run scripts/seccomp.sh"
+seccomp_pin=$(sed -n 's/^SECCOMP_SHA256="\([0-9a-f]*\)"$/\1/p' scripts/verify-release.sh)
+[ "$(sha256sum packaging/seccomp.json | cut -d' ' -f1)" = "$seccomp_pin" ] ||
+    die "packaging/seccomp.json does not have the SHA-256 that scripts/verify-release.sh pins ($seccomp_pin); run scripts/seccomp.sh"
 put 0644 packaging/seccomp.json usr/lib/openseat/seccomp.json
 strip --strip-unneeded "$pkg/usr/bin/openseat-hub" "$pkg/usr/bin/openseat" \
     "$pkg/usr/lib/openseat/openseat-helper" "$pkg/usr/lib/openseat/openseat-pam" \

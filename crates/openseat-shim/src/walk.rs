@@ -4,7 +4,7 @@
 //! The rules are the helper's (C77): a tree may hold directories, regular
 //! files and symbolic links, and nothing else. It is refused, naming the
 //! entry, when it holds a socket, a pipe or a device, a file with a
-//! set-user-id or set-group-id bit, a file with more than one hard link, a
+//! set-user-id or set-group-id bit, a file or link with more than one hard link, a
 //! mount point, a name with a control character (a newline among them),
 //! or more levels, entries or bytes than its [`Limits`] allow. A symbolic
 //! link is kept as a link: it is counted, never followed, and what it
@@ -272,6 +272,12 @@ impl Walk<'_> {
                 self.give(Kind::File, parent, &name, &stat, None)
             }
             FileType::Symlink => {
+                // A second name of a link (a hard link to it) may lie
+                // outside the tree; giving the link an owner would change
+                // that one too.
+                if stat.st_nlink != 1 {
+                    return Err(self.refuse("has more than one hard link"));
+                }
                 self.summary.links += 1;
                 self.give(Kind::Link, parent, &name, &stat, None)
             }
@@ -358,6 +364,9 @@ pub(crate) fn chown_link_at(
     if file_type(&stat) != FileType::Symlink || seen.is_some_and(|seen| !same_file(seen, &stat)) {
         return Err("was swapped for something else while the tree was read".to_owned());
     }
+    if stat.st_nlink != 1 {
+        return Err("has more than one hard link".to_owned());
+    }
     rustix::fs::chownat(
         &link,
         "",
@@ -381,6 +390,12 @@ fn strip_attributes(fd: BorrowedFd<'_>) -> Result<(), String> {
             Err(e) => return Err(format!("cannot lose its ACL: {e}")),
         }
     }
+    foreign_attributes(fd)
+}
+
+/// Refuses an open file or directory with an extended attribute of the
+/// `user` or `trusted` namespace. The reason on failure.
+fn foreign_attributes(fd: BorrowedFd<'_>) -> Result<(), String> {
     let mut list = vec![0u8; 64 * 1024];
     let length = match rustix::fs::flistxattr(fd, &mut list[..]) {
         Ok(length) => length,
@@ -466,6 +481,158 @@ pub fn give_to(tree: BorrowedFd<'_>, uid: u32, gid: u32) -> io::Result<()> {
     })
     .map_err(io::Error::other)?;
     give(tree).map_err(|why| io::Error::other(format!("the tree's top {why}")))
+}
+
+/// A user and its group, as an entry of a tree is owned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ids {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl Ids {
+    fn owns(self, stat: &Stat) -> bool {
+        stat.st_uid == self.uid && stat.st_gid == self.gid
+    }
+}
+
+/// What [`give_between`] does to an entry, from what `fstat` says of the
+/// descriptor that is then changed: `Ok(true)` to give it, `Ok(false)` to
+/// accept it as it is, or the reason it stops the walk.
+fn judge(stat: &Stat, from: Option<Ids>, to: Ids) -> Result<bool, String> {
+    if file_type(stat) != FileType::Symlink && stat.st_mode & 0o6000 != 0 {
+        return Err("has a set-user-id or set-group-id bit".to_owned());
+    }
+    if to.owns(stat) {
+        return Ok(false);
+    }
+    if from.is_some_and(|from| from.owns(stat)) {
+        return Ok(true);
+    }
+    Err(format!(
+        "belongs to user {} and group {}, which is neither the giver nor the receiver",
+        stat.st_uid, stat.st_gid
+    ))
+}
+
+/// Gives every entry beneath the top of the tree that belongs to `from`
+/// (user and group) to `to`, and accepts one that is `to`'s already: a
+/// walk that was interrupted is repeated to its end. Changes no mode. The
+/// top itself is not changed: [`give_one`] does that, before or after, as
+/// the caller needs.
+///
+/// The tree rules hold ([`check`]): a socket, pipe or device, a file with
+/// a set-user-id or set-group-id bit, a file with more than one hard link,
+/// a mount point or a name with a control character stops the walk, as
+/// does a directory with a set-user-id or set-group-id bit and an entry
+/// that belongs to anyone but `from` or `to`. A symbolic link is given as
+/// a link, through a descriptor of the link itself; what it points to is
+/// never looked at. POSIX ACLs are removed from what is given, and an
+/// entry with an extended attribute of the `user` or `trusted` namespace
+/// stops the walk.
+///
+/// Every check of an entry that is changed is made with `fstat` on the
+/// open descriptor that is then changed, and that descriptor is the entry
+/// that the walk saw (device and inode): a name swapped meanwhile cannot
+/// redirect a change. With `change` false the walk changes nothing and
+/// only checks, extended attributes included (it opens each regular file
+/// to read them); a refusal then leaves the tree as it was.
+/// A refusal of a walk that changes can leave it partly given.
+pub fn give_between(
+    tree: BorrowedFd<'_>,
+    from: Option<Ids>,
+    to: Ids,
+    change: bool,
+) -> Result<Summary, Refusal> {
+    let (uid, gid) = (Uid::from_raw(to.uid), Gid::from_raw(to.gid));
+    let give = |fd: BorrowedFd<'_>| -> Result<(), String> {
+        let stat = rustix::fs::fstat(fd).map_err(|e| format!("cannot be looked at: {e}"))?;
+        if !judge(&stat, from, to)? {
+            return Ok(());
+        }
+        strip_attributes(fd)?;
+        rustix::fs::fchown(fd, Some(uid), Some(gid)).map_err(|e| format!("cannot be given: {e}"))
+    };
+    if !change {
+        foreign_attributes(tree)
+            .map_err(|why| Refusal::new("", format!("the tree's top {why}")))?;
+    }
+    visit(tree, UNLIMITED, &mut |entry| {
+        // What `statat` saw decides early, and changes nothing.
+        judge(entry.stat, from, to).map_err(|why| entry.refuse(why))?;
+        if !change {
+            // The attributes that would stop the walk later, looked at
+            // through the entry's own descriptor.
+            let checked = match entry.kind {
+                Kind::Leave => match entry.dir {
+                    Some(dir) => foreign_attributes(dir),
+                    None => return Err(entry.refuse("was not opened")),
+                },
+                Kind::File => foreign_attributes(open_file(entry)?.as_fd()),
+                Kind::Enter | Kind::Link => Ok(()),
+            };
+            return checked.map_err(|why| entry.refuse(why));
+        }
+        match entry.kind {
+            Kind::Enter => Ok(()),
+            Kind::Leave => match entry.dir {
+                Some(dir) => give(dir).map_err(|why| entry.refuse(why)),
+                None => Err(entry.refuse("was not opened")),
+            },
+            Kind::File => {
+                let file = open_file(entry)?;
+                give(file.as_fd()).map_err(|why| entry.refuse(why))
+            }
+            Kind::Link => give_link(entry, from, to),
+        }
+    })
+}
+
+/// Gives the link of `entry` through an `O_PATH | O_NOFOLLOW` descriptor
+/// of the link itself, checked with `fstat` to be the link that was seen
+/// and to belong to `from`.
+fn give_link(entry: &Entry<'_>, from: Option<Ids>, to: Ids) -> Result<(), Refusal> {
+    let link = rustix::fs::openat(
+        entry.parent,
+        entry.name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| entry.refuse(format!("cannot be opened: {e}")))?;
+    let stat =
+        rustix::fs::fstat(&link).map_err(|e| entry.refuse(format!("cannot be looked at: {e}")))?;
+    if file_type(&stat) != FileType::Symlink || !same_file(entry.stat, &stat) {
+        return Err(entry.refuse("was swapped for something else while the tree was read"));
+    }
+    if !judge(&stat, from, to).map_err(|why| entry.refuse(why))? {
+        return Ok(());
+    }
+    rustix::fs::chownat(
+        &link,
+        "",
+        Some(Uid::from_raw(to.uid)),
+        Some(Gid::from_raw(to.gid)),
+        AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(|e| entry.refuse(format!("cannot be given its owner: {e}")))
+}
+
+/// Gives the open directory `fd` to `to` if it belongs to `from`,
+/// accepts it if it is `to`'s already, and refuses it otherwise, as
+/// [`give_between`] does for each entry: the top of a tree.
+pub fn give_one(fd: BorrowedFd<'_>, from: Option<Ids>, to: Ids) -> io::Result<()> {
+    let stat = rustix::fs::fstat(fd)?;
+    if file_type(&stat) != FileType::Directory {
+        return Err(io::Error::other("the tree's top is not a directory"));
+    }
+    let wanted =
+        judge(&stat, from, to).map_err(|why| io::Error::other(format!("the tree's top {why}")))?;
+    if !wanted {
+        return Ok(());
+    }
+    strip_attributes(fd).map_err(|why| io::Error::other(format!("the tree's top {why}")))?;
+    rustix::fs::fchown(fd, Some(Uid::from_raw(to.uid)), Some(Gid::from_raw(to.gid)))
+        .map_err(io::Error::from)
 }
 
 fn failed(what: &str, name: &[u8], e: Errno) -> io::Error {

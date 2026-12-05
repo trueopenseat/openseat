@@ -3,10 +3,12 @@
 //!
 //! A test runs each method with the recording executor and fails unless
 //! the first statement of its transaction is the guard named here, and
-//! fails for a write method that this table leaves out. 5.1-B2 adds the
-//! methods of its repositories.
+//! fails for a write method that this table leaves out.
 
-use super::{accounts, events, leases, providers, saml, sessions};
+use super::{
+    accounts, backends, events, hub_socket, integrations, leases, providers, rebuilds, runs, saml,
+    schedules, sessions, spaces,
+};
 
 /// How a transaction keeps its decision at READ COMMITTED (§1, P8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +43,7 @@ pub enum Guard {
     Advisory(&'static str),
 }
 
-/// Every write method of the repositories written so far.
+/// Every write method of the store.
 pub const KINDS: &[(&str, Kind, Guard)] = &[
     // accounts.rs
     (
@@ -187,6 +189,195 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("set_environment_state", Kind::R, Guard::None),
     ("touch_environment", Kind::R, Guard::None),
     ("delete_environment", Kind::R, Guard::None),
+    // spaces.rs
+    ("insert_space", Kind::O, Guard::First(accounts::LOCK_USER)),
+    ("update_space", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    (
+        "delete_space",
+        Kind::P,
+        Guard::First(spaces::LOCK_SPACE_TO_DELETE),
+    ),
+    (
+        "delete_space_cascade",
+        Kind::P,
+        Guard::First(spaces::LOCK_SPACE_TO_DELETE),
+    ),
+    ("put_access_rule", Kind::R, Guard::None),
+    ("delete_access_rule", Kind::R, Guard::None),
+    (
+        "replace_access_rules",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
+    (
+        "change_secret",
+        Kind::R,
+        Guard::First(spaces::RAISE_SECRETS_REVISION),
+    ),
+    (
+        "change_secrets",
+        Kind::R,
+        Guard::First(spaces::RAISE_SECRETS_REVISION),
+    ),
+    // addresses.rs
+    ("insert_address", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    ("delete_address", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    (
+        "set_primary_address",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
+    // deploys.rs
+    ("insert_bundle", Kind::R, Guard::None),
+    ("delete_bundle", Kind::R, Guard::None),
+    ("lock_space", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    ("update_deployment", Kind::R, Guard::None),
+    ("insert_change", Kind::R, Guard::None),
+    ("update_change", Kind::R, Guard::None),
+    ("insert_version", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    ("delete_version", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    // foreign.rs
+    (
+        "put_foreign_bundle",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
+    ("delete_foreign_bundle", Kind::R, Guard::None),
+    // hub_socket.rs
+    ("put_attachment", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    (
+        "delete_attachment",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
+    ("owner_changed", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    ("put_grant", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    ("delete_grant", Kind::R, Guard::None),
+    ("touch_grant", Kind::R, Guard::None),
+    (
+        "set_self_access",
+        Kind::R,
+        Guard::First(hub_socket::PUT_SELF_ACCESS),
+    ),
+    (
+        "update_title_settings_and_self_access",
+        Kind::R,
+        Guard::First(hub_socket::UPDATE_TITLE_AND_SETTINGS),
+    ),
+    ("set_approved", Kind::R, Guard::None),
+    // integrations.rs
+    ("insert_integration", Kind::R, Guard::None),
+    ("update_integration", Kind::R, Guard::None),
+    (
+        "delete_integration",
+        Kind::P,
+        Guard::First(integrations::LOCK_INTEGRATION_TO_DELETE),
+    ),
+    ("put_connection", Kind::O, Guard::First(accounts::LOCK_USER)),
+    (
+        "replace_connection_tokens",
+        Kind::O,
+        Guard::First(accounts::LOCK_USER),
+    ),
+    ("set_connection_state", Kind::R, Guard::None),
+    (
+        "delete_connection",
+        Kind::O,
+        Guard::First(accounts::LOCK_USER),
+    ),
+    ("put_source", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    ("try_followed_commit", Kind::R, Guard::None),
+    ("undo_followed_try", Kind::R, Guard::None),
+    ("note_tried_commit", Kind::R, Guard::None),
+    ("give_up_tried_commit", Kind::R, Guard::None),
+    ("stop_following", Kind::R, Guard::None),
+    ("record_sign_in", Kind::R, Guard::None),
+    ("delete_source", Kind::R, Guard::None),
+    ("set_deployment_source", Kind::R, Guard::None),
+    ("reseal_secret", Kind::R, Guard::None),
+    ("reseal_integration_secret", Kind::R, Guard::None),
+    ("reseal_connection", Kind::R, Guard::None),
+    // mail.rs
+    (
+        "put_mail_settings",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
+    ("end_run", Kind::R, Guard::First(runs::UPDATE_RUN)),
+    ("enqueue_follow_mail", Kind::R, Guard::None),
+    ("mark_mail_done", Kind::R, Guard::None),
+    ("delete_mail", Kind::R, Guard::None),
+    ("postpone_mail", Kind::R, Guard::None),
+    ("add_mail_count", Kind::R, Guard::None),
+    ("delete_mail_counts_before", Kind::R, Guard::None),
+    ("set_mail_off", Kind::R, Guard::None),
+    // runs.rs
+    ("insert_run", Kind::R, Guard::None),
+    ("update_run", Kind::R, Guard::First(runs::UPDATE_RUN)),
+    ("prune_runs", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    ("set_deployment_run", Kind::R, Guard::None),
+    ("insert_output", Kind::R, Guard::None),
+    ("publish_output", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    (
+        "activate_job_version",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
+    (
+        "activate_job_version_with",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
+    ("delete_output", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    ("put_stray_unit", Kind::N, Guard::None),
+    ("delete_stray_unit", Kind::R, Guard::None),
+    // schedules.rs
+    ("forget_schedule_nexts", Kind::R, Guard::None),
+    ("set_schedule_next", Kind::R, Guard::None),
+    ("set_schedule_paused", Kind::R, Guard::None),
+    ("fire_schedule", Kind::R, Guard::First(schedules::FIRE)),
+    ("reset_schedule_mark", Kind::R, Guard::None),
+    // variants.rs: one transaction per space, each under its guard.
+    (
+        "purge_gone_variants",
+        Kind::B,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
+    // backends.rs
+    (
+        "record_backends_at_start",
+        Kind::K,
+        Guard::Advisory(backends::FIRST_START.0),
+    ),
+    (
+        "assign_before_first_start",
+        Kind::K,
+        Guard::Advisory(backends::FIRST_START.0),
+    ),
+    (
+        "sync_backends",
+        Kind::R,
+        Guard::First(backends::ADD_BACKEND),
+    ),
+    ("set_backend_state", Kind::R, Guard::None),
+    (
+        "update_space_moved",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
+    ("assign_unassigned", Kind::N, Guard::None),
+    ("record_space_backend", Kind::R, Guard::None),
+    ("set_space_backend", Kind::R, Guard::None),
+    ("record_protections", Kind::R, Guard::None),
+    // rebuilds.rs
+    (
+        "insert_rebuild",
+        Kind::R,
+        Guard::First(rebuilds::INSERT_REBUILD),
+    ),
+    ("update_rebuild_space", Kind::R, Guard::None),
+    ("finish_rebuild", Kind::R, Guard::None),
+    ("end_rebuild", Kind::R, Guard::None),
 ];
 
 /// The kind and guard of a method; `None` for one the table leaves out.

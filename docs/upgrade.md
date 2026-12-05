@@ -383,7 +383,14 @@ What happens, and what the test checks:
     so a Hub that is not yet restarted keeps working while the helper is
     replaced; such a request cannot name a Hub socket directory. The new
     Hub refuses an old helper, which is why the package restarts the helper
-    first.
+    first. From stage 4 the helper speaks protocol 4, which adds the three
+    operations of a move (`space_data_empty`, `hand_over_space`,
+    `take_space`); every older operation is still sent and answered in the
+    version that has it, so a Hub and a helper one release apart still
+    work, and a Hub with an older helper only does not move spaces (its
+    message says to upgrade `openseat-helper`). The package also adds
+    `/var/lib/openseat/moving` (`openseat:openseat`, 0700), where a space's
+    data waits while it moves between backends.
 *   **The Hub socket.** Instances that ran before the upgrade were started
     without a Hub socket directory, and get none while they run: they have
     no `OPENSEAT_HUB_SOCKET`. Redeploy a space, or restart its instances, to

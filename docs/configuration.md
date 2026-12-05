@@ -77,10 +77,10 @@ PostgreSQL; [postgres.md](./postgres.md) says how to prepare a server.
 | `schema` | text | `"openseat"` | The schema of the Hub's tables: lower-case letters, digits and `_`. The role's `search_path` must name this schema and nothing else. The Hub never writes it into SQL. |
 | `password_file` | path | unset | The file that holds the role's password. Unset for sign-in by client certificate, or over a socket with `peer`. See below. |
 | `tls` | `"verify-full"`, `"verify-ca"` or `"disable"` | `"verify-full"` | How the connection is protected. `"verify-full"`: the server's certificate must chain to a trusted CA and name `host`. `"verify-ca"`: written for a certificate that does not name the host; the client of this release checks the name all the same, so it behaves as `"verify-full"`. `"disable"`: no TLS, accepted only when `host` is a socket directory. |
-| `tls_ca_file` | path | unset | CA certificates in PEM to trust for the server. They are trusted in addition to the system's CAs, not in their place. |
+| `tls_ca_file` | path | unset | CA certificates in PEM to trust for the server. They are trusted in addition to the system's CAs, not in their place. The system's CAs are read from the files that `SSL_CERT_FILE` and `SSL_CERT_DIR` in the Hub's environment name when either is set, as OpenSSL does, and from the system's store otherwise. |
 | `tls_client_cert` | path | unset | A client certificate in PEM, X.509 version 3. Give it with `tls_client_key`, or neither. |
 | `tls_client_key` | path | unset | The key of `tls_client_cert`. The file is checked as the password file is. |
-| `pool_size` | number | `16` | Connections in all, from 2 to 1000: about three quarters for requests, the rest for background work and readiness; the Hub's lease of the database takes one more. |
+| `pool_size` | number | `16` | Connections in all, from 2 to 1000, the Hub's lease of the database included: one for the lease, and of the rest a fifth for background work and readiness and the others for requests (12, 3 and 1 of 16). The Hub uses at least 3, also when this says 2. |
 | `connect_timeout` | duration | `"5s"` | How long to wait to connect, and for a free connection. From `"1s"` to `"1h"`, as are the two below. |
 | `statement_timeout` | duration | `"30s"` | Sent to the server at connection. The Hub's own limit on one call is this and 5 seconds. |
 | `lock_timeout` | duration | `"5s"` | Sent to the server at connection: how long a write waits for a lock. |
@@ -817,11 +817,14 @@ whatever socket it is given.
 | `allow_unprotected` | true or false | `false` | For a test on this machine only. A Hub with an unprotected backend (see [`safeguards.backend_unprotected`](troubleshooting.md#safeguardsbackend_unprotected)) withholds external tokens and refuses to store secrets, integrations and connections; this key lifts that, so that every publisher gets every external token. It is accepted only with a loopback `server.listen` and `server.hub_host = "localhost"` or another loopback name. It also lifts the refusal to start over stored secrets, integrations and connections and over credential files. Every start logs a warning while it is set. |
 
 On a Hub with a `process` backend, content runs as the Hub's user. The
-configuration file and its directory must then not be writable by that
-user: content could set `allow_unprotected` for the next start. Make
-them root's, writable by root alone; `openseat-hub check` warns when the
-Hub's user (the owner of `server.data_dir`) can change or replace the
-file. The container image's configuration is root's already.
+configuration file and every directory above it must then not be
+writable by that user: content could set `allow_unprotected` for the
+next start. Make them root's, writable by root alone. `openseat-hub
+check`, the start log and the warnings of `openseat admin status` warn
+when the Hub's user (the owner of `server.data_dir`, with its primary and
+supplementary groups) can change the file, or replace it, a symbolic
+link to it, or a directory on the way from the root. The container
+image's configuration is root's already.
 
 A backend is *unprotected* when its probe or its declarations establish,
 for instances or for builds, `distinct_identity` missing or partial, or

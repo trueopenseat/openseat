@@ -6,7 +6,7 @@ use crate::repo::{Store, StoreError};
 use openseat_types::api::integrations::{ConnectionState, IntegrationKind, Template};
 use openseat_types::id::{ConnectionId, IntegrationId};
 
-pub(crate) fn integration(name: &str) -> Integration {
+pub fn integration(name: &str) -> Integration {
     Integration {
         id: IntegrationId::new(),
         created_at: T0,
@@ -34,7 +34,7 @@ fn tokens(n: u8) -> SealedTokens {
     }
 }
 
-pub(crate) fn connection(user: &crate::model::User, integration: &Integration) -> Connection {
+pub fn connection(user: &crate::model::User, integration: &Integration) -> Connection {
     Connection {
         id: ConnectionId::new(),
         created_at: T0,
@@ -525,7 +525,7 @@ pub async fn following_a_source<S: Store>(store: &S) {
     assert_eq!(store.last_sign_in(bob.id).await.unwrap(), Some(T0 + 10));
 }
 
-pub(crate) fn grant_of(
+pub fn grant_of(
     user: &crate::model::User,
     space: &crate::model::Space,
     integration: &Integration,
@@ -546,7 +546,7 @@ pub(crate) fn grant_of(
     }
 }
 
-pub(crate) fn attachment_of(
+pub fn attachment_of(
     space: &crate::model::Space,
     integration: &Integration,
     way: openseat_types::api::hub_socket::AttachedAs,

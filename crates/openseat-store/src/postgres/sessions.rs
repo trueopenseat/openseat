@@ -9,7 +9,7 @@ use sqlx::postgres::PgRow;
 
 /// The guards of the deletes of sessions: the sessions to delete, locked
 /// in id order, so that no content session or code can be inserted for
-/// one of them meanwhile (M-3).
+/// one of them meanwhile (M-3). Only the sessions they lock are deleted.
 pub(crate) const LOCK_SESSION: &str =
     "SELECT id FROM sessions WHERE id = $1 ORDER BY id FOR UPDATE";
 pub(crate) const LOCK_SESSIONS_OF_USER: &str = "SELECT id FROM sessions
@@ -143,8 +143,14 @@ macro_rules! delete_sessions {
         let which = $which;
         let (lock, list) = which.statements();
         with_retry!($store, $method, |tx| {
-            tx.guard_row(which.bind(sql(lock))).await?;
-            let ids: Vec<String> = tx.all(which.bind(sql(list)), id_from).await?;
+            let locked = tx.guard_ids(which.bind(sql(lock))).await?;
+            let mut ids: Vec<String> = tx.all(which.bind(sql(list)), id_from).await?;
+            // A session the list sees but the guard did not lock came
+            // after the guard, and stays: nothing holds it back from a
+            // content session or a code being inserted for it.
+            if let Some(locked) = locked {
+                ids.retain(|id| locked.contains(id));
+            }
             tx.execute(sql(DELETE_CODES_OF).bind(&ids)).await?;
             tx.execute(sql(DELETE_CONTENT_SESSIONS_OF).bind(&ids))
                 .await?;

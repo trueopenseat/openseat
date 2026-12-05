@@ -20,8 +20,9 @@
 #      file with no program interpreter. On a machine of the package's
 #      architecture, `shim selftest` runs. Beside it, the system-call
 #      filter (/usr/lib/openseat/seccomp.json) is root's, mode 0644, and
-#      names a default action. This needs dpkg-deb and od; where dpkg-deb
-#      is missing it is said and skipped.
+#      has the SHA-256 pinned below (SECCOMP_SHA256): the filter that
+#      scripts/seccomp.sh makes from its pinned source. This needs
+#      dpkg-deb and od; where dpkg-deb is missing it is said and skipped.
 # A file that SHA256SUMS lists and that is not there is named and skipped;
 # at least one must be there. A file SHA256SUMS does not list is not
 # checked and is not named.
@@ -124,6 +125,10 @@ check_shim() {
 
 # check_seccomp PACKAGE: the filter of the `podman` kind is in the package,
 # root's, mode 0644, and is a filter.
+# The SHA-256 of packaging/seccomp.json, written by scripts/seccomp.sh and
+# checked by its --check in CI.
+SECCOMP_SHA256="41219dc03a6451c2cfc1d2820e574bd57f00f9151495ae694bc6cdc81f9b7df9"
+
 check_seccomp() {
     local package=$1 line
     line=$(dpkg-deb -c "$package" </dev/null | awk '$NF == "./usr/lib/openseat/seccomp.json" { print $1, $2 }')
@@ -132,9 +137,11 @@ check_seccomp() {
         die "/usr/lib/openseat/seccomp.json in $package is $line, not root's with mode 0644"
     dpkg-deb --fsys-tarfile "$package" </dev/null | tar -x -C "$scratch/deb" ./usr/lib/openseat/seccomp.json ||
         die "cannot read /usr/lib/openseat/seccomp.json in $package"
-    grep -q '"defaultAction"' "$scratch/deb/usr/lib/openseat/seccomp.json" ||
-        die "/usr/lib/openseat/seccomp.json in $package is not a system-call filter"
-    echo "$package: the system-call filter is root's, mode 0644"
+    local sha
+    sha=$(sha256sum "$scratch/deb/usr/lib/openseat/seccomp.json" | cut -d' ' -f1)
+    [ "$sha" = "$SECCOMP_SHA256" ] ||
+        die "/usr/lib/openseat/seccomp.json in $package has the SHA-256 $sha, not $SECCOMP_SHA256: it is not the filter scripts/seccomp.sh makes"
+    echo "$package: the system-call filter is root's, mode 0644, and the one scripts/seccomp.sh makes"
 }
 
 fingerprint=

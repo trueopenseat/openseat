@@ -1,6 +1,6 @@
 {
-  "source": "recorded",
-  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
+  "source": "documentation",
+  "note": "Written from the documentation, not recorded. The answer was recorded from Podman 4.9.3 on x86_64 for the create body before the second review of piece 4.3-C added `oom_score_adj` and `r_limits`; the request body is the current one and has not yet been sent to a real Podman. Run tests/research/record-podman-fixtures.sh to record it again.",
   "call": "create",
   "args": {
     "image": "bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731",
@@ -219,7 +219,20 @@
         "."
       ],
       "hostadd": [],
-      "restart_policy": "no"
+      "restart_policy": "no",
+      "oom_score_adj": 500,
+      "r_limits": [
+        {
+          "type": "nofile",
+          "soft": 18446744073709551615,
+          "hard": 18446744073709551615
+        },
+        {
+          "type": "nproc",
+          "soft": 18446744073709551615,
+          "hard": 18446744073709551615
+        }
+      ]
     }
   },
   "response": {

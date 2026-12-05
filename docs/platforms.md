@@ -275,12 +275,22 @@ output and error and nothing else.
 process group, or start a new session, so its group alone is not enough.
 What the shim can reach depends on where it runs:
 
-| | The shim is the first process of the container (pid 1) | Anywhere else (the relay in a unit of the `systemd` backend, the tests) |
+| | The shim is the first process of the container (pid 1) | Anywhere else (only the tests) |
 |---|---|---|
 | At the deadline | `TERM`, and 5 s later `KILL`, to the group and to every other process of the container (`kill(-1)`) | The same signals to the group, its first process and every descendant the shim finds in `/proc` |
 | When the command's first process ends | `KILL` to every other process of the container, then all are reaped; the record is written when none is left | `KILL` to every descendant it finds, until none is left (at most 10 s) |
 | A signal passed on | To the group and to every other process of the container | To the group and its first process |
-| What is sure | No process of the command outlives the shim or the record | Every process that is still a descendant is ended. The shim makes itself the reaper of its descendants, so an orphan stays one. A process found in `/proc` can end, and its id be given to another, before the signal is sent. The unit's own control group ends what is left. |
+| What is sure | No process of the command outlives the shim or the record | Every process that is still a descendant is ended. The shim makes itself the reaper of its descendants, so an orphan stays one. Each process is signalled through a descriptor of it (`pidfd`), and only while its start time (`/proc/<pid>/stat`) is the one read when it was listed: a process that ended and whose id went to another is not signalled. On a kernel without `pidfd_open` (before 5.3) the start time is read just before `kill`, which leaves a short window. |
+
+In production the shim is always pid 1: every container of the `podman`
+kind has a pid namespace of its own. The relay in a unit of the `systemd`
+backend is not the shim program: the unit runs `openseat-helper relay`,
+which uses the shim's relay code but has no sweep and does not make
+itself not dumpable. There the unit's control group (`KillMode=control-group`)
+ends every process, and the unit's system call filter
+(`SystemCallFilter=@system-service`) refuses `ptrace` and
+`process_vm_readv`/`process_vm_writev`. So the column "anywhere else"
+is only what the shim's tests see.
 
 So `podman stop` reaches every process of the container, not only the
 group. The shim stops trying after 10 s, which only a process the kernel
@@ -297,16 +307,43 @@ The command itself, started by `exec`, is dumpable again. This holds
 whatever Yama says; the test host had no Yama, so tracing was allowed
 there by default and the test shows the refusal really comes from this.
 
-**The exit record.** It is written only after the sweep above. The shim
-makes a new file with `O_CREAT | O_EXCL | O_NOFOLLOW` under a random
-name (`.exit.<32 hex digits>` from the kernel's random numbers), writes
-it and renames it over `exit`. A name that is taken is not used; another
-random name is tried, with no fixed number of tries. So a file the
-command planted cannot become the record. As pid 1 no process of the
-command is left when the record is written. Anywhere else, a process that
-escaped the sweep could overwrite the record afterwards; the record is
-evidence there only as far as the unit's control group has ended
-everything.
+The seccomp filter of the `podman` kind keeps `ptrace`,
+`process_vm_readv` and `process_vm_writev` allowed, on purpose: a
+debugger inside a workload (`gdb`, `strace`, `py-spy`) is allowed to
+trace the workload's own processes. Not being dumpable is what keeps it
+off the shim.
+
+**The exit record (C115: no record is better than a planted one).**
+The command runs as the same user as the shim and can write in the
+directory of the record, so it can plant a file at `exit`. Before the
+command starts, the shim reserves the record: a new file under a random
+name (`.exit.<32 hex digits>` from the kernel's random numbers), made with
+`O_CREAT | O_EXCL | O_NOFOLLOW`, with 256 bytes written (every record is
+shorter), synced and held open. A name that is taken is not used; another
+random name is tried, with no fixed number of tries. After the sweep
+above, the shim:
+
+1.  removes whatever lies at `exit` (a file, a link, a directory with what
+    it holds);
+2.  checks that its own name still leads to the file it holds: same
+    device and inode, one link;
+3.  writes the record through its descriptor from the start, cuts the
+    file to the record's length, gives it mode 0640 and no ACL, and syncs
+    it;
+4.  renames it over `exit`, and checks that `exit` is then that file.
+
+If any step fails there is no record: the reserved name and whatever lies
+at `exit` are removed as far as they can be. If the record could not be
+reserved at all (the file system was already full), the command still
+runs, and at its end whatever lies at `exit` is removed. So a command
+that fills the file system cannot stop the write, and a record the
+command left is never what remains; a missing record means the instance
+is lost (C97). A directory at `exit` that the shim cannot remove (one
+holding a directory of mode 0000) means no record too.
+
+As pid 1 no process of the command is left when the record is written.
+Anywhere else (only the tests), a process that escaped the sweep could
+replace the record afterwards.
 
 If the log cannot be opened, the environment file cannot be read, the
 relay cannot listen or the command cannot be started, the record says so:
@@ -316,18 +353,38 @@ file is removed on every path, also when the shim fails early.
 An OOM kill of the shim itself (the first process) leaves no record. For
 4.3-F that is a run whose record is missing: "lost" under C97.
 
-**`selftest`.** The 10 s limit is absolute: it covers both the program
-ending and its output closing. At the limit, or when the program has
-ended, the shim kills everything the program started (the sweep above)
-and reports `"ran":false,"error":"did not answer within 10 s"` with the
-output it had.
+**`selftest`.** Each `--version` has one limit of 10 s for both the
+program ending and its output closing. At the limit, or when the program
+has ended, the shim kills everything the program started (the sweep
+above, which can take up to 10 s more for a process the kernel cannot
+end, and 1 s more to collect output) and reports
+`"ran":false,"error":"did not answer within 10 s"` with the output it had.
+So one `--version` takes at most about 21 s, not 10.
+
+`os-release` is read only as a regular file: `/etc/os-release`, else
+`/usr/lib/os-release`, each opened with
+`O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_NOCTTY` and checked with `fstat`,
+within 10 s. A pipe, a device or a link there is not read. Where
+`/etc/os-release` is the usual link to `../usr/lib/os-release`, the
+second is read; an image where both are links reports an empty
+`os_release`.
 
 **`probe`.** Each attempt gives `errno` (the number) and `errno_name`
 (such as `EROFS`) on failure. `open` gives `kind` (`file`, `directory`,
 `link`, ...). `write <dir>` makes its own file with a random name, with
-`O_CREAT | O_EXCL | O_NOFOLLOW`, in the directory opened with
-`O_DIRECTORY | O_NOFOLLOW`, and removes it. `ids` gives `dir_errno` when
-the directory could not be read.
+`O_CREAT | O_EXCL | O_NOFOLLOW`, in the directory, and removes it. `ids`
+gives `dir_errno` when the directory could not be read.
+
+No link is followed in any part of a path given to `open`, `write` or
+`ids`: the path is opened with `openat2` and `RESOLVE_NO_SYMLINKS` (Linux
+5.6 and later), so a link in the image above the target (an image's
+`/srv` leading to a read-only mount) cannot change the answer. A link
+anywhere in the path gives `"errno":40,"errno_name":"ELOOP"` and
+`"refused":"link"` (`"dir_refused":"link"` for `ids`). On a kernel
+without `openat2`, the shim opens the path one part at a time from `/`,
+each part with `O_PATH | O_NOFOLLOW` and checked to be a directory and
+not a link, then opens the last part relative to its directory and
+checks that it is the file it looked at; the answers are the same.
 
 Which values come from the kernel alone, and which the image or another
 process in the container could shape:
@@ -348,7 +405,19 @@ their owner through a descriptor opened on the link itself
 (`O_PATH | O_NOFOLLOW`), checked, then changed, so nothing can be put in
 their place in between. A mount point in the tree is refused by `check`
 and by `remove`, also a bind mount from the same file system.
-`unpack` refuses a directory that is not empty.
+`unpack` refuses a directory that is not empty, and an archive that
+comes back to a directory it has left already (by then the directory has
+its owner and mode, and nothing more is written into it). A link with a
+second hard link is refused, like a file with one: giving it an owner
+would change the other name too, which may lie outside the tree.
+
+`pack` refuses a tree whose sparse files hold more than 64 MiB of holes
+together. The archive has no sparse entries, so a hole would be written
+out as zeros: a file of 60 GiB that takes no room would become 60 GiB of
+archive. The holes are found with `SEEK_DATA` and `SEEK_HOLE` (a file
+with as many blocks as bytes is not looked at further), so a file system
+that compresses is not taken for sparse. `check` does not refuse sparse
+files.
 
 What was run: the shim's tests on Ubuntu 24.04, x86_64, as root and as
 another user, against the debug build and against the static build. As
@@ -362,7 +431,14 @@ run as another user without capabilities, tries `PTRACE_ATTACH`,
 `PTRACE_SEIZE` and reading the shim's `environ` and `mem`, and is refused;
 a command plants files at the names a record could be written to, and the
 record is still the shim's. Mount points (bind mounts on the same file
-system) are refused by `check` and `remove`. The aarch64 shim was built and checked
+system) are refused by `check` and `remove`. The attacks of the second
+review: as root, a small `tmpfs` is mounted as the record's directory,
+and the command plants `exit` and then fills every block, or every inode,
+or the file system is full before the shim starts; the command replaces
+the reserved file by its own, gives it a second name, or writes into it
+(also as pid 1); a pipe is bound onto `os-release` in a mount namespace;
+`probe` is given paths with a link above the target. In every case no
+planted record remains and the answers are the kernel's. The aarch64 shim was built and checked
 for static linking, not run. Not run: the shim in a real container under
 podman.
 
