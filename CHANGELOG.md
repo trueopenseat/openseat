@@ -3317,3 +3317,63 @@ Connecting to an instance without following links (C74).
   piece 4.1-C. `admin backends` can reuse `api::admin::backend_infos`.
 - A SAML key among the credential files: the configuration has no SAML
   key to name.
+
+### Stage 4, piece 4.3-C: the libpod client
+
+The client of the container runtime's API and the body that makes a
+container (C72, C93). No backend uses them yet; the `podman` kind is a
+later piece.
+
+- `openseat_exec::podman::api`: a client of libpod's HTTP API under
+  `/v4.0.0/libpod`, over the runtime's Unix socket, with a fresh
+  HTTP/1.1 connection for every call. It knows fifteen calls, listed in
+  `CALLS`, and no other path. An argument that goes into a path or a
+  query is percent-encoded as one segment or value, so it cannot reach
+  another path. The real connector, `socket_connector`, connects through
+  `connect::connect`: the socket is opened without following a link, and
+  its owner and its listener are checked (C74).
+- Every call has a time limit: `api_timeout`, 30 s for create, a stop's
+  grace plus `api_timeout`, and the caller's limit for a wait. The limit
+  covers connecting, sending and reading the whole answer.
+- An answer longer than 4 MiB is refused. One that says so is refused
+  before its body is read; one that does not is refused after 4 MiB.
+- Each call accepts the statuses libpod 4.9 documents for it. A
+  documented refusal is `ApiError::Status`; any other status, an answer
+  that is not JSON, one cut short and an id that is not an id are
+  `ApiError::Decode`. An argument the client cannot place, and a refused
+  container plan, are `ApiError::Argument`, and nothing is sent. Every
+  error names the call. An error holds at most 300 characters of
+  libpod's own message, escaped, and never the rest of an answer.
+- A refused create names the image.
+- Values that the runtime's checks and liveness read (`rootless`,
+  `selinuxEnabled`, a container's status, its process ids and exit code)
+  are `None` when missing, never a default that looks safe.
+- `openseat_exec::podman::spec`: `ContainerPlan`, `create_body` and
+  `FIELDS`. The body sets every field of §3's table for every role, and
+  `FIELDS` lists them; a body holds exactly those. `userns` and
+  `idmappings` are left out, as the table says. A plan is checked first:
+  the name, the image id (64 hexadecimal digits, never a name), clean
+  absolute paths, labels under `openseat.`, no mount on or over the shim,
+  `/tmp`, `/proc`, `/sys` or `/dev`, the user and the capabilities of the
+  role, and no network for builds, maintenance and the self-test. Values
+  are placed as JSON values; none is formatted into JSON or into an
+  option string.
+- The fixtures in `crates/openseat-exec/tests/fixtures/podman/4.9.3`
+  are written from Podman's documentation, not recorded: no Podman could
+  be run where the piece was built. `manifest.json` and the test's
+  `RECORDED` list say which are recorded, today none.
+  `tests/research/record-podman-fixtures.sh` records them on a runner,
+  and `--extract` takes them from the job's log. `tests/research/run.sh`
+  runs it while it is needed.
+- `create-instance.json` is the reference body of
+  `tests/research/fixtures/podman-create.json` as an instance has it. A
+  test lists each difference with its reason: an instance's command,
+  `LANG`, the Hub's `openseat.` labels, working directory and mounts; the
+  fields the reference left at the default (`cap_add`, `network_options`,
+  `dns_server`, `portmappings`, `expose`, `resource_limits`); and
+  `annotations`, which §3's table does not list.
+- For later pieces: `podman::api::{Client, Connector, socket_connector,
+  Call, CALLS, ApiError, CREATE_TIMEOUT, MAX_BODY}`, the answer types, and
+  `podman::spec::{ContainerPlan, Role, Mount, ImageEnv, Limits, Net,
+  create_body, check, FIELDS, SHIM_PATH, SECCOMP_PATH, PASTA_OPTIONS,
+  MAINT_CAPABILITIES}`.

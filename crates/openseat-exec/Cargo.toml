@@ -16,6 +16,9 @@ test-kind = ["openseat-types/test-kind"]
 
 [dependencies]
 openseat-types.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

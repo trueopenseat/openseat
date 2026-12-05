@@ -1,0 +1,147 @@
+{
+  "source": "documentation",
+  "note": "Written from the documentation, not recorded.",
+  "call": "inspect",
+  "args": {
+    "id": "openseat-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f"
+  },
+  "request": {
+    "method": "GET",
+    "target": "/v4.0.0/libpod/containers/openseat-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f/json",
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "Id": "f391021204b23aa2123e34afa1c6f5170e1417572283709bee253fb9fa0fd3e2",
+      "Created": "2026-12-05T10:00:00.000000000Z",
+      "Path": "/usr/lib/openseat/shim",
+      "Args": [
+        "exec",
+        "--env",
+        "/run/openseat-ctr/i/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f/env",
+        "--log",
+        "/var/lib/openseat-podman/logs/instance-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f.log",
+        "--exit",
+        "/run/openseat-ctr/i/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f/exit",
+        "--",
+        "/bin/sh",
+        "-c",
+        "exec sleep 300"
+      ],
+      "State": {
+        "OciVersion": "1.1.0",
+        "Status": "running",
+        "Running": true,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 4321,
+        "ConmonPid": 4318,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-05T10:00:00.100000000Z",
+        "FinishedAt": "0001-01-01T00:00:00Z",
+        "CgroupPath": "/user.slice/user-997.slice/user@997.service/user.slice/libpod-f391021204b23aa2123e34afa1c6f5170e1417572283709bee253fb9fa0fd3e2.scope",
+        "CheckpointedAt": "0001-01-01T00:00:00Z",
+        "RestoredAt": "0001-01-01T00:00:00Z"
+      },
+      "Image": "e3cc35665ff89db570c6c2a9bf58c672cf016faf77aead5acdbd0e07d23a6b93",
+      "ImageDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "ImageName": "e3cc35665ff89db570c6c2a9bf58c672cf016faf77aead5acdbd0e07d23a6b93",
+      "Rootfs": "",
+      "Pod": "",
+      "Name": "openseat-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
+      "RestartCount": 0,
+      "Driver": "overlay",
+      "OCIRuntime": "crun",
+      "MountLabel": "",
+      "ProcessLabel": "",
+      "AppArmorProfile": "",
+      "EffectiveCaps": [],
+      "BoundingCaps": [],
+      "ExecIDs": [],
+      "Mounts": [],
+      "Dependencies": [],
+      "IsInfra": false,
+      "IsService": false,
+      "Config": {
+        "Hostname": "f391021204b2",
+        "Domainname": "",
+        "User": "10001:10001",
+        "AttachStdin": false,
+        "AttachStdout": false,
+        "AttachStderr": false,
+        "Tty": false,
+        "OpenStdin": false,
+        "StdinOnce": false,
+        "Env": [
+          "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+          "LANG=C.UTF-8",
+          "HOME=/",
+          "HOSTNAME=f391021204b2"
+        ],
+        "Cmd": [
+          "exec",
+          "--env",
+          "/run/openseat-ctr/i/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f/env",
+          "--log",
+          "/var/lib/openseat-podman/logs/instance-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f.log",
+          "--exit",
+          "/run/openseat-ctr/i/3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f/exit",
+          "--",
+          "/bin/sh",
+          "-c",
+          "exec sleep 300"
+        ],
+        "Image": "e3cc35665ff89db570c6c2a9bf58c672cf016faf77aead5acdbd0e07d23a6b93",
+        "Volumes": null,
+        "WorkingDir": "/var/lib/openseat-podman/data/bundles/7c9e6679-7425-40de-944b-e07fc1f90ae7/9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+        "Entrypoint": "/usr/lib/openseat/shim",
+        "OnBuild": null,
+        "Labels": {
+          "openseat.hub": "fixture-hub",
+          "openseat.role": "instance",
+          "openseat.instance_id": "3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
+          "openseat.space_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+          "openseat.version_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+          "openseat.spec_hash": "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+          "openseat.started_at": "1764936000000",
+          "openseat.container_uid": "10001"
+        },
+        "Annotations": {},
+        "StopSignal": 15,
+        "HealthcheckOnFailureAction": "none",
+        "CreateCommand": null,
+        "Umask": "0077",
+        "Timeout": 0,
+        "StopTimeout": 10,
+        "Passwd": true,
+        "sdNotifyMode": "container"
+      },
+      "HostConfig": {
+        "ReadonlyRootfs": true,
+        "LogConfig": {
+          "Type": "none",
+          "Config": null
+        },
+        "NetworkMode": "none",
+        "CapDrop": [
+          "ALL"
+        ],
+        "SecurityOpt": [
+          "no-new-privileges"
+        ],
+        "Memory": 536870912,
+        "MemorySwap": 536870912,
+        "PidsLimit": 256,
+        "CpuQuota": 100000,
+        "CpuPeriod": 100000
+      }
+    }
+  }
+}

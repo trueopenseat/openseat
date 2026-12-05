@@ -1,0 +1,18 @@
+{
+  "source": "documentation",
+  "note": "Written from the documentation, not recorded.",
+  "call": "kill",
+  "args": {
+    "id": "openseat-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f",
+    "signal": 9
+  },
+  "request": {
+    "method": "POST",
+    "target": "/v4.0.0/libpod/containers/openseat-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f/kill?signal=9",
+    "body": null
+  },
+  "response": {
+    "status": 204,
+    "headers": {}
+  }
+}

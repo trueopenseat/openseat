@@ -1,0 +1,75 @@
+{
+  "source": "documentation",
+  "note": "Written from the documentation, not recorded.",
+  "call": "image_inspect",
+  "args": {
+    "name": "docker.io/library/alpine:3.20"
+  },
+  "request": {
+    "method": "GET",
+    "target": "/v4.0.0/libpod/images/docker.io%2Flibrary%2Falpine%3A3.20/json",
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "Id": "e3cc35665ff89db570c6c2a9bf58c672cf016faf77aead5acdbd0e07d23a6b93",
+      "Digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "RepoTags": [
+        "docker.io/library/alpine:3.20"
+      ],
+      "RepoDigests": [
+        "docker.io/library/alpine@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      ],
+      "Parent": "",
+      "Comment": "",
+      "Created": "2025-01-08T12:07:30Z",
+      "Config": {
+        "Env": [
+          "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        ],
+        "Cmd": [
+          "/bin/sh"
+        ],
+        "WorkingDir": "/",
+        "Labels": null
+      },
+      "Version": "",
+      "Author": "",
+      "Architecture": "amd64",
+      "Os": "linux",
+      "Size": 8090000,
+      "VirtualSize": 8090000,
+      "GraphDriver": {
+        "Name": "overlay",
+        "Data": {
+          "UpperDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/x/diff",
+          "WorkDir": "/var/lib/openseat-runtime/.local/share/containers/storage/overlay/x/work"
+        }
+      },
+      "RootFS": {
+        "Type": "layers",
+        "Layers": [
+          "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+        ]
+      },
+      "Labels": null,
+      "Annotations": {},
+      "ManifestType": "application/vnd.docker.distribution.manifest.v2+json",
+      "User": "",
+      "History": [
+        {
+          "created": "2025-01-08T12:07:30Z",
+          "created_by": "CMD [\"/bin/sh\"]",
+          "empty_layer": true
+        }
+      ],
+      "NamesHistory": [
+        "docker.io/library/alpine:3.20"
+      ]
+    }
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "source": "documentation",
+  "note": "Written from the documentation, not recorded.",
+  "call": "delete",
+  "args": {
+    "id": "openseat-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f"
+  },
+  "request": {
+    "method": "DELETE",
+    "target": "/v4.0.0/libpod/containers/openseat-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f?force=true",
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": [
+      {
+        "Id": "f391021204b23aa2123e34afa1c6f5170e1417572283709bee253fb9fa0fd3e2",
+        "Err": null,
+        "RawInput": "openseat-3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f"
+      }
+    ]
+  }
+}
