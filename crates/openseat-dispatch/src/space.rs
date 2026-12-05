@@ -7,9 +7,10 @@ use crate::backoff::Backoff;
 use crate::clock::Clock;
 use crate::instance::{Bound, Instance};
 use crate::rollout::Rollout;
-use crate::scaler::HostBudget;
+use crate::scaler::Budgets;
 use crate::session::{RoutingSessionId, Session};
-use openseat_exec::{Check, DynBackend, InstanceRef, ProbeResult, Status};
+use openseat_exec::set::Backends;
+use openseat_exec::{Check, InstanceRef, ProbeResult, Status};
 use openseat_telemetry::Metrics;
 use openseat_types::api::instances::InstanceState;
 use openseat_types::api::spaces::SpaceState;
@@ -37,13 +38,13 @@ const STOP_RETRY_MS: u64 = 5_000;
 
 /// What every space shares.
 pub(crate) struct Ctx {
-    pub backend: Arc<dyn DynBackend>,
+    pub backend: Arc<Backends>,
     pub clock: Arc<dyn Clock>,
     pub events: Arc<dyn EventSink>,
     pub signer: Arc<dyn Signer>,
     pub metrics: Option<Metrics>,
     pub options: crate::api::DispatchOptions,
-    host: Mutex<HostBudget>,
+    budgets: Mutex<Budgets>,
     /// Backend calls in flight.
     pub in_flight: AtomicUsize,
     /// Set by `shutdown`.
@@ -52,13 +53,13 @@ pub(crate) struct Ctx {
 
 impl Ctx {
     pub fn new(
-        backend: Arc<dyn DynBackend>,
+        backend: Arc<Backends>,
         clock: Arc<dyn Clock>,
         events: Arc<dyn EventSink>,
         signer: Arc<dyn Signer>,
         metrics: Option<Metrics>,
         options: crate::api::DispatchOptions,
-        host: HostBudget,
+        budgets: Budgets,
     ) -> Self {
         Self {
             backend,
@@ -67,16 +68,41 @@ impl Ctx {
             signer,
             metrics,
             options,
-            host: Mutex::new(host),
+            budgets: Mutex::new(budgets),
             in_flight: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
         }
     }
 
-    /// The host budget. Taken only for a moment, and always after a
-    /// space's own lock, never before.
-    pub fn host(&self) -> MutexGuard<'_, HostBudget> {
-        self.host.lock().unwrap_or_else(|e| e.into_inner())
+    /// The budgets. Taken only for a moment, and always after a space's
+    /// own lock, never before.
+    pub fn budgets(&self) -> MutexGuard<'_, Budgets> {
+        self.budgets.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether one more instance of `memory` fits the budget of the
+    /// backend: the host's, or the backend's own.
+    pub fn has_room(&self, backend: &str, memory: u64) -> bool {
+        let budget = self.backend.budget_of(backend);
+        self.budgets().has_room(backend, &budget, memory)
+    }
+
+    /// Takes room for one instance on the backend, if there is any.
+    pub fn try_reserve(&self, backend: &str, memory: u64) -> bool {
+        let budget = self.backend.budget_of(backend);
+        self.budgets().try_reserve(backend, &budget, memory)
+    }
+
+    /// Counts an instance that exists already, whether or not there is
+    /// room for it.
+    pub fn reserve(&self, backend: &str, memory: u64) {
+        let budget = self.backend.budget_of(backend);
+        self.budgets().reserve(&budget, memory);
+    }
+
+    pub fn release(&self, backend: &str, memory: u64) {
+        let budget = self.backend.budget_of(backend);
+        self.budgets().release(&budget, memory);
     }
 }
 
@@ -440,7 +466,7 @@ impl SpaceCore {
         };
         instance.state = state;
         instance.in_use = 0;
-        self.ctx.host().release(instance.memory);
+        self.ctx.release(&instance.backend, instance.memory);
         let status = self.instance_status(&instance, self.slots_per_instance());
         self.recent.push_back(status);
         while self.recent.len() > RECENT {
@@ -647,7 +673,7 @@ async fn run_effect(flying: InFlight, effect: Effect) {
             bound,
         } => {
             let result = match build_spec(&spec, shared.id, &instance, started_at, bound) {
-                Ok(built) => ctx.backend.start(built).await.map(|_| ()),
+                Ok(built) => ctx.backend.start_on(&spec.backend, built).await.map(|_| ()),
                 Err(e) => Err(e),
             };
             Outcome::Started { instance, result }

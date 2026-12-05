@@ -6,6 +6,7 @@ use crate::state::{App, has_protection};
 use axum::extract::State;
 use axum::response::Response;
 use openseat_exec::env::Platform;
+use openseat_exec::{Capabilities, Established};
 use openseat_store::sqlite::SqliteStore;
 use openseat_types::api::admin::{
     AdminStatus, BackendStatus, DatabaseStatus, HostBudget, NodeStatus, ProtectionStatus,
@@ -44,8 +45,18 @@ pub fn platform_text() -> String {
 }
 
 pub async fn status_of(app: &App) -> AdminStatus {
-    let caps = app.backend.capabilities();
-    let required = app.required_protections();
+    // The default backend, by its name; the others are shown by
+    // `GET /api/v1/admin/backends`.
+    let default = app.backends.default_name().to_owned();
+    let entry = openseat_exec::kinds::entries(&app.config)
+        .into_iter()
+        .find(|entry| entry.name == default)
+        .cloned()
+        .unwrap_or_else(|| app.config.default_backend().clone());
+    let caps = app.capabilities(&default).unwrap_or_else(|| {
+        Capabilities::uniform(&default, &Established::missing("not configured"))
+    });
+    let required = app.required_protections(&default);
     let protections: Vec<ProtectionStatus> = Protection::ALL
         .into_iter()
         .map(|name| ProtectionStatus {
@@ -80,8 +91,8 @@ pub async fn status_of(app: &App) -> AdminStatus {
             platform: platform_text(),
         },
         backend: BackendStatus {
-            name: app.backend_config.name.clone(),
-            kind: app.backend_config.kind,
+            name: entry.name,
+            kind: entry.kind,
             protections,
             ready,
         },

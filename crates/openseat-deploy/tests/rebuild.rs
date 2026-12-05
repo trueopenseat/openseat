@@ -564,7 +564,7 @@ async fn a_space_with_a_deployment_under_way_is_rebuilt_after_it_from_what_it_ma
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_space_deleted_during_a_rebuild_is_dropped_and_the_rest_goes_on() {
+async fn a_space_deleted_during_a_rebuild_is_skipped_and_the_rest_goes_on() {
     let hub = Hub::new().await;
     let admin = admin(&hub).await;
     deployed(&hub, "a").await;
@@ -586,7 +586,14 @@ async fn a_space_deleted_during_a_rebuild_is_dropped_and_the_rest_goes_on() {
     let ended = ended(&next, rebuild.id).await;
     assert_eq!(ended.state, RebuildState::Finished);
     let names: Vec<&str> = ended.spaces.iter().map(|s| s.space.as_str()).collect();
-    assert_eq!(names, ["a", "c"]);
+    // The deleted space keeps its row, under the name it had.
+    assert_eq!(names, ["a", "b", "c"]);
+    assert_eq!(state_of(&ended, "b"), RebuildSpaceState::Skipped);
+    let gone = ended.spaces.iter().find(|s| s.space.as_str() == "b");
+    assert_eq!(
+        gone.unwrap().reason.as_deref(),
+        Some(openseat_store::model::REBUILD_SPACE_DELETED)
+    );
     assert_eq!(state_of(&ended, "c"), RebuildSpaceState::Succeeded);
     assert_eq!(next.active_version(c.id).await.number, 2);
     let _: SpaceId = b.id;

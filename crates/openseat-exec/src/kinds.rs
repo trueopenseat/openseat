@@ -12,8 +12,56 @@ use crate::systemd::SystemdBackend;
 use crate::systemd::helper_client::HelperClient;
 use openseat_types::config::{BackendConfig, BackendKind, HubConfig};
 use openseat_types::helper_protocol::HELPER_SOCKET;
-use openseat_types::paths::Layout;
+use openseat_types::paths::{DEFAULT_RUN_DIR, Layout};
 use std::sync::Arc;
+
+/// The entries of the configuration: `[[backends]]`, or without it the one
+/// `systemd` backend named `default`.
+pub fn entries(config: &HubConfig) -> Vec<&BackendConfig> {
+    if config.backends.is_empty() {
+        vec![config.default_backend()]
+    } else {
+        config.backends.iter().collect()
+    }
+}
+
+/// Where the Hub keeps its files. The helper serves the host's runtime
+/// directory, so a Hub with a `systemd` backend uses it; any other keeps
+/// its runtime files inside the data directory, so that an unprivileged
+/// Hub needs no `/run/openseat`.
+pub fn layout(config: &HubConfig) -> Layout {
+    let data = &config.server.data_dir;
+    let helper = entries(config)
+        .iter()
+        .any(|entry| served_by_helper(entry.kind));
+    if helper {
+        Layout::new(data, DEFAULT_RUN_DIR)
+    } else {
+        Layout::new(data, data.join("run"))
+    }
+}
+
+/// Whether the helper serves backends of this kind. Every kind is named:
+/// a new one does not compile until it is placed.
+fn served_by_helper(kind: BackendKind) -> bool {
+    match kind {
+        BackendKind::Systemd => true,
+        BackendKind::Process => false,
+        #[cfg(feature = "test-kind")]
+        BackendKind::Test => false,
+    }
+}
+
+/// Whether the entry's backend is given by the test that configures it
+/// (`startup::build_with_backends`), not built here: the `test` kind of
+/// test builds. Never in a release build.
+pub fn given_by_test(entry: &BackendConfig) -> bool {
+    match entry.kind {
+        BackendKind::Systemd | BackendKind::Process => false,
+        #[cfg(feature = "test-kind")]
+        BackendKind::Test => true,
+    }
+}
 
 /// Builds the backend of one entry, and refuses it when it declares what
 /// this stage cannot serve (`check_declarations`).
@@ -52,13 +100,13 @@ pub fn make(
             builds,
             slots.clone(),
         )),
-        // A kind that only test builds have is never built here: the test
-        // gives its fake. Written so that such a variant compiles in.
-        #[allow(unreachable_patterns)]
-        other => {
+        // The kind that only test builds have is never built here: the
+        // test gives its fake (`startup::build_with_backends`).
+        #[cfg(feature = "test-kind")]
+        BackendKind::Test => {
             return Err(format!(
-                "the backend `{}` of kind `{other:?}` is given by the test that configures it; \
-                 it is never built from the configuration",
+                "the backend `{}` of kind `test` is given by the test that configures it; it \
+                 is never built from the configuration",
                 entry.name
             ));
         }

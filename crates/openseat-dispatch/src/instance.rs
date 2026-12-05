@@ -81,6 +81,8 @@ pub(crate) struct Instance {
     pub forgotten: HashSet<RoutingSessionId>,
     /// Bytes counted against the host budget.
     pub memory: u64,
+    /// The backend it runs on, whose budget it is counted against.
+    pub backend: String,
     /// Read the instance's output when stopping it.
     pub want_tail: bool,
     /// The instance counts as crashed for its failed health checks while
@@ -203,6 +205,7 @@ impl SpaceCore {
             adopted_wall: None,
             forgotten: HashSet::new(),
             memory: spec.settings.memory.as_bytes(),
+            backend: spec.backend.clone(),
             want_tail: false,
             ends_gently: false,
             user: bound.as_ref().map(|b| b.user),

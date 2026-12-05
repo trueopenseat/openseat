@@ -35,6 +35,7 @@ pub mod foreign;
 pub mod outbox;
 pub mod output;
 pub mod rebuild;
+pub mod records;
 pub mod retention;
 pub mod runner;
 pub mod scheduler;
@@ -53,6 +54,7 @@ pub use deployment::{RecoveryReport, StartupSpecs};
 pub use follower::{FollowParts, FollowReport, HEAD_DEADLINE, MAX_FETCHES, MAX_TRIES};
 pub use outbox::{Compose, ComposeFollow, FOLLOW_FAILURES_PER_HOUR, MailParts, OutboxReport};
 pub use output::OutputIndex;
+pub use records::StoreRecords;
 pub use retention::RetentionReport;
 pub use runner::{JobStatus, ResumeReport, RunRequest, SweepReport, Values};
 pub use scheduler::TickReport;
@@ -60,7 +62,7 @@ pub use variants::variant_values_hold;
 
 use openseat_content::Registry;
 use openseat_dispatch::{Clock, Dispatcher, WantedSpec};
-use openseat_exec::DynBackend;
+use openseat_exec::set::Backends;
 use openseat_secrets::{Sealer, secret_binding};
 use openseat_store::model::{Millis, Space, Version};
 use openseat_store::repo::Store;
@@ -105,8 +107,9 @@ impl Counters {
 /// What the deployer is made of. The Hub fills this in once.
 pub struct Parts<S> {
     pub store: Arc<S>,
-    pub backend: Arc<dyn DynBackend>,
-    pub environments: Arc<dyn Environments>,
+    /// The Hub's backends: every call to a backend goes through them, to
+    /// the one the store records.
+    pub backends: Arc<Backends>,
     pub dispatcher: Dispatcher,
     pub registry: Arc<Registry>,
     pub sealer: Sealer,
@@ -132,8 +135,7 @@ pub(crate) struct KnownChange {
 
 pub(crate) struct Inner<S> {
     pub store: Arc<S>,
-    pub backend: Arc<dyn DynBackend>,
-    pub environments: Arc<dyn Environments>,
+    pub backends: Arc<Backends>,
     pub dispatcher: Dispatcher,
     pub registry: Arc<Registry>,
     pub sealer: Sealer,
@@ -222,8 +224,7 @@ impl<S: Store + 'static> Deployer<S> {
         Self {
             inner: Arc::new(Inner {
                 store: parts.store,
-                backend: parts.backend,
-                environments: parts.environments,
+                backends: parts.backends,
                 dispatcher: parts.dispatcher,
                 registry: parts.registry,
                 sealer: parts.sealer,
@@ -419,6 +420,14 @@ impl<S: Store + 'static> Deployer<S> {
             settings: settings.clone(),
             version_id: version.id,
             version_number: u32::try_from(version.number).unwrap_or(u32::MAX),
+            // Recorded on none, it starts nowhere: nothing falls to the
+            // default backend.
+            backend: version.backend.clone().ok_or_else(|| {
+                Error::from(openseat_exec::error::Error::Unassigned(format!(
+                    "the version `{}`",
+                    version.id
+                )))
+            })?,
             plan,
             bundle_path: inner.layout.bundle(space.id, version.bundle_id),
             env_path: inner.layout.environment(&environment.key),

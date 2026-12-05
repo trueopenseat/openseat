@@ -1834,7 +1834,7 @@ async fn metrics_are_recorded_when_instruments_are_given() {
     let h = Hub::new();
     let clock = FakeClock::new();
     let d = Dispatcher::new(
-        Arc::new(h.backend.clone()),
+        common::set_of(&[(common::DEFAULT, &h.backend)]),
         Arc::new(clock.clone()),
         h.events.clone(),
         Arc::new(common::TestSigner::new(common::SIGNING_KEY)),

@@ -613,11 +613,16 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
     match op {
         // Spanning every configured backend.
         "capabilities" => names(set.names().iter().map(|n| (*n).to_owned()).collect()),
-        "kind_version" => names(
+        "kind_version" | "attempts" => names(
             set.names()
                 .iter()
                 .map(|n| {
-                    let _ = set.get(n).unwrap().backend.kind_version();
+                    let backend = &set.get(n).unwrap().backend;
+                    if op == "attempts" {
+                        let _ = backend.attempts();
+                    } else {
+                        let _ = backend.kind_version();
+                    }
                     (*n).to_owned()
                 })
                 .collect(),
@@ -711,6 +716,7 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
     let spanning = [
         "capabilities",
         "kind_version",
+        "attempts",
         "list",
         "hub_socket_dirs",
         "establish",
@@ -1047,4 +1053,128 @@ async fn a_backend_stopped_while_a_start_is_under_way_has_it_stopped_at_once() {
             assert_eq!(fake.instance_count(), 0, "{:?}", fake.calls());
         }
     }
+}
+
+/// Open point of 4.1-A: a backend stopped between the check of its state
+/// and a start. The state is written while nothing starts on the backend:
+/// a start under way ends first and is found by the stop's listing, and a
+/// start after it is refused.
+#[tokio::test]
+async fn a_state_is_written_only_while_nothing_starts_on_the_backend() {
+    let two = Two::new();
+    let set = Arc::new(two.set());
+    let (space, version) = two.space_on("b");
+    two.b.hold_run_starts(true);
+    let first = run_spec(space, version);
+    let starting = {
+        let set = Arc::clone(&set);
+        let spec = first.clone();
+        tokio::spawn(async move { set.start_run(spec).await })
+    };
+    // The start passes the check and waits inside the backend.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopping = {
+        let set = Arc::clone(&set);
+        let records = two.records.clone();
+        let written = Arc::clone(&written);
+        tokio::spawn(async move {
+            set.change_state("b", async {
+                records.set_state("b", BackendState::Stopped);
+                written.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !written.load(std::sync::atomic::Ordering::SeqCst),
+        "the state waits for the start under way"
+    );
+    two.b.hold_run_starts(false);
+    starting.await.unwrap().unwrap();
+    stopping.await.unwrap().unwrap();
+    assert!(written.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(set.state_of("b").await.unwrap(), BackendState::Stopped);
+    assert_eq!(set.state_of("a").await.unwrap(), BackendState::Open);
+    assert_eq!(set.state_of("gone").await.unwrap(), BackendState::Missing);
+    // The run that started is there for the stop's listing; nothing
+    // starts after.
+    assert!(
+        two.b
+            .run_specs()
+            .iter()
+            .any(|spec| spec.run_id == first.run_id)
+    );
+    assert_eq!(
+        refusal(set.start_run(run_spec(space, version)).await),
+        BackendError::Stopped("b".into())
+    );
+    assert_eq!(
+        Error::from(BackendError::Stopped("b".into())).code,
+        ErrorCode::BackendStopped
+    );
+}
+
+/// The start of a deployment and its render: the version is not stored
+/// yet, so the caller names the space's backend. A version stored on
+/// another backend is refused, and the render's run is found on this node
+/// by its unit until its version is stored.
+#[tokio::test]
+async fn a_version_not_stored_yet_starts_on_the_backend_named_and_never_elsewhere() {
+    let two = Two::new();
+    let set = two.set();
+    let space = SpaceId::new();
+    two.records.set_space(space, "b");
+    let unstored = VersionId::new();
+    set.start_on("b", instance_spec(space, unstored))
+        .await
+        .unwrap();
+    assert!(
+        two.b
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Start { .. }))
+    );
+    assert!(two.a.calls().is_empty());
+
+    let spec = run_spec(space, unstored);
+    let run = set.start_run_on("b", spec).await.unwrap();
+    two.clear();
+    set.run_status(&run).await.unwrap();
+    set.finish_run(&run, false).await.unwrap();
+    set.remove_run(&run).await.unwrap();
+    assert!(two.a.calls().is_empty(), "{:?}", two.a.calls());
+    assert_eq!(two.b.calls().len(), 2, "{:?}", two.b.calls());
+
+    // A stored version names its own backend; another name is refused.
+    let (_, stored) = two.space_on("a");
+    two.clear();
+    assert_eq!(
+        refusal(set.start_on("b", instance_spec(space, stored)).await),
+        BackendError::Mismatch {
+            recorded: "a".into(),
+            chosen: "b".into()
+        }
+    );
+    assert_eq!(
+        refusal(set.start_run_on("b", run_spec(space, stored)).await),
+        BackendError::Mismatch {
+            recorded: "a".into(),
+            chosen: "b".into()
+        }
+    );
+    assert_eq!(
+        refusal(set.start_on("gone", instance_spec(space, unstored)).await),
+        BackendError::Missing("gone".into())
+    );
+    assert!(two.a.calls().is_empty() && two.b.calls().is_empty());
+    // After a restart, a run nobody recorded is on no backend.
+    let restarted = two.set();
+    let orphan = run_spec(space, VersionId::new());
+    assert!(matches!(
+        refusal(restarted.run_status(&run_ref(&orphan)).await),
+        BackendError::Unassigned(_)
+    ));
 }

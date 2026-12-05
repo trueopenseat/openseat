@@ -59,7 +59,26 @@ redirect the last component only, but that was enough: the Hub followed
 the link and carried users' requests and its readiness checks to any
 socket its user may connect to (another space's instance, the Hub's own
 sockets, a socket of the host that trusts the Hub's user). On `process`
-content is the Hub's user and isolated from nothing anyway. Now
+content is the Hub's user and isolated from nothing anyway.
+An independent review confirmed the fix and established the reach of
+the old hole. It affected every build with the `systemd` backend since
+stage 1. No version was released with it: there is no tag and no
+release. Any publisher who could deploy to a space could make the Hub
+send requests meant for their own application, with the signed-in
+visitor's identity headers, to another space's application, and get the
+answers. So they could read and act there as themselves, and, by
+switching the link per request from their own pages, as each user who
+visits their application. They could also drive any HTTP service on a
+Unix socket the Hub's user can reach. The helper, `openseat-pam` and the
+units' Hub sockets refuse such requests. Nothing of the Hub's own could
+be read. An operator should upgrade. If untrusted publishers deployed
+before the change, they should treat what other spaces' applications
+show or allow their users as possibly read or done by those publishers,
+and replace any secret such an application shows its users. After the
+review: the space's user (the data directory's owner) is refused when it
+is root, the Hub's user, or has a group other than its own. A link at
+`s` is no longer reported running. A missing `/proc` gives its own
+error. Now
 (`openseat-exec`, `connect.rs`): the runtime directory is opened with
 `O_PATH | O_DIRECTORY | O_NOFOLLOW`, `s` relative to it with
 `O_PATH | O_NOFOLLOW`; the descriptor must be a socket owned by the uid
@@ -204,3 +223,19 @@ The proxy's request handling:
 *   The pages.
 *   Resource limits on that machine, which has no memory, pids or cpu
     controller for units. CI shows them separately.
+
+## Known gap: descriptors the Hub inherits (2026-12-05)
+
+The Hub opens every descriptor close-on-exec, so a child it starts (a
+check of a content type, and on the testing backend content and build
+steps) gets none of the Hub's own. A descriptor the Hub was itself given
+without close-on-exec by whatever started it passes on to those children:
+the Hub does not mark them, because setting close-on-exec on a
+descriptor known only by its number needs `unsafe`, which the workspace
+forbids. Under systemd the Hub is given nothing but its standard streams,
+and the systemd backend starts content as units, which inherit nothing
+from the Hub. It matters where the Hub is started from a shell, a
+container entrypoint or a supervisor that leaks descriptors. The test
+`a_child_of_a_running_hub_inherits_nothing_but_its_three_pipes` leaves
+such descriptors out and names them; it was found on a CI runner that
+leaves pipes open to the programs it starts.

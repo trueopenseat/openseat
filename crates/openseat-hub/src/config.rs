@@ -8,8 +8,8 @@ use openseat_exec::Interpreter;
 use openseat_exec::env::BuildSettings;
 use openseat_telemetry::TelemetryConfig;
 use openseat_types::api::meta::{Addressing, ContentMode};
-use openseat_types::config::{BackendKind, HubConfig, ProviderConfig, ProviderKind};
-use openseat_types::paths::{DEFAULT_RUN_DIR, Layout};
+use openseat_types::config::{HubConfig, ProviderConfig, ProviderKind};
+use openseat_types::paths::Layout;
 use std::path::Path;
 
 /// The node id of a Hub on one host.
@@ -32,16 +32,11 @@ pub fn load(path: &Path) -> Result<HubConfig, String> {
     HubConfig::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Where the Hub keeps its files. The runtime directory of the testing
-/// backend is inside the data directory, so that an unprivileged Hub needs
-/// no `/run/openseat`.
+/// Where the Hub keeps its files: `/run/openseat` for a Hub with a
+/// backend that the helper serves, else inside the data directory, so
+/// that an unprivileged Hub needs none.
 pub fn layout(config: &HubConfig) -> Layout {
-    let data = &config.server.data_dir;
-    match config.default_backend().kind {
-        BackendKind::Systemd => Layout::new(data, DEFAULT_RUN_DIR),
-        // `process`, and the `test` kind of test builds.
-        _ => Layout::new(data, data.join("run")),
-    }
+    openseat_exec::kinds::layout(config)
 }
 
 /// Whether the listener itself speaks TLS.
@@ -677,7 +672,10 @@ mod tests {
     #[test]
     fn the_testing_backend_keeps_its_runtime_files_in_the_data_directory() {
         let c = config("data_dir = \"/tmp/x\"");
-        assert_eq!(layout(&c), Layout::new("/tmp/x", DEFAULT_RUN_DIR));
+        assert_eq!(
+            layout(&c),
+            Layout::new("/tmp/x", openseat_types::paths::DEFAULT_RUN_DIR)
+        );
         let c = HubConfig::parse(
             "[server]\nhub_host = \"localhost\"\ndata_dir = \"/tmp/x\"\n[content]\n\
              mode = \"subdomain\"\ndomain = \"apps.test\"\n[[interpreters.python]]\n\

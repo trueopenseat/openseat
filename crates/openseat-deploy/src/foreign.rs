@@ -23,6 +23,7 @@ use crate::util::{internal, io_error, remove_tree};
 use crate::{Deployer, locked};
 use openseat_exec::LogSink;
 use openseat_exec::env::ResolveRequest;
+use openseat_exec::set::Backends;
 use openseat_store::model::{ForeignBundle, Millis, Space};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::LogStream;
@@ -227,45 +228,47 @@ pub fn resolution_input(package_file: &str, add: &[String]) -> String {
 /// or failed. The removal runs as a task of its own, since a drop cannot
 /// wait; [`Deployer::recover`] removes what a stop of the Hub cut off.
 struct DiscardOnDrop {
-    environments: Option<Arc<dyn crate::Environments>>,
+    backends: Option<Arc<Backends>>,
+    space: SpaceId,
     id: BuildId,
 }
 
 impl DiscardOnDrop {
-    fn new(environments: Arc<dyn crate::Environments>, id: BuildId) -> Self {
+    fn new(backends: Arc<Backends>, space: SpaceId, id: BuildId) -> Self {
         Self {
-            environments: Some(environments),
+            backends: Some(backends),
+            space,
             id,
         }
     }
 
     /// Removes it now and waits for that.
     async fn discard_now(mut self) {
-        if let Some(environments) = self.environments.take() {
-            discard(environments, self.id).await;
+        if let Some(backends) = self.backends.take() {
+            discard(backends, self.space, self.id).await;
         }
     }
 
     /// Nothing is left to remove.
     fn disarm(mut self) {
-        self.environments = None;
+        self.backends = None;
     }
 }
 
 impl Drop for DiscardOnDrop {
     fn drop(&mut self) {
-        let Some(environments) = self.environments.take() else {
+        let Some(backends) = self.backends.take() else {
             return;
         };
-        let id = self.id;
+        let (space, id) = (self.space, self.id);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(discard(environments, id));
+            runtime.spawn(discard(backends, space, id));
         }
     }
 }
 
-async fn discard(environments: Arc<dyn crate::Environments>, id: BuildId) {
-    if let Err(e) = environments.discard_resolution(id).await {
+async fn discard(backends: Arc<Backends>, space: SpaceId, id: BuildId) {
+    if let Err(e) = backends.discard_resolution(space, id).await {
         tracing::warn!(resolution = %id, "what a resolution left was not removed: {e}");
     }
 }
@@ -859,8 +862,15 @@ impl<S: Store + 'static> Deployer<S> {
         };
         // Whatever ends this work, nothing of the resolution stays: a
         // cancelled or timed-out deployment drops it mid-way.
-        let guard = DiscardOnDrop::new(self.inner.environments.clone(), id);
-        let resolved = self.inner.environments.resolve(request, sink).await;
+        // The resolution runs in a build sandbox of the space's backend,
+        // which is recorded first (C54), as a deployment's restore does.
+        let backend = space
+            .backend
+            .clone()
+            .unwrap_or_else(|| self.inner.backends.default_name().to_owned());
+        self.inner.backends.choose_for(space.id, &backend).await?;
+        let guard = DiscardOnDrop::new(self.inner.backends.clone(), space.id, id);
+        let resolved = self.inner.backends.resolve(space.id, request, sink).await;
         let resolved = match resolved {
             Ok(resolved) => {
                 guard.disarm();

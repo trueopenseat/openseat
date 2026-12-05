@@ -3,23 +3,22 @@
 //! stopped, missing or not recorded at all.
 //!
 //! These travel as an ordinary error with a code, so that every operation
-//! keeps its `Result`. The detail says which of them it is, and
-//! [`Error::of`] reads it back; the Hub maps each to its own code.
+//! keeps its `Result`. A stopped backend is `backend.stopped`, a missing one
+//! `backend.missing` and a space chosen for another backend than its own
+//! `backend.mismatch`; the public detail names the backend. An operation a
+//! kind does not implement is `request.invalid`. Something recorded on no
+//! backend is `instance.lost`: it will not get better by asking again, and
+//! the runner gives such a run up after its time limit.
 //!
-//! Until the codes `backend.stopped` and `backend.missing` exist, a stopped
-//! or missing backend carries `isolation.protection_missing`: like a
-//! backend that cannot be reached, it says nothing about a run, so the
-//! runner asks again and never gives the run up; the entry may come back.
-//! Something recorded on no backend will not get better by asking again:
-//! it carries `instance.lost`, which the runner counts, after the run's
-//! time limit, until it gives the run up. [`Error::retryable`] says which
-//! is which.
+//! Which of these an error is travels apart from what a client sees, in
+//! the error's `internal` part, which is never serialised: [`Error::of`]
+//! reads it back, and no client can read or forge it.
 
 use openseat_types::error::{Error as CodedError, ErrorCode};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// The key of the detail that marks one of these errors.
+/// The key of the internal part that marks one of these errors.
 pub const DETAIL_KEY: &str = "backend_error";
 
 /// What the set of backends or a kind refuses with.
@@ -38,7 +37,7 @@ pub enum Error {
     Mismatch { recorded: String, chosen: String },
 }
 
-/// The detail as it is serialised.
+/// The internal part. Never serialised to a client.
 #[derive(Serialize, Deserialize)]
 struct Detail {
     backend_error: String,
@@ -53,9 +52,10 @@ impl Error {
     pub const fn code(&self) -> ErrorCode {
         match self {
             Error::Unsupported => ErrorCode::RequestInvalid,
-            Error::Stopped(_) | Error::Missing(_) => ErrorCode::IsolationProtectionMissing,
+            Error::Stopped(_) => ErrorCode::BackendStopped,
+            Error::Missing(_) => ErrorCode::BackendMissing,
             Error::Unassigned(_) => ErrorCode::InstanceLost,
-            Error::Mismatch { .. } => ErrorCode::ConflictRevision,
+            Error::Mismatch { .. } => ErrorCode::BackendMismatch,
         }
     }
 
@@ -68,7 +68,7 @@ impl Error {
 
     /// The error that `error` carries, if it is one of these.
     pub fn of(error: &CodedError) -> Option<Self> {
-        let detail: Detail = serde_json::from_value(error.detail.clone()?).ok()?;
+        let detail: Detail = serde_json::from_value(error.internal.clone()?).ok()?;
         let name = detail.backend.unwrap_or_default();
         match detail.backend_error.as_str() {
             "unsupported" => Some(Error::Unsupported),
@@ -81,6 +81,28 @@ impl Error {
             }),
             _ => None,
         }
+    }
+
+    /// What a client is shown: the backend's name, where there is one
+    /// worth showing.
+    fn public(&self) -> Option<serde_json::Value> {
+        match self {
+            Error::Stopped(name) | Error::Missing(name) => {
+                Some(serde_json::json!({ "backend": name }))
+            }
+            Error::Mismatch { recorded, chosen } => {
+                Some(serde_json::json!({ "backend": recorded, "chosen": chosen }))
+            }
+            Error::Unsupported | Error::Unassigned(_) => None,
+        }
+    }
+
+    /// The error with what marks it, and what a client is shown.
+    fn coded(&self, message: String) -> CodedError {
+        let mut coded = CodedError::new(self.code(), message);
+        coded.detail = self.public();
+        coded.internal = serde_json::to_value(self.detail()).ok();
+        coded
     }
 
     fn detail(&self) -> Detail {
@@ -125,18 +147,15 @@ impl fmt::Display for Error {
 
 impl From<Error> for CodedError {
     fn from(error: Error) -> Self {
-        CodedError::new(error.code(), error.to_string()).with_detail(error.detail())
+        error.coded(error.to_string())
     }
 }
 
 /// The error of an operation the kind does not implement.
 pub fn unsupported(operation: &str) -> CodedError {
-    let error = Error::Unsupported;
-    CodedError::new(
-        error.code(),
-        format!("this backend cannot `{operation}`; only kinds that move spaces can"),
-    )
-    .with_detail(error.detail())
+    Error::Unsupported.coded(format!(
+        "this backend cannot `{operation}`; only kinds that move spaces can"
+    ))
 }
 
 #[cfg(test)]
@@ -172,11 +191,47 @@ mod tests {
         assert!(!unassigned.retryable());
         assert_ne!(unassigned.code(), ErrorCode::IsolationProtectionMissing);
         assert_ne!(unassigned.code(), ErrorCode::RunLost);
+        assert_eq!(
+            CodedError::from(Error::Stopped("a".into())).code,
+            ErrorCode::BackendStopped
+        );
+        assert_eq!(
+            CodedError::from(Error::Missing("a".into())).code,
+            ErrorCode::BackendMissing
+        );
         let other = CodedError::new(ErrorCode::InstanceLost, "gone").with_detail(["x"]);
         assert_eq!(Error::of(&other), None);
         assert_eq!(
             Error::of(&CodedError::new(ErrorCode::InstanceLost, "gone")),
             None
         );
+    }
+
+    #[test]
+    fn a_client_sees_the_backends_name_and_nothing_that_marks_the_error() {
+        for error in [
+            Error::Unsupported,
+            Error::Stopped("b".into()),
+            Error::Missing("b".into()),
+            Error::Unassigned("the run `r`".into()),
+            Error::Mismatch {
+                recorded: "a".into(),
+                chosen: "b".into(),
+            },
+        ] {
+            let coded = CodedError::from(error.clone());
+            let sent = serde_json::to_string(&coded).unwrap();
+            assert!(!sent.contains(DETAIL_KEY), "{sent}");
+            // What a client sends back, or what is read from anywhere
+            // else, is never one of these.
+            let read: CodedError = serde_json::from_str(&sent).unwrap();
+            assert_eq!(Error::of(&read), None);
+        }
+        let shown = CodedError::from(Error::Stopped("b".into()));
+        assert_eq!(shown.detail, Some(serde_json::json!({ "backend": "b" })));
+        // A detail written to look like the mark is not believed either.
+        let forged = CodedError::new(ErrorCode::InstanceLost, "x")
+            .with_detail(serde_json::json!({ DETAIL_KEY: "stopped", "backend": "b" }));
+        assert_eq!(Error::of(&forged), None);
     }
 }

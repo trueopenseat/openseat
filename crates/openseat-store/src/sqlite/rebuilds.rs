@@ -34,6 +34,7 @@ fn rebuild_space_from(row: &SqliteRow) -> StoreResult<RebuildSpaceRow> {
     Ok(RebuildSpaceRow {
         rebuild_id: parsed(row, "rebuild_id")?,
         space_id: parsed(row, "space_id")?,
+        space_name: parsed(row, "space_name")?,
         position: get(row, "position")?,
         state: word(row, "state", RebuildSpaceState::parse)?,
         phase: get(row, "phase")?,
@@ -88,21 +89,15 @@ impl RebuildRepo for SqliteStore {
                 _ => Err(StoreError::Conflict),
             };
         }
-        if rebuild.state == RebuildState::Running {
-            let running: Option<i64> =
-                sqlx::query_scalar("SELECT 1 FROM rebuilds WHERE state = 'running'")
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(map_error)?;
-            if running.is_some() {
-                return Ok(false);
-            }
-        }
-        execute(
+        // The partial unique index decides between two running rebuilds:
+        // the insert that comes second stores nothing, and the answer is
+        // `false`. Any other store does the same with its own index.
+        let inserted = execute(
             sqlx::query(
                 "INSERT INTO rebuilds (id, created_at, updated_at, revision, requested_by, state,
                     to_backend, allow_weaker, include_owner_integrations)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT DO NOTHING",
             )
             .bind(id.clone())
             .bind(rebuild.created_at)
@@ -116,11 +111,18 @@ impl RebuildRepo for SqliteStore {
             &mut *tx,
         )
         .await?;
+        if inserted == 0 {
+            // The id was read above in this transaction, so it is the
+            // running rebuild that is there.
+            return Ok(false);
+        }
         for space in spaces {
             if space.rebuild_id != rebuild.id {
                 return Err(StoreError::Conflict);
             }
-            execute(insert_space(space), &mut *tx).await?;
+            if execute(insert_space(space), &mut *tx).await? == 0 {
+                return Err(StoreError::NotFound);
+            }
         }
         tx.commit().await.map_err(map_error)?;
         Ok(true)
@@ -141,25 +143,76 @@ impl RebuildRepo for SqliteStore {
         self.with_spaces(row).await
     }
 
-    async fn update_rebuild_space(&self, row: &RebuildSpaceRow) -> StoreResult<()> {
+    async fn update_rebuild_space(&self, row: &RebuildSpaceRow, now: Millis) -> StoreResult<()> {
+        let rebuild_id = row.rebuild_id.to_string();
+        let space_id = row.space_id.to_string();
+        let ends = matches!(
+            row.state,
+            RebuildSpaceState::Succeeded | RebuildSpaceState::Failed | RebuildSpaceState::Skipped
+        );
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let running = execute(
+            sqlx::query(
+                "UPDATE rebuilds SET updated_at = ?, revision = revision + 1
+                 WHERE id = ? AND state = 'running'",
+            )
+            .bind(now)
+            .bind(rebuild_id.clone()),
+            &mut *tx,
+        )
+        .await?
+            > 0;
+        // A rebuild that is over: only a space that had not ended may
+        // take its end.
         let changed = execute(
             sqlx::query(
                 "UPDATE rebuild_spaces SET state = ?, phase = ?, deployment_id = ?, reason = ?
-                 WHERE rebuild_id = ? AND space_id = ?",
+                 WHERE rebuild_id = ? AND space_id = ?
+                   AND (? OR (? AND state IN ('waiting', 'deploying')))",
             )
             .bind(row.state.as_str())
             .bind(row.phase.clone())
             .bind(row.deployment_id.map(|d| d.to_string()))
             .bind(row.reason.clone())
-            .bind(row.rebuild_id.to_string())
-            .bind(row.space_id.to_string()),
-            &self.writer,
+            .bind(rebuild_id.clone())
+            .bind(space_id.clone())
+            .bind(running)
+            .bind(ends),
+            &mut *tx,
         )
-        .await?;
-        if changed == 0 {
-            return Err(StoreError::NotFound);
+        .await?
+            > 0;
+        if !changed {
+            let exists = execute(
+                sqlx::query(
+                    "UPDATE rebuild_spaces SET state = state
+                     WHERE rebuild_id = ? AND space_id = ?",
+                )
+                .bind(rebuild_id)
+                .bind(space_id),
+                &mut *tx,
+            )
+            .await?
+                > 0;
+            // The transaction is dropped, and nothing of it is kept.
+            return Err(if exists {
+                StoreError::Conflict
+            } else {
+                StoreError::NotFound
+            });
         }
-        Ok(())
+        if !running {
+            execute(
+                sqlx::query(
+                    "UPDATE rebuilds SET updated_at = ?, revision = revision + 1 WHERE id = ?",
+                )
+                .bind(now)
+                .bind(rebuild_id),
+                &mut *tx,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(map_error)
     }
 
     async fn finish_rebuild(
@@ -169,6 +222,12 @@ impl RebuildRepo for SqliteStore {
         now: Millis,
     ) -> StoreResult<RebuildRow> {
         let id = id.to_string();
+        if state == RebuildState::Running {
+            return match self.rebuild_on(&id, &self.readers).await? {
+                Some(_) => Err(StoreError::Conflict),
+                None => Err(StoreError::NotFound),
+            };
+        }
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let changed = execute(
             sqlx::query(
@@ -195,15 +254,16 @@ impl RebuildRepo for SqliteStore {
 
 fn insert_space(space: &RebuildSpaceRow) -> super::Query<'static> {
     sqlx::query(
-        "INSERT INTO rebuild_spaces (rebuild_id, space_id, position, state, phase,
+        "INSERT INTO rebuild_spaces (rebuild_id, space_id, space_name, position, state, phase,
             deployment_id, reason)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+         SELECT ?, id, ?, ?, ?, ?, ?, ? FROM spaces WHERE id = ?",
     )
     .bind(space.rebuild_id.to_string())
-    .bind(space.space_id.to_string())
+    .bind(space.space_name.to_string())
     .bind(space.position)
     .bind(space.state.as_str())
     .bind(space.phase.clone())
     .bind(space.deployment_id.map(|d| d.to_string()))
     .bind(space.reason.clone())
+    .bind(space.space_id.to_string())
 }

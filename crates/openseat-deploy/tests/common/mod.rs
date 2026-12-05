@@ -9,16 +9,17 @@ use flate2::write::GzEncoder;
 use openseat_content::Registry;
 use openseat_deploy::{
     AddressRule, BundleLimits, DeployConfig, Deployer, Parts, RetentionPeriods, RunLimits,
-    StepTimeouts,
+    StepTimeouts, StoreRecords,
 };
 use openseat_dispatch::{
     Acquired, Clock, DispatchOptions, Dispatcher, FakeClock, InstanceState, Request,
 };
 use openseat_exec::env::{BuildSettings, EnvBuilder, Platform};
 use openseat_exec::fake::{Call, FakeBackend};
+use openseat_exec::set::{Backends, Named};
 use openseat_exec::{
-    Backend, Capabilities, Check, EnvironmentRef, EnvironmentSpec, InstanceRef, Interpreter,
-    ListedInstance, LogSink, LogStream, ProbeResult, RunRef, Status,
+    Backend, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Environments, InstanceRef,
+    Interpreter, ListedInstance, LogSink, LogStream, ProbeResult, Protection, RunRef, Status,
 };
 use openseat_secrets::Keys;
 use openseat_store::model::{
@@ -120,6 +121,10 @@ pub struct Scripted {
     hold_prepare: Arc<watch::Sender<bool>>,
     waiting: Arc<AtomicUsize>,
     start_output: Arc<Mutex<Vec<String>>>,
+    /// The real planner, of the Hub process that runs now.
+    envs: Arc<Mutex<Option<Arc<EnvBuilder>>>>,
+    /// The protections the backend's entry requires.
+    required: Arc<Mutex<Vec<Protection>>>,
 }
 
 impl Scripted {
@@ -129,7 +134,23 @@ impl Scripted {
             hold_prepare: Arc::new(watch::channel(false).0),
             waiting: Arc::new(AtomicUsize::new(0)),
             start_output: Arc::new(Mutex::new(Vec::new())),
+            envs: Arc::new(Mutex::new(None)),
+            required: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// The protections the backend requires from the next Hub process
+    /// on.
+    pub fn require(&self, required: &[Protection]) {
+        *self.required.lock().unwrap() = required.to_vec();
+    }
+
+    fn envs(&self) -> Arc<EnvBuilder> {
+        self.envs
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("a Hub process gives the planner")
     }
 
     /// While held, every `prepare` waits.
@@ -225,6 +246,53 @@ impl Backend for Scripted {
     }
 }
 
+/// Environments are planned and built by the real planner; the fake's
+/// `prepare` stands for the build.
+impl Environments for Scripted {
+    fn plan(
+        &self,
+        plan: &openseat_types::plan::EnvironmentPlan,
+        bundle_dir: &std::path::Path,
+        space: SpaceId,
+    ) -> Result<EnvironmentSpec> {
+        Environments::plan(&*self.envs(), plan, bundle_dir, space)
+    }
+    fn plan_with_steps(
+        &self,
+        plan: &openseat_types::plan::EnvironmentPlan,
+        bundle_dir: &std::path::Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+    ) -> Result<EnvironmentSpec> {
+        Environments::plan_with_steps(&*self.envs(), plan, bundle_dir, space, steps, bundle)
+    }
+    fn platform_changed(&self, key: &str) -> Option<bool> {
+        Environments::platform_changed(&*self.envs(), key)
+    }
+    fn remove(&self, key: &str) -> Result<()> {
+        Environments::remove(&*self.envs(), key)
+    }
+    fn resolve(
+        &self,
+        request: openseat_exec::env::ResolveRequest,
+        log: LogSink,
+    ) -> openseat_exec::backend::BoxFuture<'_, Result<openseat_exec::env::Resolved>> {
+        let envs = self.envs();
+        Box::pin(async move { Environments::resolve(&*envs, request, log).await })
+    }
+    fn discard_resolution(
+        &self,
+        id: openseat_types::id::BuildId,
+    ) -> openseat_exec::backend::BoxFuture<'_, Result<()>> {
+        let envs = self.envs();
+        Box::pin(async move { Environments::discard_resolution(&*envs, id).await })
+    }
+}
+
+/// The name of the one backend of these tests.
+pub const DEFAULT: &str = "default";
+
 /// Keeps every event.
 #[derive(Default)]
 pub struct EventLog {
@@ -274,7 +342,6 @@ pub fn config() -> DeployConfig {
             tools: vec!["quarto".into(), "pandoc".into()],
             ..openseat_content::Platform::default()
         },
-        required_protections: Vec::new(),
         // Long enough that only a test that moves the clock on purpose
         // reaches one.
         timeouts: StepTimeouts {
@@ -420,24 +487,36 @@ impl Hub {
         platform: Platform,
     ) -> Self {
         let events = Arc::new(EventLog::default());
+        let envs = Arc::new(EnvBuilder::with_platform(
+            host.layout.clone(),
+            settings,
+            platform,
+        ));
+        *host.backend.envs.lock().unwrap() = Some(envs.clone());
+        let backends = Arc::new(
+            Backends::new(
+                vec![Named {
+                    name: DEFAULT.to_owned(),
+                    required: host.backend.required.lock().unwrap().clone(),
+                    backend: Arc::new(host.backend.clone()),
+                }],
+                DEFAULT,
+                Arc::new(StoreRecords::new(host.store.clone())),
+            )
+            .unwrap(),
+        );
         let dispatcher = Dispatcher::new(
-            Arc::new(host.backend.clone()),
+            backends.clone(),
             Arc::new(host.clock.clone()),
             events.clone(),
             Arc::new(host.keys.signer()),
             None,
             DispatchOptions::default(),
         );
-        let envs = Arc::new(EnvBuilder::with_platform(
-            host.layout.clone(),
-            settings,
-            platform,
-        ));
         let registry = host.registry.clone();
         let deployer = Deployer::new(Parts {
             store: host.store.clone(),
-            backend: Arc::new(host.backend.clone()),
-            environments: envs.clone(),
+            backends,
             dispatcher: dispatcher.clone(),
             registry: host.registry.clone(),
             sealer: host.keys.sealer(),

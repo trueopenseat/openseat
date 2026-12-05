@@ -46,6 +46,9 @@ jobs:
         run: cargo clippy -p openseat-hub --no-default-features --all-targets --locked -- -D warnings
       - name: Dependency rule
         run: cargo xtask check-deps
+      # Only the code of a backend kind names that kind (C37, C53).
+      - name: Kind-neutral code
+        run: cargo xtask check-kinds
       # Licences, security advisories, banned crates and sources, by the
       # policy in deny.toml. The binary is pinned by version and checksum.
       - name: Licences and advisories
@@ -213,16 +216,18 @@ jobs:
       # network. Only this step runs the tests of the real clients: they
       # fail here, not skip, when a client is missing. It runs before any
       # step as root, so that every file it writes under target belongs to
-      # the runner's user.
+      # the runner's user. --no-fail-fast runs every test program and
+      # still fails the step when any one fails, so that one run shows
+      # them all.
       - name: Test
         env:
           OPENSEAT_REQUIRE_CLIENTS: "1"
           OPENSEAT_TEST_UNPRIVILEGED: "1"
-        run: cargo test --workspace --locked --exclude openseat-helper
+        run: cargo test --workspace --locked --no-fail-fast --exclude openseat-helper
       - name: Test the Hub without the Connect extension
         env:
           OPENSEAT_TEST_UNPRIVILEGED: "1"
-        run: cargo test -p openseat-hub --no-default-features --locked --lib --test in_process --test foreign_bundles --test testing_backend
+        run: cargo test -p openseat-hub --no-default-features --locked --no-fail-fast --lib --test in_process --test foreign_bundles --test testing_backend
       # The tests that need root, last, since what root writes under target
       # is given back below. The helper's change the owner of files and
       # plant set-user-id files and links to check that the helper refuses

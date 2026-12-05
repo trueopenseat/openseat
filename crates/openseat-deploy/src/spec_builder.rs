@@ -79,6 +79,9 @@ pub struct SpecInputs {
     pub settings: SpaceSettings,
     pub version_id: VersionId,
     pub version_number: u32,
+    /// The backend the version is on. Its instances start there and
+    /// nowhere else; it is no part of the spec's hash.
+    pub backend: String,
     pub plan: Plan,
     pub bundle_path: PathBuf,
     pub environment_key: String,
@@ -331,6 +334,7 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         spec_hash: hash,
         version_id: inputs.version_id,
         version: inputs.version_number,
+        backend: inputs.backend,
         slot_unit: inputs.plan.slot_unit,
         readiness: inputs.plan.readiness.clone(),
         health: inputs.plan.health.clone(),
@@ -598,7 +602,6 @@ mod tests {
                 domain: "apps.example.com".into(),
             },
             platform: Platform::default(),
-            required_protections: Vec::new(),
             timeouts: StepTimeouts::default(),
             retention: RetentionPeriods {
                 env_unused: Duration::from_secs(30 * 86_400),
@@ -668,6 +671,7 @@ mod tests {
             settings: SpaceSettings::default(),
             version_id: VersionId::new(),
             version_number: 3,
+            backend: "default".into(),
             plan,
             bundle_path: "/data/bundles/s/b".into(),
             environment_key: "ab".repeat(32),
@@ -829,6 +833,9 @@ mod tests {
                 i.settings.retention.versions_kept = Some(2);
             })
         );
+        // The backend is not part of the hash: a version's hash is the
+        // same on every backend, and as before stage 4 (C48).
+        assert_eq!(unchanged, hash(&|i, _| i.backend = "b".into()));
         // Everything that reaches the launch.
         let changed: Vec<String> = vec![
             hash(&|i, _| i.secrets_revision = 1),

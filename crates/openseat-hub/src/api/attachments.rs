@@ -242,13 +242,18 @@ pub async fn attach(
         Err(e) => return Err(e.into()),
     }
     if approves {
-        let everything = approval::everything(&space, caller.user_id(), now);
+        // Not the backend: only `approve` approves it (C56).
+        let previous = app.store.space_hub(space.id).await?.approved;
+        let everything =
+            approval::everything_but_the_backend(&previous, &space, caller.user_id(), now);
         app.store.set_approved(space.id, &everything, now).await?;
         app.events.record(
             Event::new("space.owner_approved", now)
                 .space(space.id)
                 .actor(caller.user_id(), Some(caller.ctx.client))
-                .detail(json!({ "state": approval::view(&everything, &space).current_state })),
+                .detail(
+                    json!({ "state": approval::view(&everything, &space, false).current_state }),
+                ),
         );
     }
     app.events.record(
@@ -311,6 +316,8 @@ pub async fn detach(
 fn part_changed_by(event: &openseat_types::event::Event) -> Option<approval::Part> {
     match event.kind.as_str() {
         "version.activated" => Some(approval::Part::Version),
+        // A move to another backend (stage 4).
+        "space.moved" => Some(approval::Part::Backend),
         "space.settings_changed" => Some(approval::Part::Settings),
         "change.started" => match event.detail.get("kind").and_then(|k| k.as_str()) {
             Some("secrets") => Some(approval::Part::Secrets),
@@ -330,7 +337,7 @@ pub async fn approval_out(
     approved: &model::Approved,
     space: &Space,
 ) -> ApiResult<OwnerApproval> {
-    let mut view = approval::view(approved, space);
+    let mut view = approval::view(approved, space, backend_unprotected(app, space));
     let differing = approval::differing(approved, space);
     if differing.is_empty() {
         return Ok(view);
@@ -356,16 +363,17 @@ pub async fn approval_out(
             (approval::Part::Version, Some(id)) => app.store.version(id).await?.map(|v| v.number),
             _ => None,
         };
-        let mut names: Vec<String> = if part == approval::Part::Version {
-            Vec::new()
-        } else {
-            changes
-                .iter()
-                .filter_map(|e| e.detail.get("names").and_then(|n| n.as_array()))
-                .flatten()
-                .filter_map(|n| n.as_str().map(str::to_owned))
-                .collect()
-        };
+        let mut names: Vec<String> =
+            if matches!(part, approval::Part::Version | approval::Part::Backend) {
+                Vec::new()
+            } else {
+                changes
+                    .iter()
+                    .filter_map(|e| e.detail.get("names").and_then(|n| n.as_array()))
+                    .flatten()
+                    .filter_map(|n| n.as_str().map(str::to_owned))
+                    .collect()
+            };
         names.sort();
         names.dedup();
         view.changed.push(StateChange {
@@ -374,9 +382,23 @@ pub async fn approval_out(
             at: last.map(|e| Timestamp::from_millis(e.created_at)),
             version,
             names,
+            // What the owner approved, only if it was this owner.
+            approved_backend: match part {
+                approval::Part::Backend if approved.by == Some(space.owner_id) => {
+                    approved.backend.clone()
+                }
+                _ => None,
+            },
         });
     }
     Ok(view)
+}
+
+/// Whether the Hub finds the space's backend unprotected (C50), shown with
+/// the owner's approval. The safeguards decide it (`App::unprotected`);
+/// until they do, nothing is shown as unprotected here.
+fn backend_unprotected(_app: &App, _space: &Space) -> bool {
+    false
 }
 
 /// The refusal of a state the owner saw that is no longer the space's.
@@ -425,9 +447,10 @@ pub async fn approve(
     if body.state != seen.current_state {
         return Err(stale_state(&space, &seen));
     }
+    // The whole state the owner saw, its backend included (C56).
     let everything = approval::everything(&space, caller.user_id(), now);
     app.store.set_approved(space.id, &everything, now).await?;
-    let view = approval::view(&everything, &space);
+    let view = approval::view(&everything, &space, backend_unprotected(&app, &space));
     app.events.record(
         Event::new("space.owner_approved", now)
             .space(space.id)

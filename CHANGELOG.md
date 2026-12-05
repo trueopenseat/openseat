@@ -2614,6 +2614,14 @@ unprivileged user (C64).
   helper to probe. Piece 4.2-C moves it to a `test` backend.
 - README: the root tests run through `cargo test --config` with `sudo` as
   the runner, so that root leaves nothing in `target`.
+- `operator_types`' test that a check's child inherits nothing but its
+  pipes failed on its first run as the CI runner's user: the runner
+  leaves pipes open without close-on-exec to the programs it starts, and
+  they pass through to any child (`sudo` had closed them). The test now
+  leaves out, and names, what its own program was given that way; the
+  Hub cannot mark such descriptors without `unsafe`, a known gap now in
+  docs/security-review.md. The `check` job's unprivileged steps run with
+  `--no-fail-fast`.
 
 #### Not in this piece
 
@@ -2631,8 +2639,8 @@ unprivileged user (C64).
   `versions.backend`, `environments.backend` and
   `space_hub.approved_backend`. Every existing row has no backend; the
   Hub assigns them at its first start after the migration (a later
-  piece). Deleting a space deletes its rows of a rebuild first, in both
-  deletions. No row refers to the account that changed a backend's
+  piece). Deleting a space keeps its rows of rebuilds (see the changes
+  after the review below). No row refers to the account that changed a backend's
   state or started a rebuild, so the account can be deleted.
 - The store: `BackendRepo` (the recorded backends and their states,
   what each space, version, run and environment runs on, the assignment
@@ -2655,7 +2663,8 @@ unprivileged user (C64).
   `state_detail`; a version's `backend`; a deployment's `warnings` and
   the trigger `rebuild`; `admin status`'s `backends`; an owner
   approval's `backend` and `backend_unprotected`. Each is left out when
-  empty, so an answer without them is as before. Five routes:
+  empty, so an answer without them is as before, except `admin
+  status`'s `backends`, which is always there (`[]` for now). Five routes:
   `GET /admin/backends`, `POST /admin/backends/{name}/state`,
   `POST /admin/rebuilds`, `GET /admin/rebuilds/{id}` and
   `POST /admin/rebuilds/{id}/cancel`; they answer `501` until their
@@ -2675,19 +2684,39 @@ unprivileged user (C64).
 
 Connecting to an instance without following links (C74).
 
-- Security: the Hub no longer follows a symbolic link when it connects
-  to an instance's socket, for requests and for readiness checks. On the
-  `systemd` backend an instance can replace its own socket `s` in its
-  runtime directory; before this change it could leave a link there and
-  have the Hub carry users' requests, and the readiness check, to any
-  other socket the Hub's user may reach: another space's instance, the
-  Hub's own sockets, or a socket of the host that trusts the Hub's user.
-  Now the runtime directory and the socket are opened without following
-  a link, the socket must belong to the space's user (on `process`, to
-  the Hub's user), the connection is made through the descriptor that
-  was checked, and the listening process must run as that user. Anything
-  else leaves the instance unreachable or not ready, with the path and
-  what was found in the Hub's log; clients see the usual "could not be
+- Security: on the `systemd` backend, any publisher who could deploy to
+  a space could use the Hub to reach other spaces' applications. The
+  instance's runtime directory has been writable by the instance since
+  stage 1, and the Hub followed a symbolic link there when it connected
+  to the instance. An application could replace its socket with a link to
+  another space's socket, and the Hub then sent requests meant for the
+  publisher's own application to the other one, with the signed-in
+  visitor's identity headers, and returned the answers. So a publisher
+  could read and act in any other space's application as themselves,
+  without access to that space, and, by switching the link while its own
+  pages run in a visitor's browser, as each user who visits their
+  application. The same reached any service that speaks HTTP on a Unix
+  socket the Hub's user may connect to. The helper, `openseat-pam` and
+  the units' Hub sockets were not reachable this way: they refuse such
+  requests. The `process` backend isolates nothing, so it is not changed
+  by this. No version has been released with the hole: there is no tag
+  and no release.
+  What to do: upgrade. Nothing of the Hub's own (keys, database,
+  passwords) could be read this way, so nothing of the Hub's needs to be
+  replaced. If publishers you do not trust with every other space
+  deployed on a `systemd` Hub built before this change, treat what other
+  spaces' applications show or let their users do as possibly read or
+  done by those publishers. Replace any secret such an application shows
+  to its users, such as tokens on a settings page. If the Hub's user can
+  reach a container runtime's API socket, check that host too. Until you
+  upgrade, trust every publisher with every space, as the
+  [README](./README.md) already asks.
+  Now the Hub opens the runtime directory and the socket without
+  following a link, connects only to a socket of the space's user (on
+  `process`, of the Hub's user) through the descriptor it checked, and
+  requires the listening process to run as that user. Anything else
+  leaves the instance unreachable or not ready, with the path and what
+  was found in the Hub's log. Clients see the usual "could not be
   reached" answer. No configuration changes.
 - `openseat_exec::connect`: `Owner`, `open_socket` and `connect`, the one
   way every kind connects; `probe::probe_socket` takes a directory, a
@@ -2754,6 +2783,162 @@ Connecting to an instance without following links (C74).
   `scripts/host-tests.sh` builds fifteen programs) and `e2e_systemd.rs`
   (a space made `platform_changed` serves a new version after a
   rebuild).
+
+### Stage 4, piece 4.1-G: the backend in the owner's approval
+
+- The backend a space runs on is part of what its owner approves (C56).
+  `openseat-deploy`'s `approval` has the part `backend`: `differing`
+  reports it when the space's backend is not the approved one, compared
+  as they are, so that a backend missing on one side never matches one
+  named on the other; the owner's token is withheld while it differs.
+- Only `openseat integrations approve` approves a backend, and the
+  owner's first deployment of a space: one while every deployment of the
+  space so far was the owner's own request, with no Git source. Any
+  later deployment or rollback of the owner's approves the version and
+  the settings as before, never the backend; attaching an integration as
+  the owner's keeps the backend the owner approved before.
+- The state's digest covers the backend, so that an approval and a run
+  made on one backend never match on another. A runner's unit is given
+  the digest on its version's backend. A state with no backend, or on
+  the backend `default` of an installation without `[[backends]]`, has
+  the digest it had before (C48): an approval given before the upgrade
+  stays valid, with the same digests, once the upgrade gave the space
+  and the approval that backend.
+- Whether a backend is unprotected is shown and approves nothing: a
+  backend found unprotected withholds tokens by the safeguards' rule,
+  and the approval holds as it was once it is protected again.
+- The API: `owner_approval` has `backend`, the backend the space runs
+  on, which `approve` approves, and `backend_unprotected`, which stays
+  `false` until the safeguards' piece says otherwise; a `changed` entry
+  of the part `backend` has `approved_backend`. A move's event
+  `space.moved` names who changed the part. Each new field is left out
+  when empty.
+- The CLI: `integrations approve` and `attach --as owner` show the
+  backend, whether it is unprotected, and for a moved space the backend
+  approved and the one the space is on now.
+- Tests: `crates/openseat-deploy/src/approval.rs` (the rule, the
+  digest of a state on the default backend against its value before
+  this stage), `crates/openseat-deploy/tests/approval.rs` (deployments,
+  a move, the upgrade's assignment), `crates/openseat-hub/tests/integrations.rs`
+  (the owner's token and the API across a move),
+  `crates/openseat-types/src/api/hub_socket.rs` and
+  `crates/openseat-cli/src/cmd/integrations.rs`.
+
+### Stage 4, piece 4.3-A: changed after its review
+
+- On the `systemd` backend the space's user, whom an instance's socket
+  must belong to, is never root and never the Hub's own user, and its
+  group must be its own, as the helper makes it. Otherwise the instance
+  is not reachable and not ready. The Hub's log and the instance's
+  events say why, for example "the space's data directory ... belongs to
+  root" after a data directory was restored as root. The same holds for
+  the user a unit's Hub socket accepts.
+- An instance whose socket is a link, or anything but a socket of the
+  space's user, is no longer reported running. On `systemd` the status
+  used to follow a link, so it showed whether a path the link named
+  existed. The `process` backend looks the same way.
+- Connecting without `/proc` mounted fails with a message that says so.
+- The space's user is remembered for each instance until it is stopped
+  or ends, instead of being read for every request.
+- Tests: the listener's user is checked without root (the expected user
+  given apart). The guard test now searches every crate of the workspace
+  for more ways of connecting a Unix socket, with an explicit list of
+  the files allowed to connect and why.
+
+### Stage 4, piece 4.0-B: changed after its review
+
+- `docs/upgrade.md` has the note for migration 17 and for the
+  configuration that stage 4 refuses: a second `systemd` entry, a backend
+  name that is not a lower-case label. It also says that an `openseat`
+  client of stage 3d cannot read a deployment or a version that a
+  rebuild made, so the client is upgraded with the Hub.
+- Migration 0017, before its release: `rebuild_spaces` has no key to
+  `spaces` or `deployments`, holds `space_name`, and has a position
+  unique within a rebuild. Deleting a space keeps its rows: they keep
+  the name it had, and in a running rebuild a space still waiting or
+  deploying is `skipped` with the reason "the space was deleted".
+- The store: of two rebuilds started at once the second gets `false`
+  from its insert's own conflict, not from a check before it.
+  `insert_rebuild`'s errors are pinned: other content under the same id,
+  a row of another rebuild, an unknown space, a space or a position
+  given twice. `update_rebuild_space` takes `now`, moves the rebuild's
+  `updated_at` and revision, and refuses a rebuild that is over, with one
+  exception that the rebuild of piece 4.0-C needs: a space that had not
+  ended takes its end, so the deployment under way when a rebuild is
+  cancelled is recorded. A rebuild's answer lists a space deleted
+  meanwhile as `skipped`, under the name it had; before, the space left
+  the list.
+  `finish_rebuild` refuses `running`. A backend's state is a
+  `BackendState`, and `missing` is never stored.
+- The configuration: a backend name is a lower-case label;
+  `max_instances` and `max_memory` are refused for `systemd` and
+  `process`, and `max_memory = 0` is refused. `credential_files` lists
+  the keys of `content.certificates`, and a test puts every path of
+  the shipped example on one side. `BackendKind::is_test` names `test`
+  alone, and the Hub's run directory follows
+  `BackendKind::uses_helper`, so a kind added later must be classified.
+  The feature `test-kind` is refused in a build without debug
+  assertions.
+- The API: `DeploymentTrigger`, `StateDetail`, `BackendState`,
+  `RebuildState`, `RebuildSpaceState` and `ProtectionLevel` read a value
+  of a newer Hub as `unknown`, and a protection of a newer Hub is left
+  out of a list; the Hub never writes them.
+- `docs/configuration.md` describes the new keys of `[[backends]]` and
+  `[safeguards]`; `docs/troubleshooting.md` gives the second case of
+  `safeguards.backend_unprotected`, and says that a `rebuild.in_progress`
+  answer names the running rebuild.
+
+### Stage 4, piece 4.1-B
+
+- The Hub works on the set of backends. Every configured backend is
+  built from its entry, with its declarations checked, recorded in the
+  store (a name recorded with another kind refuses the start),
+  established and kept up (the probe is tried again per backend). A
+  deployment, an instance, a run, an environment and a space's data
+  directory go to the backend the store records for them, also after a
+  restart. Nothing falls through to another backend: a stopped backend
+  refuses with `503` `backend.stopped`, one that is no longer configured
+  with `503` `backend.missing`, both in the deployment's Restore phase
+  before anything is built; a space's deletion on a missing backend is
+  refused and the space is kept.
+- A first deployment records the default backend on the space before
+  its data directory is prepared, so a deployment that fails later
+  leaves the space on the backend that holds its directory. Versions and
+  environments record the backend they were made on. Databases upgraded
+  to stage 4 keep no backend on their rows until a later piece assigns
+  them; until then a version with none is refused as lost
+  (`instance.lost`), never started on another backend.
+- Protections are required per backend: a space's deployment and its
+  runs are refused when its own backend lacks a protection that backend
+  requires, never because another backend lacks one. The refusal's
+  detail names the backend in a new field `backend`. A rebuild checks
+  the backend of each space it names, or every backend when it rebuilds
+  all spaces. A deployment that
+  reaches the deployer on such a backend fails in the Restore phase,
+  before an environment is built, where it failed in the Start phase.
+- At start, each backend's instances are adopted on it. A backend that
+  cannot list its instances yet is adopted again until it can. A run is
+  stopped and removed on the backend of its version.
+- Capacity is counted per budget: the host's, or a backend's own when it
+  declares one. A backend with a capacity of its own needs
+  `max_instances`, or the start is refused.
+- Removed environments, space directories and stray runs are removed on
+  their own backend. Retention leaves an environment on a missing
+  backend for later and goes on with the others.
+- `openseat-hub check` reports every backend. On an installation of one
+  `systemd` backend its lines are as before, byte for byte; a test
+  holds the text written by the Hub of piece 4.1-A.
+- Nothing outside the code of a backend kind names a kind:
+  `cargo xtask check-kinds` refuses `ProcessBackend`, `SystemdBackend`,
+  `FakeBackend`, `BackendKind::` and `HELPER_SOCKET` elsewhere, and runs
+  in CI. `check-deps` refuses the feature `test-kind` outside
+  dev-dependencies.
+- For tests: `startup::build_with_backends` builds a Hub with backends of
+  the `test` kind that the test gives; it refuses what every start
+  refuses, and any other kind.
+- Unchanged: environment keys, spec hashes (the backend is not part of
+  the hash), plans, digests, unit names and paths, accepted
+  configuration, and the routes and error codes.
 
 ### Stage 5, piece 5.1-B1
 

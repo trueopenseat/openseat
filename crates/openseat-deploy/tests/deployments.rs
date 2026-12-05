@@ -770,10 +770,12 @@ async fn a_first_deployment_that_fails_leaves_the_space_not_deployed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_backend_without_a_required_protection_fails_the_start_phase() {
-    let mut config = config();
-    config.required_protections = vec![openseat_exec::Protection::FsIsolation];
-    let hub = Hub::with(config).await;
+async fn a_backend_without_a_required_protection_fails_before_anything_is_built_on_it() {
+    let first = Hub::new().await;
+    first
+        .backend
+        .require(&[openseat_exec::Protection::FsIsolation]);
+    let hub = Hub::on(first.host.clone(), config());
     let space = hub.space("sales").await;
     hub.fake.set_capabilities(Capabilities::uniform(
         "fake",
@@ -783,9 +785,16 @@ async fn a_backend_without_a_required_protection_fails_the_start_phase() {
     let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
     let ended = hub.finish(begun.id).await;
     let error = hub
-        .assert_failed(&ended, ErrorCode::IsolationProtectionMissing, Phase::Start)
+        .assert_failed(
+            &ended,
+            ErrorCode::IsolationProtectionMissing,
+            Phase::Restore,
+        )
         .await;
     assert!(error.message.contains("fs_isolation"), "{}", error.message);
+    assert!(error.message.contains("`default`"), "{}", error.message);
+    // Nothing is built on such a backend either.
+    assert_eq!(hub.backend.prepares_begun(), 0);
     assert_eq!(hub.starts(), 0);
 }
 

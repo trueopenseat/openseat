@@ -610,9 +610,12 @@ of kind `systemd`.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `name` | text | none, required | Letters, digits and `-`, at most 63 characters, unique. |
-| `kind` | `"systemd"` or `"process"` | none, required | See below. |
+| `name` | text | none, required | Lower-case letters, digits and single `-`, starting with a letter and ending with a letter or a digit, at most 63 characters, unique. |
+| `kind` | `"systemd"` or `"process"` | none, required | See below. At most one entry may be of kind `systemd`. |
 | `default` | true or false | `false` | The backend of a space that names none. Exactly one entry must have `default = true`, also when there is only one entry. |
+| `require` | list of protections | `[isolation] require` for `systemd`, none otherwise | The protections this backend must report, in place of `[isolation] require`. A `systemd` entry may not have it when `[isolation] require` is written too: keep one of the two. In effect from this release. |
+| `publishers` | list of group names | empty: everyone who may deploy | The Hub groups whose members may deploy to it. The default backend takes none. Read and checked; it takes effect with a later part of stage 4. |
+| `max_instances`, `max_memory` | integer, size | unset | The capacity of a kind that counts its own. Refused for `systemd` and `process`, which count in `[limits]`; `max_instances` is at least 1 and `max_memory` more than 0. |
 
 ```toml
 [[backends]]
@@ -672,6 +675,12 @@ start refuses. Removing the package removes `/run/openseat-helper` and
 [install.md](./install.md#removing-the-package)). The helper itself also
 refuses to serve with a configuration that has a `process` backend,
 whatever socket it is given.
+
+## `[safeguards]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `allow_unprotected` | true or false | `false` | For a test on this machine only. A Hub with an unprotected backend (see [`safeguards.backend_unprotected`](troubleshooting.md#safeguardsbackend_unprotected)) withholds external tokens and refuses to store secrets, integrations and connections; this key lifts that, so that every publisher gets every external token. It is accepted only with a loopback `server.listen` and `server.hub_host = "localhost"` or another loopback name. Read and checked; what it lifts comes with a later part of stage 4. |
 
 ## Environment variables of the Hub process
 

@@ -148,27 +148,30 @@ impl<S: Store + 'static> Deployer<S> {
                 .rebuild_skip_reason(&space, request.include_owner_integrations)
                 .await?
             {
-                Some(reason) => skipped.push((space.id, Some(reason))),
-                None => rebuilt.push((space.id, None)),
+                Some(reason) => skipped.push((space.id, space.name, Some(reason))),
+                None => rebuilt.push((space.id, space.name, None)),
             }
         }
         let rows: Vec<RebuildSpaceRow> = skipped
             .into_iter()
             .chain(rebuilt)
             .enumerate()
-            .map(|(position, (space_id, reason))| RebuildSpaceRow {
-                rebuild_id: id,
-                space_id,
-                position: i64::try_from(position).unwrap_or(i64::MAX),
-                state: if reason.is_some() {
-                    RebuildSpaceState::Skipped
-                } else {
-                    RebuildSpaceState::Waiting
+            .map(
+                |(position, (space_id, space_name, reason))| RebuildSpaceRow {
+                    rebuild_id: id,
+                    space_id,
+                    space_name,
+                    position: i64::try_from(position).unwrap_or(i64::MAX),
+                    state: if reason.is_some() {
+                        RebuildSpaceState::Skipped
+                    } else {
+                        RebuildSpaceState::Waiting
+                    },
+                    phase: None,
+                    deployment_id: None,
+                    reason,
                 },
-                phase: None,
-                deployment_id: None,
-                reason,
-            })
+            )
             .collect();
         let row = RebuildRow {
             id,
@@ -243,12 +246,13 @@ impl<S: Store + 'static> Deployer<S> {
         };
         let mut spaces = Vec::with_capacity(rows.len());
         for space in rows {
-            // A space that was deleted takes its row with it.
-            let Some(found) = store.space(space.space_id).await? else {
-                continue;
+            // A deleted space keeps its row, under the name it had.
+            let name = match store.space(space.space_id).await? {
+                Some(found) => found.name,
+                None => space.space_name,
             };
             spaces.push(RebuildSpace {
-                space: found.name,
+                space: name,
                 state: space.state,
                 phase: space.phase,
                 deployment_id: space.deployment_id,
@@ -453,7 +457,7 @@ impl<S: Store + 'static> Deployer<S> {
                 _ => return Ok(()),
             }
             let Some(space) = inner.store.space(next.space_id).await? else {
-                // Deleted: its row went with it.
+                // Deleted: the deletion marked its row.
                 return Ok(());
             };
             if let Some(reason) = self
@@ -540,11 +544,13 @@ impl<S: Store + 'static> Deployer<S> {
         self.store_rebuild_space(next).await
     }
 
-    /// Stores a space's row of a rebuild; a space deleted meanwhile took
-    /// its row with it.
+    /// Stores a space's row of a rebuild. A row the store keeps as it is
+    /// stays so: that of a space deleted meanwhile, which the deletion
+    /// marked, and one that had ended in a rebuild that is over.
     async fn store_rebuild_space(&self, row: &RebuildSpaceRow) -> Result<()> {
-        match self.inner.store.update_rebuild_space(row).await {
-            Ok(()) | Err(StoreError::NotFound) => Ok(()),
+        let now = self.now();
+        match self.inner.store.update_rebuild_space(row, now).await {
+            Ok(()) | Err(StoreError::NotFound | StoreError::Conflict) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }

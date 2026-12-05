@@ -149,12 +149,44 @@ pub fn open_socket(dir: &Path, name: &str, owner: Owner) -> io::Result<OwnedFd> 
 /// through `/proc/self/fd/<n>` of its descriptor, and checks that the
 /// listener runs as `owner`.
 pub async fn connect(dir: &Path, name: &str, owner: Owner) -> io::Result<UnixStream> {
+    connect_checked(dir, name, owner, owner, Path::new(PROC_FD)).await
+}
+
+/// Where this process's descriptors are named.
+const PROC_FD: &str = "/proc/self/fd";
+
+/// `connect`, with the listener's expected user and the descriptors'
+/// directory given apart, so that tests reach each check unprivileged.
+async fn connect_checked(
+    dir: &Path,
+    name: &str,
+    owner: Owner,
+    listener: Owner,
+    fd_dir: &Path,
+) -> io::Result<UnixStream> {
     let fd = open_socket(dir, name, owner)?;
-    let by_descriptor = format!("/proc/self/fd/{}", fd.as_raw_fd());
-    let stream = UnixStream::connect(&by_descriptor).await?;
+    let by_descriptor = fd_dir.join(fd.as_raw_fd().to_string());
+    let stream = match UnixStream::connect(&by_descriptor).await {
+        Ok(stream) => stream,
+        // The descriptor is open and holds the socket's inode, so a name
+        // that is not found is the descriptors' directory: `/proc` is not
+        // mounted. Without it nothing is connected to, never by path.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "cannot connect to `{}` through `{}`: {e}. Connecting to an instance \
+                     needs `/proc` mounted in the Hub's view",
+                    dir.join(name).display(),
+                    by_descriptor.display()
+                ),
+            ));
+        }
+        Err(e) => return Err(e),
+    };
     // The descriptor is needed until the connection is made, no longer.
     drop(fd);
-    let expected = owner.uid();
+    let expected = listener.uid();
     let peer = stream.peer_cred()?.uid();
     if peer != expected {
         return Err(refused(format!(
@@ -342,19 +374,38 @@ mod tests {
 
     #[tokio::test]
     async fn the_listener_must_run_as_the_expected_user() {
-        // A socket given to the expected user but listened on by another
-        // one: only root can make it. Unprivileged, the honest case alone.
+        // A socket of the expected user listened on by another one needs
+        // two users; the listener's expected uid is given apart instead.
         let d = dirs();
         let listener = Counted::bind(&d.run.join("s"));
+        let err = connect_checked(&d.run, "s", Owner::Own, another_uid(), Path::new(PROC_FD))
+            .await
+            .expect_err("refused");
+        assert!(err.to_string().contains("is listened on by uid"), "{err}");
+        // As root, with two real users.
         if Owner::Own.uid() == 0 {
             let nobody = rustix::fs::Uid::from_raw(65534);
             rustix::fs::chown(d.run.join("s"), Some(nobody), None).unwrap();
             refused_with(&d.run, Owner::Uid(65534), "is listened on by uid 0").await;
-        } else {
-            let stream = connect(&d.run, "s", Owner::Own).await.unwrap();
-            assert_eq!(stream.peer_cred().unwrap().uid(), Owner::Own.uid());
         }
-        assert_eq!(listener.finish(), 1);
+        let made = listener.finish();
+        assert!((1..=2).contains(&made), "{made}");
+    }
+
+    #[tokio::test]
+    async fn without_proc_nothing_is_connected_to_and_the_error_says_so() {
+        let d = dirs();
+        let listener = Counted::bind(&d.run.join("s"));
+        let missing = d.other.join("proc/self/fd");
+        let err = connect_checked(&d.run, "s", Owner::Own, Owner::Own, &missing)
+            .await
+            .expect_err("refused");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("needs `/proc` mounted"), "{err}");
+        // A missing socket says something else.
+        let err = connect(&d.other, "s", Owner::Own).await.unwrap_err();
+        assert!(!err.to_string().contains("/proc"), "{err}");
+        assert_eq!(listener.finish(), 0);
     }
 
     #[test]
@@ -413,56 +464,117 @@ mod tests {
         assert!(swaps > 0 && connected + refused > 0);
     }
 
+    /// The text of a source file without its test modules: each
+    /// `#[cfg(test)]` item that is a `mod`, up to its closing brace.
+    fn without_test_modules(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find("#[cfg(test)]") {
+            out.push_str(&rest[..at]);
+            let after = &rest[at + "#[cfg(test)]".len()..];
+            let item = after.trim_start();
+            if !(item.starts_with("mod ") || item.starts_with("pub mod ")) {
+                out.push_str("#[cfg(test)]");
+                rest = after;
+                continue;
+            }
+            let Some(open) = after.find('{') else {
+                rest = "";
+                break;
+            };
+            let mut depth = 0usize;
+            let mut end = after.len();
+            for (k, c) in after[open..].char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = open + k + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            rest = &after[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+
     /// Every connection to an instance goes through this module: no other
-    /// `UnixStream::connect` is left in the code (tests aside) of the
-    /// crates that connect to instances. The helper's socket is not an
-    /// instance's.
+    /// way to connect a Unix socket is left in the code (test modules
+    /// aside) of any crate of the workspace, except the ones listed, each
+    /// with the socket it reaches. A text search: it catches the usual
+    /// spellings, an aliased import of a socket type, and the crates that
+    /// connect by other means; a call through an alias of a function it
+    /// cannot see.
     #[test]
-    fn no_other_connection_to_a_socket_is_made_in_the_crates_that_reach_instances() {
+    fn no_other_connection_to_a_socket_is_made_in_the_workspace() {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let allowed = [
             "openseat-exec/src/connect.rs",
             // The root helper's socket, which only root can replace.
             "openseat-exec/src/systemd/helper_client.rs",
+            // `openseat-pam`'s socket, a root program's, in its own
+            // directory of root.
+            "openseat-auth/src/pam/client.rs",
+            // The helper runs as root or inside a unit, never as the Hub:
+            // its probes of the sandbox and the relay of a build to its
+            // proxy.
+            "openseat-helper/src/probe.rs",
+            "openseat-helper/src/probe_run.rs",
+            "openseat-helper/src/relay.rs",
+        ];
+        let needles = [
+            "UnixStream::connect",
+            "UnixStream as ",
+            "UnixDatagram",
+            "connect_addr(",
+            "connect_unix",
+            "SockAddr::unix",
+            "socket2::",
+            "net::connect(",
+            "sys::socket::connect",
         ];
         let mut found = Vec::new();
-        for krate in [
-            "openseat-exec",
-            "openseat-proxy",
-            "openseat-dispatch",
-            "openseat-hub",
-        ] {
-            let mut stack = vec![crates.join(krate).join("src")];
-            while let Some(dir) = stack.pop() {
-                for entry in std::fs::read_dir(&dir).unwrap() {
-                    let path = entry.unwrap().path();
-                    if path.is_dir() {
-                        stack.push(path);
-                        continue;
-                    }
-                    if path.extension().is_none_or(|e| e != "rs") {
-                        continue;
-                    }
-                    let text = std::fs::read_to_string(&path).unwrap();
-                    // The code before the file's test module.
-                    let code = text
-                        .find("\n#[cfg(test)]\nmod ")
-                        .map_or(text.as_str(), |at| &text[..at]);
-                    let shown = path.strip_prefix(&crates).unwrap().to_string_lossy();
-                    if allowed.iter().any(|a| shown == *a) {
-                        continue;
-                    }
-                    for needle in ["UnixStream::connect", "connect_addr("] {
-                        if code.contains(needle) {
-                            found.push(format!("{shown}: {needle}"));
-                        }
+        let mut files = 0;
+        let mut stack: Vec<_> = std::fs::read_dir(&crates)
+            .unwrap()
+            .map(|e| e.unwrap().path().join("src"))
+            .filter(|p| p.is_dir())
+            .collect();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                files += 1;
+                let shown = path.strip_prefix(&crates).unwrap().to_string_lossy();
+                if allowed.iter().any(|a| shown == *a) {
+                    continue;
+                }
+                let code = without_test_modules(&std::fs::read_to_string(&path).unwrap());
+                for needle in needles {
+                    if code.contains(needle) {
+                        found.push(format!("{shown}: {needle}"));
                     }
                 }
             }
         }
+        assert!(files > 100, "the workspace's sources were not found");
         assert!(
             found.is_empty(),
-            "connect through `connect::connect`: {found:?}"
+            "connect through `connect::connect`, or list the file with its reason: {found:?}"
         );
+        // The stripping keeps code after a test module.
+        let sample = "a\n#[cfg(test)]\nmod t { fn f() { b } }\nUnixStream::connect";
+        assert_eq!(without_test_modules(sample), "a\n\nUnixStream::connect");
     }
 }

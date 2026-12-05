@@ -639,9 +639,36 @@ impl BackendKind {
     }
 
     /// Whether the kind is the one a test gives, which may stand beside
-    /// any other entry.
-    const fn is_test(self) -> bool {
-        !matches!(self, BackendKind::Systemd | BackendKind::Process)
+    /// any other entry. Only `test` is; a kind added later must be put on
+    /// one side here.
+    pub const fn is_test(self) -> bool {
+        match self {
+            BackendKind::Systemd | BackendKind::Process => false,
+            #[cfg(any(test, feature = "test-kind"))]
+            BackendKind::Test => true,
+        }
+    }
+
+    /// Whether the helper runs the kind's content, in units of its own:
+    /// only then is the Hub's run directory the system's.
+    pub const fn uses_helper(self) -> bool {
+        match self {
+            BackendKind::Systemd => true,
+            BackendKind::Process => false,
+            #[cfg(any(test, feature = "test-kind"))]
+            BackendKind::Test => false,
+        }
+    }
+
+    /// Whether the kind runs on this host and counts its capacity in
+    /// `[limits]`, so that `max_instances` and `max_memory` mean nothing
+    /// for it.
+    pub const fn uses_host_limits(self) -> bool {
+        match self {
+            BackendKind::Systemd | BackendKind::Process => true,
+            #[cfg(any(test, feature = "test-kind"))]
+            BackendKind::Test => false,
+        }
     }
 }
 
@@ -1508,12 +1535,20 @@ fn refuse_two_requirements(table: &toml::Table) -> Check {
     Ok(())
 }
 
-/// Whether `name` can name a backend, or an image of one: letters, digits
-/// and `-`, at most 63 bytes.
+/// Whether `name` can name a backend, or an image of one: a label of a
+/// host name in lower case. Lower-case letters, digits and single `-`, at
+/// most 63 bytes, starting with a letter and ending with a letter or a
+/// digit, so that it is never read as an option and never differs from
+/// another name by case alone.
 pub fn is_backend_name(name: &str) -> bool {
-    !name.is_empty()
+    let bytes = name.as_bytes();
+    matches!(bytes.first(), Some(b'a'..=b'z'))
+        && matches!(bytes.last(), Some(b'a'..=b'z' | b'0'..=b'9'))
         && name.len() <= 63
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        && !name.contains("--")
 }
 
 impl HubConfig {
@@ -2602,7 +2637,9 @@ impl HubConfig {
             ensure(
                 is_backend_name(name),
                 key,
-                &format!("the name `{name}` may only have letters, digits and `-`"),
+                &format!(
+                    "the name `{name}` may only have lower-case letters, digits and single `-`, and starts with a letter and ends with a letter or a digit (see docs/upgrade.md)"
+                ),
             )?;
             ensure(
                 !names.contains(&name),
@@ -2617,10 +2654,28 @@ impl HubConfig {
                     &format!("`{group}` is not a group name"),
                 )?;
             }
+            for (field, given) in [
+                ("max_instances", backend.max_instances.is_some()),
+                ("max_memory", backend.max_memory.is_some()),
+            ] {
+                ensure(
+                    !given || !backend.kind.uses_host_limits(),
+                    &format!("backends[{name}].{field}"),
+                    &format!(
+                        "a backend of kind `{}` runs on this host and counts in [limits]; remove it",
+                        backend.kind
+                    ),
+                )?;
+            }
             ensure(
                 backend.max_instances != Some(0),
                 &format!("backends[{name}].max_instances"),
                 "must be at least 1",
+            )?;
+            ensure(
+                backend.max_memory.is_none_or(|m| m.as_bytes() > 0),
+                &format!("backends[{name}].max_memory"),
+                "must be more than 0",
             )?;
             // Without a default, a space that names no backend would go to
             // one that refuses most publishers.
@@ -2677,7 +2732,9 @@ impl HubConfig {
     }
 
     /// The credential files the configuration names, each with its key:
-    /// what content on an unprotected backend could read.
+    /// what content on an unprotected backend could read, as C50 lists
+    /// them. `server.keys_dir` is not one: every Hub has it, and it seals
+    /// only what the store holds, which C50 counts on its own.
     pub fn credential_files(&self) -> Vec<(&'static str, PathBuf)> {
         let mut files = Vec::new();
         if let Some(path) = &self.server.tls_key {
@@ -2685,6 +2742,9 @@ impl HubConfig {
         }
         if let Some(path) = &self.content.tls_key {
             files.push(("content.tls_key", path.clone()));
+        }
+        for files_of in &self.content.certificates {
+            files.push(("content.certificates.key", files_of.key.clone()));
         }
         if let Some(path) = &self.email.password_file {
             files.push(("email.password_file", path.clone()));
@@ -4629,6 +4689,49 @@ path = "/usr/bin/python3.12"
     }
 
     #[test]
+    fn a_backend_name_is_a_lower_case_label() {
+        for good in ["default", "gpu", "gpu-2", "a", "b4"] {
+            assert!(is_backend_name(good), "{good}");
+        }
+        let long = "a".repeat(64);
+        for bad in [
+            "", "GPU", "Gpu", "-gpu", "gpu-", "gpu--2", "2gpu", "gpu_2", "gpu.2", &long,
+        ] {
+            assert!(!is_backend_name(bad), "{bad}");
+        }
+        assert!(is_backend_name(&long[..63]));
+        refused(
+            &backends("[[backends]]\nname = \"GPU\"\nkind = \"systemd\"\ndefault = true\n"),
+            "backends",
+            "may only have lower-case letters",
+        );
+    }
+
+    #[test]
+    fn capacity_keys_are_for_kinds_that_count_their_own() {
+        for kind in ["systemd", "process"] {
+            for key in ["max_instances = 4", "max_memory = \"8GiB\""] {
+                let field = key.split(' ').next().unwrap();
+                refused(
+                    &backends(&format!(
+                        "[[backends]]\nname = \"host\"\nkind = \"{kind}\"\ndefault = true\n{key}\n"
+                    )),
+                    &format!("backends[host].{field}"),
+                    "counts in [limits]",
+                );
+            }
+        }
+        let test = "[[backends]]\nname = \"host\"\nkind = \"systemd\"\ndefault = true\n\n\
+            [[backends]]\nname = \"two\"\nkind = \"test\"\n";
+        refused(
+            &backends(&format!("{test}max_memory = \"0B\"\n")),
+            "backends[two].max_memory",
+            "more than 0",
+        );
+        HubConfig::parse(&backends(&format!("{test}max_memory = \"1GiB\"\n"))).unwrap();
+    }
+
+    #[test]
     fn require_of_a_backend_replaces_isolation_require_unless_both_are_written() {
         let entry = "[[backends]]\nname = \"host\"\nkind = \"systemd\"\ndefault = true\n\
             require = [\"fs_isolation\", \"distinct_identity\"]\n";
@@ -4739,11 +4842,89 @@ path = "/usr/bin/python3.12"
         config.server.tls_key = Some("/etc/openseat/tls.key".into());
         config.content.tls_key = Some("/etc/openseat/content.key".into());
         config.email.password_file = Some("/etc/openseat/mail.secret".into());
+        config.content.certificates = vec![CertificateFiles {
+            cert: "/etc/openseat/sales.crt".into(),
+            key: "/etc/openseat/sales.key".into(),
+        }];
         let keys: Vec<&str> = config.credential_files().iter().map(|(k, _)| *k).collect();
         assert_eq!(
             keys,
-            ["server.tls_key", "content.tls_key", "email.password_file"]
+            [
+                "server.tls_key",
+                "content.tls_key",
+                "content.certificates.key",
+                "email.password_file"
+            ]
         );
+        assert!(
+            config
+                .credential_files()
+                .contains(&("content.certificates.key", "/etc/openseat/sales.key".into()))
+        );
+    }
+
+    /// Every path the shipped example names is either a credential that
+    /// `credential_files` lists, by the last part of its key, or one known
+    /// not to be. A key added to the configuration, and so to the example,
+    /// fails here until it is put on one side.
+    #[test]
+    fn every_path_of_the_example_is_a_credential_or_known_not_to_be() {
+        const CREDENTIALS: [&str; 4] = ["tls_key", "key", "password_file", "client_secret_file"];
+        const NOT_CREDENTIALS: [&str; 10] = [
+            "tls_cert",
+            "cert",
+            "ca_file",
+            "idp_metadata_file",
+            // The database's secrets are sealed with the keys of
+            // `keys_dir`, which every Hub has; C50 counts them in the store.
+            "data_dir",
+            "keys_dir",
+            "path",
+            "uv",
+            "dir",
+            "socket",
+        ];
+        let example = include_str!("../hub.example.toml");
+        let mut seen = Vec::new();
+        for line in example.lines() {
+            let mut rest = line.trim_start_matches(['#', ' ']);
+            while let Some(eq) = rest.find("= \"/") {
+                let key = rest[..eq]
+                    .trim_end()
+                    .rsplit(|c: char| !(c.is_ascii_lowercase() || c == '_'))
+                    .next()
+                    .unwrap_or("");
+                assert!(
+                    CREDENTIALS.contains(&key) || NOT_CREDENTIALS.contains(&key),
+                    "`{key}` names a path in hub.example.toml: list it in credential_files, or here as no credential"
+                );
+                seen.push(key.to_owned());
+                rest = &rest[eq + 3..];
+            }
+        }
+        for key in CREDENTIALS {
+            assert!(
+                seen.iter().any(|k| k == key),
+                "`{key}` is not in the example"
+            );
+        }
+        // And each credential key is one the function names.
+        let mut config = HubConfig::parse(&with_provider(OIDC)).unwrap();
+        config.server.tls_key = Some("/k".into());
+        config.content.tls_key = Some("/k".into());
+        config.content.certificates = vec![CertificateFiles {
+            cert: "/c".into(),
+            key: "/k".into(),
+        }];
+        config.email.password_file = Some("/k".into());
+        let named: Vec<&str> = config
+            .credential_files()
+            .iter()
+            .map(|(k, _)| k.rsplit('.').next().unwrap_or(""))
+            .collect();
+        for key in CREDENTIALS {
+            assert!(named.contains(&key), "`{key}` is not named");
+        }
     }
 
     #[test]

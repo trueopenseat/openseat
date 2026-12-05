@@ -2,7 +2,6 @@
 
 use crate::bundle::BundleLimits;
 use openseat_content::Platform;
-use openseat_exec::Protection;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::meta::ContentMode;
 use openseat_types::config::HubConfig;
@@ -182,8 +181,6 @@ pub struct DeployConfig {
     pub address: AddressRule,
     /// What a content type's `plan` function is told about the host.
     pub platform: Platform,
-    /// The protections a backend must have before an instance is started.
-    pub required_protections: Vec<Protection>,
     pub timeouts: StepTimeouts,
     pub retention: RetentionPeriods,
     /// The tools the operator lists (`[[tools.installed]]`): name to the
@@ -312,7 +309,6 @@ impl DeployConfig {
             },
         };
         let host = openseat_exec::env::Platform::detect();
-        let required = config.required_protections(config.default_backend());
         let timeouts = StepTimeouts {
             restore: config.builds.timeout.as_std() + Duration::from_secs(5 * 60),
             ..StepTimeouts::default()
@@ -353,10 +349,6 @@ impl DeployConfig {
                     .map(|t| t.name.clone())
                     .collect(),
             },
-            required_protections: Protection::ALL
-                .into_iter()
-                .filter(|p| required.iter().any(|r| r.as_str() == p.as_str()))
-                .collect(),
             timeouts,
             retention: RetentionPeriods {
                 env_unused: config.retention.env_unused.as_std(),
@@ -498,12 +490,6 @@ mod tests {
             "https://a.apps.example.com/"
         );
         assert_eq!(config.aliases_per_space, 5);
-        // The default backend is systemd, which requires what
-        // `isolation.require` lists.
-        assert_eq!(
-            config.required_protections.len(),
-            hub.isolation.require.len()
-        );
         assert!(config.timeouts.restore > hub.builds.timeout.as_std());
     }
 }

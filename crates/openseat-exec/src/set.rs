@@ -40,7 +40,6 @@ use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId, VersionId};
 use openseat_types::plan::{EnvironmentPlan, PlanStep};
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -51,22 +50,8 @@ use tokio::net::UnixStream;
 /// How many forgotten instances are still found.
 const FORGOTTEN: usize = 4096;
 
-/// A backend's state as the store records it.
-///
-/// The same values as the API's `BackendState`; this copy goes once that
-/// type is shared.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BackendState {
-    /// Takes new spaces and runs everything.
-    Open,
-    /// Takes no new space; what is on it goes on.
-    Closed,
-    /// Starts nothing.
-    Stopped,
-    /// Its entry is gone from the configuration. Shown, never stored.
-    Missing,
-}
+/// A backend's state as the store records it: the API's own type.
+pub use openseat_types::api::backends::BackendState;
 
 /// What the store records about backends. Implemented over the store by
 /// the deployer; [`MemoryRecords`] keeps it in memory for tests.
@@ -166,6 +151,10 @@ pub struct Backends {
     default: String,
     records: Arc<dyn Records>,
     node: Mutex<Node>,
+    /// One per backend: held for reading by an operation that starts
+    /// something, from its check of the state to its end, and for writing
+    /// while the state is written (`change_state`).
+    gates: HashMap<String, tokio::sync::RwLock<()>>,
 }
 
 impl fmt::Debug for Backends {
@@ -194,11 +183,16 @@ impl Backends {
         if !named.iter().any(|n| n.name == default) {
             return Err(format!("the default backend `{default}` is not configured"));
         }
+        let gates = named
+            .iter()
+            .map(|n| (n.name.clone(), tokio::sync::RwLock::new(())))
+            .collect();
         Ok(Self {
             named,
             default: default.to_owned(),
             records,
             node: Mutex::new(Node::default()),
+            gates,
         })
     }
 
@@ -247,11 +241,60 @@ impl Backends {
         self.named(&name)
     }
 
+    /// Held by an operation that starts something on the backend, from
+    /// its check of the state to its end.
+    async fn starting(&self, named: &Named) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        // Every configured backend has its gate.
+        match self.gates.get(&named.name) {
+            Some(gate) => Some(gate.read().await),
+            None => None,
+        }
+    }
+
+    /// Writes a backend's state through `write` while nothing starts on
+    /// it: starts under way end first, and none begins until the state is
+    /// written. A stop writes `stopped` this way before it lists the
+    /// backend and stops what it finds, so that no start that passed the
+    /// check before is left running behind it on this node. A name that is
+    /// not configured is written at once.
+    ///
+    /// Several nodes (stage 5) still need the second read of the state
+    /// that `start` and `start_run` make after the start.
+    pub async fn change_state<T>(
+        &self,
+        name: &str,
+        write: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let _held = match self.gates.get(name) {
+            Some(gate) => Some(gate.write().await),
+            None => None,
+        };
+        write.await
+    }
+
+    /// A backend's state: as recorded, open when nothing is recorded, and
+    /// `missing` for a name that is not configured.
+    pub async fn state_of(&self, name: &str) -> Result<BackendState> {
+        if self.get(name).is_none() {
+            return Ok(BackendState::Missing);
+        }
+        Ok(self
+            .records
+            .state(name)
+            .await?
+            .unwrap_or(BackendState::Open))
+    }
+
     /// Refuses a backend that is stopped, or recorded as missing, for an
     /// operation that starts or prepares something.
     async fn check_starting(&self, named: &Named) -> Result<()> {
         match self.records.state(&named.name).await? {
-            Some(BackendState::Stopped) => Err(BackendError::Stopped(named.name.clone()).into()),
+            // A state this release does not know is never recorded; if one
+            // were, nothing would start on a backend whose state is not
+            // clear.
+            Some(BackendState::Stopped | BackendState::Unknown) => {
+                Err(BackendError::Stopped(named.name.clone()).into())
+            }
             Some(BackendState::Missing) => Err(BackendError::Missing(named.name.clone()).into()),
             Some(BackendState::Open | BackendState::Closed) | None => Ok(()),
         }
@@ -273,10 +316,17 @@ impl Backends {
         }
     }
 
-    async fn of_run(&self, run: RunId) -> Result<&Named> {
-        match self.records.run(run).await? {
+    /// A run's backend: its version's. A run whose version is not stored
+    /// yet, the render of a deployment under way, is on the backend this
+    /// node started it on.
+    async fn of_run(&self, run: &RunRef) -> Result<&Named> {
+        if let Some(name) = self.records.run(run.run_id).await? {
+            return self.named(&name);
+        }
+        let started = self.node().runs(&run.instance_id).cloned();
+        match started {
             Some(name) => self.named(&name),
-            None => Err(BackendError::Unassigned(format!("the run `{run}`")).into()),
+            None => Err(BackendError::Unassigned(format!("the run `{}`", run.run_id)).into()),
         }
     }
 
@@ -285,6 +335,7 @@ impl Backends {
     /// not configured, a stopped backend, and a space recorded on another.
     pub async fn choose_for(&self, space: SpaceId, name: &str) -> Result<&Named> {
         let named = self.named(name)?;
+        let _starting = self.starting(named).await;
         self.check_starting(named).await?;
         let recorded = self.records.record_space(space, name).await?;
         if recorded != name {
@@ -324,11 +375,26 @@ impl Backends {
     ///
     /// The state is read again once the instance exists. A backend stopped
     /// meanwhile has the instance stopped at once, and the start answers
-    /// `Stopped`. A stop that wrote its state after that second read finds
-    /// the instance when it lists the backend, as long as it lists after
-    /// writing the state, which is the order the stop must keep.
+    /// `Stopped`. On this node a state is written only while nothing starts
+    /// ([`Backends::change_state`]); the second read is for a state written
+    /// on another node.
     pub async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
         let named = self.of_version(spec.version_id).await?;
+        self.start_with(named, spec).await
+    }
+
+    /// Starts an instance on the backend `name`, which the caller read
+    /// from the store: the version's, or for a version that is being
+    /// deployed and is not stored yet, its space's. A version the store
+    /// records on another backend is refused with `Mismatch`, so the name
+    /// given can never send an instance elsewhere.
+    pub async fn start_on(&self, name: &str, spec: InstanceSpec) -> Result<InstanceRef> {
+        let named = self.named_for_version(name, spec.version_id).await?;
+        self.start_with(named, spec).await
+    }
+
+    async fn start_with(&self, named: &Named, spec: InstanceSpec) -> Result<InstanceRef> {
+        let _starting = self.starting(named).await;
         self.check_starting(named).await?;
         if let Some(refused) = named
             .backend
@@ -355,11 +421,39 @@ impl Backends {
         Ok(started)
     }
 
+    /// The backend `name`, for a version that is recorded on it or on
+    /// none yet.
+    async fn named_for_version(&self, name: &str, version: VersionId) -> Result<&Named> {
+        let named = self.named(name)?;
+        match self.records.version(version).await? {
+            Some(recorded) if recorded != name => Err(BackendError::Mismatch {
+                recorded,
+                chosen: name.to_owned(),
+            }
+            .into()),
+            _ => Ok(named),
+        }
+    }
+
     /// Starts a run on its version's backend. Refused on a stopped backend
     /// and while a required protection is not present. As `start`, a
     /// backend stopped meanwhile has the run stopped and answers `Stopped`.
     pub async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
         let named = self.of_version(spec.version_id).await?;
+        self.start_run_with(named, spec).await
+    }
+
+    /// Starts a run on the backend `name`, as [`Backends::start_on`]
+    /// starts an instance: for the render of a version that is not stored
+    /// yet, the name is its space's. The run is then found on this node by
+    /// its unit until its version is stored.
+    pub async fn start_run_on(&self, name: &str, spec: RunSpec) -> Result<RunRef> {
+        let named = self.named_for_version(name, spec.version_id).await?;
+        self.start_run_with(named, spec).await
+    }
+
+    async fn start_run_with(&self, named: &Named, spec: RunSpec) -> Result<RunRef> {
+        let _starting = self.starting(named).await;
         self.check_starting(named).await?;
         require(named)?;
         let id = spec.instance_id.clone();
@@ -391,6 +485,7 @@ impl Backends {
 
     pub async fn prepare_space(&self, space: SpaceId) -> Result<PathBuf> {
         let named = self.of_space(space).await?;
+        let _starting = self.starting(named).await;
         self.check_starting(named).await?;
         named.backend.prepare_space(space).await
     }
@@ -420,6 +515,7 @@ impl Backends {
     /// (4.1-E) and the kinds that move (4.3) may still reshape this.
     pub async fn take_space(&self, name: &str, space: SpaceId) -> Result<PathBuf> {
         let named = self.named(name)?;
+        let _starting = self.starting(named).await;
         self.check_starting(named).await?;
         named.backend.take_space(space).await
     }
@@ -445,9 +541,37 @@ impl Backends {
     /// backend that is not configured is refused with `Missing`, and can be
     /// asked again once the entry is back.
     pub async fn remove_space(&self, space: SpaceId) -> Result<()> {
+        let name = self.recorded_space(space).await?;
+        self.remove_space_on(name.as_deref(), space).await
+    }
+
+    /// The name of the space's backend, read before its records are
+    /// deleted: `None` when none is recorded. A name that is not
+    /// configured is refused with `Missing`, so that a deletion refuses
+    /// before it deletes what it could not remove.
+    pub async fn recorded_space(&self, space: SpaceId) -> Result<Option<String>> {
         match self.records.space(space).await? {
+            None => Ok(None),
+            Some(name) => Ok(Some(self.named(&name)?.name.clone())),
+        }
+    }
+
+    /// Refuses with `Missing` when a backend that something is recorded on
+    /// is not configured. `None`, recorded on none, passes.
+    pub fn configured(&self, name: Option<&str>) -> Result<()> {
+        match name {
             None => Ok(()),
-            Some(name) => self.named(&name)?.backend.remove_space(space).await,
+            Some(name) => self.named(name).map(|_| ()),
+        }
+    }
+
+    /// Removes a space's data directory on the backend `name`, read with
+    /// [`Backends::recorded_space`] before the records went. `None` removes
+    /// nothing.
+    pub async fn remove_space_on(&self, name: Option<&str>, space: SpaceId) -> Result<()> {
+        match name {
+            None => Ok(()),
+            Some(name) => self.named(name)?.backend.remove_space(space).await,
         }
     }
 
@@ -504,19 +628,15 @@ impl Backends {
     }
 
     pub async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
-        self.of_run(run.run_id).await?.backend.run_status(run).await
+        self.of_run(run).await?.backend.run_status(run).await
     }
 
     pub async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
-        self.of_run(run.run_id)
-            .await?
-            .backend
-            .stop_run(run, grace)
-            .await
+        self.of_run(run).await?.backend.stop_run(run, grace).await
     }
 
     pub async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
-        self.of_run(run.run_id)
+        self.of_run(run)
             .await?
             .backend
             .finish_run(run, keep_output)
@@ -525,15 +645,29 @@ impl Backends {
 
     /// Removes what the run left, and forgets its unit on this node.
     pub async fn remove_run(&self, run: &RunRef) -> Result<()> {
-        self.of_run(run.run_id)
-            .await?
-            .backend
-            .remove_run(run)
-            .await?;
+        self.of_run(run).await?.backend.remove_run(run).await?;
         let mut node = self.node();
         node.forget(&run.instance_id);
         node.dirs.remove(&run.instance_id);
         Ok(())
+    }
+
+    /// Removes what is left of a run, for the sweep of the runs directory.
+    /// A run that is recorded nowhere and that this node did not start
+    /// (its record is gone, or was never written) is on no backend that
+    /// could be named: each backend is asked to remove what it holds of
+    /// it, and each holds nothing of a run that is not its own. Nothing is
+    /// started or served this way.
+    pub async fn remove_left_run(&self, run: &RunRef) -> Result<()> {
+        match self.remove_run(run).await {
+            Err(e) if matches!(BackendError::of(&e), Some(BackendError::Unassigned(_))) => {
+                for named in &self.named {
+                    named.backend.remove_run(run).await?;
+                }
+                Ok(())
+            }
+            other => other,
+        }
     }
 
     /// Every backend's instances, each backend with its own answer. This
@@ -546,16 +680,28 @@ impl Backends {
     pub async fn list(&self) -> Vec<(String, Result<Vec<ListedInstance>>)> {
         let mut all = Vec::new();
         for named in &self.named {
-            let listed = named.backend.list().await.map_err(|e| of_backend(named, e));
-            if let Ok(listed) = &listed {
-                let mut node = self.node();
-                for instance in listed {
-                    node.decide(&instance.instance.instance_id, &named.name);
-                }
-            }
-            all.push((named.name.clone(), listed));
+            all.push((named.name.clone(), self.list_named(named).await));
         }
         all
+    }
+
+    /// One backend's instances, as [`Backends::list`] gives them: to adopt
+    /// those of a backend that failed to list before.
+    pub async fn list_backend(&self, name: &str) -> Result<Vec<ListedInstance>> {
+        self.list_named(self.named(name)?).await
+    }
+
+    async fn list_named(&self, named: &Named) -> Result<Vec<ListedInstance>> {
+        let listed = named
+            .backend
+            .list()
+            .await
+            .map_err(|e| of_backend(named, e))?;
+        let mut node = self.node();
+        for instance in &listed {
+            node.decide(&instance.instance.instance_id, &named.name);
+        }
+        Ok(listed)
     }
 
     /// Every backend's Hub socket directories, each backend with its own
@@ -647,10 +793,17 @@ impl Backends {
     /// runtime's threads. An environment with none recorded is removed
     /// nowhere.
     pub async fn remove_environment(&self, key: &str) -> Result<()> {
-        let Some(name) = self.records.environment(key).await? else {
+        let name = self.records.environment(key).await?;
+        self.remove_environment_on(name.as_deref(), key).await
+    }
+
+    /// Removes an environment on the backend `name`, read before its
+    /// record went. `None` removes nothing.
+    pub async fn remove_environment_on(&self, name: Option<&str>, key: &str) -> Result<()> {
+        let Some(name) = name else {
             return Ok(());
         };
-        let backend = Arc::clone(&self.named(&name)?.backend);
+        let backend = Arc::clone(&self.named(name)?.backend);
         let key = key.to_owned();
         tokio::task::spawn_blocking(move || backend.remove(&key))
             .await

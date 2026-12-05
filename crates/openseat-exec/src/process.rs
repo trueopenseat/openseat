@@ -207,7 +207,8 @@ impl ProcessBackend {
             exit_status(exit)
         } else {
             match liveness(state.pid, state.start_time) {
-                Liveness::Alive if dir.join(openseat_types::paths::SOCKET_NAME).exists() => {
+                // Looked at without following a link (C74).
+                Liveness::Alive if connect::open_socket(dir, SOCKET_NAME, Owner::Own).is_ok() => {
                     Status::Running
                 }
                 Liveness::Alive => Status::Starting,
@@ -933,6 +934,8 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     file.sync_all()?;
     std::fs::rename(&tmp, path)
 }
+
+crate::backend::environments_of_backend!(ProcessBackend);
 
 #[cfg(test)]
 mod tests {

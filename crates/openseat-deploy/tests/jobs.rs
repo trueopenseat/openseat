@@ -410,7 +410,7 @@ async fn a_run_counts_as_one_instance_against_the_host_budget_and_waits_for_room
     hub.fake.set_run_behaviour(RunBehaviour::Hangs);
     // Every place of the host's budget is taken, as instances take them.
     let mut held = Vec::new();
-    while let Some(reservation) = hub.dispatcher.reserve_run(0) {
+    while let Some(reservation) = hub.dispatcher.reserve_run(common::DEFAULT, 0) {
         held.push(reservation);
         assert!(held.len() < 100_000, "the budget has no end");
     }
@@ -434,12 +434,12 @@ async fn a_run_counts_as_one_instance_against_the_host_budget_and_waits_for_room
     }
     until_running(&hub, waiting.id).await;
     // While it runs, it holds that place.
-    assert!(hub.dispatcher.reserve_run(0).is_none());
+    assert!(hub.dispatcher.reserve_run(common::DEFAULT, 0).is_none());
     hub.fake.end_run(waiting.id, RunEnd::Success, Some(0));
     assert_eq!(ended(&hub, waiting.id).await.state, RunState::Succeeded);
     // And gives it back when it is over.
     hub.until("the run's place to be given back", || async {
-        hub.dispatcher.reserve_run(0).is_some()
+        hub.dispatcher.reserve_run(common::DEFAULT, 0).is_some()
     })
     .await;
 }

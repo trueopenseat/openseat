@@ -207,7 +207,10 @@ impl SpaceCore {
         } else {
             self.generation + 1
         };
-        if !self.ctx.host().try_reserve(spec.settings.memory.as_bytes()) {
+        if !self
+            .ctx
+            .try_reserve(&spec.backend, spec.settings.memory.as_bytes())
+        {
             if let Some(rollout) = self.rollout.take() {
                 let _ = rollout.done.send(Err(ChangeFailure::new(
                     ErrorCode::NodeAtCapacity,

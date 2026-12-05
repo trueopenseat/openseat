@@ -120,7 +120,7 @@ pub async fn create(
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Run).await?;
     // Nothing of a bundle is started on a backend that lacks a protection
     // the operator requires.
-    let missing = app.missing_protections();
+    let (backend, missing) = app.missing_protections(&granted.space)?;
     if !missing.is_empty() {
         let names: Vec<&str> = missing.iter().map(|p| p.as_str()).collect();
         return Err(openseat_types::Error::new(
@@ -131,7 +131,7 @@ pub async fn create(
                 names.join(", ")
             ),
         )
-        .with_detail(serde_json::json!({ "missing": names }))
+        .with_detail(serde_json::json!({ "missing": names, "backend": backend }))
         .into());
     }
     let request = openseat_deploy::RunRequest {

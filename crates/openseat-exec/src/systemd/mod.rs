@@ -72,6 +72,39 @@ pub fn standing_warning(protections: &[ProtectionReport]) -> Option<String> {
     ))
 }
 
+/// Which owners of a space's data directory are taken as the space's
+/// user, whom an instance's socket must belong to (C74).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnerPolicy {
+    /// Never root, never the Hub's own user, and the group must be the
+    /// user's own, as the helper makes every space's user. Every
+    /// construction outside this module's tests.
+    Strict,
+    /// Any owner: for the tests on a fake directory, which run as one
+    /// user that is both the Hub's and the space's.
+    #[cfg_attr(not(test), allow(dead_code))]
+    AnyOwner,
+}
+
+/// Why the owner of a space's data directory is not taken as the space's
+/// user, or `None` when it is.
+fn refuse_space_owner(uid: u32, gid: u32, hub: u32, policy: OwnerPolicy) -> Option<String> {
+    if policy == OwnerPolicy::AnyOwner {
+        return None;
+    }
+    if uid == 0 {
+        Some("belongs to root".to_owned())
+    } else if uid == hub {
+        Some(format!("belongs to the Hub's own user (uid {uid})"))
+    } else if gid != uid {
+        Some(format!(
+            "has group {gid}, not the group {uid} of its owner, as the helper makes it"
+        ))
+    } else {
+        None
+    }
+}
+
 /// The backend over the helper.
 #[derive(Debug)]
 pub struct SystemdBackend {
@@ -79,6 +112,15 @@ pub struct SystemdBackend {
     client: Arc<HelperClient>,
     builder: EnvBuilder,
     protections: RwLock<Vec<ProtectionReport>>,
+    owner_policy: OwnerPolicy,
+    /// The uid each instance's socket must belong to, from its first
+    /// lookup until `stop`, or until its runtime directory is found gone.
+    /// An instance never changes its space, and a space's user does not
+    /// change while it has an instance (the helper removes a space only
+    /// without instances).
+    socket_owners: std::sync::Mutex<std::collections::HashMap<InstanceId, u32>>,
+    /// The attempts of the last probe that answered.
+    attempts: RwLock<Option<Vec<ProbeCheck>>>,
 }
 
 impl SystemdBackend {
@@ -109,6 +151,9 @@ impl SystemdBackend {
             layout,
             client: Arc::new(client),
             protections: RwLock::new(Capabilities::uniform("systemd", &not_checked).protections),
+            owner_policy: OwnerPolicy::Strict,
+            socket_owners: std::sync::Mutex::default(),
+            attempts: RwLock::new(None),
         }
     }
 
@@ -126,9 +171,11 @@ impl SystemdBackend {
         match self.client.probe().await {
             Ok(checks) => {
                 self.set_protections(protections_from(&checks));
+                *self.attempts.write().unwrap_or_else(|e| e.into_inner()) = Some(checks.clone());
                 Ok(checks)
             }
             Err(e) => {
+                *self.attempts.write().unwrap_or_else(|e| e.into_inner()) = None;
                 let reason = Established::pending(format!("the host could not be probed: {e}"));
                 self.set_protections(Capabilities::uniform("systemd", &reason).protections);
                 Err(e.into())
@@ -194,18 +241,21 @@ impl SystemdBackend {
     fn status_of(&self, instance: &InstanceId, info: &UnitInfo) -> Status {
         match info.state {
             UnitState::Activating => Status::Starting,
-            UnitState::Active if self.layout.instance_socket(instance).exists() => Status::Running,
+            UnitState::Active if self.has_socket(instance) => Status::Running,
             UnitState::Active => Status::Starting,
-            UnitState::Exited | UnitState::Failed => Status::Exited {
-                code: info.exit_code,
-                reason: if info.oom_killed {
-                    ExitReason::OomKilled
-                } else if let Some(signal) = info.signal {
-                    ExitReason::Signalled(signal)
-                } else {
-                    ExitReason::Exited
-                },
-            },
+            UnitState::Exited | UnitState::Failed => {
+                self.forget_socket_owner(instance);
+                Status::Exited {
+                    code: info.exit_code,
+                    reason: if info.oom_killed {
+                        ExitReason::OomKilled
+                    } else if let Some(signal) = info.signal {
+                        ExitReason::Signalled(signal)
+                    } else {
+                        ExitReason::Exited
+                    },
+                }
+            }
         }
     }
 }
@@ -369,6 +419,13 @@ impl Backend for SystemdBackend {
         Ok(Backend::capabilities(self))
     }
 
+    fn attempts(&self) -> Option<Vec<ProbeCheck>> {
+        self.attempts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn kind_version(&self) -> String {
         format!("helper protocol {}", protocol::PROTOCOL_VERSION)
     }
@@ -426,6 +483,7 @@ impl Backend for SystemdBackend {
             Err(e) if e.is_not_found() => {}
             Err(e) => return Err(e.into()),
         }
+        self.forget_socket_owner(&instance.instance_id);
         runtime_dir::remove(&self.layout, &instance.instance_id)
             .map_err(|e| io_error("cannot remove the instance's runtime directory", &e))?;
         Backend::remove_hub_socket_dir(self, &instance.instance_id).await
@@ -495,6 +553,7 @@ impl Backend for SystemdBackend {
     async fn connect(&self, instance: &InstanceRef) -> Result<UnixStream> {
         let dir = self.layout.instance_run_dir(&instance.instance_id);
         if !dir.exists() {
+            self.forget_socket_owner(&instance.instance_id);
             return Err(unknown_instance(instance));
         }
         let owner = self.socket_owner(&instance.instance_id).map_err(|e| {
@@ -616,10 +675,10 @@ impl Backend for SystemdBackend {
     ) -> Result<HubSocketPlace> {
         // The unit runs as the owner of the space's data directory; a
         // connection to its Hub socket must come from that user.
-        let data = Backend::prepare_space(self, space).await?;
-        let peer_uid = std::fs::metadata(&data)
-            .map_err(|e| io_error("cannot read the owner of the space's data directory", &e))?
-            .uid();
+        Backend::prepare_space(self, space).await?;
+        let peer_uid = self
+            .space_uid(space)
+            .map_err(|e| io_error("cannot take the space's user", &e))?;
         let dir = crate::hub_dir::make(&self.layout.hub_socket_root(), instance.as_str())
             .map_err(|e| io_error("cannot create the unit's Hub socket directory", &e))?;
         Ok(HubSocketPlace { dir, peer_uid })
@@ -935,6 +994,9 @@ impl SystemdBackend {
     /// Nothing is read from the socket's own path. See `connect` for what
     /// the instance can change in its runtime directory (C74).
     fn socket_owner(&self, instance: &InstanceId) -> std::io::Result<connect::Owner> {
+        if let Some(uid) = self.cached_owners().get(instance) {
+            return Ok(connect::Owner::Uid(*uid));
+        }
         let meta_path = self
             .layout
             .instance_run_dir(instance)
@@ -947,7 +1009,18 @@ impl SystemdBackend {
         }
         let metadata = runtime_dir::read_metadata(&self.layout, instance)
             .ok_or_else(|| std::io::Error::other("the instance's metadata cannot be read"))?;
-        let data = self.layout.space_data(metadata.space_id);
+        let uid = self.space_uid(metadata.space_id)?;
+        self.cached_owners().insert(instance.clone(), uid);
+        Ok(connect::Owner::Uid(uid))
+    }
+
+    /// The space's user: the owner of its data directory, refused by the
+    /// policy when it cannot be a space's user. A refusal leaves the
+    /// instance unreachable and not ready, with this message in the Hub's
+    /// log and the instance's events: a data directory restored as root,
+    /// for one, shows as "belongs to root".
+    fn space_uid(&self, space: SpaceId) -> std::io::Result<u32> {
+        let data = self.layout.space_data(space);
         let meta = std::fs::symlink_metadata(&data)?;
         if !meta.is_dir() {
             return Err(std::io::Error::other(format!(
@@ -955,7 +1028,41 @@ impl SystemdBackend {
                 data.display()
             )));
         }
-        Ok(connect::Owner::Uid(meta.uid()))
+        let hub = crate::hub_dir::own_uid();
+        if let Some(why) = refuse_space_owner(meta.uid(), meta.gid(), hub, self.owner_policy) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "the space's data directory `{}` {why}, so it names no space's user to \
+                     connect to; the helper gives it to the space's own user, and it must \
+                     be given back to that user",
+                    data.display()
+                ),
+            ));
+        }
+        Ok(meta.uid())
+    }
+
+    fn cached_owners(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<InstanceId, u32>> {
+        self.socket_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn forget_socket_owner(&self, instance: &InstanceId) {
+        self.cached_owners().remove(instance);
+    }
+
+    /// Whether the instance listens: a socket of the space's user at `s`,
+    /// looked at without following a link, so that a link never reads as
+    /// running and tells nothing about where it points.
+    fn has_socket(&self, instance: &InstanceId) -> bool {
+        self.socket_owner(instance).is_ok_and(|owner| {
+            connect::open_socket(&self.layout.instance_run_dir(instance), SOCKET_NAME, owner)
+                .is_ok()
+        })
     }
 
     /// The unit's Hub socket directory, if the Hub made one for it.
@@ -983,6 +1090,8 @@ fn explain_lost_build(err: HelperError) -> Error {
         format!("the build's unit could not be followed: {err}. Deploy again"),
     )
 }
+
+crate::backend::environments_of_backend!(SystemdBackend);
 
 #[cfg(test)]
 mod tests {
@@ -1115,11 +1224,13 @@ mod tests {
                 _ => done,
             }
         }));
-        let backend = SystemdBackend::new(
+        let mut backend = SystemdBackend::new(
             layout.clone(),
             HelperClient::new(&helper.socket),
             BuildSettings::default(),
         );
+        // One user here is both the Hub's and the space's.
+        backend.owner_policy = OwnerPolicy::AnyOwner;
         Fixture {
             _dir: dir,
             layout,
@@ -1652,7 +1763,19 @@ mod tests {
 
         // Active without a socket is still starting.
         assert_eq!(f.backend.status(&instance).await.unwrap(), Status::Starting);
+        std::fs::create_dir_all(f.layout.space_data(spec.space_id)).unwrap();
+        // Anything but a socket of the space's user, a link to one above
+        // all, is not a listener (C74).
+        let elsewhere = f.layout.data_dir().join("e");
+        let _other = std::os::unix::net::UnixListener::bind(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, f.layout.instance_socket(&id)).unwrap();
+        assert_eq!(f.backend.status(&instance).await.unwrap(), Status::Starting);
+        std::fs::remove_file(f.layout.instance_socket(&id)).unwrap();
         std::fs::write(f.layout.instance_socket(&id), b"").unwrap();
+        assert_eq!(f.backend.status(&instance).await.unwrap(), Status::Starting);
+        std::fs::remove_file(f.layout.instance_socket(&id)).unwrap();
+        let _listener =
+            std::os::unix::net::UnixListener::bind(f.layout.instance_socket(&id)).unwrap();
         assert_eq!(f.backend.status(&instance).await.unwrap(), Status::Running);
         let listed = f.backend.list().await.unwrap();
         assert_eq!(listed.len(), 1);
@@ -1669,6 +1792,8 @@ mod tests {
             [
                 "prepare_space",
                 "start_instance",
+                "unit_status",
+                "unit_status",
                 "unit_status",
                 "unit_status",
                 "list",
@@ -2239,11 +2364,98 @@ mod tests {
             std::fs::hard_link(&decoy_path, &socket).unwrap();
             let nobody = rustix::fs::Uid::from_raw(65534);
             rustix::fs::chown(f.layout.space_data(spec.space_id), Some(nobody), None).unwrap();
+            // The space's user is remembered per instance; a new one is
+            // taken here as a new instance would.
+            f.backend.forget_socket_owner(&id);
             let err = Backend::connect(&f.backend, &instance).await.unwrap_err();
             assert!(err.message.contains("belongs to uid 0"), "{}", err.message);
             let probed = Backend::probe(&f.backend, &instance, &check).await;
             assert!(matches!(probed, ProbeResult::Failed(_)), "{probed:?}");
         }
         assert!(decoy.accept().is_err(), "the decoy was connected to");
+    }
+
+    #[test]
+    fn a_spaces_user_is_never_root_nor_the_hubs_and_has_its_own_group() {
+        let strict = OwnerPolicy::Strict;
+        let hub = 999;
+        assert_eq!(refuse_space_owner(20001, 20001, hub, strict), None);
+        let root = refuse_space_owner(0, 0, hub, strict).expect("root");
+        assert!(root.contains("belongs to root"), "{root}");
+        let own = refuse_space_owner(hub, hub, hub, strict).expect("the Hub's");
+        assert!(own.contains("the Hub's own user"), "{own}");
+        let group = refuse_space_owner(20001, 100, hub, strict).expect("another group");
+        assert!(group.contains("has group 100"), "{group}");
+        for (uid, gid) in [(0, 0), (hub, hub), (20001, 100)] {
+            assert_eq!(
+                refuse_space_owner(uid, gid, hub, OwnerPolicy::AnyOwner),
+                None
+            );
+        }
+    }
+
+    /// The strict policy on a fake directory: the space's data directory
+    /// is this test's user's, who is the Hub's user here (and root when the
+    /// tests run as root), so the instance is unreachable and not ready,
+    /// and the message names the cause. So would a data directory restored
+    /// as root show on a host.
+    #[tokio::test]
+    async fn a_data_directory_of_root_or_the_hub_names_no_user_to_connect_to() {
+        use std::os::unix::net::UnixListener;
+        let mut f = fixture(UnitState::Active);
+        f.backend.owner_policy = OwnerPolicy::Strict;
+        let spec = spec();
+        let id = spec.instance_id.clone();
+        let instance = f.backend.start(spec.clone()).await.unwrap();
+        std::fs::create_dir_all(f.layout.space_data(spec.space_id)).unwrap();
+        let listener = UnixListener::bind(f.layout.instance_socket(&id)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let cause = if crate::hub_dir::own_uid() == 0 {
+            "belongs to root"
+        } else {
+            "belongs to the Hub's own user"
+        };
+        let err = Backend::connect(&f.backend, &instance).await.unwrap_err();
+        assert!(err.message.contains(cause), "{}", err.message);
+        assert!(err.message.contains(id.as_str()), "{}", err.message);
+        let check = Check {
+            path: "/".to_owned(),
+            expect_status: vec![200],
+            timeout: Duration::from_secs(2),
+        };
+        let probed = Backend::probe(&f.backend, &instance, &check).await;
+        assert!(
+            matches!(&probed, ProbeResult::Failed(r) if r.contains(cause)),
+            "{probed:?}"
+        );
+        assert_eq!(f.backend.status(&instance).await.unwrap(), Status::Starting);
+        let err = Backend::hub_socket_dir(&f.backend, spec.space_id, &id)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains(cause), "{}", err.message);
+        assert!(listener.accept().is_err(), "nothing was connected to");
+    }
+
+    /// The expected uid is looked up once for an instance and forgotten
+    /// when it is stopped.
+    #[tokio::test]
+    async fn the_spaces_user_is_remembered_until_the_instance_is_stopped() {
+        let f = fixture(UnitState::Active);
+        let spec = spec();
+        let id = spec.instance_id.clone();
+        let instance = f.backend.start(spec.clone()).await.unwrap();
+        let data = f.layout.space_data(spec.space_id);
+        std::fs::create_dir_all(&data).unwrap();
+        let _listener =
+            std::os::unix::net::UnixListener::bind(f.layout.instance_socket(&id)).unwrap();
+        drop(Backend::connect(&f.backend, &instance).await.unwrap());
+        // Not read again: the directory gone, the instance still reached.
+        std::fs::remove_dir(&data).unwrap();
+        drop(Backend::connect(&f.backend, &instance).await.unwrap());
+        f.backend
+            .stop(&instance, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(f.backend.cached_owners().is_empty());
     }
 }

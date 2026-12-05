@@ -1121,7 +1121,7 @@ pub async fn one_rebuild_of_many_started_at_once<S: Store + Clone + 'static>(sto
         let answers = at_once(8, |n| {
             let store = store.clone();
             let row = rows[n].clone();
-            let spaces = vec![rebuild_space(&row, sales.id, 0)];
+            let spaces = vec![rebuild_space(&row, &sales, 0)];
             async move { store.insert_rebuild(&row, &spaces).await }
         })
         .await;

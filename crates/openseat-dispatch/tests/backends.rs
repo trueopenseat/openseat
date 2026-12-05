@@ -1,0 +1,364 @@
+//! The dispatcher on a set of backends (stage 4): each space's instances
+//! on the backend its version is on, counted against that backend's
+//! budget; adoption per backend, with a backend that cannot list held; and
+//! the required protections of an instance (C52).
+
+mod common;
+
+use common::{App, Hub, Scripted, secs};
+use openseat_dispatch::{DispatchOptions, FakeClock, Gate, InstanceState, Request};
+use openseat_exec::InstanceRef;
+use openseat_exec::backend::{Capacity, Established, Protection};
+use openseat_exec::fake::{Call, FakeBackend};
+use openseat_exec::set::{BackendState, Backends, MemoryRecords, Named};
+use openseat_types::error::{Error, ErrorCode};
+use openseat_types::id::InstanceId;
+use openseat_types::spec::InstanceMetadata;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Two backends, `a` the default and `b`, over records in memory.
+struct Two {
+    a: Scripted,
+    b: Scripted,
+    records: Arc<MemoryRecords>,
+    required: Vec<Protection>,
+}
+
+impl Two {
+    fn new() -> Self {
+        Self {
+            a: Scripted::new(FakeBackend::new()),
+            b: Scripted::new(FakeBackend::new()),
+            records: Arc::new(MemoryRecords::new()),
+            required: Vec::new(),
+        }
+    }
+
+    fn set(&self) -> Arc<Backends> {
+        let named = |name: &str, backend: &Scripted, required: Vec<Protection>| Named {
+            name: name.to_owned(),
+            required,
+            backend: Arc::new(backend.clone()),
+        };
+        Arc::new(
+            Backends::new(
+                vec![
+                    named("a", &self.a, self.required.clone()),
+                    named("b", &self.b, self.required.clone()),
+                ],
+                "a",
+                self.records.clone(),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// A Hub process over both backends.
+    fn hub(&self, clock: FakeClock, options: DispatchOptions) -> Hub {
+        Hub::over_set(self.a.clone(), self.set(), clock, options)
+    }
+}
+
+/// An application whose instances run on `backend`.
+fn app_on(backend: &str) -> (App, impl Fn(&App, &str) -> openseat_dispatch::WantedSpec) {
+    let backend = backend.to_owned();
+    (App::request(), move |app: &App, hash: &str| {
+        let mut spec = app.spec(hash);
+        spec.backend.clone_from(&backend);
+        spec
+    })
+}
+
+fn starts(fake: &FakeBackend) -> usize {
+    fake.calls()
+        .iter()
+        .filter(|c| matches!(c, Call::Start { .. }))
+        .count()
+}
+
+/// An instance a backend holds for a space, as a Hub that stopped left it.
+fn existing(fake: &FakeBackend, app: &App, hash: &str) -> InstanceRef {
+    let instance = InstanceRef::new(InstanceId::new());
+    fake.insert_existing(
+        &instance,
+        Some(InstanceMetadata {
+            instance_id: instance.instance_id.clone(),
+            space_id: app.space,
+            version_id: app.version,
+            spec_hash: hash.to_owned(),
+            started_at: 1_700_000_000_000,
+            user_id: None,
+        }),
+    );
+    instance
+}
+
+#[tokio::test]
+async fn each_space_starts_on_the_backend_of_its_version_and_nowhere_else() {
+    let two = Two::new();
+    let h = two.hub(FakeClock::new(), DispatchOptions::default());
+    let (on_a, spec_a) = app_on("a");
+    let (on_b, spec_b) = app_on("b");
+    for (app, spec) in [(&on_a, spec_a(&on_a, "h")), (&on_b, spec_b(&on_b, "h"))] {
+        let change = h.d.set_spec(app.space, spec, Gate::Deploy);
+        h.settle().await;
+        change.wait().await.unwrap();
+    }
+    assert_eq!(starts(&two.a.fake), 1);
+    assert_eq!(starts(&two.b.fake), 1);
+    let on_b_instance = h.in_state(on_b.space, InstanceState::Ready)[0].clone();
+    assert!(
+        two.b
+            .fake
+            .specs()
+            .iter()
+            .any(|s| s.instance_id == on_b_instance)
+    );
+    // A stop of the instance on `b` reaches `b` alone.
+    two.a.fake.clear_calls();
+    h.d.remove_space(on_b.space).await;
+    h.settle().await;
+    assert!(two.a.fake.calls().is_empty(), "{:?}", two.a.fake.calls());
+    assert!(
+        two.b
+            .fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Stop { instance, .. } if *instance == on_b_instance))
+    );
+}
+
+/// [4.1-B] With `b` declaring `own` and `max_instances = 1`, a second
+/// instance on `b` is refused with `node.at_capacity` while the host
+/// budget has room, and instances on `a` still start.
+#[tokio::test]
+async fn a_backend_of_its_own_capacity_is_counted_against_its_own_limits() {
+    let two = Two::new();
+    two.b
+        .fake
+        .update_capabilities(|caps| caps.capacity = Capacity::Own);
+    let mut options = DispatchOptions {
+        host_instances: 10,
+        ..DispatchOptions::default()
+    };
+    options.budgets = BTreeMap::from([("b".to_owned(), (1, None))]);
+    let h = two.hub(FakeClock::new(), options);
+    let (mut first, spec_first) = app_on("b");
+    first.settings.capacity.min_instances = Some(1);
+    let (second, spec_second) = app_on("b");
+    let change =
+        h.d.set_spec(first.space, spec_first(&first, "1"), Gate::ReadyFirst);
+    h.settle().await;
+    change.wait().await.unwrap();
+    let change =
+        h.d.set_spec(second.space, spec_second(&second, "2"), Gate::ReadyFirst);
+    h.settle().await;
+    change.wait().await.unwrap();
+    let refused = h.d.acquire(second.space, Request::page()).await;
+    assert_eq!(refused.refused(), Some(ErrorCode::NodeAtCapacity));
+    assert_eq!(starts(&two.b.fake), 1, "one instance is `b`'s limit");
+    // The host's budget counts none of `b`'s and has room for `a`'s.
+    assert_eq!(h.d.host_instances(), 0);
+    let (on_a, spec_a) = app_on("a");
+    let change =
+        h.d.set_spec(on_a.space, spec_a(&on_a, "a"), Gate::ReadyFirst);
+    h.settle().await;
+    change.wait().await.unwrap();
+    let d = h.d.clone();
+    let space = on_a.space;
+    let held = tokio::spawn(async move { d.acquire(space, Request::held()).await });
+    h.settle().await;
+    assert!(held.await.unwrap().lease().is_some());
+    assert_eq!(starts(&two.a.fake), 1);
+    assert_eq!(h.d.host_instances(), 1);
+    // Runs count against the budget of their backend too.
+    assert!(h.d.reserve_run("b", 0).is_none());
+    let run = h.d.reserve_run("a", 0).expect("the host has room");
+    assert_eq!(h.d.host_instances(), 2);
+    drop(run);
+    assert_eq!(h.d.host_instances(), 1);
+    // A backend of its own capacity with no limits given has no room.
+    let mut none = DispatchOptions::default();
+    none.budgets.clear();
+    let bare = two.hub(FakeClock::new(), none);
+    assert!(bare.d.reserve_run("b", 0).is_none());
+}
+
+/// [4.1-B] An instance of a space on `a` that `b` lists after a restart is
+/// drained and stopped; one that `a` lists with the right spec hash is
+/// adopted; with `b` stopped, an instance `b` lists is stopped (C40, C59).
+#[tokio::test]
+async fn adoption_drains_what_another_backend_lists_and_stops_what_a_stopped_one_lists() {
+    let two = Two::new();
+    let (app, spec) = app_on("a");
+    let right = existing(&two.a.fake, &app, "h1");
+    let left_behind = existing(&two.b.fake, &app, "h1");
+    let clock = FakeClock::new();
+    let h = two.hub(clock.clone(), DispatchOptions::default());
+    let report =
+        h.d.adopt(vec![(app.space, spec(&app, "h1"))])
+            .await
+            .unwrap();
+    h.settle().await;
+    assert_eq!(report.ready, vec![right.instance_id.clone()]);
+    assert_eq!(report.draining, vec![left_behind.instance_id.clone()]);
+    assert!(report.held.is_empty());
+    // It drains, and is stopped on `b`, where it runs.
+    h.run(secs(20 * 60)).await;
+    assert!(
+        two.b.fake.calls().iter().any(
+            |c| matches!(c, Call::Stop { instance, .. } if *instance == left_behind.instance_id)
+        )
+    );
+    // `a` stops only its own instance, once the space has been idle.
+    assert!(
+        two.a
+            .fake
+            .calls()
+            .iter()
+            .all(|c| !matches!(c, Call::Stop { instance, .. } if *instance != right.instance_id)),
+        "{:?}",
+        two.a.fake.calls()
+    );
+    assert_eq!(starts(&two.a.fake) + starts(&two.b.fake), 0);
+
+    // With `b` stopped, what it lists is stopped at once.
+    let (other, other_spec) = app_on("b");
+    let on_stopped = existing(&two.b.fake, &other, "h2");
+    two.records.set_state("b", BackendState::Stopped);
+    let h2 = two.hub(clock, DispatchOptions::default());
+    let report =
+        h2.d.adopt(vec![
+            (app.space, spec(&app, "h1")),
+            (other.space, other_spec(&other, "h2")),
+        ])
+        .await
+        .unwrap();
+    assert!(
+        report
+            .stopped
+            .contains(&(on_stopped.instance_id.clone(), "backend_stopped"))
+    );
+    assert!(
+        two.b.fake.calls().iter().any(
+            |c| matches!(c, Call::Stop { instance, .. } if *instance == on_stopped.instance_id)
+        )
+    );
+}
+
+/// A backend that cannot list holds its spaces: nothing starts for them
+/// and nothing of theirs is taken as gone, while the other backend's
+/// instances are adopted and served. When it lists again its instances
+/// are adopted, not started a second time.
+#[tokio::test]
+async fn a_backend_that_cannot_list_holds_its_spaces_until_it_lists_again() {
+    let two = Two::new();
+    let (on_a, spec_a) = app_on("a");
+    let (on_b, spec_b) = app_on("b");
+    let mut on_b = on_b;
+    on_b.settings.capacity.min_instances = Some(1);
+    let on_a_instance = existing(&two.a.fake, &on_a, "a1");
+    let on_b_instance = existing(&two.b.fake, &on_b, "b1");
+    two.b
+        .fake
+        .fail_list(Some(Error::new(ErrorCode::StorageNoSpace, "cannot list")));
+    let h = two.hub(FakeClock::new(), DispatchOptions::default());
+    let report =
+        h.d.adopt(vec![
+            (on_a.space, spec_a(&on_a, "a1")),
+            (on_b.space, spec_b(&on_b, "b1")),
+        ])
+        .await
+        .unwrap();
+    h.settle().await;
+    assert_eq!(report.ready, vec![on_a_instance.instance_id.clone()]);
+    assert_eq!(report.held.len(), 1);
+    assert_eq!(report.held[0].0, "b");
+    assert_eq!(h.d.held_backends(), vec!["b".to_owned()]);
+    // `a`'s space serves; `b`'s starts nothing and stops nothing.
+    assert!(
+        h.d.acquire(on_a.space, Request::page())
+            .await
+            .lease()
+            .is_some()
+    );
+    h.run(secs(30)).await;
+    assert_eq!(starts(&two.b.fake), 0, "no second copy beside the held one");
+    assert!(
+        !two.b
+            .fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Stop { .. }))
+    );
+    assert_eq!(
+        h.d.acquire(on_b.space, Request::page()).await.refused(),
+        Some(ErrorCode::NodeAtCapacity)
+    );
+
+    // Still failing: still held.
+    let again = h.d.adopt_held().await;
+    assert_eq!(again.held.len(), 1);
+    // It lists again: its instance is adopted and serves.
+    two.b.fake.fail_list(None);
+    let report = h.d.adopt_held().await;
+    h.settle().await;
+    assert!(report.held.is_empty(), "{report:?}");
+    assert_eq!(report.ready, vec![on_b_instance.instance_id.clone()]);
+    assert!(h.d.held_backends().is_empty());
+    assert!(
+        h.d.acquire(on_b.space, Request::page())
+            .await
+            .lease()
+            .is_some()
+    );
+    h.settle().await;
+    assert_eq!(starts(&two.b.fake), 0, "adopted, not started twice");
+    assert_eq!(starts(&two.a.fake), 0);
+}
+
+/// [4.1-B] A `systemd`-like fake whose protections are `Pending`, with the
+/// default `require`: a space scaled to zero starts again on a request
+/// (C52). One established `Missing` refuses the start before the backend
+/// is reached; the dispatcher reports it as a start that failed.
+#[tokio::test]
+async fn a_pending_protection_does_not_keep_a_space_from_starting_again() {
+    let mut two = Two::new();
+    two.required = Protection::ALL.to_vec();
+    for protection in Protection::ALL {
+        let pending = Established::pending("not yet probed");
+        two.a
+            .fake
+            .set_protection(protection, pending.clone(), pending.clone());
+        two.b.fake.set_protection(
+            protection,
+            Established::missing("the probe saw it allowed"),
+            pending,
+        );
+    }
+    let h = two.hub(FakeClock::new(), DispatchOptions::default());
+    let (app, spec) = app_on("a");
+    let change = h.d.set_spec(app.space, spec(&app, "z"), Gate::ReadyFirst);
+    h.settle().await;
+    change.wait().await.unwrap();
+    assert_eq!(starts(&two.a.fake), 0, "scaled to zero");
+    let d = h.d.clone();
+    let space = app.space;
+    let held = tokio::spawn(async move { d.acquire(space, Request::held()).await });
+    h.settle().await;
+    assert!(held.await.unwrap().lease().is_some());
+    assert_eq!(starts(&two.a.fake), 1, "started again on a request");
+
+    let (refused, refused_spec) = app_on("b");
+    let change =
+        h.d.set_spec(refused.space, refused_spec(&refused, "z"), Gate::Deploy);
+    h.settle().await;
+    let error = change.wait().await.unwrap_err();
+    assert_eq!(
+        error.reason,
+        Some(ErrorCode::InstanceExitedAtStart),
+        "{error:?}"
+    );
+    assert_eq!(starts(&two.b.fake), 0);
+}

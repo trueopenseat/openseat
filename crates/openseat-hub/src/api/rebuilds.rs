@@ -6,9 +6,11 @@ use super::{ApiResult, Caller, Json, accepted, invalid, not_found, ok};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
+use openseat_store::repo::SpaceRepo;
 use openseat_types::api::rebuilds::RebuildRequest;
 use openseat_types::id::RebuildId;
 use openseat_types::{Error, ErrorCode};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 fn rebuild_id(id: &str) -> ApiResult<RebuildId> {
@@ -32,9 +34,29 @@ pub async fn create(
         ));
     }
     // A rebuild is deployments: nothing is built on a backend that lacks
-    // a protection the operator requires.
-    let missing = app.missing_protections();
-    if !missing.is_empty() {
+    // a protection the operator requires. Each space is on its own
+    // backend; a rebuild of all of them touches every backend.
+    let backends: BTreeSet<String> = if body.all {
+        app.backends
+            .names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    } else {
+        let mut on = BTreeSet::new();
+        for name in &body.spaces {
+            // A space that does not exist is refused by the rebuild.
+            if let Some(space) = app.store.space_by_name(name.as_str()).await? {
+                on.insert(app.backend_of(&space));
+            }
+        }
+        on
+    };
+    for backend in backends {
+        let missing = app.missing_protections_on(&backend)?;
+        if missing.is_empty() {
+            continue;
+        }
         let names: Vec<&str> = missing.iter().map(|p| p.as_str()).collect();
         return Err(Error::new(
             ErrorCode::IsolationProtectionMissing,
@@ -44,7 +66,7 @@ pub async fn create(
                 names.join(", ")
             ),
         )
-        .with_detail(serde_json::json!({ "missing": names }))
+        .with_detail(serde_json::json!({ "missing": names, "backend": backend }))
         .into());
     }
     let rebuild = app.deployer.start_rebuild(caller.user_id(), body).await?;
