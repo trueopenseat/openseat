@@ -2432,3 +2432,54 @@ their harness, scripts and CI only; the Hub is unchanged.
 - The conformance suite asks every kind for the three operations of a
   move: a kind that has them passes a round trip, any other answers
   unsupported for all three.
+
+### Stage 4, piece 4.2-A
+
+The refusals of the testing backend (C49), and the Hub's tests as an
+unprivileged user (C64).
+
+- A Hub with a backend of kind `process`, the testing backend, refuses to
+  start, whatever else is set: as user id 0 (real or effective); and
+  where any of `/run/openseat-helper`, the helper's socket
+  `/run/openseat-helper/helper.sock`, `/run/openseat-pam`,
+  `openseat-pam`'s socket `/run/openseat-pam/pam.sock`, or the `socket` of
+  a configured `pam` provider is present. Present is any answer of
+  `symlink_metadata` but "not found": a link to nothing and a path that
+  cannot be examined count. Each message names its cause and what to
+  change; nothing lifts them. The refusal of a `process` entry beside
+  another backend stays where it was, in the reading of `[[backends]]`.
+- `startup::refuse_testing_backend(config, uid, present)` and
+  `startup::present(path)`, called first by every `startup::build*`, so
+  that `serve`, `init-admin` and the in-process tests pass the same
+  refusal. `openseat-hub check` reports it as a problem.
+- `openseat-helper` refuses to serve with a configuration that has a
+  `process` backend, before it binds any socket, `--socket` included.
+- `tests/testing_backend.rs`: each refusal with the user id and the paths
+  given by the test; `present` on a link to nothing and below a
+  directory that cannot be searched; `build` and `check` with a file at a
+  configured `pam` provider's socket.
+- `e2e_pam` runs on the `systemd` backend with the helper's
+  configuration, since on the host the helper's socket is present;
+  `common::Hub::on_systemd` makes such a Hub. `scripts/host-tests.sh`
+  runs it with `OPENSEAT_TEST_BACKEND=systemd`; the count of its programs
+  is unchanged (fourteen).
+- `sign_in_pam` names a `systemd` backend: its stand-in for
+  `openseat-pam` listens at the provider's socket, where a `process` Hub
+  refuses to start. It deploys nothing.
+- CI: in the `check` job the tests of every crate but `openseat-helper`
+  run as the runner's own user, the Hub's in both of its steps, before
+  the helper's, which alone need root (they change the owner of files).
+  Run as another user, the tests of every other crate passed;
+  `openseat-pam`'s need root only in the host tests. A test checks that
+  the Hub's tests do not run as root where `OPENSEAT_TEST_UNPRIVILEGED=1`
+  says so. One Hub test needed root only by accident and is changed:
+  `config::tests::a_client_secret_is_read_only_from_a_file_of_its_owner_alone`
+  wrote over a file of mode 0400; it makes the file anew.
+  Playwright's Chromium is installed for the runner's user. The `package`
+  job removes the runtime directories the package left in `/run` before
+  the client of stage 1 starts a Hub on the testing backend.
+- Documentation: the refusals and "the testing backend" in
+  `docs/configuration.md`, `docs/install.md`, `docs/security-review.md`
+  and `docs/platforms.md`; no bubblewrap; setting up the helper or
+  `openseat-pam` later needs root, and the Hub's next start refuses; the
+  Hub's tests run as an unprivileged user.

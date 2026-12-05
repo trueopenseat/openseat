@@ -626,12 +626,41 @@ Kinds:
 *   `systemd`: the root helper starts each instance as a transient systemd
     unit. Written, and never run under systemd. See
     [install.md](./install.md#read-this-first).
-*   `process`: instances are plain processes of the Hub's own user. For
-    testing only. It provides none of the six protections. A `process`
-    backend must be the only backend. Its runtime directory is
-    `<data_dir>/run`, not `/run/openseat`. A space on it cannot be made
-    `public`. The Hub warns at every start, in `openseat-hub check`, and in
-    every deployment log.
+*   `process`: the testing backend. Instances are plain processes of the
+    Hub's own user, with no sandbox: there is no bubblewrap or other
+    confinement around them. For testing only. It provides none of the
+    six protections. A `process` backend must be the only backend. Its
+    runtime directory is `<data_dir>/run`, not `/run/openseat`. A space on
+    it cannot be made `public`. The Hub warns at every start, in
+    `openseat-hub check`, and in every deployment log.
+
+### What a Hub with the testing backend refuses
+
+Content on the testing backend can do anything the Hub's user can do.
+The helper and `openseat-pam` trust that user. So a Hub with a backend of
+kind `process` refuses to start, whatever else is set:
+
+*   when it runs as root (user id 0, real or effective): its content would
+    run as root. Run it as an unprivileged user that owns its data
+    directory.
+*   when any of these is present: `/run/openseat-helper`, the helper's
+    socket `/run/openseat-helper/helper.sock`, `/run/openseat-pam`,
+    `openseat-pam`'s socket `/run/openseat-pam/pam.sock`, or the `socket`
+    of any provider of type `pam`. Its content could start units as any
+    space, or try the host's passwords past the Hub's throttles. On such a
+    host use the `systemd` backend.
+*   beside another backend: this is refused when the configuration is
+    read.
+
+"Present" means anything but "not found": a link to nothing counts, and so
+does a path that the Hub's user may not examine. Each refusal names its
+cause and what to change. No key lifts them. `openseat-hub check` reports
+the same refusal as a problem.
+
+The checks are made at each start. Installing and enabling the helper or
+`openseat-pam` later needs root; once either is set up, the Hub's next
+start refuses. The helper itself also refuses to serve with a
+configuration that has a `process` backend, whatever socket it is given.
 
 ## Environment variables of the Hub process
 

@@ -179,6 +179,9 @@ fn serve(options: &Options, log: &Log) -> Result<(), String> {
         .map_err(|e| format!("cannot read `{}`: {e}", options.config.display()))?;
     let config = HubConfig::parse(&text)
         .map_err(|e| format!("`{}`: {}", options.config.display(), e.message))?;
+    // Before any socket is bound, whichever: systemd's or `--socket`'s.
+    openseat_helper::request::refuse_testing_backend(&config)
+        .map_err(|e| format!("`{}`: {e}", options.config.display()))?;
     let accounts = Accounts::read().map_err(|e| format!("cannot read the host's accounts: {e}"))?;
     let addresses =
         host::addresses().map_err(|e| format!("cannot read the host's addresses: {e}"))?;

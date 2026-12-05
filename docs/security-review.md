@@ -24,6 +24,25 @@ the program over its socket, and wiped from the Hub's own copy when the
 request ends; the buffers the request arrived in are not wiped. A reading
 of both by a person is advised before a release.
 
+**Not read by either reading:** the refusals of the testing backend
+(stage 4, piece 4.2-A). The `process` backend, the testing backend, runs
+content as the Hub's own user with no sandbox; nothing like bubblewrap
+confines it. Its safety rests on where it is allowed to start, not on a
+confinement. A Hub with it refuses to start as user id 0, and where
+`/run/openseat-helper`, the helper's socket, `/run/openseat-pam`,
+`openseat-pam`'s socket or a configured `pam` provider's socket is present,
+since both root programs trust the Hub's user. Presence is anything but
+"not found" from `symlink_metadata`, so a link to nothing and a path that
+cannot be examined count. The refusal is made in `startup::build`, which
+every way of building a Hub passes, and `openseat-hub check` reports it.
+The helper refuses to serve with a configuration that has a `process`
+backend, whatever socket it is given. These checks are made at start only:
+the helper or `openseat-pam` set up afterwards (which needs root) is found
+at the Hub's next start. A reader should look at whether any path to root
+or to the two programs remains for content of a running testing Hub. The
+Hub's tests run as an unprivileged user, so that the in-process tests pass
+through the same refusal.
+
 ## Reading 1: the running code (2026-12-01)
 
 Read and exercised: the API, sign-in, the proxy, bundles and the CLI.

@@ -691,7 +691,10 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("secret");
+        // Made anew each time: the Hub's tests run as an unprivileged
+        // user, who cannot write over a file of mode 0400.
         let write = |text: &str, mode: u32| {
+            let _ = std::fs::remove_file(&path);
             std::fs::write(&path, text).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         };
