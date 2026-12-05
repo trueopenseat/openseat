@@ -659,6 +659,10 @@ kind `process` refuses to start, whatever else is set:
     of any provider of type `pam`. Its content could start units as any
     space, or try the host's passwords past the Hub's throttles. On such a
     host use the `systemd` backend.
+*   with any provider of type `pam`, even when no socket of
+    `openseat-pam` is present: the passwords of the host's accounts would
+    pass through a Hub that protects nothing. `safeguards.allow_unprotected`
+    does not lift this. Remove the provider, or use the `systemd` backend.
 *   beside another backend: this is refused when the configuration is
     read.
 

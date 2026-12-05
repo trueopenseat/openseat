@@ -2991,3 +2991,29 @@ Connecting to an instance without following links (C74).
 - CI: a `postgres` job runs the suite on PostgreSQL 15 and 19, the
   official Alpine images pinned by digest, with a certificate and a
   password made in the job.
+
+### Stage 4, piece 4.2-C: the `pam` refusal
+
+- A Hub with the testing backend (`process`) refuses to start with any
+  sign-in provider of type `pam` (C49), also when no socket of
+  `openseat-pam` is present. The passwords of the host's accounts would
+  pass through a Hub that protects nothing. The message names the
+  provider, says that `safeguards.allow_unprotected` does not lift the
+  refusal, and says to remove the provider or use the `systemd` backend.
+  `startup::refuse_testing_backend` makes it after its other refusals,
+  so a present socket is still named first. `startup::build*` and
+  `openseat-hub check` refuse the same, as for the other refusals.
+- `tests/testing_backend.rs`: the refusal with and without
+  `allow_unprotected`, for a provider with its own socket and one at the
+  default socket; `startup::build` refuses a `pam` provider whose socket
+  is absent. The test that a Hub on the testing backend starts where
+  nothing is present no longer has a `pam` provider, since that is now
+  refused.
+- `tests/sign_in_pam.rs` runs on a backend of the `test` kind, a fake
+  that declares every protection, given with
+  `startup::build_with_backends`, in place of a `systemd` backend. It no
+  longer skips on a machine where the helper's socket is present. Its
+  assertions are unchanged.
+- Documentation: `docs/sign-in.md` says that `pam` is refused on the
+  testing backend; the lists of refusals in `docs/configuration.md`,
+  `docs/install.md` and `docs/security-review.md` name it.

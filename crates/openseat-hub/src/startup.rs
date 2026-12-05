@@ -245,8 +245,11 @@ pub fn privileges() -> Result<Privileges, String> {
 /// passwords past the Hub's throttles. Their presence is asked of
 /// `present` (see [`present`]): the directories of both sockets, the
 /// sockets themselves, and the socket of every configured `pam` provider.
+/// When none is present, a `pam` provider is refused all the same: the
+/// host's passwords would pass through a Hub that protects nothing.
 ///
-/// Nothing lifts these refusals. A `process` entry beside another backend
+/// Nothing lifts these refusals, `safeguards.allow_unprotected` included.
+/// A `process` entry beside another backend
 /// is refused when the configuration is read (`[[backends]]`), so that
 /// refusal is not repeated here. [`build_with_clocks`], through which
 /// every `build*` goes, calls this first; `serve` also calls it before it
@@ -343,6 +346,21 @@ pub fn refuse_testing_backend(
                 path.display()
             ));
         }
+    }
+    if let Some(pam) = config
+        .auth
+        .providers
+        .iter()
+        .find(|p| p.kind == openseat_types::config::ProviderKind::Pam)
+    {
+        return Err(format!(
+            "{start}, and the sign-in provider `{}` is of type `pam`: it would check the \
+             passwords of this host's accounts through a Hub that protects nothing, whose \
+             content can read what the Hub reads and act as the Hub. \
+             `safeguards.allow_unprotected` does not lift this. Remove the `pam` provider from \
+             [[auth.providers]], or use a backend of kind `systemd` with openseat-pam set up.",
+            pam.id
+        ));
     }
     Ok(())
 }

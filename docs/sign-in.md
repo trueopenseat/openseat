@@ -865,6 +865,15 @@ rule and the queue (`crates/openseat-auth/src/pam/tests.rs`,
 the host's real PAM, as the Hub's user on a test host:
 `crates/openseat-hub/tests/e2e_pam.rs`, run by `scripts/host-tests.sh`.
 
+**Not on the testing backend.** A Hub with a backend of kind `process`, the
+testing backend, refuses to start with a provider of type `pam`. Content
+there runs as the Hub's own user with no sandbox, so it can read what the
+Hub reads and act as the Hub. The passwords of the host's accounts would
+pass through a Hub that protects nothing. `safeguards.allow_unprotected`
+does not lift this refusal, and no other key does. Use the `systemd`
+backend with `openseat-pam`, or remove the provider (see
+[configuration.md](./configuration.md#what-a-hub-with-the-testing-backend-refuses)).
+
 ### The page and the CLI
 
 When the provider is usable, the sign-in page shows a second form under the
