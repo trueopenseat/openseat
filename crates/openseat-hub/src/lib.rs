@@ -13,6 +13,7 @@ pub mod certs;
 pub mod check;
 pub mod config;
 pub mod content_dir;
+pub mod environment;
 pub mod eval_child;
 pub mod ext;
 pub mod follow;

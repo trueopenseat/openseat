@@ -2991,3 +2991,45 @@ Connecting to an instance without following links (C74).
 - CI: a `postgres` job runs the suite on PostgreSQL 15 and 19, the
   official Alpine images pinned by digest, with a certificate and a
   password made in the job.
+
+### Stage 5, piece 5.1-C1: configuration, environment and text, on both databases
+
+- A new table `[database]` in `hub.toml` (`openseat_types::config::DatabaseConfig`).
+  Without it, or with `kind = "sqlite"` alone, the Hub uses SQLite in
+  `server.data_dir` exactly as before. With SQLite any other key of the
+  table is refused at load, naming it. With `kind = "postgres"`, `host` is
+  required; `tls = "disable"` is accepted only for a Unix socket directory;
+  a client certificate needs its key; the schema is lower-case letters,
+  digits and `_`. A `password` key is refused, naming the key and not the
+  value. See `docs/configuration.md` and the new `docs/postgres.md`.
+- This release reads and checks the table, but cannot use PostgreSQL yet:
+  with `kind = "postgres"` every command that opens the database
+  (`serve`, `check`, `init-admin`, `backup`, `rotate-keys`) makes its
+  checks and then refuses to start with `storage.database_unsupported`. It
+  never uses SQLite in its place. A later piece (5.1-C2) lets the Hub run
+  on PostgreSQL.
+- Those checks: no `PG*` variable of the thirteen the PostgreSQL client
+  reads is set, named and never shown with its value
+  (`openseat_hub::environment`); the password file and the client key
+  belong to the Hub's user or root and nobody else may read or write them
+  (a symbolic link is followed and the file it names checked); the
+  password loses one trailing `\n` or `\r\n` and nothing else. A Hub on
+  SQLite ignores `PG*` variables. Both files are listed by
+  `credential_files`, which the refusals of the testing backend count.
+- Text that PostgreSQL would refuse is now refused where it comes in, on
+  both databases (C39), with `request.invalid` (`400`), or with the sign-in
+  refusal of the provider: U+0000 in any JSON body of the API and of the
+  Connect layer, and in the project file; U+0000 in a local sign-in name,
+  which then fails as a wrong name; U+0000 in the values of an OpenID
+  Connect or OAuth provider's claims, and a user name or group over 1024
+  bytes there; a SAML assertion id over 1024 bytes; a secret name over
+  1024 bytes. The other names that land in an indexed column were already
+  limited to far less. What a database already holds is read and served
+  as before. A secret name with U+0000 in the address of the request is
+  now `request.invalid`, no longer `settings.invalid`.
+- `/.openseat-hub/live` and `/.openseat-hub/ready`, on any host, before
+  the Hub routes by host: `live` answers while the process runs, `ready`
+  while the database answered the background check (every 10 seconds)
+  within `access.max_stale`. No sign-in, no log line, no database statement
+  per request, a short fixed text. On a space's host name these two
+  addresses are now the Hub's. See `docs/install.md`.
