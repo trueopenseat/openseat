@@ -715,6 +715,338 @@ pub struct SafeguardsConfig {
     pub allow_unprotected: bool,
 }
 
+/// Which database the Hub keeps its records in: `database.kind`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DatabaseKind {
+    /// One SQLite file in the data directory, as before stage 5.
+    #[default]
+    Sqlite,
+    /// A schema of a PostgreSQL database (stage 5).
+    Postgres,
+}
+
+impl DatabaseKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DatabaseKind::Sqlite => "sqlite",
+            DatabaseKind::Postgres => "postgres",
+        }
+    }
+}
+
+/// How the connection to PostgreSQL is protected: `database.tls`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DatabaseTls {
+    /// The server's certificate chains to a trusted CA and names the host.
+    #[default]
+    VerifyFull,
+    /// The certificate chains to a trusted CA. The design lets it skip the
+    /// name; the client library of this release checks the name all the
+    /// same (see `docs/postgres.md`).
+    VerifyCa,
+    /// No TLS: only for a Unix socket directory.
+    Disable,
+}
+
+impl DatabaseTls {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DatabaseTls::VerifyFull => "verify-full",
+            DatabaseTls::VerifyCa => "verify-ca",
+            DatabaseTls::Disable => "disable",
+        }
+    }
+}
+
+/// The `[database]` table (stage 5). Without it the Hub uses SQLite in
+/// `server.data_dir`, as before. With SQLite no key but `kind` may be
+/// written. There is no `password` key: the password is read from
+/// `password_file` only, by [`DatabaseConfig::read_password`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DatabaseConfig {
+    pub kind: DatabaseKind,
+    /// A host name or address, or the absolute path of a Unix socket
+    /// directory. Required for PostgreSQL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub port: u16,
+    /// The database.
+    pub name: String,
+    /// The role.
+    pub user: String,
+    /// The schema the role's `search_path` must name, alone. Never written
+    /// into SQL.
+    pub schema: String,
+    /// The file that holds the password: none for sign-in by certificate
+    /// or over a socket.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password_file: Option<PathBuf>,
+    pub tls: DatabaseTls,
+    /// CA certificates in PEM, trusted for the server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_ca_file: Option<PathBuf>,
+    /// A client certificate and its key in PEM: both or neither.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_client_cert: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_client_key: Option<PathBuf>,
+    /// Connections in all: three quarters for requests, the rest for
+    /// background work and readiness, and one for the Hub's lease.
+    pub pool_size: u32,
+    /// To connect, and to wait for a free connection.
+    pub connect_timeout: Duration,
+    /// Sent at connection; the Hub's own limit on a call is this and 5 s.
+    pub statement_timeout: Duration,
+    /// Sent at connection: how long a write waits for a lock.
+    pub lock_timeout: Duration,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            kind: DatabaseKind::Sqlite,
+            host: None,
+            port: 5432,
+            name: "openseat".into(),
+            user: "openseat_hub".into(),
+            schema: "openseat".into(),
+            password_file: None,
+            tls: DatabaseTls::VerifyFull,
+            tls_ca_file: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            pool_size: 16,
+            connect_timeout: Duration::from_secs(5),
+            statement_timeout: Duration::from_secs(30),
+            lock_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+/// The keys of `[database]` that only PostgreSQL takes: all but `kind`.
+const POSTGRES_ONLY_KEYS: [&str; 14] = [
+    "host",
+    "port",
+    "name",
+    "user",
+    "schema",
+    "password_file",
+    "tls",
+    "tls_ca_file",
+    "tls_client_cert",
+    "tls_client_key",
+    "pool_size",
+    "connect_timeout",
+    "statement_timeout",
+    "lock_timeout",
+];
+
+/// The most bytes of a password file.
+const MAX_PASSWORD_FILE_BYTES: u64 = 4096;
+
+/// The database's password, read from `database.password_file`. It is
+/// never formatted: its `Debug` shows no character of it, and it has no
+/// `Display`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DatabasePassword(String);
+
+impl DatabasePassword {
+    /// The password, for the one place that sends it to the server.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for DatabasePassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DatabasePassword(hidden)")
+    }
+}
+
+impl DatabaseConfig {
+    pub fn is_sqlite(&self) -> bool {
+        self.kind == DatabaseKind::Sqlite
+    }
+
+    /// Reads the password from `password_file`; `None` without the key.
+    /// The file must belong to the Hub's user (`hub_uid`) or to root, and
+    /// no other user may read or write it (mode `0600` or `0400`). A
+    /// symbolic link is followed and the file it names is checked. One
+    /// trailing `\n` or `\r\n` is removed and nothing else is changed.
+    ///
+    /// The error names the key and the file, never what the file holds.
+    pub fn read_password(&self, hub_uid: u32) -> Result<Option<DatabasePassword>, ConfigError> {
+        let Some(path) = &self.password_file else {
+            return Ok(None);
+        };
+        let key = "database.password_file";
+        let bytes = read_private_file(key, path, hub_uid, true)?;
+        let shown = path.display();
+        let bytes = bytes
+            .strip_suffix(b"\r\n")
+            .or_else(|| bytes.strip_suffix(b"\n"))
+            .unwrap_or(&bytes);
+        let password = std::str::from_utf8(bytes).map_err(|_| {
+            fail(
+                key,
+                format!("{shown} does not hold a password in UTF-8; write the password as text"),
+            )
+        })?;
+        if password.is_empty() {
+            return Err(fail(
+                key,
+                format!("{shown} is empty; write the password in it, or remove the key"),
+            ));
+        }
+        if password.contains('\0') {
+            return Err(fail(
+                key,
+                format!("{shown} holds a zero byte, which a password cannot hold"),
+            ));
+        }
+        Ok(Some(DatabasePassword(password.to_owned())))
+    }
+
+    /// Checks `tls_client_key` as the password file is checked: the
+    /// Hub's user or root owns it, and no other user may read it.
+    pub fn check_client_key(&self, hub_uid: u32) -> Result<(), ConfigError> {
+        match &self.tls_client_key {
+            Some(path) => {
+                read_private_file("database.tls_client_key", path, hub_uid, false).map(|_| ())
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+/// Opens a file that holds a secret and checks it: a regular file of at
+/// most [`MAX_PASSWORD_FILE_BYTES`], owned by `hub_uid` or root, that no
+/// other user can read or write. A symbolic link is followed: the checks
+/// are of the file opened. With `read`, its bytes are returned. Messages
+/// name `key` and the path, never the content.
+fn read_private_file(
+    key: &str,
+    path: &Path,
+    hub_uid: u32,
+    read: bool,
+) -> Result<Vec<u8>, ConfigError> {
+    use std::io::Read;
+    let shown = path.display();
+    let file = std::fs::File::open(path)
+        .map_err(|e| fail(key, format!("{shown} cannot be opened ({})", e.kind())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| fail(key, format!("{shown} cannot be read ({})", e.kind())))?;
+    if !meta.is_file() {
+        return Err(fail(key, format!("{shown} is not a file")));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.uid() != hub_uid && meta.uid() != 0 {
+            return Err(fail(
+                key,
+                format!(
+                    "{shown} belongs to another user (uid {}), who could change it; make the \
+                     Hub's user its owner with `chown`",
+                    meta.uid()
+                ),
+            ));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(fail(
+                key,
+                format!(
+                    "{shown} can be read or changed by other users of the host; run `chmod 600 \
+                     {shown}`"
+                ),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = hub_uid;
+    if !read {
+        return Ok(Vec::new());
+    }
+    if meta.len() > MAX_PASSWORD_FILE_BYTES {
+        return Err(fail(
+            key,
+            format!(
+                "{shown} is larger than {MAX_PASSWORD_FILE_BYTES} bytes; it must hold the password alone"
+            ),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PASSWORD_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| fail(key, format!("{shown} cannot be read ({})", e.kind())))?;
+    if bytes.len() as u64 > MAX_PASSWORD_FILE_BYTES {
+        return Err(fail(
+            key,
+            format!(
+                "{shown} is larger than {MAX_PASSWORD_FILE_BYTES} bytes; it must hold the password alone"
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Refuses, in the file as written, a `password` key in `[database]`, and
+/// with SQLite any key of `[database]` but `kind`: a half-made move to
+/// PostgreSQL must not be ignored. A default cannot be told apart from an
+/// absent key once the file is read. The value of a key is never part of
+/// the message.
+fn refuse_database_keys(table: &toml::Table) -> Check {
+    let Some(database) = table.get("database").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    if database.contains_key("password") {
+        return Err(fail(
+            "database.password",
+            "is not a key: the configuration holds no password. Write the password in a file \
+             that only the Hub's user can read, and name that file with \
+             database.password_file",
+        ));
+    }
+    let sqlite = database
+        .get("kind")
+        .is_none_or(|kind| kind.as_str() == Some(DatabaseKind::Sqlite.as_str()));
+    if sqlite
+        && let Some(key) = POSTGRES_ONLY_KEYS
+            .iter()
+            .find(|key| database.contains_key(**key))
+    {
+        return Err(fail(
+            &format!("database.{key}"),
+            "is used only with database.kind = \"postgres\", and SQLite takes no other key of \
+             [database]; set database.kind = \"postgres\", or remove the key",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `text` can be one of the names of `[database]`: 1 to 63 bytes,
+/// with no control character.
+fn is_database_name(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 63 && !text.chars().any(char::is_control)
+}
+
+/// Whether `text` can be the schema: an identifier PostgreSQL keeps as
+/// written without quotes, `[a-z_][a-z0-9_]*`, at most 63 bytes.
+fn is_schema_name(text: &str) -> bool {
+    text.len() <= 63
+        && text
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || *b == b'_')
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// Who may sign in with a local password: `auth.local`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1361,6 +1693,10 @@ pub struct HubConfig {
     /// Without the table: one backend named `default` of kind `systemd`.
     pub backends: Vec<BackendConfig>,
     pub safeguards: SafeguardsConfig,
+    /// Without the table: SQLite in `server.data_dir`. Not written out
+    /// for SQLite, which takes no key but `kind`.
+    #[serde(skip_serializing_if = "DatabaseConfig::is_sqlite")]
+    pub database: DatabaseConfig,
 }
 
 impl Default for HubConfig {
@@ -1389,6 +1725,7 @@ impl Default for HubConfig {
             extensions: ExtensionsConfig::default(),
             backends: one_systemd_backend(),
             safeguards: SafeguardsConfig::default(),
+            database: DatabaseConfig::default(),
         }
     }
 }
@@ -1585,6 +1922,7 @@ impl HubConfig {
         }
         refuse_keys_of_other_kinds(&table)?;
         refuse_two_requirements(&table)?;
+        refuse_database_keys(&table)?;
         let config: HubConfig = toml::from_str(text).map_err(|e| {
             let at = e
                 .span()
@@ -1612,7 +1950,8 @@ impl HubConfig {
         self.validate_email()?;
         self.validate_sources()?;
         self.validate_backends()?;
-        self.validate_safeguards()
+        self.validate_safeguards()?;
+        self.validate_database()
     }
 
     fn validate_sources(&self) -> Check {
@@ -2726,6 +3065,124 @@ impl HubConfig {
         )
     }
 
+    fn validate_database(&self) -> Check {
+        let d = &self.database;
+        if d.is_sqlite() {
+            // A configuration built in code: the keys `parse` refuses.
+            let sqlite = DatabaseConfig::default();
+            let differs = [
+                ("host", d.host != sqlite.host),
+                ("port", d.port != sqlite.port),
+                ("name", d.name != sqlite.name),
+                ("user", d.user != sqlite.user),
+                ("schema", d.schema != sqlite.schema),
+                ("password_file", d.password_file.is_some()),
+                ("tls", d.tls != sqlite.tls),
+                ("tls_ca_file", d.tls_ca_file.is_some()),
+                ("tls_client_cert", d.tls_client_cert.is_some()),
+                ("tls_client_key", d.tls_client_key.is_some()),
+                ("pool_size", d.pool_size != sqlite.pool_size),
+                (
+                    "connect_timeout",
+                    d.connect_timeout != sqlite.connect_timeout,
+                ),
+                (
+                    "statement_timeout",
+                    d.statement_timeout != sqlite.statement_timeout,
+                ),
+                ("lock_timeout", d.lock_timeout != sqlite.lock_timeout),
+            ];
+            if let Some((key, _)) = differs.iter().find(|(_, differs)| *differs) {
+                return Err(fail(
+                    &format!("database.{key}"),
+                    "is used only with database.kind = \"postgres\"; set database.kind = \"postgres\", or remove the key",
+                ));
+            }
+            return Ok(());
+        }
+        let Some(host) = d.host.as_deref() else {
+            return Err(fail(
+                "database.host",
+                "is required with database.kind = \"postgres\": the server's host name or address, or the directory of its Unix socket",
+            ));
+        };
+        let socket = host.starts_with('/');
+        ensure(
+            !host.is_empty()
+                && host.len() <= 253
+                && !host.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "database.host",
+            "must be a host name, an address, or the absolute path of a Unix socket directory",
+        )?;
+        ensure(
+            d.port != 0,
+            "database.port",
+            "must be a port from 1 to 65535",
+        )?;
+        ensure(
+            is_database_name(&d.name),
+            "database.name",
+            "must be the database's name: 1 to 63 bytes, without control characters",
+        )?;
+        ensure(
+            is_database_name(&d.user),
+            "database.user",
+            "must be the role's name: 1 to 63 bytes, without control characters",
+        )?;
+        ensure(
+            is_schema_name(&d.schema),
+            "database.schema",
+            "must be a schema's name of lower-case letters, digits and `_`, starting with a letter or `_`, at most 63 bytes",
+        )?;
+        ensure(
+            d.tls != DatabaseTls::Disable || socket,
+            "database.tls",
+            "may be \"disable\" only when database.host is a Unix socket directory (an absolute path); over the network the connection must be protected: use \"verify-full\"",
+        )?;
+        for (key, path) in [
+            ("database.password_file", &d.password_file),
+            ("database.tls_ca_file", &d.tls_ca_file),
+            ("database.tls_client_cert", &d.tls_client_cert),
+            ("database.tls_client_key", &d.tls_client_key),
+        ] {
+            if let Some(path) = path {
+                absolute(key, path)?;
+            }
+        }
+        match (&d.tls_client_cert, &d.tls_client_key) {
+            (Some(_), None) => {
+                return Err(fail(
+                    "database.tls_client_key",
+                    "is missing; give database.tls_client_cert and database.tls_client_key together, or neither",
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(fail(
+                    "database.tls_client_cert",
+                    "is missing; give database.tls_client_cert and database.tls_client_key together, or neither",
+                ));
+            }
+            _ => {}
+        }
+        ensure(
+            (2..=1000).contains(&d.pool_size),
+            "database.pool_size",
+            "must be from 2 to 1000",
+        )?;
+        for (key, value) in [
+            ("database.connect_timeout", d.connect_timeout),
+            ("database.statement_timeout", d.statement_timeout),
+            ("database.lock_timeout", d.lock_timeout),
+        ] {
+            ensure(
+                value.as_millis() >= 1000 && value.as_millis() <= 3_600_000,
+                key,
+                "must be from 1s to 1h",
+            )?;
+        }
+        Ok(())
+    }
+
     /// The entry of the backend named `name`.
     pub fn backend(&self, name: &str) -> Option<&BackendConfig> {
         self.backends.iter().find(|b| b.name == name)
@@ -2753,6 +3210,12 @@ impl HubConfig {
             if let Some(path) = &provider.client_secret_file {
                 files.push(("auth.providers.client_secret_file", path.clone()));
             }
+        }
+        if let Some(path) = &self.database.password_file {
+            files.push(("database.password_file", path.clone()));
+        }
+        if let Some(path) = &self.database.tls_client_key {
+            files.push(("database.tls_client_key", path.clone()));
         }
         files
     }
@@ -4869,11 +5332,19 @@ path = "/usr/bin/python3.12"
     /// fails here until it is put on one side.
     #[test]
     fn every_path_of_the_example_is_a_credential_or_known_not_to_be() {
-        const CREDENTIALS: [&str; 4] = ["tls_key", "key", "password_file", "client_secret_file"];
-        const NOT_CREDENTIALS: [&str; 10] = [
+        const CREDENTIALS: [&str; 5] = [
+            "tls_key",
+            "key",
+            "password_file",
+            "client_secret_file",
+            "tls_client_key",
+        ];
+        const NOT_CREDENTIALS: [&str; 12] = [
             "tls_cert",
             "cert",
             "ca_file",
+            "tls_ca_file",
+            "tls_client_cert",
             "idp_metadata_file",
             // The database's secrets are sealed with the keys of
             // `keys_dir`, which every Hub has; C50 counts them in the store.
@@ -4917,6 +5388,7 @@ path = "/usr/bin/python3.12"
             key: "/k".into(),
         }];
         config.email.password_file = Some("/k".into());
+        config.database.tls_client_key = Some("/k".into());
         let named: Vec<&str> = config
             .credential_files()
             .iter()
@@ -5117,5 +5589,316 @@ mod pam_provider_tests {
             let text = hub(plain, &[PAM]).replace("hub.example.com", host);
             assert!(refused(&text).contains("loopback address"), "{host}");
         }
+    }
+}
+
+#[cfg(test)]
+mod database_tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    const BASE: &str = "[server]\nhub_host = \"hub.example.com\"\n[content]\nmode = \"subdomain\"\n\
+                        domain = \"example-apps.com\"\n[[interpreters.python]]\nversion = \"3.12\"\n\
+                        path = \"/usr/bin/python3.12\"\n";
+
+    fn with_database(lines: &str) -> String {
+        format!("{BASE}[database]\n{lines}\n")
+    }
+
+    fn postgres(lines: &str) -> String {
+        with_database(&format!(
+            "kind = \"postgres\"\nhost = \"db.example.com\"\n{lines}"
+        ))
+    }
+
+    fn message(text: &str) -> String {
+        HubConfig::parse(text).expect_err("refused").message
+    }
+
+    /// A directory of this test's own, removed at the end.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let dir =
+                std::env::temp_dir().join(format!("openseat-types-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+
+        fn file(&self, name: &str, content: &[u8], mode: u32) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::write(&path, content).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        }
+
+        fn uid(&self) -> u32 {
+            std::fs::metadata(&self.0).unwrap().uid()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn reading(path: &Path, uid: u32) -> Result<Option<DatabasePassword>, ConfigError> {
+        let config = DatabaseConfig {
+            kind: DatabaseKind::Postgres,
+            host: Some("db.example.com".into()),
+            password_file: Some(path.to_owned()),
+            ..DatabaseConfig::default()
+        };
+        config.read_password(uid)
+    }
+
+    #[test]
+    fn without_the_table_the_hub_uses_sqlite_as_before() {
+        let config = HubConfig::parse(BASE).unwrap();
+        assert_eq!(config.database, DatabaseConfig::default());
+        assert_eq!(config.database.kind, DatabaseKind::Sqlite);
+        // Writing `kind = "sqlite"` alone is the same.
+        let written = HubConfig::parse(&with_database("kind = \"sqlite\"")).unwrap();
+        assert_eq!(written, config);
+        let empty = HubConfig::parse(&with_database("")).unwrap();
+        assert_eq!(empty, config);
+        // And it is not written out: a file written from it reads back the same.
+        let text = toml::to_string(&config).unwrap();
+        assert!(!text.contains("[database]"), "{text}");
+        assert_eq!(HubConfig::parse(&text).unwrap(), config);
+        assert!(config.credential_files().is_empty());
+    }
+
+    #[test]
+    fn with_sqlite_no_key_but_kind_is_taken() {
+        for (key, value) in [
+            ("host", "\"db.example.com\""),
+            ("port", "5432"),
+            ("name", "\"openseat\""),
+            ("user", "\"openseat_hub\""),
+            ("schema", "\"openseat\""),
+            ("password_file", "\"/etc/openseat/database.password\""),
+            ("tls", "\"verify-full\""),
+            ("tls_ca_file", "\"/etc/ca.pem\""),
+            ("tls_client_cert", "\"/etc/c.pem\""),
+            ("tls_client_key", "\"/etc/c.key\""),
+            ("pool_size", "16"),
+            ("connect_timeout", "\"5s\""),
+            ("statement_timeout", "\"30s\""),
+            ("lock_timeout", "\"5s\""),
+        ] {
+            for kind in ["", "kind = \"sqlite\"\n"] {
+                let text = with_database(&format!("{kind}{key} = {value}"));
+                let message = message(&text);
+                assert!(
+                    message.contains(&format!("database.{key}")) && message.contains("postgres"),
+                    "{key}: {message}"
+                );
+            }
+        }
+        // A configuration built in code is held to the same rule.
+        let mut config = HubConfig::parse(BASE).unwrap();
+        config.database.pool_size = 4;
+        let message = config.validate().unwrap_err().message;
+        assert!(message.contains("database.pool_size"), "{message}");
+    }
+
+    #[test]
+    fn a_password_in_the_configuration_is_refused_by_its_key_and_never_shown() {
+        for text in [
+            with_database("password = \"Hunter2-secret\""),
+            postgres("password = \"Hunter2-secret\""),
+        ] {
+            let message = message(&text);
+            assert!(message.contains("database.password"), "{message}");
+            assert!(message.contains("password_file"), "{message}");
+            assert!(!message.contains("Hunter2"), "{message}");
+        }
+    }
+
+    #[test]
+    fn postgres_takes_the_defaults_of_the_design() {
+        let config = HubConfig::parse(&postgres("")).unwrap();
+        let d = &config.database;
+        assert_eq!(d.kind, DatabaseKind::Postgres);
+        assert_eq!(d.host.as_deref(), Some("db.example.com"));
+        assert_eq!(d.port, 5432);
+        assert_eq!(d.name, "openseat");
+        assert_eq!(d.user, "openseat_hub");
+        assert_eq!(d.schema, "openseat");
+        assert_eq!(d.password_file, None);
+        assert_eq!(d.tls, DatabaseTls::VerifyFull);
+        assert_eq!(d.tls_ca_file, None);
+        assert_eq!(d.pool_size, 16);
+        assert_eq!(d.connect_timeout, Duration::from_secs(5));
+        assert_eq!(d.statement_timeout, Duration::from_secs(30));
+        assert_eq!(d.lock_timeout, Duration::from_secs(5));
+        // Written out and read back, it is the same.
+        let text = toml::to_string(&config).unwrap();
+        assert_eq!(HubConfig::parse(&text).unwrap(), config);
+        // Every key written.
+        let all = postgres(
+            "port = 6432\nname = \"hub\"\nuser = \"hub\"\nschema = \"hub_1\"\n\
+             password_file = \"/etc/openseat/database.password\"\ntls = \"verify-ca\"\n\
+             tls_ca_file = \"/etc/ca.pem\"\ntls_client_cert = \"/etc/c.pem\"\n\
+             tls_client_key = \"/etc/c.key\"\npool_size = 8\nconnect_timeout = \"2s\"\n\
+             statement_timeout = \"1m\"\nlock_timeout = \"3s\"",
+        );
+        let config = HubConfig::parse(&all).unwrap();
+        assert_eq!(config.database.tls, DatabaseTls::VerifyCa);
+        assert_eq!(config.database.statement_timeout, Duration::from_mins(1));
+        let keys: Vec<&str> = config.credential_files().iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, ["database.password_file", "database.tls_client_key"]);
+    }
+
+    #[test]
+    fn what_postgres_refuses_at_load() {
+        for (text, key, part) in [
+            (
+                with_database("kind = \"postgres\""),
+                "database.host",
+                "required",
+            ),
+            (with_database("kind = \"mysql\""), "", "unknown variant"),
+            (postgres("tls = \"disable\""), "database.tls", "socket"),
+            (postgres("tls = \"require\""), "", "unknown variant"),
+            (
+                postgres("tls_client_cert = \"/etc/c.pem\""),
+                "database.tls_client_key",
+                "together",
+            ),
+            (
+                postgres("tls_client_key = \"/etc/c.key\""),
+                "database.tls_client_cert",
+                "together",
+            ),
+            (
+                postgres("password_file = \"database.password\""),
+                "database.password_file",
+                "absolute",
+            ),
+            (
+                postgres("schema = \"Open Seat\""),
+                "database.schema",
+                "lower-case",
+            ),
+            (postgres("schema = \"\""), "database.schema", "lower-case"),
+            (postgres("name = \"\""), "database.name", "1 to 63"),
+            (postgres("user = \"a\\nb\""), "database.user", "control"),
+            (postgres("port = 0"), "database.port", "1 to 65535"),
+            (postgres("pool_size = 1"), "database.pool_size", "from 2"),
+            (
+                postgres("statement_timeout = \"0s\""),
+                "database.statement_timeout",
+                "1s",
+            ),
+            (postgres("pooler = \"transaction\""), "", "unknown field"),
+        ] {
+            let message = message(&text);
+            assert!(
+                message.contains(key) && message.contains(part),
+                "expected `{key}` and `{part}` in: {message}"
+            );
+        }
+        // TLS may be off for a socket directory.
+        let config = HubConfig::parse(&with_database(
+            "kind = \"postgres\"\nhost = \"/run/postgresql\"\ntls = \"disable\"",
+        ))
+        .unwrap();
+        assert_eq!(config.database.tls, DatabaseTls::Disable);
+    }
+
+    #[test]
+    fn the_password_file_loses_one_line_end_and_nothing_else() {
+        let scratch = Scratch::new("password");
+        let uid = scratch.uid();
+        for (content, want) in [
+            (&b"s3cret\r\n"[..], "s3cret"),
+            (b"s3cret\n", "s3cret"),
+            (b"s3cret", "s3cret"),
+            (b"s3cret\n\n", "s3cret\n"),
+            (b" s3 cret \n", " s3 cret "),
+            (b"s3cret\r", "s3cret\r"),
+        ] {
+            let path = scratch.file("pw", content, 0o600);
+            let read = reading(&path, uid).unwrap().unwrap();
+            assert_eq!(read.expose(), want, "{content:?}");
+        }
+        let path = scratch.file("pw", b"s3cret\n", 0o400);
+        assert_eq!(reading(&path, uid).unwrap().unwrap().expose(), "s3cret");
+        // Without the key, no password.
+        assert_eq!(DatabaseConfig::default().read_password(uid).unwrap(), None);
+        // It is never formatted.
+        let read = reading(&path, uid).unwrap().unwrap();
+        assert!(!format!("{read:?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn a_password_file_others_can_read_is_refused_by_its_key_and_never_shown() {
+        let scratch = Scratch::new("refused");
+        let uid = scratch.uid();
+        let secret = b"Very-Secret-Value\n";
+        let group = scratch.file("group", secret, 0o640);
+        let world = scratch.file("world", secret, 0o604);
+        let writable = scratch.file("writable", secret, 0o620);
+        let fine = scratch.file("fine", secret, 0o600);
+        let link_to_group = scratch.0.join("link-to-group");
+        std::os::unix::fs::symlink(&group, &link_to_group).unwrap();
+        let link_to_fine = scratch.0.join("link-to-fine");
+        std::os::unix::fs::symlink(&fine, &link_to_fine).unwrap();
+        let empty = scratch.file("empty", b"\n", 0o600);
+        let zero = scratch.file("zero", b"a\0b", 0o600);
+        let not_utf8 = scratch.file("bytes", b"\xff\xfe", 0o600);
+        let too_big = scratch.file("big", &[b'a'; 5000], 0o600);
+        for (path, owner, part) in [
+            (&group, uid, "chmod 600"),
+            (&world, uid, "chmod 600"),
+            (&writable, uid, "chmod 600"),
+            (&link_to_group, uid, "chmod 600"),
+            (&fine, uid.wrapping_add(1), "another user"),
+            (&scratch.0, uid, "not a file"),
+            (&scratch.0.join("absent"), uid, "cannot be opened"),
+            (&empty, uid, "empty"),
+            (&zero, uid, "zero byte"),
+            (&not_utf8, uid, "UTF-8"),
+            (&too_big, uid, "larger"),
+        ] {
+            // A file of root's is taken; only a test as root could show
+            // another owner, so the test asks as another Hub user.
+            if owner != uid && uid == 0 {
+                continue;
+            }
+            let message = reading(path, owner).unwrap_err().message;
+            assert!(
+                message.contains("database.password_file") && message.contains(part),
+                "expected `{part}` in: {message}"
+            );
+            assert!(!message.contains("Very-Secret"), "{message}");
+        }
+        // A link to a file only its owner can read is followed and taken,
+        // as Kubernetes mounts its secrets.
+        let read = reading(&link_to_fine, uid).unwrap().unwrap();
+        assert_eq!(read.expose(), "Very-Secret-Value");
+    }
+
+    #[test]
+    fn the_client_key_is_checked_as_the_password_file() {
+        let scratch = Scratch::new("key");
+        let uid = scratch.uid();
+        let mut config = HubConfig::parse(&postgres(
+            "tls_client_cert = \"/etc/c.pem\"\ntls_client_key = \"/etc/c.key\"",
+        ))
+        .unwrap()
+        .database;
+        config.tls_client_key = Some(scratch.file("key", b"KEY", 0o640));
+        let message = config.check_client_key(uid).unwrap_err().message;
+        assert!(message.contains("database.tls_client_key"), "{message}");
+        config.tls_client_key = Some(scratch.file("key", b"KEY", 0o600));
+        config.check_client_key(uid).unwrap();
+        config.tls_client_key = None;
+        config.check_client_key(uid).unwrap();
     }
 }
