@@ -202,6 +202,25 @@ pub struct Space {
     /// whether the space's current state is approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_approval: Option<super::hub_socket::OwnerApproval>,
+    /// The backend the space runs on (stage 4). Absent for a space that
+    /// never ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// The protections its backend lacks (stage 4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprotected: Vec<crate::config::Protection>,
+    /// Why the space is in its state, where the state alone does not say
+    /// (stage 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_detail: Option<StateDetail>,
+}
+
+/// The detail of a space's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateDetail {
+    /// `platform_changed`: the space's backend is no longer configured.
+    BackendMissing,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
@@ -524,7 +543,23 @@ mod tests {
             type_missing: false,
             self_access: false,
             owner_approval: None,
+            backend: None,
+            unprotected: Vec::new(),
+            state_detail: None,
         }
+    }
+
+    #[test]
+    fn a_space_shows_its_backend_and_what_it_lacks() {
+        let mut space = space();
+        space.backend = Some("default".into());
+        space.unprotected = vec![crate::config::Protection::FsIsolation];
+        space.state_detail = Some(StateDetail::BackendMissing);
+        let mut json = space_json();
+        json["backend"] = json!("default");
+        json["unprotected"] = json!(["fs_isolation"]);
+        json["state_detail"] = json!("backend_missing");
+        round_trip(&space, json);
     }
 
     fn space_json() -> serde_json::Value {

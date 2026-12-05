@@ -38,6 +38,7 @@ pub(crate) fn write(
         access: AccessTable::default(),
         params: Default::default(),
         variants: Default::default(),
+        backend: Default::default(),
         compat: CompatSettings {
             connect_identity: Some(true),
         },

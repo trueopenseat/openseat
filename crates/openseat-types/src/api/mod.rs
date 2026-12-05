@@ -9,6 +9,7 @@ pub mod access;
 pub mod addresses;
 pub mod admin;
 pub mod auth;
+pub mod backends;
 pub mod bundles;
 pub mod changes;
 pub mod content_types;
@@ -25,6 +26,7 @@ pub mod logs;
 pub mod mail;
 pub mod meta;
 pub mod params;
+pub mod rebuilds;
 pub mod runs;
 pub mod schedules;
 pub mod secrets;
@@ -835,6 +837,12 @@ pub const ROUTES: &[Route] = &[
     params::GET,
     // Stage 3d.2.
     variants::LIST,
+    // Stage 4.
+    backends::LIST,
+    backends::SET_STATE,
+    rebuilds::CREATE,
+    rebuilds::GET,
+    rebuilds::CANCEL,
 ];
 
 #[cfg(test)]
@@ -880,7 +888,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 85);
+        assert_eq!(ROUTES.len(), 90);
     }
 
     #[test]

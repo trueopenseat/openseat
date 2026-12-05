@@ -50,6 +50,7 @@ fn space_hub_from(row: &SqliteRow) -> StoreResult<SpaceHub> {
             version_at: get(row, "approved_version_at")?,
             settings_at: get(row, "approved_settings_at")?,
             secrets_at: get(row, "approved_secrets_at")?,
+            backend: get(row, "approved_backend")?,
         },
     })
 }
@@ -167,7 +168,8 @@ impl SqliteStore {
             "DELETE FROM space_integrations WHERE space_id = ? AND attached_as = 'owner'",
             "UPDATE space_hub SET approved_version_id = NULL, approved_settings = NULL,
                 approved_secrets_revision = NULL, approved_by = NULL, approved_version_at = NULL,
-                approved_settings_at = NULL, approved_secrets_at = NULL, revision = revision + 1
+                approved_settings_at = NULL, approved_secrets_at = NULL, approved_backend = NULL,
+                revision = revision + 1
              WHERE space_id = ?",
         ] {
             execute(sqlx::query(sql).bind(space.to_string()), &mut *tx).await?;
@@ -379,9 +381,11 @@ impl SqliteStore {
             )
             .await?;
         }
+        let backend = super::spaces::stored_backend(&mut tx, space.id).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(Space {
             revision: space.revision + 1,
+            backend,
             ..space.clone()
         })
     }
@@ -396,8 +400,9 @@ impl SqliteStore {
             sqlx::query(
                 "INSERT INTO space_hub (space_id, updated_at, revision, approved_version_id,
                     approved_settings, approved_secrets_revision, approved_by,
-                    approved_version_at, approved_settings_at, approved_secrets_at)
-                 VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+                    approved_version_at, approved_settings_at, approved_secrets_at,
+                    approved_backend)
+                 VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (space_id) DO UPDATE SET
                     approved_version_id = excluded.approved_version_id,
                     approved_settings = excluded.approved_settings,
@@ -406,6 +411,7 @@ impl SqliteStore {
                     approved_version_at = excluded.approved_version_at,
                     approved_settings_at = excluded.approved_settings_at,
                     approved_secrets_at = excluded.approved_secrets_at,
+                    approved_backend = excluded.approved_backend,
                     updated_at = excluded.updated_at, revision = revision + 1",
             )
             .bind(space.to_string())
@@ -416,7 +422,8 @@ impl SqliteStore {
             .bind(a.by.map(|u| u.to_string()))
             .bind(a.version_at)
             .bind(a.settings_at)
-            .bind(a.secrets_at),
+            .bind(a.secrets_at)
+            .bind(&a.backend),
             &self.writer,
         )
         .await?;

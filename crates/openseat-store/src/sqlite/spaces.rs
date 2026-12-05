@@ -63,7 +63,23 @@ pub(super) fn space_from(row: &SqliteRow) -> StoreResult<Space> {
         active_version_id: parsed_opt(row, "active_version_id")?,
         secrets_revision: get(row, "secrets_revision")?,
         node_id: get(row, "node_id")?,
+        backend: get(row, "backend")?,
     })
+}
+
+/// The backend the store records for a space. A write of the space's own
+/// row never changes it, so the row written is given it back.
+pub(super) async fn stored_backend(
+    tx: &mut sqlx::SqliteConnection,
+    id: SpaceId,
+) -> StoreResult<Option<String>> {
+    let backend: Option<Option<String>> =
+        sqlx::query_scalar("SELECT backend FROM spaces WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_error)?;
+    Ok(backend.flatten())
 }
 
 pub(super) fn settings_json(space: &Space) -> String {
@@ -171,8 +187,8 @@ impl SpaceRepo for SqliteStore {
         let done = sqlx::query(
             "INSERT INTO spaces (id, created_at, updated_at, revision, name, type, kind, title,
                 owner_id, visibility, settings, active_version_id, secrets_revision, node_id,
-                external_name, external_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                external_name, external_id, backend)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(space.id.to_string())
@@ -191,6 +207,7 @@ impl SpaceRepo for SqliteStore {
         .bind(&space.node_id)
         .bind(external.as_ref().map(|(name, _)| name.clone()))
         .bind(external.as_ref().map(|(_, id)| *id))
+        .bind(&space.backend)
         .execute(&mut *tx)
         .await
         .map_err(map_error)?;
@@ -294,9 +311,11 @@ impl SpaceRepo for SqliteStore {
             super::variants::record_gone(&mut tx, before, space).await?;
         }
         super::runs::drop_changed_variants(&mut tx, space, space.updated_at).await?;
+        let backend = stored_backend(&mut tx, space.id).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(Space {
             revision: space.revision + 1,
+            backend,
             ..space.clone()
         })
     }
@@ -316,6 +335,7 @@ impl SpaceRepo for SqliteStore {
         // If anything else still refers to the space, the delete of the
         // space fails and its addresses stay with it.
         for sql in [
+            "DELETE FROM rebuild_spaces WHERE space_id = ?",
             "DELETE FROM addresses WHERE space_id = ?",
             "DELETE FROM sources WHERE space_id = ?",
             "DELETE FROM grants WHERE space_id = ?",
@@ -351,6 +371,7 @@ impl SpaceRepo for SqliteStore {
         }
         // In the order that leaves no row referring to a deleted one.
         for sql in [
+            "DELETE FROM rebuild_spaces WHERE space_id = ?",
             "DELETE FROM auth_codes WHERE space_id = ?",
             "DELETE FROM content_sessions WHERE space_id = ?",
             "DELETE FROM addresses WHERE space_id = ?",

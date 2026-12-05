@@ -80,6 +80,9 @@ pub struct AdminStatus {
     /// What an operator should know: a shortened `isolation.require`, the
     /// `same-origin` mode, a testing-only backend.
     pub warnings: Vec<String>,
+    /// Every backend (stage 4). `backend` above is the default one.
+    #[serde(default)]
+    pub backends: Vec<super::backends::BackendInfo>,
 }
 
 #[cfg(test)]
@@ -134,6 +137,7 @@ mod tests {
             },
             content_mode: ContentMode::Subdomain,
             warnings: vec!["isolation.require does not list network_policy".into()],
+            backends: Vec::new(),
         };
         round_trip(
             &status,
@@ -153,7 +157,8 @@ mod tests {
                 "host_budget": {"instances": 12, "max_instances": 200,
                     "memory": "24GiB", "max_memory": null},
                 "content_mode": "subdomain",
-                "warnings": ["isolation.require does not list network_policy"]
+                "warnings": ["isolation.require does not list network_policy"],
+                "backends": []
             }),
         );
         assert_eq!(STATUS.path, "/api/v1/admin/status");

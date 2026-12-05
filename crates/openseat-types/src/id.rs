@@ -91,6 +91,8 @@ uuid_id! {
     MailId;
     /// A foreign bundle a space holds (stage 3b).
     ForeignBundleId;
+    /// A rebuild of spaces (stage 4).
+    RebuildId;
 }
 
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";

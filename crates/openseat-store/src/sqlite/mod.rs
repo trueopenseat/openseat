@@ -3,6 +3,7 @@
 
 mod accounts;
 mod addresses;
+mod backends;
 mod deploys;
 mod environments;
 mod events;
@@ -13,6 +14,7 @@ mod integrations;
 mod leases;
 mod mail;
 mod providers;
+mod rebuilds;
 mod runs;
 mod saml;
 mod schedules;
@@ -81,6 +83,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         16,
         include_str!("../../migrations/sqlite/0016_variants.sql"),
+    ),
+    (
+        17,
+        include_str!("../../migrations/sqlite/0017_backends.sql"),
     ),
 ];
 

@@ -1,0 +1,453 @@
+//! Backends and rebuilds (stage 4).
+
+use super::{T0, bundle, deployment, environment, space, user, version};
+use crate::model::{
+    Approved, BackendRow, KindClash, ProtectionCheck, RebuildRow, RebuildSpaceRow, Space, User,
+};
+use crate::repo::{Store, StoreError};
+use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
+use openseat_types::id::{RebuildId, SpaceId};
+
+fn configured(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+    entries
+        .iter()
+        .map(|(name, kind)| ((*name).to_owned(), (*kind).to_owned()))
+        .collect()
+}
+
+fn rebuild(by: &User) -> RebuildRow {
+    RebuildRow {
+        id: RebuildId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        requested_by: Some(by.id),
+        state: RebuildState::Running,
+        to_backend: None,
+        allow_weaker: false,
+        include_owner_integrations: false,
+    }
+}
+
+fn rebuild_space(of: &RebuildRow, space: SpaceId, position: i64) -> RebuildSpaceRow {
+    RebuildSpaceRow {
+        rebuild_id: of.id,
+        space_id: space,
+        position,
+        state: RebuildSpaceState::Waiting,
+        phase: None,
+        deployment_id: None,
+        reason: None,
+    }
+}
+
+/// A space with one deployment, as a Hub of stage 3d leaves it.
+async fn deployed<S: Store>(store: &S, name: &str, owner: &User) -> Space {
+    let sp = space(name, owner);
+    store.insert_space(&sp).await.unwrap();
+    let b = bundle(&sp, &format!("sha256:{name}"));
+    store.insert_bundle(&b).await.unwrap();
+    store.lock_space(&deployment(&b, owner)).await.unwrap();
+    sp
+}
+
+pub async fn backends_and_their_states<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    assert!(store.backends().await.unwrap().is_empty());
+    let clashes = store
+        .sync_backends(&configured(&[("default", "systemd"), ("gpu", "test")]), T0)
+        .await
+        .unwrap();
+    assert!(clashes.is_empty());
+    let rows = store.backends().await.unwrap();
+    assert_eq!(
+        rows,
+        [
+            BackendRow {
+                name: "default".to_owned(),
+                kind: "systemd".to_owned(),
+                state: "open".to_owned(),
+                created_at: T0,
+                updated_at: T0,
+                revision: 1,
+                changed_by: None,
+            },
+            BackendRow {
+                name: "gpu".to_owned(),
+                kind: "test".to_owned(),
+                state: "open".to_owned(),
+                created_at: T0,
+                updated_at: T0,
+                revision: 1,
+                changed_by: None,
+            },
+        ]
+    );
+    let stopped = store
+        .set_backend_state("gpu", "stopped", Some(ada.id), T0 + 1)
+        .await
+        .unwrap();
+    assert_eq!(stopped.state, "stopped");
+    assert_eq!(stopped.changed_by, Some(ada.id));
+    assert_eq!(stopped.revision, 2);
+    assert_eq!(
+        store.backend_state("gpu").await.unwrap().as_deref(),
+        Some("stopped")
+    );
+    assert_eq!(store.backend_state("none").await.unwrap(), None);
+    assert_eq!(
+        store.set_backend_state("none", "open", None, T0).await,
+        Err(StoreError::NotFound)
+    );
+
+    // A name recorded with another kind is reported, and nothing changes:
+    // not the clash, and not a new name given beside it.
+    let clashes = store
+        .sync_backends(
+            &configured(&[("default", "process"), ("new", "test"), ("gpu", "test")]),
+            T0 + 2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        clashes,
+        [KindClash {
+            name: "default".to_owned(),
+            recorded: "systemd".to_owned(),
+            configured: "process".to_owned(),
+        }]
+    );
+    assert_eq!(store.backends().await.unwrap().len(), 2);
+    assert_eq!(
+        store.backend_state("default").await.unwrap().as_deref(),
+        Some("open")
+    );
+    // A repeat keeps the state an administrator set.
+    store
+        .sync_backends(&configured(&[("gpu", "test")]), T0 + 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.backend_state("gpu").await.unwrap().as_deref(),
+        Some("stopped")
+    );
+
+    // What a backend established, replaced each time.
+    assert_eq!(store.protections("default").await.unwrap(), None);
+    let mut check = ProtectionCheck {
+        backend: "default".to_owned(),
+        kind: "systemd".to_owned(),
+        checked_at: T0,
+        hub_version: "0.4.0".to_owned(),
+        kind_version: "3".to_owned(),
+        result: "{}".to_owned(),
+    };
+    store.record_protections(&check).await.unwrap();
+    check.checked_at = T0 + 5;
+    check.result = "{\"fs_isolation\":\"tested\"}".to_owned();
+    store.record_protections(&check).await.unwrap();
+    assert_eq!(store.protections("default").await.unwrap(), Some(check));
+}
+
+pub async fn the_backend_of_a_space_version_run_and_environment<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sales = space("sales", &ada);
+    store.insert_space(&sales).await.unwrap();
+    assert_eq!(store.space_backend(sales.id).await.unwrap(), None);
+    assert_eq!(store.space(sales.id).await.unwrap().unwrap().backend, None);
+
+    // The first name recorded is kept.
+    assert_eq!(
+        store
+            .record_space_backend(sales.id, "default")
+            .await
+            .unwrap(),
+        "default"
+    );
+    assert_eq!(
+        store.record_space_backend(sales.id, "gpu").await.unwrap(),
+        "default"
+    );
+    assert_eq!(
+        store.record_space_backend(SpaceId::new(), "gpu").await,
+        Err(StoreError::NotFound)
+    );
+    let stored = store.space(sales.id).await.unwrap().unwrap();
+    assert_eq!(stored.backend.as_deref(), Some("default"));
+
+    // An update of the space's row never writes its backend, and gives
+    // back the one recorded.
+    let updated = store
+        .update_space(&Space {
+            backend: Some("elsewhere".to_owned()),
+            title: Some("Sales".to_owned()),
+            ..stored.clone()
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated.backend.as_deref(), Some("default"));
+    assert_eq!(
+        store.space_backend(sales.id).await.unwrap().as_deref(),
+        Some("default")
+    );
+
+    // A move compares the backend it moves from.
+    assert_eq!(
+        store.set_space_backend(sales.id, "gpu", "other").await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store
+            .set_space_backend(SpaceId::new(), "default", "gpu")
+            .await,
+        Err(StoreError::NotFound)
+    );
+    store
+        .set_space_backend(sales.id, "default", "gpu")
+        .await
+        .unwrap();
+    assert_eq!(store.spaces_on("gpu").await.unwrap(), [sales.id]);
+    assert!(store.spaces_on("default").await.unwrap().is_empty());
+    let api = space("api-1", &ada);
+    store.insert_space(&api).await.unwrap();
+    store.record_space_backend(api.id, "gpu").await.unwrap();
+    let counts = store.space_counts().await.unwrap();
+    assert_eq!(counts.len(), 1);
+    assert_eq!(counts["gpu"], 2);
+
+    // A version and its runs; an environment by its key.
+    let b = bundle(&sales, "sha256:sales");
+    store.insert_bundle(&b).await.unwrap();
+    let mut v = version(&b);
+    v.backend = Some("gpu".to_owned());
+    let v = store.insert_version(&v).await.unwrap();
+    assert_eq!(
+        store
+            .version(v.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .backend
+            .as_deref(),
+        Some("gpu")
+    );
+    assert_eq!(
+        store.version_backend(v.id).await.unwrap().as_deref(),
+        Some("gpu")
+    );
+    let r = super::runs::run(&v, &ada);
+    store.insert_run(&r).await.unwrap();
+    assert_eq!(
+        store.run_backend(r.id).await.unwrap().as_deref(),
+        Some("gpu")
+    );
+    let mut env = environment("key-gpu");
+    env.backend = Some("gpu".to_owned());
+    store.insert_environment(&env).await.unwrap();
+    assert_eq!(
+        store
+            .environment_backend("key-gpu")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("gpu")
+    );
+    assert_eq!(store.environment_backend("key-none").await.unwrap(), None);
+}
+
+pub async fn assigning_what_has_no_backend<S: Store>(store: &S) {
+    let ada = user("ada");
+    let bob = user("bob");
+    store.insert_user(&ada).await.unwrap();
+    store.insert_user(&bob).await.unwrap();
+    // Two spaces with a deployment, one on a backend already; one without.
+    let old = deployed(store, "old", &ada).await;
+    let placed = deployed(store, "placed", &ada).await;
+    store.record_space_backend(placed.id, "gpu").await.unwrap();
+    let empty = space("empty", &ada);
+    store.insert_space(&empty).await.unwrap();
+    assert_eq!(store.unassigned().await.unwrap(), 1);
+
+    let b = bundle(&old, "sha256:old-2");
+    store.insert_bundle(&b).await.unwrap();
+    let bare = store.insert_version(&version(&b)).await.unwrap();
+    let mut on_gpu = version(&b);
+    on_gpu.backend = Some("gpu".to_owned());
+    let on_gpu = store.insert_version(&on_gpu).await.unwrap();
+    store
+        .insert_environment(&environment("key-bare"))
+        .await
+        .unwrap();
+    let mut env = environment("key-gpu");
+    env.backend = Some("gpu".to_owned());
+    store.insert_environment(&env).await.unwrap();
+
+    // Approvals: by the owner, by someone else, by the owner of a space
+    // on another backend.
+    let by = |who: &User| Approved {
+        version_id: Some(bare.id),
+        by: Some(who.id),
+        version_at: Some(T0),
+        ..Approved::default()
+    };
+    store.set_approved(old.id, &by(&ada), T0).await.unwrap();
+    store.set_approved(empty.id, &by(&bob), T0).await.unwrap();
+    store.set_approved(placed.id, &by(&ada), T0).await.unwrap();
+
+    assert_eq!(store.assign_unassigned("default", T0 + 1).await.unwrap(), 1);
+    assert_eq!(store.unassigned().await.unwrap(), 0);
+    let backend_of = |id| async move { store.space_backend(id).await.unwrap() };
+    assert_eq!(backend_of(old.id).await.as_deref(), Some("default"));
+    assert_eq!(backend_of(placed.id).await.as_deref(), Some("gpu"));
+    assert_eq!(backend_of(empty.id).await, None);
+    assert_eq!(
+        store.version_backend(bare.id).await.unwrap().as_deref(),
+        Some("default")
+    );
+    assert_eq!(
+        store.version_backend(on_gpu.id).await.unwrap().as_deref(),
+        Some("gpu")
+    );
+    assert_eq!(
+        store
+            .environment_backend("key-bare")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("default")
+    );
+    assert_eq!(
+        store
+            .environment_backend("key-gpu")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("gpu")
+    );
+    let approved = |id| async move { store.space_hub(id).await.unwrap().approved.backend };
+    assert_eq!(approved(old.id).await.as_deref(), Some("default"));
+    assert_eq!(approved(empty.id).await, None);
+    assert_eq!(approved(placed.id).await, None);
+    // Repeated, nothing more changes.
+    assert_eq!(store.assign_unassigned("other", T0 + 2).await.unwrap(), 0);
+    assert_eq!(backend_of(old.id).await.as_deref(), Some("default"));
+    assert_eq!(approved(old.id).await.as_deref(), Some("default"));
+}
+
+pub async fn one_running_rebuild<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let a = space("a", &ada);
+    let b = space("b", &ada);
+    store.insert_space(&a).await.unwrap();
+    store.insert_space(&b).await.unwrap();
+    let first = rebuild(&ada);
+    let rows = [
+        rebuild_space(&first, b.id, 0),
+        rebuild_space(&first, a.id, 1),
+    ];
+    assert!(store.insert_rebuild(&first, &rows).await.unwrap());
+    // Repeated, it is the same rebuild.
+    assert!(store.insert_rebuild(&first, &rows).await.unwrap());
+    let second = rebuild(&ada);
+    assert!(
+        !store
+            .insert_rebuild(&second, &[rebuild_space(&second, a.id, 0)])
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.rebuild(second.id).await.unwrap(), None);
+    let (running, spaces) = store.running_rebuild().await.unwrap().unwrap();
+    assert_eq!(running, first);
+    assert_eq!(spaces, rows);
+
+    let mut row = rows[0].clone();
+    row.state = RebuildSpaceState::Failed;
+    row.reason = Some("the build failed".to_owned());
+    row.phase = Some("deploying".to_owned());
+    store.update_rebuild_space(&row).await.unwrap();
+    let (_, spaces) = store.rebuild(first.id).await.unwrap().unwrap();
+    assert_eq!(spaces[0], row);
+    assert_eq!(
+        store
+            .update_rebuild_space(&rebuild_space(&second, a.id, 0))
+            .await,
+        Err(StoreError::NotFound)
+    );
+
+    let done = store
+        .finish_rebuild(first.id, RebuildState::Cancelled, T0 + 9)
+        .await
+        .unwrap();
+    assert_eq!(done.state, RebuildState::Cancelled);
+    assert_eq!(done.updated_at, T0 + 9);
+    assert_eq!(done.revision, 2);
+    assert_eq!(
+        store
+            .finish_rebuild(first.id, RebuildState::Finished, T0 + 10)
+            .await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store
+            .finish_rebuild(RebuildId::new(), RebuildState::Finished, T0)
+            .await,
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(store.running_rebuild().await.unwrap(), None);
+    // With none running, another may start.
+    assert!(
+        store
+            .insert_rebuild(&second, &[rebuild_space(&second, a.id, 0)])
+            .await
+            .unwrap()
+    );
+}
+
+pub async fn deleting_what_a_rebuild_names<S: Store>(store: &S) {
+    let ada = user("ada");
+    let root = user("root");
+    store.insert_user(&ada).await.unwrap();
+    store.insert_user(&root).await.unwrap();
+    store
+        .sync_backends(&configured(&[("default", "systemd")]), T0)
+        .await
+        .unwrap();
+    store
+        .set_backend_state("default", "closed", Some(root.id), T0)
+        .await
+        .unwrap();
+    let a = deployed(store, "a", &ada).await;
+    let b = space("b", &ada);
+    store.insert_space(&b).await.unwrap();
+    let first = rebuild(&root);
+    let deployed_by = store
+        .list_deployments(a.id, None, 10)
+        .await
+        .unwrap()
+        .remove(0);
+    let mut on_a = rebuild_space(&first, a.id, 0);
+    on_a.deployment_id = Some(deployed_by.id);
+    store
+        .insert_rebuild(&first, &[on_a, rebuild_space(&first, b.id, 1)])
+        .await
+        .unwrap();
+
+    // The administrator who changed a state and started a rebuild can be
+    // deleted: neither row refers to the account.
+    let root = store.user(root.id).await.unwrap().unwrap();
+    store.delete_user(root.id, root.revision).await.unwrap();
+    assert_eq!(store.user(root.id).await.unwrap(), None);
+    let (kept, _) = store.rebuild(first.id).await.unwrap().unwrap();
+    assert_eq!(kept.requested_by, Some(root.id));
+
+    // Both deletions of a space remove its rows of a rebuild first.
+    store.delete_space(b.id, b.revision).await.unwrap();
+    store.delete_space_cascade(a.id, a.revision).await.unwrap();
+    assert_eq!(store.space(a.id).await.unwrap(), None);
+    assert_eq!(store.space(b.id).await.unwrap(), None);
+    let (_, spaces) = store.rebuild(first.id).await.unwrap().unwrap();
+    assert!(spaces.is_empty());
+}

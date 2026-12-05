@@ -75,6 +75,7 @@ pub async fn deployment_out(
         trigger: deployment.trigger,
         created_at: Timestamp::from_millis(deployment.created_at),
         finished_at: deployment.finished_at.map(Timestamp::from_millis),
+        warnings: Vec::new(),
     })
 }
 

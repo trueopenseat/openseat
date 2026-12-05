@@ -296,6 +296,7 @@ impl<S: Store + 'static> Deployer<S> {
                 active_version_id: None,
                 secrets_revision: 0,
                 node_id: self.inner.config.node_id.clone(),
+                backend: None,
             };
             match store.insert_space(&space).await {
                 Ok(()) => {
@@ -1449,6 +1450,7 @@ impl<S: Store + 'static> Deployer<S> {
                     state: EnvironmentState::Building,
                     size: None,
                     last_used_at: now,
+                    backend: None,
                 };
                 match inner.store.insert_environment(&row).await {
                     Ok(()) => row,
@@ -1591,6 +1593,7 @@ impl<S: Store + 'static> Deployer<S> {
                 planned.project.settings()
             },
             params: planned.params.clone(),
+            backend: None,
         };
         if let VersionPlan::Job(job) = &planned.plan {
             // A job starts no instance. A document is rendered now, so
@@ -1780,6 +1783,7 @@ impl<S: Store + 'static> Deployer<S> {
                 interpreter_path: restored.interpreter_path(),
                 settings: started.settings.clone(),
                 params: planned.params.clone(),
+                backend: None,
             })
             .await?;
         if version.number != started.number {

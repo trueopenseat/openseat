@@ -384,8 +384,10 @@ pub fn outbound_proxy_warning(config: &HubConfig) -> Option<String> {
 }
 
 pub async fn report(config: &HubConfig) -> (String, bool) {
-    let handle = startup::backend(config, &config::layout(config));
-    report_with(config, &handle).await
+    match startup::backend(config, &config::layout(config)) {
+        Ok(handle) => report_with(config, &handle).await,
+        Err(problem) => (format!("backend: INVALID\n  {problem}\n"), false),
+    }
 }
 
 /// The uid the Hub runs as, for the judgement of who may own a

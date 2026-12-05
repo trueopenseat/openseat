@@ -211,6 +211,7 @@ impl Hub {
             secrets_revision: 0,
             node_id: "node-1".to_owned(),
             external: None,
+            backend: None,
         };
         self.store.insert_space(&space).await.unwrap();
         space

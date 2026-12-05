@@ -615,12 +615,39 @@ pub enum BackendKind {
     /// Plain processes of the Hub's own user. For testing only: content is
     /// not separated from the Hub.
     Process,
+    /// A backend whose implementation a test gives (stage 4). Only test
+    /// builds have it, through the feature `test-kind`; a release refuses
+    /// it as an unknown kind.
+    #[cfg(any(test, feature = "test-kind"))]
+    Test,
 }
 
 impl BackendKind {
+    /// The kind as the configuration writes it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BackendKind::Systemd => "systemd",
+            BackendKind::Process => "process",
+            #[cfg(any(test, feature = "test-kind"))]
+            BackendKind::Test => "test",
+        }
+    }
+
     /// Whether the kind offers no protection and exists for tests.
     pub const fn testing_only(self) -> bool {
         matches!(self, BackendKind::Process)
+    }
+
+    /// Whether the kind is the one a test gives, which may stand beside
+    /// any other entry.
+    const fn is_test(self) -> bool {
+        !matches!(self, BackendKind::Systemd | BackendKind::Process)
+    }
+}
+
+impl fmt::Display for BackendKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -634,6 +661,31 @@ pub struct BackendConfig {
     /// The backend of a space that names none. Exactly one entry has it.
     #[serde(default)]
     pub default: bool,
+    /// Hub groups whose members may deploy to it. Empty: everyone who may
+    /// deploy. The default backend takes none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publishers: Vec<String>,
+    /// The protections it must have. Without it a `systemd` entry takes
+    /// `isolation.require` and any other kind requires none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require: Option<Vec<Protection>>,
+    /// The budget of a kind that counts its own capacity: instances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_instances: Option<u32>,
+    /// The budget of a kind that counts its own capacity: memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory: Option<ByteSize>,
+}
+
+/// The `[safeguards]` table (stage 4).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SafeguardsConfig {
+    /// For a test on this machine only: lifts what a Hub withholds while a
+    /// backend runs content unprotected. With it every publisher gets
+    /// every external token. Accepted only with a loopback `server.listen`
+    /// and `server.hub_host`.
+    pub allow_unprotected: bool,
 }
 
 /// Who may sign in with a local password: `auth.local`.
@@ -1080,6 +1132,10 @@ fn one_systemd_backend() -> Vec<BackendConfig> {
         name: DEFAULT_BACKEND_NAME.to_owned(),
         kind: BackendKind::Systemd,
         default: true,
+        publishers: Vec::new(),
+        require: None,
+        max_instances: None,
+        max_memory: None,
     }]
 }
 
@@ -1277,6 +1333,7 @@ pub struct HubConfig {
     pub extensions: ExtensionsConfig,
     /// Without the table: one backend named `default` of kind `systemd`.
     pub backends: Vec<BackendConfig>,
+    pub safeguards: SafeguardsConfig,
 }
 
 impl Default for HubConfig {
@@ -1304,6 +1361,7 @@ impl Default for HubConfig {
             sources: SourcesConfig::default(),
             extensions: ExtensionsConfig::default(),
             backends: one_systemd_backend(),
+            safeguards: SafeguardsConfig::default(),
         }
     }
 }
@@ -1417,6 +1475,47 @@ fn refuse_keys_of_other_kinds(table: &toml::Table) -> Check {
     Ok(())
 }
 
+/// Refuses, in the file as written, a `systemd` entry of `[[backends]]`
+/// with `require` beside a written `[isolation] require`: which one holds
+/// would be a guess. A default cannot be told apart from an absent key
+/// once the file is read.
+fn refuse_two_requirements(table: &toml::Table) -> Check {
+    let written = table
+        .get("isolation")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|isolation| isolation.contains_key("require"));
+    if !written {
+        return Ok(());
+    }
+    let backends = table.get("backends").and_then(toml::Value::as_array);
+    for backend in backends.into_iter().flatten() {
+        let Some(backend) = backend.as_table() else {
+            continue;
+        };
+        let systemd = backend.get("kind").and_then(toml::Value::as_str)
+            == Some(BackendKind::Systemd.as_str());
+        if systemd && backend.contains_key("require") {
+            let name = backend
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .unwrap_or("");
+            return Err(fail(
+                &format!("backends[{name}].require"),
+                "is written beside isolation.require, and both would apply to this `systemd` backend; keep one of the two",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `name` can name a backend, or an image of one: letters, digits
+/// and `-`, at most 63 bytes.
+pub fn is_backend_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 impl HubConfig {
     /// Reads and checks a configuration file. The error names the key and
     /// says what to change.
@@ -1450,6 +1549,7 @@ impl HubConfig {
             }
         }
         refuse_keys_of_other_kinds(&table)?;
+        refuse_two_requirements(&table)?;
         let config: HubConfig = toml::from_str(text).map_err(|e| {
             let at = e
                 .span()
@@ -1476,7 +1576,8 @@ impl HubConfig {
         self.validate_integrations()?;
         self.validate_email()?;
         self.validate_sources()?;
-        self.validate_backends()
+        self.validate_backends()?;
+        self.validate_safeguards()
     }
 
     fn validate_sources(&self) -> Check {
@@ -2499,9 +2600,7 @@ impl HubConfig {
         for backend in &self.backends {
             let name = backend.name.as_str();
             ensure(
-                !name.is_empty()
-                    && name.len() <= 63
-                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                is_backend_name(name),
                 key,
                 &format!("the name `{name}` may only have letters, digits and `-`"),
             )?;
@@ -2511,6 +2610,25 @@ impl HubConfig {
                 &format!("the name `{name}` is used twice"),
             )?;
             names.push(name);
+            for group in &backend.publishers {
+                ensure(
+                    is_group_name(group),
+                    &format!("backends[{name}].publishers"),
+                    &format!("`{group}` is not a group name"),
+                )?;
+            }
+            ensure(
+                backend.max_instances != Some(0),
+                &format!("backends[{name}].max_instances"),
+                "must be at least 1",
+            )?;
+            // Without a default, a space that names no backend would go to
+            // one that refuses most publishers.
+            ensure(
+                !backend.default || backend.publishers.is_empty(),
+                &format!("backends[{name}].publishers"),
+                "the default backend admits everyone who may deploy; remove `publishers`, or make another backend the default",
+            )?;
         }
         let defaults = self.backends.iter().filter(|b| b.default).count();
         ensure(
@@ -2519,12 +2637,64 @@ impl HubConfig {
             &format!("exactly one backend must have `default = true`; {defaults} have it"),
         )?;
         // Content of a `process` backend runs as the Hub's own user and
-        // could read what every other backend protects.
+        // could read what every other backend protects. The backends a
+        // test gives are not counted.
+        let real = self.backends.iter().filter(|b| !b.kind.is_test()).count();
         ensure(
-            self.backends.len() == 1 || !self.backends.iter().any(|b| b.kind.testing_only()),
+            real <= 1 || !self.backends.iter().any(|b| b.kind.testing_only()),
             key,
             "a backend of kind `process` is for testing only and must be the only backend",
+        )?;
+        // One helper serves the host, with one range of user ids, and
+        // lists every unit of the Hub.
+        let systemd = self
+            .backends
+            .iter()
+            .filter(|b| b.kind == BackendKind::Systemd)
+            .count();
+        ensure(
+            systemd <= 1,
+            key,
+            &format!(
+                "at most one backend may be of kind `systemd`; {systemd} are. Merge them into one entry (see docs/upgrade.md)"
+            ),
         )
+    }
+
+    fn validate_safeguards(&self) -> Check {
+        let local =
+            is_loopback_host(&self.server.hub_host) && self.server.listen.ip().is_loopback();
+        ensure(
+            !self.safeguards.allow_unprotected || local,
+            "safeguards.allow_unprotected",
+            "gives every publisher every external token, and is accepted only on this machine: set server.hub_host = \"localhost\" and a loopback address in server.listen, or remove it",
+        )
+    }
+
+    /// The entry of the backend named `name`.
+    pub fn backend(&self, name: &str) -> Option<&BackendConfig> {
+        self.backends.iter().find(|b| b.name == name)
+    }
+
+    /// The credential files the configuration names, each with its key:
+    /// what content on an unprotected backend could read.
+    pub fn credential_files(&self) -> Vec<(&'static str, PathBuf)> {
+        let mut files = Vec::new();
+        if let Some(path) = &self.server.tls_key {
+            files.push(("server.tls_key", path.clone()));
+        }
+        if let Some(path) = &self.content.tls_key {
+            files.push(("content.tls_key", path.clone()));
+        }
+        if let Some(path) = &self.email.password_file {
+            files.push(("email.password_file", path.clone()));
+        }
+        for provider in &self.auth.providers {
+            if let Some(path) = &provider.client_secret_file {
+                files.push(("auth.providers.client_secret_file", path.clone()));
+            }
+        }
+        files
     }
 
     /// The backend of a space that names none.
@@ -2536,12 +2706,13 @@ impl HubConfig {
             .unwrap_or(&FALLBACK_BACKEND)
     }
 
-    /// The protections a backend must have: `isolation.require` for
-    /// `systemd`, none for the testing-only `process` kind.
+    /// The protections a backend must have: its `require`; without it,
+    /// `isolation.require` for `systemd` and none for any other kind.
     pub fn required_protections(&self, backend: &BackendConfig) -> Vec<Protection> {
-        match backend.kind {
-            BackendKind::Systemd => self.isolation.require.clone(),
-            BackendKind::Process => Vec::new(),
+        match &backend.require {
+            Some(require) => require.clone(),
+            None if backend.kind == BackendKind::Systemd => self.isolation.require.clone(),
+            None => Vec::new(),
         }
     }
 
@@ -2644,14 +2815,22 @@ impl HubConfig {
                 ));
                 continue;
             }
+            if backend.kind != BackendKind::Systemd {
+                continue;
+            }
+            let required = self.required_protections(backend);
             let missing: Vec<&str> = Protection::ALL
                 .iter()
-                .filter(|p| !self.isolation.require.contains(p))
+                .filter(|p| !required.contains(p))
                 .map(|p| p.as_str())
                 .collect();
             if !missing.is_empty() {
+                let key = match backend.require {
+                    Some(_) => format!("backends[{}].require", backend.name),
+                    None => "isolation.require".to_owned(),
+                };
                 warnings.push(format!(
-                    "isolation.require does not list {}: content may run without it.",
+                    "{key} does not list {}: content may run without it.",
                     missing.join(", ")
                 ));
             }
@@ -2711,6 +2890,10 @@ static FALLBACK_BACKEND: BackendConfig = BackendConfig {
     name: String::new(),
     kind: BackendKind::Systemd,
     default: true,
+    publishers: Vec::new(),
+    require: None,
+    max_instances: None,
+    max_memory: None,
 };
 
 impl From<&HubConfig> for OperatorLimits {
@@ -3265,12 +3448,17 @@ path = "/usr/bin/python3.12"
         assert_eq!(config.retention.logs, "14d".parse().unwrap());
         assert_eq!(config.retention.events, "90d".parse().unwrap());
         assert_eq!(config.telemetry.otlp_endpoint, None);
+        assert!(!config.safeguards.allow_unprotected);
         assert_eq!(
             config.backends,
             [BackendConfig {
                 name: "default".into(),
                 kind: BackendKind::Systemd,
-                default: true
+                default: true,
+                publishers: Vec::new(),
+                require: None,
+                max_instances: None,
+                max_memory: None,
             }]
         );
         assert!(config.warnings().is_empty());
@@ -4329,7 +4517,7 @@ path = "/usr/bin/python3.12"
             "2 have it",
         );
         let two = HubConfig::parse(&backends(
-            "[[backends]]\nname = \"a\"\nkind = \"systemd\"\n\n[[backends]]\nname = \"b\"\nkind = \"systemd\"\ndefault = true\n",
+            "[[backends]]\nname = \"a\"\nkind = \"systemd\"\n\n[[backends]]\nname = \"b\"\nkind = \"test\"\ndefault = true\n",
         ))
         .unwrap();
         assert_eq!(two.default_backend().name, "b");
@@ -4399,10 +4587,162 @@ path = "/usr/bin/python3.12"
         );
         refused(
             &backends(
-                "[[backends]]\nname = \"c\"\nkind = \"systemd\"\ndefault = true\npublishers = [\"x\"]\n",
+                "[[backends]]\nname = \"c\"\nkind = \"systemd\"\ndefault = true\nimages = []\n",
             ),
-            "publishers",
+            "images",
             "unknown field",
+        );
+    }
+
+    const TWO_TESTS: &str = "[[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = true\n\n\
+        [[backends]]\nname = \"one\"\nkind = \"test\"\n\n\
+        [[backends]]\nname = \"two\"\nkind = \"test\"\nmax_instances = 4\nmax_memory = \"8GiB\"\n";
+
+    #[test]
+    fn test_backends_stand_beside_any_entry_and_are_not_testing_only() {
+        let config = HubConfig::parse(&backends(TWO_TESTS)).unwrap();
+        assert_eq!(config.backends.len(), 3);
+        let two = config.backend("two").unwrap();
+        assert_eq!(two.kind, BackendKind::Test);
+        assert!(!two.kind.testing_only());
+        assert_eq!(two.kind.as_str(), "test");
+        assert_eq!(two.max_instances, Some(4));
+        assert_eq!(two.max_memory, Some(ByteSize::from_gib(8)));
+        assert!(config.required_protections(two).is_empty());
+        assert!(config.backend("three").is_none());
+        // Beside a `process` entry too: C20 does not count them.
+        let process = TWO_TESTS.replacen("\"systemd\"", "\"process\"", 1);
+        assert!(HubConfig::parse(&backends(&process)).is_ok());
+        // Not a warning of its own.
+        assert!(config.warnings().is_empty(), "{:?}", config.warnings());
+    }
+
+    #[test]
+    fn a_second_systemd_backend_is_refused() {
+        refused(
+            &backends(
+                "[[backends]]\nname = \"a\"\nkind = \"systemd\"\ndefault = true\n\n[[backends]]\nname = \"b\"\nkind = \"systemd\"\n",
+            ),
+            "backends",
+            "at most one backend may be of kind `systemd`",
+        );
+    }
+
+    #[test]
+    fn require_of_a_backend_replaces_isolation_require_unless_both_are_written() {
+        let entry = "[[backends]]\nname = \"host\"\nkind = \"systemd\"\ndefault = true\n\
+            require = [\"fs_isolation\", \"distinct_identity\"]\n";
+        let config = HubConfig::parse(&backends(entry)).unwrap();
+        assert_eq!(
+            config.required_protections(config.default_backend()),
+            [Protection::FsIsolation, Protection::DistinctIdentity]
+        );
+        let warnings = config.warnings();
+        assert!(
+            warnings[0].starts_with("backends[host].require does not list resource_limits"),
+            "{warnings:?}"
+        );
+        // Both written: which holds would be a guess.
+        let both = format!(
+            "{}\n{entry}",
+            with("isolation", "require = [\"fs_isolation\"]")
+        );
+        refused(&both, "backends[host].require", "keep one of the two");
+        // Written alone, `isolation.require` still holds for the entry.
+        let alone = format!(
+            "{}\n[[backends]]\nname = \"host\"\nkind = \"systemd\"\ndefault = true\n",
+            with("isolation", "require = [\"fs_isolation\"]")
+        );
+        let config = HubConfig::parse(&alone).unwrap();
+        assert_eq!(
+            config.required_protections(config.default_backend()),
+            [Protection::FsIsolation]
+        );
+        // A `process` entry may require what it likes.
+        let process = format!(
+            "{}\n[[backends]]\nname = \"t\"\nkind = \"process\"\ndefault = true\nrequire = [\"fs_isolation\"]\n",
+            with("isolation", "require = []")
+        );
+        let config = HubConfig::parse(&process).unwrap();
+        assert_eq!(
+            config.required_protections(config.default_backend()),
+            [Protection::FsIsolation]
+        );
+    }
+
+    #[test]
+    fn publishers_are_groups_and_not_on_the_default() {
+        let entry = "[[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = true\n\n\
+            [[backends]]\nname = \"gpu\"\nkind = \"test\"\npublishers = [\"data-team\"]\n";
+        let config = HubConfig::parse(&backends(entry)).unwrap();
+        assert_eq!(config.backend("gpu").unwrap().publishers, ["data-team"]);
+        refused(
+            &backends(&entry.replace("data-team", "data team")),
+            "backends[gpu].publishers",
+            "not a group name",
+        );
+        refused(
+            &backends(
+                "[[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = true\npublishers = [\"x\"]\n",
+            ),
+            "backends[default].publishers",
+            "admits everyone",
+        );
+        refused(
+            &backends(&entry.replace("publishers = [\"data-team\"]", "max_instances = 0")),
+            "backends[gpu].max_instances",
+            "at least 1",
+        );
+    }
+
+    #[test]
+    fn allow_unprotected_is_for_this_machine_only() {
+        assert!(
+            !HubConfig::parse(MINIMAL)
+                .unwrap()
+                .safeguards
+                .allow_unprotected
+        );
+        let set = with("safeguards", "allow_unprotected = true");
+        refused(&set, "safeguards.allow_unprotected", "only on this machine");
+        let local = set
+            .replace("hub.example.com", "localhost")
+            .replace("[server]\n", "[server]\nlisten = \"127.0.0.1:8080\"\n");
+        assert!(
+            HubConfig::parse(&local)
+                .unwrap()
+                .safeguards
+                .allow_unprotected
+        );
+        // A loopback name on every address is reached from elsewhere.
+        refused(
+            &set.replace("hub.example.com", "localhost"),
+            "safeguards.allow_unprotected",
+            "loopback",
+        );
+        refused(
+            &local.replace("localhost", "hub.example.com"),
+            "safeguards.allow_unprotected",
+            "only on this machine",
+        );
+    }
+
+    #[test]
+    fn credential_files_are_named_by_their_key() {
+        assert!(
+            HubConfig::parse(MINIMAL)
+                .unwrap()
+                .credential_files()
+                .is_empty()
+        );
+        let mut config = HubConfig::parse(MINIMAL).unwrap();
+        config.server.tls_key = Some("/etc/openseat/tls.key".into());
+        config.content.tls_key = Some("/etc/openseat/content.key".into());
+        config.email.password_file = Some("/etc/openseat/mail.secret".into());
+        let keys: Vec<&str> = config.credential_files().iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            keys,
+            ["server.tls_key", "content.tls_key", "email.password_file"]
         );
     }
 

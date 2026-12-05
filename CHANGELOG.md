@@ -2483,3 +2483,50 @@ unprivileged user (C64).
   and `docs/platforms.md`; no bubblewrap; setting up the helper or
   `openseat-pam` later needs root, and the Hub's next start refuses; the
   Hub's tests run as an unprivileged user.
+
+### Stage 4, piece 4.0-B: the store, the configuration and the shapes of backends
+
+- Migration 0017: the tables `backends`, `protection_checks`, `rebuilds`
+  and `rebuild_spaces`; the columns `spaces.backend` (with an index),
+  `versions.backend`, `environments.backend` and
+  `space_hub.approved_backend`. Every existing row has no backend; the
+  Hub assigns them at its first start after the migration (a later
+  piece). Deleting a space deletes its rows of a rebuild first, in both
+  deletions. No row refers to the account that changed a backend's
+  state or started a rebuild, so the account can be deleted.
+- The store: `BackendRepo` (the recorded backends and their states,
+  what each space, version, run and environment runs on, the assignment
+  of an upgrade, what a backend established) and `RebuildRepo` (one
+  running rebuild at a time). `update_space` never writes a space's
+  backend.
+- `[[backends]]` takes `publishers`, `require`, `max_instances` and
+  `max_memory`; `[safeguards] allow_unprotected` is new, and accepted
+  only with a loopback `server.listen` and `server.hub_host`. A second
+  `systemd` entry is refused, as is a `systemd` entry with `require`
+  beside a written `isolation.require`, and a default backend with
+  `publishers`. These keys are read and checked; later pieces apply
+  them.
+- The `test` backend kind exists only in test builds (the feature
+  `test-kind` of `openseat-types`); a release refuses it as an unknown
+  kind, which `scripts/build-release.sh` checks.
+- The project file takes `[backend]` with `name` and `image`; a file
+  without it is written as before.
+- The API's new shapes: a space's `backend`, `unprotected` and
+  `state_detail`; a version's `backend`; a deployment's `warnings` and
+  the trigger `rebuild`; `admin status`'s `backends`; an owner
+  approval's `backend` and `backend_unprotected`. Each is left out when
+  empty, so an answer without them is as before. Five routes:
+  `GET /admin/backends`, `POST /admin/backends/{name}/state`,
+  `POST /admin/rebuilds`, `GET /admin/rebuilds/{id}` and
+  `POST /admin/rebuilds/{id}/cancel`; they answer `501` until their
+  pieces are built.
+- Ten error codes: `backend.unknown`, `backend.closed`,
+  `backend.not_allowed`, `backend.mismatch`, `backend.stopped`,
+  `backend.missing`, `backend.weaker`, `backend.is_default`,
+  `safeguards.backend_unprotected` and `rebuild.in_progress`, each with
+  its entry in `docs/troubleshooting.md`.
+- Tests: `crates/openseat-types/src/config.rs`,
+  `crates/openseat-types/src/api/backends.rs` and `rebuilds.rs`,
+  `crates/openseat-store/src/conformance/backends.rs`,
+  `crates/openseat-store/tests/sqlite_conformance.rs` (the migration
+  undone, and the upgrade of a stage 3d database).

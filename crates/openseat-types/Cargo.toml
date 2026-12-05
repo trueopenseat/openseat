@@ -8,6 +8,11 @@ repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[features]
+# The `test` backend kind (stage 4): a backend whose implementation a test
+# gives. Only the tests of other crates turn it on; no release has it.
+test-kind = []
+
 [dependencies]
 croner.workspace = true
 jiff.workspace = true

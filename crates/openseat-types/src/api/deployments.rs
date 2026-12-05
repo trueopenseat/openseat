@@ -121,18 +121,28 @@ pub enum DeploymentTrigger {
     #[default]
     Request,
     Follow,
+    /// An administrator's rebuild (stage 4).
+    Rebuild,
 }
 
 impl DeploymentTrigger {
+    /// Every trigger.
+    pub const ALL: [DeploymentTrigger; 3] = [
+        DeploymentTrigger::Request,
+        DeploymentTrigger::Follow,
+        DeploymentTrigger::Rebuild,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             DeploymentTrigger::Request => "request",
             DeploymentTrigger::Follow => "follow",
+            DeploymentTrigger::Rebuild => "rebuild",
         }
     }
 
     pub fn parse(text: &str) -> Option<DeploymentTrigger> {
-        [DeploymentTrigger::Request, DeploymentTrigger::Follow]
+        DeploymentTrigger::ALL
             .into_iter()
             .find(|t| t.as_str() == text)
     }
@@ -170,6 +180,9 @@ pub struct Deployment {
     pub user: String,
     pub created_at: Timestamp,
     pub finished_at: Option<Timestamp>,
+    /// What its backend lacks, said in its log as well (stage 4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,6 +333,7 @@ mod tests {
                 user: "alice".into(),
                 created_at: ts("2026-11-29T12:00:00Z"),
                 finished_at: None,
+                warnings: Vec::new(),
             },
             json!({
                 "id": ID, "space": "sales-dashboard", "bundle_id": BUNDLE,
@@ -355,6 +369,7 @@ mod tests {
                 user: "alice".into(),
                 created_at: ts("2026-11-29T12:00:00Z"),
                 finished_at: Some(ts("2026-11-29T12:03:00Z")),
+                warnings: Vec::new(),
             },
             json!({
                 "id": ID, "space": "sales-dashboard", "bundle_id": BUNDLE,
@@ -369,6 +384,34 @@ mod tests {
                 "finished_at": "2026-11-29T12:03:00.000Z"
             }),
         );
+    }
+
+    #[test]
+    fn a_rebuild_carries_its_trigger_and_warnings() {
+        let mut deployment: Deployment = serde_json::from_value(json!({
+            "id": ID, "space": "sales-dashboard", "bundle_id": BUNDLE,
+            "state": "queued", "phase": null, "version": null, "error": null,
+            "user": "admin", "created_at": "2026-11-29T12:00:00.000Z", "finished_at": null
+        }))
+        .unwrap();
+        assert_eq!(deployment.trigger, DeploymentTrigger::Request);
+        assert!(deployment.warnings.is_empty());
+        deployment.trigger = DeploymentTrigger::Rebuild;
+        deployment.warnings = vec!["TESTING ONLY: content is not isolated".into()];
+        let value = serde_json::to_value(&deployment).unwrap();
+        assert_eq!(value["trigger"], "rebuild");
+        assert_eq!(
+            value["warnings"][0],
+            "TESTING ONLY: content is not isolated"
+        );
+        assert_eq!(
+            serde_json::from_value::<Deployment>(value).unwrap(),
+            deployment
+        );
+        for trigger in DeploymentTrigger::ALL {
+            assert_eq!(DeploymentTrigger::parse(trigger.as_str()), Some(trigger));
+            assert_eq!(serde_json::to_value(trigger).unwrap(), trigger.as_str());
+        }
     }
 
     #[test]

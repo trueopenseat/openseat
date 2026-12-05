@@ -629,6 +629,20 @@ async fn unrouted() -> Response {
     response
 }
 
+/// The answer of a route of stage 4 whose handler is not built yet:
+/// `501`, to an administrator only.
+async fn not_built(caller: Caller) -> ApiResult<Response> {
+    caller.require_admin()?;
+    Ok(error_response(
+        Error::new(
+            ErrorCode::RequestNotFound,
+            "This route belongs to a later part of stage 4 and is not built in this release yet.",
+        )
+        .into(),
+        Some(StatusCode::NOT_IMPLEMENTED),
+    ))
+}
+
 /// The API and the pages of the Hub host.
 pub fn router(app: Arc<App>) -> Router {
     use types::{
@@ -742,6 +756,11 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_hub::MY_GRANTS, attachments::my_grants)
         .mount(&t_hub::WITHDRAW_GRANT, attachments::withdraw_grant)
         .mount(&t_admin::STATUS, admin::status)
+        .mount(&types::backends::LIST, not_built)
+        .mount(&types::backends::SET_STATE, not_built)
+        .mount(&types::rebuilds::CREATE, not_built)
+        .mount(&types::rebuilds::GET, not_built)
+        .mount(&types::rebuilds::CANCEL, not_built)
         .mount(&t_mail::GET, mail::get)
         .mount(&t_mail::PUT, mail::put)
         .mount(&t_mail::ME, mail::me)

@@ -107,6 +107,8 @@ pub async fn status_of(app: &App) -> AdminStatus {
         },
         content_mode: app.config.content.mode,
         warnings: app.warnings(),
+        // Filled from the configured backends in a later part of stage 4.
+        backends: Vec::new(),
     }
 }
 

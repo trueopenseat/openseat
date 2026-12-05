@@ -346,3 +346,19 @@ enabled = false
 [telemetry]
 # No export when unset.
 # otlp_endpoint = "http://localhost:4317"
+
+[safeguards]
+# A backend that runs content as the Hub's own user (kind "process", for
+# testing) makes the Hub withhold integrations, connections and external
+# tokens. This lifts that, for a test on this machine only: with it every
+# publisher gets every external token. Accepted only with server.hub_host
+# = "localhost" and a loopback address in server.listen.
+allow_unprotected = false
+
+# Where content runs. Without the table, one backend named "default" of
+# kind "systemd", which requires isolation.require. See
+# docs/configuration.md.
+#   [[backends]]
+#   name = "default"
+#   kind = "systemd"
+#   default = true

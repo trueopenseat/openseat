@@ -194,6 +194,18 @@ codes! {
     StorageDatabaseInUse => "storage.database_in_use", None, Operator;
     StorageDatabaseMoved => "storage.database_moved", None, Operator;
     StorageDatabaseUnsupported => "storage.database_unsupported", None, Operator;
+    // Stage 4, backends.
+    BackendUnknown => "backend.unknown", Some(400), Bundle;
+    BackendClosed => "backend.closed", Some(409), Caller;
+    BackendNotAllowed => "backend.not_allowed", Some(403), Caller;
+    BackendMismatch => "backend.mismatch", Some(409), Caller;
+    BackendStopped => "backend.stopped", Some(503), Operator;
+    BackendMissing => "backend.missing", Some(503), Operator;
+    BackendWeaker => "backend.weaker", Some(409), Caller;
+    BackendIsDefault => "backend.is_default", Some(409), Caller;
+    SafeguardsBackendUnprotected => "safeguards.backend_unprotected", Some(409), Operator;
+    // Stage 4, rebuilding.
+    RebuildInProgress => "rebuild.in_progress", Some(409), Caller;
 }
 
 /// A text that is not one of the known codes.
@@ -276,7 +288,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 120);
+        assert_eq!(seen.len(), 130);
     }
 
     #[test]
@@ -320,6 +332,25 @@ mod tests {
             assert_eq!(code.http_status(), None);
             assert_eq!(code.fault(), Fault::Operator);
         }
+        assert_eq!(BackendUnknown.http_status(), Some(400));
+        assert_eq!(BackendUnknown.fault(), Fault::Bundle);
+        assert_eq!(BackendNotAllowed.http_status(), Some(403));
+        for code in [BackendStopped, BackendMissing] {
+            assert_eq!(code.http_status(), Some(503));
+            assert_eq!(code.fault(), Fault::Operator);
+        }
+        for code in [
+            BackendClosed,
+            BackendMismatch,
+            BackendWeaker,
+            BackendIsDefault,
+            RebuildInProgress,
+        ] {
+            assert_eq!(code.http_status(), Some(409));
+            assert_eq!(code.fault(), Fault::Caller);
+        }
+        assert_eq!(SafeguardsBackendUnprotected.http_status(), Some(409));
+        assert_eq!(SafeguardsBackendUnprotected.fault(), Fault::Operator);
     }
 
     #[test]

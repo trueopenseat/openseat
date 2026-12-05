@@ -148,6 +148,19 @@ for name in openseat-hub openseat-helper openseat openseat-pam; do
     fi
 done
 
+# The `test` backend kind exists only in test builds (the feature
+# `test-kind` of openseat-types). The released Hub refuses it as an unknown
+# kind.
+probe=$(mktemp)
+printf '[server]\nhub_host = "hub.example.com"\n[content]\nmode = "same-origin"\n[[backends]]\nname = "t"\nkind = "test"\ndefault = true\n' >"$probe"
+if answer=$("$bin/openseat-hub" check --config "$probe" 2>&1); then
+    rm -f "$probe"
+    die "$bin/openseat-hub accepts a backend of kind \"test\"; it was built with the feature test-kind"
+fi
+rm -f "$probe"
+grep -q 'unknown variant `test`' <<<"$answer" ||
+    die "$bin/openseat-hub check did not refuse kind \"test\" as an unknown kind: $answer"
+
 # --- 2. the pinned uv ------------------------------------------------------
 uv_archive="$downloads/uv-${UV_VERSION}-${UV_ARCHIVE}"
 check_uv() {

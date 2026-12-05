@@ -4,13 +4,14 @@ use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::deployments::DeploymentTrigger;
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::api::integrations::{ConnectionState, Endpoints, IntegrationKind, Template};
+use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::sources::FollowStop;
 use openseat_types::api::tokens::TokenForm;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, EnvironmentId, ForeignBundleId,
-    GrantId, GroupId, InstanceId, IntegrationId, InvalidId, MailId, OutputId, RunId, SessionId,
-    SpaceId, SpaceName, TokenId, UserId, VersionId,
+    GrantId, GroupId, InstanceId, IntegrationId, InvalidId, MailId, OutputId, RebuildId, RunId,
+    SessionId, SpaceId, SpaceName, TokenId, UserId, VersionId,
 };
 use openseat_types::params::ParamDecls;
 use openseat_types::plan::VersionPlan;
@@ -106,6 +107,10 @@ pub struct Space {
     pub secrets_revision: i64,
     /// The node the space's instances run on.
     pub node_id: String,
+    /// The backend the space runs on (stage 4). `None` until something is
+    /// prepared for it. Not covered by `revision`: only
+    /// [`crate::repo::BackendRepo`] writes it; `update_space` leaves it alone.
+    pub backend: Option<String>,
 }
 
 impl Space {
@@ -767,6 +772,9 @@ pub struct Version {
     /// The parameters the version declares (stage 3d). Empty without
     /// `[params]`.
     pub params: ParamDecls,
+    /// The backend it was made on (stage 4). `None` for a version from
+    /// before migration 17 until the Hub assigns it.
+    pub backend: Option<String>,
 }
 
 /// A restored environment.
@@ -784,6 +792,8 @@ pub struct Environment {
     /// Bytes on disk, once known.
     pub size: Option<i64>,
     pub last_used_at: Millis,
+    /// The backend it was built on (stage 4).
+    pub backend: Option<String>,
 }
 
 /// One run of a job-kind space.
@@ -1157,6 +1167,8 @@ pub struct Approved {
     pub version_at: Option<Millis>,
     pub settings_at: Option<Millis>,
     pub secrets_at: Option<Millis>,
+    /// The backend the owner approved (stage 4): `space_hub.approved_backend`.
+    pub backend: Option<String>,
 }
 
 /// What a space's own row does not hold about its Hub socket.
@@ -1219,3 +1231,72 @@ pub const VARIANT_KEPT_MS: Millis = 7 * 24 * 60 * 60 * 1000;
 /// they left its settings; beyond it, those that left longest ago are
 /// deleted first, at the activation that removes one more.
 pub const VARIANTS_GONE_KEPT: u32 = 32;
+
+/// A backend the Hub has known (stage 4), with its state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendRow {
+    pub name: String,
+    /// The kind it was first recorded with.
+    pub kind: String,
+    /// `open`, `closed` or `stopped`.
+    pub state: String,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    /// Who changed the state last; not a reference, so that the account
+    /// can be deleted.
+    pub changed_by: Option<UserId>,
+}
+
+/// A name a backend is configured with that the store records with
+/// another kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KindClash {
+    pub name: String,
+    /// The kind the store records.
+    pub recorded: String,
+    /// The kind the configuration names.
+    pub configured: String,
+}
+
+/// What a backend established of its protections, the last time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtectionCheck {
+    pub backend: String,
+    pub kind: String,
+    pub checked_at: Millis,
+    pub hub_version: String,
+    /// The version of what the kind drives, such as the helper's protocol.
+    pub kind_version: String,
+    /// The declarations, as JSON.
+    pub result: String,
+}
+
+/// A rebuild of spaces (stage 4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RebuildRow {
+    pub id: RebuildId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    /// Not a reference, so that the account can be deleted.
+    pub requested_by: Option<UserId>,
+    pub state: RebuildState,
+    pub to_backend: Option<String>,
+    pub allow_weaker: bool,
+    pub include_owner_integrations: bool,
+}
+
+/// One space of a rebuild.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RebuildSpaceRow {
+    pub rebuild_id: RebuildId,
+    pub space_id: SpaceId,
+    /// The order in which the spaces are rebuilt, from 0.
+    pub position: i64,
+    pub state: RebuildSpaceState,
+    /// A move's phase; checked by the caller, not by the store.
+    pub phase: Option<String>,
+    pub deployment_id: Option<DeploymentId>,
+    pub reason: Option<String>,
+}
