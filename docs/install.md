@@ -375,9 +375,12 @@ Without any second name, a development machine can use
     message names the cause. Start the Hub as your own user, or try it on
     a machine without those services. On a machine where the package was
     installed and removed, its removal deleted `/run/openseat-helper` and
-    `/run/openseat-pam`; a removal by an older package left them until the
-    next reboot (remove them with `sudo rm -r /run/openseat-helper
-    /run/openseat-pam` once no `openseat-helper` or `openseat-pam` runs).
+    `/run/openseat-pam`; a removal by a package from before stage 4 (also
+    one installed on the way back from an upgrade) leaves
+    `/run/openseat-helper` until the next reboot (`/run/openseat-pam` goes
+    on the way back to a package without `openseat-pam`). Remove what is
+    left with `sudo rm -r /run/openseat-helper /run/openseat-pam` once no
+    `openseat-helper` or `openseat-pam` runs.
 
 ## Trying the Hub in a container
 
@@ -763,7 +766,11 @@ build and network unit: nothing is left to supervise them. It clears their
 runtime directories in `/run/openseat/i`, `b`, `p`, `r` and `h`, and
 removes the directories of the two sockets, `/run/openseat-helper` and
 `/run/openseat-pam` (a directory that holds something the package did not
-make is left, and the removal names it). Until they are gone a Hub on the
+make is left, and the removal names it). A package from before stage 4
+removes neither, and one from before stage 3c does not know
+`/run/openseat-pam`: going back to such a package removes
+`/run/openseat-pam`, and its own removal leaves `/run/openseat-helper`
+until the next reboot. Until they are gone a Hub on the
 testing backend refuses to start on this machine; they would go at the
 next reboot in any case. It keeps `/var/lib/openseat`, `/etc/openseat`
 with the keys and the configuration, and the user `openseat`, because they

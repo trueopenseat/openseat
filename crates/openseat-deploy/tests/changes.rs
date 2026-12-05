@@ -628,6 +628,51 @@ async fn a_rollback_restores_the_versions_settings_unless_they_are_kept() {
     assert_eq!(error.code, ErrorCode::RequestNotFound);
 }
 
+/// A rollback whose version is deleted after it was asked for, as the
+/// retention of versions may delete it meanwhile: the change fails as a
+/// request for a version the space does not keep, and the active version
+/// stays and serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_to_a_version_deleted_meanwhile_answers_not_found() {
+    let hub = Hub::new().await;
+    let (space, v1) = deployed(&hub, "").await;
+    let project = project("sales", "");
+    hub.deploy(space.id, &fastapi_files(&project, "# two\n"))
+        .await;
+    let v2 = hub.active_version(space.id).await;
+    // Version 1 goes as soon as the change starts to apply.
+    hub.on_the_database(&format!(
+        "CREATE TRIGGER gone_meanwhile AFTER UPDATE ON changes WHEN NEW.state = 'applying'
+         BEGIN
+            UPDATE deployments SET version_id = NULL WHERE version_id = '{v1}';
+            DELETE FROM versions WHERE id = '{v1}';
+         END",
+        v1 = v1.id
+    ))
+    .await;
+    let change = hub
+        .deployer
+        .activate_version(space.id, hub.user, 1, false)
+        .await
+        .unwrap();
+    let ended = hub.finish_change(&change).await;
+    assert_eq!(ended.state, ChangeState::Failed);
+    assert_eq!(ended.error_code, Some(ErrorCode::RequestNotFound));
+    let error = hub.deployer.change_error(&ended).unwrap();
+    assert_eq!(error.code, ErrorCode::RequestNotFound);
+    assert!(
+        error
+            .message
+            .contains("space `sales` has no version 1 any more"),
+        "{}",
+        error.message
+    );
+    assert_eq!(hub.store.version(v1.id).await.unwrap(), None);
+    let stored = hub.reload(space.id).await;
+    assert_eq!(stored.active_version_id, Some(v2.id));
+    hub.assert_serving(space.id, &v2).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_replaces_the_instances_with_fresh_ones_of_the_same_spec() {
     let hub = Hub::new().await;

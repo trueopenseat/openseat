@@ -29,6 +29,8 @@ toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# For a trigger that stands for another writer of the database.
+sqlx.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }
 
