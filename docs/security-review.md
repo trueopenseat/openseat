@@ -59,7 +59,26 @@ redirect the last component only, but that was enough: the Hub followed
 the link and carried users' requests and its readiness checks to any
 socket its user may connect to (another space's instance, the Hub's own
 sockets, a socket of the host that trusts the Hub's user). On `process`
-content is the Hub's user and isolated from nothing anyway. Now
+content is the Hub's user and isolated from nothing anyway.
+An independent review confirmed the fix and established the reach of
+the old hole. It affected every build with the `systemd` backend since
+stage 1. No version was released with it: there is no tag and no
+release. Any publisher who could deploy to a space could make the Hub
+send requests meant for their own application, with the signed-in
+visitor's identity headers, to another space's application, and get the
+answers. So they could read and act there as themselves, and, by
+switching the link per request from their own pages, as each user who
+visits their application. They could also drive any HTTP service on a
+Unix socket the Hub's user can reach. The helper, `openseat-pam` and the
+units' Hub sockets refuse such requests. Nothing of the Hub's own could
+be read. An operator should upgrade. If untrusted publishers deployed
+before the change, they should treat what other spaces' applications
+show or allow their users as possibly read or done by those publishers,
+and replace any secret such an application shows its users. After the
+review: the space's user (the data directory's owner) is refused when it
+is root, the Hub's user, or has a group other than its own. A link at
+`s` is no longer reported running. A missing `/proc` gives its own
+error. Now
 (`openseat-exec`, `connect.rs`): the runtime directory is opened with
 `O_PATH | O_DIRECTORY | O_NOFOLLOW`, `s` relative to it with
 `O_PATH | O_NOFOLLOW`; the descriptor must be a socket owned by the uid
