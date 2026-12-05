@@ -838,8 +838,11 @@ Someone cancelled the run, or the deployment it belonged to.
 HTTP none. Fault: hub.
 
 The Hub found neither a result nor a unit for the run. This happens when the
-host restarts while a run is going. A run with `retries` set is tried again;
-otherwise start it again with `openseat run <space>`.
+host restarts while a run is going. It also happens when the Hub stops just
+after it recorded a run as `running` and before it started the run's unit:
+the next Hub finds nothing of the run, and its message says so. A run with
+`retries` set is tried again; otherwise start it again with
+`openseat run <space>`.
 
 The same code ends a run that the Hub gave up: the helper answered 30 times
 in a row that it knows no run under the run's ids, or still could not say

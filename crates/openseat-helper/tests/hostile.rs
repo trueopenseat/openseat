@@ -3136,6 +3136,22 @@ fn the_status_of_a_run_has_four_answers() {
         .systemd
         .set_state(&run.unit(), UnitState::Failed, None);
     assert!(matches!(run.status(&world), RunStatus::SetupFailed { .. }));
+    // Both answers without a result are logged with what systemd said of
+    // the unit, so that a run lost on a host can be explained.
+    let noted: Vec<String> = world
+        .records
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|record| record.subject.as_deref() == Some(run.unit().as_str()))
+        .map(|record| record.message.clone())
+        .filter(|message| message.contains("left no result"))
+        .collect();
+    assert_eq!(noted.len(), 2, "{noted:?}");
+    assert!(noted[0].contains("answered lost"), "{noted:?}");
+    assert!(noted[0].contains("systemd knows no such unit"), "{noted:?}");
+    assert!(noted[1].contains("not set up"), "{noted:?}");
+    assert!(noted[1].contains("state Failed"), "{noted:?}");
     // Killed for its memory before the result was written: systemd's own
     // record says so.
     world.systemd.set_oom_killed(&run.unit());

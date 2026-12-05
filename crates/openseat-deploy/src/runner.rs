@@ -1644,6 +1644,26 @@ impl<S: Store + 'static> Deployer<S> {
                     ),
                     None,
                 ),
+                // A run this Hub took up is recorded `running` before its
+                // backend is asked to start it: the Hub that stopped may
+                // never have asked. Nothing tells the two apart afterwards.
+                (RunStatus::Lost, _) if !fresh => {
+                    tracing::warn!(
+                        run = %run.id,
+                        instance = %target.instance_id,
+                        started_at = ?run.started_at,
+                        time_limit = ?run.time_limit,
+                        "a run this Hub took up at its start is gone and left no result"
+                    );
+                    (
+                        Ending::failed(
+                            ErrorCode::RunLost,
+                            "the run's unit is gone and left no result: the Hub stopped before \
+                             the run's unit was started, or the host restarted. Run it again",
+                        ),
+                        None,
+                    )
+                }
                 (_, finished) => {
                     let tree = finished.map(|f| f.output).unwrap_or(OutputTree::None);
                     self.ending_of(&run, &context, &status, keep, tree).await
@@ -2138,6 +2158,15 @@ impl<S: Store + 'static> Deployer<S> {
             match inner.store.end_run(&last, row.state, &writes).await {
                 Ok(ended) => {
                     let stored = &ended.run;
+                    // A lost run has several causes; its message says which.
+                    if stored.state == RunState::Lost {
+                        tracing::warn!(
+                            run = %stored.id,
+                            instance = ?stored.instance_id,
+                            "a run was recorded lost: {}",
+                            stored.message.as_deref().unwrap_or_default()
+                        );
+                    }
                     self.event(
                         &format!("run.{}", stored.state.as_str()),
                         stored.space_id,
