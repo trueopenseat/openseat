@@ -286,6 +286,18 @@ impl<S: Store + 'static> Deployer<S> {
         let cutoff = now.saturating_sub(millis(inner.config.retention.env_unused));
         let mut removed = 0;
         for environment in inner.store.list_environments_unused_since(cutoff).await? {
+            // An environment recorded on no backend (a row of an upgraded
+            // installation) has a directory that nothing names: removing
+            // nothing and deleting the row would leave it on disk for good.
+            // The row is kept until a backend is recorded for it.
+            if environment.backend.is_none() {
+                tracing::warn!(
+                    environment = %environment.key,
+                    "not removed: no backend is recorded for it, so its directory cannot be \
+                     removed; it is kept until one is"
+                );
+                continue;
+            }
             let marked = match inner
                 .store
                 .set_environment_state(
@@ -511,6 +523,28 @@ impl<S: Store + 'static> Deployer<S> {
         // deletion before anything is deleted (C53): its directories could
         // not be removed.
         let backend = inner.backends.recorded_space(space_id).await?;
+        // A space recorded on no backend has no data directory anywhere
+        // (C53): a first deployment records the backend before it prepares
+        // anything (C54). A space that has versions recorded on no backend
+        // was deployed before backends were recorded: a row of an upgraded
+        // installation that is not assigned yet (C60). Its directory is on
+        // a backend nothing names, so the deletion is refused until the
+        // space is assigned: the data is neither left behind with no record
+        // nor removed on a guessed backend.
+        if backend.is_none()
+            && inner
+                .store
+                .list_versions(space_id)
+                .await?
+                .iter()
+                .any(|v| v.backend.is_none())
+        {
+            return Err(openseat_exec::error::Error::Unassigned(format!(
+                "the space `{}`, deployed before backends were recorded,",
+                space.name
+            ))
+            .into());
+        }
         let mut private_keys = Vec::new();
         for state in [
             EnvironmentState::Building,
@@ -521,6 +555,13 @@ impl<S: Store + 'static> Deployer<S> {
             for environment in inner.store.list_environments_in_state(state).await? {
                 if environment.private_space_id == Some(space_id) {
                     inner.backends.configured(environment.backend.as_deref())?;
+                    if environment.backend.is_none() {
+                        return Err(openseat_exec::error::Error::Unassigned(format!(
+                            "the private environment `{}` of the space `{}`",
+                            environment.key, space.name
+                        ))
+                        .into());
+                    }
                     private_keys.push((environment.key, environment.backend));
                 }
             }

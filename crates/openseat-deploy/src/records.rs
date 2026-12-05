@@ -1,12 +1,12 @@
 //! What the store records about backends, as the set of backends reads it
 //! (stage 4): a space's backend, a version's, a run's (its version's, or,
-//! for the render of a deployment whose version was never stored, its
+//! for the render of a deployment whose version row was never stored, its
 //! space's), an environment's, and each backend's state. Read at every
 //! call; nothing is kept here.
 
 use openseat_exec::BoxFuture;
 use openseat_exec::set::{BackendState, Records};
-use openseat_store::repo::{BackendRepo, RunRepo};
+use openseat_store::repo::{BackendRepo, DeploymentRepo, RunRepo};
 use openseat_types::error::Result;
 use openseat_types::id::{RunId, SpaceId, VersionId};
 use std::sync::Arc;
@@ -22,7 +22,7 @@ impl<S> StoreRecords<S> {
     }
 }
 
-impl<S: BackendRepo + RunRepo + 'static> Records for StoreRecords<S> {
+impl<S: BackendRepo + DeploymentRepo + RunRepo + 'static> Records for StoreRecords<S> {
     fn space(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async move { Ok(self.store.space_backend(space).await?) })
     }
@@ -37,19 +37,26 @@ impl<S: BackendRepo + RunRepo + 'static> Records for StoreRecords<S> {
         Box::pin(async move { Ok(self.store.version_backend(version).await?) })
     }
 
-    /// A run's version is stored when its deployment activates it. The
-    /// render of a deployment that never got there has a version that was
-    /// never stored: it ran on its space's backend, which the deployment
-    /// recorded before it prepared anything (C54).
+    /// A run's backend is its version's (C53). A run's version is stored
+    /// when its deployment activates it. The render of a deployment that
+    /// never got there has a version row that was never stored: it ran on
+    /// its space's backend, which the deployment recorded before it
+    /// prepared anything (C54). Only then is the space's backend read. A
+    /// version row that is stored with no backend (a row of an upgraded
+    /// installation that is not assigned yet) is on none: its space may
+    /// have been moved since, and its run is not sent there.
     fn run(&self, run: RunId) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async move {
             if let Some(name) = self.store.run_backend(run).await? {
                 return Ok(Some(name));
             }
-            match self.store.run(run).await? {
-                Some(row) => Ok(self.store.space_backend(row.space_id).await?),
-                None => Ok(None),
+            let Some(row) = self.store.run(run).await? else {
+                return Ok(None);
+            };
+            if self.store.version(row.version_id).await?.is_some() {
+                return Ok(None);
             }
+            Ok(self.store.space_backend(row.space_id).await?)
         })
     }
 
