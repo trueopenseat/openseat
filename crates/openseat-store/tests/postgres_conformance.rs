@@ -391,6 +391,8 @@ cases! {
     backends_deleting_what_a_rebuild_names => conformance::backends::deleting_what_a_rebuild_names,
     backends_a_move_activates_and_changes_the_backend_at_once =>
         conformance::backends::a_move_activates_and_changes_the_backend_at_once,
+    backends_queued_runs_follow_a_move =>
+        conformance::backends::queued_runs_follow_a_move,
     backends_a_rebuild_locks_a_space_as_a_request_does =>
         conformance::backends::a_rebuild_locks_a_space_as_a_request_does,
     backends_ending_a_rebuild_with_its_waiting_spaces =>
@@ -1144,6 +1146,7 @@ const WRITE_METHODS: &[&str] = &[
     "record_space_backend",
     "set_space_backend",
     "update_space_moved",
+    "move_queued_runs",
     "record_protections",
     "insert_rebuild",
     "update_rebuild_space",

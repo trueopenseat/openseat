@@ -1712,14 +1712,34 @@ pub trait BackendRepo: Send + Sync {
     /// Stores `space` as [`SpaceRepo::update_space`] does and, in the same
     /// step, moves its backend from `from` to `to`: the activation of a
     /// move (C57). Nothing is stored when either part is refused:
-    /// [`StoreError::Conflict`] when the space's revision or its backend
-    /// is not the one given, [`StoreError::NotFound`] as `update_space`.
+    /// [`StoreError::Conflict`] when the space's backend is not `from`, or
+    /// when its revision is not the one given; [`StoreError::NotFound`]
+    /// when the space does not exist. The backend is checked first: a
+    /// space on another backend is `Conflict` whatever its revision.
+    ///
+    /// It never runs beside a deployment's activation of the same space,
+    /// another move's, or a delete of the space: each waits for the other
+    /// (SQLite has one writer; Postgres takes the space's row lock first).
     fn update_space_moved(
         &self,
         space: &Space,
         from: &str,
         to: &str,
     ) -> impl Future<Output = StoreResult<Space>> + Send;
+    /// Gives the queued runs of a space that wait for a version not on
+    /// `to` the version `version`, numbered `number`, at `now`: the runs
+    /// queued before or during a move start after it, on its target, with
+    /// the version active there (C114). A run of a deployment's render
+    /// keeps its own. Answers how many runs were changed; a space with
+    /// none changes nothing. Repeating it changes nothing more.
+    fn move_queued_runs(
+        &self,
+        space: SpaceId,
+        to: &str,
+        version: VersionId,
+        number: i64,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
     /// The spaces on a backend, by id.
     fn spaces_on(&self, name: &str) -> impl Future<Output = StoreResult<Vec<SpaceId>>> + Send;
     /// How many spaces each backend has; a backend with none is left out.

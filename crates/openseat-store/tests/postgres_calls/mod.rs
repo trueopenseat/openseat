@@ -22,7 +22,7 @@ use openseat_types::api::runs::RunState;
 use openseat_types::api::sources::FollowStop;
 use openseat_types::id::{
     BundleId, ConnectionId, ForeignBundleId, GrantId, InstanceId, IntegrationId, MailId, RebuildId,
-    RunId,
+    RunId, VersionId,
 };
 
 /// Drops an answer the test does not look at.
@@ -513,6 +513,12 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
             // The space has no backend: a conflict, after the guard.
             let _ = store.update_space_moved(&sp, "a", "b").await;
         }
+        "move_queued_runs" => ignore(
+            store
+                .move_queued_runs(sp.id, "b", VersionId::new(), 2, NOW)
+                .await
+                .unwrap(),
+        ),
         "record_protections" => store
             .record_protections(&ProtectionCheck {
                 backend: "local".to_owned(),

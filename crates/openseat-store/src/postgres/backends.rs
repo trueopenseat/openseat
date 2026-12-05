@@ -13,6 +13,14 @@ use openseat_types::id::{RunId, SpaceId, UserId, VersionId};
 use sqlx::postgres::PgRow;
 use std::collections::BTreeMap;
 
+/// The queued runs of a space that wait for a version not on the move's
+/// target take the version active there (C114).
+pub const MOVE_QUEUED_RUNS: &str = "UPDATE runs SET version_id = $1, version_number = $2, \
+     updated_at = $3, revision = revision + 1 \
+     WHERE space_id = $4 AND state = 'queued' AND trigger <> 'deploy' \
+       AND version_id IN (SELECT id FROM versions \
+           WHERE space_id = $4 AND (backend IS NULL OR backend <> $5))";
+
 /// The first statement of `sync_backends` for each backend: the key
 /// decides (kind R); a backend recorded already is left as it is.
 pub(crate) const ADD_BACKEND: &str = "INSERT INTO backends (name, kind, state, created_at,
@@ -479,6 +487,33 @@ impl BackendRepo for PgStore {
             // A refusal of the update rolls back the backend's change too.
             let stored = super::spaces::update_space_in(tx, space).await?;
             Ok(End::Commit(stored))
+        })
+    }
+
+    async fn move_queued_runs(
+        &self,
+        space: SpaceId,
+        to: &str,
+        version: VersionId,
+        number: i64,
+        now: Millis,
+    ) -> StoreResult<u64> {
+        let (space, version) = (space.to_string(), version.to_string());
+        with_retry!(self, "move_queued_runs", |tx| {
+            // One statement whose condition is on the rows it changes: a
+            // run that left `queued` meanwhile is not changed. A version's
+            // backend is written once, with the version.
+            let changed = tx
+                .execute(
+                    sql(MOVE_QUEUED_RUNS)
+                        .bind(&version)
+                        .bind(number)
+                        .bind(now)
+                        .bind(&space)
+                        .bind(to),
+                )
+                .await?;
+            Ok(End::Commit(changed))
         })
     }
 

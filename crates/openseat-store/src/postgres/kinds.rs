@@ -368,6 +368,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("assign_unassigned", Kind::N, Guard::None),
     ("record_space_backend", Kind::R, Guard::None),
     ("set_space_backend", Kind::R, Guard::None),
+    ("move_queued_runs", Kind::R, Guard::None),
     ("record_protections", Kind::R, Guard::None),
     // rebuilds.rs
     (
