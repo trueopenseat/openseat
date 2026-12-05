@@ -80,6 +80,7 @@ fn space(revision: i64, active_version: Option<u32>) -> Space {
         backend: None,
         unprotected: Vec::new(),
         state_detail: None,
+        container_uid: None,
     }
 }
 
@@ -967,6 +968,7 @@ fn deploy_mock(
         created_at: ts(),
         finished_at: None,
         warnings: Vec::new(),
+        image: None,
     };
     Mock::start(move |r| {
         let log_path = format!("/api/v1/deployments/{id}/log");
@@ -1554,6 +1556,7 @@ fn lists_follow_every_page_and_print_the_api_types() {
             trigger: Default::default(),
             created_at: ts(),
             backend: None,
+            image: None,
         })
         .collect();
     let expected = versions.clone();
@@ -3716,6 +3719,7 @@ fn status_and_versions_show_the_backend() {
             trigger: Default::default(),
             created_at: ts(),
             backend: Some(backend.into()),
+            image: None,
         })
         .collect();
     let mock = Mock::start(move |r| {

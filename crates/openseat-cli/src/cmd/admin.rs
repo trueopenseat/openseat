@@ -1151,6 +1151,7 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
                 include_owner_integrations,
                 to_backend,
                 allow_weaker,
+                image: None,
             },
             no_wait,
         ),

@@ -19,6 +19,7 @@ pub mod foreign_bundles;
 pub mod groups;
 pub mod hub_socket;
 pub mod identities;
+pub mod images;
 pub mod instances;
 pub mod integrations;
 pub mod interpreters;
@@ -844,6 +845,8 @@ pub const ROUTES: &[Route] = &[
     rebuilds::CREATE,
     rebuilds::GET,
     rebuilds::CANCEL,
+    // Stage 4.3.
+    images::LIST,
 ];
 
 #[cfg(test)]
@@ -889,7 +892,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 90);
+        assert_eq!(ROUTES.len(), 91);
     }
 
     #[test]

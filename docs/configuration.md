@@ -677,11 +677,12 @@ of kind `systemd`.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `name` | text | none, required | Lower-case letters, digits and single `-`, starting with a letter and ending with a letter or a digit, at most 63 characters, unique. |
-| `kind` | `"systemd"` or `"process"` | none, required | See below. At most one entry may be of kind `systemd`. |
+| `kind` | `"systemd"`, `"podman"` or `"process"` | none, required | See below. At most one entry may be of kind `systemd`, and at most one of kind `podman`. |
 | `default` | true or false | `false` | The backend of a space that names none. Exactly one entry must have `default = true`, also when there is only one entry. |
 | `require` | list of protections | `[isolation] require` for `systemd`, none otherwise | The protections this backend must report, in place of `[isolation] require`. A `systemd` entry may not have it when `[isolation] require` is written too: keep one of the two. In effect from this release. |
 | `publishers` | list of group names | empty: everyone who may deploy | The Hub groups whose members may deploy to it. The default backend takes none. A deployment by anyone else, also a later deployment, a rollback or a followed deployment, fails with `403` `backend.not_allowed`. For a deployment by a rebuild, the space's owner is checked. |
-| `max_instances`, `max_memory` | integer, size | unset | The capacity of a kind that counts its own. Refused for `systemd` and `process`, which count in `[limits]`; `max_instances` is at least 1 and `max_memory` more than 0. |
+| `max_instances`, `max_memory` | integer, size | unset | The capacity of a kind that counts its own. Refused for `systemd`, `podman` and `process`, which count in `[limits]`; `max_instances` is at least 1 and `max_memory` more than 0. |
+| `podman` | table | the defaults below | Only on an entry of kind `podman`. See [`[backends.podman]`](#backendspodman). |
 
 ```toml
 [[backends]]
@@ -702,6 +703,74 @@ Kinds:
     runtime directory is `<data_dir>/run`, not `/run/openseat`. A space on
     it cannot be made `public`. The Hub warns at every start, in
     `openseat-hub check`, and in every deployment log.
+*   `podman`: each instance runs in a rootless Podman container, in an
+    image the operator configures in `[[images]]`. This release reads and
+    checks the configuration of the kind, and `openseat-hub containers
+    setup --print` takes its socket and runtime user from it; a Hub with a
+    `podman` entry does not start yet, as the kind itself comes in a later
+    release of stage 4.3.
+
+### `[backends.podman]`
+
+How the Hub reaches the runtime of the `podman` backend, and the
+container-side ids its containers run under. Every key is optional.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `socket` | absolute path | `"/run/openseat-podman/podman.sock"` | The socket of Podman's API. The set-up gives its directory, directly under `/run` and named `openseat-…`, to the runtime user. |
+| `runtime_user` | user name | `"openseat-runtime"` | The user that runs Podman and serves the socket: lower-case letters, digits, `-` and `_`, starting with a letter, at most 32 characters. |
+| `space_uids` | two integers | `[10000, 60000]` | The container-side ids of spaces, first and last, both included. Each space gets the lowest free one the first time anything is prepared for it, keeps it, and frees it when it is deleted. |
+| `build_uids` | two integers | `[9000, 9999]` | The container-side ids of running builds, first and last. |
+| `api_timeout` | duration | `"10s"` | The time limit of one call of Podman's API: from 1 second to 10 minutes. |
+| `accept_version` | text | unset | A Podman version outside 4.9.x to run on anyway, exactly as `podman version` writes it. |
+
+Both ranges must lie within 1 to 65,535 and must not overlap. The set-up
+sizes the kind's runtime directories for at most 50,001 space ids and
+1,000 build ids, so a larger range is refused. The build range must hold
+at least `[builds] concurrent` ids.
+
+The containers of the entry must fit in one list of Podman's answer, which
+the Hub reads whole: at most 936 containers. The Hub counts
+
+    2 × (limits.host_instances + limits.concurrent_runs + builds.concurrent) + 32
+
+each instance, run and build once, as many again for what a failed
+clean-up may leave until housekeeping removes it, and 32 for the kind's
+maintenance, probe and self-test containers. Of those 32, at most 8 are
+maintenance containers that could not be removed: while 8 are left, no
+new maintenance starts until housekeeping removes them. The other 24 are
+for maintenance under way, probes and self-tests at once. With the defaults that is
+2 × (200 + 4 + 2) + 32 = 444. A configuration whose count is above 936 is
+refused at start, with each term in the message; lower
+`limits.host_instances` first.
+
+## `[[images]]`
+
+The images that content of the `podman` backend runs in. A Hub with a
+`podman` entry needs at least one. The Hub never pulls or removes an
+image: load or pull it yourself, as the runtime user.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `name` | text | none, required | How a project file names it: lower-case letters, digits and single `-`, at most 63 characters, unique. |
+| `reference` | text | none, required | How Podman finds it: a name with a tag, a name with a digest, or an image id. |
+| `python`, `r` | lists of `{ version, path }` | empty | The interpreters inside the image, as in `[[interpreters.python]]`. A path is absolute. |
+| `tools` | table of paths | empty | The tools inside the image, by name: the directory that holds each tool's program, an absolute path. |
+| `r_platform` | text | unset | `repositories.r_platform` for this image. |
+
+```toml
+[[backends]]
+name = "containers"
+kind = "podman"
+
+[[images]]
+name = "default"
+reference = "localhost/openseat-base:1"
+python = [{ version = "3.12", path = "/usr/bin/python3.12" }]
+```
+
+A Hub whose only backend of a real kind is `podman` needs no
+`[[interpreters.python]]` or `[[interpreters.r]]` of its own host.
 
 ### Which backend a space is on
 

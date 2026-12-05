@@ -48,6 +48,9 @@ pub struct Version {
     /// before the backend was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    /// The image it runs on, on a backend with images (stage 4.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<super::images::ImageRef>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +81,7 @@ mod tests {
                 trigger: super::super::deployments::DeploymentTrigger::Follow,
                 created_at: ts("2026-11-29T12:00:00Z"),
                 backend: None,
+                image: None,
             },
             json!({
                 "id": "0193a5b0-0000-7000-8000-000000000060", "number": 4,
@@ -96,6 +100,7 @@ mod tests {
                 trigger: super::super::deployments::DeploymentTrigger::Rebuild,
                 created_at: ts("2026-11-29T12:00:00Z"),
                 backend: Some("default".into()),
+                image: None,
             },
             json!({
                 "id": "0193a5b0-0000-7000-8000-000000000060", "number": 5,

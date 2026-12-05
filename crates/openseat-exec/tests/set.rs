@@ -107,6 +107,7 @@ fn run_spec(space: SpaceId, version: VersionId) -> RunSpec {
         timeout: openseat_types::units::Duration::from_secs(60),
         state: None,
         params_file: None,
+        image: None,
     }
 }
 
@@ -124,6 +125,7 @@ fn env_spec(space: SpaceId) -> EnvironmentSpec {
         private_space_id: None,
         steps: Vec::new(),
         bundle: None,
+        image: None,
         before_replacing: None,
     }
 }
@@ -629,6 +631,20 @@ fn uv_plan() -> EnvironmentPlan {
     }
 }
 
+fn image_use() -> openseat_exec::ImageUse {
+    openseat_exec::ImageUse {
+        id: "ab".repeat(32),
+        platform: openseat_exec::env::Platform {
+            os: "ubuntu".into(),
+            os_version: "24.04".into(),
+            arch: "x86_64".into(),
+        },
+        interpreters: Default::default(),
+        tools: Default::default(),
+        r_platform: None,
+    }
+}
+
 /// What an operation of the interface answered through the set.
 #[derive(Debug, PartialEq)]
 enum Answer {
@@ -686,10 +702,13 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
                 .collect(),
         ),
         // Each entry comes with a configured backend's name.
-        "list" | "hub_socket_dirs" => {
+        "list" | "hub_socket_dirs" | "images" => {
             let found: Vec<String> = if op == "list" {
                 let listed = set.list().await;
                 listed.into_iter().map(|(n, _)| n).collect()
+            } else if op == "images" {
+                let found = set.images().await;
+                found.into_iter().map(|(n, _)| n).collect()
             } else {
                 let dirs = set.hub_socket_dirs().await;
                 dirs.into_iter().map(|(n, _)| n).collect()
@@ -761,6 +780,17 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
             set.plan_with_steps(route.space, &uv_plan(), Path::new("/b"), &[], "bundle")
                 .await,
         ),
+        "plan_on_image" => answer(
+            set.plan_on_image(
+                route.space,
+                &uv_plan(),
+                Path::new("/b"),
+                &[],
+                "bundle",
+                &image_use(),
+            )
+            .await,
+        ),
         "resolve" => answer(
             set.resolve(route.space, resolve_request(), LogSink::discard())
                 .await,
@@ -786,6 +816,7 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         "attempts",
         "list",
         "hub_socket_dirs",
+        "images",
         "establish",
         "housekeeping",
         "heal_all",

@@ -13,7 +13,7 @@ use openseat_dispatch::{Clock, DispatchOptions, Dispatcher, SystemClock, WantedS
 use openseat_exec::env::BuildSlots;
 use openseat_exec::kinds;
 use openseat_exec::logs::instance_log;
-use openseat_exec::set::{Backends, KindBackend, Named};
+use openseat_exec::set::{Backends, KindBackend, Named, Records};
 use openseat_exec::{Capabilities, Capacity};
 use openseat_proxy::{ProxyConfig, ProxyService};
 use openseat_secrets::Keys;
@@ -576,11 +576,14 @@ pub(crate) type Made = (BackendConfig, Arc<dyn KindBackend>);
 
 /// Every backend of the configuration, made by the kinds' factory, or
 /// given by a test for an entry of the `test` kind. The declarations of
-/// each are checked, a given one's too.
+/// each are checked, a given one's too. `records` are the records of
+/// backends the kinds keep what is theirs in (the `podman` kind's
+/// container-side ids).
 pub(crate) fn make_backends(
     config: &HubConfig,
     layout: &Layout,
     given: Vec<(String, Arc<dyn KindBackend>)>,
+    records: Arc<dyn Records>,
 ) -> Result<Vec<Made>, String> {
     let builds = config::build_settings(config);
     // One limit of concurrent builds for the whole Hub.
@@ -597,7 +600,14 @@ pub(crate) fn make_backends(
                     entry.name
                 ));
             }
-            None => kinds::make(config, entry, layout, builds.clone(), &slots)?,
+            None => kinds::make(
+                config,
+                entry,
+                layout,
+                builds.clone(),
+                &slots,
+                Arc::clone(&records),
+            )?,
         };
         kinds::check_declarations(&backend.capabilities())
             .map_err(|why| format!("the backend `{}`: {why}", entry.name))?;
@@ -736,7 +746,10 @@ async fn build_app(
         config::registry(&config)
             .map_err(|e| format!("the content types cannot be loaded: {}", e.message))?,
     );
-    let made = make_backends(&config, &layout, given)?;
+    // The records of backends, over the store: the set reads them, and
+    // the kinds keep what is theirs there.
+    let records: Arc<dyn Records> = Arc::new(StoreRecords::new(Arc::new(store.clone())));
+    let made = make_backends(&config, &layout, given, Arc::clone(&records))?;
     let budgets = own_budgets(&made)?;
     // C50: a backend unprotected by its declarations, before anything is
     // established, refuses a start over what it should not hold.
@@ -791,7 +804,7 @@ async fn build_app(
     let backends = Arc::new(Backends::new(
         named,
         &config.default_backend().name,
-        Arc::new(StoreRecords::new(Arc::new(store.clone()))),
+        records,
     )?);
     let events = EventWriter::start(store.clone());
     let sink: Arc<dyn EventSink> = Arc::new(events.clone());

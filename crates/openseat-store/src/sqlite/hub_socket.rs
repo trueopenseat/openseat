@@ -381,11 +381,12 @@ impl SqliteStore {
             )
             .await?;
         }
-        let backend = super::spaces::stored_backend(&mut tx, space.id).await?;
+        let kept = super::spaces::kept_columns(&mut tx, space.id).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(Space {
             revision: space.revision + 1,
-            backend,
+            backend: kept.backend,
+            container_uid: kept.container_uid,
             ..space.clone()
         })
     }

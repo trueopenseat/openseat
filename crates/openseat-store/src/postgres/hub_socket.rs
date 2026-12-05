@@ -381,10 +381,11 @@ impl PgStore {
                 )
                 .await?;
             }
-            let backend = super::spaces::stored_backend(tx, space.id).await?;
+            let kept = super::spaces::kept_columns(tx, space.id).await?;
             Ok(End::Commit(Space {
                 revision: space.revision + 1,
-                backend,
+                backend: kept.backend,
+                container_uid: kept.container_uid,
                 ..space.clone()
             }))
         })

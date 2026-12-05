@@ -5,10 +5,13 @@ runs as a user of its own, `openseat-runtime`, not as root and not as the
 Hub's user. This page says how to prepare a host for it, how to undo that,
 and what to do when something goes wrong.
 
-**Status.** The host set-up exists. The backend that uses it does not yet:
-a `[[backends]]` entry of kind `podman` is still refused, and the Hub
-starts no container. Until then the set-up uses the defaults below and
-nothing in `hub.toml` changes them.
+**Status.** The host set-up exists, and `hub.toml` can describe the
+backend: a `[[backends]]` entry of kind `podman` with its
+`[backends.podman]` table and `[[images]]` (see
+[configuration.md](./configuration.md#backendspodman)). The backend that
+uses them does not exist yet: a Hub with such an entry refuses to start,
+and starts no container. The set-up takes the socket, the runtime user
+and `accept_version` from the entry, and the defaults below without one.
 
 An installation without a `podman` backend does not need any of this.
 The package is the same with or without it: the set-up is a separate,
@@ -50,8 +53,8 @@ in the research runs, written down as a script.
     user's manager. The hosted runners had all of them (planned: the
     Hub's refusal of a warning is part of a later piece).
 *   Podman 4.9.x. Any other version is refused, unless the configuration
-    names that exact version with `accept_version`, which a later piece
-    adds. Debian 13 (Podman 5.4) is not supported yet: it could not be
+    names that exact version with `accept_version` in
+    `[backends.podman]`. Debian 13 (Podman 5.4) is not supported yet: it could not be
     tried. Hosts of the RHEL family are not promised.
 *   **SELinux enforcing is refused.** It was not tried. The bind mounts of
     the kind's directories would need SELinux labels, and the design does

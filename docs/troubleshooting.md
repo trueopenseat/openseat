@@ -1808,6 +1808,77 @@ running goes on when the Hub starts again. A rebuild that runs but does
 not move on is taken up again by this answer and by
 `openseat admin rebuilds <id>`.
 
+### `backend.image_unknown`
+
+HTTP 400. Fault: bundle.
+
+The project file names an image in `[backend] image = "<name>"` that the
+configuration of the space's backend has no `[[images]]` entry for. Use
+one of the names `openseat admin images` lists, or leave the key out and
+let the Hub choose the first usable image whose interpreters match the
+lockfile. Raised once the `podman` kind deploys (stage 4.3).
+
+### `backend.image_unusable`
+
+HTTP 409. Fault: operator.
+
+The image a deployment chose is recorded as unusable: the Hub's
+self-test container could not run in it, an interpreter the
+configuration names is missing or reports another version, its
+architecture is not the host's, or its configuration carries a label
+under the prefix `openseat.`. `openseat admin images` shows the reason.
+Fix the image or its `[[images]]` entry, then restart the Hub or run
+`openseat-hub check`: a new image id is examined again.
+
+### `backend.image_missing`
+
+HTTP 503. Fault: operator.
+
+The runtime no longer has an image id that a version needs: someone
+removed it (`podman rmi`, `podman image prune -a`). The Hub never pulls
+and never removes images. The space shows `platform_changed` with the
+detail `image_missing`. Load the image again with the same id
+(`podman load` keeps the id), or rebuild the spaces onto the current image
+with `openseat admin rebuild --image <name>`.
+
+### `backend.runtime_unavailable`
+
+HTTP 503. Fault: operator.
+
+The Podman socket of a `podman` backend does not answer. Running
+instances are not affected; new starts wait and are tried again.
+Check that the runtime user's `podman.socket` is active and that its
+socket is at the configured `socket` path. If the runtime user's manager
+restarted, Podman's state may need repair: run the commands that
+`openseat-hub containers recover --print` prints, as root.
+
+### `backend.runtime_refused`
+
+HTTP none. Fault: operator.
+
+The Hub checked the runtime of a `podman` backend at start or in
+`openseat-hub check` and refused it; the backend starts nothing. The
+message names the fact: the socket directory or socket has the wrong
+owner or mode, the socket is served by another uid, Podman is older than
+4.9.0 or not a tested version (set `accept_version` in
+`[backends.podman]` to accept exactly that version), the runtime is not
+rootless, the host is not on cgroup v2 with the systemd cgroup manager,
+a controller is missing, SELinux is enforcing, a tree of the set-up has
+the wrong owner or mode, or a host address is missing from the network
+rules. `openseat-hub containers setup --print` prints what the set-up
+should be.
+
+### `backend.uids_exhausted`
+
+HTTP 409. Fault: operator.
+
+Every container-side id of the `podman` backend's `space_uids` range is
+held by a space, or every id of `build_uids` by a running build. Delete
+spaces that are no longer needed, or widen the range in
+`[backends.podman]` (at most 50,001 space ids and 1,000 build ids, and
+the two ranges must not overlap), run the set-up again and restart the
+Hub.
+
 ## Problems without a code
 
 ### A space stays stopped after a move

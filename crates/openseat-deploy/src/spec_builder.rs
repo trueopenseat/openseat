@@ -255,6 +255,7 @@ impl SpecTemplate for Template {
                 started_at: 0,
                 user_id: None,
             },
+            image: None,
         })
     }
 }
@@ -522,6 +523,7 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         timeout: inputs.settings.run_timeout,
         state: None,
         params_file: params_file.map(|(_, json)| json),
+        image: None,
     })
 }
 

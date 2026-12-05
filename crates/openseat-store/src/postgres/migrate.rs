@@ -13,10 +13,16 @@ use sqlx::postgres::PgConnection;
 
 /// The migrations, in order: the baseline holds every SQLite migration up
 /// to its number.
-pub(crate) const MIGRATIONS: &[(i64, &str)] = &[(
-    17,
-    include_str!("../../migrations/postgres/0017_baseline.sql"),
-)];
+pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        17,
+        include_str!("../../migrations/postgres/0017_baseline.sql"),
+    ),
+    (
+        18,
+        include_str!("../../migrations/postgres/0018_podman.sql"),
+    ),
+];
 
 /// The number of the newest migration.
 pub(crate) const SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
@@ -148,7 +154,12 @@ mod tests {
     fn migrations_are_in_order_from_the_baseline() {
         assert!(MIGRATIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
         assert_eq!(next(&[]).unwrap().map(|(n, _)| n), Some(BASELINE));
-        assert_eq!(next(&[SCHEMA_VERSION]).unwrap().map(|(n, _)| n), None);
+        // A schema at the baseline takes each later migration, in order.
+        let all: Vec<i64> = MIGRATIONS.iter().map(|(n, _)| *n).collect();
+        for (at, n) in all.iter().enumerate().skip(1) {
+            assert_eq!(next(&all[..at]).unwrap().map(|(n, _)| n), Some(*n));
+        }
+        assert_eq!(next(&all).unwrap().map(|(n, _)| n), None);
     }
 
     #[test]

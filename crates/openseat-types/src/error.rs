@@ -206,6 +206,13 @@ codes! {
     SafeguardsBackendUnprotected => "safeguards.backend_unprotected", Some(409), Operator;
     // Stage 4, rebuilding.
     RebuildInProgress => "rebuild.in_progress", Some(409), Caller;
+    // Stage 4.3, the `podman` kind and its images.
+    BackendImageUnknown => "backend.image_unknown", Some(400), Bundle;
+    BackendImageUnusable => "backend.image_unusable", Some(409), Operator;
+    BackendImageMissing => "backend.image_missing", Some(503), Operator;
+    BackendRuntimeUnavailable => "backend.runtime_unavailable", Some(503), Operator;
+    BackendRuntimeRefused => "backend.runtime_refused", None, Operator;
+    BackendUidsExhausted => "backend.uids_exhausted", Some(409), Operator;
 }
 
 /// A text that is not one of the known codes.
@@ -294,7 +301,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 130);
+        assert_eq!(seen.len(), 136);
     }
 
     #[test]
@@ -357,6 +364,19 @@ mod tests {
         }
         assert_eq!(SafeguardsBackendUnprotected.http_status(), Some(409));
         assert_eq!(SafeguardsBackendUnprotected.fault(), Fault::Operator);
+        // Stage 4.3 (C85, C102).
+        assert_eq!(BackendImageUnknown.http_status(), Some(400));
+        assert_eq!(BackendImageUnknown.fault(), Fault::Bundle);
+        for (code, status) in [
+            (BackendImageUnusable, Some(409)),
+            (BackendImageMissing, Some(503)),
+            (BackendRuntimeUnavailable, Some(503)),
+            (BackendRuntimeRefused, None),
+            (BackendUidsExhausted, Some(409)),
+        ] {
+            assert_eq!(code.http_status(), status, "{code}");
+            assert_eq!(code.fault(), Fault::Operator, "{code}");
+        }
     }
 
     #[test]

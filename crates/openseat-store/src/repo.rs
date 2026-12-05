@@ -24,7 +24,8 @@ use crate::model::{
 };
 use crate::model::{Activated, GoneVariant, PurgedVariant};
 use crate::model::{
-    AtStart, BackendRow, BackendsAtStart, KindClash, ProtectionCheck, RebuildRow, RebuildSpaceRow,
+    AtStart, BackendRow, BackendsAtStart, ImageRow, KindClash, ProtectionCheck, RebuildRow,
+    RebuildSpaceRow,
 };
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
@@ -540,6 +541,27 @@ pub trait SpaceRepo: Send + Sync {
         id: SpaceId,
         revision: i64,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// The space's container-side id on a `podman` backend (stage 4.3,
+    /// C76), if it has one. [`StoreError::NotFound`] when the space does
+    /// not exist.
+    fn container_uid(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Option<u32>>> + Send;
+    /// Gives the space a container-side id from `first` to `last`, both
+    /// included, and returns it: the space's own when it has one already,
+    /// whatever the range; otherwise the lowest id of the range that no
+    /// space holds. `None`, and nothing written, when every id of the
+    /// range is held. Two allocations at once for two spaces give two
+    /// ids; an id is free again once its space is deleted.
+    /// [`StoreError::NotFound`] when the space does not exist, and
+    /// [`StoreError::Invalid`] when `first` is greater than `last`.
+    fn allocate_container_uid(
+        &self,
+        space: SpaceId,
+        first: u32,
+        last: u32,
+    ) -> impl Future<Output = StoreResult<Option<u32>>> + Send;
 }
 
 /// The addresses of spaces. A space gets its generated address, which is its
@@ -1843,6 +1865,22 @@ pub trait RebuildRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Option<RebuildRow>>> + Send;
 }
 
+/// What the Hub found in images (stage 4.3, C81): one row per image id.
+pub trait ImageRepo: Send + Sync {
+    /// Records an image id. The first record of an id is kept as it is
+    /// but for `checked_at`, `state` and `reason`, which a later record
+    /// replaces: the name, the platform, the interpreters and the tools
+    /// stay as they were when the id was first seen.
+    fn record_image(&self, image: &ImageRow) -> impl Future<Output = StoreResult<()>> + Send;
+    /// The images found on a backend, in the order they were first seen.
+    fn images(&self, backend: &str) -> impl Future<Output = StoreResult<Vec<ImageRow>>> + Send;
+    /// One image id's row.
+    fn image(&self, image_id: &str) -> impl Future<Output = StoreResult<Option<ImageRow>>> + Send;
+    /// How many versions are on the image id, and how many spaces those
+    /// versions belong to.
+    fn image_use(&self, image_id: &str) -> impl Future<Output = StoreResult<(u64, u64)>> + Send;
+}
+
 /// Everything a database implementation provides.
 pub trait Store:
     UserRepo
@@ -1867,6 +1905,7 @@ pub trait Store:
     + VariantRepo
     + BackendRepo
     + RebuildRepo
+    + ImageRepo
 {
 }
 
@@ -1893,6 +1932,7 @@ impl<T> Store for T where
         + VariantRepo
         + BackendRepo
         + RebuildRepo
+        + ImageRepo
 {
 }
 

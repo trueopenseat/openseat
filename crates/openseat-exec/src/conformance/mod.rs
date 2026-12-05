@@ -54,6 +54,7 @@ pub fn test_spec(command: Vec<String>, env: BTreeMap<String, String>) -> Instanc
             started_at: 0,
             user_id: None,
         },
+        image: None,
     }
 }
 

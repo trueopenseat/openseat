@@ -6,7 +6,7 @@
 
 use openseat_exec::BoxFuture;
 use openseat_exec::set::{BackendState, Records};
-use openseat_store::repo::{BackendRepo, DeploymentRepo, RunRepo};
+use openseat_store::repo::{BackendRepo, DeploymentRepo, RunRepo, SpaceRepo};
 use openseat_types::error::Result;
 use openseat_types::id::{RunId, SpaceId, VersionId};
 use std::sync::Arc;
@@ -22,7 +22,7 @@ impl<S> StoreRecords<S> {
     }
 }
 
-impl<S: BackendRepo + DeploymentRepo + RunRepo + 'static> Records for StoreRecords<S> {
+impl<S: BackendRepo + DeploymentRepo + RunRepo + SpaceRepo + 'static> Records for StoreRecords<S> {
     fn space(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async move { Ok(self.store.space_backend(space).await?) })
     }
@@ -68,5 +68,64 @@ impl<S: BackendRepo + DeploymentRepo + RunRepo + 'static> Records for StoreRecor
     /// starts on that backend.
     fn state<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<BackendState>>> {
         Box::pin(async move { Ok(self.store.backend_state(name).await?) })
+    }
+
+    /// The space's container-side id, from its row (stage 4.3, C76).
+    fn container_uid(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<u32>>> {
+        Box::pin(async move { Ok(self.store.container_uid(space).await?) })
+    }
+
+    /// The lowest free id, written in one step of the store
+    /// (`allocate_container_uid`), which keeps two allocations at once
+    /// apart on both databases.
+    fn allocate_container_uid(
+        &self,
+        space: SpaceId,
+        first: u32,
+        last: u32,
+    ) -> BoxFuture<'_, Result<Option<u32>>> {
+        Box::pin(async move {
+            Ok(self
+                .store
+                .allocate_container_uid(space, first, last)
+                .await?)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openseat_store::conformance::{space, user};
+    use openseat_store::repo::UserRepo;
+    use openseat_store::sqlite::SqliteStore;
+
+    #[tokio::test]
+    async fn container_uids_are_the_store_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            SqliteStore::open(&dir.path().join("hub.db"), 1)
+                .await
+                .unwrap(),
+        );
+        let owner = user("ada");
+        store.insert_user(&owner).await.unwrap();
+        let (one, two) = (space("one", &owner), space("two", &owner));
+        store.insert_space(&one).await.unwrap();
+        store.insert_space(&two).await.unwrap();
+        let records = StoreRecords::new(store.clone());
+        assert_eq!(records.container_uid(one.id).await.unwrap(), None);
+        assert_eq!(
+            records.allocate_container_uid(one.id, 7, 8).await.unwrap(),
+            Some(7)
+        );
+        assert_eq!(
+            records.allocate_container_uid(two.id, 7, 8).await.unwrap(),
+            Some(8)
+        );
+        assert_eq!(records.container_uid(two.id).await.unwrap(), Some(8));
+        assert_eq!(store.container_uid(one.id).await.unwrap(), Some(7));
+        // A space the store does not have is the store's `not found`.
+        assert!(records.container_uid(SpaceId::new()).await.is_err());
     }
 }

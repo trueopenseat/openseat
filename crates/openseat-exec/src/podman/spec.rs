@@ -215,7 +215,7 @@ pub const HUB_LABEL: &str = "openseat.hub";
 // `limits.concurrent_runs` (4) runs, `builds.concurrent` (2) builds, a few
 // maintenance, probe and self-test containers, and the stopped ones
 // housekeeping has not yet removed. The configuration must keep all of
-// those under 936 (C112(3), piece 4.3-D).
+// those under 936 (C116(3), piece 4.3-D).
 //
 // One container's `inspect` holds more of the same: the command twice
 // (`Args` and `Config.Cmd`), the labels, the environment with `HOME` (the

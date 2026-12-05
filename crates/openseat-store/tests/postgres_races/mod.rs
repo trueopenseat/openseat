@@ -551,3 +551,38 @@ async fn the_space_guards_a_move_against_a_delete() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_key_of_container_uids_gives_two_spaces_two_ids() {
+    both_ways(|store, guarded| async move {
+        let (owner, one) = owner_and_space(&store).await;
+        // The first ten digits of the random text are its time: another
+        // letter keeps the two names apart.
+        let two = fx::space(&format!("t{}", &random_hex()[..10]), &owner);
+        store.insert_space(&two).await.unwrap();
+        if !guarded {
+            store.without_guard("allocate_container_uid");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        // Held once the lowest free id is read, before it is written.
+        let (x, y, waited) = race(
+            &store,
+            "allocate_container_uid",
+            Point::AfterStatement(2),
+            async move { a.allocate_container_uid(one.id, 10_000, 10_009).await },
+            async move { b.allocate_container_uid(two.id, 10_000, 10_009).await },
+        )
+        .await;
+        assert_eq!(waited, guarded);
+        if guarded {
+            assert_eq!(x.unwrap(), Some(10_000));
+            assert_eq!(y.unwrap(), Some(10_001));
+        } else {
+            // Both read 10000 as free; the second wrote it first, and the
+            // unique key refuses the first.
+            assert_eq!(y.unwrap(), Some(10_000));
+            assert_eq!(x, Err(StoreError::NameTaken));
+        }
+    })
+    .await;
+}

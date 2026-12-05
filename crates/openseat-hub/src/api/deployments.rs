@@ -77,6 +77,8 @@ pub async fn deployment_out(
         created_at: Timestamp::from_millis(deployment.created_at),
         finished_at: deployment.finished_at.map(Timestamp::from_millis),
         warnings,
+        // The image's name and id come with piece 4.3-G, which records it.
+        image: None,
     })
 }
 

@@ -29,7 +29,26 @@ pub(crate) const RAISE_SECRETS_REVISION: &str =
 pub(super) const SPACE: &str = "SELECT * FROM spaces WHERE id = $1";
 const SPACE_EXISTS: &str = "SELECT id FROM spaces WHERE id = $1";
 const REVISION_OF_SPACE: &str = "SELECT revision FROM spaces WHERE id = $1";
-const BACKEND_OF_SPACE: &str = "SELECT backend FROM spaces WHERE id = $1";
+const KEPT_OF_SPACE: &str = "SELECT backend, container_uid FROM spaces WHERE id = $1";
+const CONTAINER_UID_OF_SPACE: &str = "SELECT container_uid FROM spaces WHERE id = $1";
+
+/// The scope of the advisory guard of container-side ids (C76): no row
+/// owns "this id is free", so every allocation takes this key first and
+/// two spaces allocated at once get two ids.
+pub(crate) const CONTAINER_UIDS: (&str, &str) = ("spaces", "container uids");
+
+/// The lowest id from `$1` to `$2` that no space holds, or NULL: the
+/// first of the range if it is free, else the lowest held id in the range
+/// whose next id is free. The same as SQLite's.
+const LOWEST_FREE_UID: &str = "SELECT MIN(free) AS free FROM (
+        SELECT $1::bigint AS free
+        WHERE NOT EXISTS (SELECT 1 FROM spaces WHERE container_uid = $1)
+        UNION ALL
+        SELECT held.container_uid + 1 FROM spaces AS held
+        WHERE held.container_uid >= $1 AND held.container_uid < $2
+          AND NOT EXISTS (SELECT 1 FROM spaces AS next
+                          WHERE next.container_uid = held.container_uid + 1)
+    ) AS candidates";
 const VERSION_OF_SPACE: &str = "SELECT id FROM versions WHERE id = $1 AND space_id = $2";
 
 /// Every column a space's own row holds, with the pointer to its output.
@@ -96,7 +115,15 @@ pub(super) fn space_from(row: &PgRow) -> StoreResult<Space> {
         secrets_revision: get(row, "secrets_revision")?,
         node_id: get(row, "node_id")?,
         backend: get(row, "backend")?,
+        container_uid: container_uid(get(row, "container_uid")?)?,
     })
+}
+
+/// A stored container-side id, which is never outside `u32`.
+fn container_uid(value: Option<i64>) -> StoreResult<Option<u32>> {
+    value
+        .map(|uid| u32::try_from(uid).map_err(|_| corrupt("container_uid")))
+        .transpose()
 }
 
 pub(super) fn settings_json(space: &Space) -> String {
@@ -107,15 +134,26 @@ fn revision_from(row: &PgRow) -> StoreResult<i64> {
     get(row, "revision")
 }
 
-/// The backend the store records for a space. A write of the space's own
-/// row never changes it, so the row written is given it back.
-pub(super) async fn stored_backend(tx: &mut Tx<'_>, id: SpaceId) -> TxResult<Option<String>> {
-    let backend = tx
-        .optional(sql(BACKEND_OF_SPACE).bind(id.to_string()), |row| {
-            get::<Option<String>, _>(row, "backend")
+/// What only the store writes on a space's row: its backend and its
+/// container-side id. A write of the space's own row never changes them,
+/// so the row written is given them back.
+#[derive(Default)]
+pub(super) struct Kept {
+    pub backend: Option<String>,
+    pub container_uid: Option<u32>,
+}
+
+/// [`Kept`] as the store records it for a space.
+pub(super) async fn kept_columns(tx: &mut Tx<'_>, id: SpaceId) -> TxResult<Kept> {
+    let kept = tx
+        .optional(sql(KEPT_OF_SPACE).bind(id.to_string()), |row| {
+            Ok(Kept {
+                backend: get(row, "backend")?,
+                container_uid: container_uid(get(row, "container_uid")?)?,
+            })
         })
         .await?;
-    Ok(backend.flatten())
+    Ok(kept.unwrap_or_default())
 }
 
 /// The compare-and-set of a space's own row and its output pointer, as
@@ -256,10 +294,11 @@ pub(super) async fn update_space_in(tx: &mut Tx<'_>, space: &Space) -> TxResult<
         super::variants::record_gone(tx, before, space).await?;
     }
     super::runs::drop_changed_variants(tx, space, space.updated_at).await?;
-    let backend = stored_backend(tx, space.id).await?;
+    let kept = kept_columns(tx, space.id).await?;
     Ok(Space {
         revision: space.revision + 1,
-        backend,
+        backend: kept.backend,
+        container_uid: kept.container_uid,
         ..space.clone()
     })
 }
@@ -467,6 +506,66 @@ impl SpaceRepo for PgStore {
                 tx.execute(sql(text).bind(&id)).await?;
             }
             Ok(End::Commit(()))
+        })
+    }
+
+    async fn container_uid(&self, space: SpaceId) -> StoreResult<Option<u32>> {
+        let stored = self
+            .fetch_opt(sql(CONTAINER_UID_OF_SPACE).bind(space.to_string()), |row| {
+                container_uid(get(row, "container_uid")?)
+            })
+            .await?;
+        stored.ok_or(StoreError::NotFound)
+    }
+
+    async fn allocate_container_uid(
+        &self,
+        space: SpaceId,
+        first: u32,
+        last: u32,
+    ) -> StoreResult<Option<u32>> {
+        if first > last {
+            return Err(StoreError::Invalid(
+                "the first id of the range is greater than its last",
+            ));
+        }
+        let id = space.to_string();
+        with_retry!(self, "allocate_container_uid", |tx| {
+            // Kind K: no row owns the free ids, so the key does.
+            tx.guard_keys(&[CONTAINER_UIDS]).await?;
+            let Some(own) = tx
+                .optional(sql(CONTAINER_UID_OF_SPACE).bind(&id), |row| {
+                    container_uid(get(row, "container_uid")?)
+                })
+                .await?
+            else {
+                return Err(StoreError::NotFound.into());
+            };
+            if let Some(uid) = own {
+                return Ok(End::Rollback(Some(uid)));
+            }
+            let lowest = tx
+                .one(
+                    sql(LOWEST_FREE_UID)
+                        .bind(i64::from(first))
+                        .bind(i64::from(last)),
+                    |row| container_uid(get(row, "free")?),
+                )
+                .await?;
+            let Some(uid) = lowest else {
+                return Ok(End::Rollback(None));
+            };
+            let changed = tx
+                .execute(
+                    sql("UPDATE spaces SET container_uid = $1 WHERE id = $2")
+                        .bind(i64::from(uid))
+                        .bind(&id),
+                )
+                .await?;
+            if changed == 0 {
+                return Err(StoreError::NotFound.into());
+            }
+            Ok(End::Commit(Some(uid)))
         })
     }
 }

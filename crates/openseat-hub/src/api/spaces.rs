@@ -184,6 +184,7 @@ async fn space_fields(app: &App, space: model::Space, viewer: UserId) -> ApiResu
         unprotected: Vec::new(),
         state_detail,
         backend: space.backend,
+        container_uid: space.container_uid,
     })
 }
 

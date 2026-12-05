@@ -384,8 +384,14 @@ pub fn outbound_proxy_warning(config: &HubConfig) -> Option<String> {
     ))
 }
 
+/// `check` opens no store: the kinds are made over records in memory,
+/// and nothing they keep there outlives the check.
+fn no_records() -> std::sync::Arc<dyn openseat_exec::set::Records> {
+    std::sync::Arc::new(openseat_exec::set::MemoryRecords::new())
+}
+
 pub async fn report(config: &HubConfig) -> (String, bool) {
-    match startup::make_backends(config, &config::layout(config), Vec::new()) {
+    match startup::make_backends(config, &config::layout(config), Vec::new(), no_records()) {
         Ok(made) => report_with(config, &made).await,
         Err(problem) => (format!("backend: INVALID\n  {problem}\n"), false),
     }
@@ -397,7 +403,7 @@ pub async fn report_with_backends(
     config: &HubConfig,
     given: Vec<(String, std::sync::Arc<dyn openseat_exec::set::KindBackend>)>,
 ) -> (String, bool) {
-    match startup::make_backends(config, &config::layout(config), given) {
+    match startup::make_backends(config, &config::layout(config), given, no_records()) {
         Ok(made) => report_with(config, &made).await,
         Err(problem) => (format!("backend: INVALID\n  {problem}\n"), false),
     }

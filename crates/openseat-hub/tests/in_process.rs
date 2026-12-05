@@ -188,8 +188,9 @@ async fn every_route_of_the_api_is_mounted() {
     // integrations and sources, the five of schedules, the four of
     // mail, and the three of stage 3b: the secrets batch, foreign bundles
     // and interpreters, the parameters of stage 3d, the list of
-    // variants, and the five of stage 4: backends and rebuilds.
-    assert_eq!(ROUTES.len(), 90);
+    // variants, the five of stage 4: backends and rebuilds, and the
+    // image list of stage 4.3.
+    assert_eq!(ROUTES.len(), 91);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];
@@ -265,6 +266,27 @@ async fn every_route_of_the_api_is_mounted() {
     )
     .await;
     assert_eq!(wrong.status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_image_list_is_mounted_and_answers_501_until_it_is_built() {
+    // Stage 4.3: the route exists from piece 4.3-D; its handler is piece
+    // 4.3-I's. An administrator gets `501`; nobody else learns more.
+    let fixture = fixture().await;
+    let path = openseat_types::api::images::LIST.path;
+    let answer = send(
+        &fixture,
+        "GET",
+        path,
+        Some(&fixture.admin),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert!(!answer.unrouted);
+    assert_eq!(answer.status, StatusCode::NOT_IMPLEMENTED);
+    let anonymous = send(&fixture, "GET", path, None, &[], Body::empty()).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -52,6 +52,7 @@ impl Harness {
             timeout: openseat_types::units::Duration::from_secs(120),
             state: None,
             params_file: None,
+            image: None,
         }
     }
 }

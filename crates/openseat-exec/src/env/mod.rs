@@ -124,6 +124,11 @@ pub struct KeyInput<'a> {
     pub tool_version: &'a str,
     /// Set when the environment is private to a space.
     pub private_space_id: Option<SpaceId>,
+    /// The image id the environment is built in (stage 4.3, C81). Only
+    /// when there is one does the key have the part `platform.image`, so
+    /// that the keys of kinds without images are unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<&'a str>,
 }
 
 /// The environment key: SHA-256, as lower-case hexadecimal, over the parts
@@ -146,6 +151,9 @@ pub fn environment_key(input: &KeyInput<'_>) -> String {
     part("platform.os", &input.platform.os);
     part("platform.os_version", &input.platform.os_version);
     part("platform.arch", &input.platform.arch);
+    if let Some(image) = input.image {
+        part("platform.image", image);
+    }
     part("backend", input.backend);
     part("cache.strategy", &input.cache.strategy);
     part("cache.scope", &input.cache.scope);
@@ -804,6 +812,7 @@ impl EnvBuilder {
             repositories: &repositories,
             tool_version: &tool_version,
             private_space_id,
+            image: None,
         });
         Ok(EnvironmentSpec {
             steps: Vec::new(),
@@ -816,6 +825,7 @@ impl EnvBuilder {
             build_id: BuildId::new(),
             space_id,
             private_space_id,
+            image: None,
         })
     }
 
@@ -2027,6 +2037,7 @@ mod tests {
         repositories: Vec<String>,
         tool: String,
         space: Option<SpaceId>,
+        image: Option<String>,
     }
 
     impl Parts {
@@ -2043,6 +2054,7 @@ mod tests {
                 repositories: vec!["files.pythonhosted.org".into(), "pypi.org".into()],
                 tool: "uv 0.11.0".into(),
                 space: None,
+                image: None,
             }
         }
 
@@ -2059,6 +2071,7 @@ mod tests {
                 repositories: &self.repositories,
                 tool_version: &self.tool,
                 private_space_id: self.space,
+                image: self.image.as_deref(),
             })
         }
     }
@@ -2087,6 +2100,7 @@ mod tests {
             private_space_id: None,
             steps: Vec::new(),
             bundle: None,
+            image: None,
             before_replacing: None,
         }
     }
@@ -2312,6 +2326,63 @@ mod tests {
         );
     }
 
+    /// Environments as stage 3d recorded them, one of each shape, with
+    /// their keys as stage 3d computed them (piece 4.3-D): the part
+    /// `platform.image` exists only with an image, so none of these keys
+    /// changes, byte for byte.
+    #[test]
+    fn the_keys_of_stage_3d_environments_are_the_same() {
+        let space: SpaceId = "0193a5b0-0000-7000-8000-0000000000a1".parse().unwrap();
+        let cases: Vec<(&str, Change, &str)> = vec![
+            (
+                "python uv.lock, shared",
+                Box::new(|_| {}),
+                "d0bcf799d6098272c891f65b0a0a4519d0e1bab87c6401f03f193aaa27b374a9",
+            ),
+            (
+                "python pylock.toml, on process",
+                Box::new(|p| {
+                    p.kind = EnvKind::PythonPylock;
+                    p.backend = "process".into();
+                }),
+                "4a9f62b412f70b14d359b83b56c11fce47d9b5bd4fb1fd82e774c35594d107d8",
+            ),
+            (
+                "r renv.lock, with its repository",
+                Box::new(|p| {
+                    p.kind = EnvKind::RRenv;
+                    p.version = "4.4.1".into();
+                    p.path = "/opt/R/4.4.1/bin/Rscript".into();
+                    p.repositories = vec!["https://packagemanager.example/cran".into()];
+                    p.tool = "renv 1.1.5".into();
+                }),
+                "b8f8b0bac685dd26040d009684baa5e3cfdf19f9358444eace4759adfd49f1ff",
+            ),
+            (
+                "python, private to its space",
+                Box::new(move |p| p.space = Some(space)),
+                "9065f440b37195b68fac07f652e23b76878e09d881a4540ca9e6c8b4e3b9767a",
+            ),
+            (
+                "python on aarch64 Debian, no repositories",
+                Box::new(|p| {
+                    p.platform = Platform {
+                        os: "debian".into(),
+                        os_version: "13".into(),
+                        arch: "aarch64".into(),
+                    };
+                    p.repositories.clear();
+                }),
+                "56b406e1d374328af2f0027863658601e3e21e28cf9165965f465a736da9e48a",
+            ),
+        ];
+        for (name, change, recorded) in cases {
+            let mut parts = Parts::new();
+            change(&mut parts);
+            assert_eq!(parts.key(), recorded, "{name}");
+        }
+    }
+
     #[test]
     fn every_part_changes_the_key() {
         let base = Parts::new().key();
@@ -2331,6 +2402,7 @@ mod tests {
             Box::new(|p| p.repositories.push("mirror.example".into())),
             Box::new(|p| p.tool = "uv 0.12.0".into()),
             Box::new(|p| p.space = Some(SpaceId::new())),
+            Box::new(|p| p.image = Some(format!("sha256:{}", "cc".repeat(32)))),
         ];
         let mut seen = std::collections::HashSet::from([base]);
         for (n, change) in changes.iter().enumerate() {
@@ -2338,6 +2410,28 @@ mod tests {
             change(&mut parts);
             assert!(seen.insert(parts.key()), "case {n} did not change the key");
         }
+    }
+
+    #[test]
+    fn an_image_is_a_part_only_when_there_is_one() {
+        // Without an image the key is that of stage 3d (the test above);
+        // two images give two keys, and an image differs from none.
+        let none = Parts::new().key();
+        let mut one = Parts::new();
+        one.image = Some("aa".repeat(32));
+        let mut two = Parts::new();
+        two.image = Some("bb".repeat(32));
+        assert_ne!(one.key(), none);
+        assert_ne!(one.key(), two.key());
+        // The image is its own part: it cannot be moved into the
+        // architecture next to it.
+        let mut shifted = Parts::new();
+        shifted.platform.arch = format!("x86_64{}", "aa".repeat(32));
+        assert_ne!(one.key(), shifted.key());
+        // An empty id is still an image, and still another key.
+        let mut empty = Parts::new();
+        empty.image = Some(String::new());
+        assert_ne!(empty.key(), none);
     }
 
     #[test]

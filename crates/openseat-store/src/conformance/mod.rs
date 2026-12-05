@@ -9,6 +9,7 @@ pub mod backends;
 pub mod concurrency;
 pub mod crud;
 pub mod host_accounts;
+pub mod images;
 pub mod integrations;
 pub mod mail;
 pub mod races;
@@ -312,6 +313,12 @@ where
     .await;
     Box::pin(races::one_rebuild_of_many_started_at_once(&open().await)).await;
     Box::pin(races::backends_recorded_at_once(&open().await)).await;
+    Box::pin(images::container_uids_are_the_lowest_free(&open().await)).await;
+    Box::pin(images::container_uids_allocated_at_once_are_distinct(
+        &open().await,
+    ))
+    .await;
+    Box::pin(images::images_are_recorded_and_counted(&open().await)).await;
 }
 
 pub(crate) const T0: i64 = 1_800_000_000_000;
@@ -352,6 +359,7 @@ pub fn space(name: &str, owner: &User) -> Space {
         secrets_revision: 0,
         node_id: "node-1".to_owned(),
         backend: None,
+        container_uid: None,
     }
 }
 
@@ -576,6 +584,7 @@ pub fn version(of: &Bundle) -> Version {
         settings: SpaceSettings::default(),
         params: Default::default(),
         backend: None,
+        image_id: None,
     }
 }
 
