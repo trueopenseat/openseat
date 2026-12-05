@@ -245,6 +245,9 @@ struct Inner {
     /// order, interleaved with the removals of environments as
     /// `Some("removed <key>")`.
     healed: Vec<Option<String>>,
+    /// The operations a test can find no other trace of, by name, in
+    /// order: `images` and `plan_on_image`.
+    asked: Vec<&'static str>,
     failing_removals: u32,
     /// Runs whose removal fails every time.
     stuck_removals: std::collections::HashSet<RunId>,
@@ -374,6 +377,7 @@ impl FakeBackend {
                 runs: BTreeMap::new(),
                 removed_runs: Vec::new(),
                 healed: Vec::new(),
+                asked: Vec::new(),
                 failing_removals: 0,
                 stuck_removals: std::collections::HashSet::new(),
                 stuck_stops: std::collections::HashSet::new(),
@@ -987,6 +991,12 @@ impl FakeBackend {
     /// `Some("removed <key>")` for each removal of an environment.
     pub fn healed(&self) -> Vec<Option<String>> {
         self.lock().healed.clone()
+    }
+
+    /// The calls of `images` and `plan_on_image`, by name, in order: for a
+    /// test that a wrapper forwards them.
+    pub fn asked(&self) -> Vec<&'static str> {
+        self.lock().asked.clone()
     }
 }
 
@@ -1613,6 +1623,17 @@ impl Backend for FakeBackend {
     fn kind_version(&self) -> String {
         "fake".to_owned()
     }
+
+    /// It probes nothing.
+    fn attempts(&self) -> Option<Vec<openseat_types::helper_protocol::ProbeCheck>> {
+        None
+    }
+
+    /// No images: the image's checks are the `podman` kind's own tests.
+    async fn images(&self) -> Result<Vec<crate::backend::FoundImage>> {
+        self.lock().asked.push("images");
+        Ok(Vec::new())
+    }
 }
 
 fn fake_space_data(space: SpaceId) -> PathBuf {
@@ -1637,21 +1658,53 @@ impl Environments for FakeBackend {
         }
     }
 
+    fn plan_with_steps(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+    ) -> Result<EnvironmentSpec> {
+        crate::backend::plan_then_steps(self, plan, bundle_dir, space, steps, bundle)
+    }
+
+    fn plan_on_image(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+        image: &crate::backend::ImageUse,
+    ) -> Result<EnvironmentSpec> {
+        self.lock().asked.push("plan_on_image");
+        match self.environments() {
+            Some(environments) => {
+                environments.plan_on_image(plan, bundle_dir, space, steps, bundle, image)
+            }
+            None => Err(crate::backend::no_images()),
+        }
+    }
+
     fn platform_changed(&self, key: &str) -> Option<bool> {
         self.environments()?.platform_changed(key)
     }
 
-    fn remove(&self, key: &str) -> Result<()> {
+    fn remove(&self, key: &str) -> BoxFuture<'_, Result<()>> {
         let mut inner = self.lock();
         inner.calls.push(Call::RemoveEnvironment {
             key: key.to_owned(),
         });
         inner.healed.push(Some(format!("removed {key}")));
         drop(inner);
-        match self.environments() {
-            Some(environments) => environments.remove(key),
-            None => Ok(()),
-        }
+        let (environments, key) = (self.environments(), key.to_owned());
+        Box::pin(async move {
+            match environments {
+                Some(environments) => environments.remove(&key).await,
+                None => Ok(()),
+            }
+        })
     }
 
     fn resolve(&self, request: ResolveRequest, log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
@@ -1997,8 +2050,8 @@ mod tests {
         assert_eq!(fake.calls(), [Call::Establish, Call::Housekeeping]);
     }
 
-    #[test]
-    fn the_fake_plans_environments_only_with_what_it_was_given() {
+    #[tokio::test]
+    async fn the_fake_plans_environments_only_with_what_it_was_given() {
         let fake = FakeBackend::new();
         let plan = EnvironmentPlan::PythonUv {
             lockfile: "uv.lock".into(),
@@ -2007,7 +2060,7 @@ mod tests {
         let err = Environments::plan(&fake, &plan, Path::new("/b"), SpaceId::new()).unwrap_err();
         assert_eq!(err.code, ErrorCode::PlanToolUnavailable);
         assert_eq!(Environments::platform_changed(&fake, "k"), None);
-        Environments::remove(&fake, "k").unwrap();
+        Environments::remove(&fake, "k").await.unwrap();
         assert_eq!(fake.calls(), [Call::RemoveEnvironment { key: "k".into() }]);
     }
 

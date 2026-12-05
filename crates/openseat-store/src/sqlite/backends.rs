@@ -237,6 +237,15 @@ impl BackendRepo for SqliteStore {
         if let Some(clash) = clashes.into_iter().next() {
             return Ok(AtStart::Clash(clash));
         }
+        // An environment that has no backend still is given the default
+        // at every start, so that what is asked of its backend is never
+        // left unanswered (C124(4)).
+        execute(
+            sqlx::query("UPDATE environments SET backend = ? WHERE backend IS NULL")
+                .bind(start.default.to_owned()),
+            &mut *tx,
+        )
+        .await?;
         tx.commit().await.map_err(map_error)?;
         Ok(AtStart::Recorded { assigned })
     }

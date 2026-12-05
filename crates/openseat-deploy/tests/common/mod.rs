@@ -179,10 +179,15 @@ impl Backend for Scripted {
         let mut held = self.hold_prepare.subscribe();
         let _ = held.wait_for(|held| !*held).await;
         // As the environment builder does, under the key's lock, right
-        // before an environment built for another platform is moved aside.
-        if let Some(check) = &spec.before_replacing
-            && Environments::platform_changed(&*self.envs(), &spec.key) == Some(true)
-        {
+        // before an environment built for another platform is moved aside:
+        // the check runs, and without one nothing is built in its place.
+        if Environments::platform_changed(&*self.envs(), &spec.key) == Some(true) {
+            let Some(check) = &spec.before_replacing else {
+                return Err(openseat_types::error::Error::new(
+                    openseat_types::error::ErrorCode::DeployUncheckedReplace,
+                    "built in place without a check",
+                ));
+            };
             check.run().await?;
         }
         Backend::prepare(&self.fake, spec, log).await
@@ -263,6 +268,22 @@ impl Backend for Scripted {
     async fn hub_socket_dirs(&self) -> Result<Vec<openseat_types::id::InstanceId>> {
         Backend::hub_socket_dirs(&self.fake).await
     }
+    // It probes nothing and has no images.
+    async fn establish(&self) -> Result<Capabilities> {
+        Ok(Backend::capabilities(self))
+    }
+    async fn housekeeping(&self) -> Result<()> {
+        Ok(())
+    }
+    fn kind_version(&self) -> String {
+        String::new()
+    }
+    fn attempts(&self) -> Option<Vec<openseat_types::helper_protocol::ProbeCheck>> {
+        None
+    }
+    async fn images(&self) -> Result<Vec<openseat_exec::FoundImage>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Environments are planned and built by the real planner; the fake's
@@ -286,11 +307,23 @@ impl Environments for Scripted {
     ) -> Result<EnvironmentSpec> {
         Environments::plan_with_steps(&*self.envs(), plan, bundle_dir, space, steps, bundle)
     }
+    fn plan_on_image(
+        &self,
+        plan: &openseat_types::plan::EnvironmentPlan,
+        bundle_dir: &std::path::Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+        image: &openseat_exec::ImageUse,
+    ) -> Result<EnvironmentSpec> {
+        Environments::plan_on_image(&*self.envs(), plan, bundle_dir, space, steps, bundle, image)
+    }
     fn platform_changed(&self, key: &str) -> Option<bool> {
         Environments::platform_changed(&*self.envs(), key)
     }
-    fn remove(&self, key: &str) -> Result<()> {
-        Environments::remove(&*self.envs(), key)
+    fn remove(&self, key: &str) -> openseat_exec::backend::BoxFuture<'_, Result<()>> {
+        let (envs, key) = (self.envs(), key.to_owned());
+        Box::pin(async move { Environments::remove(&*envs, &key).await })
     }
     fn resolve(
         &self,

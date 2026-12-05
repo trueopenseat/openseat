@@ -238,6 +238,14 @@ impl BackendRepo for PgStore {
             if let Some(clash) = clashes.into_iter().next() {
                 return Ok(End::Rollback(AtStart::Clash(clash)));
             }
+            // An environment that has no backend still is given the
+            // default at every start, so that what is asked of its backend
+            // is never left unanswered (C124(4)).
+            tx.execute(
+                sql("UPDATE environments SET backend = $1 WHERE backend IS NULL")
+                    .bind(start.default),
+            )
+            .await?;
             Ok(End::Commit(AtStart::Recorded { assigned }))
         })
     }

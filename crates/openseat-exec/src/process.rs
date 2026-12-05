@@ -298,6 +298,39 @@ impl Backend for ProcessBackend {
         caps
     }
 
+    async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {
+        let _ = space;
+        Err(crate::error::unsupported("space_data_empty"))
+    }
+
+    async fn hand_over_space(&self, space: SpaceId) -> Result<()> {
+        let _ = space;
+        Err(crate::error::unsupported("hand_over_space"))
+    }
+
+    async fn take_space(&self, space: SpaceId) -> Result<PathBuf> {
+        let _ = space;
+        Err(crate::error::unsupported("take_space"))
+    }
+
+    /// Nothing to probe: the declarations as they are.
+    async fn establish(&self) -> Result<Capabilities> {
+        Ok(Backend::capabilities(self))
+    }
+
+    fn kind_version(&self) -> String {
+        String::new()
+    }
+
+    fn attempts(&self) -> Option<Vec<openseat_types::helper_protocol::ProbeCheck>> {
+        None
+    }
+
+    /// No images.
+    async fn images(&self) -> Result<Vec<crate::backend::FoundImage>> {
+        Ok(Vec::new())
+    }
+
     /// Rotates the instances' logs.
     async fn housekeeping(&self) -> Result<()> {
         let backend = self.clone();
@@ -996,6 +1029,12 @@ impl ProcessBackend {
     /// [`crate::env::EnvBuilder::heal`] with this kind's runner.
     pub async fn heal_environment(&self, key: &str) -> Result<()> {
         self.builder.heal(key, &LocalRunner).await
+    }
+
+    /// [`crate::env::EnvBuilder::remove`] with this kind's runner, which
+    /// puts right first what a build that was cut off left.
+    pub async fn remove_environment(&self, key: &str) -> Result<()> {
+        self.builder.remove(key, &LocalRunner).await
     }
 
     /// [`crate::env::EnvBuilder::heal_all`] with this kind's runner.

@@ -533,6 +533,16 @@ runs under way (`openseat runs cancel`), then deploy again. It is checked
 again right before the build: an instance that a request starts meanwhile
 waits for the build, and has the deployment refused the same way.
 
+### `deploy.unchecked_replace`
+
+HTTP none. Fault: hub.
+
+An environment built for another platform was to be built again in its
+place, but the Hub had not first checked that nothing uses it. Nothing was
+moved and nothing was activated; the version that was active is still
+active. This is a fault in the Hub, not in the bundle. Deploy again; if it
+happens again, report it with the Hub's log.
+
 ## The plan phase
 
 ### `plan.unknown_type`

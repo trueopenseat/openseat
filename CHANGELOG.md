@@ -5305,3 +5305,62 @@ These changes follow C122 and C124(8).
   `an_end_whose_result_cannot_be_written_is_answered_all_the_same`,
   `each_end_answered_without_a_result_is_written_as_itself`, and
   `the_result_appears_whole` now also for a result that is there.
+
+### Stage 4, piece 4.0-C: changed after its fifth review
+
+Builds in place, as decision C124 (1) to (6) says.
+
+- The wrapper the Hub puts around every backend now forwards the putting
+  right of cut-off builds (`heal`, `heal_all`), the removal of an
+  environment, `images` and `plan_on_image`. Before, it forwarded none of
+  these, so in the real Hub nothing was put right at start, and the
+  retention's removal of a key a build was cut off under failed every
+  hour (C124(1)). The interfaces `Backend`, `DynBackend` and
+  `Environments` no longer have default bodies: a wrapper or a kind that
+  leaves out a method does not compile. Each kind, the fake and the test
+  kinds now state their own answer (`plan_then_steps`, `no_images` and
+  `cannot_resolve` give the common ones).
+- `Environments::remove` is now asynchronous, and the environment builder
+  does all of it under the key's lock, which a build of the key holds. It
+  puts right first what a cut-off build left, with the kind's runner,
+  then renames the environment to `envs/.removing-<key>` before it
+  removes it. An earlier environment set aside is removed the same way
+  once the new one is finished. So a removal that stops half-way never
+  leaves part of a tree at the key's place to be believed finished, and
+  never has a partly removed copy put back. What such a removal left goes
+  with the next removal or heal of the key, and at start (C124(2)).
+- When what a failed or cancelled build in place left cannot be put
+  right, the hold that keeps starts waiting is kept. The clean-up tries
+  again from a task, five times in all, with waits that double from one
+  second. After the last try it writes the failure to the build's log
+  for the operator and lets the hold go; the next deployment of the key,
+  its removal or the Hub's next start tries again (C124(3)).
+- A build in place without a check is refused with the new code
+  `deploy.unchecked_replace` (the Hub's fault), not `deploy.interrupted`.
+  There are now 137 error codes. The deployment now asks the backend that
+  builds whether the environment was built for another platform, not the
+  backend recorded for the key. At every start, an environment that still
+  has no backend is given the default backend, in the same transaction as
+  the rest of what a start records of the backends, in both stores; the
+  pin of SQLite's SQL follows (C124(4)).
+- The note of a build under way is written under a temporary name,
+  synced, and renamed into place. A note that is empty or not understood
+  is no longer taken for a build's own: the tree at the key's place is
+  left as it is, and the heal fails with an error that says so, instead
+  of discarding the tree under a new id (C124(5)).
+- [upgrade.md](docs/upgrade.md) says what the deployment a rebuild names
+  for a space can get wrong after a restart with the clock set back
+  (C124(6)).
+- Tests:
+  - `the_wrapper_forwards_what_puts_cut_off_builds_right_and_the_images`
+    (`crates/openseat-hub/src/hub_socket/backend.rs`);
+  - `a_removal_waits_for_the_lock_of_a_build_of_its_key`,
+    `a_removal_cut_off_half_way_is_never_believed_or_put_back`,
+    `a_failed_heal_keeps_the_hold_until_the_earlier_one_is_back` and
+    `a_note_that_is_not_understood_leaves_the_tree_and_is_reported`
+    (`env/mod.rs`); `a_build_in_place_moves_nothing_without_a_check_that_passes`
+    now checks the code;
+  - `a_build_in_place_of_an_environment_recorded_nowhere_is_checked`
+    (`crates/openseat-deploy/tests/rebuild.rs`);
+  - `an_environment_with_no_backend_is_given_the_default_at_start`
+    (`crates/openseat-hub/tests/backends.rs`).
