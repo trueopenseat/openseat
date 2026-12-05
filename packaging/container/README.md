@@ -130,6 +130,12 @@ See [docs/configuration.md](../../docs/configuration.md).
     0 (`--user 0`), and do not mount the root helper's socket
     (`/run/openseat-helper`) or `openseat-pam`'s (`/run/openseat-pam`) into
     it: the Hub's user would lend them to every application.
+*   **No secrets, integrations or connections.** A space's secrets,
+    integrations and users' connections cannot be tried in the image.
+    Every application could read them, so the Hub refuses to store them
+    when asked. Sign-in with host accounts (`pam`) is refused as well. A
+    volume copied from an installation that holds any of these makes the
+    Hub refuse to start.
 *   **The `systemd` backend is not available here.** It needs systemd and
     the root helper on a host.
 
