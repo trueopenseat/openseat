@@ -428,7 +428,13 @@ security module, and the message names the process and the error. A
 process is live while any of its threads is: when its first thread has
 ended (state `Z` in `/proc/<pid>/stat`) the threads of `/proc/<pid>/task/`
 are read, and the control group is read from a live one (C128(8)). Only
-a process with no live thread counts for nothing.
+a process with no live thread counts for nothing. Linux keeps the ids of
+each thread apart, and `/proc/<pid>/status` shows those of the first
+thread only: a thread can change its own ids with the raw system call.
+So when a process has more than one thread, or its first thread has
+ended, the ids of every thread (`/proc/<pid>/task/<tid>/status`) count
+too, with the same rules for a thread that is gone or cannot be read
+(C130(3)).
 
 ### Why the walk cannot be turned against root
 

@@ -101,7 +101,9 @@ struct World {
     unit_files: std::cell::RefCell<Vec<PathBuf>>,
     /// Spaces the test asked the helper to prepare.
     spaces: std::cell::RefCell<Vec<SpaceId>>,
-    /// Accounts the test wrote itself, outside the world's range.
+    /// Accounts the helper wrote for the test (the ids of the spaces and
+    /// builds it prepared) and those the test wrote itself: the only
+    /// accounts the world removes (C130(6)).
     accounts: std::cell::RefCell<Vec<u32>>,
 }
 
@@ -248,6 +250,19 @@ impl World {
                 spaces.push(*space_id);
             }
         }
+        // Where the id the helper chooses for it shows.
+        let owned = match &operation {
+            Operation::PrepareSpace { space_id } => Some(
+                self.data
+                    .join("spaces")
+                    .join(space_id.to_string())
+                    .join("data"),
+            ),
+            Operation::PrepareBuild { build_id, .. } => {
+                Some(self.data.join("builds").join(build_id.to_string()))
+            }
+            _ => None,
+        };
         let id = self.next.get();
         self.next.set(id + 1);
         let request = Request {
@@ -259,7 +274,18 @@ impl World {
             uid: Some(HUB.uid),
             pid: Some(std::process::id() as i32),
         };
-        self.helper.handle(&request, caller).outcome
+        let outcome = self.helper.handle(&request, caller).outcome;
+        if let Some(path) = owned
+            && let Ok(meta) = std::fs::metadata(path)
+            && (self.helper.policy().uid_range.0..=self.helper.policy().uid_range.1)
+                .contains(&meta.uid())
+        {
+            let mut accounts = self.accounts.borrow_mut();
+            if !accounts.contains(&meta.uid()) {
+                accounts.push(meta.uid());
+            }
+        }
+        outcome
     }
 
     fn done(&self, operation: Operation) -> Reply {
@@ -395,11 +421,12 @@ impl Drop for World {
         for space in spaces {
             let _ = self.call(Operation::RemoveSpace { space_id: space });
         }
+        // Only the accounts written for this test: another helper on the
+        // host may have accounts of its own (C130(6)).
         let userdb = &self.helper.policy().userdb;
-        let (first, last) = self.helper.policy().uid_range;
-        for id in (first..=last).chain(self.accounts.borrow().iter().copied()) {
+        for id in self.accounts.borrow().iter() {
             if userdb.join(format!("openseat-u{id}.user")).exists() {
-                openseat_helper::users::remove_account(userdb, id);
+                openseat_helper::users::remove_account(userdb, *id);
             }
         }
         let _ = std::fs::remove_dir_all(&self.run);
@@ -1290,7 +1317,7 @@ fn an_instance_with_network_access_reaches_the_outside_over_ipv6_and_nothing_of_
     }
     // Before the helper starts: it reads the host's addresses then.
     let _network = Ipv6World::new();
-    let world = World::new(61100, None, Vec::new());
+    let world = World::new(59100, None, Vec::new());
 
     // What an instance must not reach: a listener on the host's IPv6
     // loopback address, and one on every other IPv6 address of the host,
@@ -1769,7 +1796,7 @@ fn a_directory_swapped_for_a_link_while_a_build_runs_never_shows_another_directo
         cat \"$HOME/../marker\" \"$UV_PROJECT_ENVIRONMENT/marker\"\n\
         echo \"shown step=$1\"\n\
         exit 0\n";
-    let world = World::new(61000, Some(fake_uv), Vec::new());
+    let world = World::new(59000, Some(fake_uv), Vec::new());
     let victim_build = victim(&world, "victim-build", "VICTIM-BUILD");
     // A victim that looks like a build's directory, so that nothing but
     // the check stands between it and the build.
@@ -2037,7 +2064,7 @@ fn a_run_goes_to_its_end_in_a_unit_of_the_spaces_user_and_its_output_is_handed_o
     if !should_run() {
         return;
     }
-    let world = World::new(61200, None, Vec::new());
+    let world = World::new(59200, None, Vec::new());
 
     // --- to completion: the result file, the log, the output ---
     let run = HostRun::new(
@@ -2057,7 +2084,7 @@ fn a_run_goes_to_its_end_in_a_unit_of_the_spaces_user_and_its_output_is_handed_o
         .and_then(|rest| rest.split_whitespace().next())
         .and_then(|uid| uid.parse().ok())
         .unwrap_or_else(|| panic!("{log}"));
-    assert!((61200..61300).contains(&user), "{log}");
+    assert!((59200..59300).contains(&user), "{log}");
     // The result is a file only root writes; the unit is gone.
     let result = run.run_dir.join("result");
     assert_eq!(std::fs::metadata(&result).unwrap().uid(), 0);
@@ -2301,7 +2328,7 @@ impl Holder {
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
         let meta = std::fs::metadata(output).unwrap();
-        assert!((61400..61500).contains(&meta.uid()), "{}", meta.uid());
+        assert!((59400..59500).contains(&meta.uid()), "{}", meta.uid());
         let dir = std::fs::File::open(output).unwrap();
         let mut child = Command::new("/bin/sh")
             .arg("-c")
@@ -2374,7 +2401,7 @@ fn a_process_that_holds_the_output_open_cannot_change_what_was_handed_over() {
     if !should_run() {
         return;
     }
-    let world = World::new(61400, None, Vec::new());
+    let world = World::new(59400, None, Vec::new());
     let script = "mkdir \"$OUT/sub\"\necho '<p>page</p>' > \"$OUT/index.html\"\n\
                   echo data > \"$OUT/sub/data.txt\"\n";
 
@@ -2472,7 +2499,7 @@ fn hostile_output_of_a_run_is_refused_and_nothing_outside_the_tree_changes() {
     if !should_run() {
         return;
     }
-    let world = World::new(61300, None, Vec::new());
+    let world = World::new(59300, None, Vec::new());
 
     // What a link might aim at: a file of the host, a file outside every
     // space, and another space's published output.
@@ -2682,16 +2709,18 @@ fn systemd_never_gives_a_dynamic_user_an_id_the_helper_chose() {
     if !should_run() {
         return;
     }
-    // A name whose first id is above the ranges of the other tests of
-    // this program (up to 61699), in systemd's range.
+    // A name whose first id is in systemd's range, which is also the
+    // helper's default range: the other tests of this program use ids
+    // below it (59000 to 60999), so that they never touch the accounts
+    // of a helper of the host (C130(6)).
     let (user, chosen) = (0..64)
         .map(|n| format!("osht-dyn-{n}"))
         .map(|user| {
             let id = dynamic_uid(&user, &format!("{user}-a.service"));
             (user, id)
         })
-        .find(|(_, id)| (61_700..=65_000).contains(id))
-        .expect("a name whose dynamic id is above 61700");
+        .find(|(_, id)| (61_184..=65_000).contains(id))
+        .expect("a name whose dynamic id is in systemd's range");
     // The helper's range is that one id: the helper must choose it.
     let world = World::with_range(chosen, chosen, None, Vec::new());
     let space = SpaceId::new();
@@ -2750,7 +2779,7 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
     if !should_run() {
         return;
     }
-    let world = World::new(61600, None, Vec::new());
+    let world = World::new(59600, None, Vec::new());
     let space = SpaceId::new();
     world.spaces.borrow_mut().push(space);
     let data = world.call(Operation::PrepareSpace { space_id: space });
@@ -2785,7 +2814,8 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
             .filter(|line| !line.starts_with("ConditionPathExists="))
             .map(|line| {
                 if line.starts_with("ConditionDirectoryNotEmpty=") {
-                    format!("ConditionDirectoryNotEmpty={}\n", data_dir.display())
+                    let data_dir = data_dir.display().to_string();
+                    format!("{}\n", line.replace("/var/lib/openseat", &data_dir))
                 } else if line.starts_with("ExecStart=") {
                     format!(
                         "ExecStart={} restore-accounts --config {} --hub-user nobody --run-dir {}\n",
@@ -2805,10 +2835,21 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
     let file = Path::new("/run/systemd/system").join(name);
     world.unit_files.borrow_mut().push(file.clone());
     world.host_units.borrow_mut().push(name.to_owned());
-    // While the data directory is not there yet (an empty mount point),
-    // the unit does nothing and does not fail (C128(10)).
+    // While the data directory is not there yet, the unit does nothing
+    // and does not fail (C128(10), C130(5)). The mount point is as the
+    // package's tmpfiles.d leaves it: its directories made, and empty.
     let empty = world.dir.path().join("not-mounted");
-    std::fs::create_dir(&empty).unwrap();
+    for dir in [
+        "bundles",
+        "envs",
+        "builds",
+        "spaces",
+        "moving",
+        "logs/runs",
+        "runs",
+    ] {
+        std::fs::create_dir_all(empty.join(dir)).unwrap();
+    }
     std::fs::write(&file, unit_text(&empty)).unwrap();
     systemctl(&["daemon-reload"]);
     let skipped = std::process::Command::new("systemctl")
@@ -2914,7 +2955,7 @@ fn a_run_cannot_reach_the_kernel_keyrings() {
     if !should_run() {
         return;
     }
-    let world = World::new(61500, None, Vec::new());
+    let world = World::new(59500, None, Vec::new());
     let script = format!(
         "exec {} - <<'PY'\n\
          import ctypes, platform\n\

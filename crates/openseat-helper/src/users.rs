@@ -66,8 +66,9 @@ pub struct AccountsLock {
 /// Why the lock on the accounts was not taken.
 #[derive(Debug)]
 pub enum LockError {
-    /// Another holder kept it for the whole wait.
-    Held(Duration),
+    /// Another writer kept it for the whole wait; what its holder noted
+    /// in the lock file, if anything.
+    Held(Duration, Option<String>),
     /// The lock file cannot be made, opened or locked.
     Io(std::io::Error),
 }
@@ -75,25 +76,36 @@ pub enum LockError {
 impl std::fmt::Display for LockError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            LockError::Held(wait) => write!(
-                f,
-                "another process (`openseat-helper restore-accounts`, run by \
-                 openseat-helper-accounts.service) held it for {} seconds",
-                wait.as_secs_f64()
-            ),
+            LockError::Held(wait, holder) => {
+                write!(
+                    f,
+                    "another writer of the accounts held their lock for {} seconds",
+                    wait.as_secs_f64()
+                )?;
+                match holder {
+                    Some(holder) => write!(f, " (its holder: {holder})"),
+                    None => Ok(()),
+                }
+            }
             LockError::Io(e) => e.fmt(f),
         }
     }
 }
 
+/// The most of a holder's note that is read back.
+const MAX_HOLDER_NOTE: u64 = 200;
+
 /// Takes the lock on the accounts in `dir`, waiting at most `wait` for
-/// another holder. Makes the directory when it is missing.
+/// another holder. Makes the directory when it is missing. `holder` says
+/// who takes it and for what; it is written into the lock file, so that
+/// a writer that waits in vain can say what held it. Only root can write
+/// there.
 ///
 /// The lock is `flock`'s, which belongs to the open file: a thread that
 /// takes it while another open of the file in this same process holds it
-/// waits for that one too. So a holder of [`crate::request::Helper`]'s
-/// lock, which includes this one, never takes it a second time.
-pub fn lock_accounts(dir: &Path, wait: Duration) -> Result<AccountsLock, LockError> {
+/// waits for that one too, so no holder takes it a second time. It is
+/// held only while accounts are read or written (C130(4)).
+pub fn lock_accounts(dir: &Path, wait: Duration, holder: &str) -> Result<AccountsLock, LockError> {
     make_dir(dir).map_err(LockError::Io)?;
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -107,16 +119,36 @@ pub fn lock_accounts(dir: &Path, wait: Duration) -> Result<AccountsLock, LockErr
     let deadline = Instant::now() + wait;
     loop {
         match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return Ok(AccountsLock { _file: file }),
+            Ok(()) => {
+                // A note that cannot be written is no reason to fail.
+                let _ = file.set_len(0);
+                let _ = std::os::unix::fs::FileExt::write_all_at(&file, holder.as_bytes(), 0);
+                return Ok(AccountsLock { _file: file });
+            }
             Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR) => {
                 if Instant::now() >= deadline {
-                    return Err(LockError::Held(wait));
+                    return Err(LockError::Held(wait, holder_note(&file)));
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => return Err(LockError::Io(e.into())),
         }
     }
+}
+
+/// What the holder of the lock wrote into the lock file: printable
+/// characters only, at most [`MAX_HOLDER_NOTE`] bytes.
+fn holder_note(file: &std::fs::File) -> Option<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let mut file = file;
+    std::io::Seek::rewind(&mut file).ok()?;
+    file.take(MAX_HOLDER_NOTE).read_to_end(&mut bytes).ok()?;
+    let note: String = String::from_utf8_lossy(&bytes)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    (!note.trim().is_empty()).then(|| note.trim().to_owned())
 }
 
 /// A temporary name in the records' directory that no other process, and
@@ -297,11 +329,11 @@ mod tests {
     fn the_lock_on_the_accounts_waits_for_its_holder() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("userdb");
-        let held = lock_accounts(&db, ACCOUNTS_LOCK_WAIT).unwrap();
+        let held = lock_accounts(&db, ACCOUNTS_LOCK_WAIT, "a test (the holder)").unwrap();
         let (sent, waited) = std::sync::mpsc::channel();
         let other = db.clone();
         let thread = std::thread::spawn(move || {
-            let _lock = lock_accounts(&other, ACCOUNTS_LOCK_WAIT).unwrap();
+            let _lock = lock_accounts(&other, ACCOUNTS_LOCK_WAIT, "a test").unwrap();
             sent.send(()).unwrap();
         });
         assert!(
@@ -322,12 +354,12 @@ mod tests {
     fn the_wait_for_the_lock_on_the_accounts_ends() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("userdb");
-        let held = lock_accounts(&db, ACCOUNTS_LOCK_WAIT).unwrap();
+        let held = lock_accounts(&db, ACCOUNTS_LOCK_WAIT, "a test (the holder)").unwrap();
         let started = Instant::now();
         let (sent, answered) = std::sync::mpsc::channel();
         let other = db.clone();
         std::thread::spawn(move || {
-            let _ = sent.send(lock_accounts(&other, Duration::from_millis(300)).err());
+            let _ = sent.send(lock_accounts(&other, Duration::from_millis(300), "a test").err());
         });
         // Without a limit it would wait for as long as the lock is held.
         let Ok(error) = answered.recv_timeout(Duration::from_secs(5)) else {
@@ -336,12 +368,19 @@ mod tests {
         };
         let took = started.elapsed();
         let error = error.expect("the lock was taken twice");
-        assert!(matches!(error, LockError::Held(_)), "{error}");
-        assert!(error.to_string().contains("restore-accounts"), "{error}");
+        assert!(matches!(error, LockError::Held(..)), "{error}");
+        // It says what held the lock, as its holder noted it, and blames
+        // no one else (C130(4)).
+        assert!(
+            error
+                .to_string()
+                .contains("its holder: a test (the holder)"),
+            "{error}"
+        );
         assert!(took >= Duration::from_millis(300), "{took:?}");
         assert!(took < Duration::from_secs(5), "{took:?}");
         drop(held);
-        lock_accounts(&db, Duration::from_millis(300)).unwrap();
+        lock_accounts(&db, Duration::from_millis(300), "a test").unwrap();
     }
 
     #[test]

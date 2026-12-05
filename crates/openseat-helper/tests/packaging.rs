@@ -332,16 +332,28 @@ fn the_accounts_are_written_early_in_the_boot_before_any_dynamic_user_can_start(
     // It requires no mount and is ordered after the local file systems
     // only, so that a data directory on a network mount, which comes
     // after the network and so after sysinit.target, makes no ordering
-    // cycle (C128(10)). While the packaged data directory, the default
-    // of `server.data_dir`, is empty, it does nothing.
+    // cycle (C128(10)).
     let default_data = openseat_types::config::HubConfig::parse(&packaged("hub.toml.example"))
         .unwrap()
         .server
         .data_dir;
+    // It runs when a directory that holds stored ids is not empty, not
+    // on the data directory, which the package's tmpfiles.d fills with
+    // empty directories (C130(5)).
+    let data = default_data.to_str().unwrap();
     assert_eq!(
         values(&unit, "ConditionDirectoryNotEmpty"),
-        [default_data.to_str().unwrap()]
+        ["spaces", "builds", "envs", "moving"].map(|dir| format!("|{data}/{dir}"))
     );
+    let tmpfiles = packaged("openseat.tmpfiles");
+    for dir in ["spaces", "builds", "envs", "moving"] {
+        assert!(
+            tmpfiles.contains(&format!("{data}/{dir} ")),
+            "{dir} is not made by tmpfiles.d"
+        );
+    }
+    // It claims no ordering it does not have.
+    assert!(!unit.contains("after the data directory's mount"));
     for pulls in [
         "RequiresMountsFor",
         "WantsMountsFor",

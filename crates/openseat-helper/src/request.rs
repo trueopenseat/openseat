@@ -318,8 +318,6 @@ pub struct Caller {
 
 /// The helper's lock, held until dropped; see [`Helper::lock`].
 pub(crate) struct Locked<'a> {
-    // Dropped first: the file lock goes before the mutex.
-    _accounts: Option<users::AccountsLock>,
     _guard: std::sync::MutexGuard<'a, ()>,
 }
 
@@ -670,51 +668,46 @@ impl Helper {
         }
     }
 
-    /// The helper's lock: its own threads by a mutex, and every other
-    /// process that writes accounts (`restore-accounts`, run by the early
-    /// unit) by the lock file in the records' directory (C124(9)).
+    /// The helper's lock: a mutex that serialises its own threads' work
+    /// on the trees and units, walks of trees included. It does not hold
+    /// the lock file on the accounts (C130(4)): that is taken only around
+    /// a read or write of accounts ([`Self::lock_accounts`]), so a long
+    /// step under this lock, such as the removal of a large space, does
+    /// not make a start of another space answer "busy". A thread that
+    /// waits for this mutex waits as long as its holder works.
     ///
-    /// The mutex comes first, then the file; the early unit takes only
-    /// the file, and [`Self::account`] only the file, without the mutex,
-    /// so no two holders wait for each other in turn. Nothing that holds
-    /// this lock takes the file again (see [`users::lock_accounts`]).
-    /// The file is waited for at most [`Policy::accounts_lock_wait`]: then
-    /// the request answers "busy" (C128(11)), and the threads queued on
-    /// the mutex behind it each wait at most as long again.
+    /// It does not fail; it gives [`Done`] so that its callers stay as
+    /// they are.
     pub(crate) fn lock(&self) -> Done<Locked<'_>> {
-        let guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
-        let accounts = self.lock_accounts()?;
-        Ok(Locked {
-            _accounts: accounts,
-            _guard: guard,
-        })
+        Ok(self.mutex())
     }
 
-    /// [`Self::lock`] for a clean-up, which has no answer to give "busy"
-    /// in: when the lock file stays held, that is logged and the mutex
-    /// alone is held.
-    pub(crate) fn lock_even_if_busy(&self) -> Locked<'_> {
-        let guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
-        let accounts = self.lock_accounts().unwrap_or_else(|refusal| {
-            self.log.write(&Record::new(Event::Failed, refusal.message));
-            None
-        });
+    /// [`Self::lock`], for a clean-up that has no answer to give.
+    pub(crate) fn mutex(&self) -> Locked<'_> {
         Locked {
-            _accounts: accounts,
-            _guard: guard,
+            _guard: self.files.lock().unwrap_or_else(|e| e.into_inner()),
         }
     }
 
-    /// The lock file on the accounts alone. Busy when another holder kept
-    /// it for the whole wait. When it cannot be made or opened, the
-    /// failure is logged and nothing is held, as before the lock existed.
-    fn lock_accounts(&self) -> Done<Option<users::AccountsLock>> {
-        match users::lock_accounts(&self.policy.userdb, self.policy.accounts_lock_wait) {
+    /// The lock file on the accounts, shared with `restore-accounts` (the
+    /// early unit), held while accounts are read or written and never
+    /// through a walk or another long step (C130(4)); `what` says for
+    /// what, in the note a waiting writer reads. Busy when another writer
+    /// kept it for [`Policy::accounts_lock_wait`]. When it cannot be made
+    /// or opened, the failure is logged and nothing is held, as before
+    /// the lock existed.
+    ///
+    /// No thread waits on itself: nothing takes the file while it holds
+    /// it, and nothing that holds it waits for the mutex. A thread that
+    /// holds the mutex may wait here for at most that long.
+    fn lock_accounts(&self, what: &str) -> Done<Option<users::AccountsLock>> {
+        let holder = format!("openseat-helper (pid {}), {what}", std::process::id());
+        match users::lock_accounts(&self.policy.userdb, self.policy.accounts_lock_wait, &holder) {
             Ok(lock) => Ok(Some(lock)),
-            Err(e @ users::LockError::Held(_)) => Err(Refusal::new(
+            Err(e @ users::LockError::Held(..)) => Err(Refusal::new(
                 HelperErrorCode::Busy,
                 format!(
-                    "the accounts in `{}` are being written: {e}; ask again",
+                    "the accounts in `{}` are locked: {e}; ask again",
                     self.policy.userdb.display()
                 ),
             )),
@@ -801,16 +794,30 @@ impl Helper {
     }
 
     /// systemd starts a unit only as a user that has an account. Takes
-    /// the lock file on the accounts while it writes (C128(11)); call
-    /// without the helper's lock, else [`Self::account_held`].
+    /// the lock file on the accounts while it writes (C128(11)).
     pub(crate) fn account(&self, user: Owner) -> Done<()> {
-        let _accounts = self.lock_accounts()?;
-        self.account_held(user)
+        let _accounts = self.lock_accounts(&format!("writing the account of id {}", user.uid))?;
+        users::ensure_account(&self.policy.userdb, user.uid).map_err(Refusal::failed)
     }
 
-    /// [`Self::account`], with the helper's lock held.
-    pub(crate) fn account_held(&self, user: Owner) -> Done<()> {
-        users::ensure_account(&self.policy.userdb, user.uid).map_err(Refusal::failed)
+    /// Removes the account of `uid`, under the lock file on the accounts.
+    pub(crate) fn remove_account(&self, uid: u32) -> Done<()> {
+        let _accounts = self.lock_accounts(&format!("removing the account of id {uid}"))?;
+        users::remove_account(&self.policy.userdb, uid);
+        Ok(())
+    }
+
+    /// [`Self::remove_account`] for a step that has no answer to give
+    /// "busy" in: when the lock file stays held, that is logged and the
+    /// account is removed all the same.
+    pub(crate) fn remove_account_even_if_busy(&self, uid: u32) {
+        let _accounts = self
+            .lock_accounts(&format!("removing the account of id {uid}"))
+            .unwrap_or_else(|refusal| {
+                self.log.write(&Record::new(Event::Failed, refusal.message));
+                None
+            });
+        users::remove_account(&self.policy.userdb, uid);
     }
 
     pub(crate) fn open_log(&self, data: &OwnedFd, directory: &str, name: String) -> Done<OwnedFd> {
@@ -1424,7 +1431,11 @@ impl Helper {
 /// could not be done and every collision found.
 pub fn restore_accounts(policy: &Policy) -> Vec<String> {
     // Not beside a helper that writes or removes accounts (C124(9)).
-    let _lock = match users::lock_accounts(&policy.userdb, policy.accounts_lock_wait) {
+    let holder = format!(
+        "openseat-helper restore-accounts (pid {}), writing the accounts again",
+        std::process::id()
+    );
+    let _lock = match users::lock_accounts(&policy.userdb, policy.accounts_lock_wait, &holder) {
         Ok(lock) => lock,
         Err(e) => {
             return vec![format!(
@@ -1605,8 +1616,9 @@ impl Helper {
     /// [`restore_accounts`] under the helper's lock, as the helper does
     /// when it starts.
     pub fn restore_accounts(&self) -> Vec<String> {
-        let _guard = match self.lock() {
-            Ok(guard) => guard,
+        let _guard = self.mutex();
+        let _accounts = match self.lock_accounts("writing the accounts again at its start") {
+            Ok(accounts) => accounts,
             Err(refusal) => return vec![refusal.message],
         };
         restore_accounts_locked(&self.policy)
@@ -1646,7 +1658,11 @@ impl Helper {
                     break;
                 }
                 let user = Owner { uid: id, gid: id };
-                self.account_held(user)?;
+                // The lock file only for the account and the look at
+                // systemd's list, not for the questions to the name
+                // service (C130(4)).
+                let _accounts = self.lock_accounts(&format!("writing the account of id {id}"))?;
+                users::ensure_account(&self.policy.userdb, id).map_err(Refusal::failed)?;
                 let dynamic = ids::dynamic_ids(&self.policy.dynamic_uid_dir);
                 if !dynamic.as_ref().is_ok_and(|dynamic| !dynamic.contains(&id)) {
                     users::remove_account(&self.policy.userdb, id);
@@ -1756,7 +1772,7 @@ impl Helper {
         }
         // The account goes first, then the directories that hold the id.
         for uid in &users {
-            users::remove_account(&self.policy.userdb, *uid);
+            self.remove_account(*uid)?;
         }
         if let Some(spaces) = &spaces
             && let Some(removal) = files::remove_tree(spaces, OsStr::new(&name))?
@@ -1837,7 +1853,7 @@ impl Helper {
                 if let Some(stat) = files::stat_at(&builds, OsStr::new(&build.to_string()))?
                     && self.policy.in_range(stat.st_uid)
                 {
-                    users::remove_account(&self.policy.userdb, stat.st_uid);
+                    self.remove_account(stat.st_uid)?;
                 }
                 if let Some(removal) = files::remove_tree(&builds, OsStr::new(&build.to_string()))?
                 {
@@ -1900,7 +1916,9 @@ impl Helper {
         if let Some(removal) = files::remove_tree(&builds, OsStr::new(&name))? {
             self.note_removal(&subject, &removal);
         }
-        users::remove_account(&self.policy.userdb, user.uid);
+        // The build's directory is gone: "busy" now would leave the Hub
+        // asking about a build that is finished.
+        self.remove_account_even_if_busy(user.uid);
         Ok(Reply::Done)
     }
 }
@@ -2370,7 +2388,7 @@ impl Helper {
         // look first: no unit or process of the id when it is freed (J8).
         if let Some(user) = user {
             self.refuse_while_in_use(user)?;
-            users::remove_account(&self.policy.userdb, user.uid);
+            self.remove_account(user.uid)?;
         }
         files::give_top(&tree, user, hub)?;
         self.move_step(MoveStep::HandOverIdFreed);

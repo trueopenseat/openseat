@@ -5579,3 +5579,60 @@ Decision C128, points (8) to (12).
   `run.cancelled` event as soon as the run's state was `cancelled`. Events
   are queued after the state is stored and are never written with it, so
   the test now waits for the event.
+
+### Stage 4, piece 4.3-J: changed after its sixth review
+
+Decision C130, points (3) to (6).
+
+- Every thread's ids count (C130(3)). `/proc/<pid>/status` shows the ids
+  of the first thread only, and a thread can change its own ids with the
+  raw system call. When a process has more than one thread (`Threads:`),
+  or its first thread has ended, the helper also reads
+  `/proc/<pid>/task/<tid>/status` of every other thread, and the process
+  holds every id found there: for the choice of a free id, the start
+  check and `in_use`. A thread that is gone holds nothing; one that
+  cannot be read fails the list, as a process does. A process reaped
+  while its threads are listed is gone, not unreadable (C130(6)).
+- The lock file on the accounts is held only while accounts are read or
+  written (C130(4)). `Helper::lock` is now the helper's mutex alone; the
+  file is taken by `account()`, by `remove_account()`, for each id that
+  `free_ids` writes (not while it asks the name service), and for the
+  helper's own restore of the accounts at its start. A removal of a
+  large space or the end of a build no longer makes the starts of other
+  spaces answer "busy". The order is always the mutex first, then the
+  file, and nothing that holds the file takes it again or waits for the
+  mutex, so no thread waits on itself. Each holder notes in the lock
+  file who it is and what it does; a writer that waits in vain says
+  that the accounts are locked and what the holder noted, and names no
+  unit. `finish_build` and a probe's clean-up, which have no "busy" to
+  give, remove the account all the same when the file stays held, and
+  log that. `lock_even_if_busy` is gone (`mutex()` is its plain form).
+- The early unit runs when one of the directories that hold the stored
+  ids (`spaces`, `builds`, `envs`, `moving` of the data directory) is
+  not empty, and is skipped when all are (C130(5)). The condition on the
+  data directory itself was never false on a packaged host, since the
+  package's `tmpfiles.d` makes those directories. The unit's comments,
+  `platforms.md` and `packaging/README.md` no longer say that the helper
+  writes the accounts after the data directory's mount: nothing orders
+  it so. The drop-in for another data directory names the four
+  directories.
+- `getent`'s first process is given 5 seconds to end after its group was
+  killed; a process that does not end (an uninterruptible wait) is left
+  unreaped and the failure says so, instead of holding the helper's lock
+  for ever (C130(6)).
+- The host tests use ids from 59000 to 60999, below the helper's default
+  range, except the one test that needs an id systemd gives to dynamic
+  users, and remove only the accounts written for them: those of the
+  spaces and builds they prepared, and those they wrote themselves
+  (C130(6)). The early unit's test models the mount point as tmpfiles.d
+  leaves it: its directories made, and empty.
+- Tests:
+  - `a_thread_that_runs_as_another_id_holds_that_id` and
+    `a_getent_that_does_not_end_when_killed_is_not_waited_for_without_end`
+    (`ids.rs`); `the_wait_for_the_lock_on_the_accounts_ends` now also
+    checks the holder's note (`users.rs`);
+  - `a_thread_that_runs_as_the_space_s_id_holds_it` and
+    `a_start_during_a_long_removal_of_another_space_is_not_busy`
+    (`tests/hostile.rs`); `a_start_waits_for_the_lock_on_the_accounts_and_then_answers_busy`
+    now checks the new message;
+  - the early unit's conditions in `tests/packaging.rs`.
