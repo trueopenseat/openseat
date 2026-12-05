@@ -951,13 +951,32 @@ fn read_private_file(
 ) -> Result<Vec<u8>, ConfigError> {
     use std::io::Read;
     let shown = path.display();
+    // The kind first: opening a named pipe would wait for a writer, and
+    // the start would hang without a word.
+    let before = std::fs::metadata(path)
+        .map_err(|e| fail(key, format!("{shown} cannot be opened ({})", e.kind())))?;
+    if !before.is_file() {
+        return Err(fail(key, format!("{shown} is not a file")));
+    }
     let file = std::fs::File::open(path)
         .map_err(|e| fail(key, format!("{shown} cannot be opened ({})", e.kind())))?;
     let meta = file
         .metadata()
         .map_err(|e| fail(key, format!("{shown} cannot be read ({})", e.kind())))?;
-    if !meta.is_file() {
-        return Err(fail(key, format!("{shown} is not a file")));
+    // The checks below are of the file opened, which must be the one
+    // looked at.
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() == meta.dev() && before.ino() == meta.ino()
+    };
+    #[cfg(not(unix))]
+    let same = true;
+    if !meta.is_file() || !same {
+        return Err(fail(
+            key,
+            format!("{shown} changed while it was read; try again"),
+        ));
     }
     #[cfg(unix)]
     {
@@ -5904,6 +5923,37 @@ mod database_tests {
         // as Kubernetes mounts its secrets.
         let read = reading(&link_to_fine, uid).unwrap().unwrap();
         assert_eq!(read.expose(), "Very-Secret-Value");
+    }
+
+    /// A named pipe, or a link to one, is refused at once: opening it
+    /// would wait for a writer and hang the start.
+    #[test]
+    fn a_named_pipe_is_refused_without_waiting_for_a_writer() {
+        let scratch = Scratch::new("fifo");
+        let uid = scratch.uid();
+        let fifo = scratch.0.join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg("-m")
+            .arg("600")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let link = scratch.0.join("link-to-pipe");
+        std::os::unix::fs::symlink(&fifo, &link).unwrap();
+        for path in [fifo, link] {
+            let (done, answer) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(reading(&path, uid).map(|_| ()).unwrap_err().message);
+            });
+            let message = answer
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the pipe was refused without waiting");
+            assert!(
+                message.contains("database.password_file") && message.contains("not a file"),
+                "{message}"
+            );
+        }
     }
 
     #[test]
