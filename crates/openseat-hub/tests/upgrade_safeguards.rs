@@ -12,11 +12,12 @@ mod types_dir;
 
 include!("common/safeguards_hub.rs");
 
-/// Undoes the nineteenth migration (C126), the index before its table;
+/// Undoes the nineteenth migration (C126, C131), the index before its table;
 /// then [`UNDO_18`].
-const UNDO_19: [&str; 4] = [
+const UNDO_19: [&str; 5] = [
     "DROP INDEX remains_tried_at",
     "DROP TABLE remains",
+    "ALTER TABLE rebuild_spaces DROP COLUMN from_backend",
     "ALTER TABLE rebuild_spaces DROP COLUMN held_since",
     "DELETE FROM schema_migrations WHERE number = 19",
 ];

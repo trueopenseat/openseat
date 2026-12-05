@@ -3,8 +3,9 @@
 //! backend (C81, C125(6)).
 
 use super::{T0, bundle, environment, space, user, version};
-use crate::model::{ImageRow, StoredImageState, StoredUid};
+use crate::model::{ImageRow, Remain, RemainKind, StoredImageState, StoredUid};
 use crate::repo::{Store, StoreError};
+use openseat_types::event::Event;
 use openseat_types::id::SpaceId;
 
 const FIRST: u32 = 10_000;
@@ -117,8 +118,11 @@ pub async fn container_uids_are_the_lowest_free<S: Store>(store: &S) {
 }
 
 /// A deleted space's id is being released: it is still the space's, read
-/// for the removal of its trees, and given to nobody until it is released
-/// (C125(1)). Both deletions move it in their own transaction.
+/// for the removal of its trees, and given to nobody until the step that
+/// deletes the last row of remains for its data releases it (C125(1),
+/// C132(1)). The plain deletions refuse a space that holds an id; the
+/// deletion that leaves rows of remains writes a row of its data when the
+/// caller gives none.
 pub async fn a_deleted_space_s_id_is_held_until_it_is_released<S: Store>(store: &S) {
     let owner = user("ada");
     store.insert_user(&owner).await.unwrap();
@@ -135,23 +139,60 @@ pub async fn a_deleted_space_s_id_is_held_until_it_is_released<S: Store>(store: 
     let alloc = |id: SpaceId| store.allocate_container_uid(id, FIRST, LAST);
     assert_eq!(alloc(one.id).await.unwrap(), Some(FIRST));
     assert_eq!(alloc(two.id).await.unwrap(), Some(FIRST + 1));
+    let data = |space: &crate::model::Space, backend: Option<&str>| {
+        Remain::new(
+            space.id,
+            space.name.as_str(),
+            backend,
+            RemainKind::Data,
+            None,
+            T0,
+        )
+    };
 
-    // While the space exists its id cannot be released.
+    // The plain deletions refuse a space that holds an id.
+    let at = store.space(one.id).await.unwrap().unwrap().revision;
     assert!(matches!(
-        store.release_container_uid(one.id).await,
+        store.delete_space(one.id, at).await,
         Err(StoreError::Invalid(_))
     ));
-    assert_eq!(store.container_uid(one.id).await.unwrap(), Some(FIRST));
+    assert!(matches!(
+        store.delete_space_cascade(one.id, at).await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(store.space(one.id).await.unwrap().is_some());
 
-    // Deleted with its cascade: the id is being released, and still read.
-    let at = store.space(one.id).await.unwrap().unwrap().revision;
-    store.delete_space_cascade(one.id, at).await.unwrap();
+    // Deleted with rows of its data on two backends: the id is being
+    // released, still read, and given to nobody.
+    let event = Event::new("space.deleted", T0).space(one.id);
+    let rows = [data(one, Some("a")), data(one, Some("b"))];
+    assert!(
+        store
+            .delete_space_leaving(one.id, at, &rows, &event)
+            .await
+            .unwrap()
+    );
     assert_eq!(store.space(one.id).await.unwrap(), None);
     assert_eq!(store.container_uid(one.id).await.unwrap(), Some(FIRST));
-    // Deleted without it: the same.
+    // Deleted with no row of its data given: the store writes one, on no
+    // backend, as none is recorded for the space.
     let at = store.space(two.id).await.unwrap().unwrap().revision;
-    store.delete_space(two.id, at).await.unwrap();
-    assert_eq!(store.container_uid(two.id).await.unwrap(), Some(FIRST + 1));
+    let event = Event::new("space.deleted", T0).space(two.id);
+    assert!(
+        store
+            .delete_space_leaving(two.id, at, &[], &event)
+            .await
+            .unwrap()
+    );
+    let written: Vec<_> = store
+        .remains_of(two.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.kind == RemainKind::Data)
+        .collect();
+    assert_eq!(written.len(), 1, "{written:#?}");
+    assert_eq!(written[0].backend, None);
     assert_eq!(
         store.container_uids().await.unwrap(),
         [
@@ -173,15 +214,31 @@ pub async fn a_deleted_space_s_id_is_held_until_it_is_released<S: Store>(store: 
     // A deleted space is given nothing new.
     assert_eq!(alloc(one.id).await, Err(StoreError::NotFound));
 
-    // Released once its trees are gone: free again, and the deleted
+    // The first row of its data deleted: a row is left, the id is kept.
+    assert!(store.delete_remain(&rows[0]).await.unwrap());
+    assert_eq!(store.container_uid(one.id).await.unwrap(), Some(FIRST));
+    // A deletion that finds no row releases nothing.
+    assert!(!store.delete_remain(&rows[0]).await.unwrap());
+    assert_eq!(store.container_uid(one.id).await.unwrap(), Some(FIRST));
+    // The last: released in the same step, free again, and the deleted
     // space is not known any more.
-    store.release_container_uid(one.id).await.unwrap();
+    assert!(store.delete_remain(&rows[1]).await.unwrap());
     assert_eq!(store.container_uid(one.id).await, Err(StoreError::NotFound));
     assert_eq!(alloc(four.id).await.unwrap(), Some(FIRST));
-    // Releasing again, or a space that never had an id, changes nothing.
-    store.release_container_uid(one.id).await.unwrap();
-    store.release_container_uid(SpaceId::new()).await.unwrap();
     assert_eq!(store.container_uid(two.id).await.unwrap(), Some(FIRST + 1));
+    assert!(store.delete_remain(&written[0]).await.unwrap());
+    assert_eq!(store.container_uid(two.id).await, Err(StoreError::NotFound));
+
+    // A row of the data of a space that lives (a move's) ends, and the
+    // space keeps its id in use.
+    let left = data(three, Some("a"));
+    assert!(store.insert_remain(&left).await.unwrap());
+    assert!(store.delete_remain(&left).await.unwrap());
+    assert_eq!(
+        store.container_uid(three.id).await.unwrap(),
+        Some(FIRST + 2)
+    );
+
     // A space without an id is deleted as before.
     let five = space("five", &owner);
     store.insert_space(&five).await.unwrap();

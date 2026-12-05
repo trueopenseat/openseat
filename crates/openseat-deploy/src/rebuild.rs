@@ -241,6 +241,7 @@ impl<S: Store + 'static> Deployer<S> {
                     deployment_id: None,
                     reason,
                     held_since: None,
+                    from_backend: None,
                 },
             )
             .collect();

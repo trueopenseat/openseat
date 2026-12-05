@@ -41,6 +41,7 @@ fn rebuild_space_from(row: &SqliteRow) -> StoreResult<RebuildSpaceRow> {
         deployment_id: parsed_opt(row, "deployment_id")?,
         reason: get(row, "reason")?,
         held_since: get(row, "held_since")?,
+        from_backend: get(row, "from_backend")?,
     })
 }
 
@@ -283,8 +284,8 @@ impl RebuildRepo for SqliteStore {
 fn insert_space(space: &RebuildSpaceRow) -> super::Query<'static> {
     sqlx::query(
         "INSERT INTO rebuild_spaces (rebuild_id, space_id, space_name, position, state, phase,
-            deployment_id, reason, held_since)
-         SELECT ?, id, ?, ?, ?, ?, ?, ?, ? FROM spaces WHERE id = ?",
+            deployment_id, reason, held_since, from_backend)
+         SELECT ?, id, ?, ?, ?, ?, ?, ?, ?, ? FROM spaces WHERE id = ?",
     )
     .bind(space.rebuild_id.to_string())
     .bind(space.space_name.to_string())
@@ -294,6 +295,7 @@ fn insert_space(space: &RebuildSpaceRow) -> super::Query<'static> {
     .bind(space.deployment_id.map(|d| d.to_string()))
     .bind(space.reason.clone())
     .bind(space.held_since)
+    .bind(space.from_backend.clone())
     .bind(space.space_id.to_string())
 }
 
@@ -329,7 +331,7 @@ pub(crate) async fn update_space_in(
     let changed = execute(
         sqlx::query(
             "UPDATE rebuild_spaces SET state = ?, phase = ?, deployment_id = ?, reason = ?,
-                held_since = ?
+                held_since = ?, from_backend = ?
              WHERE rebuild_id = ? AND space_id = ?
                AND (? OR (? AND state IN ('waiting', 'deploying'))
                     OR (? AND state = 'deploying'))",
@@ -339,6 +341,7 @@ pub(crate) async fn update_space_in(
         .bind(row.deployment_id.map(|d| d.to_string()))
         .bind(row.reason.clone())
         .bind(row.held_since)
+        .bind(row.from_backend.clone())
         .bind(rebuild_id.clone())
         .bind(space_id.clone())
         .bind(running)

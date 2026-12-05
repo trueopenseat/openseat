@@ -507,8 +507,8 @@ cases! {
         conformance::images::images_gone_and_unused_are_forgotten,
     remains_a_deletion_leaves_its_rows_in_one_step =>
         conformance::remains::a_deletion_leaves_its_rows_in_one_step,
-    remains_a_move_towards_a_backend_ends_its_remains_there =>
-        conformance::remains::a_move_towards_a_backend_ends_its_remains_there,
+    remains_a_move_writes_and_ends_its_rows_with_its_phase =>
+        conformance::remains::a_move_writes_and_ends_its_rows_with_its_phase,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -593,8 +593,8 @@ fn translated(sqlite: &str) -> String {
 fn migration_19_is_sqlite_s_translated() {
     let sqlite = statements(include_str!("../migrations/sqlite/0019_remains.sql"));
     let postgres = statements(include_str!("../migrations/postgres/0019_remains.sql"));
-    assert_eq!(sqlite.len(), 3, "{sqlite:#?}");
-    assert!(sqlite[1].ends_with(") STRICT"));
+    assert_eq!(sqlite.len(), 4, "{sqlite:#?}");
+    assert!(sqlite[2].ends_with(") STRICT"));
     let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
     assert_eq!(postgres, want);
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
@@ -615,6 +615,7 @@ fn migration_18_is_sqlite_s_translated() {
 /// of the SQLite tests do there: what the baseline at 17 had is left.
 const UNDO_18: &str = "DROP INDEX remains_tried_at;
     DROP TABLE remains;
+    ALTER TABLE rebuild_spaces DROP COLUMN from_backend;
     ALTER TABLE rebuild_spaces DROP COLUMN held_since;
     DELETE FROM schema_migrations WHERE number = 19;
     DROP TABLE images;
@@ -1296,14 +1297,13 @@ const WRITE_METHODS: &[&str] = &[
     "finish_rebuild",
     "end_rebuild",
     "allocate_container_uid",
-    "release_container_uid",
     "record_image",
     "forget_images",
     "delete_space_leaving",
     "insert_remain",
     "note_remain_try",
     "delete_remain",
-    "update_rebuild_space_towards",
+    "update_rebuild_space_remains",
 ];
 
 const POLICY: AttemptPolicy = AttemptPolicy {

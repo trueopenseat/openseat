@@ -4,9 +4,9 @@
 use super::events::INSERT_EVENTS;
 use super::rebuilds::update_space_in;
 use super::spaces::delete_cascade_in;
-use super::tx::End;
+use super::tx::{End, Tx, TxResult};
 use super::{PgStore, get, parsed, sql, word};
-use crate::model::{Millis, RebuildSpaceRow, Remain, RemainKind};
+use crate::model::{Millis, RebuildSpaceRow, Remain, RemainKind, RemainLogs};
 use crate::repo::{RemainsRepo, StoreError, StoreResult};
 use openseat_types::event::Event;
 use openseat_types::id::SpaceId;
@@ -14,8 +14,8 @@ use sqlx::postgres::PgRow;
 
 /// The one statement of `insert_remain` (kind R): the row's key decides.
 const INSERT_REMAIN: &str = "INSERT INTO remains (space_id, space_name, backend, kind, item,
-        since, tries, tried_at, last_error)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        since, tries, tried_at, last_error, logs)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
      ON CONFLICT DO NOTHING";
 
 fn remain_from(row: &PgRow) -> StoreResult<Remain> {
@@ -31,8 +31,115 @@ fn remain_from(row: &PgRow) -> StoreResult<Remain> {
         tries: get(row, "tries")?,
         tried_at: get(row, "tried_at")?,
         last_error: get(row, "last_error")?,
+        logs: RemainLogs::from_text(&get::<String, _>(row, "logs")?),
     })
 }
+
+fn id_from(row: &PgRow) -> StoreResult<String> {
+    get(row, "id")
+}
+
+/// The rows of remains a deletion makes from the rows it deletes, in its
+/// transaction, before they go (C131(1), (9)): the Hub's own files of the
+/// space with the ids of its deployments' and runs' logs, and each private
+/// environment of the space on its backend. A row that is stored already
+/// is kept.
+pub(crate) async fn remains_of_cascade(
+    tx: &mut Tx<'_>,
+    id: &str,
+    leaving: Leaving,
+) -> TxResult<()> {
+    let since = leaving.since;
+    let deployments = tx
+        .all(
+            sql("SELECT id FROM deployments WHERE space_id = $1 ORDER BY id").bind(id),
+            id_from,
+        )
+        .await?;
+    let runs = tx
+        .all(
+            sql("SELECT id FROM runs WHERE space_id = $1 ORDER BY id").bind(id),
+            id_from,
+        )
+        .await?;
+    let logs = RemainLogs {
+        deployments: deployments.iter().filter_map(|d| d.parse().ok()).collect(),
+        runs: runs.iter().filter_map(|r| r.parse().ok()).collect(),
+    };
+    tx.execute(
+        sql(
+            "INSERT INTO remains (space_id, space_name, backend, kind, item, since, tries,
+                tried_at, last_error, logs)
+             SELECT id, name, '', 'files', '', $1, 0, NULL, NULL, $2 FROM spaces WHERE id = $3
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(since)
+        .bind(logs.to_text())
+        .bind(id),
+    )
+    .await?;
+    tx.execute(
+        sql(
+            "INSERT INTO remains (space_id, space_name, backend, kind, item, since, tries,
+                tried_at, last_error, logs)
+             SELECT e.private_space_id, s.name, COALESCE(e.backend, ''), 'environment', e.key,
+                $1, 0, NULL, NULL, ''
+             FROM environments e JOIN spaces s ON s.id = e.private_space_id
+             WHERE e.private_space_id = $2
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(since)
+        .bind(id),
+    )
+    .await?;
+    // A space that holds an id has at least one row of its data, so that
+    // its id is released only after what it owns is gone (C132(1)): on the
+    // backend recorded for it, or, with none recorded, a row that names no
+    // backend, which a pass ends at once.
+    if leaving.data_given {
+        return Ok(());
+    }
+    tx.execute(
+        sql(
+            "INSERT INTO remains (space_id, space_name, backend, kind, item, since, tries,
+                tried_at, last_error, logs)
+             SELECT s.id, s.name, COALESCE(s.backend, ''), 'data', '', $1, 0, NULL, NULL, ''
+             FROM spaces s
+             WHERE s.id = $2
+               AND EXISTS (SELECT 1 FROM container_uids WHERE space_id = $2)
+               AND NOT EXISTS (SELECT 1 FROM remains WHERE space_id = $2 AND kind = 'data')
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(since)
+        .bind(id),
+    )
+    .await?;
+    Ok(())
+}
+
+/// What a deletion that leaves rows of remains tells the cascade.
+#[derive(Clone, Copy)]
+pub(crate) struct Leaving {
+    /// The time of the rows.
+    pub since: Millis,
+    /// Whether the caller writes a row of the space's data itself.
+    pub data_given: bool,
+}
+
+/// The guard of a deletion of a row of remains (C132(1)): the space's
+/// container-side id, locked first, so that two deletions of its last
+/// rows of data at once are one after the other, and the second sees
+/// what the first deleted.
+pub(crate) const LOCK_UID_OF_REMAINS: &str =
+    "SELECT space_id FROM container_uids WHERE space_id = $1 FOR UPDATE";
+
+/// The release of a space's container-side id, in the step that deletes a
+/// row of its data: only when the space is gone, the id is being released,
+/// and no row of its data is left.
+const RELEASE: &str = "DELETE FROM container_uids
+     WHERE space_id = $1 AND state = 'releasing'
+       AND NOT EXISTS (SELECT 1 FROM spaces WHERE id = $1)
+       AND NOT EXISTS (SELECT 1 FROM remains WHERE space_id = $1 AND kind = 'data')";
 
 /// The four columns that name a row, as stored.
 fn named(remain: &Remain) -> (String, String, &'static str, String) {
@@ -56,6 +163,7 @@ fn insert(remain: &Remain) -> super::Query<'static> {
         .bind(remain.tries)
         .bind(remain.tried_at)
         .bind(remain.last_error.clone())
+        .bind(remain.logs.to_text())
 }
 
 impl RemainsRepo for PgStore {
@@ -67,6 +175,10 @@ impl RemainsRepo for PgStore {
         event: &Event,
     ) -> StoreResult<bool> {
         let key = id.to_string();
+        let leaving = Leaving {
+            since: event.created_at,
+            data_given: remains.iter().any(|r| r.kind == RemainKind::Data),
+        };
         let ids = vec![event.id.to_string()];
         let created = vec![event.created_at];
         let spaces = vec![event.space_id.map(|s| s.to_string())];
@@ -76,7 +188,7 @@ impl RemainsRepo for PgStore {
         let details = vec![event.detail.to_string()];
         let addrs = vec![event.source_addr.map(|a| a.to_string())];
         with_retry!(self, "delete_space_leaving", |tx| {
-            if !delete_cascade_in(tx, &key, revision).await? {
+            if !delete_cascade_in(tx, &key, revision, Some(leaving)).await? {
                 return Ok(End::Rollback(false));
             }
             tx.execute(
@@ -153,7 +265,10 @@ impl RemainsRepo for PgStore {
 
     async fn delete_remain(&self, remain: &Remain) -> StoreResult<bool> {
         let (space, backend, kind, item) = named(remain);
+        let data = remain.kind == RemainKind::Data;
         with_retry!(self, "delete_remain", |tx| {
+            // Kind O: the space's id, which the release decides on, first.
+            tx.guard_row(sql(LOCK_UID_OF_REMAINS).bind(&space)).await?;
             let deleted = tx
                 .execute(
                     sql("DELETE FROM remains
@@ -163,27 +278,39 @@ impl RemainsRepo for PgStore {
                     .bind(kind)
                     .bind(&item),
                 )
-                .await?;
-            Ok(End::Commit(deleted > 0))
+                .await?
+                > 0;
+            if deleted && data {
+                tx.execute(sql(RELEASE).bind(&space)).await?;
+            }
+            Ok(End::Commit(deleted))
         })
     }
 
-    async fn update_rebuild_space_towards(
+    async fn update_rebuild_space_remains(
         &self,
         row: &RebuildSpaceRow,
         now: Millis,
-        backend: &str,
+        written: &[Remain],
+        ended: &[Remain],
     ) -> StoreResult<()> {
-        let space = row.space_id.to_string();
-        with_retry!(self, "update_rebuild_space_towards", |tx| {
+        let ended: Vec<_> = ended.iter().map(named).collect();
+        with_retry!(self, "update_rebuild_space_remains", |tx| {
             update_space_in(tx, row, now).await?;
-            tx.execute(
-                sql("DELETE FROM remains
-                     WHERE space_id = $1 AND backend = $2 AND kind = 'data'")
-                .bind(&space)
-                .bind(backend),
-            )
-            .await?;
+            for remain in written {
+                tx.execute(insert(remain)).await?;
+            }
+            for (space, backend, kind, item) in &ended {
+                tx.execute(
+                    sql("DELETE FROM remains
+                         WHERE space_id = $1 AND backend = $2 AND kind = $3 AND item = $4")
+                    .bind(space)
+                    .bind(backend)
+                    .bind(*kind)
+                    .bind(item),
+                )
+                .await?;
+            }
             Ok(End::Commit(()))
         })
     }

@@ -2575,9 +2575,11 @@ impl<S: Store + 'static> Deployer<S> {
         Ok((ended, output))
     }
 
-    /// Ends every run of a space and forgets what it serves. For deleting
-    /// the space, after its last refusal: only the first read can fail.
-    pub(crate) async fn end_runs_of(&self, space: SpaceId) -> Result<()> {
+    /// Ends every run of a space, and answers how many were going. For
+    /// deleting the space, after its last refusal: only the first read can
+    /// fail. What the space serves is forgotten by the deletion once the
+    /// space is gone (C131(6)).
+    pub(crate) async fn end_runs_of(&self, space: SpaceId) -> Result<usize> {
         let inner = &self.inner;
         let unfinished: Vec<Run> = inner
             .store
@@ -2594,8 +2596,7 @@ impl<S: Store + 'static> Deployer<S> {
         for run in &unfinished {
             let _ = self.wait_run(run.id).await;
         }
-        inner.jobs.index.forget(space);
-        Ok(())
+        Ok(unfinished.len())
     }
 }
 

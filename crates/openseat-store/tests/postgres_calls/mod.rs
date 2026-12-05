@@ -23,7 +23,7 @@ use openseat_types::api::runs::RunState;
 use openseat_types::api::sources::FollowStop;
 use openseat_types::id::{
     BundleId, ConnectionId, ForeignBundleId, GrantId, InstanceId, IntegrationId, MailId, RebuildId,
-    RunId, SpaceId, VersionId,
+    RunId, VersionId,
 };
 
 /// Drops an answer the test does not look at.
@@ -564,7 +564,6 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                 .await
                 .unwrap(),
         ),
-        "release_container_uid" => store.release_container_uid(SpaceId::new()).await.unwrap(),
         "record_image" => store
             .record_image(&fx::images::image("containers", &hex(), "default"))
             .await
@@ -607,10 +606,18 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                 .await
                 .unwrap(),
         ),
-        "update_rebuild_space_towards" => {
+        "update_rebuild_space_remains" => {
             let row: RebuildSpaceRow = backends::rebuild_space(&backends::rebuild(owner), &sp, 0);
+            let on_b = Remain::new(sp.id, "x", Some("b"), RemainKind::Data, None, NOW);
             // No such rebuild: refused, after the statements.
-            let _ = store.update_rebuild_space_towards(&row, NOW, "b").await;
+            let _ = store
+                .update_rebuild_space_remains(
+                    &row,
+                    NOW,
+                    std::slice::from_ref(&on_b),
+                    std::slice::from_ref(&on_b),
+                )
+                .await;
         }
         _ => return false,
     }

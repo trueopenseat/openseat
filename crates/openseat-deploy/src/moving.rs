@@ -152,9 +152,12 @@ pub(crate) struct Moves {
     /// The spaces deleted while a move held them: their tries end, and
     /// nothing of a move begins for them again.
     deleted: Mutex<HashSet<SpaceId>>,
-    /// The spaces whose rows of remains are being worked on (C126): one
-    /// worker per space at a time.
-    pub(crate) remains_working: Mutex<HashSet<SpaceId>>,
+    /// The rows of remains being worked on: one worker per row at a time
+    /// (C131(9)).
+    pub(crate) remains_working: Mutex<HashSet<crate::remains::RowKey>>,
+    /// Set by a test: the next deletion's store step that goes through is
+    /// answered as one whose outcome is unknown (C131(5)).
+    pub(crate) lose_deletion_answer: std::sync::atomic::AtomicBool,
 }
 
 /// One move under way.
@@ -227,8 +230,24 @@ impl Moving {
 }
 
 pub(crate) struct Held {
-    _gate: OwnedMutexGuard<()>,
+    /// The space's gate; taken out by the end of a move that keeps it a
+    /// little longer than the hold (C131(9)).
+    gate: Mutex<Option<OwnedMutexGuard<()>>>,
     hold: Hold,
+}
+
+impl Held {
+    fn new(gate: OwnedMutexGuard<()>, hold: Hold) -> Self {
+        Self {
+            gate: Mutex::new(Some(gate)),
+            hold,
+        }
+    }
+
+    /// The space's gate, for the caller to keep after the hold goes.
+    fn take_gate(&self) -> Option<OwnedMutexGuard<()>> {
+        locked(&self.gate).take()
+    }
 }
 
 /// What a deletion holds of a space's move while it deletes the space:
@@ -506,9 +525,17 @@ impl<S: Store + 'static> Deployer<S> {
         if moves.contains_key(&space) {
             return;
         }
-        let mut moving = Moving::new(row.rebuild_id, row, to, to, by, false);
-        moving.from_known = false;
-        moving.held = Some(Arc::new(Held { _gate: gate, hold }));
+        // The source the move's first phase stored (C131(2)); a row of an
+        // earlier release names none, and it is read later.
+        let mut moving = match row.from_backend.as_deref() {
+            Some(from) if from != to => Moving::new(row.rebuild_id, row, from, to, by, false),
+            _ => {
+                let mut moving = Moving::new(row.rebuild_id, row, to, to, by, false);
+                moving.from_known = false;
+                moving
+            }
+        };
+        moving.held = Some(Arc::new(Held::new(gate, hold)));
         // Since the phase that stopped it was stored, not since this start
         // (C126(10)).
         moving.held_since = row.held_since.or(Some(self.now()));
@@ -627,10 +654,17 @@ impl<S: Store + 'static> Deployer<S> {
         }
         next.phase = Some(phase.to_owned());
         if phase == STOPPING {
-            // The move goes towards its target: what an earlier move or
-            // undo left of the space's data there is the space's again, and
-            // its row of remains goes in this same write (C126(6)).
-            self.write_move_row_towards(&next, &moving.to).await?;
+            // Intent first (C131(2)): with the phase that begins the move,
+            // its source is stored, and so are the rows of remains of the
+            // space's data on the target, where the move is about to put
+            // it, and on the source, which it starts to leave. Each goes
+            // once its place holds nothing of the space or is the space's.
+            next.from_backend = Some(moving.from.clone());
+            let rows = [
+                self.data_row(space, &moving.name, &moving.to),
+                self.data_row(space, &moving.name, &moving.from),
+            ];
+            self.write_move_row_remains(&next, &rows, &[]).await?;
         } else {
             self.write_move_row(&next).await?;
         }
@@ -668,14 +702,54 @@ impl<S: Store + 'static> Deployer<S> {
             .map_err(row_error)
     }
 
-    /// [`Deployer::write_move_row`], deleting in the same store write the
-    /// space's row of remains for its data on `to` (C126(6)).
-    async fn write_move_row_towards(&self, row: &RebuildSpaceRow, to: &str) -> Result<()> {
+    /// [`Deployer::write_move_row`], writing the rows of remains of
+    /// `written` and deleting those of `ended` in the same store write
+    /// (C131(2)).
+    async fn write_move_row_remains(
+        &self,
+        row: &RebuildSpaceRow,
+        written: &[openseat_store::model::Remain],
+        ended: &[openseat_store::model::Remain],
+    ) -> Result<()> {
         self.inner
             .store
-            .update_rebuild_space_towards(row, self.now(), to)
+            .update_rebuild_space_remains(row, self.now(), written, ended)
             .await
             .map_err(row_error)
+    }
+
+    /// Removes what an earlier move left of the space's data on `to`
+    /// before the move puts the data there (C131(3)), under the space's
+    /// gate, which the caller holds, before anything of the space stops.
+    /// Its row goes once it is gone. While it cannot be removed the move
+    /// does not go on: the error is returned, and the space stays as it
+    /// was.
+    async fn clear_target(&self, space: SpaceId, to: &str) -> Result<()> {
+        let inner = &self.inner;
+        let Some(row) = inner.store.remains_of(space).await?.into_iter().find(|r| {
+            r.kind == openseat_store::model::RemainKind::Data && r.backend.as_deref() == Some(to)
+        }) else {
+            return Ok(());
+        };
+        if let Err(e) = self
+            .busy_again(None, || inner.backends.remove_space_on(Some(to), space))
+            .await
+        {
+            self.note_look(&row, &e.message).await;
+            return Err(Error::new(
+                e.code,
+                format!(
+                    "what an earlier move left of the space's data on `{to}` could not be \
+                     removed: {}; the move does not go on, and the space stays where it is",
+                    e.message
+                ),
+            ));
+        }
+        if let Err(e) = self.end_remain(&row).await {
+            self.note_look(&row, &e.message).await;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// The phases from `stopping` to `deploying`, under the space's gate,
@@ -714,6 +788,10 @@ impl<S: Store + 'static> Deployer<S> {
             return Err(refused);
         }
         go_on()?;
+        // Data an earlier move left on the target is never taken for the
+        // space's data (C131(3)).
+        self.clear_target(space.id, to).await?;
+        go_on()?;
 
         self.enter_phase(space.id, deployment, STOPPING).await?;
         log.hub(&format!(
@@ -723,7 +801,7 @@ impl<S: Store + 'static> Deployer<S> {
             space.name
         ));
         let hold = inner.dispatcher.hold(space.id);
-        let held = Arc::new(Held { _gate: gate, hold });
+        let held = Arc::new(Held::new(gate, hold));
         let since = moving.row.lock().await.held_since;
         if let Some(m) = locked(&inner.moves.moves).get_mut(&space.id) {
             m.held = Some(Arc::clone(&held));
@@ -867,10 +945,15 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// An operation of a deletion on a space's data, asked again while it
     /// answers `busy`, with a rebuild's pauses, for up to
-    /// [`DELETION_WAIT`] in all (C124(8)): a unit of the space that was
-    /// stopped a moment ago may still be settling. Then, or for any other
-    /// answer, the answer is returned.
-    pub(crate) async fn busy_again<T, F, Fut>(&self, mut operation: F) -> Result<T>
+    /// [`DELETION_WAIT`] in all (C124(8)), and not after `until` when it is
+    /// given (C131(7)): a unit of the space that was stopped a moment ago
+    /// may still be settling. Then, or for any other answer, the answer is
+    /// returned.
+    pub(crate) async fn busy_again<T, F, Fut>(
+        &self,
+        until: Option<openseat_store::model::Millis>,
+        mut operation: F,
+    ) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
@@ -880,12 +963,19 @@ impl<S: Store + 'static> Deployer<S> {
         let mut waited = Duration::ZERO;
         let mut tries = 0;
         loop {
+            let left = match until {
+                Some(until) => Duration::from_millis(
+                    u64::try_from(until.saturating_sub(self.now())).unwrap_or(0),
+                )
+                .min(DELETION_WAIT - waited),
+                None => DELETION_WAIT - waited,
+            };
             match operation().await {
                 Err(e)
                     if matches!(Kind::of(&e), Some(k @ Kind::Busy(_)) if k.code() == e.code)
-                        && waited < DELETION_WAIT =>
+                        && !left.is_zero() =>
                 {
-                    let pause = pauses[tries.min(pauses.len() - 1)].min(DELETION_WAIT - waited);
+                    let pause = pauses[tries.min(pauses.len() - 1)].min(left);
                     tries += 1;
                     waited += pause;
                     self.inner.clock.sleep(pause).await;
@@ -940,6 +1030,27 @@ impl<S: Store + 'static> Deployer<S> {
         let Some(moving) = self.moving(space) else {
             return Ok(());
         };
+        // The source is never taken to be the target (C114): when a
+        // restart could not tell the source, nothing is removed.
+        let from = (moving.from != moving.to).then_some(moving.from.as_str());
+        // Before the space is let go (C131(2)): the target is the space's
+        // place now, and its row goes; the source is named by a row, which
+        // the first phase wrote, and which is written again for a move an
+        // earlier release began. A store that refuses either leaves the
+        // move held, to be tried again.
+        let left = from.map(|from| self.data_row(space, &moving.name, from));
+        inner
+            .store
+            .delete_remain(&self.data_row(space, &moving.name, &moving.to))
+            .await?;
+        if let Some(left) = &left {
+            inner.store.insert_remain(left).await?;
+        }
+        // The gate is kept while what the move left on its source goes, so
+        // that its row is deleted, and the space's id there released, under
+        // it (C131(9)); the hold goes now, and the space serves on its
+        // target meanwhile.
+        let gate = moving.held.as_ref().and_then(|held| held.take_gate());
         if let Some(m) = locked(&inner.moves.moves).get_mut(&space) {
             m.held = None;
             m.held_since = None;
@@ -950,14 +1061,12 @@ impl<S: Store + 'static> Deployer<S> {
         if inner.dispatcher.status(space).is_none() {
             self.resync(space).await;
         }
-        // The source is never taken to be the target (C114): when a
-        // restart could not tell the source, nothing is removed.
-        // What it left there is named by a row of remains before it is
-        // removed, and the row stays when the removal fails (C126(6)).
-        let from = (moving.from != moving.to).then_some(moving.from.as_str());
-        if let Some(from) = from {
-            self.remains_of_move(space, &moving.name, from, None).await;
+        // What the move left on its source goes; the row stays when the
+        // removal fails (C126(6)).
+        if let Some(left) = &left {
+            self.remove_left(left, gate.is_some(), None).await;
         }
+        drop(gate);
         self.event(
             "space.moved",
             space,
@@ -989,7 +1098,7 @@ impl<S: Store + 'static> Deployer<S> {
             // the space: held now, so that nothing of it starts meanwhile.
             let gate = self.gate(space).lock_owned().await;
             let hold = inner.dispatcher.hold(space);
-            let held = Arc::new(Held { _gate: gate, hold });
+            let held = Arc::new(Held::new(gate, hold));
             let since = moving.row.lock().await.held_since;
             if let Some(m) = locked(&inner.moves.moves).get_mut(&space) {
                 m.held = Some(held);
@@ -1034,20 +1143,37 @@ impl<S: Store + 'static> Deployer<S> {
             Some(GIVEN_BACK) => {
                 self.take_back(from, space).await?;
             }
-            // Nothing left the source. An empty directory the target made
-            // for the move goes; one with anything in it stays. One that
-            // cannot be removed, or whose emptiness was not answered, is
-            // named by a row of remains for the housekeeping (C126(6)).
-            _ => match backends.space_data_empty_on(to, space).await {
-                Ok(true) => self.remains_of_move(space, &moving.name, to, None).await,
-                Ok(false) => {
-                    tracing::warn!(space = %space, backend = %to, "the move's directory on its target is not empty, and stays");
+            _ => {}
+        }
+        // The data is on the source again. What the move put on the
+        // target goes, and its row with it, under the gate; a removal that
+        // fails leaves the row with the error, for the housekeeping
+        // (C126(6), C131(2)). Nothing left the source before the hand-over:
+        // only an empty directory the target made is removed now, and a
+        // directory with anything in it is not the space's data, which the
+        // row names until the housekeeping removes it.
+        let target = self.data_row(space, &moving.name, to);
+        // A source a restart could not tell stands for the target: then
+        // nothing is removed there.
+        if phase.is_some() && from != to {
+            match phase.as_deref() {
+                Some(HANDED_OVER | TAKEN | DEPLOYING | GIVING_BACK | GIVEN_BACK) => {
+                    self.remove_left(&target, true, None).await;
                 }
-                Err(e) => {
-                    self.remains_of_move(space, &moving.name, to, Some(&e))
-                        .await;
-                }
-            },
+                _ => match backends.space_data_empty_on(to, space).await {
+                    Ok(true) => self.remove_left(&target, true, None).await,
+                    Ok(false) => {
+                        let why = crate::util::internal(
+                            "the directory the move found on the target is not empty, so it is \
+                             not removed with the undo; it is not the space's data, and the \
+                             housekeeping removes it once no version or move of the space names \
+                             the backend",
+                        );
+                        self.remove_left(&target, true, Some(&why)).await;
+                    }
+                    Err(e) => self.remove_left(&target, true, Some(&e)).await,
+                },
+            }
         }
         {
             let mut row = moving.row.lock().await;
@@ -1055,7 +1181,13 @@ impl<S: Store + 'static> Deployer<S> {
             next.phase = None;
             next.held_since = None;
             next.reason = Some(reason.to_owned());
-            if let Err(e) = self.write_move_row(&next).await
+            // The source is the space's place again: its row goes with the
+            // end of the undo (C131(2)).
+            let ended: Vec<_> = (phase.is_some() && from != to)
+                .then(|| self.data_row(space, &moving.name, from))
+                .into_iter()
+                .collect();
+            if let Err(e) = self.write_move_row_remains(&next, &[], &ended).await
                 && e.code != ErrorCode::DeployCancelled
             {
                 return Err(e);
@@ -1395,8 +1527,10 @@ impl<S: Store + 'static> Deployer<S> {
             else {
                 continue;
             };
-            let from = match store.space_backend(space).await? {
-                Some(name) if name != to => name,
+            let from = match (row.from_backend.clone(), store.space_backend(space).await?) {
+                // Stored with the move's first phase (C131(2)).
+                (Some(from), _) if from != to => from,
+                (_, Some(name)) if name != to => name,
                 _ => store
                     .list_versions(space)
                     .await?

@@ -544,8 +544,15 @@ pub async fn delete(
         .delete_space(granted.space.id, Some(caller.user_id()))
         .await?;
     app.space_changed(&granted.space);
-    // Deleted; what could not be removed yet is said (C126(5)).
-    Ok(match deleted.message {
+    // Deleted; what could not be removed yet is said (C126(5)): to an
+    // administrator with why, to an owner who is not one without the Hub's
+    // paths (C131(7)).
+    let message = if caller.require_admin().is_ok() {
+        deleted.message
+    } else {
+        deleted.owner_message
+    };
+    Ok(match message {
         Some(message) => ok(&openseat_types::api::spaces::SpaceDeleted {
             remains: u64::try_from(deleted.waiting).unwrap_or(u64::MAX),
             message,

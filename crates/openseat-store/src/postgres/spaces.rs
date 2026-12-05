@@ -47,10 +47,6 @@ const BEING_RELEASED: &str = "releasing";
 /// released", in the same transaction (C125(1)).
 const RELEASING: &str = "UPDATE container_uids SET state = 'releasing' WHERE space_id = $1";
 
-/// The release of a deleted space's id: only a row being released goes.
-pub(crate) const RELEASE_UID: &str =
-    "DELETE FROM container_uids WHERE space_id = $1 AND state = 'releasing'";
-
 /// The lowest id from `$1` to `$2` that is held by no space, in use or
 /// being released, or NULL: the first of the range if it is free, else
 /// the lowest held id in the range whose next id is free. The same as
@@ -463,6 +459,7 @@ impl SpaceRepo for PgStore {
             if revision_to_delete(tx, &id, revision).await?.is_none() {
                 return Ok(End::Rollback(()));
             }
+            refuse_held_uid(tx, &id).await?;
             keep_rebuild_rows(tx, &id).await?;
             // If anything else still refers to the space, the delete of the
             // space fails and its addresses stay with it.
@@ -480,7 +477,6 @@ impl SpaceRepo for PgStore {
                 "DELETE FROM foreign_bundles WHERE space_id = $1",
                 "DELETE FROM variant_outputs WHERE space_id = $1",
                 "DELETE FROM variants_gone WHERE space_id = $1",
-                RELEASING,
                 "DELETE FROM spaces WHERE id = $1",
             ] {
                 tx.execute(sql(text).bind(&id)).await?;
@@ -492,7 +488,7 @@ impl SpaceRepo for PgStore {
     async fn delete_space_cascade(&self, id: SpaceId, revision: i64) -> StoreResult<()> {
         let id = id.to_string();
         with_retry!(self, "delete_space_cascade", |tx| {
-            if !delete_cascade_in(tx, &id, revision).await? {
+            if !delete_cascade_in(tx, &id, revision, None).await? {
                 return Ok(End::Rollback(()));
             }
             Ok(End::Commit(()))
@@ -573,27 +569,6 @@ impl SpaceRepo for PgStore {
             )
             .await?;
             Ok(End::Commit(Some(uid)))
-        })
-    }
-
-    async fn release_container_uid(&self, space: SpaceId) -> StoreResult<()> {
-        let id = space.to_string();
-        with_retry!(self, "release_container_uid", |tx| {
-            // Kind R: only a row being released goes, and a space's row is
-            // gone before its id is being released.
-            let changed = tx.execute(sql(RELEASE_UID).bind(&id)).await?;
-            if changed == 0
-                && tx
-                    .optional(sql(SPACE_EXISTS).bind(&id), |_| Ok(()))
-                    .await?
-                    .is_some()
-            {
-                return Err(StoreError::Invalid(
-                    "the space exists: its container-side id is in use",
-                )
-                .into());
-            }
-            Ok(End::Commit(()))
         })
     }
 
@@ -846,13 +821,46 @@ pub(super) async fn space_exists(tx: &mut Tx<'_>, id: &str) -> TxResult<bool> {
         .is_some())
 }
 
+/// Refuses the plain deletion of a space that holds a container-side id
+/// (C132(1)): only a deletion that leaves rows of remains may delete it.
+/// The space's row is held `FOR UPDATE`, and an id is given only under a
+/// lock of that row: none is given meanwhile.
+async fn refuse_held_uid(tx: &mut Tx<'_>, id: &str) -> TxResult<()> {
+    let held = tx
+        .optional(
+            sql("SELECT space_id FROM container_uids WHERE space_id = $1").bind(id),
+            |_| Ok(()),
+        )
+        .await?;
+    if held.is_some() {
+        return Err(StoreError::Invalid(
+            "the space holds a container-side id: it is deleted only with its rows of remains",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// `delete_space_cascade` in the caller's transaction, from its guard on:
 /// `false`, and nothing deleted, when the space does not exist. Shared
 /// with `delete_space_leaving` (C126).
-pub(crate) async fn delete_cascade_in(tx: &mut Tx<'_>, id: &str, revision: i64) -> TxResult<bool> {
+pub(crate) async fn delete_cascade_in(
+    tx: &mut Tx<'_>,
+    id: &str,
+    revision: i64,
+    leaving: Option<super::remains::Leaving>,
+) -> TxResult<bool> {
     tx.guard_row(sql(LOCK_SPACE_TO_DELETE).bind(id)).await?;
     if revision_to_delete(tx, id, revision).await?.is_none() {
         return Ok(false);
+    }
+    // The rows of remains made from the rows deleted here (C131(1)). The
+    // space's row is held `FOR UPDATE`: no row that names it can be
+    // stored meanwhile. A space that holds a container-side id is deleted
+    // only with them (C132(1)).
+    match leaving {
+        Some(leaving) => super::remains::remains_of_cascade(tx, id, leaving).await?,
+        None => refuse_held_uid(tx, id).await?,
     }
     keep_rebuild_rows(tx, id).await?;
     // In the order that leaves no row referring to a deleted one.

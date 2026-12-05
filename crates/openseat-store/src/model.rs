@@ -1437,6 +1437,10 @@ pub struct RebuildSpaceRow {
     /// Since when a move holds the space: set by the caller with the
     /// move's first phase and kept while it has one (C126(10)).
     pub held_since: Option<Millis>,
+    /// The backend a move leaves: set by the caller with the move's first
+    /// phase, so that a move a stopped Hub left knows its source
+    /// (C131(2)).
+    pub from_backend: Option<String>,
 }
 
 text_enum! {
@@ -1466,6 +1470,60 @@ pub struct Remain {
     pub tries: i64,
     pub tried_at: Option<Millis>,
     pub last_error: Option<String>,
+    /// The logs of a deleted space's deployments and runs, for its `files`
+    /// row: written by the store in the step that deletes the space, from
+    /// the rows it deletes (C131(9)). Empty for every other row.
+    pub logs: RemainLogs,
+}
+
+/// The logs a `files` row of remains names, by the ids of the deployments
+/// and runs that wrote them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemainLogs {
+    pub deployments: Vec<DeploymentId>,
+    pub runs: Vec<RunId>,
+}
+
+impl RemainLogs {
+    /// As stored: empty when there are none, else a JSON object.
+    pub fn to_text(&self) -> String {
+        if self.deployments.is_empty() && self.runs.is_empty() {
+            return String::new();
+        }
+        let ids = |ids: Vec<String>| serde_json::Value::from(ids);
+        serde_json::json!({
+            "deployments": ids(self.deployments.iter().map(ToString::to_string).collect()),
+            "runs": ids(self.runs.iter().map(ToString::to_string).collect()),
+        })
+        .to_string()
+    }
+
+    /// From the stored text; what cannot be read is left out.
+    pub fn from_text(text: &str) -> RemainLogs {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+            return RemainLogs::default();
+        };
+        let ids = |name: &str| -> Vec<String> {
+            value[name]
+                .as_array()
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(|id| id.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        RemainLogs {
+            deployments: ids("deployments")
+                .iter()
+                .filter_map(|id| id.parse().ok())
+                .collect(),
+            runs: ids("runs")
+                .iter()
+                .filter_map(|id| id.parse().ok())
+                .collect(),
+        }
+    }
 }
 
 impl Remain {
@@ -1488,6 +1546,7 @@ impl Remain {
             tries: 0,
             tried_at: None,
             last_error: None,
+            logs: RemainLogs::default(),
         }
     }
 

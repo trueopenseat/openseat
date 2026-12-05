@@ -74,9 +74,9 @@ async fn a_failed_first_deployment_leaves_the_space_on_the_backend_that_prepared
 }
 
 /// A deleted space's container-side id is held while the row of remains
-/// for its data on its backend is left, and released where that row ends
-/// because the data is gone (C125(1), C126(7)): a space made afterwards
-/// gets it again.
+/// for its data on its backend is left, and released by the store in the
+/// step that ends that row because the data is gone (C125(1), C126(7),
+/// C132(1)): a space made afterwards gets it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_space_s_container_uid_is_released_once_its_data_is_removed() {
     let hub = Hub::new().await;

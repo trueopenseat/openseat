@@ -300,9 +300,10 @@ What happens, and what the test checks:
     The nineteenth migration, `0019_remains.sql`, adds the table
     `remains` (what a deletion or a move still has to remove: a space's
     data on a backend, a private environment, the Hub's own files of a
-    deleted space) and the column `rebuild_spaces.held_since` (since when
-    a move holds its space). It only adds a table and an empty column,
-    and changes no row.
+    deleted space, with the logs of its deployments and runs) and the
+    columns `rebuild_spaces.held_since` (since when a move holds its
+    space) and `rebuild_spaces.from_backend` (the backend a move leaves).
+    It only adds a table and two empty columns, and changes no row.
     The way back is the backup taken before the upgrade: a Hub of an
     earlier release refuses a schema with the nineteenth migration.
 *   **The configuration (stage 4).** A configuration that stage 3d

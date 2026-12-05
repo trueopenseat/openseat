@@ -367,6 +367,7 @@ impl SpaceRepo for SqliteStore {
             Some(stored) if stored != revision => return Err(StoreError::Conflict),
             Some(_) => {}
         }
+        refuse_held_uid(&mut tx, &id.to_string()).await?;
         keep_rebuild_rows(&mut tx, &id.to_string()).await?;
         // If anything else still refers to the space, the delete of the
         // space fails and its addresses stay with it.
@@ -384,7 +385,6 @@ impl SpaceRepo for SqliteStore {
             "DELETE FROM foreign_bundles WHERE space_id = ?",
             "DELETE FROM variant_outputs WHERE space_id = ?",
             "DELETE FROM variants_gone WHERE space_id = ?",
-            RELEASING,
             "DELETE FROM spaces WHERE id = ?",
         ] {
             execute(sqlx::query(sql).bind(id.to_string()), &mut *tx).await?;
@@ -394,7 +394,7 @@ impl SpaceRepo for SqliteStore {
 
     async fn delete_space_cascade(&self, id: SpaceId, revision: i64) -> StoreResult<()> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        if delete_cascade_in(&mut tx, &id.to_string(), revision).await? {
+        if delete_cascade_in(&mut tx, &id.to_string(), revision, None).await? {
             tx.commit().await.map_err(map_error)?;
         }
         Ok(())
@@ -452,23 +452,6 @@ impl SpaceRepo for SqliteStore {
         .await?;
         tx.commit().await.map_err(map_error)?;
         Ok(Some(uid))
-    }
-
-    async fn release_container_uid(&self, space: SpaceId) -> StoreResult<()> {
-        let mut tx = self.writer.begin().await.map_err(map_error)?;
-        if space_exists(&mut tx, space).await? {
-            return Err(StoreError::Invalid(
-                "the space exists: its container-side id is in use",
-            ));
-        }
-        execute(
-            sqlx::query("DELETE FROM container_uids WHERE space_id = ? AND state = ?")
-                .bind(space.to_string())
-                .bind(BEING_RELEASED),
-            &mut *tx,
-        )
-        .await?;
-        tx.commit().await.map_err(map_error)
     }
 
     async fn container_uids(&self) -> StoreResult<Vec<StoredUid>> {
@@ -593,6 +576,22 @@ async fn space_exists(conn: &mut sqlx::SqliteConnection, space: SpaceId) -> Stor
         .await
         .map_err(map_error)?;
     Ok(found.is_some())
+}
+
+/// Refuses the plain deletion of a space that holds a container-side id
+/// (C132(1)): only a deletion that leaves rows of remains may delete it.
+async fn refuse_held_uid(conn: &mut sqlx::SqliteConnection, space: &str) -> StoreResult<()> {
+    let held: Option<i64> = sqlx::query_scalar("SELECT 1 FROM container_uids WHERE space_id = ?")
+        .bind(space)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    if held.is_some() {
+        return Err(StoreError::Invalid(
+            "the space holds a container-side id: it is deleted only with its rows of remains",
+        ));
+    }
+    Ok(())
 }
 
 /// The id the space holds, with whether it is being released.
@@ -911,6 +910,7 @@ pub(crate) async fn delete_cascade_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     id: &str,
     revision: i64,
+    leaving: Option<super::remains::Leaving>,
 ) -> StoreResult<bool> {
     let stored: Option<i64> = sqlx::query_scalar("SELECT revision FROM spaces WHERE id = ?")
         .bind(id)
@@ -921,6 +921,12 @@ pub(crate) async fn delete_cascade_in(
         None => return Ok(false),
         Some(stored) if stored != revision => return Err(StoreError::Conflict),
         Some(_) => {}
+    }
+    // A space that holds a container-side id is deleted only with its rows
+    // of remains, which hold the id until what it owns is gone (C132(1)).
+    match leaving {
+        Some(leaving) => super::remains::remains_of_cascade(tx, id, leaving).await?,
+        None => refuse_held_uid(tx, id).await?,
     }
     keep_rebuild_rows(tx, id).await?;
     // In the order that leaves no row referring to a deleted one.

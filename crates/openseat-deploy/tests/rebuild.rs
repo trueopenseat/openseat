@@ -966,6 +966,7 @@ async fn the_next_hub_gives_their_end_to_spaces_of_rebuilds_that_are_over() {
         deployment_id: None,
         reason: None,
         held_since: None,
+        from_backend: None,
     };
     assert!(
         hub.store
@@ -1530,6 +1531,7 @@ async fn a_deployment_found_by_its_time_is_the_one_of_its_own_rebuild() {
         deployment_id: None,
         reason: None,
         held_since: None,
+        from_backend: None,
     };
     assert!(hub.store.insert_rebuild(&none, &[row]).await.unwrap());
 

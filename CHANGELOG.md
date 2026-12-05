@@ -5139,7 +5139,8 @@ Builds in place, as decision C121(7) says.
   `container_uid` is shown to administrators only; the text of
   `backend.uids_exhausted` says what to change; the CLI's client has the
   route's call (C125(8)).
-- Counts: error codes 137, routes 91, tables 51, migrations 19.
+- Counts: routes 91, tables 51, migrations 19. The error codes are
+  counted once, after the joins, in the section of 4.1-E's fifth review.
 
 ### After the review of the run-state fixes
 
@@ -5330,6 +5331,99 @@ These changes follow C126.
   on both sides, and busy for five minutes; in `tests/retention.rs`, one
   environment that cannot be removed; `delete_says_what_could_not_be_removed_yet`
   for the command line.
+
+### Stage 4, piece 4.1-E: changed after its fifth review
+
+These changes follow C131.
+
+- The store makes the rows of a deletion's private environments and of
+  its files from the rows the deletion's own transaction deletes (both
+  stores, `remains_of_cascade`): an environment stored while the
+  deletion waited for a run has its row. The caller passes only the rows
+  of the space's data. The row of the files names the ids of the space's
+  deployments and runs (`remains.logs`, `RemainLogs`), and their logs are
+  removed with the files; an error removing one is noted on that row.
+- A deployment that builds a private environment and finds its space
+  deleted removes what it built, or leaves a row for it.
+- A move writes, in the store write of its first phase, a row for its
+  target and a row for its source, and names its source in its own row
+  (`rebuild_spaces.from_backend`, used after a restart). A finished move
+  deletes the target's row and keeps the source's before it lets the
+  space go, and removes what it left on the source under the gate. An
+  undone move removes what it put on the target (only an empty directory
+  before the hand-over; one with something in it keeps its row, with
+  why) and ends the source's row in the write that ends its phase. A move
+  whose rows cannot be written stays held, and is tried again.
+  `update_rebuild_space_towards` is replaced by
+  `update_rebuild_space_remains`, which writes and deletes rows with the
+  phase in one transaction.
+- A move towards a backend that has a row of the space removes what is
+  there first and ends the row; while that fails, the move does not go
+  on, and the try is noted on the row.
+- Every look at a row is noted as a try, also when the row only waits
+  (gate taken, the space's data still named, a backend not configured),
+  and a pass takes the rows looked at longest ago first.
+- A row whose backend is not configured is kept and named in
+  `openseat admin status`; it is no longer dropped. The event
+  `space.remains_dropped` is not written any more: no code removes a
+  backend's own record yet.
+- `admin status` says "more than 200" only when there are more rows than
+  it names.
+- A deletion's store step whose answer is lost is followed by a read of
+  the space: when it is gone, the deletion goes on as for a step that
+  went through (`Deployer::lose_the_next_deletion_answer` is the test
+  seam).
+- A deletion whose store step fails says how many runs it had ended and
+  deployments it had cancelled before; those stay ended. The other reads
+  before that step no longer read the logs; the step's transaction makes
+  the rows.
+- After its store step, a deletion tries its removals for ten seconds in
+  all; what is not gone by then waits for the housekeeping.
+  `openseat delete` waits up to ten minutes for the answer. An owner who
+  is not an administrator is told what kind of thing is still being
+  removed, without the Hub's paths and without `openseat admin status`;
+  an administrator gets the full message (`Deleted::owner_message`).
+- The store releases a deleted space's container-side id, and nothing
+  else does (C132(1)): `RemainsRepo::delete_remain` of a `data` row
+  deletes, in the same transaction, the space's row of `container_uids`
+  when the space is gone, the id is being released and no `data` row of
+  the space is left. A deletion of a row that fails, or finds none,
+  releases nothing. On PostgreSQL the transaction locks the space's
+  `container_uids` row first (`Kind::O`), so that two deletions of the
+  last rows are one after the other. `SpaceRepo::release_container_uid`,
+  `Records::release_container_uid`, `Deployer::release_space_id` and the
+  housekeeping's release of ids without rows are gone; the in-memory
+  records of `openseat-exec` have `end_last_data_row` for tests.
+- `delete_space_leaving` writes a `data` row when the space holds an id
+  and neither the caller nor an earlier row names its data: on the
+  backend recorded for the space, or on no backend when none is recorded
+  (a pass ends that row at once, and its end releases the id when it is
+  the last). So an id being released always has a row of data.
+- `SpaceRepo::delete_space` and `delete_space_cascade` refuse a space
+  that holds a container-side id (`Invalid`); only `delete_space_leaving`
+  deletes it.
+- A row of a deleted space's data on a backend that is not configured is
+  kept, and so is the space's id, over restarts and passes (C132(2)).
+- Counts after the joins: error codes 139, routes 91, tables 51,
+  migrations 19.
+- Two removals of one row at a time are kept apart by the row, not by
+  the space.
+- Tests: the conformance tests `a_deletion_leaves_its_rows_in_one_step`
+  (now with a run, a deployment and environments) and
+  `a_move_writes_and_ends_its_rows_with_its_phase`; a new file
+  `tests/remains.rs` (an environment stored while a deletion waits, a
+  store error at each read with a run and a deployment under way, the
+  store step failing after runs and deployments ended, a lost answer,
+  the order of looks with more waiting rows than a pass takes, the ten
+  seconds and the owner's message, a data row whose deletion releases
+  the id and one whose failed deletion releases nothing, a deleted space
+  without data, and a row on a backend that is not configured keeping
+  the id over restarts and passes); the store's conformance test
+  `a_deleted_space_s_id_is_held_until_it_is_released` on the store's
+  release; in `tests/moving.rs`, a leftover
+  on the target removed first, one that cannot be removed stopping the
+  move, an undo before the hand-over that finds a directory that is not
+  empty, and a move whose rows cannot be stored staying held.
 
 ### Stage 4, piece 4.3-J: changed after its fourth review
 

@@ -7,7 +7,7 @@
 
 use super::{
     accounts, backends, events, hub_socket, images, integrations, leases, providers, rebuilds,
-    runs, saml, schedules, sessions, spaces,
+    remains, runs, saml, schedules, sessions, spaces,
 };
 
 /// How a transaction keeps its decision at READ COMMITTED (§1, P8).
@@ -224,11 +224,6 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::K,
         Guard::Advisory(spaces::CONTAINER_UIDS.0),
     ),
-    (
-        "release_container_uid",
-        Kind::R,
-        Guard::First(spaces::RELEASE_UID),
-    ),
     // images.rs
     ("record_image", Kind::R, Guard::None),
     (
@@ -404,8 +399,12 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ),
     ("insert_remain", Kind::R, Guard::None),
     ("note_remain_try", Kind::R, Guard::None),
-    ("delete_remain", Kind::R, Guard::None),
-    ("update_rebuild_space_towards", Kind::R, Guard::None),
+    (
+        "delete_remain",
+        Kind::O,
+        Guard::First(remains::LOCK_UID_OF_REMAINS),
+    ),
+    ("update_rebuild_space_remains", Kind::R, Guard::None),
 ];
 
 /// The kind and guard of a method; `None` for one the table leaves out.

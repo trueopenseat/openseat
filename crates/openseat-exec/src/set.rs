@@ -110,19 +110,6 @@ pub trait Records: Send + Sync + 'static {
         })
     }
 
-    /// Releases the id of a deleted space once everything it owned is
-    /// removed from the host (C125(1)); succeeds when it holds none.
-    /// Request-invalid while the space exists. Unsupported unless the
-    /// records keep ids.
-    fn release_container_uid(&self, space: SpaceId) -> BoxFuture<'_, Result<()>> {
-        let _ = space;
-        Box::pin(async {
-            Err(crate::error::unsupported_here(
-                "these records keep no container-side ids",
-            ))
-        })
-    }
-
     /// Every id held, in use or being released, by id: for the kind's
     /// check at start (C125(2)). Unsupported unless the records keep ids.
     fn container_uids(&self) -> BoxFuture<'_, Result<Vec<StoredUid>>> {
@@ -1632,7 +1619,7 @@ impl MemoryRecords {
     }
 
     /// Deletes a space as the store does: its backend goes, and its id,
-    /// if any, is being released until [`Records::release_container_uid`].
+    /// if any, is being released until [`MemoryRecords::end_last_data_row`].
     pub fn delete_space(&self, space: SpaceId) {
         let mut inner = self.lock();
         inner.existing.remove(&space);
@@ -1723,22 +1710,6 @@ impl Records for MemoryRecords {
         Box::pin(async move { given })
     }
 
-    fn release_container_uid(&self, space: SpaceId) -> BoxFuture<'_, Result<()>> {
-        let mut inner = self.lock();
-        let released = if inner.existing.contains(&space) {
-            Err(Error::new(
-                ErrorCode::RequestInvalid,
-                "the space exists: its container-side id is in use",
-            ))
-        } else {
-            if matches!(inner.container_uids.get(&space), Some((_, true))) {
-                inner.container_uids.remove(&space);
-            }
-            Ok(())
-        };
-        Box::pin(async move { released })
-    }
-
     fn container_uids(&self) -> BoxFuture<'_, Result<Vec<StoredUid>>> {
         let mut held: Vec<StoredUid> = self
             .lock()
@@ -1756,6 +1727,19 @@ impl Records for MemoryRecords {
 }
 
 impl MemoryRecords {
+    /// What the store does when the last row of remains for a deleted
+    /// space's data ends (C132(1)): an id being released is released and
+    /// may be given again. Nothing for a space that exists, or one whose id
+    /// is in use.
+    pub fn end_last_data_row(&self, space: SpaceId) {
+        let mut inner = self.lock();
+        if !inner.existing.contains(&space)
+            && matches!(inner.container_uids.get(&space), Some((_, true)))
+        {
+            inner.container_uids.remove(&space);
+        }
+    }
+
     fn allocate(&self, space: SpaceId, first: u32, last: u32) -> Result<Option<u32>> {
         if first > last {
             return Err(Error::new(

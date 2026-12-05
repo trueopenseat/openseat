@@ -93,11 +93,6 @@ impl<S: BackendRepo + DeploymentRepo + RunRepo + SpaceRepo + 'static> Records fo
         })
     }
 
-    /// The store's release (`release_container_uid`, C125(1)).
-    fn release_container_uid(&self, space: SpaceId) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move { Ok(self.store.release_container_uid(space).await?) })
-    }
-
     /// Every id the store holds, in use or being released.
     fn container_uids(&self) -> BoxFuture<'_, Result<Vec<StoredUid>>> {
         Box::pin(async move { Ok(self.store.container_uids().await?) })
@@ -108,9 +103,11 @@ impl<S: BackendRepo + DeploymentRepo + RunRepo + SpaceRepo + 'static> Records fo
 mod tests {
     use super::*;
     use openseat_store::conformance::{space, user};
-    use openseat_store::repo::UserRepo;
+    use openseat_store::model::RemainKind;
+    use openseat_store::repo::{RemainsRepo, UserRepo};
     use openseat_store::sqlite::SqliteStore;
     use openseat_types::error::ErrorCode;
+    use openseat_types::event::Event;
 
     #[tokio::test]
     async fn container_uids_are_the_store_s() {
@@ -140,12 +137,17 @@ mod tests {
         // A space the store does not have is the store's `not found`.
         assert!(records.container_uid(SpaceId::new()).await.is_err());
         // Deleted, its id is being released: read, listed, given to
-        // nobody; released through the records, it is free again.
+        // nobody; once the store ends its last row of data, free again
+        // (C132(1)).
         let three = space("three", &owner);
         store.insert_space(&three).await.unwrap();
-        let invalid = records.release_container_uid(one.id).await.unwrap_err();
-        assert_eq!(invalid.code, ErrorCode::RequestInvalid);
-        store.delete_space(one.id, one.revision).await.unwrap();
+        let event = Event::new("space.deleted", 1).space(one.id);
+        assert!(
+            store
+                .delete_space_leaving(one.id, one.revision, &[], &event)
+                .await
+                .unwrap()
+        );
         assert_eq!(records.container_uid(one.id).await.unwrap(), Some(7));
         assert_eq!(
             records.container_uids().await.unwrap(),
@@ -169,7 +171,14 @@ mod tests {
                 .unwrap(),
             None
         );
-        records.release_container_uid(one.id).await.unwrap();
+        let rows = store.remains_of(one.id).await.unwrap();
+        let data: Vec<_> = rows.iter().filter(|r| r.kind == RemainKind::Data).collect();
+        assert_eq!(data.len(), 1, "{rows:#?}");
+        assert!(store.delete_remain(data[0]).await.unwrap());
+        assert_eq!(
+            records.container_uid(one.id).await.unwrap_err().code,
+            ErrorCode::RequestNotFound
+        );
         assert_eq!(
             records
                 .allocate_container_uid(three.id, 7, 8)

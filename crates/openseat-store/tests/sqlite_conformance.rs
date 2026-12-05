@@ -329,11 +329,12 @@ const UNDO_17: [&str; 12] = [
     "DELETE FROM schema_migrations WHERE number = 17",
 ];
 
-/// Undoes the nineteenth migration: the rows of remains and the time a
-/// move holds its space go, the index before its table.
-const UNDO_19: [&str; 4] = [
+/// Undoes the nineteenth migration: the rows of remains, the time a
+/// move holds its space and its source go, the index before its table.
+const UNDO_19: [&str; 5] = [
     "DROP INDEX remains_tried_at",
     "DROP TABLE remains",
+    "ALTER TABLE rebuild_spaces DROP COLUMN from_backend",
     "ALTER TABLE rebuild_spaces DROP COLUMN held_since",
     "DELETE FROM schema_migrations WHERE number = 19",
 ];

@@ -1879,9 +1879,9 @@ async fn memory_records_keep_container_uids_as_the_store_does() {
         .unwrap_err();
     assert_eq!(outside.code, ErrorCode::BackendRuntimeRefused);
     assert!(outside.message.contains(&one.to_string()), "{outside}");
-    // A space that exists cannot release its id.
-    let in_use = records.release_container_uid(one).await.unwrap_err();
-    assert_eq!(in_use.code, ErrorCode::RequestInvalid);
+    // A space that exists keeps its id.
+    records.end_last_data_row(one);
+    assert_eq!(records.container_uid(one).await.unwrap(), Some(10));
     // Deleted, its id is being released: still read, given to nobody.
     records.delete_space(one);
     assert_eq!(records.container_uid(one).await.unwrap(), Some(10));
@@ -1906,8 +1906,8 @@ async fn memory_records_keep_container_uids_as_the_store_does() {
         ]
     );
     // Released, it is free again, and the deleted space is unknown.
-    records.release_container_uid(one).await.unwrap();
-    records.release_container_uid(one).await.unwrap();
+    records.end_last_data_row(one);
+    records.end_last_data_row(one);
     assert_eq!(
         records.container_uid(one).await.unwrap_err().code,
         ErrorCode::RequestNotFound
