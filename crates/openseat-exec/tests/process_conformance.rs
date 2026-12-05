@@ -392,3 +392,47 @@ async fn a_run_past_its_time_limit_is_ended_by_the_next_hub_that_looks() {
     );
     second.remove_run(&run).await.unwrap();
 }
+
+/// The next Hub ends a run past its time limit. When the record of that
+/// end cannot be written, the end is still the answer: a later look would
+/// find the process gone and no result, and say lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_ended_at_its_time_limit_is_timed_out_also_when_its_result_cannot_be_written() {
+    use openseat_exec::conformance::runs;
+    use openseat_types::spec::{RunEnd, RunStatus};
+    let fixture = Fixture::new();
+    let mut spec = fixture.harness.run_spec("sleep 300");
+    spec.timeout = openseat_types::units::Duration::from_secs(1);
+    let first = fixture.backend();
+    let run = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(first.start_run(spec)).unwrap()
+            })
+            .join()
+            .unwrap()
+    });
+    // The result is written under this name and then renamed: a directory
+    // there makes the write fail, also for root.
+    let blocked = fixture
+        .layout
+        .run_run_dir(&run.instance_id)
+        .join("result.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let second = fixture.backend();
+    let status = runs::wait_ended(&second, &run, Duration::from_secs(20)).await;
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::TimedOut,
+            exit_code: None,
+        }
+    );
+    std::fs::remove_dir(&blocked).unwrap();
+    second.remove_run(&run).await.unwrap();
+}

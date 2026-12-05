@@ -504,14 +504,22 @@ impl Backend for ProcessBackend {
                     // its time limit. This backend is for testing only;
                     // the limit is applied when the run is next looked at.
                     if !self.is_recording(&run.instance_id) && now_ms() > state.deadline_ms {
-                        end_process(state.pid, state.start_time, Duration::ZERO).await?;
+                        let ended = end_process(state.pid, state.start_time, Duration::ZERO).await;
+                        // The record is written also when the process was
+                        // slow to go: it was sent SIGKILL, and a later look
+                        // that finds it gone must not take it for lost.
                         let result = RunResultFile {
                             end: RunEnd::TimedOut,
                             exit_code: None,
                         };
-                        write_json(&dir.join(RUN_RESULT_FILE), &result)
-                            .map_err(|e| io_error("cannot record the run's result", &e))?;
-                        continue;
+                        let _ = write_json(&dir.join(RUN_RESULT_FILE), &result);
+                        ended?;
+                        // Ended by its time limit here, whether or not the
+                        // record could be written.
+                        return Ok(RunStatus::Ended {
+                            end: result.end,
+                            exit_code: result.exit_code,
+                        });
                     }
                     return Ok(RunStatus::Running);
                 }
