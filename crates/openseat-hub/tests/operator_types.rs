@@ -608,8 +608,49 @@ async fn the_hub_s_check_lists_the_operator_s_types_and_judges_owners_by_the_hub
     assert_eq!(problems, 0);
 }
 
+/// The descriptors this test program was itself given without
+/// close-on-exec, with what each one is: whatever started it (a CI
+/// runner run without `sudo`, a shell) may leave some open. No code of
+/// the Hub makes one: Rust opens every descriptor close-on-exec. They
+/// pass through any process to its children unless that process marks
+/// them, which Rust cannot do without `unsafe`, so the Hub does not;
+/// see docs/security-review.md.
+fn inherited_without_close_on_exec() -> std::collections::BTreeMap<u32, String> {
+    const O_CLOEXEC: u32 = 0o2_000_000;
+    let mut inherited = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+        let name = entry.unwrap().file_name();
+        let Some(number) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        // Gone already: the directory being listed, or one another test closed.
+        let Ok(info) = std::fs::read_to_string(format!("/proc/self/fdinfo/{number}")) else {
+            continue;
+        };
+        let Ok(target) = std::fs::read_link(format!("/proc/self/fd/{number}")) else {
+            continue;
+        };
+        let flags = info
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:"))
+            .and_then(|flags| u32::from_str_radix(flags.trim(), 8).ok())
+            .unwrap();
+        if number > 2 && flags & O_CLOEXEC == 0 {
+            inherited.insert(number, target.display().to_string());
+        }
+    }
+    inherited
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_child_of_a_running_hub_inherits_nothing_but_its_three_pipes() {
+    let inherited = inherited_without_close_on_exec();
+    if !inherited.is_empty() {
+        println!(
+            "NOTE: this test program was given descriptors without close-on-exec; \
+             they are not counted as the Hub's: {inherited:?}"
+        );
+    }
     let fixture = fixture(|_| {}).await;
     // The Hub of this fixture has its database, its keys and its log
     // files open. A stand-in for the child writes down what it was
@@ -642,6 +683,9 @@ async fn a_child_of_a_running_hub_inherits_nothing_but_its_three_pipes() {
             continue;
         }
         let its_own = target.ends_with("descriptors") || target.starts_with("/proc/");
+        if inherited.get(&number).map(String::as_str) == Some(target) {
+            continue;
+        }
         assert!(
             its_own,
             "the child was given descriptor {number}: {target}\n{listed}"

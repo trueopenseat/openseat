@@ -204,3 +204,19 @@ The proxy's request handling:
 *   The pages.
 *   Resource limits on that machine, which has no memory, pids or cpu
     controller for units. CI shows them separately.
+
+## Known gap: descriptors the Hub inherits (2026-12-05)
+
+The Hub opens every descriptor close-on-exec, so a child it starts (a
+check of a content type, and on the testing backend content and build
+steps) gets none of the Hub's own. A descriptor the Hub was itself given
+without close-on-exec by whatever started it passes on to those children:
+the Hub does not mark them, because setting close-on-exec on a
+descriptor known only by its number needs `unsafe`, which the workspace
+forbids. Under systemd the Hub is given nothing but its standard streams,
+and the systemd backend starts content as units, which inherit nothing
+from the Hub. It matters where the Hub is started from a shell, a
+container entrypoint or a supervisor that leaks descriptors. The test
+`a_child_of_a_running_hub_inherits_nothing_but_its_three_pipes` leaves
+such descriptors out and names them; it was found on a CI runner that
+leaves pipes open to the programs it starts.
