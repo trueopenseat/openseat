@@ -329,3 +329,49 @@ reader should look at these points.
     name, on any host, without sign-in, with a fixed short text and no
     log line. They reveal whether the Hub runs and whether its database
     answered recently, nothing else.
+
+## Known gap: the `podman` mount check is lexical (stage 4, piece 4.3-C, 2026-12-05)
+
+`spec::check` and `spec::place_of` (in `crates/openseat-exec`) decide
+which host directories a container may mount by reading the paths as
+text. They open nothing. Podman and crun follow symbolic links: on the
+host along a bind's source, and inside the image's root along a target.
+The check is therefore only as strong as the directories it admits.
+
+*   **On the host.** Every admitted source is a place of the mount table
+    in the kind's trees (C89), made by the set-up or by maintenance. What
+    lies below a place is content's, so no source may reach below one.
+    Since the second review of 4.3-C, the deeper trees under `data` are
+    limited to `data/bundles/<space>` and `data/runs/<run>`, for
+    maintenance only; a category directory itself (`data/bundles`,
+    `data/spaces`, ...) and anything deeper are refused. This holds only
+    if piece 4.3-M makes `bundles/<space>` and `runs/<run>` the runtime
+    user's, with only `work` and `output` writable by the space: if
+    `runs/<run>` were the space's, content could replace `work` with a
+    link before a later mount of it.
+*   **What this narrowing breaks.** The plan's maintenance operations that
+    create a first entry of a category (a space's first data directory,
+    its first bundle directory, the run directory of a new run, an
+    environment's directory) need the category's directory mounted. It is
+    refused, as it has been since the first review round. Piece 4.3-M must
+    create these entries from the Hub's side (as the runtime user, through
+    the set-up's helper) or the table must name the category directories
+    as places for maintenance, with the ownership rule above.
+*   **In the container.** A target equals its source, so it lies under
+    `/var/lib/openseat-podman` or `/run/openseat-ctr` in the image's root.
+    An image may hold a link at such a path, and crun follows it within
+    the root, so a bind may land elsewhere inside that container. Podman
+    orders mounts by the depth of the target as written, so such a bind is
+    made after the shim's mount and can hide `/usr/lib/openseat`: the
+    container would then run, at the shim's path, a file of content's.
+    Nothing outside that container is reached, and its sandbox
+    (namespaces, no capability, the seccomp filter, the limits) is
+    unchanged; what is lost is the shim's own work. Only an image the
+    operator configured can hold such a link (C81: nothing is pulled).
+    `inspect` reports targets as written, so the check after the create
+    (`podman::drift`) cannot see it. Not tried on a host.
+*   **What would close the second point.** Fresh memory-backed mounts at
+    `/var/lib/openseat-podman` and `/run/openseat-ctr` before the binds:
+    the binds' targets then lie in directories the image cannot hold
+    links in. This changes the body and the mount table, so it is left to
+    the plan.

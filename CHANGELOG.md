@@ -3770,3 +3770,68 @@ is the frame that a real move will use.
   refused as such: a move to the space's own backend is
   `request.invalid`, and one to a backend the Hub does not have is
   `backend.unknown`.
+
+### Stage 4, piece 4.3-C: changed after its second review
+
+Fixes of the second review of the libpod client and the create body
+(C113).
+
+- Image labels (C113(4)): `api::check_image` refuses an image whose
+  labels (`Labels` and `Config.Labels` together, a key counted once with
+  its longer value) are over 16 KiB as Go writes them
+  (`spec::MAX_IMAGE_LABEL_BYTES`, `spec::labels_len`), or hold a key
+  under `openseat.`, with the new `ApiError::ImageUnusable`. Pieces 4.3-G
+  and 4.3-H call it on the image's `image-inspect` answer. The image's
+  labels now count in the sizes: one container is at most 35 KiB of
+  `list`'s answer (`spec::MAX_LISTED_BYTES`), so the 32 MiB `list` may
+  read holds 936 containers (`spec::MAX_LISTED_CONTAINERS`, was 1,820);
+  an inspect answer is at most 256 KiB (`spec::MAX_INSPECTED_BYTES`).
+- The body pins two more things `containers.conf` would decide
+  (C113(2)): `oom_score_adj` 500 (`spec::OOM_SCORE_ADJ`) and `r_limits`
+  for open files and processes, each at the runtime service's own hard
+  limit (sent as 18446744073709551615, which Go reads as -1). The time
+  zone, the AppArmor profile and SELinux options are left out on purpose:
+  a time zone makes Podman rewrite `/etc/localtime` from the host's
+  files, and the other two depend on the host. Sysctls, annotations,
+  devices and volumes from the file cannot be removed by any value of the
+  body.
+- `podman::drift::differences` compares a container's inspect answer, the
+  runtime's `info` answer and the plan, and lists every difference: the
+  AppArmor profile, the process label, the annotations, the time zone,
+  the limits, sysctls, devices, privilege, `/tmp` and the binds. Piece
+  4.3-F calls it before the start. The new fields of `ContainerInspect`
+  (`apparmor_profile`, `process_label`, `mounts`, `host_config`) and
+  `ContainerConfig` (`annotations`, `timezone`) feed it.
+- The create fixtures and the two inspect fixtures are marked
+  "documentation" again: their bodies now carry the two new fields, and
+  the recorded containers have OOM score 0. `RECORDED` and the manifest
+  agree (13 recorded). The drift test expects exactly that one
+  difference until the recorder runs again, and none after.
+- Mounts: the check is lexical; the module's documentation and
+  `docs/security-review.md` say what that means. A deeper tree under
+  `data` is now only `data/bundles/<space>` or `data/runs/<run>`, for
+  maintenance. The category directories stay refused, which breaks the
+  planned maintenance operations that create a category's first entry;
+  piece 4.3-M decides.
+- `create`: every failure after Podman made a container deletes it. A
+  201 answer without a valid id deletes by the plan's name. A failed
+  delete is the new `ApiError::LeftOver`, naming the container; a delete
+  that worked keeps the error `Warning` or `Decode`. The swap warning of
+  a host without swap accounting carries advice for the operator
+  (`api::SWAP_WARNING`, `api::warning_advice`); the plan cannot leave
+  swap out, because Podman then sets it to twice the memory and still
+  warns.
+- `list` refuses an answer that lists a container without the label
+  asked for. `delete` refuses a 200 answer with no report or with more
+  than one, and a report whose id is not a container id, by name too.
+- A connection closed or reset after it was made and before the answer's
+  head is whole is `Unavailable` again (a socket-activated service that
+  stops). What was read and is not HTTP stays `Decode`.
+- The recorder sends the new body and stops if jq changed the limit's
+  number. It no longer prints a container's `/etc/hosts`, resolver or
+  environment values: only yes, no or a count. It keeps pasta's
+  arguments without the program and the namespace's path
+  (`observed.pasta_arguments`), which a test reads.
+- Changed tests: an empty answer and a 1xx followed by a closed
+  connection are now `Unavailable`, not `Decode`; `{space}/sub` is
+  refused for every role.
