@@ -998,7 +998,8 @@ impl<S: Store + 'static> Deployer<S> {
             // does not name it. The database is what counts.
             self.resync(space.id).await;
         } else {
-            self.record_approval(&run.row, planned.kept).await;
+            self.record_approval(&run.row, planned.kept, &restored.backend)
+                .await;
         }
         activated
     }
@@ -1757,8 +1758,11 @@ impl<S: Store + 'static> Deployer<S> {
     /// deployment of the space so far was the owner's own request, with no
     /// source. A later one, or one after anyone else's, approves no
     /// backend, so that a space moved to another backend needs the
-    /// owner's `approve` there.
-    async fn record_approval(&self, row: &Deployment, kept: bool) {
+    /// owner's `approve` there. The backend approved is the one the
+    /// deployment ran on, `used`, recorded for the space before anything
+    /// was prepared (C54); if the space's record names another by now,
+    /// no backend is approved.
+    async fn record_approval(&self, row: &Deployment, kept: bool, used: &str) {
         let inner = &self.inner;
         if matches!(
             row.trigger,
@@ -1783,7 +1787,9 @@ impl<S: Store + 'static> Deployer<S> {
         } else {
             crate::approval::Part::Version
         };
-        let recorded = if self.only_owners_deployments(&space, row).await {
+        let first = space.backend.as_deref() == Some(used)
+            && self.only_owners_deployments(&space, row).await;
+        let recorded = if first {
             crate::approval::record_first_deployment(
                 &*inner.store,
                 &space,
