@@ -619,11 +619,18 @@ struct Names {
     files: std::collections::HashMap<(u64, u64), (u64, u64, String)>,
 }
 
+/// How many names a file has. The kernel's count is narrower on some
+/// architectures than on others.
+#[allow(clippy::useless_conversion)]
+fn links_of(stat: &Stat) -> u64 {
+    u64::from(stat.st_nlink)
+}
+
 impl Names {
     fn count(&mut self, entry: &Entry<'_>) -> Result<(), Refusal> {
         let stat = entry.stat;
         let key = (stat.st_dev, stat.st_ino);
-        let links = stat.st_nlink;
+        let links = links_of(stat);
         let names = self
             .files
             .entry(key)
@@ -651,11 +658,12 @@ impl Names {
     /// Whether the open file, `fstat` saying `stat`, still has exactly the
     /// names the tree was seen to hold.
     fn still_inside(&self, stat: &Stat) -> bool {
-        stat.st_nlink == 1
+        let now = links_of(stat);
+        now == 1
             || self
                 .files
                 .get(&(stat.st_dev, stat.st_ino))
-                .is_some_and(|(links, seen, _)| *links == stat.st_nlink && seen == links)
+                .is_some_and(|(links, seen, _)| *links == now && seen == links)
     }
 }
 
