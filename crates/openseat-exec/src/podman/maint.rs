@@ -23,19 +23,33 @@
 //!
 //! Each mount is at the same path inside as outside, so the shim's
 //! arguments name the host's paths. [`Maint::run`] makes the container,
+//! initialises it (`init`: Podman completes it, but does not start it),
 //! compares it with its plan (`inspect` and [`drift::differences`],
-//! C118(2), C120(1)): a difference deletes it and fails the operation;
-//! then starts it, waits for it within a time limit and deletes it.
+//! C118(2), C120(1), C123(1)): a difference deletes it and fails the
+//! operation; then starts it, waits for it within a time limit and deletes
+//! it.
 //!
-//! **What is left is bounded (C116(3), C120(2)).** A container that cannot
-//! be deleted is [`MaintError::LeftOver`] and counted. While
-//! [`MAX_LEFT_OVER`] are counted, a new operation answers
-//! [`MaintError::Busy`] and nothing is created; a tree whose container may
-//! still run (its start, wait or delete did not answer) is busy, for every
-//! operation on it or on a tree inside or around it, until that container
-//! is gone. [`Maint::remove_left_over`] removes leftovers by label, at the
-//! Hub's start and in housekeeping (4.3-F calls it); what it removes is no
-//! longer counted. The eight count against the 936 containers of an entry.
+//! **What is left is bounded (C116(3), C120(2), C122(5)).** A container
+//! that cannot be deleted is [`MaintError::LeftOver`] and counted. The
+//! containers counted as left and those of operations under way are
+//! counted together against [`MAX_LEFT_OVER`]: an operation is admitted
+//! only while fewer than eight are counted so, and otherwise answers
+//! [`MaintError::Busy`] with nothing created. Every operation under way
+//! may end as a leftover, so at most eight are ever left, also for
+//! operations admitted at the same time, and at most eight run. A tree
+//! whose container may still run (its start, wait or delete did not
+//! answer) is busy, for every operation on it or on a tree inside or
+//! around it, until that container is gone. [`Maint::remove_left_over`]
+//! removes leftovers by label, at the Hub's start and in housekeeping
+//! (4.3-F calls it); what it removes is no longer counted, and what it
+//! cannot remove is counted and, when it may still run, keeps the trees it
+//! mounts busy, also after a restart. An operation whose future is dropped
+//! after its create counts its container in the same way.
+//!
+//! The eight come out of the entry's reserve of [`CONTAINER_RESERVE`] (32)
+//! containers, which 4.3-D counts against C116(3)'s 936; the other
+//! [`OTHER_RESERVE`] (24) are for the probes and self-tests, which 4.3-F
+//! keeps within that number.
 //!
 //! **What its callers hold.** A category directory (`data`, `data/spaces`,
 //! `data/bundles`, `data/runs`) holds the trees of every space, and
@@ -86,18 +100,35 @@ pub const RUNTIME_ID: u32 = 0;
 /// a key's, a run's or an instance's id.
 pub const MAX_NAME: usize = 128;
 
-/// The most maintenance containers the kind may have left at once
-/// (C120(2)): while this many are counted, a new operation is
-/// [`MaintError::Busy`]. They count against C116(3)'s 936.
+/// The most maintenance containers the kind may have left and under way
+/// together (C120(2), C122(5)): while this many are counted, a new
+/// operation is [`MaintError::Busy`]. Enforced by `Maint`'s admission.
 pub const MAX_LEFT_OVER: usize = 8;
 
+/// The containers an entry keeps in reserve beside its instances, runs
+/// and builds (C116(3), C122(5)): what the configuration's check (4.3-D)
+/// counts against the 936 of [`spec::MAX_LISTED_CONTAINERS`].
+pub const CONTAINER_RESERVE: usize = 32;
+
+/// The part of [`CONTAINER_RESERVE`] that is not maintenance's: the probe
+/// and self-test containers 4.3-F runs, which it keeps at most this many
+/// at once.
+pub const OTHER_RESERVE: usize = CONTAINER_RESERVE - MAX_LEFT_OVER;
+
+const _: () = assert!(MAX_LEFT_OVER + OTHER_RESERVE == CONTAINER_RESERVE);
+
 /// What the comparison of a maintenance container needs of the runtime:
-/// its `info` answer and its service's hard limits, as 4.3-F reads them
-/// for every other container ([`drift::differences`]).
+/// its `info` answer, its service's hard limits, and whether the host has
+/// the set-up (its `containers.conf` gives every container the canary
+/// annotation), as 4.3-F reads them for every other container
+/// ([`drift::differences`]).
 #[derive(Clone, Debug)]
 pub struct Runtime {
     pub info: Info,
     pub service: ServiceLimits,
+    /// The host has the set-up: 4.3-F knows it from the set-up's record
+    /// ([`openseat_types::podman::SETUP_FILE`]) at the kind's start.
+    pub setup: bool,
 }
 
 /// The image a maintenance container is made from and its `PATH` and
@@ -152,6 +183,9 @@ pub enum Tree {
     RunTree(String, bool),
     /// `<RUN_ROOT>/i/<id>`: an instance's or a run's runtime directory.
     RunDir(String),
+    /// `<DATA_ROOT>/transfer/<op-…>`: an operation directory the Hub could
+    /// not empty, handed to maintenance by the housekeeping (C122(6)).
+    OpDir(String),
 }
 
 /// Whether `name` can be one entry's name: letters, digits, `_`, `-` and
@@ -181,6 +215,7 @@ impl Tree {
                 if *output { "output" } else { "work" }
             )),
             Tree::RunDir(id) => PathBuf::from(format!("{RUN_ROOT}/i/{id}")),
+            Tree::OpDir(name) => PathBuf::from(format!("{DATA_ROOT}/transfer/{name}")),
         }
     }
 
@@ -188,9 +223,11 @@ impl Tree {
         match self {
             Tree::Category(_) | Tree::Space(_) | Tree::Bundles(_) => Vec::new(),
             Tree::Bundle(_, bundle) => vec![bundle],
-            Tree::Env(name) | Tree::Run(name) | Tree::RunTree(name, _) | Tree::RunDir(name) => {
-                vec![name]
-            }
+            Tree::Env(name)
+            | Tree::Run(name)
+            | Tree::RunTree(name, _)
+            | Tree::RunDir(name)
+            | Tree::OpDir(name) => vec![name],
         }
     }
 }
@@ -211,7 +248,8 @@ pub enum MaintOp {
     Remove { name: String },
     /// Whether `name` in the tree is a directory (not a link) with exactly
     /// the container-side owner `uid`, group `gid` and `mode`: status 0
-    /// yes, 1 no. The tree is mounted read-only.
+    /// yes, 1 no (something else, or another owner or mode), 3 nothing is
+    /// there. The tree is mounted read-only.
     HasDir {
         name: String,
         uid: u32,
@@ -362,7 +400,8 @@ pub enum MaintError {
     /// The operation or its tree was refused before anything was sent.
     Plan(String),
     /// Nothing was created, and may be tried again later (C120(2)): too
-    /// many maintenance containers are left ([`MAX_LEFT_OVER`]), or a
+    /// many maintenance containers are left or under way
+    /// ([`MAX_LEFT_OVER`] together), or a
     /// container that may still run has this tree, or one inside or
     /// around it, mounted. Housekeeping's [`Maint::remove_left_over`]
     /// ends it.
@@ -398,6 +437,10 @@ pub enum MaintError {
     /// The Hub's side of a crossing failed (the operation directory or
     /// its archive).
     Transfer(TransferError),
+    /// A tree the caller named is there but is not the one it said
+    /// (C122(7)): `tree` is not the space's id's (another owner or mode),
+    /// so it was not removed.
+    NotOwned { tree: PathBuf, uid: u32 },
     /// The operation directory could not be removed after a crossing
     /// (C120(3), C120(6)): it is kept, counted ([`Transfer::kept`]) and
     /// removed by the next [`Transfer::clean`]. `after` is how the
@@ -454,6 +497,12 @@ impl fmt::Display for MaintError {
                 }
             ),
             MaintError::Transfer(e) => write!(f, "{e}"),
+            MaintError::NotOwned { tree, uid } => write!(
+                f,
+                "{} is not the space's (container-side id {uid}, mode 0700): another id's tree is \
+                 never removed for this space",
+                tree.display()
+            ),
             MaintError::OpDirKept { dir, why, after } => {
                 if let Some(after) = after {
                     write!(f, "{after}; and ")?;
@@ -482,8 +531,8 @@ impl From<TransferError> for MaintError {
 struct Left {
     /// Its id, when known.
     id: Option<String>,
-    /// Its tree, while it may still run.
-    busy: Option<PathBuf>,
+    /// The trees it mounts, while it may still run; empty when it cannot.
+    busy: Vec<PathBuf>,
 }
 
 /// What maintenance keeps between operations.
@@ -526,17 +575,47 @@ pub struct Maint {
     state: Mutex<State>,
 }
 
+/// What became of an operation's container.
+enum Fate {
+    /// Not asked for yet.
+    None,
+    /// Its create was sent, and no answer came yet.
+    Creating,
+    /// Made (this id), and not yet deleted or counted.
+    Made(String),
+    /// Deleted, or counted as left by the operation itself.
+    Settled,
+}
+
 /// An operation under way: its container's name is in `running` until
-/// this is dropped, however the operation ends (also when its future is
-/// dropped).
+/// this is dropped, however the operation ends. When its future is
+/// dropped before the operation settled its container (C122(5)), the
+/// container is counted as left: one being created, as one that cannot
+/// have run; one made, as one that may run, with its tree busy until the
+/// housekeeping removes it.
 struct Running<'a> {
     maint: &'a Maint,
     name: String,
+    tree: PathBuf,
+    fate: Fate,
 }
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        self.maint.state().running.remove(&self.name);
+        let mut state = self.maint.state();
+        state.running.remove(&self.name);
+        let left = match std::mem::replace(&mut self.fate, Fate::Settled) {
+            Fate::Creating => Left {
+                id: None,
+                busy: Vec::new(),
+            },
+            Fate::Made(id) => Left {
+                id: Some(id),
+                busy: vec![self.tree.clone()],
+            },
+            Fate::None | Fate::Settled => return,
+        };
+        state.left.insert(self.name.clone(), left);
     }
 }
 
@@ -575,9 +654,14 @@ impl Maint {
     }
 
     /// How many maintenance containers this Hub knows it left
-    /// ([`MAX_LEFT_OVER`] at most before operations are busy).
+    /// ([`MAX_LEFT_OVER`] at most, with those under way).
     pub fn left_over(&self) -> usize {
         self.state().left.len()
+    }
+
+    /// How many maintenance operations are under way.
+    pub fn under_way(&self) -> usize {
+        self.state().running.len()
     }
 
     /// The container's plan for `op` on `tree`, with `op_dir` if the
@@ -588,6 +672,14 @@ impl Maint {
         tree: &Tree,
         op_dir: Option<&OpDir>,
     ) -> Result<ContainerPlan, MaintError> {
+        if let Tree::OpDir(name) = tree
+            && !transfer::is_op_name(name)
+        {
+            return Err(MaintError::Plan(format!(
+                "`{}` is not the name of an operation directory",
+                name.escape_debug()
+            )));
+        }
         for name in tree.names() {
             if !is_name(name) {
                 return Err(MaintError::Plan(format!(
@@ -658,22 +750,26 @@ impl Maint {
     /// why it is busy (C120(2)).
     fn admit(&self, name: &str, tree: &Path) -> Result<Running<'_>, MaintError> {
         let mut state = self.state();
-        if state.left.len() >= MAX_LEFT_OVER {
+        // Each operation under way may be left: counted together, so that
+        // the bound holds for operations admitted at the same time (C122(5)).
+        let (left, under_way) = (state.left.len(), state.running.len());
+        if left + under_way >= MAX_LEFT_OVER {
             return Err(MaintError::Busy(format!(
-                "{} maintenance containers could not be removed (at most {MAX_LEFT_OVER}); no \
-                 other is made until housekeeping removes them",
-                state.left.len()
+                "{left} maintenance containers could not be removed and {under_way} are under \
+                 way (at most {MAX_LEFT_OVER} together); no other is made until one ends or \
+                 housekeeping removes them"
             )));
         }
-        if let Some((other, left)) = state
-            .left
-            .iter()
-            .find(|(_, left)| left.busy.as_deref().is_some_and(|t| overlaps(t, tree)))
-        {
+        if let Some((other, busy)) = state.left.iter().find_map(|(other, left)| {
+            left.busy
+                .iter()
+                .find(|t| overlaps(t, tree))
+                .map(|t| (other, t))
+        }) {
             return Err(MaintError::Busy(format!(
                 "the maintenance container `{other}`, which may still run, has {} mounted; {} \
                  is busy until it is gone",
-                left.busy.as_deref().unwrap_or(tree).display(),
+                busy.display(),
                 tree.display()
             )));
         }
@@ -681,6 +777,8 @@ impl Maint {
         Ok(Running {
             maint: self,
             name: name.to_owned(),
+            tree: tree.to_path_buf(),
+            fate: Fate::None,
         })
     }
 
@@ -693,6 +791,13 @@ impl Maint {
     /// `maint` mode writes no record; see the module). The status is not
     /// judged here: 1 is an answer for [`MaintOp::HasDir`] and
     /// [`MaintOp::IsEmpty`]. [`MaintError::Busy`] creates nothing.
+    ///
+    /// The caller must not drop this future before it ends (for example
+    /// under a time limit of its own): `limit` bounds it. If it is dropped
+    /// after the create, its container is counted as left and, once made,
+    /// as one that may run, so its tree stays busy until the housekeeping
+    /// removes it (C122(5)); an operation directory a dropped crossing
+    /// leaves is kept and reported ([`transfer::Transfer::take_dropped`]).
     pub async fn run(
         &self,
         op: &MaintOp,
@@ -702,22 +807,58 @@ impl Maint {
     ) -> Result<ExitRecord, MaintError> {
         let plan = self.plan(op, tree, op_dir)?;
         let tree = tree.path();
-        let _running = self.admit(&plan.name, &tree)?;
-        let name = plan.name.clone();
-        let created = match self.client.create(&plan).await {
+        let mut running = self.admit(&plan.name, &tree)?;
+        running.fate = Fate::Creating;
+        let created = self.client.create(&plan).await;
+        let created = match created {
             Ok(created) => created,
             // Sent, and no whole answer: it may be made, but not started.
             Err(ApiError::LeftOver { name, message }) => {
+                running.fate = Fate::Settled;
                 return Err(self.left(&name, None, None, false, &tree, message));
             }
             // Not sent, refused, or made and deleted again by the client.
-            Err(e) => return Err(MaintError::Api(e)),
+            Err(e) => {
+                running.fate = Fate::Settled;
+                return Err(MaintError::Api(e));
+            }
         };
-        let id = created.id;
+        running.fate = Fate::Made(created.id.clone());
+        let ended = self.made(&plan, &created.id, &tree, limit).await;
+        running.fate = Fate::Settled;
+        ended
+    }
+
+    /// [`Maint::run`] once its container `id` is made: initialised,
+    /// compared, started, waited for and deleted; each way out deletes it
+    /// or counts it.
+    async fn made(
+        &self,
+        plan: &ContainerPlan,
+        id: &str,
+        tree: &Path,
+        limit: Duration,
+    ) -> Result<ExitRecord, MaintError> {
+        let name = plan.name.clone();
+        let (id, tree) = (id.to_owned(), tree.to_path_buf());
+        // Compared once initialised: only then is it what will run (C123(1)).
+        if let Err(e) = self.client.init(&id).await {
+            // As for a start: a refusal is an answer; anything else may
+            // have gone further.
+            let may_run = !matches!(e, ApiError::Status { .. });
+            return Err(self
+                .delete(&id, &name, None, may_run, &tree, MaintError::Api(e))
+                .await);
+        }
         match self.client.inspect(&id).await {
             Ok(found) => {
-                let differences =
-                    drift::differences(&found, &self.runtime.info, &plan, &self.runtime.service);
+                let differences = drift::differences(
+                    &found,
+                    &self.runtime.info,
+                    plan,
+                    &self.runtime.service,
+                    self.runtime.setup,
+                );
                 if !differences.is_empty() {
                     let differs = MaintError::Differs {
                         name: name.clone(),
@@ -787,7 +928,11 @@ impl Maint {
             name.to_owned(),
             Left {
                 id: id.map(str::to_owned),
-                busy: may_run.then(|| tree.to_path_buf()),
+                busy: if may_run {
+                    vec![tree.to_path_buf()]
+                } else {
+                    Vec::new()
+                },
             },
         );
         MaintError::LeftOver {
@@ -932,7 +1077,10 @@ impl Maint {
     /// any maintenance runs, and in housekeeping (C116(3), C120(2)). A
     /// container counted as left that the list no longer holds, or that is
     /// removed now, is no longer counted (one whose create was lost but
-    /// that the runtime has not made yet is then not counted either).
+    /// that the runtime has not made yet is then not counted either). One
+    /// it cannot remove is counted (C122(5)), also when this process did not
+    /// leave it (a restart): when its state says it may run, the trees it
+    /// mounts are busy (all of the kind's trees when `list` names none).
     /// Returns the names removed and those that could not be, each with
     /// why.
     pub async fn remove_left_over(&self) -> Result<LeftOvers, MaintError> {
@@ -943,6 +1091,7 @@ impl Maint {
             .map_err(MaintError::Api)?;
         let mut out = LeftOvers::default();
         let mut still: BTreeSet<String> = BTreeSet::new();
+        let mut kept: Vec<(String, Left)> = Vec::new();
         for container in listed {
             if container.labels.get(spec::ROLE_LABEL).map(String::as_str)
                 != Some(Role::Maint.as_str())
@@ -962,14 +1111,77 @@ impl Maint {
                 Err(e) => {
                     still.insert(shown.clone());
                     still.insert(container.id.clone());
+                    kept.push((
+                        shown.clone(),
+                        Left {
+                            id: Some(container.id.clone()),
+                            busy: if may_run(container.state.as_deref()) {
+                                busy_trees(&container.mounts)
+                            } else {
+                                Vec::new()
+                            },
+                        },
+                    ));
                     out.kept.push((shown, e.to_string()));
                 }
             }
         }
-        self.state().left.retain(|name, left| {
+        let mut state = self.state();
+        state.left.retain(|name, left| {
             still.contains(name) || left.id.as_ref().is_some_and(|id| still.contains(id))
         });
+        for (name, found) in kept {
+            // What this process knew of it already stays, the trees of both.
+            let entry = state.left.entry(name).or_insert(Left {
+                id: None,
+                busy: Vec::new(),
+            });
+            entry.id = found.id;
+            for tree in found.busy {
+                if !entry.busy.contains(&tree) {
+                    entry.busy.push(tree);
+                }
+            }
+        }
         Ok(out)
+    }
+}
+
+/// Whether a container in the state `list` gives may still run: any state
+/// but one in which it has not started or has ended (an unknown state
+/// may).
+fn may_run(state: Option<&str>) -> bool {
+    !matches!(
+        state,
+        Some("created" | "configured" | "initialized" | "exited" | "stopped")
+    )
+}
+
+/// The trees of the kind a container that may run keeps busy: the targets
+/// of its mounts under `data`, `transfer` and the runtime root; every tree
+/// of the kind when it names none (C122(5): not known is all).
+fn busy_trees(mounts: &[String]) -> Vec<PathBuf> {
+    let ours: Vec<PathBuf> = mounts
+        .iter()
+        .filter(|m| {
+            [
+                format!("{DATA_ROOT}/data/"),
+                format!("{DATA_ROOT}/transfer/"),
+                format!("{RUN_ROOT}/"),
+            ]
+            .iter()
+            .any(|root| m.starts_with(root.as_str()))
+        })
+        .map(PathBuf::from)
+        .collect();
+    if ours.is_empty() {
+        vec![
+            PathBuf::from(format!("{DATA_ROOT}/data")),
+            PathBuf::from(format!("{DATA_ROOT}/transfer")),
+            PathBuf::from(RUN_ROOT),
+        ]
+    } else {
+        ours
     }
 }
 

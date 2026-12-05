@@ -4911,3 +4911,65 @@ backends: the run was never recorded `timed_out`.
   address without the rules and the denied `sec4` timed out in the same
   session; otherwise it says so (`N6-session-imds INFO`) and does not
   count it.
+
+### Stage 4, piece 4.3-M: changed after its second review
+
+- Maintenance containers left over are counted also when the Hub did not
+  leave them in this process: at the start and in housekeeping, a
+  container that cannot be deleted is counted, and while its state says it
+  may run, the trees it mounts are busy (every tree of the kind when the
+  list names none). `list` now reads each container's mounts.
+- An operation whose future is dropped after its create counts its
+  container: as one that may run, its tree busy, once it is made; as one
+  that never ran while its create is under way. An operation directory a
+  dropped crossing keeps is named in the housekeeping's answer
+  (`Started.dropped`).
+- The bound of eight counts the containers left and the operations under
+  way together, so it holds for operations admitted at the same time, and
+  at most eight maintenance containers run. The eight come out of the
+  entry's reserve of 32 containers (`maint::CONTAINER_RESERVE`); the other
+  24 (`maint::OTHER_RESERVE`) are for probes and self-tests, which 4.3-F
+  keeps within that number.
+- The Hub's bounded removal counts passes over each directory, a number
+  of directories and a time, per removal (`walk::Bound::within`). After a
+  refused archive, what was unpacked into the Hub's own directory is
+  emptied within the archive's own count of entries.
+- An operation directory the Hub cannot empty (a subdirectory the runtime
+  user made and closed) is handed to a maintenance container at the start
+  and in housekeeping: the Hub opens it to the runtime's group again, a
+  `shim maint clear` with only that directory mounted empties it, and the
+  Hub removes it (`Started.by_maintenance`).
+- `remove_space` takes the space's container-side id. It checks the form
+  of every name first, removes a run, the space's data directory and its
+  bundles only when `check-dir` finds them the space's (or the runtime
+  user's), refuses one of another id (`MaintError::NotOwned`) without
+  removing it, and its `Ok` says what it covered (`SpaceRemoved`).
+- `shim maint check-dir` exits 3 when nothing is there, 1 when something
+  else is there, and 0 when it is there as asked.
+- The client has a sixteenth call, `POST /containers/{id}/init`, with the
+  answers and errors of `start`.
+- The comparison happens after `init` (C123(1)). The fourth research run
+  recorded Podman 4.9.3: `init` adds Podman's two annotations and the
+  variables `HOME` and `HOSTNAME`, and only the state changes after it. A
+  maintenance container is now created, initialised, inspected, compared
+  and then started. `drift::differences` takes whether the host has the
+  set-up: then the set-up's annotation is required beside Podman's two. It
+  requires `HOME` and `HOSTNAME` as recorded, and reports a container in
+  any state but `initialized`, `running` or `exited` by its state alone.
+  A mount that `mounts.conf` or a hook adds shows in no inspect answer, in
+  any state; `drift::UNSEEN` says what covers it.
+- The fixtures of Podman 4.9.3 are those of the fourth research run, with
+  eleven new files.
+- New tests: `a_left_over_that_cannot_be_deleted_is_counted_across_a_restart`,
+  `an_operation_dropped_after_its_create_counts_its_container`,
+  `operations_under_way_count_against_the_bound`,
+  `an_operation_directory_the_hub_cannot_empty_is_handed_to_maintenance`,
+  `remove_space_removes_only_what_is_the_spaces`,
+  `a_refused_init_is_deleted_and_never_started`,
+  `a_container_is_compared_once_initialised_never_only_created`,
+  `the_set_ups_canary_is_required_exactly_where_the_host_has_the_set_up`,
+  `a_default_mount_is_in_no_answer_which_is_why_the_start_check_exists`
+  and, in the shim, `a_removal_bound_counts_passes_per_directory_and_directories`.
+  The test of a filling operation directory checks that its bound ended
+  the removal, stops its writers at once, and no longer depends on the
+  housekeeping's removal finishing within the same time.

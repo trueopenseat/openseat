@@ -15,7 +15,7 @@
       "Content-Type": "application/json",
       "Libpod-Api-Version": "4.9.3",
       "Server": "Libpod/4.9.3 (linux)",
-      "X-Reference-Id": "0xc0005ae8c8",
+      "X-Reference-Id": "0xc000076420",
       "Transfer-Encoding": "chunked"
     },
     "body": {
@@ -36,9 +36,9 @@
         },
         "cpus": 4,
         "cpuUtilization": {
-          "userPercent": 8,
-          "systemPercent": 6.64,
-          "idlePercent": 85.36
+          "userPercent": 2.69,
+          "systemPercent": 2.09,
+          "idlePercent": 95.23
         },
         "databaseBackend": "sqlite",
         "distribution": {
@@ -75,10 +75,10 @@
             }
           ]
         },
-        "kernel": "7.0.0-1020-azure",
+        "kernel": "recorded-kernel",
         "logDriver": "journald",
-        "memFree": 12879372288,
-        "memTotal": 16760324096,
+        "memFree": 12907728896,
+        "memTotal": 16760315904,
         "networkBackend": "netavark",
         "networkBackendInfo": {
           "backend": "netavark",
@@ -123,7 +123,7 @@
         },
         "swapFree": 3221221376,
         "swapTotal": 3221221376,
-        "uptime": "0h 1m 53.00s",
+        "uptime": "0h 2m 8.00s",
         "variant": "",
         "linkmode": "dynamic"
       },
@@ -139,7 +139,7 @@
         "graphOptions": {},
         "graphRoot": "/var/lib/openseat-runtime/.local/share/containers/storage",
         "graphRootAllocated": 154894188544,
-        "graphRootUsed": 64679522304,
+        "graphRootUsed": 64679514112,
         "graphStatus": {
           "Backing Filesystem": "extfs",
           "Native Overlay Diff": "true",

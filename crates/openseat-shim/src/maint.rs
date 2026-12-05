@@ -25,8 +25,9 @@
 //! cannot give them, it removes the directory it made, so that a failed
 //! `mkdir` never leaves a directory of the wrong owner. `check-dir`
 //! answers whether `<path>` is a directory (not a link) with exactly that
-//! owner, group and mode: 0 yes, 1 no (absent, something else, or another
-//! owner or mode, said on standard error).
+//! owner, group and mode: 0 yes, 1 no (something else, or another owner or
+//! mode, said on standard error), 3 there is nothing at `<path>` (C122(7):
+//! the Hub tells a tree that is gone from one that is another id's).
 //!
 //! `empty` only answers whether the tree has an entry. `clear` removes
 //! every entry of the tree and leaves the tree: what a runtime directory
@@ -131,7 +132,19 @@ pub fn run(args: &[OsString]) -> u8 {
         (Some("clear"), [tree]) => open_dir(Path::new(tree))
             .and_then(|dir| walk::empty_dir(dir.as_fd()).map_err(|e| e.to_string())),
         (Some("mkdir"), [path, uid, gid, mode]) => mkdir(Path::new(path), uid, gid, mode),
-        (Some("check-dir"), [path, uid, gid, mode]) => check_dir(Path::new(path), uid, gid, mode),
+        (Some("check-dir"), [path, uid, gid, mode]) => {
+            return match check_dir(Path::new(path), uid, gid, mode) {
+                Ok(true) => 0,
+                Ok(false) => {
+                    eprintln!(
+                        "openseat-shim: there is nothing at {}",
+                        Path::new(path).display()
+                    );
+                    3
+                }
+                Err(why) => fail(why),
+            };
+        }
         (Some("remove"), [parent, name]) => open_dir(Path::new(parent))
             .and_then(|dir| walk::remove(dir.as_fd(), name).map_err(|e| e.to_string())),
         (Some("finish-build"), [tree]) => finish_build(Path::new(tree)),
@@ -189,11 +202,15 @@ fn mkdir(path: &Path, uid: &OsString, gid: &OsString, mode: &OsString) -> Result
     Ok(())
 }
 
-fn check_dir(path: &Path, uid: &OsString, gid: &OsString, mode: &OsString) -> Result<(), String> {
+/// `Ok(true)` as asked, `Ok(false)` nothing there, `Err` anything else.
+fn check_dir(path: &Path, uid: &OsString, gid: &OsString, mode: &OsString) -> Result<bool, String> {
     let (uid, gid, mode) = ids_and_mode(uid, gid, mode)?;
     let (parent, name) = parent_of(path)?;
-    let stat = rustix::fs::statat(&parent, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(|e| format!("cannot look at {}: {e}", path.display()))?;
+    let stat = match rustix::fs::statat(&parent, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(false),
+        Err(e) => return Err(format!("cannot look at {}: {e}", path.display())),
+    };
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
         return Err(format!("{} is not a directory", path.display()));
     }
@@ -206,7 +223,7 @@ fn check_dir(path: &Path, uid: &OsString, gid: &OsString, mode: &OsString) -> Re
             stat.st_gid
         ));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn walk_dir_flags() -> OFlags {
