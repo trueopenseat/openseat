@@ -742,8 +742,10 @@ On a Hub upgraded to stage 4 the same code says that a space, a version
 or an environment has no backend recorded yet. The Hub records one at its
 first start after the upgrade. Until then such a space is not started,
 its running instances and runs are left alone, its unused environments
-are kept, and deleting it is refused, so that nothing it has on the host
-is forgotten. Restart the Hub, and try again.
+are kept, and deleting it is refused with `backend.missing`, so that
+nothing it has on the host is forgotten. Restart the Hub, and try again;
+if the start refuses, give the rows their backend with `openseat-hub
+backend assign <name>` while the Hub is stopped.
 
 ## Runs
 
@@ -1596,6 +1598,11 @@ configuration. Its spaces are not started, and their deletion is
 refused, until the `[[backends]]` entry is put back with the same name
 and kind. Put the entry back, restart the Hub, and move the spaces off
 it before removing it again.
+
+Deleting a space that was deployed before the upgrade to stage 4 and was
+never given a backend is refused with this code too: its data is on a
+backend nothing names. Stop the Hub, run `openseat-hub backend assign
+<name>`, start the Hub, and delete the space again.
 
 ### `backend.weaker`
 

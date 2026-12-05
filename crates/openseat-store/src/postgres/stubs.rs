@@ -6,12 +6,12 @@
 
 use super::PgStore;
 use crate::model::{
-    AccessRule, Activated, Address, AddressAdded, Approved, Attachment, BackendRow, Bundle, Change,
-    ChangeState, Connection, Deployment, DeploymentSource, DeploymentState, EndWrites, EndedRun,
-    Firing, ForeignBundle, GoneVariant, Grant, Integration, KindClash, MailCount, Millis,
-    OutboxRow, Output, Principal, ProtectionCheck, PurgedVariant, RebuildRow, RebuildSpaceRow, Run,
-    ScheduleRow, SealedTokens, Secret, SecretChange, Source, Space, SpaceHub, SpaceMail, StrayUnit,
-    User, Version,
+    AccessRule, Activated, Address, AddressAdded, Approved, AtStart, Attachment, BackendRow,
+    BackendsAtStart, Bundle, Change, ChangeState, Connection, Deployment, DeploymentSource,
+    DeploymentState, EndWrites, EndedRun, Firing, ForeignBundle, GoneVariant, Grant, Integration,
+    KindClash, MailCount, Millis, OutboxRow, Output, Principal, ProtectionCheck, PurgedVariant,
+    RebuildRow, RebuildSpaceRow, Run, ScheduleRow, SealedTokens, Secret, SecretChange, Source,
+    Space, SpaceHub, SpaceMail, StrayUnit, User, Version,
 };
 use crate::repo::{
     AccessRepo, AddressRepo, BackendRepo, DeploymentRepo, ForeignBundleRepo, IntegrationRepo,
@@ -876,6 +876,19 @@ impl BackendRepo for PgStore {
     }
 
     async fn unassigned(&self) -> StoreResult<u64> {
+        Err(not_in_this_build())
+    }
+
+    async fn record_backends_at_start(&self, _start: BackendsAtStart<'_>) -> StoreResult<AtStart> {
+        Err(not_in_this_build())
+    }
+
+    async fn assign_before_first_start(
+        &self,
+        _name: &str,
+        _by: Option<&str>,
+        _now: Millis,
+    ) -> StoreResult<Option<u64>> {
         Err(not_in_this_build())
     }
 

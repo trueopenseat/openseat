@@ -19,7 +19,7 @@
 
 use crate::config;
 use crate::state::now_ms;
-use openseat_store::model::BackendRow;
+use openseat_store::model::{AtStart, BackendRow, BackendsAtStart};
 use openseat_store::repo::{BackendRepo, EventRepo};
 use openseat_store::sqlite::SqliteStore;
 use openseat_types::api::backends::BackendState;
@@ -44,60 +44,62 @@ pub async fn at_start(
     configured: &[(String, String)],
     now: i64,
 ) -> Result<Vec<String>, String> {
+    // What was recorded before this start, for the notes on missing
+    // backends. Read only: the decisions are made in the store's
+    // transaction below.
     let recorded = store
         .backends()
         .await
         .map_err(|e| format!("the backends cannot be read: {e}"))?;
     let default = config.default_backend();
-    if let Some(row) = recorded.iter().find(|r| r.name == default.name)
-        && row.state == BackendState::Closed
-    {
-        return Err(format!(
-            "the default backend `{0}` is closed in the database: it takes no new spaces, and \
-             the default must. Either move `default = true` back to the backend that had it, \
-             or open `{0}` with `openseat-hub backend open {0}` while the Hub is stopped, then \
-             start the Hub",
-            default.name
-        ));
-    }
-    // No backend recorded yet: the first start after migration 17, or of
-    // a new installation, which has nothing to assign.
-    let first = recorded.is_empty();
-    let unassigned = if first {
-        store
-            .unassigned()
-            .await
-            .map_err(|e| format!("the spaces cannot be read: {e}"))?
-    } else {
-        0
-    };
-    if unassigned > 0 && !default.kind.ran_earlier_stages() {
-        return Err(format!(
-            "{unassigned} space(s) of this database were deployed before backends could be \
-             chosen, and the default backend `{0}` is of the kind `{1}`, where they never ran. \
-             Choose their backend with `openseat-hub backend assign <name>` while the Hub is \
-             stopped (for example `openseat-hub backend assign {0}`), then start the Hub",
-            default.name,
-            default.kind.as_str()
-        ));
-    }
-    let clashes = store
-        .sync_backends(configured, now)
+    // The check of a closed default, the assignment of the rows of before
+    // the upgrade with its event, and the recording of the backends are
+    // one transaction: a start that fails or is cut off at any point
+    // changes nothing, and the next start decides again (C59, C60).
+    let outcome = store
+        .record_backends_at_start(BackendsAtStart {
+            configured,
+            default: &default.name,
+            default_takes_spaces: default.kind.ran_earlier_stages(),
+            now,
+        })
         .await
         .map_err(|e| format!("the backends cannot be recorded: {e}"))?;
-    if let Some(clash) = clashes.first() {
-        return Err(format!(
-            "the backend `{}` is of kind `{}` in `[[backends]]`, and the database records it \
-             as `{}`. A backend keeps its kind: give the new one another name",
-            clash.name, clash.configured, clash.recorded
-        ));
-    }
+    let assigned = match outcome {
+        AtStart::Recorded { assigned } => assigned,
+        AtStart::DefaultClosed => {
+            return Err(format!(
+                "the default backend `{0}` is closed in the database: it takes no new spaces, \
+                 and the default must. Either move `default = true` back to the backend that \
+                 had it, or open `{0}` with `openseat-hub backend open {0}` while the Hub is \
+                 stopped, then start the Hub",
+                default.name
+            ));
+        }
+        AtStart::SpacesWait(spaces) => {
+            return Err(format!(
+                "{spaces} space(s) of this database were deployed before backends could be \
+                 chosen, and the default backend `{0}` is of the kind `{1}`, where they never \
+                 ran. Choose their backend with `openseat-hub backend assign <name>` while the \
+                 Hub is stopped (for example `openseat-hub backend assign {0}`), then start \
+                 the Hub",
+                default.name,
+                default.kind.as_str()
+            ));
+        }
+        AtStart::Clash(clash) => {
+            return Err(format!(
+                "the backend `{}` is of kind `{}` in `[[backends]]`, and the database records \
+                 it as `{}`. A backend keeps its kind: give the new one another name",
+                clash.name, clash.configured, clash.recorded
+            ));
+        }
+    };
     let mut lines = Vec::new();
-    if unassigned > 0 {
-        let spaces = assign(store, &default.name, None).await?;
+    if let Some(spaces) = assigned {
         lines.push(format!(
-            "the {spaces} deployed space(s) of before the upgrade are on the default backend \
-             `{}`",
+            "the {spaces} deployed space(s) of before the upgrade, with every version and \
+             environment of before, are on the default backend `{}`",
             default.name
         ));
     }
@@ -148,25 +150,6 @@ pub fn missing_notes(
         notes.push(note);
     }
     notes
-}
-
-/// Gives the rows of before the upgrade to `name` and records it once, as
-/// `backend.assigned`. Returns how many spaces it assigned.
-async fn assign(store: &SqliteStore, name: &str, by: Option<&str>) -> Result<u64, String> {
-    let now = now_ms();
-    let spaces = store
-        .assign_unassigned(name, now)
-        .await
-        .map_err(|e| format!("the spaces cannot be assigned to `{name}`: {e}"))?;
-    let mut detail = json!({ "backend": name, "spaces": spaces });
-    if let Some(by) = by {
-        detail["by"] = json!(by);
-    }
-    store
-        .insert_events(&[Event::new("backend.assigned", now).detail(detail)])
-        .await
-        .map_err(|e| format!("the assignment cannot be recorded: {e}"))?;
-    Ok(spaces)
 }
 
 /// Opens the database for an offline command. A running Hub holds it.
@@ -245,30 +228,27 @@ pub async fn assign_offline(config: &HubConfig, name: &str) -> Result<String, St
 }
 
 async fn assign_in(store: &SqliteStore, name: &str, command: &str) -> Result<String, String> {
-    let recorded = store
-        .backends()
+    let assigned = store
+        .assign_before_first_start(name, Some(command), now_ms())
         .await
-        .map_err(|e| format!("the backends cannot be read: {e}"))?;
-    if !recorded.is_empty() {
-        return Err(
+        .map_err(|e| format!("the spaces cannot be assigned to `{name}`: {e}"))?;
+    match assigned {
+        None => Err(
             "the database records backends already: the upgrade's assignment was made at an \
              earlier start, and a space on no backend now chooses its own at its first \
              deployment. Nothing is assigned"
                 .to_owned(),
-        );
+        ),
+        Some(0) => Ok(
+            "No space, version or environment waits for a backend; nothing is \
+                       assigned.\n"
+                .to_owned(),
+        ),
+        Some(spaces) => Ok(format!(
+            "{spaces} space(s), with every version and environment of before, are on the \
+             backend `{name}`. Start the Hub.\n"
+        )),
     }
-    let unassigned = store
-        .unassigned()
-        .await
-        .map_err(|e| format!("the spaces cannot be read: {e}"))?;
-    if unassigned == 0 {
-        return Ok("No space waits for a backend; nothing is assigned.\n".to_owned());
-    }
-    let spaces = assign(store, name, Some(command)).await?;
-    Ok(format!(
-        "{spaces} space(s), with their versions and environments, are on the backend `{name}`. \
-         Start the Hub.\n"
-    ))
 }
 
 #[cfg(test)]

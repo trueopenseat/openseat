@@ -183,6 +183,10 @@ pub(crate) struct Inner<S> {
     /// The rebuild this process drives, and the lock of its steps
     /// (stage 4).
     pub(crate) rebuilds: rebuild::Rebuilds,
+    /// One per backend: held for the whole of a change of its state, so
+    /// that two changes of one backend never overlap (C59). Not the set's
+    /// start gate, which starts wait for.
+    pub(crate) state_changes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// Deployments, changes and retention for one Hub. Cheap to clone.
@@ -254,6 +258,7 @@ impl<S: Store + 'static> Deployer<S> {
                 claimed: foreign::Counts::default(),
                 held_uploads: foreign::Counts::default(),
                 rebuilds: rebuild::Rebuilds::default(),
+                state_changes: Mutex::new(HashMap::new()),
             }),
         }
     }

@@ -736,8 +736,10 @@ it. Both are recorded as events.
     `<NAME>` of the configuration. It is needed only when the default
     backend is not of kind `systemd`, the kind earlier stages ran on: the
     Hub then refuses its first start after the upgrade and names this
-    command. It works only before that first start; afterwards it
-    assigns nothing.
+    command. It also gives versions and environments of before the
+    upgrade their backend. It works until a start has recorded the
+    backends, also after a first start that failed; afterwards it assigns
+    nothing.
 
 ```bash
 openseat-hub backend open gpu --config /etc/openseat/hub.toml
