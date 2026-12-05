@@ -1980,21 +1980,43 @@ async fn the_hub_lease_has_one_holder_by_the_server_s_clock() {
 // P4: no SQL from outside. Every query of `src/postgres` is a text
 // written in the source.
 
+/// Every `.rs` file under `dir`, at any depth.
+fn rust_files(dir: &std::path::Path, into: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_files(&path, into);
+        } else if path.extension().is_some_and(|x| x == "rs") {
+            into.push(path);
+        }
+    }
+}
+
+/// What of the crate the scanner leaves out (P4): `ident.rs`, whose
+/// function quotes the identifiers of `db copy`, and the SQLite code,
+/// which builds texts at run time today (lists of `?`, statements chosen
+/// from arrays).
+const NOT_SCANNED: &[&str] = &["src/ident.rs", "src/sqlite/", "tests/sqlite_"];
+
 #[test]
 fn no_query_is_built_at_run_time() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dir = root.join("src/postgres");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-        .collect();
-    files.push(root.join("src/events.rs"));
-    files.push(root.join("tests/postgres_conformance.rs"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    rust_files(&root.join("tests"), &mut files);
+    files.retain(|f| {
+        let relative = f
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        !NOT_SCANNED.iter().any(|left| relative.starts_with(left))
+    });
     files.sort();
+    assert!(files.len() > 40, "{} files", files.len());
     // `sql` takes only a `&'static str`: a text made at run time cannot
     // reach it without being leaked.
-    let module = std::fs::read_to_string(dir.join("mod.rs")).unwrap();
+    let module = std::fs::read_to_string(root.join("src/postgres/mod.rs")).unwrap();
     // So does `script`, the one way to a migration's text. Their bodies
     // are the only calls with a text that is not written there.
     const WRAPPERS: [(&str, &str); 2] = [
@@ -2010,9 +2032,35 @@ fn no_query_is_built_at_run_time() {
     for (signature, _) in WRAPPERS {
         assert!(module.contains(signature), "{signature}");
     }
+    // The functions that take a query's text; a bare name is refused
+    // where it is imported, so that each is called by its path.
+    const CALLS: [&str; 8] = [
+        "query(",
+        "query_as(",
+        "query_scalar(",
+        "query_with(",
+        "query_as_with(",
+        "query_scalar_with(",
+        "raw_sql(",
+        "PgConnection::execute(",
+    ];
+    // Methods of an executor that also take a text: a text made at run
+    // time would show as one of these forms of their argument.
+    const METHODS: [&str; 7] = [
+        ".execute(",
+        ".fetch(",
+        ".fetch_all(",
+        ".fetch_one(",
+        ".fetch_optional(",
+        ".prepare(",
+        ".execute_many(",
+    ];
+    const MADE: [&str; 5] = ["&*", "format!", "&format!", "&s)", "s.as_str()"];
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
-        // This scanner names what it looks for; it is not scanned.
+        // This scanner names what it looks for; it is not scanned, nor is
+        // what follows it: the test that prepares every text of the
+        // source, which reads them from the files.
         let text = match text.find("#[test]\nfn no_query_is_built_at_run_time") {
             Some(at) => &text[..at],
             None => &text[..],
@@ -2028,22 +2076,32 @@ fn no_query_is_built_at_run_time() {
                 continue;
             }
             let code = line.split("//").next().unwrap_or("");
+            let at = format!("{name}:{}", n + 1);
             assert!(
                 !code.contains(".leak(") && !code.contains("Box::leak"),
-                "{name}:{}: a leaked text",
-                n + 1
+                "{at}: a leaked text"
             );
-            assert!(!code.contains("concat!("), "{name}:{}: concat!", n + 1);
-            for call in [
-                "sqlx::query(",
-                "sqlx::query_as(",
-                "sqlx::query_scalar(",
-                "sqlx::raw_sql(",
-                "PgConnection::execute(",
-            ] {
+            assert!(!code.contains("concat!("), "{at}: concat!");
+            if code.trim_start().starts_with("use sqlx") {
+                for bare in ["query", "query_as", "query_scalar", "raw_sql"] {
+                    let imported = code
+                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .any(|word| word == bare || word.starts_with("query_"));
+                    assert!(!imported, "{at}: `{bare}` imported by its bare name");
+                }
+            }
+            for call in CALLS {
                 let mut rest = code;
-                while let Some(at) = rest.find(call) {
-                    let argument = rest[at + call.len()..].trim_start();
+                while let Some(found) = rest.find(call) {
+                    let before = rest[..found].chars().last();
+                    let after = &rest[found + call.len()..];
+                    rest = after;
+                    // `sqlx::query(` and the bare `query(`; not `.query(`
+                    // or a longer name that ends so.
+                    if before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.') {
+                        continue;
+                    }
+                    let argument = after.trim_start();
                     let literal = argument.is_empty()
                         || argument.starts_with('"')
                         || argument.starts_with("r\"")
@@ -2052,13 +2110,25 @@ fn no_query_is_built_at_run_time() {
                             .chars()
                             .take_while(|c| *c != ')' && *c != ',')
                             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-                    assert!(
-                        literal,
-                        "{name}:{}: a query that is not a text of the source",
-                        n + 1
-                    );
-                    rest = &rest[at + call.len()..];
+                    assert!(literal, "{at}: a query that is not a text of the source");
                 }
+            }
+            for method in METHODS {
+                let mut rest = code;
+                while let Some(found) = rest.find(method) {
+                    let argument = rest[found + method.len()..].trim_start();
+                    rest = &rest[found + method.len()..];
+                    assert!(
+                        !MADE.iter().any(|form| argument.starts_with(form)),
+                        "{at}: a text made at run time given to `{method}`"
+                    );
+                }
+            }
+            for path in ["Executor::", "sqlx::Executor::"] {
+                assert!(
+                    !code.contains(path) || code.contains("sqlx::Executor::prepare(&mut"),
+                    "{at}: an executor's method called by its path"
+                );
             }
         }
     }
