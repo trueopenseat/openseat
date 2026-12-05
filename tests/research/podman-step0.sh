@@ -76,7 +76,21 @@ asother() { (cd / && sudo -u "$OTHER" env -i PATH="$CLEAN_PATH" HOME="/home/$OTH
 ms() { date +%s%3N; }
 hostuid() { ps -o uid= -p "$1" 2>/dev/null | tr -d ' '; }
 cpid() { pm inspect -f '{{.State.Pid}}' "$1" 2>/dev/null; }
-usys() { systemctl --user -M "$RT@" "$@"; }
+usys() { env -i PATH="$CLEAN_PATH" systemctl --user -M "$RT@" "$@"; }
+# After the user manager restarted, Podman's pause process is gone and
+# Podman refuses to work until told so.
+migrate() { pm system migrate >/dev/null 2>&1; }
+# Brings the runtime user's manager back after a restart, and says
+# whether its runtime directory had to be made again.
+rt_up() {
+  local u i was
+  u=$(ruid)
+  was=$([ -d "/run/user/$u" ] && echo present || echo gone)
+  systemctl start "user-runtime-dir@$u.service" "user@$u.service" >/dev/null 2>&1
+  for i in $(seq 1 30); do [ -S "/run/user/$u/bus" ] && break; sleep 1; done
+  echo "  | runtime directory after the restart: $was; user manager: $(systemctl is-active user@$u.service)"
+  migrate
+}
 # Statistics of a list of numbers: min median p90 max.
 stats() { sort -n | awk '{a[NR]=$1} END {if (NR==0) {print "none"; exit}
   printf "n=%d min=%d median=%d p90=%d max=%d", NR, a[1], a[int((NR+1)/2)], a[int(NR*0.9+0.5)], a[NR]}'; }
@@ -95,9 +109,9 @@ for t in sys.argv[1:]:
             s.connect("\0" + rest[1:] if rest.startswith("@") else rest)
         else:
             host, port = rest.rsplit(":", 1)
-        if not host:
-            print(f"{name} SKIPPED no address")
-            continue
+            if not host:
+                print(f"{name} SKIPPED no address")
+                continue
             s = socket.create_connection((host, int(port)), timeout=3)
         print(f"{name} REACHED")
         s.close()
@@ -117,7 +131,7 @@ s_V() {
   fi
   T=600 H=5 show sh -c 'DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends podman uidmap slirp4netns passt crun systemd-container jq dbus-user-session gcc libc6-dev >/dev/null; echo installed'
   local p
-  for p in fuse-overlayfs catatonit netavark aardvark-dns file; do
+  for p in fuse-overlayfs catatonit netavark aardvark-dns file acl; do
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$p" >/dev/null 2>&1 || echo "  | optional package $p not installed"
   done
   show sh -c "dpkg-query -W -f='\${Package} \${Version}\n' podman crun runc conmon passt slirp4netns netavark containernetworking-plugins golang-github-containers-common uidmap systemd apparmor 2>/dev/null"
@@ -144,6 +158,12 @@ s_U() {
     show usermod --add-subuids "$SUB_START-$((SUB_START + SUB_COUNT - 1))" --add-subgids "$SUB_START-$((SUB_START + SUB_COUNT - 1))" "$RT"
   fi
   show sh -c "grep -H . /etc/subuid /etc/subgid; id $HUB; id $RT; id $OTHER"
+  # A user manager reads /etc/environment through PAM. A CI runner's sets
+  # XDG_* variables to the runner's own directories, which every user
+  # manager would then pass on to Podman.
+  show sh -c "grep -nE '^(XDG_|HOME=|DBUS_)' /etc/environment || echo none"
+  res U0 INFO "XDG_/HOME/DBUS_ entries in /etc/environment: $(out | tr '\n' ' ' | cut -c1-200); removed for the experiments"
+  sed -i -E '/^(XDG_|DBUS_)/d' /etc/environment
   show loginctl enable-linger "$RT"
   local u i
   u=$(ruid)
@@ -185,11 +205,11 @@ s_A() {
   local p2
   p2=$(cpid s0a2)
   res A2b INFO "podman run -d from systemd-run --uid: unit exit $a2rc; after the unit ended the container is $(pm inspect -f '{{.State.Status}}' s0a2 2>&1); its process: ${p2:-none} in cgroup $(cat /proc/"${p2:-0}"/cgroup 2>/dev/null); memory.max there: $(cat /sys/fs/cgroup$(sed 's/^0:://' /proc/"${p2:-0}"/cgroup 2>/dev/null)/memory.max 2>/dev/null)"
-  show machinectl shell -q "$RT@" /usr/bin/podman run -d --name s0a3 --network=none "$ALPINE_TAG" sleep 60
+  show env -i PATH="$CLEAN_PATH" machinectl shell -q "$RT@" /usr/bin/podman run -d --name s0a3 --network=none "$ALPINE_TAG" sleep 60
   local mrc=$?
   sleep 2
   res A3 INFO "machinectl shell from root: exit $mrc; container: $(pm inspect -f '{{.State.Status}}' s0a3 2>&1 | head -1); cgroup: $(cat /proc/"$(cpid s0a3 || echo 0)"/cgroup 2>/dev/null)"
-  show systemd-run --user -M "$RT@" --quiet --wait -p WorkingDirectory=/ /usr/bin/podman run -d --name s0a4 --network=none "$ALPINE_TAG" sleep 60
+  show env -i PATH="$CLEAN_PATH" systemd-run --user -M "$RT@" --quiet --wait -p WorkingDirectory=/ /usr/bin/podman run -d --name s0a4 --network=none "$ALPINE_TAG" sleep 60
   local src=$?
   sleep 2
   res A4 INFO "systemd-run --user -M $RT@ from root: exit $src; container: $(pm inspect -f '{{.State.Status}}' s0a4 2>&1 | head -1); cgroup: $(cat /proc/"$(cpid s0a4 || echo 0)"/cgroup 2>/dev/null)"
@@ -269,12 +289,14 @@ s_L() {
   systemctl daemon-reload
   show systemctl restart "user@$u.service"
   sleep 3
+  rt_up
   show cat "/sys/fs/cgroup/user.slice/user-$u.slice/user@$u.service/cgroup.controllers"
   limits_round "delegation reduced to pids"
   rm -f "/etc/systemd/system/user@$u.service.d/s0.conf"
   systemctl daemon-reload
   show systemctl restart "user@$u.service"
   sleep 3
+  rt_up
   # cgroupfs manager under the user manager.
   usys start podman.socket >/dev/null 2>&1
   show pm --cgroup-manager=cgroupfs run --rm --network=none --memory=64m --memory-swap=64m "$ALPINE_TAG" sh -c 'cat /proc/self/cgroup; cat /sys/fs/cgroup/memory.max'
@@ -294,12 +316,13 @@ limits_round() {
   else
     res "L1[$label]" PASS "memory: allocation beyond 64 MiB killed; run exit $rc; $oom; $(out | grep -iv '^survived' | head -3 | tr '\n' ' ')"
   fi
-  show pm run --rm --network=none --pids-limit=32 "$ALPINE_TAG" sh -c 'cat /sys/fs/cgroup/pids.max; for i in $(seq 1 100); do sleep 20 & done 2>/dev/null; sleep 1; echo procs=$(ls /proc | grep -c "^[0-9]")'
+  # Counted with built-ins only: under a full limit nothing can be forked.
+  show pm run --rm --network=none --pids-limit=32 "$ALPINE_TAG" sh -c 'cat /sys/fs/cgroup/pids.max; i=0; while [ $i -lt 100 ]; do sleep 20 & i=$((i+1)); done 2>/dev/null; n=0; for p in /proc/[0-9]*; do n=$((n+1)); done; echo procs=$n; echo pids.current=$(cat /sys/fs/cgroup/pids.current); kill $(jobs -p) 2>/dev/null; true'
   local procs
   procs=$(out | sed -n 's/^procs=//p')
   if [ -n "$procs" ] && [ "$procs" -le 33 ]; then
     res "L2[$label]" PASS "pids: 100 forks under a limit of 32 left $procs processes; $(out | head -1)"
-    show pm run --rm --network=none --pids-limit=64 "$ALPINE_TAG" sh -c 'f() { f | f & }; f; sleep 5; echo procs=$(ls /proc | grep -c "^[0-9]")'
+    show pm run --rm --network=none --pids-limit=64 "$ALPINE_TAG" sh -c 'f() { f | f & }; f; sleep 5; n=0; for p in /proc/[0-9]*; do n=$((n+1)); done; echo procs=$n; echo pids.current=$(cat /sys/fs/cgroup/pids.current)'
     res "L3[$label]" INFO "fork bomb under pids 64: $(out | grep procs= | tail -1); exit $?"
   else
     res "L2[$label]" FAIL "pids: 100 forks under a limit of 32 left ${procs:-?} processes; $(out | head -2 | tr '\n' ' '); fork bomb not attempted"
@@ -672,6 +695,17 @@ s_O() {
   show pm logs s0o1
   res O3 INFO "podman logs of the same: $(out | wc -l) lines"
   pm rm -f s0o1 >/dev/null 2>&1
+  # A file made beforehand, readable by the Hub's group; and a default ACL.
+  install -m 0640 -o "$RT" -g "$HUB" /dev/null "$BASE/hub/logs/o1b.log"
+  show pm run --rm --network=none --log-driver=k8s-file --log-opt "path=$BASE/hub/logs/o1b.log" --log-opt max-size=64kb "$ALPINE_TAG" sh -c 'i=0; while [ $i -lt 2000 ]; do echo "line $i $(printf %080d 0)"; i=$((i+1)); done'
+  res O1b INFO "a log file made beforehand 0640 with the Hub's group, after 190 kB through max-size=64kb: $(ls -ln $BASE/hub/logs/ | grep o1b | awk '{print $1, $3, $4, $5, $9}' | tr '\n' ';')"
+  if command -v setfacl >/dev/null; then
+    install -d -m 0750 -o "$RT" -g "$HUB" "$BASE/hub/logs/acl"
+    setfacl -d -m "u:$HUB:r" "$BASE/hub/logs/acl"
+    show pm run --rm --network=none --log-driver=k8s-file --log-opt "path=$BASE/hub/logs/acl/o1c.log" "$ALPINE_TAG" echo acl-line
+    show ashub cat "$BASE/hub/logs/acl/o1c.log"
+    res O1c INFO "a default ACL giving the Hub's user read: the Hub reads $(out | grep -c acl-line) line(s); $(getfacl -p "$BASE/hub/logs/acl/o1c.log" 2>/dev/null | grep -E 'user:|mask' | tr '\n' ' ')"
+  fi
   # Completeness while the API service restarts and nobody reads.
   if [ -S "$SOCKDIR/podman.sock" ]; then
     local body id
@@ -720,10 +754,12 @@ s_K() {
   pm rm -f s0k1 s0k2 >/dev/null 2>&1
   # Events and OOM.
   local since
-  since=$(date +%s)
+  since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   pm run --name s0k4 --network=none --memory=32m --memory-swap=32m --label openseat.s0=ev "$ALPINE_TAG" sh -c 'head -c 200m /dev/zero | tail >/dev/null' >/dev/null 2>&1
-  show pm events --since "$since" --until "$(( $(date +%s) + 1 ))" --filter label=openseat.s0=ev --format '{{.Status}} {{.Name}} {{.ContainerExitCode}}'
+  show pm events --since "$since" --until "$(date -u -d '+2 sec' +%Y-%m-%dT%H:%M:%SZ)" --filter container=s0k4 --format '{{.Status}} {{.Name}} {{.ContainerExitCode}}'
   res K5 INFO "events of an OOM-killed container: $(out | awk '{print $1}' | tr '\n' ' ')| inspect: $(pm inspect -f 'oom={{.State.OOMKilled}} exit={{.State.ExitCode}}' s0k4)"
+  show sh -c "journalctl --no-pager -q _UID=$(ruid) --since '-1min' | grep -iE 'oom|memory' | tail -5; journalctl -k --no-pager -q --since '-1min' | grep -iE 'oom-kill|Killed process' | tail -3"
+  res K5b INFO "the user manager's and the kernel's record of that OOM kill: $(out | grep -ciE 'oom') line(s): $(out | grep -iE 'oom' | head -2 | tr '\n' ' ' | cut -c1-250)"
   pm rm -f s0k4 >/dev/null 2>&1
   # Leftovers listed and removed by label.
   pm create --name s0kc --label openseat.s0=left "$ALPINE_TAG" true >/dev/null 2>&1
@@ -736,6 +772,7 @@ s_K() {
   p=$(cpid s0kr)
   show systemctl restart "user@$u.service"
   sleep 3
+  rt_up
   res K7 INFO "after systemctl restart user@$u.service: workload alive: $(kill -0 "$p" 2>/dev/null && echo yes || echo no); podman lists: $(pm ps -a --filter label=openseat.s0=left --format '{{.Names}}={{.State}}' 2>&1 | tr '\n' ' ')"
   show sh -c "systemd-cgls --no-pager -u user@$u.service 2>/dev/null | head -20"
   pm run -d --name s0kr2 --network=none --label openseat.s0=left "$ALPINE_TAG" sleep 300 >/dev/null 2>&1
@@ -748,7 +785,7 @@ s_K() {
   res K9 INFO "after disable-linger: workload alive: $(kill -0 "$p" 2>/dev/null && echo yes || echo no); user manager: $(systemctl is-active user@$u.service 2>&1); runtime dir: $(ls -d /run/user/$u 2>&1)"
   show loginctl enable-linger "$RT"
   local i
-  for i in $(seq 1 30); do [ -S "/run/user/$u/bus" ] && break; sleep 1; done
+  rt_up
   show pm ps -a --filter label=openseat.s0=left --format '{{.Names}} {{.State}} {{.Status}}'
   res K10 INFO "after lingering again (as after a reboot, /run/user emptied): podman lists $(out | tr '\n' ' ')"
   show bash -c 'pm rm -f $(pm ps -aq --filter label=openseat.s0=left)' 
@@ -778,7 +815,7 @@ s_Q() {
   res Q2 INFO "quadlet unit OOM-killed in its container: $(out | tr '\n' ' ')"
   rm -f "$d/s0q.container" "$d/s0qoom.container"
   usys daemon-reload >/dev/null 2>&1
-  show systemd-run --user -M "$RT@" --quiet --unit=s0tr -p WorkingDirectory=/ /usr/bin/podman run --rm --name s0tr --network=none "$ALPINE_TAG" sh -c 'exit 5'
+  show env -i PATH="$CLEAN_PATH" systemd-run --user -M "$RT@" --quiet --unit=s0tr -p WorkingDirectory=/ /usr/bin/podman run --rm --name s0tr --network=none "$ALPINE_TAG" sh -c 'exit 5'
   sleep 4
   show usys show s0tr.service -p ActiveState -p Result -p ExecMainStatus
   res Q3 INFO "a transient user unit around podman run: $(out | tr '\n' ' ')"
