@@ -588,6 +588,7 @@ impl ErrorBody {
             fault: self.fault,
             message: self.message,
             detail: self.detail,
+            internal: None,
         }
     }
 }
