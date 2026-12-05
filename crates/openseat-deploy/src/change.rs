@@ -580,6 +580,9 @@ impl<S: Store + 'static> Deployer<S> {
                 // Variants, kept or the version's own, must fit the
                 // version's parameters (stage 3d).
                 self.check_variants_of(&settings, &space.settings, &target.params, &target.plan)?;
+                // A version stored before values were typed may hold text.
+                let settings =
+                    openseat_types::settings::with_typed_variants(settings, &target.params)?;
                 let before_params = self
                     .active_version(space)
                     .await?
@@ -635,7 +638,7 @@ impl<S: Store + 'static> Deployer<S> {
                     space.id,
                     (&space.settings, &before_params),
                     (&settings, &target.params),
-                    Some(change.user_id),
+                    (Some(change.user_id), "rollback"),
                     json!({ "change": change.id.to_string() }),
                     None,
                 );

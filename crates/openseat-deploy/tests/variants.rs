@@ -1042,3 +1042,155 @@ async fn a_variant_run_with_values_the_settings_no_longer_have_gets_no_state() {
     assert_eq!(spec_of(waiting.id).state, None);
     assert!(spec_of(refresh[0].id).state.is_some());
 }
+
+/// H1 of the review of 3d.2-A2: a project file may give a typed
+/// parameter's value as text, as `openseat run --param` may. The settings
+/// hold it as its type, so the variant is refreshed, publishes, keeps its
+/// output at the next write of the settings, and its run gets the state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn values_given_as_text_are_stored_as_their_types() {
+    let hub = Hub::new().await;
+    let space = report(&hub).await;
+    let project = report_project(
+        "[params.closed]\ntype = \"boolean\"\ndefault = false\n\n\
+         [params.share]\ntype = \"number\"\ndefault = 0.5\n\n\
+         [variants.next]\nparams = { year = \"2027\", closed = \"true\", share = \"1.5\" }\n",
+    );
+    deploy(&hub, space.id, &project, "default").await;
+    let stored = hub.store.space(space.id).await.unwrap().unwrap();
+    let next = stored.settings.variants.values().next().unwrap();
+    assert_eq!(
+        serde_json::to_value(&next.params).unwrap(),
+        serde_json::json!({ "year": 2027, "closed": true, "share": 1.5 })
+    );
+    let refresh = refresh_runs(&hub, space.id).await;
+    assert_eq!(refresh.len(), 1, "{refresh:?}");
+    assert_eq!(refresh[0].state, RunState::Succeeded);
+    assert_eq!(
+        serde_json::Value::Object(refresh[0].params.clone().unwrap()),
+        serde_json::json!({ "region": "EMEA", "year": 2027, "closed": true, "share": 1.5 })
+    );
+    let current = hub.store.current_output(space.id, "next").await.unwrap();
+    assert_eq!(current.map(|o| o.run_id), Some(refresh[0].id));
+    assert_eq!(page(&hub, space.id, "next"), FAKE);
+    let spec = hub
+        .fake
+        .run_specs()
+        .into_iter()
+        .find(|s| s.run_id == refresh[0].id)
+        .unwrap();
+    assert!(spec.state.is_some(), "the values hold");
+    // A write of the settings keeps the output.
+    let mut write = stored.clone();
+    write.updated_at = hub.now();
+    hub.store.update_space(&write).await.unwrap();
+    let current = hub.store.current_output(space.id, "next").await.unwrap();
+    assert_eq!(current.map(|o| o.run_id), Some(refresh[0].id));
+    // A run asked for by name publishes too.
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "asked")]));
+    let asked = run_variant(&hub, space.id, "next").await.unwrap();
+    assert_eq!(ended(&hub, asked.id).await.state, RunState::Succeeded);
+    assert_eq!(page(&hub, space.id, "next"), "asked");
+}
+
+/// L7 of the review of 3d.2-A2: a refresh does not start while a
+/// deployment of its space is under way, when the owner's token is
+/// withheld; it starts once the deployment is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refresh_waits_while_a_deployment_is_under_way() {
+    use openseat_store::model::{Deployment, DeploymentState};
+    use openseat_store::repo::DeploymentRepo;
+    let hub = Hub::new().await;
+    let space = report(&hub).await;
+    deploy(&hub, space.id, &report_project(&variants(&["apac"])), "one").await;
+    let version = hub.active_version(space.id).await;
+    let now = hub.now();
+    let going = Deployment {
+        id: openseat_types::id::DeploymentId::new(),
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        space_id: space.id,
+        bundle_id: Some(version.bundle_id),
+        foreign_bundle_id: None,
+        keep_settings: false,
+        user_id: hub.user,
+        state: DeploymentState::Starting,
+        error_code: None,
+        fault: None,
+        version_id: None,
+        finished_at: None,
+        node_id: hub.deployer.config().node_id.clone(),
+        run_id: None,
+        source: None,
+        trigger: Default::default(),
+    };
+    hub.store.lock_space(&going).await.unwrap();
+    let done = refresh_runs(&hub, space.id).await.remove(0);
+    let waiting = Run {
+        id: RunId::new(),
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        state: RunState::Queued,
+        exit_code: None,
+        reason: None,
+        message: None,
+        started_at: None,
+        finished_at: None,
+        instance_id: None,
+        time_limit: None,
+        ..done
+    };
+    hub.store.insert_run(&waiting).await.unwrap();
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    let run = hub.deployer.run(waiting.id).await.unwrap();
+    assert_eq!(run.state, RunState::Queued);
+    let over = Deployment {
+        state: DeploymentState::Failed,
+        finished_at: Some(hub.now()),
+        updated_at: hub.now(),
+        ..going
+    };
+    hub.store
+        .update_deployment(&over, DeploymentState::Starting)
+        .await
+        .unwrap();
+    assert_eq!(ended(&hub, waiting.id).await.state, RunState::Succeeded);
+}
+
+/// A space keeps what was kept of at most 32 removed variants: an
+/// activation that removes more deletes, with their files, those that
+/// left longest ago, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_keeps_at_most_32_removed_variants() {
+    let hub = Hub::with(with_runs(RunLimits {
+        queue: 40,
+        ..RunLimits::default()
+    }))
+    .await;
+    let space = report(&hub).await;
+    let many: Vec<String> = (0..32).map(|n| format!("v{n:02}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    deploy(&hub, space.id, &report_project(&variants(&many)), "one").await;
+    let kept = hub.store.current_output(space.id, "v00").await.unwrap();
+    let dir = hub.layout.output(space.id, kept.unwrap().id);
+    assert!(dir.is_dir());
+    deploy(&hub, space.id, &report_project(&variants(&["w"])), "two").await;
+    assert_eq!(hub.store.gone_variants(space.id).await.unwrap().len(), 32);
+    assert!(hub.events.last("variants.purged").is_none());
+    deploy(&hub, space.id, &report_project(""), "three").await;
+    assert_eq!(hub.store.gone_variants(space.id).await.unwrap().len(), 32);
+    let purged = hub.events.last("variants.purged").unwrap();
+    assert_eq!(purged.detail["variant"], "v00");
+    assert_eq!(purged.detail["cause"], "too_many");
+    assert!(purged.detail["deployment"].is_string());
+    assert!(!dir.exists());
+    assert_eq!(
+        hub.store.current_output(space.id, "v00").await.unwrap(),
+        None
+    );
+}

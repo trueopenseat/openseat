@@ -1081,6 +1081,24 @@ impl<S: Store + 'static> Deployer<S> {
             .filter(|run| run.state == RunState::Queued)
             .filter(|run| run.not_before.is_none_or(|at| at <= now))
             .collect();
+        // A refresh waits while a deployment of its space is under way:
+        // the owner's token is withheld meanwhile, and the refresh of the
+        // deployment that queued it would render without it. The
+        // deployment wakes the runner when it is over.
+        if waiting.iter().any(|run| run.trigger == RunTrigger::Refresh) {
+            let deploying: HashSet<SpaceId> = match inner.store.list_unfinished_deployments().await
+            {
+                Ok(deployments) => deployments
+                    .iter()
+                    .filter(|d| !d.state.is_terminal())
+                    .map(|d| d.space_id)
+                    .collect(),
+                Err(_) => waiting.iter().map(|run| run.space_id).collect(),
+            };
+            waiting.retain(|run| {
+                run.trigger != RunTrigger::Refresh || !deploying.contains(&run.space_id)
+            });
+        }
         let mut contexts: HashMap<RunId, Option<Context>> = HashMap::new();
         loop {
             if total >= usize::try_from(limits.concurrent).unwrap_or(usize::MAX) {

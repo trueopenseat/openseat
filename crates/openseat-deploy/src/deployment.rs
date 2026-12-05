@@ -34,6 +34,7 @@ use openseat_types::plan::{PLAN_VERSION, VersionPlan};
 use openseat_types::project::{self, ProjectFile, Visibility};
 use openseat_types::settings::{
     EffectiveSettings, SettingsFor, SpaceSettings, VariantsAllowed, check_schedule, check_variants,
+    with_typed_variants,
 };
 use serde_json::json;
 use std::future::Future;
@@ -803,6 +804,8 @@ impl<S: Store + 'static> Deployer<S> {
                 Err(_) => {}
             }
         }
+        // The refresh runs of the space waited for this (C18).
+        inner.jobs.wake.notify_one();
 
         let result = match state {
             DeploymentState::Succeeded => {
@@ -1309,21 +1312,17 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// Prints and records the variants that an activation added, changed
-    /// and removed: their names, never their values.
+    /// and removed: their names, never their values. `by` is who activated
+    /// and how: `"deployment"` or `"rollback"`.
     pub(crate) fn report_variants_change(
         &self,
         space: SpaceId,
         before: (&SpaceSettings, &ParamDecls),
         after: (&SpaceSettings, &ParamDecls),
-        actor: Option<UserId>,
+        (actor, by): (Option<UserId>, &str),
         mut detail: serde_json::Value,
         log: Option<&DeployLog>,
     ) {
-        let by = if detail.get("change").is_some() {
-            "rollback"
-        } else {
-            "deployment"
-        };
         self.report_variant_schedule_changes(space, before.0, after.0, actor, by, log);
         let (added, changed, removed) = variants_changed(before.0, before.1, after.0, after.1);
         if added.is_empty() && changed.is_empty() && removed.is_empty() {
@@ -1562,6 +1561,9 @@ impl<S: Store + 'static> Deployer<S> {
             // read again just now.
             self.check_variants_of(&settings, &space.settings, &planned.params, &planned.plan)?;
         }
+        // The variants' values are written as their parameters' types, so
+        // that every reader after this one agrees with the check.
+        let settings = with_typed_variants(settings, &planned.params)?;
 
         // The version's number is known before the version is stored,
         // because the instance is told it. Only a deployment stores
@@ -1861,7 +1863,7 @@ impl<S: Store + 'static> Deployer<S> {
             space_id,
             (&before.settings, &before_params),
             (&started.settings, &planned.params),
-            Some(run.row.user_id),
+            (Some(run.row.user_id), "deployment"),
             json!({ "deployment": run.row.id.to_string() }),
             Some(&run.log),
         );

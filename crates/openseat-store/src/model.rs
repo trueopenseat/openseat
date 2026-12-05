@@ -1175,6 +1175,9 @@ pub struct Activated {
     /// Variants that came back with other values: what was kept of them
     /// was deleted.
     pub purged: Vec<PurgedVariant>,
+    /// Variants that left longest ago, beyond [`VARIANTS_GONE_KEPT`]: what
+    /// was kept of them was deleted.
+    pub too_many: Vec<PurgedVariant>,
 }
 
 /// A variant whose kept output and mail settings were deleted. The files
@@ -1200,3 +1203,8 @@ pub struct GoneVariant {
 /// How long a variant that left the settings keeps its output and mail
 /// settings: seven days.
 pub const VARIANT_KEPT_MS: Millis = 7 * 24 * 60 * 60 * 1000;
+
+/// The most variants a space keeps the output and mail settings of after
+/// they left its settings; beyond it, those that left longest ago are
+/// deleted first, at the activation that removes one more.
+pub const VARIANTS_GONE_KEPT: u32 = 32;

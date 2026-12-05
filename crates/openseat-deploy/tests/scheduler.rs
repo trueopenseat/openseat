@@ -1326,11 +1326,23 @@ async fn firings_of_variants_in_one_minute_refuse_none_of_another() {
         .collect();
     variants.sort();
     assert_eq!(variants, ["", "a", "b", "c"]);
-    // `limits.runs_per_space` is 2: at most two go at once.
+    // `limits.runs_per_space` is 2: two go, and no more.
+    let mut two = false;
+    for _ in 0..4000 {
+        hub.clock.advance(Duration::from_millis(500));
+        hub.breathe().await;
+        let going = hub.fake.running_runs().len();
+        assert!(going <= 2, "{going} go at once");
+        if going == 2 {
+            two = true;
+            break;
+        }
+    }
+    assert!(two, "two runs never went at once");
     for _ in 0..10 {
         hub.clock.advance(Duration::from_millis(500));
         hub.breathe().await;
-        assert!(hub.fake.running_runs().len() <= 2);
+        assert_eq!(hub.fake.running_runs().len(), 2);
     }
     // A second firing of `b` while its run waits or goes is refused.
     pass_to(&hub, ms("2026-12-01T07:01:01Z"));

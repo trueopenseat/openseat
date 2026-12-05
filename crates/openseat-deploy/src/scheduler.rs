@@ -276,8 +276,9 @@ impl<S: Store + 'static> Deployer<S> {
             .await?;
         for row in rows {
             let space = row.space_id;
+            let variant = row.variant.clone();
             if let Err(e) = self.tick_one(row, &mut report).await {
-                tracing::warn!(%space, "a schedule could not be looked at: {e}");
+                tracing::warn!(%space, %variant, "a schedule could not be looked at: {e}");
             }
         }
         Ok(report)

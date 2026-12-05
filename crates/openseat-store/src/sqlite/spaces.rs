@@ -216,6 +216,13 @@ impl SpaceRepo for SqliteStore {
 
     async fn update_space(&self, space: &Space) -> StoreResult<Space> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        // The space as it was, for the variants that leave its settings.
+        let before = fetch_opt(
+            sqlx::query("SELECT * FROM spaces WHERE id = ?").bind(space.id.to_string()),
+            &mut *tx,
+            space_from,
+        )
+        .await?;
         let done = sqlx::query(
             "UPDATE spaces SET updated_at = ?, revision = revision + 1, name = ?, type = ?,
                 kind = ?, title = ?, owner_id = ?, visibility = ?, settings = ?,
@@ -246,6 +253,11 @@ impl SpaceRepo for SqliteStore {
             });
         }
         super::schedules::sync_schedule(&mut tx, space).await?;
+        // A variant that leaves by this write is kept for seven days, as
+        // one that leaves by an activation (C9, C30).
+        if let Some(before) = &before {
+            super::variants::record_gone(&mut tx, before, space).await?;
+        }
         super::runs::drop_changed_variants(&mut tx, space, space.updated_at).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(Space {

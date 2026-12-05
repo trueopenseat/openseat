@@ -1005,10 +1005,9 @@ pub async fn an_activation_refreshes_and_keeps_a_removed_variant<S: Store>(store
             .is_empty()
     );
 
-    // A variant whose output a Hub before the seven days left without a
-    // record (removed by a plain write of the settings): recorded at the
-    // next clean-up, with the values of its output, and deleted seven
-    // days later.
+    // A variant removed by a plain write of the settings, not an
+    // activation (such as a deployment as a service): that write records
+    // it, with its values then, and it is deleted seven days later.
     let mut emea = store.space(w.report.id).await.unwrap().unwrap();
     emea.settings.variants.insert(
         VariantName::parse("emea").unwrap(),
@@ -1029,15 +1028,14 @@ pub async fn an_activation_refreshes_and_keeps_a_removed_variant<S: Store>(store
     plain.settings.variants.clear();
     plain.updated_at = T0 + 12;
     store.update_space(&plain).await.unwrap();
-    assert!(store.gone_variants(w.report.id).await.unwrap().is_empty());
-    assert!(store.purge_gone_variants(T0 + 13).await.unwrap().is_empty());
     let gone = store.gone_variants(w.report.id).await.unwrap();
     assert_eq!(gone.len(), 1);
     assert_eq!(gone[0].variant, "emea");
     assert_eq!(gone[0].params, serde_json::json!({ "region": "EMEA" }));
-    assert_eq!(gone[0].gone_at, T0 + 13);
+    assert_eq!(gone[0].gone_at, T0 + 12);
+    assert!(store.purge_gone_variants(T0 + 13).await.unwrap().is_empty());
     let purged = store
-        .purge_gone_variants(T0 + 13 + VARIANT_KEPT_MS)
+        .purge_gone_variants(T0 + 12 + VARIANT_KEPT_MS)
         .await
         .unwrap();
     assert_eq!(purged.len(), 1);
