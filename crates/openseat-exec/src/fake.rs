@@ -220,6 +220,11 @@ impl FakeInstance {
 
 struct Inner {
     capabilities: Capabilities,
+    /// Set: `establish` fails with it, leaving every protection pending.
+    establish_error: Option<Error>,
+    /// Declarations that replace the current ones once this many more
+    /// reads have answered with the current ones.
+    flip: Option<(usize, Capabilities)>,
     default_behaviour: Behaviour,
     queued: VecDeque<Behaviour>,
     instances: BTreeMap<InstanceId, FakeInstance>,
@@ -340,6 +345,8 @@ impl FakeBackend {
                 space_data: HashSet::new(),
                 handed_over: HashSet::new(),
                 environments: None,
+                establish_error: None,
+                flip: None,
             })),
         }
     }
@@ -380,6 +387,20 @@ impl FakeBackend {
                 report.builds = builds;
             }
         });
+    }
+
+    /// Declares `next` from the read after the next `reads` reads of the
+    /// declarations on: a probe that lands in the middle of what a caller
+    /// does. `None` cancels one that has not happened.
+    pub fn flip_after_reads(&self, reads: usize, next: Option<Capabilities>) {
+        self.lock().flip = next.map(|next| (reads, next));
+    }
+
+    /// Makes `establish` fail with this error, as a host whose probe cannot
+    /// run does: every protection is declared pending until it succeeds
+    /// again. `None` lets it succeed, declaring what was set since.
+    pub fn set_establish_error(&self, error: Option<Error>) {
+        self.lock().establish_error = error;
     }
 
     /// Whether the three operations of a move are implemented (they are
@@ -678,7 +699,15 @@ fn write_fake_output(
 
 impl Backend for FakeBackend {
     fn capabilities(&self) -> Capabilities {
-        self.lock().capabilities.clone()
+        let mut inner = self.lock();
+        if let Some((reads, next)) = inner.flip.take() {
+            if reads == 0 {
+                inner.capabilities = next;
+            } else {
+                inner.flip = Some((reads - 1, next));
+            }
+        }
+        inner.capabilities.clone()
     }
 
     async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
@@ -1124,6 +1153,17 @@ impl Backend for FakeBackend {
     async fn establish(&self) -> Result<Capabilities> {
         let mut inner = self.lock();
         inner.calls.push(Call::Establish);
+        if let Some(error) = inner.establish_error.clone() {
+            // As a host whose helper does not answer: nothing is
+            // established, every protection is pending.
+            let mut caps = inner.capabilities.clone();
+            for report in &mut caps.protections {
+                report.instances = Established::pending("the probe could not run");
+                report.builds = Established::pending("the probe could not run");
+            }
+            inner.capabilities = caps;
+            return Err(error);
+        }
         Ok(inner.capabilities.clone())
     }
 

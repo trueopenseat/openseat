@@ -79,7 +79,15 @@ impl ForeignConverter for TestConverter {
         }
         // An archive with a file `identity` asks for the viewer's identity
         // in the project file the converter writes.
-        let add_files = if files.iter().any(|f| f.path == "identity") {
+        let add_files = if files.iter().any(|f| f.path == "public") {
+            // An archive with a file `public` asks for a public space.
+            vec![(
+                "openseat.toml".to_owned(),
+                b"schema_version = 1\n[space]\nname = \"x\"\ntype = \"fastapi\"\n\
+                  [access]\nvisibility = \"public\"\n"
+                    .to_vec(),
+            )]
+        } else if files.iter().any(|f| f.path == "identity") {
             vec![(
                 "openseat.toml".to_owned(),
                 b"schema_version = 1\n[space]\nname = \"x\"\ntype = \"fastapi\"\n\
@@ -806,4 +814,50 @@ async fn a_space_without_a_type_becomes_a_service_by_an_ordinary_bundle() {
     assert_eq!(space.kind, openseat_store::model::SpaceKind::Service);
     let version = hub.active_version(space.id).await;
     hub.assert_serving(space.id, &version).await;
+}
+
+/// A foreign bundle whose project file asks for `public`, as one deployed
+/// through the Connect extension, asks the Hub as an upload does (C50):
+/// where the Hub refuses, its first deployment fails in the plan phase and
+/// the space stays private.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_bundle_makes_its_space_public_only_where_the_hub_allows_it() {
+    let hub = with_converter(None).await;
+    hub.deployer.set_public_check(std::sync::Arc::new(|| {
+        Err(openseat_types::error::Error::new(
+            ErrorCode::IsolationProtectionMissing,
+            "public spaces are not available here",
+        ))
+    }));
+    let space = typeless(&hub, "sales", Some("Sales report")).await;
+    let held = hub
+        .deployer
+        .hold_archive(
+            space.id,
+            FORMAT,
+            &connect_archive(&[("./public", "")]),
+            hub.user,
+        )
+        .await
+        .unwrap();
+    let begun = hub
+        .deployer
+        .create_deployment_of(
+            space.id,
+            DeployFrom::Foreign(held.id),
+            hub.user,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let ended = hub.finish(begun.id).await;
+    hub.assert_failed(&ended, ErrorCode::IsolationProtectionMissing, Phase::Plan)
+        .await;
+    let space = hub.reload(space.id).await;
+    assert_eq!(
+        space.visibility,
+        openseat_types::project::Visibility::Private
+    );
+    assert_eq!(space.active_version_id, None);
 }
