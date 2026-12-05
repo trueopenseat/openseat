@@ -1284,6 +1284,37 @@ pub struct KindClash {
     pub configured: String,
 }
 
+/// What a start asks the store to record of the backends, in one
+/// transaction (C59, C60): see `BackendRepo::record_backends_at_start`.
+#[derive(Clone, Copy, Debug)]
+pub struct BackendsAtStart<'a> {
+    /// The configured backends, as (name, kind).
+    pub configured: &'a [(String, String)],
+    /// The default backend's name.
+    pub default: &'a str,
+    /// Whether spaces deployed before the upgrade may go to the default:
+    /// true when it is of the kind earlier stages ran on. False refuses
+    /// the start while such spaces wait.
+    pub default_takes_spaces: bool,
+    pub now: Millis,
+}
+
+/// What `BackendRepo::record_backends_at_start` did. Every outcome but
+/// `Recorded` changed nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AtStart {
+    /// The backends are recorded. `assigned` is how many spaces of before
+    /// the upgrade went to the default, when an assignment was made.
+    Recorded { assigned: Option<u64> },
+    /// The default backend is recorded as `closed`.
+    DefaultClosed,
+    /// A configured name is recorded with another kind.
+    Clash(KindClash),
+    /// This many spaces deployed before the upgrade wait for
+    /// `openseat-hub backend assign`.
+    SpacesWait(u64),
+}
+
 /// What a backend established of its protections, the last time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProtectionCheck {

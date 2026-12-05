@@ -4,10 +4,12 @@
 use super::{
     SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt, word,
 };
-use crate::model::{BackendRow, KindClash, Millis, ProtectionCheck};
+use crate::model::{AtStart, BackendRow, BackendsAtStart, KindClash, Millis, ProtectionCheck};
 use crate::repo::{BackendRepo, StoreError, StoreResult};
 use openseat_types::api::backends::BackendState;
+use openseat_types::event::Event;
 use openseat_types::id::{RunId, SpaceId, UserId, VersionId};
+use sqlx::SqliteConnection;
 use sqlx::sqlite::SqliteRow;
 use std::collections::BTreeMap;
 
@@ -48,45 +50,221 @@ async fn one_text(
     Ok(found.flatten())
 }
 
+/// Records the configured backends the store does not know, `open`.
+/// Returns the names recorded with another kind; the caller then rolls
+/// back.
+async fn sync_in(
+    conn: &mut SqliteConnection,
+    configured: &[(String, String)],
+    now: Millis,
+) -> StoreResult<Vec<KindClash>> {
+    let mut clashes = Vec::new();
+    for (name, kind) in configured {
+        let recorded: Option<String> =
+            sqlx::query_scalar("SELECT kind FROM backends WHERE name = ?")
+                .bind(name)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_error)?;
+        match recorded {
+            Some(recorded) if recorded != *kind => clashes.push(KindClash {
+                name: name.clone(),
+                recorded,
+                configured: kind.clone(),
+            }),
+            Some(_) => {}
+            None => {
+                execute(
+                    sqlx::query(
+                        "INSERT INTO backends (name, kind, state, created_at, updated_at,
+                            revision, changed_by)
+                         VALUES (?, ?, 'open', ?, ?, 1, NULL)",
+                    )
+                    .bind(name)
+                    .bind(kind)
+                    .bind(now)
+                    .bind(now),
+                    &mut *conn,
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(clashes)
+}
+
+/// What waits for a backend after the upgrade: (spaces that have a
+/// deployment and no backend, versions and environments with none).
+async fn waiting_in(conn: &mut SqliteConnection) -> StoreResult<(u64, u64)> {
+    let spaces: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM spaces
+         WHERE backend IS NULL
+           AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_error)?;
+    let others: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM versions WHERE backend IS NULL)
+              + (SELECT COUNT(*) FROM environments WHERE backend IS NULL)",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_error)?;
+    Ok((
+        u64::try_from(spaces).unwrap_or(0),
+        u64::try_from(others).unwrap_or(0),
+    ))
+}
+
+/// Whether any backend is recorded.
+async fn any_backend_in(conn: &mut SqliteConnection) -> StoreResult<bool> {
+    let any: Option<i64> = sqlx::query_scalar("SELECT 1 FROM backends LIMIT 1")
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    Ok(any.is_some())
+}
+
+/// Gives the rows of before the upgrade to `name`, in the caller's
+/// transaction. Returns how many spaces it assigned.
+async fn assign_in(conn: &mut SqliteConnection, name: &str) -> StoreResult<u64> {
+    let spaces = execute(
+        sqlx::query(
+            "UPDATE spaces SET backend = ?
+             WHERE backend IS NULL
+               AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)",
+        )
+        .bind(name.to_owned()),
+        &mut *conn,
+    )
+    .await?;
+    for statement in [
+        "UPDATE versions SET backend = ? WHERE backend IS NULL",
+        "UPDATE environments SET backend = ? WHERE backend IS NULL",
+    ] {
+        execute(sqlx::query(statement).bind(name.to_owned()), &mut *conn).await?;
+    }
+    // The owner's approval takes the backend the space is now on, so
+    // that nothing differs after the upgrade.
+    execute(
+        sqlx::query(
+            "UPDATE space_hub SET approved_backend = ?
+             WHERE approved_backend IS NULL
+               AND approved_by IS NOT NULL
+               AND EXISTS (SELECT 1 FROM spaces
+                           WHERE spaces.id = space_hub.space_id
+                             AND spaces.owner_id = space_hub.approved_by
+                             AND spaces.backend = ?)",
+        )
+        .bind(name.to_owned())
+        .bind(name.to_owned()),
+        &mut *conn,
+    )
+    .await?;
+    Ok(spaces)
+}
+
+/// Stores the event `backend.assigned`, in the caller's transaction.
+async fn assigned_event_in(
+    conn: &mut SqliteConnection,
+    name: &str,
+    spaces: u64,
+    by: Option<&str>,
+    now: Millis,
+) -> StoreResult<()> {
+    let mut detail = serde_json::json!({ "backend": name, "spaces": spaces });
+    if let Some(by) = by {
+        detail["by"] = serde_json::json!(by);
+    }
+    let event = Event::new("backend.assigned", now).detail(detail);
+    execute(
+        sqlx::query(
+            "INSERT INTO events (id, created_at, space_id, actor_id, kind, reason, detail,
+                source_addr)
+             VALUES (?, ?, NULL, NULL, ?, NULL, ?, NULL)",
+        )
+        .bind(event.id.to_string())
+        .bind(event.created_at)
+        .bind(&event.kind)
+        .bind(event.detail.to_string()),
+        &mut *conn,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Assigns and records the event, in the caller's transaction.
+async fn assign_with_event_in(
+    conn: &mut SqliteConnection,
+    name: &str,
+    by: Option<&str>,
+    now: Millis,
+) -> StoreResult<u64> {
+    let spaces = assign_in(&mut *conn, name).await?;
+    assigned_event_in(conn, name, spaces, by, now).await?;
+    Ok(spaces)
+}
+
 impl BackendRepo for SqliteStore {
+    async fn record_backends_at_start(&self, start: BackendsAtStart<'_>) -> StoreResult<AtStart> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        // A refusal returns before the commit: the transaction is rolled
+        // back and nothing is changed.
+        let closed: Option<String> =
+            sqlx::query_scalar("SELECT state FROM backends WHERE name = ?")
+                .bind(start.default.to_owned())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        if closed.as_deref() == Some(BackendState::Closed.as_str()) {
+            return Ok(AtStart::DefaultClosed);
+        }
+        let mut assigned = None;
+        if !any_backend_in(&mut tx).await? {
+            let (spaces, others) = waiting_in(&mut tx).await?;
+            if spaces > 0 && !start.default_takes_spaces {
+                return Ok(AtStart::SpacesWait(spaces));
+            }
+            if spaces > 0 || others > 0 {
+                assigned =
+                    Some(assign_with_event_in(&mut tx, start.default, None, start.now).await?);
+            }
+        }
+        let clashes = sync_in(&mut tx, start.configured, start.now).await?;
+        if let Some(clash) = clashes.into_iter().next() {
+            return Ok(AtStart::Clash(clash));
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(AtStart::Recorded { assigned })
+    }
+
+    async fn assign_before_first_start(
+        &self,
+        name: &str,
+        by: Option<&str>,
+        now: Millis,
+    ) -> StoreResult<Option<u64>> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        if any_backend_in(&mut tx).await? {
+            return Ok(None);
+        }
+        let (spaces, others) = waiting_in(&mut tx).await?;
+        if spaces == 0 && others == 0 {
+            return Ok(Some(0));
+        }
+        let spaces = assign_with_event_in(&mut tx, name, by, now).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(Some(spaces))
+    }
+
     async fn sync_backends(
         &self,
         configured: &[(String, String)],
         now: Millis,
     ) -> StoreResult<Vec<KindClash>> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        let mut clashes = Vec::new();
-        for (name, kind) in configured {
-            let recorded: Option<String> =
-                sqlx::query_scalar("SELECT kind FROM backends WHERE name = ?")
-                    .bind(name)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(map_error)?;
-            match recorded {
-                Some(recorded) if recorded != *kind => clashes.push(KindClash {
-                    name: name.clone(),
-                    recorded,
-                    configured: kind.clone(),
-                }),
-                Some(_) => {}
-                None => {
-                    execute(
-                        sqlx::query(
-                            "INSERT INTO backends (name, kind, state, created_at, updated_at,
-                                revision, changed_by)
-                             VALUES (?, ?, 'open', ?, ?, 1, NULL)",
-                        )
-                        .bind(name)
-                        .bind(kind)
-                        .bind(now)
-                        .bind(now),
-                        &mut *tx,
-                    )
-                    .await?;
-                }
-            }
-        }
+        let clashes = sync_in(&mut tx, configured, now).await?;
         // A clash changes nothing: the caller refuses to start.
         if clashes.is_empty() {
             tx.commit().await.map_err(map_error)?;
@@ -168,39 +346,7 @@ impl BackendRepo for SqliteStore {
 
     async fn assign_unassigned(&self, name: &str, _now: Millis) -> StoreResult<u64> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        let spaces = execute(
-            sqlx::query(
-                "UPDATE spaces SET backend = ?
-                 WHERE backend IS NULL
-                   AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)",
-            )
-            .bind(name.to_owned()),
-            &mut *tx,
-        )
-        .await?;
-        for statement in [
-            "UPDATE versions SET backend = ? WHERE backend IS NULL",
-            "UPDATE environments SET backend = ? WHERE backend IS NULL",
-        ] {
-            execute(sqlx::query(statement).bind(name.to_owned()), &mut *tx).await?;
-        }
-        // The owner's approval takes the backend the space is now on, so
-        // that nothing differs after the upgrade.
-        execute(
-            sqlx::query(
-                "UPDATE space_hub SET approved_backend = ?
-                 WHERE approved_backend IS NULL
-                   AND approved_by IS NOT NULL
-                   AND EXISTS (SELECT 1 FROM spaces
-                               WHERE spaces.id = space_hub.space_id
-                                 AND spaces.owner_id = space_hub.approved_by
-                                 AND spaces.backend = ?)",
-            )
-            .bind(name.to_owned())
-            .bind(name.to_owned()),
-            &mut *tx,
-        )
-        .await?;
+        let spaces = assign_in(&mut tx, name).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(spaces)
     }

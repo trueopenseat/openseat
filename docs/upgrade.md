@@ -282,7 +282,10 @@ What happens, and what the test checks:
     `[[backends]]` table. The event `backend.assigned` records it once.
     Nothing else changes until a second backend is configured: unit
     names, paths, plans and environment keys stay as they were, and the
-    instances and runs that are running go on. When the default backend
+    instances and runs that are running go on. The assignment, its
+    event and the recording of the backends are one step: a first start
+    that fails or is stopped part-way keeps none of it, and the next start
+    does it again. When the default backend
     is not of kind `systemd`, the start is refused instead: choose the
     backend with `openseat-hub backend assign <name>` while the Hub is
     stopped, then start it (see [cli.md](./cli.md)). The store's tests
