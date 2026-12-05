@@ -599,31 +599,24 @@ impl External {
 
 impl ExternalIdentity {
     /// Why the values of this identity cannot be taken, or `None` (C39):
-    /// U+0000 in any of them, which neither database stores, or a user
-    /// name or a group longer than [`text::MAX_INDEXED_BYTES`]. Names
-    /// what is wrong, never the value.
+    /// U+0000 in a value the Hub stores or looks up as it comes, the
+    /// subject and the email address, which neither database stores.
+    /// Names what is wrong, never the value.
+    ///
+    /// The other values are not refused. The user name is only a
+    /// suggestion for a new account's name, which is made of letters,
+    /// digits and `._-` and cut to 64 characters. The display name is
+    /// not kept. Groups are only matched against the names of
+    /// `group_map`, so a long one, or one with U+0000, matches none.
     pub fn text_problem(&self) -> Option<String> {
         let values = [
             ("the subject", Some(self.subject.as_str())),
-            ("the display name", self.display_name.as_deref()),
-            ("the user name", self.username.as_deref()),
             ("the email address", self.email.as_deref()),
         ];
         for (what, value) in values {
             if let Some(why) = value.and_then(text::nul_problem) {
                 return Some(format!("{what} {why}"));
             }
-        }
-        if let Some(why) = self.username.as_deref().and_then(text::indexed_problem) {
-            return Some(format!("the user name {why}"));
-        }
-        if let Some(why) = self
-            .groups
-            .iter()
-            .flatten()
-            .find_map(|group| text::indexed_problem(group))
-        {
-            return Some(format!("a group {why}"));
         }
         None
     }
@@ -700,38 +693,49 @@ mod tests {
         map
     }
 
-    /// Stage 5 (C39): what a provider's claims bring in is refused with
-    /// the provider's sign-in refusal when it holds U+0000, or when a user
-    /// name or a group is longer than 1024 bytes.
+    /// Stage 5 (C39): U+0000 in the subject or the email address, which
+    /// are stored, is the provider's sign-in refusal.
     #[test]
     fn claims_neither_database_stores_are_the_providers_refusal() {
         let corp = corp();
-        let long = "g".repeat(1025);
-        let ok = corp
-            .identity_from(
-                &claims(json!({
-                    "sub": "s-1", "preferred_username": "ada", "email": "ada@example.org",
-                    "name": "Ada", "groups": ["staff", "g".repeat(1024)],
-                })),
-                None,
-            )
-            .unwrap();
-        assert_eq!(ok.subject, "s-1");
         for claims_of in [
             json!({ "sub": "s\u{0}1" }),
-            json!({ "sub": "s-1", "preferred_username": "a\u{0}da" }),
-            json!({ "sub": "s-1", "preferred_username": "a".repeat(1025) }),
             json!({ "sub": "s-1", "email": "a\u{0}@example.org" }),
-            json!({ "sub": "s-1", "name": "A\u{0}" }),
-            json!({ "sub": "s-1", "groups": ["staff", long] }),
-            json!({ "sub": "s-1", "groups": "st\u{0}aff" }),
         ] {
             let e = corp
                 .identity_from(&claims(claims_of.clone()), None)
                 .unwrap_err();
             assert_eq!(e.code, ErrorCode::AuthProviderError, "{claims_of}");
             assert!(e.message.contains("Example Corp"), "{}", e.message);
-            assert!(!e.message.contains("ggggg"), "{}", e.message);
         }
+    }
+
+    /// A value that is not stored as it comes is taken, however long and
+    /// whatever it holds: a long group or one with U+0000 matches no name
+    /// of `group_map`, and the user name gives the account's name as
+    /// before stage 5.
+    #[test]
+    fn long_groups_and_names_that_are_not_stored_are_taken() {
+        let corp = corp();
+        let identity = corp
+            .identity_from(
+                &claims(json!({
+                    "sub": "s-1", "preferred_username": "a".repeat(2000),
+                    "email": "ada@example.org", "name": format!("A\u{0}{}", "x".repeat(2000)),
+                    "groups": ["staff", "g".repeat(2000), "st\u{0}aff"],
+                })),
+                None,
+            )
+            .unwrap();
+        assert_eq!(identity.groups.as_ref().unwrap().len(), 3);
+        assert_eq!(identity.text_problem(), None);
+        assert_eq!(
+            crate::accounts::account_name(identity.username.as_deref().unwrap()),
+            Some("a".repeat(64))
+        );
+        assert_eq!(
+            crate::accounts::account_name("a\u{0}da").as_deref(),
+            Some("a-da")
+        );
     }
 }

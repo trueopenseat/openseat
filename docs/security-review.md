@@ -301,8 +301,11 @@ reader should look at these points.
     testing backend count them.
 *   **Text refused at the boundary (C39).** U+0000 is refused in every
     JSON body of the API and of the Connect layer, in the project file,
-    in a local sign-in name, and in the values a provider's claims bring
-    in; names that land in an indexed column are refused over 1024 bytes.
+    in a local sign-in name, and in the subject and the email address a
+    provider sends; names that land in an indexed column are refused over
+    1024 bytes. A provider's groups and user name are not refused: groups
+    are only compared with `group_map`, and the user name is turned into
+    an account name of at most 64 characters, as before.
     The scan of a JSON body for the escape `\u0000` skips every escape
     whole, and a test compares it with the parser. What the database
     already holds is not checked on reading.

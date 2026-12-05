@@ -344,7 +344,7 @@ impl Setup {
         if mapped.text_problem().is_some() {
             return Err(Refusal::new(
                 Reason::Structure,
-                "a value holds U+0000 or is too long",
+                "the subject or the email address holds U+0000",
             ));
         }
         if openseat_types::text::indexed_problem(identity.assertion_id()).is_some() {
