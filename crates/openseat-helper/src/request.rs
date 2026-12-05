@@ -97,6 +97,9 @@ pub struct Policy {
     /// The program that asks the name service whether an id has an
     /// account: [`ids::GETENT`], except in tests.
     pub getent: PathBuf,
+    /// After how long a space that is still busy is answered with since
+    /// when and what holds it (C121(5)): five minutes, except in tests.
+    pub busy_report_after: Duration,
 }
 
 /// Refuses a configuration with a backend of kind `process`, the testing
@@ -208,6 +211,7 @@ impl Policy {
             proc_dir: PathBuf::from("/proc"),
             dynamic_uid_dir: PathBuf::from(ids::DYNAMIC_UID_DIR),
             getent: PathBuf::from(ids::GETENT),
+            busy_report_after: BUSY_REPORT_AFTER,
         })
     }
 
@@ -231,6 +235,15 @@ impl Policy {
 /// The answer, `busy`, while an operation of a move works on the space.
 const MOVE_WORKS: &str = "an operation of a move works on this space's data; ask again when it \
                           is done";
+
+/// After how long a busy space is answered with since when it is busy.
+pub const BUSY_REPORT_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// The root-owned file in `spaces/<id>` that holds every start of the space
+/// back: systemd gave the space's id to a dynamic user while the helper's
+/// accounts were not there (C121(1)). Written when the accounts are
+/// restored; only an operator removes it (docs/troubleshooting.md).
+pub const HELD: &str = "held";
 
 /// The answer while what a move left is there: a neutral form in
 /// `moving`, or a take whose walk has not ended (J9).
@@ -323,6 +336,9 @@ pub struct Helper {
     spaces: Mutex<HashMap<SpaceId, SpaceUse>>,
     /// What tests run at a step of a move; see [`Helper::on_move_step`].
     move_hook: Mutex<Option<MoveHook>>,
+    /// Since when a space's user has been held only by units that are
+    /// stopping (busy), by id; see [`Helper::refuse_while_in_use`].
+    settling_since: Mutex<HashMap<u32, std::time::SystemTime>>,
 }
 
 type MoveHook = Arc<dyn Fn(MoveStep, &Helper) + Send + Sync>;
@@ -344,6 +360,8 @@ pub enum MoveStep {
 struct SpaceUse {
     /// An operation of a move.
     moving: bool,
+    /// Since when the operation of a move works on the space.
+    since: Option<std::time::SystemTime>,
     /// Starts of the space's units under way.
     starting: u32,
 }
@@ -362,6 +380,7 @@ impl Drop for SpaceTaken<'_> {
         if let Some(entry) = spaces.get_mut(&self.space) {
             if self.moving {
                 entry.moving = false;
+                entry.since = None;
             } else {
                 entry.starting = entry.starting.saturating_sub(1);
             }
@@ -454,6 +473,7 @@ impl Helper {
             busy_runs: Mutex::new(HashSet::new()),
             spaces: Mutex::new(HashMap::new()),
             move_hook: Mutex::new(None),
+            settling_since: Mutex::new(HashMap::new()),
         }
     }
 
@@ -531,12 +551,10 @@ impl Helper {
             self.perform(operation, caller, stop)
         };
         // Busy is an answer of version 4; an earlier request is never
-        // given it, except that a move works on the space: only a Hub of
-        // version 4 starts moves, and it sends `prepare_space` and
-        // `remove_space` in the oldest version that has them.
+        // given it. The Hub of version 4 sends every request that can be
+        // answered busy in version 4 (C121(5)).
         let result = result.map_err(|mut refusal| {
             if refusal.code == HelperErrorCode::Busy
-                && refusal.message != MOVE_WORKS
                 && request.version < openseat_types::helper_protocol::MOVE_PROTOCOL_VERSION
             {
                 refusal.code = HelperErrorCode::Refused;
@@ -1309,53 +1327,182 @@ impl Helper {
     /// Ids of the range that the name service resolves to an account the
     /// helper did not make are left out in [`Self::free_ids`].
     fn used_ids(&self, data: &OwnedFd) -> Done<BTreeSet<u32>> {
-        let mut used = self.own_ids(data)?;
+        let mut used = own_ids(data)?;
         used.extend(self.systemd.every_unit()?.into_iter().filter_map(|r| r.uid));
         used.extend(ids::dynamic_ids(&self.policy.dynamic_uid_dir).map_err(Refusal::failed)?);
         used.extend(self.processes()?.ids());
         Ok(used)
     }
+}
 
-    /// The ids the helper's own trees hold: the owners of every space's
-    /// data directory, of every build directory and of every environment,
-    /// of the top of every tree in `moving`, and of every probe's
-    /// directories.
-    fn own_ids(&self, data: &OwnedFd) -> Done<BTreeSet<u32>> {
-        let mut used = BTreeSet::new();
-        for directory in ["spaces", "builds", "envs"] {
-            let dir = match files::open_dir(data, OsStr::new(directory)) {
-                Ok(dir) => dir,
-                Err(FileError::NotFound(_)) => continue,
-                Err(e) => return Err(e.into()),
+/// Writes the account of every id of the range that the helper's own trees
+/// hold. The accounts are in `/run`, so a reboot removes them: the package's
+/// `openseat-helper-accounts.service` runs this early in the boot, before
+/// `sysinit.target` and so before any service with a dynamic user starts
+/// (C121(1)), and the helper runs it again when it starts.
+///
+/// An id that systemd has given to a dynamic user meanwhile is not only
+/// reported: every space whose data holds it gets the mark [`HELD`], and
+/// nothing of that space starts until an operator has acted. Reads only
+/// the helper's own trees, by descriptor; needs no systemd. Returns what
+/// could not be done and every collision found.
+pub fn restore_accounts(policy: &Policy) -> Vec<String> {
+    let data = match files::open_root(policy.layout.data_dir()) {
+        Ok(data) => data,
+        Err(e) => return vec![Refusal::from(e).message],
+    };
+    let own = match own_ids(&data) {
+        Ok(own) => own,
+        Err(refusal) => return vec![refusal.message],
+    };
+    let mut problems = Vec::new();
+    let dynamic = match ids::dynamic_ids(&policy.dynamic_uid_dir) {
+        Ok(dynamic) => dynamic,
+        Err(e) => {
+            problems.push(e);
+            BTreeSet::new()
+        }
+    };
+    for id in own.into_iter().filter(|id| policy.in_range(*id)) {
+        if dynamic.contains(&id) {
+            let note = format!(
+                "systemd gave id {id}, which this space's data holds, to a dynamic user before \
+                 the helper's account of it was there (found {})",
+                utc(std::time::SystemTime::now())
+            );
+            let held = match hold_spaces_of(&data, id, &note) {
+                Ok(held) => held,
+                Err(refusal) => {
+                    problems.push(refusal.message);
+                    Vec::new()
+                }
             };
-            for (name, stat) in files::entries(&dir)? {
-                used.insert(stat.st_uid);
-                if directory == "spaces" {
-                    // The space's user owns `data` inside.
-                    if let Ok(space) = files::open_dir(&dir, &name)
-                        && let Some(stat) = files::stat_at(&space, OsStr::new("data"))?
-                    {
-                        used.insert(stat.st_uid);
-                    }
+            problems.push(format!(
+                "systemd has given id {id}, which the helper's data holds, to a dynamic user \
+                 (`getent passwd {id}` names it); nothing of {} starts until an operator has \
+                 acted: see \"A space's id is a dynamic user's\" in docs/troubleshooting.md",
+                if held.is_empty() {
+                    "the trees that hold it".to_owned()
+                } else {
+                    format!("space {}", held.join(", space "))
                 }
-            }
+            ));
         }
-        // The user of a space whose data is being handed over or taken:
-        // the top of the neutral form is the space's until its walk ends.
-        if let Ok(moving) = files::open_dir(data, OsStr::new("moving")) {
-            used.extend(files::entries(&moving)?.into_iter().map(|(_, s)| s.st_uid));
+        if let Err(e) = users::ensure_account(&policy.userdb, id) {
+            problems.push(e);
         }
-        // The users of a probe that is running.
-        if let Ok(probes) = files::open_dir(data, OsStr::new("probes")) {
-            for (name, _) in files::entries(&probes)? {
-                if let Ok(run) = files::open_dir(&probes, &name) {
-                    used.extend(files::entries(&run)?.into_iter().map(|(_, s)| s.st_uid));
-                }
-            }
-        }
-        Ok(used)
     }
+    problems
+}
 
+/// Puts the mark [`HELD`], holding `note`, into the root-owned
+/// `spaces/<space>` of every space whose data directory belongs to `id`.
+/// Returns the spaces.
+fn hold_spaces_of(data: &OwnedFd, id: u32, note: &str) -> Done<Vec<String>> {
+    let spaces = match files::open_dir(data, OsStr::new("spaces")) {
+        Ok(spaces) => spaces,
+        Err(FileError::NotFound(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut held = Vec::new();
+    for (name, stat) in files::entries(&spaces)? {
+        if stat.st_uid != 0 {
+            continue;
+        }
+        let Ok(home) = files::open_dir(&spaces, &name) else {
+            continue;
+        };
+        if files::stat_at(&home, OsStr::new("data"))?.is_some_and(|data| data.st_uid == id) {
+            files::replace_with_own_file(&home, OsStr::new(HELD), note.as_bytes())?;
+            held.push(name.to_string_lossy().into_owned());
+        }
+    }
+    Ok(held)
+}
+
+/// The answer of a hand-over or a take that stopped: after the data was
+/// renamed, never `refused` (which says that nothing changed) but `failed`,
+/// with the reason; `busy` stays busy, since asking again finishes it too.
+fn after_rename(refusal: Refusal, renamed: bool, what: &str) -> Refusal {
+    if !renamed
+        || matches!(
+            refusal.code,
+            HelperErrorCode::Failed | HelperErrorCode::Busy
+        )
+    {
+        return refusal;
+    }
+    Refusal::failed(format!(
+        "the space's data was already renamed by this {what}, which stopped: {}. Asked again \
+         once that is resolved, the {what} finishes",
+        refusal.message
+    ))
+}
+
+/// A time as UTC text, `2026-12-05T10:00:00Z`.
+pub(crate) fn utc(time: std::time::SystemTime) -> String {
+    let seconds = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
+}
+
+/// The ids the helper's own trees hold: the owners of every space's data
+/// directory, of every build directory and of every environment, of the
+/// top of every tree in `moving`, and of every probe's directories.
+fn own_ids(data: &OwnedFd) -> Done<BTreeSet<u32>> {
+    let mut used = BTreeSet::new();
+    for directory in ["spaces", "builds", "envs"] {
+        let dir = match files::open_dir(data, OsStr::new(directory)) {
+            Ok(dir) => dir,
+            Err(FileError::NotFound(_)) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        for (name, stat) in files::entries(&dir)? {
+            used.insert(stat.st_uid);
+            if directory == "spaces" {
+                // The space's user owns `data` inside.
+                if let Ok(space) = files::open_dir(&dir, &name)
+                    && let Some(stat) = files::stat_at(&space, OsStr::new("data"))?
+                {
+                    used.insert(stat.st_uid);
+                }
+            }
+        }
+    }
+    // The user of a space whose data is being handed over or taken:
+    // the top of the neutral form is the space's until its walk ends.
+    if let Ok(moving) = files::open_dir(data, OsStr::new("moving")) {
+        used.extend(files::entries(&moving)?.into_iter().map(|(_, s)| s.st_uid));
+    }
+    // The users of a probe that is running.
+    if let Ok(probes) = files::open_dir(data, OsStr::new("probes")) {
+        for (name, _) in files::entries(&probes)? {
+            if let Ok(run) = files::open_dir(&probes, &name) {
+                used.extend(files::entries(&run)?.into_iter().map(|(_, s)| s.st_uid));
+            }
+        }
+    }
+    Ok(used)
+}
+
+impl Helper {
     /// Every process of the host, read once. Refuses, saying what to
     /// change, when the helper cannot see the processes of other users
     /// (J2).
@@ -1364,35 +1511,11 @@ impl Helper {
         ids::Processes::read(&self.policy.proc_dir, parent).map_err(Refusal::refused)
     }
 
-    /// Writes the account of every id of the range that the helper's own
-    /// trees hold. The accounts are in `/run`, so they are gone after a
-    /// reboot until this runs; with them, systemd does not give these ids
-    /// to its dynamic users (J1). Returns what could not be done.
+    /// [`restore_accounts`] under the helper's lock, as the helper does
+    /// when it starts.
     pub fn restore_accounts(&self) -> Vec<String> {
         let _guard = self.lock();
-        let data = match self.data_root() {
-            Ok(data) => data,
-            Err(refusal) => return vec![refusal.message],
-        };
-        let own = match self.own_ids(&data) {
-            Ok(own) => own,
-            Err(refusal) => return vec![refusal.message],
-        };
-        let dynamic = ids::dynamic_ids(&self.policy.dynamic_uid_dir).unwrap_or_default();
-        let mut problems = Vec::new();
-        for id in own.into_iter().filter(|id| self.policy.in_range(*id)) {
-            if dynamic.contains(&id) {
-                problems.push(format!(
-                    "systemd has given id {id}, which the helper's data holds, to a dynamic \
-                     user; stop that service and choose an `isolation.uid_range` outside \
-                     systemd's range for dynamic users"
-                ));
-            }
-            if let Err(refusal) = self.account(Owner { uid: id, gid: id }) {
-                problems.push(refusal.message);
-            }
-        }
-        problems
+        restore_accounts(&self.policy)
     }
 
     /// Chooses `count` different ids of the range that nothing uses (see
@@ -1718,10 +1841,11 @@ impl Helper {
         // Both are busy, not refused: the same request asked again once
         // the other is done can succeed (C117(4)).
         if entry.moving {
-            return Err(Refusal::new(
-                HelperErrorCode::Busy,
+            let message = self.busy_since(
                 "another request is moving this space's data; ask again when it is done",
-            ));
+                entry.since,
+            );
+            return Err(Refusal::new(HelperErrorCode::Busy, message));
         }
         if entry.starting > 0 {
             return Err(Refusal::new(
@@ -1731,6 +1855,7 @@ impl Helper {
             ));
         }
         entry.moving = true;
+        entry.since = Some(std::time::SystemTime::now());
         Ok(SpaceTaken {
             helper: self,
             space,
@@ -1758,17 +1883,103 @@ impl Helper {
         // No unit starts on a tree whose top is not yet the space's: what
         // marks it is changed only while an operation of a move holds the
         // space, which this start now excludes.
-        self.refuse_unfinished_move(&self.data_root()?, space)?;
+        let data = self.data_root()?;
+        self.refuse_unfinished_move(&data, space)?;
+        self.refuse_id_held_elsewhere(&data, space)?;
         Ok(taken)
+    }
+
+    /// Refuses a start of a space whose id something else uses (C121(2)):
+    /// the mark [`HELD`] from a restore of the accounts, the id in systemd's
+    /// directory of dynamic users, or a process with the id that is not in
+    /// one of the space's own units. Nothing of a space starts as an id
+    /// another program has.
+    fn refuse_id_held_elsewhere(&self, data: &OwnedFd, space: SpaceId) -> Done<()> {
+        let Some(home) = self.space_home(data, space)? else {
+            return Ok(());
+        };
+        let where_to_look = "see \"A space's id is a dynamic user's\" in docs/troubleshooting.md";
+        if files::stat_at(&home, OsStr::new(HELD))?.is_some() {
+            let note = files::read_owned_file(&home, OsStr::new(HELD), 0, 4096)
+                .map(|(_, note)| String::from_utf8_lossy(&note).into_owned())
+                .unwrap_or_default();
+            return Err(Refusal::refused(format!(
+                "nothing of this space starts until an operator has acted: {note}; \
+                 {where_to_look}, then remove `spaces/{space}/{HELD}`"
+            )));
+        }
+        let Some(stat) = files::stat_at(&home, OsStr::new("data"))? else {
+            return Ok(());
+        };
+        let id = stat.st_uid;
+        if !self.policy.in_range(id) {
+            // Not an id the helper gave: the start refuses it with what
+            // is wrong.
+            return Ok(());
+        }
+        if ids::dynamic_ids(&self.policy.dynamic_uid_dir)
+            .map_err(Refusal::failed)?
+            .contains(&id)
+        {
+            return Err(Refusal::refused(format!(
+                "id {id} of this space is held by a dynamic user of systemd \
+                 (`{}/{id}`; `getent passwd {id}` names it), so nothing of the space starts \
+                 as it; {where_to_look}",
+                self.policy.dynamic_uid_dir.display()
+            )));
+        }
+        let processes = self.processes()?;
+        let pids = processes.all_of(id);
+        if pids.is_empty() {
+            return Ok(());
+        }
+        let own: HashSet<String> = self
+            .systemd
+            .every_unit()?
+            .into_iter()
+            .filter(|record| record.uid == Some(id))
+            .map(|record| record.info.unit)
+            .collect();
+        for pid in pids {
+            match processes.unit_of(*pid) {
+                Some(unit) if own.contains(&unit) => {}
+                unit => {
+                    return Err(Refusal::refused(format!(
+                        "process {pid} ({}) runs as id {id} of this space and is not one of \
+                         the space's units, so nothing of the space starts as it; \
+                         {where_to_look}",
+                        unit.map_or("in no unit".to_owned(), |unit| format!("unit `{unit}`"))
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `what` and, once the space has been busy longer than
+    /// [`Policy::busy_report_after`], since when (C121(5)).
+    fn busy_since(&self, what: &str, since: Option<std::time::SystemTime>) -> String {
+        let Some(since) = since else {
+            return what.to_owned();
+        };
+        let held = since.elapsed().unwrap_or_default();
+        if held < self.policy.busy_report_after {
+            return what.to_owned();
+        }
+        format!("{what}; busy since {} ({} s)", utc(since), held.as_secs())
     }
 
     /// Busy while an operation of a move works on the space: asked again
     /// once it is done, the request can succeed (J10).
     fn refuse_while_moving(&self, space: SpaceId) -> Done<()> {
-        if self.spaces().get(&space).is_some_and(|u| u.moving) {
-            return Err(Refusal::new(HelperErrorCode::Busy, MOVE_WORKS));
-        }
-        Ok(())
+        let since = match self.spaces().get(&space) {
+            Some(entry) if entry.moving => entry.since,
+            _ => return Ok(()),
+        };
+        Err(Refusal::new(
+            HelperErrorCode::Busy,
+            self.busy_since(MOVE_WORKS, since),
+        ))
     }
 
     /// Refuses while what a move left is there: a neutral form of the
@@ -1802,7 +2013,35 @@ impl Helper {
     /// moment ago (inactive or deactivating, without a failure) is a
     /// transient state: when nothing else holds the user, the answer is
     /// busy (J10).
+    ///
+    /// A process in a unit that is stopping is part of that unit's stop:
+    /// busy too (C121(5)). A space that stays busy this way longer than
+    /// [`Policy::busy_report_after`] is answered with since when.
     fn refuse_while_in_use(&self, user: Owner) -> Done<()> {
+        let result = self.in_use(user);
+        let mut settling = self
+            .settling_since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match result {
+            Err(refusal) if refusal.code == HelperErrorCode::Busy => {
+                let since = *settling
+                    .entry(user.uid)
+                    .or_insert_with(std::time::SystemTime::now);
+                drop(settling);
+                Err(Refusal::new(
+                    HelperErrorCode::Busy,
+                    self.busy_since(&refusal.message, Some(since)),
+                ))
+            }
+            other => {
+                settling.remove(&user.uid);
+                other
+            }
+        }
+    }
+
+    fn in_use(&self, user: Owner) -> Done<()> {
         let known: Vec<_> = self
             .systemd
             .every_unit()?
@@ -1817,18 +2056,45 @@ impl Helper {
                 format!("{:?}", record.info.state).to_lowercase()
             )));
         }
-        if let Some(pid) = self.processes()?.of(user.uid) {
-            return Err(Refusal::refused(format!(
-                "process {pid} runs as this space's user; it must end first"
-            )));
+        let processes = self.processes()?;
+        let mut stopping = Vec::new();
+        for pid in processes.all_of(user.uid) {
+            match processes.unit_of(*pid) {
+                Some(unit) if known.iter().any(|record| record.info.unit == unit) => {
+                    stopping.push(*pid);
+                }
+                unit => {
+                    return Err(Refusal::refused(format!(
+                        "process {pid} ({}) runs as this space's user; it must end first",
+                        unit.map_or("in no unit".to_owned(), |unit| format!(
+                            "unit `{unit}`, which is not stopping"
+                        ))
+                    )));
+                }
+            }
         }
-        if let Some(record) = known.first() {
+        if !known.is_empty() {
+            let units: Vec<String> = known
+                .iter()
+                .map(|record| format!("`{}`", record.info.unit))
+                .collect();
+            let left = if stopping.is_empty() {
+                "stopped a moment ago, still known to systemd".to_owned()
+            } else {
+                format!(
+                    "stopping, with process {} left",
+                    stopping
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
             return Err(Refusal::new(
                 HelperErrorCode::Busy,
                 format!(
-                    "the unit `{}` of this space's user was stopped a moment ago and systemd \
-                     still knows it; ask again in a moment",
-                    record.info.unit
+                    "held by the unit {} of this space's user ({left}); ask again in a moment",
+                    units.join(", ")
                 ),
             ));
         }
@@ -1903,7 +2169,21 @@ impl Helper {
         })
     }
 
+    /// Once the data has been renamed (by this call or an earlier one),
+    /// a hand-over never answers `refused`: what stops it is `failed`, and a
+    /// repeat finishes it (C121(6)).
     fn hand_over_space(&self, space: SpaceId, stop: &dyn Fn() -> bool) -> Done<Reply> {
+        let renamed = std::cell::Cell::new(false);
+        self.hand_over(space, stop, &renamed)
+            .map_err(|refusal| after_rename(refusal, renamed.get(), "hand-over"))
+    }
+
+    fn hand_over(
+        &self,
+        space: SpaceId,
+        stop: &dyn Fn() -> bool,
+        renamed: &std::cell::Cell<bool>,
+    ) -> Done<Reply> {
         let _taken = self.moving(space)?;
         let name = space.to_string();
         let hub = self.policy.hub;
@@ -1940,6 +2220,9 @@ impl Helper {
                     let tree = files::open_dir(&moving, OsStr::new(&name))?;
                     let user = self.mover_of(&tree, "the neutral form of the space")?;
                     if let Some(user) = user {
+                        // Half given: the data was renamed by an earlier
+                        // call.
+                        renamed.set(true);
                         self.refuse_while_in_use(user)?;
                     }
                     (tree, user, false)
@@ -1974,6 +2257,7 @@ impl Helper {
                 self.refuse_while_in_use(user)?;
             }
             files::rename_new(&home, OsStr::new("data"), &moving, OsStr::new(&name))?;
+            renamed.set(true);
             // A take that stopped half way marked the space; its data is
             // now the neutral form, which this hand-over finishes.
             files::remove_own_file(&home, OsStr::new(TAKING))?;
@@ -2001,7 +2285,22 @@ impl Helper {
         Ok(reply)
     }
 
+    /// Once the data has been renamed into the space's directory (by this
+    /// call, or by an earlier one whose walk has not ended), a take never
+    /// answers `refused`: what stops it is `failed`, and a repeat finishes
+    /// it (C121(6)).
     fn take_space(&self, space: SpaceId, stop: &dyn Fn() -> bool) -> Done<Reply> {
+        let renamed = std::cell::Cell::new(false);
+        self.take(space, stop, &renamed)
+            .map_err(|refusal| after_rename(refusal, renamed.get(), "take"))
+    }
+
+    fn take(
+        &self,
+        space: SpaceId,
+        stop: &dyn Fn() -> bool,
+        renamed: &std::cell::Cell<bool>,
+    ) -> Done<Reply> {
         let _taken = self.moving(space)?;
         let name = space.to_string();
         let hub = self.policy.hub;
@@ -2123,6 +2422,7 @@ impl Helper {
                             )),
                         });
                     }
+                    renamed.set(true);
                     // The top first, under this lock: the id is the
                     // space's from now on, and a second call finds it.
                     files::give_top(&tree, Some(hub), user)?;
@@ -2144,6 +2444,11 @@ impl Helper {
                         Err(e) => return Err(e.into()),
                     };
                     // Taken before, or interrupted: finish or confirm it.
+                    // Interrupted (the mark is there): the data was renamed
+                    // by an earlier call.
+                    if files::stat_at(&home, OsStr::new(TAKING))?.is_some() {
+                        renamed.set(true);
+                    }
                     let user = match self.mover_of(&dir, "the space's data directory")? {
                         Some(user) => user,
                         None => self.free_id(&data, &name)?,

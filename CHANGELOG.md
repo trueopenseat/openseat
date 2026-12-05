@@ -4643,3 +4643,64 @@ own. Nothing calls it yet: piece 4.3-F starts the kind and uses it.
   Tests that prepare a space on the same helper after a hand-over now
   prepare it before the neutral form arrives, as a target kind does. The
   test of the real `/proc` moved to `ids::tests`.
+
+### Stage 4, piece 4.3-J: changed after its third review
+
+- New packaged unit `openseat-helper-accounts.service` (C121(1)): a
+  oneshot without default dependencies, after the local file systems and
+  `systemd-tmpfiles-setup.service`, before and wanted by
+  `sysinit.target`. It runs the new mode `openseat-helper
+  restore-accounts`, which writes the account of every id the helper's
+  data holds into `/run/userdb` and exits, with the same checks as the
+  helper's own start. The package installs and enables it, and disables
+  it on removal.
+- An id that systemd gave to a dynamic user before the accounts were
+  written again is no longer only logged: every space whose data holds it
+  is marked with a root-owned `spaces/<space>/held`, and nothing of the
+  space starts until the operator has removed it
+  ([troubleshooting.md](docs/troubleshooting.md), "A space's id is a
+  dynamic user's").
+- Before it starts an instance, a run or a build of a space, the helper
+  checks the space's id (C121(2)): a start is refused while the id is in
+  systemd's directory of dynamic users, or while a process whose control
+  group is not one of the space's own units runs as it. The refusal names
+  the id and what holds it.
+- `getent` runs in a process group of its own; at the time limit the
+  group is killed and its pipe closed. At most 1 MiB of its answer is
+  read, and an exit status other than 0 or 2 refuses the choice of an id
+  (C121(4)). The `systemd` kind's note, which `openseat-hub check`, the
+  start and the backends' status show, warns when `/etc/nsswitch.conf`
+  names a `passwd` or `group` source the helper's unit, which has no
+  network, may not reach (`name_service_warning`).
+- The records of the accounts in `/run/userdb` are 0644 and the directory,
+  when the helper makes it, 0755, whatever the umask: under the units'
+  `UMask=0077` they were 0600, and a process of a unit could not look up
+  its own account where `systemd-userdbd` is not running. A record of the
+  right content and another mode is written again.
+- The `systemd` kind sends `prepare_space` and `remove_space` in protocol
+  version 4, where the helper can answer `busy`, and asks a helper of an
+  earlier release again in the oldest version that has them. The helper
+  answers `busy` only in version 4: a request of an earlier version gets
+  a refusal (C121(5)). A unit that is stopping (`deactivating`, which
+  systemd shows with its stop job) with processes of the space's user
+  left in its control group is `busy`; a process in no unit or in
+  another unit is a refusal. Once a space has been busy for five minutes,
+  the answer says since when (UTC) and for how many seconds, after what
+  holds it.
+- Once a hand-over or a take has renamed the data, it never answers
+  `refused`: what stops it is `failed`, with the reason, and the same
+  request asked again finishes it (C121(6)). `busy` stays `busy`.
+- Documentation: a range outside systemd's is recommended for a new
+  installation ([configuration.md](docs/configuration.md),
+  [platforms.md](docs/platforms.md)); what the helper does not see (a
+  name service that asks a server itself) is said there too.
+- New host tests: systemd asked for dynamic users many times after the
+  helper chose an id never gives it, and `getent passwd` answers the
+  helper's account from another process; the packaged early unit loads,
+  is ordered before `sysinit.target` and writes the accounts; a run
+  cannot reach the kernel's keyrings.
+- Changed tests: a unit that appears during a hand-over's walk now makes
+  the hand-over answer `failed`, not `refused`; a removal or preparation
+  during a move is `busy` in version 4 and refused in version 1, where
+  it was `busy` in both; the test of the helper's own accounts now also
+  shows that a foreign account holds its id.

@@ -1856,6 +1856,41 @@ of `hub.toml` or the file that is wrong and says what to change. Run
 *   A message about `layout_version`: the data directory was written by a
     newer release. See [upgrade.md](./upgrade.md).
 
+### A space's id is a dynamic user's
+
+On the `systemd` kind, starting an instance, a run or a build of a space
+fails with a message that names the space's user id and what holds it. The
+helper's log (`journalctl -u openseat-helper -u openseat-helper-accounts`)
+says the same.
+
+The helper gives each space a user id of its own and writes its account
+to `/run/userdb`. A reboot empties `/run`; the unit
+`openseat-helper-accounts.service` writes the accounts again early in the
+boot. If systemd gave one of those ids to a service with `DynamicUser=`
+before that (the unit disabled, or a service that starts before
+`sysinit.target`), or a process that is not one of the space's own runs as
+the id, the helper starts nothing of the space as that id: the other
+program could read and change the space's files, and the space its.
+
+1.  Find what holds the id: `getent passwd <id>` names the account, and
+    `ls /run/systemd/dynamic-uid/` lists the ids systemd gave out. For a
+    process, the message names it: `ps -o pid,user,unit -p <pid>`.
+2.  Make sure the helper's accounts are there:
+    `systemctl enable --now openseat-helper-accounts.service`.
+3.  Restart the service that holds the id (`systemctl restart <unit>`).
+    systemd then gives it another id: it sees the helper's account now.
+    Stop a process that is not a service's.
+4.  When the message says "until an operator has acted", the collision was
+    found while the accounts were written again, and the helper marked the
+    space. Once the id is free (step 1 shows nothing but the helper's
+    account `openseat-u<id>`), remove the mark:
+    `rm /var/lib/openseat/spaces/<space id>/held`. The space's id is in the
+    message.
+5.  Start the space again.
+
+Choosing a `uid_range` outside systemd's for a new installation keeps this
+from happening; see `uid_range` in [configuration.md](./configuration.md).
+
 ### An instance with network access does not start, or reaches nothing
 
 This is about `network = "allow"` on the `systemd` backend. Each such

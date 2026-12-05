@@ -317,3 +317,45 @@ fn the_notes_say_what_was_run_where_and_what_was_not_verified() {
     // statement is the probe's, per host.
     assert!(!readme.contains("Do\nnot put publishers' code behind it"));
 }
+
+#[test]
+fn the_accounts_are_written_early_in_the_boot_before_any_dynamic_user_can_start() {
+    // C121 (1): before sysinit.target, so before any service of the boot,
+    // and without the default dependencies, which would order it after
+    // sysinit.target.
+    let unit = packaged("openseat-helper-accounts.service");
+    assert_eq!(values(&unit, "DefaultDependencies"), ["no"]);
+    assert_eq!(values(&unit, "Type"), ["oneshot"]);
+    assert_eq!(values(&unit, "User"), ["root"]);
+    let before = values(&unit, "Before").join(" ");
+    assert!(
+        before.split_whitespace().any(|u| u == "sysinit.target"),
+        "{before}"
+    );
+    let after = values(&unit, "After").join(" ");
+    for needed in ["local-fs.target", "systemd-tmpfiles-setup.service"] {
+        assert!(after.split_whitespace().any(|u| u == needed), "{after}");
+    }
+    assert_eq!(values(&unit, "WantedBy"), ["sysinit.target"]);
+    assert_eq!(
+        values(&unit, "ExecStart"),
+        ["/usr/lib/openseat/openseat-helper restore-accounts --config /etc/openseat/hub.toml"]
+    );
+    // The package installs it and enables it, and removing it disables it.
+    let release = std::fs::read_to_string(root().join("scripts/build-release.sh")).unwrap();
+    assert!(release.contains(
+        "put 0644 packaging/openseat-helper-accounts.service usr/lib/systemd/system/openseat-helper-accounts.service"
+    ));
+    assert!(
+        packaged("deb/postinst")
+            .lines()
+            .any(|l| l.trim().starts_with("systemctl enable")
+                && l.contains("openseat-helper-accounts.service"))
+    );
+    assert!(
+        packaged("deb/prerm")
+            .lines()
+            .any(|l| l.trim().starts_with("systemctl disable")
+                && l.contains("openseat-helper-accounts.service"))
+    );
+}

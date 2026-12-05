@@ -285,9 +285,17 @@ pub fn unit_state(active: &str, sub: &str, job_queued: bool) -> UnitState {
 }
 
 /// Whether a unit in `active` state is on its way out of systemd's list:
-/// stopping or stopped without a failure, with no job queued.
+/// stopping, or stopped without a failure and with no job queued. A unit
+/// that is stopping always has a job, its stop job (or a restart), and
+/// the job's kind is not among the unit's properties: it counts as
+/// settling either way, as "busy" only says to ask again, and a unit
+/// that comes back is refused when it is asked again (C121 (5)).
 pub fn settling(active: &str, job_queued: bool) -> bool {
-    matches!(active, "inactive" | "deactivating") && !job_queued
+    match active {
+        "deactivating" => true,
+        "inactive" => !job_queued,
+        _ => false,
+    }
 }
 
 /// What the helper reports about a service, from its properties.
@@ -796,12 +804,16 @@ pub mod fake {
             );
         }
 
-        /// The unit is stopped and not failed, but still loaded, as a
-        /// unit something refers to is for a moment after its stop.
-        pub fn set_settling(&self, unit: &str) {
+        /// The unit as systemd shows it with `ActiveState` `active` and
+        /// whether a job is queued: its state and whether it is settling,
+        /// both read as from the real systemd (`unit_state`, `settling`).
+        /// `inactive` without a job is a unit that is stopped and still
+        /// loaded, as one something refers to is for a moment after its
+        /// stop; `deactivating` one that is stopping.
+        pub fn set_active_state(&self, unit: &str, active: &str, job_queued: bool) {
             if let Some(record) = self.state().units.get_mut(unit) {
-                record.info.state = UnitState::Exited;
-                record.settling = true;
+                record.info.state = super::unit_state(active, "", job_queued);
+                record.settling = super::settling(active, job_queued);
             }
         }
 
@@ -1054,6 +1066,29 @@ mod tests {
     use super::*;
 
     const UNIT: &str = "openseat-i-abcdefghijkl.service";
+
+    /// `ActiveState` as the real systemd names it: only a stop on its way,
+    /// or done without a failure, with no job queued, is settling.
+    #[test]
+    fn a_unit_settles_while_it_stops_or_after_it_stopped_without_a_job() {
+        assert!(settling("inactive", false));
+        assert!(settling("deactivating", false));
+        // Stopping, systemd shows the stop job.
+        assert!(settling("deactivating", true));
+        // Stopped, with a start queued: the unit comes back.
+        assert!(!settling("inactive", true));
+        for active in [
+            "active",
+            "activating",
+            "reloading",
+            "failed",
+            "maintenance",
+            "",
+        ] {
+            assert!(!settling(active, false), "{active}");
+            assert!(!settling(active, true), "{active}");
+        }
+    }
 
     #[test]
     fn a_pattern_matches_as_systemd_matches_it() {

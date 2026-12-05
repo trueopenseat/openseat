@@ -197,15 +197,39 @@ Not tried: aarch64, Podman, Kubernetes, a host directory as the volume.
     and the file of the `rockylinux:9` image lists it. The
     helper now warns at its start when the file does not list it, instead
     of leaving it to the first unit to fail with status 217.
-    The helper writes the account when it chooses an id, and again for
-    every id its data holds when it starts (the records are in `/run`).
-    It does not choose an id that the name service resolves to an
+    The helper writes the account when it chooses an id. The records are
+    in `/run`, which a reboot empties: the package's unit
+    `openseat-helper-accounts.service` writes them again early in the
+    boot, before `sysinit.target`, so before any service with
+    `DynamicUser=` can start; the helper writes them again when it starts,
+    too. It does not choose an id that the name service resolves to an
     account it did not make, that systemd gave to a dynamic user
     (`/run/systemd/dynamic-uid/`), or that a live process holds; it asks
-    the name service through `getent`. It needs to see the processes of
-    every user: with `/proc` mounted with `hidepid=` or `subset=pid`, moves,
-    new spaces and builds, and removals of spaces are refused with what to
-    change.
+    the name service through `getent`, with a time limit of 10 seconds and
+    at most 1 MiB of answer. An answer other than "found" or "not found"
+    refuses the choice. Before it starts a unit of a space it checks the
+    space's id again: given to a dynamic user, or held by a process outside
+    the space's own units, the start is refused with the id and what holds
+    it. It needs to see the processes of every user: with `/proc` mounted
+    with `hidepid=` or `subset=pid`, moves, new spaces and builds, starts
+    and removals of spaces are refused with what to change.
+    **What the helper does not see.** The helper's unit has no network
+    (`IPAddressDeny=any`). A name service that `/etc/nsswitch.conf` names
+    and that asks a server itself, such as `ldap` (`libnss-ldap`) or `nis`,
+    cannot answer it, so an account of such a service is not seen and its
+    id may be given to a space. Services that ask a local daemon (`sss`,
+    `systemd`, `files` and the other local ones) are seen.
+    `openseat-hub check` warns when the file names another source.
+    **The range on a new installation.** The default `uid_range`,
+    `[61184, 65519]`, is also systemd's range for dynamic users. The
+    helper keeps out of systemd's way as above, and the host tests show
+    that systemd, asked for dynamic users many times after the helper
+    chose ids, never gives one of them; a reboot with the early unit has
+    not been tried on a host. On a new installation choose a range of its
+    own, outside systemd's and outside every account, for example
+    `[200000, 299999]`: then nothing of systemd can ever be given a
+    space's id. An existing installation keeps its range: changing it
+    gives the spaces new ids only when they are moved.
 *   **No kernel keyrings for content.** On the `systemd` kind, no unit
     that runs content (instances, builds, runs and the probe) can use the
     kernel's keyrings: `keyctl`, `add_key` and `request_key` fail with

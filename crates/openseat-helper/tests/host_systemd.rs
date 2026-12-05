@@ -90,12 +90,24 @@ struct World {
     python: PathBuf,
     next: std::cell::Cell<u64>,
     units: std::cell::RefCell<Vec<String>>,
+    /// The configuration the helper was given, as a file would hold it.
+    config: String,
 }
 
 impl World {
     /// `first_id` starts a range of 100 user ids no other test uses, so
     /// that tests that run one after another never share a unit user.
     fn new(first_id: u32, uv: Option<&str>, build_env: Vec<(String, String)>) -> Self {
+        Self::with_range(first_id, first_id + 99, uv, build_env)
+    }
+
+    /// As [`World::new`], with the helper's range `first_id..=last_id`.
+    fn with_range(
+        first_id: u32,
+        last_id: u32,
+        uv: Option<&str>,
+        build_env: Vec<(String, String)>,
+    ) -> Self {
         // On the real filesystem: units bind these paths by name.
         let dir = tempfile::Builder::new()
             .prefix("openseat-host-test")
@@ -148,7 +160,7 @@ impl World {
             }
             None => PathBuf::from("/usr/lib/openseat/uv"),
         };
-        let config = HubConfig::parse(&format!(
+        let config_text = format!(
             "[server]\nhub_host = \"hub.example.com\"\ndata_dir = \"{}\"\nkeys_dir = \"{}\"\n\
              [content]\nmode = \"subdomain\"\ndomain = \"example-apps.com\"\n\
              [isolation]\nuid_range = [{first_id}, {}]\n\
@@ -159,11 +171,11 @@ impl World {
              [tools]\nuv = \"{}\"\n",
             data.display(),
             dir.path().join("keys").display(),
-            first_id + 99,
+            last_id,
             python.display(),
             uv_path.display(),
-        ))
-        .unwrap();
+        );
+        let config = HubConfig::parse(&config_text).unwrap();
         let accounts = Accounts::parse(
             "root:x:0:0::/root:/bin/sh\nopenseat:x:60001:60001::/:/usr/sbin/nologin\n",
             "root:x:0:\nopenseat:x:60001:\n",
@@ -193,6 +205,7 @@ impl World {
             python,
             next: std::cell::Cell::new(1),
             units: std::cell::RefCell::default(),
+            config: config_text,
         }
     }
 
@@ -2549,4 +2562,255 @@ fn hostile_output_of_a_run_is_refused_and_nothing_outside_the_tree_changes() {
     );
     let now = std::fs::metadata(other_output.join("index.html")).unwrap();
     assert_eq!(now.uid(), HUB.uid);
+}
+
+// ---- Ids across a boot, and systemd's dynamic users (C121) ----
+
+/// The id systemd gives a dynamic user named `user`, in a unit of its own
+/// that is gone when this returns. systemd first tries an id made from the
+/// name, so the same name is given the same id while it is free.
+fn dynamic_uid(user: &str, unit: &str) -> u32 {
+    let output = std::process::Command::new("systemd-run")
+        .args([
+            "--quiet",
+            "--wait",
+            "--pipe",
+            "--collect",
+            "--property=DynamicUser=yes",
+            &format!("--property=User={user}"),
+            &format!("--unit={unit}"),
+            "/usr/bin/id",
+            "-u",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("systemd-run");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "systemd-run failed: {text}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    text.trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("not an id: {text}"))
+}
+
+fn getent_passwd(id: u32) -> String {
+    let output = std::process::Command::new("getent")
+        .args(["passwd", &id.to_string()])
+        .output()
+        .expect("getent");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Once the helper has chosen an id and written its account, systemd,
+/// asked for a dynamic user many times, never gives that id: PID 1 sees
+/// the helper's accounts (C121 (3)). The name whose id is first tried is
+/// asked again, and many others.
+#[test]
+fn systemd_never_gives_a_dynamic_user_an_id_the_helper_chose() {
+    if !should_run() {
+        return;
+    }
+    // A name whose first id is above the ranges of the other tests of
+    // this program (up to 61699), in systemd's range.
+    let (user, chosen) = (0..64)
+        .map(|n| format!("osht-dyn-{n}"))
+        .map(|user| {
+            let id = dynamic_uid(&user, &format!("{user}-a.service"));
+            (user, id)
+        })
+        .find(|(_, id)| (61_700..=65_000).contains(id))
+        .expect("a name whose dynamic id is above 61700");
+    // The helper's range is that one id: the helper must choose it.
+    let world = World::with_range(chosen, chosen, None, Vec::new());
+    let space = SpaceId::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        // systemd releases the id of a unit that has gone a moment later.
+        match world.call(Operation::PrepareSpace { space_id: space }) {
+            Outcome::Ok { .. } => break,
+            Outcome::Error { message, .. } => {
+                assert!(
+                    Instant::now() < deadline && message.contains("in use"),
+                    "{message}"
+                );
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+    let data = world
+        .data
+        .join("spaces")
+        .join(space.to_string())
+        .join("data");
+    assert_eq!(std::fs::metadata(&data).unwrap().uid(), chosen);
+    // The name service answers the helper's account to a process that is
+    // not the helper.
+    let entry = getent_passwd(chosen);
+    assert!(
+        entry.starts_with(&format!("openseat-u{chosen}:")),
+        "{entry:?}"
+    );
+    // The same name again, and many others: never the helper's id.
+    let again = dynamic_uid(&user, &format!("{user}-b.service"));
+    assert_ne!(again, chosen, "systemd gave the helper's id to {user}");
+    for n in 0..48 {
+        let other = format!("osht-dyx-{n}");
+        let id = dynamic_uid(&other, &format!("{other}.service"));
+        assert_ne!(id, chosen, "systemd gave the helper's id to {other}");
+    }
+    world.done(Operation::RemoveSpace { space_id: space });
+}
+
+/// The packaged unit that writes the accounts early in the boot: systemd
+/// loads it, orders it before `sysinit.target`, where every service with
+/// default dependencies, one with a dynamic user too, is ordered after;
+/// and run as that unit, `restore-accounts` writes the account of an id
+/// the data holds (C121 (1), (3)). A real boot is not tried here.
+#[test]
+fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
+    if !should_run() {
+        return;
+    }
+    let world = World::new(61600, None, Vec::new());
+    let data = world.call(Operation::PrepareSpace {
+        space_id: SpaceId::new(),
+    });
+    let Outcome::Ok {
+        reply: openseat_types::helper_protocol::Reply::Path { path },
+    } = data
+    else {
+        panic!("{data:?}")
+    };
+    let id = std::fs::metadata(&path).unwrap().uid();
+    let userdb = Path::new("/run/userdb");
+    let record = userdb.join(format!("openseat-u{id}.user"));
+    assert!(record.exists());
+    // As after a reboot: the accounts are gone, the data is there.
+    openseat_helper::users::remove_account(userdb, id);
+    assert!(!record.exists());
+
+    let config = world.dir.path().join("hub.toml");
+    std::fs::write(&config, &world.config).unwrap();
+    let packaged = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/openseat-helper-accounts.service"),
+    )
+    .unwrap();
+    // The test's binary and configuration, and its run directory; the
+    // binary may be below /home, which the packaged unit hides.
+    let unit_text: String = packaged
+        .lines()
+        .filter(|line| !line.starts_with("ConditionPathExists="))
+        .map(|line| {
+            if line.starts_with("ExecStart=") {
+                format!(
+                    "ExecStart={} restore-accounts --config {} --hub-user nobody --run-dir {}\n",
+                    env!("CARGO_BIN_EXE_openseat-helper"),
+                    config.display(),
+                    world.run.display()
+                )
+            } else if line == "ProtectHome=yes" {
+                "ProtectHome=read-only\n".to_owned()
+            } else {
+                format!("{line}\n")
+            }
+        })
+        .collect();
+    let name = "openseat-ht-accounts.service";
+    let file = Path::new("/run/systemd/system").join(name);
+    std::fs::write(&file, unit_text).unwrap();
+    systemctl(&["daemon-reload"]);
+    let started = std::process::Command::new("systemctl")
+        .args(["start", name])
+        .status()
+        .unwrap();
+    let shown = systemctl(&[
+        "show",
+        "--property=Result,DefaultDependencies,Before,After",
+        name,
+    ]);
+    let _ = std::fs::remove_file(&file);
+    systemctl(&["daemon-reload"]);
+    assert!(started.success(), "{shown}");
+    assert!(shown.contains("Result=success"), "{shown}");
+    assert!(shown.contains("DefaultDependencies=no"), "{shown}");
+    let words = |property: &str| -> Vec<String> {
+        shown
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{property}=")))
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    };
+    assert!(
+        words("Before").iter().any(|u| u == "sysinit.target"),
+        "{shown}"
+    );
+    assert!(
+        !words("After").iter().any(|u| u == "sysinit.target"),
+        "{shown}"
+    );
+    assert!(
+        record.exists(),
+        "restore-accounts did not write the account"
+    );
+    assert!(getent_passwd(id).starts_with(&format!("openseat-u{id}:")));
+
+    // A service with a dynamic user, with the default dependencies, is
+    // ordered after sysinit.target.
+    let dynamic = "openseat-ht-dynamic-order.service";
+    let output = std::process::Command::new("systemd-run")
+        .args([
+            "--quiet",
+            "--collect",
+            "--property=DynamicUser=yes",
+            "--property=RemainAfterExit=yes",
+            &format!("--unit={dynamic}"),
+            "/bin/true",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let after = systemctl(&["show", "--property=After", dynamic]);
+    let _ = std::process::Command::new("systemctl")
+        .args(["stop", dynamic])
+        .status();
+    assert!(
+        after
+            .split_whitespace()
+            .any(|u| u.trim_start_matches("After=") == "sysinit.target"),
+        "{after}"
+    );
+}
+
+/// No content reaches the kernel's keyrings: a run's `keyctl` fails with
+/// EPERM, as systemd applies the filter (J3). The unit test only reads the
+/// properties the helper writes.
+#[test]
+fn a_run_cannot_reach_the_kernel_keyrings() {
+    if !should_run() {
+        return;
+    }
+    let world = World::new(61500, None, Vec::new());
+    let script = format!(
+        "exec {} - <<'PY'\n\
+         import ctypes, platform\n\
+         number = {{'x86_64': 250, 'aarch64': 219}}[platform.machine()]\n\
+         libc = ctypes.CDLL(None, use_errno=True)\n\
+         got = libc.syscall(ctypes.c_long(number), ctypes.c_long(0), ctypes.c_long(-4), ctypes.c_long(0))\n\
+         print('keyring', 'allowed' if got >= 0 else 'refused errno %d' % ctypes.get_errno())\n\
+         PY\n",
+        world.python.display()
+    );
+    let run = HostRun::new(&world, &script);
+    run.start(&world, Duration::from_secs(60));
+    assert_eq!(run.ended(&world), SUCCESS, "{}", run.log(&world));
+    let log = run.log(&world);
+    assert!(log.contains("keyring refused errno 1"), "{log}");
+    run.finish(&world, false);
+    run.remove(&world);
 }

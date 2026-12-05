@@ -13,9 +13,15 @@
 //! disappear at boot together with the units.
 //!
 //! The account is locked, has no password, no shell and `/` as its home.
+//!
+//! The records are readable by everyone (0644) and their directory is
+//! 0755, whatever the helper's umask (its units have `UMask=0077`): a
+//! process of a unit, which runs as the account's id, looks its own account
+//! up, and where `systemd-userdbd` is not running `nss-systemd` reads the
+//! records itself, as that process.
 
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Where systemd reads drop-in user records that last until reboot.
@@ -40,12 +46,19 @@ fn group_record(id: u32) -> String {
     format!("{{\"groupName\":\"{name}\",\"gid\":{id},\"disposition\":\"system\"}}\n")
 }
 
+/// The mode of a record: everyone looks accounts up.
+const RECORD_MODE: u32 = 0o644;
+
 /// Writes `content` to `dir/name` through a temporary file, so that a
-/// reader never sees half a record.
+/// reader never sees half a record. The mode is set on the file itself,
+/// so the umask does not narrow it; a record of the right content but
+/// another mode (written by an earlier release) is written again.
 fn write_file(dir: &Path, name: &str, content: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
     let target = dir.join(name);
     if std::fs::read_to_string(&target).is_ok_and(|have| have == content)
-        && std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_file())
+        && std::fs::symlink_metadata(&target)
+            .is_ok_and(|m| m.file_type().is_file() && m.mode() & 0o7777 == RECORD_MODE)
     {
         return Ok(());
     }
@@ -54,8 +67,9 @@ fn write_file(dir: &Path, name: &str, content: &str) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o644)
+        .mode(RECORD_MODE)
         .open(&temporary)?;
+    file.set_permissions(std::fs::Permissions::from_mode(RECORD_MODE))?;
     file.write_all(content.as_bytes())?;
     file.sync_all()?;
     std::fs::rename(&temporary, &target)
@@ -91,7 +105,11 @@ pub fn ensure_account(dir: &Path, id: u32) -> Result<(), String> {
     }
     let [user, group, user_link, group_link] = names(id);
     let all = || -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
+        if std::fs::symlink_metadata(dir).is_err() {
+            std::fs::create_dir_all(dir)?;
+            // Made here: under the helper's umask it would be 0700.
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
+        }
         let meta = std::fs::symlink_metadata(dir)?;
         use std::os::unix::fs::MetadataExt;
         if !meta.file_type().is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {

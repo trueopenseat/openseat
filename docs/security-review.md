@@ -383,10 +383,27 @@ them before a move. The helper refuses to start a unit of a space while
 one of the three works on it. It answers `busy`, which the Hub asks
 again, for a transient state: a move of a space that another request
 works on, a `prepare_space` or `remove_space` of it meanwhile, and a unit
-of the space's user that was stopped a moment ago and that systemd still
-lists (inactive or deactivating, not failed, no job queued). Every other
-refusal is final (C117(4)). Two operations of a move on one space never
-run at once.
+of the space's user that is stopping (`deactivating`, with its stop job)
+or was stopped a moment ago and that systemd still lists (`inactive`, no
+job queued), with the processes of the user left in that unit's control
+group. A process of the user in no unit or in another unit is a refusal.
+`busy` is answered only in protocol version 4; the Hub sends
+`prepare_space` and `remove_space` in it and asks again in the oldest
+version a helper of an earlier release speaks, where the answer is a
+refusal (C121(5)). Once a space has been busy for five minutes
+(`Policy::busy_report_after`), the answer adds when it began, in UTC,
+and for how many seconds, after what holds it (the units, the processes
+left, or the move that works on it). Every other refusal is final
+(C117(4)).
+
+Once a hand-over or a take has renamed the data (this call, or an
+earlier one whose walk did not end), it never answers `refused`: what
+stops it afterwards is `failed`, with "the space's data was already
+renamed" and the reason, and the same request asked again finishes it
+(C121(6)). `busy` stays `busy`. A take whose rename put something other
+than the walked tree in place puts it back, and that refusal stays
+`refused`: the data is where it was. Two operations of a move on one
+space never run at once.
 
 The processes are read from `/proc`, and the helper must see those of
 every user. When pid 1 or the helper's own parent is not shown with its
@@ -522,11 +539,38 @@ helper does the reverse: when it chooses an id it writes the account
 first and then reads that directory again, and takes another id when
 the chosen one appears there. Either systemd sees the account and takes
 another id, or the helper sees systemd's entry. The accounts are in
-`/run` and a reboot removes them, so the helper writes the account of
-every id its data holds again when it starts, before it serves; an id
-that systemd gave to a dynamic user meanwhile is named in its log. That
-systemd's own check reads these records through `nss-systemd` has not
-been seen on a host (below).
+`/run` and a reboot removes them. The package's
+`openseat-helper-accounts.service` (C121(1)) writes the account of every
+id the data holds early in the boot: a oneshot without default
+dependencies, after the local file systems and
+`systemd-tmpfiles-setup.service`, before and wanted by `sysinit.target`,
+so before any service with the default dependencies, one with a dynamic
+user among them. It runs `openseat-helper restore-accounts`, which reads
+the configuration, `/etc/passwd`, `/etc/group` and the data directory,
+needs neither the bus nor the network, and exits. The helper does the
+same again when it starts. An id that systemd gave to a dynamic user
+before that is named in the log, and every space whose data holds it is
+marked with a root-owned file `spaces/<space>/held`: nothing of the
+space starts until the operator has freed the id and removed the mark
+(`docs/troubleshooting.md`, "A space's id is a dynamic user's").
+
+Before it starts any unit of a space, the helper looks at the space's id
+again (C121(2)): when it is in `/run/systemd/dynamic-uid/`, or a process
+whose control group is not one of the units systemd lists for that id
+runs as it, the start is refused with the id and what holds it.
+
+The name service is asked through `getent` with a time limit of 10 s:
+the program runs in a process group of its own, which is killed at the
+limit, so a child that keeps the pipe open does not hold the helper. At
+most 1 MiB of answer is read. An exit status other than 0 (found) or 2
+(not found) refuses the choice of an id (C121(4)). The helper's unit has
+no network, so a module that asks a server itself (`ldap`, `nis`) cannot
+answer; such an account is not seen. The `systemd` kind's note, shown by
+`openseat-hub check`, warns when
+`/etc/nsswitch.conf` names a `passwd` or `group` source other than
+`files`, `systemd`, `sss`, `compat`, `db`, `altfiles`, `mymachines` and
+`myhostname`. For a new installation the documentation recommends a range
+outside systemd's.
 
 ### Why this does not widen K-2
 
@@ -590,9 +634,19 @@ systemd is asked for:
     freed;
 *   a hand-over or a take that stopped half way not answered "empty", not
     prepared again and starting nothing; a half-taken space handed over;
-*   `busy` for a removal or a preparation during a move (in protocol
-    version 1 too) and for a unit stopped a moment ago, `refused` for a
-    failed unit and a live process.
+*   `busy` for a removal or a preparation during a move in protocol
+    version 4 and `refused` in version 1, `busy` for a unit stopped a
+    moment ago and for a stopping unit with a process left in it,
+    `refused` for a failed unit, for a start queued, and for a process in
+    no unit or in another unit; since when after the policy's time;
+*   `failed`, never `refused`, once a hand-over or a take has renamed the
+    data, also when asked again half way;
+*   a start refused while the space's id is a dynamic user's or a process
+    outside the space's units holds it, and allowed for a process in one
+    of its own; a collision found when the accounts are written again
+    holding the space back until the mark is removed;
+*   an account of the helper's own not holding its id while a foreign one
+    does.
 
 In `crates/openseat-shim/tests/hostile.rs`: a link or a socket with a
 second name inside or outside the tree, or with one made during the
@@ -610,10 +664,20 @@ a real systemd by any test of this piece.
 Only a host with systemd can show: that `Bus::every_unit` lists what the
 fake does, including a stopped unit that is still loaded; that systemd's
 choice of an id for a dynamic user sees the helper's accounts in
-`/run/userdb` through `nss-systemd`; that the second `SystemCallFilter`
+`/run/userdb` through `nss-systemd`
+(`systemd_never_gives_a_dynamic_user_an_id_the_helper_chose` in
+`crates/openseat-helper/tests/host_systemd.rs` asks systemd for dynamic
+users 49 times after the helper chose an id, once with the name whose id
+it was, and `getent passwd` from the test's process answers the helper's
+account); that the packaged early unit loads, is ordered before
+`sysinit.target`, where a service with a dynamic user is ordered after,
+and writes the accounts
+(`the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start`;
+a real boot is not tried); that the second `SystemCallFilter`
 assignment takes the keyring calls out of `@system-service` with
-`EPERM` (the systemd host job's sandbox line tries `keyctl`); and that
-the helper's `/proc` shows pid 1 and its parent under its own unit.
+`EPERM` (`a_run_cannot_reach_the_kernel_keyrings`, and the systemd host
+job's sandbox line); and that the helper's `/proc` shows pid 1 and its
+parent under its own unit.
 
 ## Known gap: the `podman` mount check is lexical (stage 4, piece 4.3-C, 2026-12-05)
 

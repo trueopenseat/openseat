@@ -2,8 +2,9 @@
 //! response.
 
 use super::protocol::{
-    FrameError, HELPER_SOCKET, HelperErrorCode, Operation, Outcome, PROTOCOL_VERSION, ProbeCheck,
-    Reply, Request, Response, UnitInfo, decode_body, decode_len, encode_frame,
+    FrameError, HELPER_SOCKET, HelperErrorCode, MOVE_PROTOCOL_VERSION, Operation, Outcome,
+    PROTOCOL_VERSION, ProbeCheck, Reply, Request, Response, UnitInfo, decode_body, decode_len,
+    encode_frame,
 };
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::id::{InstanceId, RunId, SpaceId};
@@ -169,12 +170,42 @@ impl HelperClient {
         operation: Operation,
         limit: Duration,
     ) -> std::result::Result<Reply, HelperError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let name = operation.name();
         // Each operation is sent in the oldest version that has it, so
         // that a helper of the earlier release still answers all but the
-        // new ones.
+        // new ones. See `call_busy` for the exception.
         let version = operation.version();
+        self.call_in(operation, version, limit).await
+    }
+
+    /// Sends an operation that a space's move can make wait in protocol
+    /// version 4, in which the helper answers "busy" (asked again later,
+    /// it can succeed) rather than a refusal (C121 (5)). A helper of an
+    /// earlier release, which does not speak version 4, is asked again in
+    /// the oldest version that has the operation.
+    async fn call_busy(&self, operation: Operation) -> std::result::Result<Reply, HelperError> {
+        let oldest = operation.version();
+        if oldest >= MOVE_PROTOCOL_VERSION {
+            return self.call_in(operation, oldest, self.timeout).await;
+        }
+        match self
+            .call_in(operation.clone(), MOVE_PROTOCOL_VERSION, self.timeout)
+            .await
+        {
+            Err(e) if e.is_unsupported_version() => {
+                self.call_in(operation, oldest, self.timeout).await
+            }
+            answer => answer,
+        }
+    }
+
+    async fn call_in(
+        &self,
+        operation: Operation,
+        version: u32,
+        limit: Duration,
+    ) -> std::result::Result<Reply, HelperError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let name = operation.name();
         let request = Request {
             version,
             id,
@@ -279,12 +310,25 @@ impl HelperClient {
         }
     }
 
-    /// Runs an operation whose reply is a path: `PrepareSpace`.
+    /// Runs an operation whose reply is a path: `PrepareSpace`, which a
+    /// move of the space makes wait ("busy").
     pub async fn path(&self, operation: Operation) -> std::result::Result<PathBuf, HelperError> {
         let name = operation.name();
-        match self.call(operation).await? {
+        match self.call_busy(operation).await? {
             Reply::Path { path } => Ok(path),
             other => Err(unexpected(name, &other)),
+        }
+    }
+
+    /// `RemoveSpace`, which a move of the space, or a unit of it that is
+    /// stopping, makes wait ("busy").
+    pub async fn remove_space(&self, space: SpaceId) -> std::result::Result<(), HelperError> {
+        match self
+            .call_busy(Operation::RemoveSpace { space_id: space })
+            .await?
+        {
+            Reply::Done => Ok(()),
+            other => Err(unexpected("remove_space", &other)),
         }
     }
 
@@ -708,6 +752,101 @@ mod tests {
                 .await,
             Err(HelperError::Protocol(_))
         ));
+    }
+
+    /// `prepare_space` and `remove_space` go in version 4, where the
+    /// helper can say "busy"; a helper that speaks only an earlier version
+    /// is asked again in the oldest one that has them (C121 (5)).
+    #[tokio::test]
+    async fn the_requests_a_move_makes_wait_are_sent_in_version_four() {
+        let answer: fake_helper::Answer = Arc::new(|request| match &request.operation {
+            Operation::PrepareSpace { space_id } => Outcome::Ok {
+                reply: Reply::Path {
+                    path: format!("/var/lib/openseat/spaces/{space_id}/data").into(),
+                },
+            },
+            _ => Outcome::Ok { reply: Reply::Done },
+        });
+        let space = SpaceId::new();
+        let current = FakeHelper::start(Arc::clone(&answer));
+        let client = HelperClient::new(&current.socket);
+        client
+            .path(Operation::PrepareSpace { space_id: space })
+            .await
+            .unwrap();
+        client.remove_space(space).await.unwrap();
+        let versions: Vec<u32> = current
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.version)
+            .collect();
+        assert_eq!(versions, [MOVE_PROTOCOL_VERSION, MOVE_PROTOCOL_VERSION]);
+        // A helper of an earlier release answers in its own version; one
+        // that says so with its code, too.
+        for older in [
+            FakeHelper::speaking(
+                Arc::new(|_| Outcome::Error {
+                    code: HelperErrorCode::Invalid,
+                    message: "not a valid message".into(),
+                }),
+                2,
+            ),
+            FakeHelper::start(Arc::new(|request: &Request| {
+                if request.version > 2 {
+                    Outcome::Error {
+                        code: HelperErrorCode::UnsupportedVersion,
+                        message: "no".into(),
+                    }
+                } else {
+                    Outcome::Ok { reply: Reply::Done }
+                }
+            })),
+        ] {
+            let client = HelperClient::new(&older.socket);
+            let answer = client.remove_space(space).await;
+            let versions: Vec<u32> = older
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.version)
+                .collect();
+            assert_eq!(
+                versions,
+                [
+                    MOVE_PROTOCOL_VERSION,
+                    Operation::RemoveSpace { space_id: space }.version()
+                ]
+            );
+            // The first answers every request with its refusal; the second
+            // does what an earlier version asks.
+            if versions.len() == 2 && answer.is_ok() {
+                continue;
+            }
+            assert!(
+                matches!(
+                    answer,
+                    Err(HelperError::Refused {
+                        code: HelperErrorCode::Invalid,
+                        ..
+                    })
+                ),
+                "{answer:?}"
+            );
+        }
+        // "Busy" is not asked again: it is the answer.
+        let busy = FakeHelper::start(Arc::new(|_| Outcome::Error {
+            code: HelperErrorCode::Busy,
+            message: "held".into(),
+        }));
+        let err = HelperClient::new(&busy.socket)
+            .remove_space(space)
+            .await
+            .unwrap_err();
+        assert!(err.is_busy(), "{err}");
+        assert_eq!(busy.requests.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
