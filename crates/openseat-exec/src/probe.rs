@@ -4,17 +4,19 @@
 //! answer is read; the body is of no interest and may be endless.
 
 use crate::backend::{Check, ProbeResult};
+use crate::connect::{self, Owner};
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::UnixStream;
 
 /// The longest status line accepted.
 const MAX_STATUS_LINE: usize = 4096;
 
-/// Performs a check against the listener at `socket`.
-pub async fn probe_socket(socket: &Path, check: &Check) -> ProbeResult {
+/// Performs a check against the listener `name` in the directory `dir`,
+/// connected to as `connect::connect` does: never through a link, and only
+/// to a socket of `owner`.
+pub async fn probe_socket(dir: &Path, name: &str, owner: Owner, check: &Check) -> ProbeResult {
     let attempt = async {
-        match UnixStream::connect(socket).await {
+        match connect::connect(dir, name, owner).await {
             Ok(stream) => probe_stream(stream, check).await,
             Err(e) => ProbeResult::Failed(format!("cannot connect to the instance: {e}")),
         }
@@ -141,7 +143,13 @@ mod tests {
             listener,
             b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
         ));
-        let result = probe_socket(&socket, &check("/healthz?x=1", &[200, 204])).await;
+        let result = probe_socket(
+            dir.path(),
+            "s",
+            Owner::Own,
+            &check("/healthz?x=1", &[200, 204]),
+        )
+        .await;
         assert_eq!(result, ProbeResult::Passed);
         let request = server.await.unwrap();
         assert!(request.starts_with("GET /healthz?x=1 HTTP/1.1\r\n"));
@@ -154,7 +162,7 @@ mod tests {
         let socket = dir.path().join("s");
         let listener = UnixListener::bind(&socket).unwrap();
         tokio::spawn(serve_once(listener, b"HTTP/1.1 503 Busy\r\n\r\n"));
-        match probe_socket(&socket, &check("/", &[200])).await {
+        match probe_socket(dir.path(), "s", Owner::Own, &check("/", &[200])).await {
             ProbeResult::Failed(reason) => assert!(reason.contains("503"), "{reason}"),
             ProbeResult::Passed => panic!("503 is not 200"),
         }
@@ -163,8 +171,38 @@ mod tests {
     #[tokio::test]
     async fn no_listener_fails() {
         let dir = tempfile::tempdir().unwrap();
-        let result = probe_socket(&dir.path().join("none"), &check("/", &[200])).await;
+        let result = probe_socket(dir.path(), "none", Owner::Own, &check("/", &[200])).await;
         assert!(matches!(result, ProbeResult::Failed(r) if r.contains("cannot connect")));
+    }
+
+    #[tokio::test]
+    async fn a_link_a_file_or_a_socket_of_another_user_fails_and_nothing_is_connected_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let decoy = dir.path().join("d");
+        let listener = std::os::unix::net::UnixListener::bind(&decoy).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::os::unix::fs::symlink(&decoy, dir.path().join("s")).unwrap();
+        let result = probe_socket(dir.path(), "s", Owner::Own, &check("/", &[200])).await;
+        assert!(
+            matches!(&result, ProbeResult::Failed(r) if r.contains("symbolic link")),
+            "{result:?}"
+        );
+        std::fs::write(dir.path().join("f"), b"").unwrap();
+        let result = probe_socket(dir.path(), "f", Owner::Own, &check("/", &[200])).await;
+        assert!(
+            matches!(&result, ProbeResult::Failed(r) if r.contains("regular file")),
+            "{result:?}"
+        );
+        std::fs::hard_link(&decoy, dir.path().join("h")).unwrap();
+        let other = Owner::Uid(Owner::Own.uid().wrapping_add(1));
+        let result = probe_socket(dir.path(), "h", other, &check("/", &[200])).await;
+        assert!(
+            matches!(&result, ProbeResult::Failed(r) if r.contains("belongs to uid")),
+            "{result:?}"
+        );
+        let result = probe_socket(dir.path(), "d", other, &check("/", &[200])).await;
+        assert!(matches!(&result, ProbeResult::Failed(_)), "{result:?}");
+        assert!(listener.accept().is_err(), "the decoy was connected to");
     }
 
     #[tokio::test]
@@ -178,7 +216,7 @@ mod tests {
             drop(conn);
         });
         let started = std::time::Instant::now();
-        let result = probe_socket(&socket, &check("/", &[200])).await;
+        let result = probe_socket(dir.path(), "s", Owner::Own, &check("/", &[200])).await;
         assert!(matches!(result, ProbeResult::Failed(r) if r.contains("no answer within")));
         assert!(started.elapsed() < Duration::from_secs(2));
         hold.abort();

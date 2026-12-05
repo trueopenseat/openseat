@@ -23,6 +23,7 @@ pub async fn run_all<B: Backend>(backend: &B, harness: &Harness) {
     lists_instances_with_their_metadata(backend, harness).await;
     fails_for_an_instance_it_does_not_hold(backend).await;
     moves_a_space_or_refuses(backend, SpaceId::new()).await;
+    never_connects_through_a_link(backend, harness).await;
 }
 
 async fn wait_status<B: Backend>(
@@ -475,4 +476,48 @@ pub async fn moves_a_space_or_refuses<B: Backend>(backend: &B, space: SpaceId) -
     );
     backend.remove_space(space).await.expect("remove_space");
     true
+}
+
+/// The content replaces its socket with a link to a socket the test
+/// listens on: the Hub's `connect` and `probe` both fail, and the test's
+/// socket sees no connection (C74).
+pub async fn never_connects_through_a_link<B: Backend>(backend: &B, harness: &Harness) {
+    let instance = backend.start(harness.spec(&[])).await.expect("start");
+    wait_ready(backend, &instance, READY).await;
+    // A socket of the Hub's user, which the Hub could reach by following
+    // the link.
+    let dir = harness
+        .layout()
+        .data_dir()
+        .join("c74")
+        .join(instance.instance_id.as_str());
+    std::fs::create_dir_all(&dir).expect("the data directory is writable");
+    let decoy_path = dir.join("d");
+    let decoy = std::os::unix::net::UnixListener::bind(&decoy_path).expect("bind the decoy");
+    decoy.set_nonblocking(true).expect("a non-blocking decoy");
+    let (status, body) = http_get(
+        backend,
+        &instance,
+        &format!("/relink?target={}", super::protections::encode(&decoy_path)),
+    )
+    .await
+    .expect("a response");
+    assert_eq!((status, body.as_str()), (200, "relinked"), "{body}");
+    let refused = backend.connect(&instance).await;
+    let probed = backend.probe(&instance, &ready_check()).await;
+    let accepted = decoy.accept().is_ok();
+    backend
+        .stop(&instance, Duration::from_secs(5))
+        .await
+        .expect("stop");
+    let _ = std::fs::remove_dir_all(harness.layout().data_dir().join("c74"));
+    assert!(
+        refused.is_err(),
+        "the Hub connected to instance {instance} through a link"
+    );
+    assert!(!probed.passed(), "the probe passed through a link");
+    assert!(
+        !accepted,
+        "the decoy socket was connected to through a link"
+    );
 }

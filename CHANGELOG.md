@@ -2630,3 +2630,34 @@ unprivileged user (C64).
   `crates/openseat-store/src/conformance/backends.rs`,
   `crates/openseat-store/tests/sqlite_conformance.rs` (the migration
   undone, and the upgrade of a stage 3d database).
+
+### Stage 4, piece 4.3-A
+
+Connecting to an instance without following links (C74).
+
+- Security: the Hub no longer follows a symbolic link when it connects
+  to an instance's socket, for requests and for readiness checks. On the
+  `systemd` backend an instance can replace its own socket `s` in its
+  runtime directory; before this change it could leave a link there and
+  have the Hub carry users' requests, and the readiness check, to any
+  other socket the Hub's user may reach: another space's instance, the
+  Hub's own sockets, or a socket of the host that trusts the Hub's user.
+  Now the runtime directory and the socket are opened without following
+  a link, the socket must belong to the space's user (on `process`, to
+  the Hub's user), the connection is made through the descriptor that
+  was checked, and the listening process must run as that user. Anything
+  else leaves the instance unreachable or not ready, with the path and
+  what was found in the Hub's log; clients see the usual "could not be
+  reached" answer. No configuration changes.
+- `openseat_exec::connect`: `Owner`, `open_socket` and `connect`, the one
+  way every kind connects; `probe::probe_socket` takes a directory, a
+  name and an owner.
+- Tests: `crates/openseat-exec/src/connect.rs` (a link to a live socket,
+  a linked runtime directory, a regular file, a named pipe, a directory,
+  a dangling link, a socket and a hard link of another user, a listener
+  of another user when run as root, the honest socket, a socket swapped
+  for a link in a loop while connecting, and a guard that no other
+  `UnixStream::connect` remains in the crates that reach instances),
+  `probe.rs`, the `systemd` backend on a fake runtime directory, and the
+  conformance case `never_connects_through_a_link`, which `process` runs
+  here and `systemd` runs on a host.

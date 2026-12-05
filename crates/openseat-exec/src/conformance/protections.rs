@@ -102,7 +102,7 @@ async fn stop<B: Backend>(backend: &B, instance: &InstanceRef) {
         .expect("stop");
 }
 
-fn encode(path: &std::path::Path) -> String {
+pub(crate) fn encode(path: &std::path::Path) -> String {
     path.to_string_lossy()
         .bytes()
         .map(|b| match b {
