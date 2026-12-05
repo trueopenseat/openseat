@@ -408,7 +408,9 @@ impl Backends {
     /// Whether the backend `name` moves spaces: it implements the three
     /// operations of a move (C57). Asked of a space that exists nowhere,
     /// so that nothing is read or changed; a kind that does not move
-    /// answers `Unsupported` without looking. Another error is passed on.
+    /// answers `Unsupported` without looking. Any other answer, an error
+    /// included, comes from a kind that implements the operation: whether
+    /// it works is seen when the move asks it.
     pub async fn moves(&self, name: &str) -> Result<bool> {
         match self
             .named(name)?
@@ -416,9 +418,8 @@ impl Backends {
             .space_data_empty(SpaceId::new())
             .await
         {
-            Ok(_) => Ok(true),
             Err(e) if BackendError::of(&e) == Some(BackendError::Unsupported) => Ok(false),
-            Err(e) => Err(e),
+            Ok(_) | Err(_) => Ok(true),
         }
     }
 

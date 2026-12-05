@@ -261,6 +261,10 @@ struct Inner {
     move_error: Option<Error>,
     /// What one operation of a move fails with, by its name, while set.
     move_errors: BTreeMap<&'static str, Error>,
+    /// The move operations that wait, each for one space, until let go.
+    paused: std::collections::BTreeSet<(&'static str, SpaceId)>,
+    /// The paused operations a call waits in now.
+    waiting_in: std::collections::BTreeSet<(&'static str, SpaceId)>,
     /// The files of each space's data directory that holds any. A space
     /// whose directory exists is in `spaces`.
     space_files: BTreeMap<SpaceId, Files>,
@@ -346,6 +350,8 @@ impl FakeBackend {
                 moves: true,
                 move_error: None,
                 move_errors: BTreeMap::new(),
+                paused: std::collections::BTreeSet::new(),
+                waiting_in: std::collections::BTreeSet::new(),
                 space_files: BTreeMap::new(),
                 moving: Arc::new(Mutex::new(BTreeMap::new())),
                 environments: None,
@@ -490,6 +496,38 @@ impl FakeBackend {
 
     fn environments(&self) -> Option<Arc<dyn Environments>> {
         self.lock().environments.clone()
+    }
+
+    /// Makes one operation of a move (`space_data_empty`,
+    /// `hand_over_space` or `take_space`) of `space` wait before it does
+    /// anything, until let go with `false`: for a test that stops a Hub
+    /// at that moment.
+    pub fn pause_move_operation(&self, operation: &'static str, space: SpaceId, paused: bool) {
+        let mut inner = self.lock();
+        if paused {
+            inner.paused.insert((operation, space));
+        } else {
+            inner.paused.remove(&(operation, space));
+        }
+    }
+
+    /// Whether a call of `operation` for `space` waits now, paused.
+    pub fn waits_in(&self, operation: &'static str, space: SpaceId) -> bool {
+        self.lock().waiting_in.contains(&(operation, space))
+    }
+
+    async fn pause_point(&self, operation: &'static str, space: SpaceId) {
+        loop {
+            {
+                let mut inner = self.lock();
+                if !inner.paused.contains(&(operation, space)) {
+                    inner.waiting_in.remove(&(operation, space));
+                    return;
+                }
+                inner.waiting_in.insert((operation, space));
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
     }
 
     /// The error of a move operation, if it does not go ahead. As the
@@ -1201,6 +1239,7 @@ impl Backend for FakeBackend {
     /// Whether the space's data directory here is absent or holds no
     /// file.
     async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {
+        self.pause_point("space_data_empty", space).await;
         if let Some(error) = self.move_refusal(Call::SpaceDataEmpty { space }, "space_data_empty") {
             return Err(error);
         }
@@ -1216,6 +1255,7 @@ impl Backend for FakeBackend {
     /// confirms. Refused when there is nothing to hand over, and when the
     /// neutral form holds the space already while its directory is here.
     async fn hand_over_space(&self, space: SpaceId) -> Result<()> {
+        self.pause_point("hand_over_space", space).await;
         if let Some(error) = self.move_refusal(Call::HandOverSpace { space }, "hand_over_space") {
             return Err(error);
         }
@@ -1246,6 +1286,7 @@ impl Backend for FakeBackend {
     /// must be absent or empty. Repeatable: once taken, a second call
     /// confirms.
     async fn take_space(&self, space: SpaceId) -> Result<PathBuf> {
+        self.pause_point("take_space", space).await;
         if let Some(error) = self.move_refusal(Call::TakeSpace { space }, "take_space") {
             return Err(error);
         }
