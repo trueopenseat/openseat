@@ -971,6 +971,18 @@ fn sandbox(
                 names: vec!["@system-service".to_owned()],
             },
         ),
+        // Without the kernel's keyrings (`@system-service` has them): the
+        // keyring of a user id is the kernel's, shared by every process of
+        // the id, and outlives a space's units, so content must not reach
+        // it (J3). The second assignment takes these names out of the
+        // first one's list, as `~@keyring` in a unit file does.
+        prop(
+            "SystemCallFilter",
+            Value::Filter {
+                allow: false,
+                names: vec!["@keyring".to_owned()],
+            },
+        ),
         prop(
             "SystemCallArchitectures",
             Value::List(vec!["native".into()]),
@@ -1988,6 +2000,7 @@ mod tests {
                 "LockPersonality",
                 "KeyringMode",
                 "SystemCallFilter",
+                "SystemCallFilter",
                 "SystemCallArchitectures",
                 "SystemCallErrorNumber",
                 "StandardOutputFileDescriptor",
@@ -2048,12 +2061,50 @@ mod tests {
             Some(&Value::Str("/var/lib/openseat/bundles/s/b/app".into()))
         );
         assert_eq!(
-            unit.get("SystemCallFilter"),
-            Some(&Value::Filter {
-                allow: true,
-                names: vec!["@system-service".into()]
-            })
+            filters(&unit),
+            [
+                &Value::Filter {
+                    allow: true,
+                    names: vec!["@system-service".into()]
+                },
+                &Value::Filter {
+                    allow: false,
+                    names: vec!["@keyring".into()]
+                }
+            ]
         );
+    }
+
+    /// The `SystemCallFilter` assignments of a unit, in order.
+    fn filters(unit: &Unit) -> Vec<&Value> {
+        unit.properties
+            .iter()
+            .filter(|p| p.name == "SystemCallFilter")
+            .map(|p| &p.value)
+            .collect()
+    }
+
+    /// Content of every kind (instances, runs, builds and probes) is
+    /// denied the kernel's keyrings, with the errno of the other denials
+    /// (J3).
+    #[test]
+    fn no_content_unit_reaches_the_kernel_keyrings() {
+        let fixture = Fixture::new();
+        let deny = Value::Filter {
+            allow: false,
+            names: vec!["@keyring".into()],
+        };
+        let units = [
+            fixture.unit(Network::Deny, "/opt/python/3.13.1/bin/python3"),
+            run_unit_of(Network::Allow, false),
+            build(&host(), &build_params(Procedure::PythonUvLock, None)).unwrap(),
+            probe_unit(ProbeProfile::Instance(Network::Deny), None),
+            probe_unit(ProbeProfile::Build, None),
+        ];
+        for unit in units {
+            assert!(filters(&unit).contains(&&deny), "{}", unit.name);
+            assert_eq!(unit.get("SystemCallErrorNumber"), Some(&Value::I32(1)));
+        }
     }
 
     #[test]
