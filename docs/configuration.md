@@ -640,9 +640,16 @@ Content on the testing backend can do anything the Hub's user can do.
 The helper and `openseat-pam` trust that user. So a Hub with a backend of
 kind `process` refuses to start, whatever else is set:
 
-*   when it runs as root (user id 0, real or effective): its content would
-    run as root. Run it as an unprivileged user that owns its data
-    directory.
+*   when it runs with user id 0, real, effective, saved or file-system:
+    its content would run as root, or could become root. Run it as an
+    unprivileged user that owns its data directory.
+*   when it holds any capability in its inheritable, permitted, effective
+    or ambient set (the bounding set does not matter): content inherits
+    the ambient ones, and the Hub could use the others for it. Start it
+    with none: no `AmbientCapabilities=` in its unit, `--cap-drop=ALL` for
+    a container. Not even `CAP_NET_BIND_SERVICE` is allowed; listen on a
+    port above 1023. The Hub reads the user ids and the sets from
+    `/proc/self/status`, and refuses when it cannot read them.
 *   when any of these is present: `/run/openseat-helper`, the helper's
     socket `/run/openseat-helper/helper.sock`, `/run/openseat-pam`,
     `openseat-pam`'s socket `/run/openseat-pam/pam.sock`, or the `socket`
@@ -655,12 +662,16 @@ kind `process` refuses to start, whatever else is set:
 "Present" means anything but "not found": a link to nothing counts, and so
 does a path that the Hub's user may not examine. Each refusal names its
 cause and what to change. No key lifts them. `openseat-hub check` reports
-the same refusal as a problem.
+the same refusal as a problem, judged for the user that runs `check`: run
+it as the user the Hub runs as, not with `sudo`.
 
 The checks are made at each start. Installing and enabling the helper or
 `openseat-pam` later needs root; once either is set up, the Hub's next
-start refuses. The helper itself also refuses to serve with a
-configuration that has a `process` backend, whatever socket it is given.
+start refuses. Removing the package removes `/run/openseat-helper` and
+`/run/openseat-pam` again (see
+[install.md](./install.md#removing-the-package)). The helper itself also
+refuses to serve with a configuration that has a `process` backend,
+whatever socket it is given.
 
 ## Environment variables of the Hub process
 

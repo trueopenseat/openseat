@@ -21,6 +21,7 @@ use crate::backend::{
     LogSink, Output, ProbeResult, Protection, ProtectionReport, RunRef, Status, Storage, io_error,
     unknown_instance,
 };
+use crate::connect;
 use crate::env::{BuildJob, BuildOutcome, BuildRunner, BuildSettings, EnvBuilder};
 use crate::logs::{self, LogStream};
 use crate::probe;
@@ -28,7 +29,7 @@ use crate::runs;
 use helper_client::{HelperClient, HelperError};
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{InstanceId, SpaceId};
-use openseat_types::paths::{Layout, build_unit, instance_unit, run_unit};
+use openseat_types::paths::{Layout, SOCKET_NAME, build_unit, instance_unit, run_unit};
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
 use protocol::{
     ENV_FILE_NAME, HelperErrorCode, Operation, ProbeCheck, ProbeOutcome, ProbeScope, Procedure,
@@ -493,14 +494,28 @@ impl Backend for SystemdBackend {
     }
 
     async fn probe(&self, instance: &InstanceRef, check: &Check) -> ProbeResult {
-        probe::probe_socket(&self.layout.instance_socket(&instance.instance_id), check).await
+        let owner = match self.socket_owner(&instance.instance_id) {
+            Ok(owner) => owner,
+            Err(e) => {
+                return ProbeResult::Failed(format!("cannot connect to the instance: {e}"));
+            }
+        };
+        let dir = self.layout.instance_run_dir(&instance.instance_id);
+        probe::probe_socket(&dir, SOCKET_NAME, owner, check).await
     }
 
     async fn connect(&self, instance: &InstanceRef) -> Result<UnixStream> {
-        if !self.layout.instance_run_dir(&instance.instance_id).exists() {
+        let dir = self.layout.instance_run_dir(&instance.instance_id);
+        if !dir.exists() {
             return Err(unknown_instance(instance));
         }
-        UnixStream::connect(self.layout.instance_socket(&instance.instance_id))
+        let owner = self.socket_owner(&instance.instance_id).map_err(|e| {
+            Error::new(
+                ErrorCode::InstanceLost,
+                format!("cannot connect to instance `{instance}`: {e}"),
+            )
+        })?;
+        connect::connect(&dir, SOCKET_NAME, owner)
             .await
             .map_err(|e| {
                 Error::new(
@@ -924,6 +939,37 @@ impl BuildRunner for HelperRunner {
 
 /// Gives the owner write access to one directory. Fails on a link.
 impl SystemdBackend {
+    /// Whom an instance's socket must belong to: the space's user, which
+    /// the unit runs as, the owner of the space's data directory (as
+    /// `hub_socket_dir` reads it). The space is the one the Hub wrote into
+    /// the instance's metadata file, which belongs to the Hub's user in a
+    /// sticky directory: the instance can neither change nor replace it.
+    /// Nothing is read from the socket's own path. See `connect` for what
+    /// the instance can change in its runtime directory (C74).
+    fn socket_owner(&self, instance: &InstanceId) -> std::io::Result<connect::Owner> {
+        let meta_path = self
+            .layout
+            .instance_run_dir(instance)
+            .join(runtime_dir::META_FILE_NAME);
+        let hub = crate::hub_dir::own_uid();
+        if !std::fs::symlink_metadata(&meta_path).is_ok_and(|m| m.is_file() && m.uid() == hub) {
+            return Err(std::io::Error::other(
+                "the instance's metadata file is missing or not the Hub's",
+            ));
+        }
+        let metadata = runtime_dir::read_metadata(&self.layout, instance)
+            .ok_or_else(|| std::io::Error::other("the instance's metadata cannot be read"))?;
+        let data = self.layout.space_data(metadata.space_id);
+        let meta = std::fs::symlink_metadata(&data)?;
+        if !meta.is_dir() {
+            return Err(std::io::Error::other(format!(
+                "the space's data directory `{}` is not a directory",
+                data.display()
+            )));
+        }
+        Ok(connect::Owner::Uid(meta.uid()))
+    }
+
     /// The unit's Hub socket directory, if the Hub made one for it.
     fn existing_hub_socket_dir(&self, instance: &InstanceId) -> Option<PathBuf> {
         let dir = self.layout.hub_socket_dir(instance);
@@ -2151,5 +2197,67 @@ mod tests {
                 code: Some(1)
             }
         );
+    }
+
+    /// C74 on a fake runtime directory: the instance's socket is connected
+    /// to only when it is a socket of the space's user, never through a
+    /// link the content left there.
+    #[tokio::test]
+    async fn a_link_or_anything_but_the_spaces_socket_is_never_connected_to() {
+        use std::os::unix::net::UnixListener;
+        let f = fixture(UnitState::Active);
+        let spec = spec();
+        let id = spec.instance_id.clone();
+        let instance = f.backend.start(spec.clone()).await.unwrap();
+        // The helper makes the space's data directory; here it is the test
+        // user's, so the space's user is this one.
+        std::fs::create_dir_all(f.layout.space_data(spec.space_id)).unwrap();
+        let check = Check {
+            path: "/".to_owned(),
+            expect_status: vec![200],
+            timeout: Duration::from_secs(2),
+        };
+        let socket = f.layout.instance_socket(&id);
+        let decoy_path = f.layout.data_dir().join("d");
+        let decoy = UnixListener::bind(&decoy_path).unwrap();
+        decoy.set_nonblocking(true).unwrap();
+
+        // The honest socket.
+        let honest = UnixListener::bind(&socket).unwrap();
+        honest.set_nonblocking(true).unwrap();
+        let stream = Backend::connect(&f.backend, &instance).await.unwrap();
+        drop(stream);
+        assert!(honest.accept().is_ok());
+        drop(honest);
+
+        // A link to a live socket, a regular file, a hard link to a socket
+        // of another user: each refused by `connect` and `probe`.
+        std::fs::remove_file(&socket).unwrap();
+        std::os::unix::fs::symlink(&decoy_path, &socket).unwrap();
+        let err = Backend::connect(&f.backend, &instance).await.unwrap_err();
+        assert!(err.message.contains("symbolic link"), "{}", err.message);
+        assert!(err.message.contains(id.as_str()), "{}", err.message);
+        let probed = Backend::probe(&f.backend, &instance, &check).await;
+        assert!(
+            matches!(&probed, ProbeResult::Failed(r) if r.contains("symbolic link")),
+            "{probed:?}"
+        );
+        std::fs::remove_file(&socket).unwrap();
+        std::fs::write(&socket, b"").unwrap();
+        let err = Backend::connect(&f.backend, &instance).await.unwrap_err();
+        assert!(err.message.contains("regular file"), "{}", err.message);
+        std::fs::remove_file(&socket).unwrap();
+        if crate::hub_dir::own_uid() == 0 {
+            // The space's user is another one: the Hub's (root's) socket,
+            // hard-linked into the runtime directory, is not the space's.
+            std::fs::hard_link(&decoy_path, &socket).unwrap();
+            let nobody = rustix::fs::Uid::from_raw(65534);
+            rustix::fs::chown(f.layout.space_data(spec.space_id), Some(nobody), None).unwrap();
+            let err = Backend::connect(&f.backend, &instance).await.unwrap_err();
+            assert!(err.message.contains("belongs to uid 0"), "{}", err.message);
+            let probed = Backend::probe(&f.backend, &instance, &check).await;
+            assert!(matches!(probed, ProbeResult::Failed(_)), "{probed:?}");
+        }
+        assert!(decoy.accept().is_err(), "the decoy was connected to");
     }
 }

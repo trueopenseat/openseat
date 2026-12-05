@@ -65,7 +65,8 @@
 #
 # The neutral suite (C46) is the end-to-end tests of the Hub that name no
 # mechanism (e2e_fastapi, e2e_sessions, e2e_per_user, e2e_jobs,
-# e2e_hub_socket, e2e_unstable_parts, e2e_variants, e2e_scheduler). Here
+# e2e_hub_socket, e2e_unstable_parts, e2e_variants, e2e_scheduler,
+# e2e_rebuild). Here
 # they run with OPENSEAT_TEST_BACKEND=systemd, one test at a time, on the
 # helper's data directory: each test empties it first and deletes its
 # spaces at its end. A part of a test that names a mechanism of the
@@ -235,6 +236,11 @@ uid_range = [$4, $5]
 cpu = 4
 memory = "4GiB"
 pids = 512
+# The helper checks every run's output against these, whatever the Hub
+# of a test says. The test of output limits in e2e_jobs reads them and
+# plants an output beyond them; every other output fits well within.
+output_size = "16MiB"
+output_files = 500
 
 # The R fixtures' packages are compiled where the repository has no
 # pre-built ones, which takes minutes.
@@ -454,9 +460,9 @@ programs root host -p openseat-helper --test host_systemd \
   && programs openseat host -p openseat-hub --test e2e_pam \
   && programs openseat neutral -p openseat-hub --test e2e_fastapi --test e2e_sessions \
        --test e2e_per_user --test e2e_jobs --test e2e_hub_socket --test e2e_unstable_parts \
-       --test e2e_variants --test e2e_scheduler \
+       --test e2e_variants --test e2e_scheduler --test e2e_rebuild \
   || { cat "$state/build.err" >&2; die "a test program did not build"; }
-[ "$(wc -l < "$list")" = 14 ] || die "expected fourteen test programs, built: $(cat "$list")"
+[ "$(wc -l < "$list")" = 15 ] || die "expected fifteen test programs, built: $(cat "$list")"
 
 if [ "$mode" = host ]; then
   [ -d /run/systemd/system ] || die "--on-host needs systemd as this machine's service manager"

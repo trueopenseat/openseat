@@ -51,7 +51,9 @@ pub enum Outcome {
 pub struct Expectations {
     /// A text that holds U+0000.
     pub nul_in_text: Outcome,
-    /// A text of several kilobytes in an indexed column.
+    /// A text above C39's cap in an indexed column, that does not
+    /// compress ([`types::ABOVE_THE_CAP`] bytes). A text at the cap is
+    /// kept by every store.
     pub long_indexed_text: Outcome,
 }
 
@@ -144,6 +146,10 @@ where
     Box::pin(backends::assigning_what_has_no_backend(&open().await)).await;
     Box::pin(backends::one_running_rebuild(&open().await)).await;
     Box::pin(backends::deleting_what_a_rebuild_names(&open().await)).await;
+    Box::pin(backends::a_rebuild_locks_a_space_as_a_request_does(
+        &open().await,
+    ))
+    .await;
     Box::pin(crud::user_numbers_token_forms_and_sign_in_times(
         &open().await,
     ))
@@ -275,6 +281,24 @@ where
         &open().await,
     ))
     .await;
+    Box::pin(races::a_delete_and_an_insert_that_refers_to_it(
+        &open().await,
+    ))
+    .await;
+    Box::pin(races::replacements_of_members_at_once(&open().await)).await;
+    Box::pin(races::a_removal_and_a_content_session_at_once(
+        &open().await,
+    ))
+    .await;
+    Box::pin(races::a_pruning_and_a_retry_at_once(&open().await)).await;
+    Box::pin(races::a_delete_and_a_deployment_at_once(&open().await)).await;
+    Box::pin(races::mail_settings_written_at_once(&open().await)).await;
+    Box::pin(races::an_activation_and_a_publication_at_once(
+        &open().await,
+    ))
+    .await;
+    Box::pin(races::one_rebuild_of_many_started_at_once(&open().await)).await;
+    Box::pin(races::backends_recorded_at_once(&open().await)).await;
 }
 
 pub(crate) const T0: i64 = 1_800_000_000_000;

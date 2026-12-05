@@ -2295,6 +2295,18 @@ their harness, scripts and CI only; the Hub is unchanged.
 - The configuration of a Hub on the helper, `host_config` and
   `missing_controllers` moved from `e2e_systemd.rs` to `tests/common`.
 - `docs/platforms.md` says what the neutral suite is and where it runs.
+- Fixed: on the `systemd` backend a Quarto document with Python chunks
+  in a space with `network = "allow"`, the default, failed to render:
+  "Kernel died before replying to kernel_info", after "Address family
+  not supported by protocol". The run's unit allowed no netlink sockets,
+  with which Jupyter and ZeroMQ list the interfaces before they bind to
+  the loopback address; only `network = "deny"` had them. A run that asks
+  for a loopback interface now has netlink with either setting. Found by
+  the neutral suite's first run on a host.
+- The test of output limits in `e2e_jobs` plants an output beyond the
+  limits that check it: on `systemd` the helper's, which
+  `scripts/host-tests.sh` now writes (`output_size = "16MiB"`,
+  `output_files = 500`), and the same numbers on `process`.
 
 ### Stage 4, piece 4.2-B
 
@@ -2342,12 +2354,14 @@ their harness, scripts and CI only; the Hub is unchanged.
   - Names are listed in the order of their bytes (`B Z _x a b é`, with
     `e` and a combining accent before `é`) and are equal only when their
     bytes are.
-  - A text that holds U+0000, and a text of 8 KiB in an indexed column
-    (a user's or a group's name, an identity's subject, an external name,
-    a SAML assertion's id), is either kept or refused with the new
-    `StoreError::Invalid` and nothing written. The implementation says
-    which, in `conformance::Expectations`, and the suite holds it to
-    that. SQLite keeps both, as before.
+  - A text that holds U+0000, and a text above the cap of 1024 bytes in
+    an indexed column that outside input fills, is either kept or refused
+    with the new `StoreError::Invalid` and nothing written. The
+    implementation says which, in `conformance::Expectations`, and the
+    suite holds it to that. SQLite keeps both, as before. The long texts
+    do not compress, so that a database that compresses an index entry
+    before it measures it cannot pass by that; a text at the cap is kept
+    by every store.
   - Races, round after round, up to 200 rounds or 1.5 seconds each: the
     Hub's own hourly mail count and a space's; sign-in attempts counted
     for one name and for the Hub in one step; a space's foreign bundles
@@ -2357,6 +2371,15 @@ their harness, scripts and CI only; the Hub is unchanged.
     change of settings; output published while it is deleted; a variant
     purged while it comes back; following against an `owner`
     attachment; a grant against a detach or a disconnect.
+  - Shorter races, up to 0.5 seconds each and at least 50 rounds: a
+    delete of an account or a group against an insert that refers to it;
+    the members of one group, and the groups of one user from one source,
+    replaced by several writers; an alias removed, and a sign-out, against
+    a content session made there; old runs pruned against a retry of one;
+    a space deleted against a deployment's start; mail settings written
+    from one revision; an activation against a publication; rebuilds
+    started at once; a space's backend, and the configured backends,
+    recorded at once.
   - Two methods that read, decide and write without a guard, kept in the
     SQLite test file, fail the mail count and the foreign bundle races.
 - A race of a version made active while it is deleted, and a case that
@@ -2364,10 +2387,14 @@ their harness, scripts and CI only; the Hub is unchanged.
   for every store.
 - A case that changes a space's settings and then activates a version
   with the space read before: it is refused and writes nothing.
-- A description of a schema (tables, columns, indexes with their
-  conditions, uniqueness rules, references with their actions, CHECK
-  constraints) and a comparison of two, with `SqliteStore::schema`
-  reading SQLite's.
+- A description of a schema (tables, columns with their defaults,
+  indexes with their conditions, uniqueness rules, references with their
+  actions, CHECK constraints) and a comparison of two, with
+  `SqliteStore::schema` reading SQLite's. Conditions and defaults are
+  compared in a normal form, so that two databases' spellings of one rule
+  are equal and two rules are not. A flag is a kind of its own: on SQLite
+  the columns of `model::FLAG_COLUMNS`, whose rule that they hold 0 or 1
+  belongs to that kind.
 - `StoreError::Invalid` answers `400` `request.invalid`. No SQLite method
   returns it.
 - New error codes, given by nothing yet: `storage.database_in_use`,
@@ -2382,8 +2409,26 @@ their harness, scripts and CI only; the Hub is unchanged.
   active version now checks it in the same transaction. A deployment
   then ends with `deploy.interrupted` and asks to deploy again; a
   rollback answers `request.not_found`.
-- An activation with a stale space now checks how many rows it changed
-  and writes nothing when the space has moved on.
+- A space is no longer inserted with an active version: no version of
+  it can exist yet, so the store refuses one with `NotFound`.
+
+#### Changed after the review
+
+- An activation checks how many rows its compare-and-set changed, and
+  when none did it is refused as a conflict and writes nothing. This is a
+  guard for a store with several writers. On SQLite, with one writer, the
+  revision read earlier in the same transaction already refuses a stale
+  space, so no installation met it; a test with a trigger that makes the
+  update change no row shows the guard alone.
+- The CHECK reader of the SQLite schema skips SQL comments: an apostrophe
+  in one no longer opens a quote.
+- Every race gives up after 60 seconds with a failure, so that a store
+  that deadlocks fails instead of waiting for ever. The SAML race holds
+  the total of waiting sign-ins to the cap exactly.
+- The entries of `storage.database_in_use` and
+  `storage.database_unsupported` in `docs/troubleshooting.md` follow the
+  plan: the wait of a starting Hub, the schemas in use, and the `PG*`
+  variables.
 
 ### Stage 4, piece 4.1-A: the interface of several backends
 
@@ -2522,14 +2567,62 @@ unprivileged user (C64).
   says so. One Hub test needed root only by accident and is changed:
   `config::tests::a_client_secret_is_read_only_from_a_file_of_its_owner_alone`
   wrote over a file of mode 0400; it makes the file anew.
-  Playwright's Chromium is installed for the runner's user. The `package`
-  job removes the runtime directories the package left in `/run` before
-  the client of stage 1 starts a Hub on the testing backend.
+  Playwright's Chromium is installed for the runner's user.
 - Documentation: the refusals and "the testing backend" in
   `docs/configuration.md`, `docs/install.md`, `docs/security-review.md`
   and `docs/platforms.md`; no bubblewrap; setting up the helper or
   `openseat-pam` later needs root, and the Hub's next start refuses; the
   Hub's tests run as an unprivileged user.
+
+#### Changed after the review
+
+- Capabilities: a Hub with the testing backend also refuses to start
+  while it holds any capability in its inheritable, permitted, effective
+  or ambient set (ambient ones pass to content), `CAP_NET_BIND_SERVICE`
+  included, and with a saved or file-system user id 0. It reads them from
+  `/proc/self/status` and refuses when it cannot.
+  `refuse_testing_backend(config, privileges, present)` takes
+  `startup::privileges()` (a `Result<Privileges, String>`) in place of
+  the user id; `hub_uid` is gone.
+- `serve` makes the refusal before it sets up telemetry. A test tries
+  each public `startup::build*` and fails when a new one is not tried.
+- `check` says that it judges the user running it, and to run it as the
+  Hub's user.
+- The package's `postrm` removes `/run/openseat-helper` and
+  `/run/openseat-pam` (the lock files of `openseat-pam` and the sockets
+  with them; anything else is left and named), on remove and on purge.
+  The `package` job checks that they are gone after each purge, and no
+  longer removes them itself or hides a failed purge. When the package
+  is replaced by a version without `openseat-pam` (the way back to the
+  package of stage 1), its `postrm upgrade` stops `openseat-pam.socket`
+  and removes `/run/openseat-pam`, which that version would never
+  remove. Stage 1's own postrm leaves `/run/openseat-helper`, which a
+  released package cannot change: after the way back from stage 1 the
+  job removes that one directory by hand, only if empty, and lists both
+  directories before and after each purge.
+- Root-only checks that the unprivileged Hub tests skipped silently:
+  the refusal of a client secret of another user, and of IdP metadata in
+  a directory of another user, are shown unprivileged by giving the
+  readers another Hub user id; a file of metadata of another user needs
+  root and is `config::tests::as_root_idp_metadata_of_another_user_in_the_hubs_directory_is_refused`,
+  which the `check` job runs as root (`OPENSEAT_TEST_AS_ROOT=1`) and
+  which elsewhere says it is skipped. `e2e_jobs`' hostile output also
+  plants a link to a file of the test's own user outside the Hub's data,
+  which an unprivileged Hub could write, beside `/etc/passwd`.
+- `sign_in_pam` skips, and says why, on a machine where the helper's
+  socket is present, so that its `systemd` backend never asks a real
+  helper to probe. Piece 4.2-C moves it to a `test` backend.
+- README: the root tests run through `cargo test --config` with `sudo` as
+  the runner, so that root leaves nothing in `target`.
+
+#### Not in this piece
+
+- `require = ["fs_isolation"]` on a `process` backend starts nothing,
+  with `isolation.protection_missing`: there is no `require` per backend
+  to apply yet. Pieces 4.1-B and 4.1-C, which apply it.
+- A fixture on `process` reads another space's secret file, as a
+  documented limitation: secrets on `process` need `allow_unprotected`
+  after C67. Piece 4.1-D, with `common`'s `allow_unprotected`.
 
 ### Stage 4, piece 4.0-B: the store, the configuration and the shapes of backends
 
@@ -2577,6 +2670,90 @@ unprivileged user (C64).
   `crates/openseat-store/src/conformance/backends.rs`,
   `crates/openseat-store/tests/sqlite_conformance.rs` (the migration
   undone, and the upgrade of a stage 3d database).
+
+### Stage 4, piece 4.3-A
+
+Connecting to an instance without following links (C74).
+
+- Security: the Hub no longer follows a symbolic link when it connects
+  to an instance's socket, for requests and for readiness checks. On the
+  `systemd` backend an instance can replace its own socket `s` in its
+  runtime directory; before this change it could leave a link there and
+  have the Hub carry users' requests, and the readiness check, to any
+  other socket the Hub's user may reach: another space's instance, the
+  Hub's own sockets, or a socket of the host that trusts the Hub's user.
+  Now the runtime directory and the socket are opened without following
+  a link, the socket must belong to the space's user (on `process`, to
+  the Hub's user), the connection is made through the descriptor that
+  was checked, and the listening process must run as that user. Anything
+  else leaves the instance unreachable or not ready, with the path and
+  what was found in the Hub's log; clients see the usual "could not be
+  reached" answer. No configuration changes.
+- `openseat_exec::connect`: `Owner`, `open_socket` and `connect`, the one
+  way every kind connects; `probe::probe_socket` takes a directory, a
+  name and an owner.
+- Tests: `crates/openseat-exec/src/connect.rs` (a link to a live socket,
+  a linked runtime directory, a regular file, a named pipe, a directory,
+  a dangling link, a socket and a hard link of another user, a listener
+  of another user when run as root, the honest socket, a socket swapped
+  for a link in a loop while connecting, and a guard that no other
+  `UnixStream::connect` remains in the crates that reach instances),
+  `probe.rs`, the `systemd` backend on a fake runtime directory, and the
+  conformance case `never_connects_through_a_link`, which `process` runs
+  here and `systemd` runs on a host.
+
+### Stage 4, piece 4.0-C: rebuilding
+
+- `POST /admin/rebuilds`, `GET /admin/rebuilds/{id}` and
+  `POST /admin/rebuilds/{id}/cancel` are built (administrators, with
+  the `admin` scope). A rebuild deploys the active version of each
+  named space, or of every space with one, again: one space after
+  another, with the space's settings kept, by the administrator, with
+  the trigger `rebuild`. A space whose deployment fails keeps what it
+  ran and the rebuild goes on. One runs at a time
+  (`rebuild.in_progress`, whose detail names it). A cancel lets the
+  deployment under way end and starts no other. The rebuild is stored:
+  a Hub that stops during it goes on with the next space at its start,
+  and the space that was cut off is `failed`; no space is deployed
+  twice. A space deleted during it leaves it; one with a deployment in
+  progress is rebuilt after it, from what that deployment made active.
+  `to_backend` and `allow_weaker` are refused with `request.invalid`.
+  Events `rebuild.started`, `rebuild.finished` and `rebuild.cancelled`
+  carry the counts.
+- A space with an integration attached as `owner` is skipped, and listed
+  first with the reason, unless `include_owner_integrations` is given; a
+  rebuild records no approval of the owner, as following does not, so
+  the owner approves the space again. A space with no active version is
+  skipped.
+- A rebuild keeps following (C58): its deployment names the source of
+  the version it rebuilds, does not stop following, and its failure does
+  not count as a failed try of the commit. A push during a rebuild is
+  deployed after it, once.
+- A rebuild of a version from a foreign bundle keeps the version's
+  parameters, which the converted project file does not declare.
+- The store: a deployment with the trigger `rebuild` takes a space's
+  lock as a person's does (the lock took every trigger but `request` for
+  following's). Conformance case
+  `a_rebuild_locks_a_space_as_a_request_does`.
+- The CLI: `openseat admin rebuild <space>... | --all
+  [--include-owner-integrations] [--no-wait]` follows the rebuild,
+  printing each space as it ends, and ends with exit code 1 when a space
+  failed or the rebuild was cancelled; `openseat admin rebuilds <id>
+  [--cancel]`.
+- At start the Hub takes up a rebuild the last Hub left running, after
+  adoption.
+- Documentation: rebuilding in `docs/cli.md`; after an upgrade of the
+  host's system in `docs/upgrade.md`; `rebuild.in_progress` in
+  `docs/troubleshooting.md`.
+- Tests: `crates/openseat-deploy/tests/rebuild.rs` (order, one at a
+  time, a failure, the skip rule, refusals, cancel, a restart, a
+  deployment under way, a deleted space), `follow.rs` (following goes
+  on), `crates/openseat-cli/tests/cli.rs`, the Hub's `in_process.rs`
+  (the routes' refusals and `409`), `e2e_rebuild.rs` (two spaces rebuilt
+  while a client asks each every 100 ms; in the neutral suite, so
+  `scripts/host-tests.sh` builds fifteen programs) and `e2e_systemd.rs`
+  (a space made `platform_changed` serves a new version after a
+  rebuild).
 
 ### Stage 4, piece 4.1-B
 

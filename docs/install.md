@@ -17,9 +17,10 @@ what has not; [platforms.md](./platforms.md) says on which systems.
     own user, with no sandbox (no bubblewrap or other confinement). It gives
     no isolation between applications, and none between an application and
     the Hub. The quick start uses it because it needs no root and no
-    systemd. A Hub with it refuses to start as root, and on a host where
-    the helper or `openseat-pam` is set up (their directories or sockets
-    under `/run` exist), since both trust the Hub's user
+    systemd. A Hub with it refuses to start as root or with any
+    capability, and on a host where the helper or `openseat-pam` is set up
+    (their directories or sockets under `/run` exist), since both trust
+    the Hub's user
     ([configuration.md](./configuration.md#what-a-hub-with-the-testing-backend-refuses)).
     Run it as your own unprivileged user, on a machine without the
     package's services. Setting up the helper or `openseat-pam` later needs
@@ -369,10 +370,17 @@ Without any second name, a development machine can use
 *   The deployment fails in `start` with a message about the socket: the data
     directory path is too long. See step 2.
 *   ``openseat-hub: the backend `testing` is of kind `process`, the testing
-    backend, ...``: the Hub refuses to start as root, or on a machine where
-    the helper or `openseat-pam` is set up. The message names the cause.
-    Start the Hub as your own user, or try it on a machine without those
-    services.
+    backend, ...``: the Hub refuses to start as root, with a capability,
+    or on a machine where the helper or `openseat-pam` is set up. The
+    message names the cause. Start the Hub as your own user, or try it on
+    a machine without those services. On a machine where the package was
+    installed and removed, its removal deleted `/run/openseat-helper` and
+    `/run/openseat-pam`; a removal by a package from before stage 4 (also
+    one installed on the way back from an upgrade) leaves
+    `/run/openseat-helper` until the next reboot (`/run/openseat-pam` goes
+    on the way back to a package without `openseat-pam`). Remove what is
+    left with `sudo rm -r /run/openseat-helper /run/openseat-pam` once no
+    `openseat-helper` or `openseat-pam` runs.
 
 ## Trying the Hub in a container
 
@@ -755,10 +763,19 @@ sudo apt-get remove -y openseat-hub
 
 This stops and disables the Hub and the helper, and stops every instance,
 build and network unit: nothing is left to supervise them. It clears their
-runtime directories in `/run/openseat/i`, `b`, `p`, `r` and `h`. It keeps
-`/var/lib/openseat`, `/etc/openseat` with the keys and the configuration,
-and the user `openseat`, because they cannot be made again. Remove them by
-hand when they are no longer needed. `apt-get purge` keeps them too.
+runtime directories in `/run/openseat/i`, `b`, `p`, `r` and `h`, and
+removes the directories of the two sockets, `/run/openseat-helper` and
+`/run/openseat-pam` (a directory that holds something the package did not
+make is left, and the removal names it). A package from before stage 4
+removes neither, and one from before stage 3c does not know
+`/run/openseat-pam`: going back to such a package removes
+`/run/openseat-pam`, and its own removal leaves `/run/openseat-helper`
+until the next reboot. Until they are gone a Hub on the
+testing backend refuses to start on this machine; they would go at the
+next reboot in any case. It keeps `/var/lib/openseat`, `/etc/openseat`
+with the keys and the configuration, and the user `openseat`, because they
+cannot be made again. Remove them by hand when they are no longer needed.
+`apt-get purge` keeps them too.
 
 ### The tested path
 

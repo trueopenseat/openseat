@@ -1,9 +1,37 @@
 #!/bin/sh
-# After removal: systemd forgets the unit files that are gone. Nothing
-# else is removed, on purge neither: the data in /var/lib/openseat, the
-# keys and the configuration in /etc/openseat, and the user `openseat`
-# stay, because they cannot be made again. Remove them by hand.
+# After removal: systemd forgets the unit files that are gone, and the
+# directories of the sockets of the helper and of openseat-pam in /run
+# go. Replaced by a version without openseat-pam, openseat-pam's goes. The data in /var/lib/openseat, the keys and the configuration in
+# /etc/openseat, and the user `openseat` stay, on purge too, because they
+# cannot be made again. Remove them by hand.
 set -e
+
+# The directories tmpfiles made for the two sockets. prerm stopped both
+# socket units (RemoveOnStop= removes the sockets) and every check of
+# openseat-pam, whose per-account lock files are all that the program
+# leaves in /run/openseat-pam/u. A Hub on the testing backend refuses to
+# start while either directory exists. Only what the package made is
+# removed: a directory that holds anything else is left, and said.
+remove_pam_dir() {
+    if [ -S /run/openseat-pam/pam.sock ]; then rm -f /run/openseat-pam/pam.sock; fi
+    if [ -d /run/openseat-pam/u ] && [ ! -L /run/openseat-pam/u ]; then
+        find /run/openseat-pam/u -xdev -mindepth 1 -maxdepth 1 -type f -delete || true
+    fi
+    remove_empty_dirs /run/openseat-pam/u /run/openseat-pam
+}
+
+remove_helper_dir() {
+    if [ -S /run/openseat-helper/helper.sock ]; then rm -f /run/openseat-helper/helper.sock; fi
+    remove_empty_dirs /run/openseat-helper
+}
+
+remove_empty_dirs() {
+    for dir in "$@"; do
+        if [ -d "$dir" ] && [ ! -L "$dir" ] && ! rmdir "$dir" 2>/dev/null; then
+            echo "openseat-hub: $dir is not empty and is left; a Hub on the testing backend refuses to start while it exists" >&2
+        fi
+    done
+}
 
 case "$1" in
 remove | purge)
@@ -16,8 +44,26 @@ remove | purge)
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload || true
     fi
+    remove_pam_dir
+    remove_helper_dir
     ;;
-upgrade | failed-upgrade | abort-install | abort-upgrade | disappear) ;;
+upgrade)
+    # Replaced by another version: on the way back, by an older one. Its
+    # files are in place now; ours that it lacks go after this script. A
+    # version without openseat-pam (before stage 3c) has no tmpfiles entry
+    # for /run/openseat-pam and would never remove it: it goes now, with
+    # the socket unit, which is still there to be stopped. The helper's
+    # directory stays: every version uses it.
+    tmpfiles=/usr/lib/tmpfiles.d/openseat.conf
+    if [ -f "$tmpfiles" ] && ! grep -Eq '^[^#]*[[:space:]]/run/openseat-pam([[:space:]]|$)' "$tmpfiles"; then
+        if [ -d /run/systemd/system ]; then
+            systemctl disable --now openseat-pam.socket || true
+            systemctl stop 'openseat-pam@*.service' || true
+        fi
+        remove_pam_dir
+    fi
+    ;;
+failed-upgrade | abort-install | abort-upgrade | disappear) ;;
 *)
     echo "postrm called with unknown argument '$1'" >&2
     exit 1

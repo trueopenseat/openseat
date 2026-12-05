@@ -344,8 +344,15 @@ The binaries are `target/debug/openseat-hub` and `target/debug/openseat`.
 
 ```bash
 OPENSEAT_SKIP_HOST_TESTS=1 cargo test --workspace --exclude openseat-helper
-sudo env "PATH=$PATH" OPENSEAT_SKIP_HOST_TESTS=1 cargo test -p openseat-helper
+as_root="target.'cfg(unix)'.runner = 'sudo --preserve-env=OPENSEAT_SKIP_HOST_TESTS,OPENSEAT_TEST_AS_ROOT'"
+export OPENSEAT_SKIP_HOST_TESTS=1 OPENSEAT_TEST_AS_ROOT=1
+cargo test --config "$as_root" -p openseat-helper
+cargo test --config "$as_root" -p openseat-hub --lib as_root_
 ```
+
+The last two commands build as you and run only the test programs as
+root, through `sudo`, so that nothing of root's is left in `target` or in
+your Cargo directory.
 
 The tests need:
 

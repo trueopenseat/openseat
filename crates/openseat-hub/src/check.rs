@@ -6,12 +6,10 @@ use crate::eval_child::Checker;
 use crate::state::{established_text, has_protection, warnings};
 use crate::{config, listener, startup};
 use openseat_exec::Capabilities;
-use openseat_exec::set::KindBackend;
 use openseat_types::config::{BackendConfig, HubConfig, Interpreter, Protection};
 use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome};
 use std::fmt::Write;
 use std::path::Path;
-use std::sync::Arc;
 
 /// What provides a protection, for the operator who must add it.
 fn provided_by(protection: Protection) -> &'static str {
@@ -499,10 +497,7 @@ pub async fn check_content_types(
 }
 
 /// `report` for backends that are already made.
-async fn report_with(
-    config: &HubConfig,
-    made: &[(BackendConfig, Arc<dyn KindBackend>)],
-) -> (String, bool) {
+async fn report_with(config: &HubConfig, made: &[startup::Made]) -> (String, bool) {
     let mut out = String::new();
     let mut problems = 0u32;
     // Each backend establishes its protections as its kind does: on the
@@ -554,12 +549,18 @@ async fn report_with(
         let _ = writeln!(out, "  PROBLEM: {problem}");
     }
     // What `startup::build` refuses, said here, so that `check` and a
-    // start agree.
-    if let Err(problem) =
-        startup::refuse_testing_backend(config, startup::hub_uid(), startup::present)
-    {
+    // start agree. The user ids and capabilities judged are those of the
+    // process that runs `check`, so the line says whose they are.
+    let privileges = startup::privileges();
+    let uid = privileges.as_ref().map(|p| p.uids[1]).ok();
+    if let Err(problem) = startup::refuse_testing_backend(config, privileges, startup::present) {
         problems += 1;
-        let _ = writeln!(out, "  PROBLEM: the Hub refuses to start: {problem}");
+        let _ = writeln!(
+            out,
+            "  PROBLEM: a Hub started by the user running `check` ({}) refuses to start: \
+             {problem} Run `check` as the user the Hub runs as.",
+            uid.map_or_else(|| "user id unknown".to_owned(), |u| format!("user id {u}"))
+        );
     }
 
     let _ = writeln!(out, "listener:");
@@ -830,6 +831,8 @@ pub async fn run(config_path: &Path) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openseat_exec::set::KindBackend;
+    use std::sync::Arc;
 
     fn process_config(dir: &Path, python: &str) -> HubConfig {
         HubConfig::parse(&format!(
@@ -914,7 +917,7 @@ mod tests {
     fn backend_with_probe_answer(
         dir: &Path,
         checks: Vec<ProbeCheck>,
-    ) -> (HubConfig, Vec<(BackendConfig, Arc<dyn KindBackend>)>) {
+    ) -> (HubConfig, Vec<startup::Made>) {
         use openseat_types::helper_protocol::{
             Outcome, Reply, Request, Response, read_frame, write_frame,
         };

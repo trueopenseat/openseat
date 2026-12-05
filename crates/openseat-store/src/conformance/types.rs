@@ -480,36 +480,133 @@ pub async fn a_text_with_nul<S: Store>(store: &S, expect: Outcome) {
     }
 }
 
-/// A text of several kilobytes, in each indexed column that outside input
-/// fills, is stored, found and kept unique, or refused with
-/// [`StoreError::Invalid`] and nothing written, as `expect` says. An index
-/// of a database may hold no entry that long; its refusal must never look
-/// like an outage.
-pub async fn long_texts_in_indexed_columns<S: Store>(store: &S, expect: Outcome) {
-    // 8 KiB of text, with characters of every plane among it.
-    let long = |tag: &str| {
-        let mut text = format!("{tag}-");
-        while text.len() < 8192 {
-            text.push_str(&every_plane());
-        }
-        text
+/// C39's cap, in bytes, on a text from outside in an indexed column. The
+/// request layer refuses a longer one on every database; the store keeps
+/// a text of this length on every database.
+pub const INDEXED_TEXT_CAP: usize = 1024;
+
+/// A length well above the cap, and above what one index entry of
+/// Postgres holds when the text does not compress (2704 bytes; 3200 were
+/// refused in the experiments).
+pub const ABOVE_THE_CAP: usize = 4096;
+
+/// `len` bytes of UTF-8 that do not compress: characters drawn from a
+/// fixed pseudo-random sequence seeded by `seed`, from ASCII to the last
+/// plane, never U+0000 and never a surrogate. The same seed and length
+/// give the same text. A database that compresses an index entry before
+/// it measures it (Postgres does) cannot make it shorter, so the case
+/// below means the same on every database.
+pub fn incompressible(seed: &str, len: usize) -> String {
+    // SplitMix64, seeded from the bytes of `seed`.
+    let mut state = seed.bytes().fold(0x9E37_79B9_7F4A_7C15_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3)
+    });
+    let mut next = move || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
     };
+    let mut text = String::with_capacity(len);
+    while text.len() < len {
+        let room = len - text.len();
+        let r = next();
+        let width = match r % 4 {
+            _ if room < 4 => 1,
+            0 => 1,
+            1 => 2,
+            2 => 3,
+            _ => 4,
+        };
+        let pick = (r >> 8) as u32;
+        let c = match width {
+            // Printable ASCII.
+            1 => char::from_u32(0x21 + pick % 94),
+            2 => char::from_u32(0x80 + pick % (0x800 - 0x80)),
+            // Below the surrogates, then above them.
+            3 => {
+                let n = pick % (0x1_0000 - 0x800 - 0x800);
+                char::from_u32(if n < 0xD800 - 0x800 {
+                    0x800 + n
+                } else {
+                    0xE000 + n - (0xD800 - 0x800)
+                })
+            }
+            _ => char::from_u32(0x1_0000 + pick % (0x11_0000 - 0x1_0000)),
+        };
+        text.push(c.expect("a scalar value"));
+    }
+    text
+}
+
+/// The indexed columns of C39 this case fills, as `table.column`. The
+/// other two of C39's list have shorter limits of their own, kept by
+/// their types: a space's name (63 bytes) and a variant's name (40).
+pub const INDEXED_TEXT_COLUMNS: [&str; 10] = [
+    "users.name",
+    "groups.name",
+    "identities.provider",
+    "identities.subject",
+    "login_attempts.user_name",
+    "spaces.external_name",
+    "secrets.name",
+    "integrations.name",
+    "addresses.value",
+    "saml_assertions.assertion_id",
+];
+
+/// A text in each of [`INDEXED_TEXT_COLUMNS`], at C39's cap and above it,
+/// that does not compress:
+///
+/// | Length | `Kept` | `Refused` |
+/// | --- | --- | --- |
+/// | [`INDEXED_TEXT_CAP`] | stored, found, kept unique | the same |
+/// | [`ABOVE_THE_CAP`] | stored, found, kept unique | [`StoreError::Invalid`], nothing written, nothing found |
+///
+/// `expect` is the outcome above the cap; at the cap every store keeps
+/// the text. An index of a database may hold no entry that long; its
+/// refusal must never look like an outage.
+pub async fn long_texts_in_indexed_columns<S: Store>(store: &S, expect: Outcome) {
     let owner = user("owner");
     store.insert_user(&owner).await.unwrap();
+    let held = space("held", &owner);
+    store.insert_space(&held).await.unwrap();
+    texts_of_one_length(store, &owner, &held, INDEXED_TEXT_CAP, Outcome::Kept).await;
+    texts_of_one_length(store, &owner, &held, ABOVE_THE_CAP, expect).await;
+}
 
-    let name = long("user");
-    let named = user(&name);
-    if kept(expect, "a long user name", &store.insert_user(&named).await) {
-        assert_eq!(store.user_by_name(&name).await.unwrap(), Some(named));
-    } else {
-        nothing_found("a long user name", store.user_by_name(&name).await);
+async fn texts_of_one_length<S: Store>(
+    store: &S,
+    owner: &User,
+    held: &crate::model::Space,
+    len: usize,
+    expect: Outcome,
+) {
+    use crate::model::{AttemptPolicy, LoginReservation};
+    let long = |column: &str| incompressible(&format!("{column}:{len}"), len);
+    let what = |column: &str| format!("{column}, {len} bytes");
+    for column in INDEXED_TEXT_COLUMNS {
+        assert_eq!(long(column).len(), len);
     }
 
-    let name = long("group");
+    let name = long("users.name");
+    let named = user(&name);
+    if kept(
+        expect,
+        &what("users.name"),
+        &store.insert_user(&named).await,
+    ) {
+        assert_eq!(store.user_by_name(&name).await.unwrap(), Some(named));
+    } else {
+        nothing_found("users.name", store.user_by_name(&name).await);
+    }
+
+    let name = long("groups.name");
     let from_provider = group(&name);
     if kept(
         expect,
-        "a long group name",
+        &what("groups.name"),
         &store.insert_group(&from_provider).await,
     ) {
         assert_eq!(
@@ -517,65 +614,144 @@ pub async fn long_texts_in_indexed_columns<S: Store>(store: &S, expect: Outcome)
             Some(from_provider.clone())
         );
         // A second group of the same name is refused as taken.
-        let mut again = group(&name);
-        again.id = openseat_types::id::GroupId::new();
+        let again = group(&name);
         assert_eq!(store.insert_group(&again).await, Err(StoreError::NameTaken));
     } else {
-        nothing_found("a long group name", store.group_by_name(&name).await);
+        nothing_found("groups.name", store.group_by_name(&name).await);
     }
 
-    let subject = long("subject");
-    let identity = Identity {
-        id: IdentityId::new(),
-        created_at: T0,
-        user_id: owner.id,
-        provider: "corp".to_owned(),
-        subject: subject.clone(),
+    for (column, provider, subject) in [
+        (
+            "identities.provider",
+            long("identities.provider"),
+            "s".to_owned(),
+        ),
+        (
+            "identities.subject",
+            "corp".to_owned(),
+            long("identities.subject"),
+        ),
+    ] {
+        let identity = Identity {
+            id: IdentityId::new(),
+            created_at: T0,
+            user_id: owner.id,
+            provider: provider.clone(),
+            subject: subject.clone(),
+        };
+        if kept(
+            expect,
+            &what(column),
+            &store.insert_identity(&identity).await,
+        ) {
+            assert_eq!(
+                store
+                    .identity_by_subject(&provider, &subject)
+                    .await
+                    .unwrap(),
+                Some(identity)
+            );
+        } else {
+            nothing_found(column, store.identity_by_subject(&provider, &subject).await);
+        }
+    }
+
+    let name = long("login_attempts.user_name");
+    let from: std::net::IpAddr = "192.0.2.9".parse().unwrap();
+    let policy = AttemptPolicy {
+        free_failures: 3,
+        first_delay: 1000,
+        max_delay: 3000,
     };
-    if kept(
-        expect,
-        "a long subject",
-        &store.insert_identity(&identity).await,
-    ) {
-        assert_eq!(
-            store.identity_by_subject("corp", &subject).await.unwrap(),
-            Some(identity)
-        );
+    let reserved = store.reserve_login_attempt(&name, from, T0, policy).await;
+    if kept(expect, &what("login_attempts.user_name"), &reserved) {
+        assert!(matches!(reserved, Ok(LoginReservation::Allowed(_))));
+        let row = store.login_attempt(&name, from).await.unwrap().unwrap();
+        assert_eq!(row.user_name, name);
     } else {
         nothing_found(
-            "a long subject",
-            store.identity_by_subject("corp", &subject).await,
+            "login_attempts.user_name",
+            store.login_attempt(&name, from).await,
         );
     }
 
-    let external = long("external");
+    let external = long("spaces.external_name");
     let with_external = |name: &str| {
-        let mut s = space(name, &owner);
+        let mut s = space(name, owner);
         s.external = Some(crate::model::External {
             name: external.clone(),
             id: 0,
         });
         s
     };
-    let first = with_external("first");
+    let first = with_external(&format!("first-{len}"));
     if kept(
         expect,
-        "a long external name",
+        &what("spaces.external_name"),
         &store.insert_space(&first).await,
     ) {
         assert_eq!(
-            store.insert_space(&with_external("second")).await,
+            store
+                .insert_space(&with_external(&format!("second-{len}")))
+                .await,
             Err(StoreError::ExternalNameTaken)
         );
     } else {
         assert_eq!(store.space(first.id).await.unwrap(), None);
     }
 
-    let assertion = long("assertion");
+    let name = long("secrets.name");
+    let set = SecretChange::Set {
+        name: name.clone(),
+        key_id: "key-1".to_owned(),
+        ciphertext: b"x".to_vec(),
+    };
+    let before = store.space(held.id).await.unwrap();
+    if kept(
+        expect,
+        &what("secrets.name"),
+        &store.change_secret(held.id, &set, T0 + 1).await,
+    ) {
+        let stored = store.secret(held.id, &name).await.unwrap().unwrap();
+        assert_eq!(stored.name, name);
+    } else {
+        nothing_found("secrets.name", store.secret(held.id, &name).await);
+        assert_eq!(store.space(held.id).await.unwrap(), before);
+    }
+
+    let name = long("integrations.name");
+    let named = super::integrations::integration(&name);
+    if kept(
+        expect,
+        &what("integrations.name"),
+        &store.insert_integration(&named).await,
+    ) {
+        assert_eq!(store.integration_by_name(&name).await.unwrap(), Some(named));
+    } else {
+        nothing_found("integrations.name", store.integration_by_name(&name).await);
+    }
+
+    let value = long("addresses.value");
+    let added = store.insert_address(&alias(held, &value), 100).await;
+    if kept(expect, &what("addresses.value"), &added) {
+        let found = store.address_by_value(&value).await.unwrap().unwrap();
+        assert_eq!(found.value, value);
+        assert_eq!(
+            store
+                .insert_address(&alias(held, &value), 100)
+                .await
+                .map(|_| ()),
+            Err(StoreError::NameTaken)
+        );
+    } else {
+        nothing_found("addresses.value", store.address_by_value(&value).await);
+    }
+
+    let assertion = long("saml_assertions.assertion_id");
     let finished = store
         .finish_saml_sign_in("corp", &assertion, T0 + 60_000, None, T0)
         .await;
-    if kept(expect, "a long assertion id", &finished) {
+    if kept(expect, &what("saml_assertions.assertion_id"), &finished) {
         assert_eq!(finished, Ok(SamlFinish::Done));
         assert_eq!(
             store
@@ -584,5 +760,32 @@ pub async fn long_texts_in_indexed_columns<S: Store>(store: &S, expect: Outcome)
             Ok(SamlFinish::Replayed),
             "a long assertion id is found again"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_incompressible_text_is_valid_varied_and_the_same_each_time() {
+        for len in [1, 2, 3, 4, 5, INDEXED_TEXT_CAP, ABOVE_THE_CAP] {
+            let text = incompressible("seed", len);
+            assert_eq!(text.len(), len);
+            assert!(!text.contains('\u{0}'));
+            assert_eq!(text, incompressible("seed", len));
+        }
+        assert_ne!(incompressible("a", 64), incompressible("b", 64));
+        let text = incompressible("seed", ABOVE_THE_CAP);
+        // Characters of every width, and of the last planes.
+        for width in 1..=4 {
+            assert!(text.chars().any(|c| c.len_utf8() == width), "{width}");
+        }
+        assert!(text.chars().any(|c| u32::from(c) >= 0x10_0000));
+        // A compressor that looks for repeats finds almost none: nearly
+        // every run of four bytes is there once.
+        let bytes = text.as_bytes();
+        let runs: std::collections::HashSet<&[u8]> = bytes.windows(4).collect();
+        assert!(runs.len() * 100 >= (bytes.len() - 3) * 99, "{}", runs.len());
     }
 }

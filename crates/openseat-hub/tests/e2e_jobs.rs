@@ -33,7 +33,7 @@ mod common;
 
 use common::{ADMIN_PASSWORD, Hub, Ran, cli_command, hub_binary};
 use serde_json::Value;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -1474,6 +1474,17 @@ fn hostile_output_is_refused_and_nothing_outside_the_tree_changes() {
     let outside_before = std::fs::metadata(&outside).unwrap();
     let passwd_before = std::fs::read("/etc/passwd").unwrap();
     let passwd_meta = std::fs::metadata("/etc/passwd").unwrap();
+    // A file the test's own user, and so a Hub of that user, may write,
+    // outside the Hub's data: /etc/passwd shows nothing when the Hub runs
+    // unprivileged, since it could not write there anyway.
+    let writable_dir = tempfile::Builder::new()
+        .prefix("osw")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let writable = writable_dir.path().join("writable.txt");
+    std::fs::write(&writable, "the test's own file\n").unwrap();
+    std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let writable_before = std::fs::metadata(&writable).unwrap();
 
     let space = "hostile";
     let dir = hostile_space(&hub, space);
@@ -1483,8 +1494,10 @@ fn hostile_output_is_refused_and_nothing_outside_the_tree_changes() {
         .to_owned();
     let victim_path = victim_file.display().to_string();
     let outside_path = outside.display().to_string();
+    let writable_path = writable.display().to_string();
     for (what, more) in [
         ("link", vec![]),
+        ("link", vec![("HOSTILE_TARGET", writable_path.as_str())]),
         (
             "link-to-space",
             vec![("HOSTILE_TARGET", victim_path.as_str())],
@@ -1526,6 +1539,14 @@ fn hostile_output_is_refused_and_nothing_outside_the_tree_changes() {
     let passwd_after = std::fs::metadata("/etc/passwd").unwrap();
     assert_eq!(passwd_after.mode(), passwd_meta.mode());
     assert_eq!(passwd_after.uid(), passwd_meta.uid());
+    assert_eq!(std::fs::read(&writable).unwrap(), b"the test's own file\n");
+    let writable_after = std::fs::metadata(&writable).unwrap();
+    assert_eq!(writable_after.mode(), writable_before.mode());
+    assert_eq!(writable_after.nlink(), 1);
+    assert_eq!(
+        writable_after.modified().unwrap(),
+        writable_before.modified().unwrap()
+    );
     assert_eq!(std::fs::read(&victim_file).unwrap(), victim_before);
     assert!(page(&hub, victim).contains("OPENSEAT_FIXTURE quarto-markdown"));
     assert_eq!(std::fs::read(&outside).unwrap(), b"outside the tree\n");
@@ -1545,25 +1566,61 @@ fn hostile_output_is_refused_and_nothing_outside_the_tree_changes() {
     }
 }
 
+/// `limits.output_size` and `limits.output_files` of the test of output
+/// limits on `process`. `scripts/host-tests.sh` writes the same into the
+/// helper's configuration, which is what checks an output on `systemd`.
+const OUTPUT_SIZE: u64 = 16 << 20;
+const OUTPUT_FILES: u32 = 500;
+/// The largest limits that test plants an output beyond.
+const PLANTABLE_SIZE: u64 = 256 << 20;
+const PLANTABLE_FILES: u32 = 5000;
+
+/// The output limits a run of the test's Hub is checked against: on
+/// `systemd` the helper checks an output against its own configuration,
+/// which a test cannot change, so these are the helper's.
+fn output_limits() -> (u64, u32) {
+    if common::test_backend() != common::TestBackend::Systemd {
+        return (OUTPUT_SIZE, OUTPUT_FILES);
+    }
+    let limits = common::host_config().limits;
+    let (size, files) = (limits.output_size.as_bytes(), limits.output_files);
+    assert!(
+        size <= PLANTABLE_SIZE && files <= PLANTABLE_FILES,
+        "the helper's configuration has `limits.output_size` = {} and `limits.output_files` = \
+         {files}, too large to plant an output beyond them; `scripts/host-tests.sh` writes \
+         {} and {OUTPUT_FILES}",
+        limits.output_size,
+        openseat_types::units::ByteSize::from_bytes(OUTPUT_SIZE),
+    );
+    (size, files)
+}
+
 #[test]
 fn output_beyond_the_size_or_the_file_limit_is_refused() {
     let Some(quarto) = quarto_or_skip("the test of output limits") else {
         return;
     };
+    // The Hub's configuration says the limits the helper has, as on an
+    // installation, where the two read one file.
+    let (size, files) = output_limits();
     let hub = hub_with_quarto(
         &quarto,
-        "\n[limits]\noutput_size = \"8MiB\"\noutput_files = 150\n",
+        &format!("\n[limits]\noutput_size = \"{size}B\"\noutput_files = {files}\n"),
     );
     let space = "too-much-output";
     let dir = hostile_space(&hub, space);
 
-    let large = plant(&hub, &dir, space, "large", &[("HOSTILE_BYTES", "12000000")]);
+    let bytes = (size + (4 << 20)).to_string();
+    let large = plant(&hub, &dir, space, "large", &[("HOSTILE_BYTES", &bytes)]);
     assert_eq!(large["reason"], "run.output_too_large", "{large}");
     assert!(
-        large["message"].as_str().is_some_and(|m| m.contains("8")),
+        large["message"]
+            .as_str()
+            .is_some_and(|m| m.contains(&size.to_string())),
         "the message names the limit: {large}"
     );
-    let many = plant(&hub, &dir, space, "many", &[]);
+    let count = (files + 50).to_string();
+    let many = plant(&hub, &dir, space, "many", &[("HOSTILE_FILES", &count)]);
     assert_eq!(many["reason"], "run.output_too_large", "{many}");
 
     assert_eq!(outputs(&hub, space).len(), 1);

@@ -1,16 +1,19 @@
 //! What a Hub with the testing backend (`process`) refuses at start (C49),
-//! whatever else is set: running as user id 0, and running where the
-//! helper or `openseat-pam` is set up. Most tests give the user id and the
-//! presence of each path themselves, through `refuse_testing_backend`'s
-//! arguments; `present` itself, `startup::build` and `openseat-hub check`
-//! are tried on real files.
+//! whatever else is set: running with user id 0 or any capability, and
+//! running where the helper or `openseat-pam` is set up. Most tests give
+//! the user ids, the capabilities and the presence of each path
+//! themselves, through `refuse_testing_backend`'s arguments; `present`,
+//! the reading of `/proc/self/status`, every public `startup::build*` and
+//! `openseat-hub check` are tried for real.
 //!
 //! The test of `present` below a directory that cannot be searched, and
 //! those that build a Hub, need a test process that is not root: as root
 //! they say that they are skipped. The Hub's tests run as an unprivileged
 //! user (docs/install.md); in the hosted CI job a test checks that.
 
-use openseat_hub::startup::{self, HELPER_DIR, PAM_DIR, present, refuse_testing_backend};
+use openseat_hub::startup::{
+    self, HELPER_DIR, PAM_DIR, Privileges, parse_privileges, present, refuse_testing_backend,
+};
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::HELPER_SOCKET;
 use openseat_types::pam_protocol::PAM_SOCKET;
@@ -22,8 +25,24 @@ use std::sync::Arc;
 /// the runner's own user.
 const UNPRIVILEGED_VARIABLE: &str = "OPENSEAT_TEST_UNPRIVILEGED";
 
-/// An unprivileged user id.
-const USER: u32 = 1000;
+/// An unprivileged process: user id 1000 everywhere, no capability.
+fn user() -> Result<Privileges, String> {
+    Ok(Privileges {
+        uids: [1000; 4],
+        ..Privileges::default()
+    })
+}
+
+/// Root, with every capability, as a container's root is.
+fn root() -> Result<Privileges, String> {
+    Ok(Privileges {
+        uids: [0; 4],
+        inheritable: 0,
+        permitted: 0x1ff_ffff_ffff,
+        effective: 0x1ff_ffff_ffff,
+        ambient: 0,
+    })
+}
 
 fn is_root() -> bool {
     rustix::process::geteuid().is_root() || rustix::process::getuid().is_root()
@@ -83,7 +102,7 @@ fn a_hub_without_the_testing_backend_is_never_refused_here() {
         "systemd",
         &pam_provider(Path::new("/run/elsewhere/pam.sock")),
     );
-    assert_eq!(refuse_testing_backend(&systemd, 0, |_| true), Ok(()));
+    assert_eq!(refuse_testing_backend(&systemd, root(), |_| true), Ok(()));
 }
 
 #[test]
@@ -92,13 +111,13 @@ fn the_testing_backend_starts_unprivileged_where_nothing_is_present() {
         "process",
         &pam_provider(Path::new("/run/elsewhere/pam.sock")),
     );
-    assert_eq!(refuse_testing_backend(&process, USER, |_| false), Ok(()));
+    assert_eq!(refuse_testing_backend(&process, user(), |_| false), Ok(()));
 }
 
 #[test]
 fn user_id_0_is_refused_and_the_message_says_what_to_change() {
     let process = config("process", "");
-    let refused = refuse_testing_backend(&process, 0, |_| false).unwrap_err();
+    let refused = refuse_testing_backend(&process, root(), |_| false).unwrap_err();
     assert!(refused.contains("backend `testing`"), "{refused}");
     assert!(refused.contains("the testing backend"), "{refused}");
     assert!(refused.contains("user id 0"), "{refused}");
@@ -107,10 +126,114 @@ fn user_id_0_is_refused_and_the_message_says_what_to_change() {
 }
 
 #[test]
+fn any_user_id_0_is_refused_saved_and_file_system_ones_too() {
+    let process = config("process", "");
+    for at in 0..4 {
+        let mut uids = [1000; 4];
+        uids[at] = 0;
+        let refused = refuse_testing_backend(
+            &process,
+            Ok(Privileges {
+                uids,
+                ..Privileges::default()
+            }),
+            |_| false,
+        )
+        .unwrap_err();
+        assert!(refused.contains("user id 0"), "{at}: {refused}");
+    }
+}
+
+#[test]
+fn a_capability_in_any_set_but_the_bounding_one_is_refused() {
+    let process = config("process", "");
+    let bind = 1u64 << 10;
+    type Set = fn(&mut Privileges) -> &mut u64;
+    let sets: [(&str, Set); 4] = [
+        ("inheritable", |p| &mut p.inheritable),
+        ("permitted", |p| &mut p.permitted),
+        ("effective", |p| &mut p.effective),
+        ("ambient", |p| &mut p.ambient),
+    ];
+    for (name, set) in sets {
+        // Not even the capability to bind a low port.
+        let mut privileges = Privileges {
+            uids: [1000; 4],
+            ..Privileges::default()
+        };
+        *set(&mut privileges) = bind;
+        let refused = refuse_testing_backend(&process, Ok(privileges), |_| false).unwrap_err();
+        assert!(
+            refused.contains(&format!("{name}: CAP_NET_BIND_SERVICE")),
+            "{refused}"
+        );
+        assert!(refused.contains("above 1023"), "{refused}");
+        assert!(refused.contains("no capability"), "{refused}");
+    }
+    let mut privileges = Privileges {
+        uids: [1000; 4],
+        ..Privileges::default()
+    };
+    privileges.ambient = (1 << 21) | (1 << 63);
+    let refused = refuse_testing_backend(&process, Ok(privileges), |_| false).unwrap_err();
+    assert!(
+        refused.contains("ambient: CAP_SYS_ADMIN, capability 63"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn privileges_that_cannot_be_read_are_refused() {
+    let process = config("process", "");
+    let refused = refuse_testing_backend(
+        &process,
+        Err("/proc/self/status cannot be read (gone)".to_owned()),
+        |_| false,
+    )
+    .unwrap_err();
+    assert!(refused.contains("cannot be told"), "{refused}");
+    assert!(refused.contains("(gone)"), "{refused}");
+}
+
+#[test]
+fn the_status_file_is_read_whole_or_not_at_all() {
+    let status = "Name:\thub\nUid:\t1000\t1001\t1002\t1003\nGid:\t1000\t1000\t1000\t1000\n\
+                  CapInh:\t0000000000000001\nCapPrm:\t0000000000000002\n\
+                  CapEff:\t0000000000000004\nCapBnd:\t000001ffffffffff\n\
+                  CapAmb:\t0000000000000400\n";
+    assert_eq!(
+        parse_privileges(status),
+        Ok(Privileges {
+            uids: [1000, 1001, 1002, 1003],
+            inheritable: 1,
+            permitted: 2,
+            effective: 4,
+            ambient: 0x400,
+        })
+    );
+    for (key, broken) in [
+        ("CapAmb", status.replace("CapAmb:\t0000000000000400\n", "")),
+        (
+            "CapEff",
+            status.replace("CapEff:\t0000000000000004", "CapEff:\tzz"),
+        ),
+        ("Uid", status.replace("\t1003\n", "\n")),
+        ("Uid", status.replace("Uid:", "Uids:")),
+    ] {
+        let why = parse_privileges(&broken).unwrap_err();
+        assert!(why.contains(key), "{key}: {why}");
+    }
+    // This process's own file can be read.
+    let own = startup::privileges().unwrap();
+    assert_eq!(own.uids[1], rustix::process::geteuid().as_raw());
+}
+
+#[test]
 fn each_path_of_the_helper_and_of_openseat_pam_is_refused_by_itself() {
     let process = config("process", "");
     for path in fixed_paths() {
-        let refused = refuse_testing_backend(&process, USER, |p| p == Path::new(path)).unwrap_err();
+        let refused =
+            refuse_testing_backend(&process, user(), |p| p == Path::new(path)).unwrap_err();
         assert!(refused.contains(&format!("{path} is present")), "{refused}");
         assert!(refused.contains("backend `testing`"), "{refused}");
         assert!(refused.contains("`systemd`"), "{refused}");
@@ -127,7 +250,7 @@ fn each_path_of_the_helper_and_of_openseat_pam_is_refused_by_itself() {
 fn the_socket_of_a_configured_pam_provider_is_refused() {
     let socket = Path::new("/srv/elsewhere/pam.sock");
     let process = config("process", &pam_provider(socket));
-    let refused = refuse_testing_backend(&process, USER, |p| p == socket).unwrap_err();
+    let refused = refuse_testing_backend(&process, user(), |p| p == socket).unwrap_err();
     assert!(
         refused.contains("/srv/elsewhere/pam.sock is present"),
         "{refused}"
@@ -139,14 +262,14 @@ fn the_socket_of_a_configured_pam_provider_is_refused() {
         "[[auth.providers]]\nid = \"host\"\nname = \"This server\"\ntype = \"pam\"\n",
     );
     let refused =
-        refuse_testing_backend(&default, USER, |p| p == Path::new(PAM_SOCKET)).unwrap_err();
+        refuse_testing_backend(&default, user(), |p| p == Path::new(PAM_SOCKET)).unwrap_err();
     assert!(refused.contains(PAM_SOCKET), "{refused}");
 }
 
 #[test]
 fn root_is_refused_before_any_path_is_asked_for() {
     let process = config("process", "");
-    let refused = refuse_testing_backend(&process, 0, |_| true).unwrap_err();
+    let refused = refuse_testing_backend(&process, root(), |_| true).unwrap_err();
     assert!(refused.contains("user id 0"), "{refused}");
 }
 
@@ -207,47 +330,111 @@ fn present_counts_a_path_that_cannot_be_examined_as_present() {
 /// Why this machine itself would refuse a Hub on the testing backend, if
 /// it would: then the tests that build one cannot show their own cause.
 fn refused_here() -> Option<String> {
-    if is_root() {
-        return Some("this test runs as root".to_owned());
-    }
-    fixed_paths()
-        .into_iter()
-        .find(|path| present(Path::new(path)))
-        .map(|path| format!("{path} is present on this machine"))
+    refuse_testing_backend(&config("process", ""), startup::privileges(), present).err()
+}
+
+/// A configuration on the testing backend in `dir`, with a file at the
+/// socket of its `pam` provider, and that socket.
+fn refused_config(dir: &Path) -> (HubConfig, PathBuf) {
+    let socket: PathBuf = dir.join("pam.sock");
+    std::fs::write(&socket, b"").unwrap();
+    let text = config_text(dir, "process", &pam_provider(&socket));
+    let config = HubConfig::parse(&text).unwrap_or_else(|e| panic!("{}\n{text}", e.message));
+    (config, socket)
+}
+
+/// The public `build*` functions of `startup`, each of which this file
+/// tries below. A new one must be added here and tried too.
+const BUILD_FUNCTIONS: [&str; 5] = [
+    "build",
+    "build_with_clock",
+    "build_with",
+    "build_with_clocks",
+    "build_with_backends",
+];
+
+#[test]
+fn every_public_build_function_is_tried_here() {
+    let source = include_str!("../src/startup.rs");
+    let mut found: Vec<&str> = source
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim_start().strip_prefix("pub ")?;
+            let rest = rest.strip_prefix("async ").unwrap_or(rest);
+            let name = rest.strip_prefix("fn ")?;
+            let name = &name[..name.find(['(', '<'])?];
+            name.starts_with("build").then_some(name)
+        })
+        .filter(|name| *name != "build_settings")
+        .collect();
+    found.sort_unstable();
+    let mut known = BUILD_FUNCTIONS.to_vec();
+    known.sort_unstable();
+    assert_eq!(
+        found, known,
+        "a public `build*` of startup.rs is not tried by \
+         every_build_function_refuses_a_file_at_the_socket_of_a_configured_pam_provider"
+    );
 }
 
 #[test]
-fn build_refuses_a_file_at_the_socket_of_a_configured_pam_provider() {
-    let dir = tempfile::Builder::new()
-        .prefix("ost")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let socket: PathBuf = dir.path().join("pam.sock");
-    std::fs::write(&socket, b"").unwrap();
-    let text = config_text(dir.path(), "process", &pam_provider(&socket));
-    let config = HubConfig::parse(&text).unwrap_or_else(|e| panic!("{}\n{text}", e.message));
+fn every_build_function_refuses_a_file_at_the_socket_of_a_configured_pam_provider() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let refused = runtime
-        .block_on(startup::build_with(
-            config,
-            None,
-            Arc::new(openseat_auth::SystemClock),
-            openseat_hub::eval_child::Checker::new(env!("CARGO_BIN_EXE_openseat-hub")),
-        ))
-        .err()
-        .expect("the Hub is refused");
-    assert!(refused.contains("the testing backend"), "{refused}");
-    // Refused before anything was made.
-    assert!(!dir.path().join("data").exists());
-    match refused_here() {
-        None => assert!(
-            refused.contains(&format!("{} is present", socket.display())),
-            "{refused}"
-        ),
-        Some(why) => eprintln!("NOT SHOWN HERE: the provider's socket as the cause: {why}"),
+    for name in BUILD_FUNCTIONS {
+        let dir = tempfile::Builder::new()
+            .prefix("ost")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let (config, socket) = refused_config(dir.path());
+        let checker = || openseat_hub::eval_child::Checker::new(env!("CARGO_BIN_EXE_openseat-hub"));
+        let clock = || Arc::new(openseat_auth::SystemClock);
+        let built = runtime.block_on(async {
+            match name {
+                "build" => startup::build(config, None).await,
+                "build_with_clock" => startup::build_with_clock(config, None, clock()).await,
+                "build_with" => startup::build_with(config, None, clock(), checker()).await,
+                "build_with_clocks" => {
+                    startup::build_with_clocks(
+                        config,
+                        None,
+                        clock(),
+                        checker(),
+                        Arc::new(openseat_dispatch::SystemClock::new()),
+                    )
+                    .await
+                }
+                "build_with_backends" => {
+                    startup::build_with_backends(
+                        config,
+                        None,
+                        clock(),
+                        checker(),
+                        Arc::new(openseat_dispatch::SystemClock::new()),
+                        Vec::new(),
+                    )
+                    .await
+                }
+                other => panic!("`{other}` is not tried"),
+            }
+        });
+        let refused = built
+            .err()
+            .unwrap_or_else(|| panic!("{name}: the Hub is built"));
+        assert!(refused.contains("the testing backend"), "{name}: {refused}");
+        // Refused before anything was made.
+        assert!(!dir.path().join("data").exists(), "{name}");
+        match refused_here() {
+            None => assert!(
+                refused.contains(&format!("{} is present", socket.display())),
+                "{name}: {refused}"
+            ),
+            Some(why) => {
+                eprintln!("NOT SHOWN HERE: {name}: the provider's socket as the cause: {why}")
+            }
+        }
     }
 }
 
@@ -257,8 +444,7 @@ fn check_reports_the_same_refusal() {
         .prefix("ost")
         .tempdir_in("/tmp")
         .unwrap();
-    let socket = dir.path().join("pam.sock");
-    std::fs::write(&socket, b"").unwrap();
+    let (_, socket) = refused_config(dir.path());
     let path = dir.path().join("hub.toml");
     std::fs::write(
         &path,
@@ -275,9 +461,17 @@ fn check_reports_the_same_refusal() {
     assert!(!output.status.success(), "{text}");
     let line = text
         .lines()
-        .find(|l| l.contains("PROBLEM: the Hub refuses to start"))
+        .find(|l| l.contains("PROBLEM: a Hub started by the user running `check`"))
         .unwrap_or_else(|| panic!("no refusal in:\n{text}"));
     assert!(line.contains("the testing backend"), "{line}");
+    assert!(
+        line.contains(&format!("user id {}", rustix::process::geteuid().as_raw())),
+        "{line}"
+    );
+    assert!(
+        line.contains("Run `check` as the user the Hub runs as"),
+        "{line}"
+    );
     match refused_here() {
         None => assert!(
             line.contains(&format!("{} is present", socket.display())),

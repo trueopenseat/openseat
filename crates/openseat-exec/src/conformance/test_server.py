@@ -6,6 +6,9 @@ Standard library only. Usage: test_server.py <socket> [flags]
   --delay <seconds> wait before listening
   --ignore-term     ignore SIGTERM, so that only SIGKILL ends it
   --litter          leave a private directory with a file beside the socket
+
+GET /relink?target=<path> replaces the socket's name with a symbolic link
+to <path>, as hostile content may; the server goes on listening.
 """
 
 import http.server
@@ -78,6 +81,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 for i in range(0, len(block), 4096):
                     block[i] = 1
                 self.answer(200, "allocated")
+            elif url.path == "/relink":
+                os.unlink(sys.argv[1])
+                os.symlink(query["target"], sys.argv[1])
+                self.answer(200, "relinked")
             elif url.path == "/stderr":
                 print("a line on standard error", file=sys.stderr, flush=True)
                 self.answer(200, "printed")

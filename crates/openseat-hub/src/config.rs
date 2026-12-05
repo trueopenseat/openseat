@@ -193,11 +193,17 @@ pub fn provider_setup(provider: &ProviderConfig) -> ProviderSetup {
 /// its last part, and the checks are of what was opened. A failure makes
 /// the one provider unusable; the Hub starts all the same.
 pub fn read_idp_metadata(path: &Path) -> Result<Vec<u8>, String> {
+    read_idp_metadata_as(path, rustix::process::geteuid().as_raw())
+}
+
+/// As [`read_idp_metadata`], for a Hub that runs as user id `hub`. The
+/// tests give another id, to show the refusal of another user's files
+/// without being root.
+fn read_idp_metadata_as(path: &Path, hub: u32) -> Result<Vec<u8>, String> {
     use rustix::fs::{FileType, Mode, OFlags};
     use std::io::Read;
     let key = "its `idp_metadata_file`";
     let shown = path.display();
-    let hub = rustix::process::geteuid().as_raw();
     let too_large = || format!("{key} {shown} is not a file of metadata of at most 1 MiB");
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(too_large());
@@ -295,6 +301,11 @@ pub fn read_client_secret(path: &Path) -> Result<String, String> {
 /// `key` names the file in messages, `what` the secret. What the file
 /// holds is never part of a message.
 fn read_secret_file(path: &Path, key: &str, what: &str) -> Result<String, String> {
+    read_secret_file_as(path, key, what, rustix::process::geteuid().as_raw())
+}
+
+/// As [`read_secret_file`], for a Hub that runs as user id `hub`.
+fn read_secret_file_as(path: &Path, key: &str, what: &str, hub: u32) -> Result<String, String> {
     let shown = path.display();
     let meta =
         std::fs::metadata(path).map_err(|e| format!("{key} {shown} cannot be read ({e})"))?;
@@ -305,7 +316,7 @@ fn read_secret_file(path: &Path, key: &str, what: &str) -> Result<String, String
     {
         use std::os::unix::fs::MetadataExt;
         use std::os::unix::fs::PermissionsExt;
-        if !owner_may_hold_secret(meta.uid(), rustix::process::geteuid().as_raw()) {
+        if !owner_may_hold_secret(meta.uid(), hub) {
             return Err(format!(
                 "{key} {shown} belongs to another user (uid {}), who can change it; make the \
                  Hub's user its owner with `chown`",
@@ -720,15 +731,22 @@ mod tests {
         assert!(owner_may_hold_secret(0, 0));
         assert!(!owner_may_hold_secret(1000, 998));
         assert!(!owner_may_hold_secret(998, 0));
-        // Only root can give a file away, so only root can try it here.
+        // A file of another user than the Hub's: as root the file is
+        // given away; as another user, the file stays this user's and the
+        // Hub is said to run as someone else.
         write("the secret\n", 0o600);
-        if rustix::process::geteuid().is_root() {
+        let me = rustix::process::geteuid().as_raw();
+        let why = if me == 0 {
             std::os::unix::fs::chown(&path, Some(65534), None).unwrap();
             let why = read_client_secret(&path).unwrap_err();
-            assert!(why.contains("belongs to another user"), "{why}");
-            assert!(!why.contains("the secret"), "{why}");
             std::os::unix::fs::chown(&path, Some(0), None).unwrap();
-        }
+            why
+        } else {
+            read_secret_file_as(&path, "its `client_secret_file`", "a client secret", me + 1)
+                .unwrap_err()
+        };
+        assert!(why.contains("belongs to another user"), "{why}");
+        assert!(!why.contains("the secret"), "{why}");
         assert_eq!(read_client_secret(&path).unwrap(), "the secret");
         assert!(read_client_secret(dir.path()).is_err());
         let missing = read_client_secret(&dir.path().join("none")).unwrap_err();
@@ -778,18 +796,60 @@ mod tests {
         )
         .unwrap();
         assert!(read_idp_metadata(&large).unwrap_err().contains("1 MiB"));
-        // Only root can give a file away, so only root can try it here.
-        if rustix::process::geteuid().is_root() {
-            std::os::unix::fs::chown(&path, Some(65534), None).unwrap();
-            let why = read_idp_metadata(&path).unwrap_err();
-            assert!(why.contains("belongs to another user"), "{why}");
-            std::os::unix::fs::chown(&path, Some(0), None).unwrap();
+        // A directory of another user than the Hub's, shown as for the
+        // client secret. A file of another user in a directory of the
+        // Hub's needs root: see the test below.
+        let me = rustix::process::geteuid().as_raw();
+        let why = if me == 0 {
             std::os::unix::fs::chown(&dir, Some(65534), None).unwrap();
             let why = read_idp_metadata(&path).unwrap_err();
-            assert!(why.contains("directory of another user"), "{why}");
             std::os::unix::fs::chown(&dir, Some(0), None).unwrap();
-        }
+            why
+        } else {
+            read_idp_metadata_as(&path, me + 1).unwrap_err()
+        };
+        assert!(why.contains("directory of another user"), "{why}");
         assert!(read_idp_metadata(&path).is_ok());
+    }
+
+    /// Set where the tests that need root are run as root: the step of the
+    /// hosted CI job that runs them. There a test that needs root fails
+    /// when it is not root, in place of skipping.
+    const AS_ROOT_VARIABLE: &str = "OPENSEAT_TEST_AS_ROOT";
+
+    /// Whether this test, which needs root, can run; says so when not.
+    fn root_or_skip(what: &str) -> bool {
+        if rustix::process::geteuid().is_root() {
+            return true;
+        }
+        assert!(
+            std::env::var(AS_ROOT_VARIABLE).as_deref() != Ok("1"),
+            "{AS_ROOT_VARIABLE}=1 says this test runs as root, and it does not: {what}"
+        );
+        eprintln!(
+            "SKIPPED (needs root): {what}. The hosted CI job runs it as root \
+             ({AS_ROOT_VARIABLE}=1)"
+        );
+        false
+    }
+
+    #[test]
+    fn as_root_idp_metadata_of_another_user_in_the_hubs_directory_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        if !root_or_skip("a file of metadata given to another user") {
+            return;
+        }
+        let top = tempfile::tempdir().unwrap();
+        let dir = top.path().join("saml");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("idp.xml");
+        std::fs::write(&path, "<md:EntityDescriptor/>").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_idp_metadata(&path).is_ok());
+        std::os::unix::fs::chown(&path, Some(65534), None).unwrap();
+        let why = read_idp_metadata(&path).unwrap_err();
+        assert!(why.contains("belongs to another user"), "{why}");
     }
 }
 

@@ -475,11 +475,22 @@ impl Hub {
     /// [`Hub::on`] with the build settings given, such as a stand-in
     /// for uv.
     pub fn on_with_settings(host: Host, config: DeployConfig, settings: BuildSettings) -> Self {
+        Self::on_platform(host, config, settings, platform())
+    }
+
+    /// [`Hub::on_with_settings`] on a host whose platform is `platform`,
+    /// such as the same host after an upgrade of its system.
+    pub fn on_platform(
+        host: Host,
+        config: DeployConfig,
+        settings: BuildSettings,
+        platform: Platform,
+    ) -> Self {
         let events = Arc::new(EventLog::default());
         let envs = Arc::new(EnvBuilder::with_platform(
             host.layout.clone(),
             settings,
-            platform(),
+            platform,
         ));
         *host.backend.envs.lock().unwrap() = Some(envs.clone());
         let backends = Arc::new(
@@ -533,6 +544,19 @@ impl Hub {
 
     pub fn now(&self) -> i64 {
         self.clock.wall_ms()
+    }
+
+    /// Runs one statement on the database through a connection of its
+    /// own, as another writer would: a trigger, for a test that needs a
+    /// write at a moment no call of the store gives.
+    pub async fn on_the_database(&self, statement: &str) {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&format!("sqlite://{}", self.layout.database().display()))
+            .await
+            .unwrap();
+        sqlx::query(statement).execute(&pool).await.unwrap();
+        pool.close().await;
     }
 
     /// A new `fastapi` space owned by the test's user.

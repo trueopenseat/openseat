@@ -28,7 +28,10 @@ of both by a person is advised before a release.
 (stage 4, piece 4.2-A). The `process` backend, the testing backend, runs
 content as the Hub's own user with no sandbox; nothing like bubblewrap
 confines it. Its safety rests on where it is allowed to start, not on a
-confinement. A Hub with it refuses to start as user id 0, and where
+confinement. A Hub with it refuses to start with user id 0 (real,
+effective, saved or file-system) or with any capability in its
+inheritable, permitted, effective or ambient set, as `/proc/self/status`
+gives them (refused when that cannot be read), and where
 `/run/openseat-helper`, the helper's socket, `/run/openseat-pam`,
 `openseat-pam`'s socket or a configured `pam` provider's socket is present,
 since both root programs trust the Hub's user. Presence is anything but
@@ -42,6 +45,32 @@ at the Hub's next start. A reader should look at whether any path to root
 or to the two programs remains for content of a running testing Hub. The
 Hub's tests run as an unprivileged user, so that the in-process tests pass
 through the same refusal.
+
+**Not read by either reading:** connecting to an instance without
+following links (stage 4, piece 4.3-A, C74). Found while designing the
+`podman` backend, from the code, not from an exploit. Every kind reaches
+an instance through the socket `s` in its runtime directory, and the Hub
+connected to it by path. On `systemd` that directory is the Hub's user's
+and the instance's group, mode 1770; the instance binds `s` itself, so it
+may unlink it and leave a symbolic link in its place. The components
+above it (the run directory, `i`, the entry for the instance) are the
+Hub's or root's and not writable by the instance. So an instance could
+redirect the last component only, but that was enough: the Hub followed
+the link and carried users' requests and its readiness checks to any
+socket its user may connect to (another space's instance, the Hub's own
+sockets, a socket of the host that trusts the Hub's user). On `process`
+content is the Hub's user and isolated from nothing anyway. Now
+(`openseat-exec`, `connect.rs`): the runtime directory is opened with
+`O_PATH | O_DIRECTORY | O_NOFOLLOW`, `s` relative to it with
+`O_PATH | O_NOFOLLOW`; the descriptor must be a socket owned by the uid
+the kind gives (the owner of the space's data directory on `systemd`,
+the Hub's own on `process`); the connection is made to
+`/proc/self/fd/<n>` of that descriptor, so the inode checked is the one
+connected to; and the listener's `SO_PEERCRED` uid must be the same.
+What remains trusted: the path down to the runtime directory, as the
+operator configured it. A reader should look at whether any other path
+from the Hub to content is resolved by name in a directory content can
+write.
 
 ## Reading 1: the running code (2026-12-01)
 

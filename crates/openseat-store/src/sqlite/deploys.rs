@@ -240,7 +240,7 @@ impl DeploymentRepo for SqliteStore {
                 ?18, ?19
              WHERE NOT EXISTS
                 (SELECT 1 FROM deployments WHERE space_id = ?5 AND NOT {DEPLOYMENT_OVER})
-             AND (?17 = 'request' OR EXISTS
+             AND (?17 <> 'follow' OR EXISTS
                 (SELECT 1 FROM sources WHERE space_id = ?5 AND follow = 1 AND set_by = ?7
                     AND tried_commit = ?16 AND tried_given_up = 0
                     AND repository = ?14 AND ref = ?15))

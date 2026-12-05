@@ -170,6 +170,38 @@ async fn deployed(
     (space, version)
 }
 
+/// A version deleted after it is stored and before it becomes active, as
+/// a writer between the two would delete it: the deployment ends
+/// interrupted and asks to deploy again, and the version before stays
+/// active and serving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_version_deleted_before_it_becomes_active_ends_the_deployment() {
+    let hub = Hub::new().await;
+    let (space, first) = deployed(&hub, "sales").await;
+    hub.on_the_database(
+        "CREATE TRIGGER gone_at_once AFTER INSERT ON versions WHEN NEW.number = 2
+         BEGIN DELETE FROM versions WHERE id = NEW.id; END",
+    )
+    .await;
+    let project = project("sales", "");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_V2)).await;
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Failed);
+    assert_eq!(ended.error_code, Some(ErrorCode::DeployInterrupted));
+    let error = hub.deployer.deployment_error(&ended).unwrap();
+    assert!(
+        error
+            .message
+            .contains("version 2 was deleted before it became active; deploy again"),
+        "{}",
+        error.message
+    );
+    let stored = hub.reload(space.id).await;
+    assert_eq!(stored.active_version_id, Some(first.id));
+    assert_eq!(hub.store.list_versions(space.id).await.unwrap().len(), 1);
+    hub.assert_serving(space.id, &first).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_deployment_with_an_unchanged_lockfile_builds_nothing() {
     let hub = Hub::new().await;

@@ -21,12 +21,19 @@ const MIN_ROUNDS: usize = 50;
 /// After this long a race starts no more rounds, once it has run
 /// [`MIN_ROUNDS`].
 const RACE_TIME: Duration = Duration::from_millis(1500);
+/// The same for the races added in stage 5 after the first review, so
+/// that the suite stays short: they still run [`MIN_ROUNDS`] at least.
+const SHORT_RACE_TIME: Duration = Duration::from_millis(500);
+/// The longest [`at_once`] waits for its racers. A store that deadlocks,
+/// or waits for a connection for ever, then fails the case.
+const RACERS_TIME: Duration = Duration::from_secs(60);
 
 /// The rounds of a race: [`ROUNDS`] of them, or fewer when they take
 /// longer than [`RACE_TIME`], but never fewer than [`MIN_ROUNDS`].
 pub(crate) struct Rounds {
     started: Instant,
     done: usize,
+    time: Duration,
 }
 
 impl Rounds {
@@ -34,6 +41,15 @@ impl Rounds {
         Rounds {
             started: Instant::now(),
             done: 0,
+            time: RACE_TIME,
+        }
+    }
+
+    /// As [`Rounds::new`], within [`SHORT_RACE_TIME`].
+    pub(crate) fn short() -> Rounds {
+        Rounds {
+            time: SHORT_RACE_TIME,
+            ..Rounds::new()
         }
     }
 }
@@ -42,7 +58,7 @@ impl Iterator for Rounds {
     type Item = usize;
 
     fn next(&mut self) -> Option<usize> {
-        let late = self.done >= MIN_ROUNDS && self.started.elapsed() > RACE_TIME;
+        let late = self.done >= MIN_ROUNDS && self.started.elapsed() > self.time;
         if self.done >= ROUNDS || late {
             return None;
         }
@@ -53,7 +69,8 @@ impl Iterator for Rounds {
 
 /// Runs `racer(n)` for every `n` below `tasks`, each on a task of its own,
 /// all let go at the same moment. Returns the results in the order of `n`.
-/// A racer's panic is the caller's, with its message.
+/// A racer's panic is the caller's, with its message. Racers that have
+/// not finished after [`RACERS_TIME`] fail the case.
 pub(crate) async fn at_once<T, F, Fut>(tasks: usize, racer: F) -> Vec<T>
 where
     F: Fn(usize) -> Fut,
@@ -70,15 +87,31 @@ where
             race.await
         }));
     }
-    let mut results = Vec::with_capacity(tasks);
-    for task in running {
-        match task.await {
-            Ok(result) => results.push(result),
-            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            Err(e) => panic!("a racer did not finish: {e}"),
+    let aborts: Vec<_> = running.iter().map(|task| task.abort_handle()).collect();
+    let finished = tokio::time::timeout(RACERS_TIME, async move {
+        let mut results = Vec::with_capacity(tasks);
+        for task in running {
+            match task.await {
+                Ok(result) => results.push(result),
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Err(e) => panic!("a racer did not finish: {e}"),
+            }
+        }
+        results
+    })
+    .await;
+    match finished {
+        Ok(results) => results,
+        Err(_) => {
+            for abort in aborts {
+                abort.abort();
+            }
+            panic!(
+                "racers still running after {} s: a deadlock, or a wait without end",
+                RACERS_TIME.as_secs()
+            )
         }
     }
-    results
 }
 
 /// Many holders claim one free lease at once. Exactly one gets it.

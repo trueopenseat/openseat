@@ -677,8 +677,6 @@ impl<S: Store + 'static> Deployer<S> {
         }
     }
 
-    /// If what the instances were started for could not be stored, they
-    /// go back to what the database says.
     /// The error of a rollback whose store refused the version: the one
     /// a request for a version the space does not keep gets, when the
     /// version was deleted after the rollback was asked for (retention
@@ -697,6 +695,8 @@ impl<S: Store + 'static> Deployer<S> {
         }
     }
 
+    /// If what the instances were started for could not be stored, they
+    /// go back to what the database says.
     async fn stored_or_resync<T>(
         &self,
         space: SpaceId,

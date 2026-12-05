@@ -146,8 +146,19 @@ struct World {
 }
 
 impl World {
-    /// A Hub with the provider `host` of type `pam`, or with none.
-    fn start(with_pam: bool) -> World {
+    /// A Hub with the provider `host` of type `pam`, or with none. `None`,
+    /// said aloud, on a machine where the helper's socket is present: the
+    /// Hub's `systemd` backend would ask the real helper to probe the host.
+    fn start(with_pam: bool) -> Option<World> {
+        let helper = Path::new(openseat_types::helper_protocol::HELPER_SOCKET);
+        if openseat_hub::startup::present(helper) {
+            eprintln!(
+                "SKIPPED: {} is present: this machine has the helper, which the Hub of these \
+                 tests would ask to probe the host. Run them on a machine without it",
+                helper.display()
+            );
+            return None;
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -184,7 +195,8 @@ impl World {
         // A `process` Hub refuses to start where the socket of a `pam`
         // provider is present, as the stand-in's is. These tests deploy
         // nothing, so the backend is one of kind `systemd` with no helper
-        // here: it is never asked to start anything.
+        // here (checked above): it is never asked to start anything.
+        // Piece 4.2-C moves them to a `test` backend.
         let config = HubConfig::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
         let meters = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
@@ -218,7 +230,7 @@ impl World {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        World {
+        Some(World {
             runtime,
             _dir: dir,
             port,
@@ -228,7 +240,7 @@ impl World {
             exporter,
             meters,
             _stop: stop,
-        }
+        })
     }
 
     /// The `openseat.sign_in.attempts` counts by provider and outcome.
@@ -434,7 +446,9 @@ impl Browser<'_> {
 
 #[test]
 fn the_form_signs_a_host_account_in_with_its_mapped_groups() {
-    let world = World::start(true);
+    let Some(world) = World::start(true) else {
+        return;
+    };
     let mut browser = world.browser(None);
     let page = browser.request("GET", "/auth/signin", None);
     let text = page.text();
@@ -498,7 +512,9 @@ fn the_form_signs_a_host_account_in_with_its_mapped_groups() {
 
 #[test]
 fn a_host_password_over_plain_http_from_another_machine_is_refused_unread() {
-    let world = World::start(true);
+    let Some(world) = World::start(true) else {
+        return;
+    };
     let mut browser = world.browser(None);
     browser.from = Some("203.0.113.5");
     let reply = browser.host_sign_in("alice", HOST_PASSWORD);
@@ -547,7 +563,9 @@ fn a_host_password_over_plain_http_from_another_machine_is_refused_unread() {
 
 #[test]
 fn a_throttled_exchange_says_when_and_a_token_of_the_account_passes_it() {
-    let world = World::start(true);
+    let Some(world) = World::start(true) else {
+        return;
+    };
     let body = format!(
         "{{\"username\":\"alice\",\"password\":\"{HOST_PASSWORD}\",\"label\":\"laptop\",\
          \"provider\":\"host\"}}"
@@ -595,7 +613,9 @@ fn a_throttled_exchange_says_when_and_a_token_of_the_account_passes_it() {
 
 #[test]
 fn signing_out_forgets_the_browser_for_the_account() {
-    let world = World::start(true);
+    let Some(world) = World::start(true) else {
+        return;
+    };
     let mut browser = world.browser(None);
     assert_eq!(browser.host_sign_in("alice", HOST_PASSWORD).status, 303);
     assert!(browser.has_cookie("openseat_known"));
@@ -607,7 +627,9 @@ fn signing_out_forgets_the_browser_for_the_account() {
 
 #[test]
 fn the_password_exchange_gives_a_token_for_a_host_account() {
-    let world = World::start(true);
+    let Some(world) = World::start(true) else {
+        return;
+    };
     let body = format!(
         "{{\"username\":\"alice\",\"password\":\"{HOST_PASSWORD}\",\"label\":\"laptop\",\
          \"provider\":\"host\"}}"
@@ -632,7 +654,9 @@ fn the_password_exchange_gives_a_token_for_a_host_account() {
 
 #[test]
 fn the_counters_of_a_name_and_of_an_address_hold_back_guessing() {
-    let world = World::start(true);
+    let Some(world) = World::start(true) else {
+        return;
+    };
     let addresses: Vec<&'static str> = (1..=11)
         .map(|n| &*Box::leak(format!("203.0.113.{n}").into_boxed_str()))
         .collect();
@@ -681,7 +705,9 @@ fn the_counters_of_a_name_and_of_an_address_hold_back_guessing() {
 
 #[test]
 fn a_renamed_or_reused_host_account_is_an_account_mismatch() {
-    let world = World::start(true);
+    let Some(world) = World::start(true) else {
+        return;
+    };
     let mut browser = world.browser(None);
     assert_eq!(browser.host_sign_in("alice", HOST_PASSWORD).status, 303);
     world.fake.add(account(1000, "alicia", &["developers"]));
@@ -695,7 +721,9 @@ fn a_renamed_or_reused_host_account_is_an_account_mismatch() {
 
 #[test]
 fn without_the_program_sign_in_is_unavailable_and_the_local_administrator_signs_in() {
-    let world = World::start(true);
+    let Some(world) = World::start(true) else {
+        return;
+    };
     std::fs::remove_file(&world.fake.socket).unwrap();
     let reply = world.browser(None).host_sign_in("alice", HOST_PASSWORD);
     assert_eq!(reply.status, 503, "{}", reply.text());
@@ -726,7 +754,9 @@ fn without_the_program_sign_in_is_unavailable_and_the_local_administrator_signs_
 
 #[test]
 fn an_administrator_grants_the_admin_scope_with_the_host_password_typed_again() {
-    let world = World::start(true);
+    let Some(world) = World::start(true) else {
+        return;
+    };
     let mut browser = world.browser(None);
     assert_eq!(browser.host_sign_in("alice", HOST_PASSWORD).status, 303);
     world.runtime.block_on(async {
@@ -771,7 +801,9 @@ fn an_administrator_grants_the_admin_scope_with_the_host_password_typed_again() 
 
 #[test]
 fn a_hub_without_a_pam_provider_shows_no_host_form_and_has_no_such_address() {
-    let world = World::start(false);
+    let Some(world) = World::start(false) else {
+        return;
+    };
     let mut browser = world.browser(None);
     let page = browser.request("GET", "/auth/signin", None);
     assert!(!page.text().contains("/auth/signin/"), "{}", page.text());
@@ -782,7 +814,9 @@ fn a_hub_without_a_pam_provider_shows_no_host_form_and_has_no_such_address() {
 
 #[test]
 fn host_sign_ins_are_counted_by_outcome_and_the_meta_names_the_kind() {
-    let world = World::start(true);
+    let Some(world) = World::start(true) else {
+        return;
+    };
     // The form: one success, one wrong password.
     let mut browser = world.browser(None);
     assert_eq!(browser.host_sign_in("alice", HOST_PASSWORD).status, 303);

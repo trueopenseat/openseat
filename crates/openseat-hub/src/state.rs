@@ -127,15 +127,24 @@ impl App {
         space: &Space,
     ) -> Result<(String, Vec<Protection>), openseat_types::Error> {
         let name = self.backend_of(space);
+        let missing = self.missing_protections_on(&name)?;
+        Ok((name, missing))
+    }
+
+    /// The required protections the backend `name` lacks; `backend.missing`
+    /// when it is not configured.
+    pub fn missing_protections_on(
+        &self,
+        name: &str,
+    ) -> Result<Vec<Protection>, openseat_types::Error> {
         let named = self
             .backends
-            .get(&name)
-            .ok_or_else(|| openseat_exec::error::Error::Missing(name.clone()))?;
-        let missing = missing_protections(
+            .get(name)
+            .ok_or_else(|| openseat_exec::error::Error::Missing(name.to_owned()))?;
+        Ok(missing_protections(
             &named.backend.capabilities(),
             &config_protections(&named.required),
-        );
-        Ok((name, missing))
+        ))
     }
 
     /// Whether spaces of this Hub may be `public`. A Hub with a backend

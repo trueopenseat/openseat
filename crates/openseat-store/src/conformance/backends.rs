@@ -8,14 +8,14 @@ use crate::repo::{Store, StoreError};
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::id::{RebuildId, SpaceId};
 
-fn configured(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+pub(crate) fn configured(entries: &[(&str, &str)]) -> Vec<(String, String)> {
     entries
         .iter()
         .map(|(name, kind)| ((*name).to_owned(), (*kind).to_owned()))
         .collect()
 }
 
-fn rebuild(by: &User) -> RebuildRow {
+pub(crate) fn rebuild(by: &User) -> RebuildRow {
     RebuildRow {
         id: RebuildId::new(),
         created_at: T0,
@@ -29,7 +29,7 @@ fn rebuild(by: &User) -> RebuildRow {
     }
 }
 
-fn rebuild_space(of: &RebuildRow, space: SpaceId, position: i64) -> RebuildSpaceRow {
+pub(crate) fn rebuild_space(of: &RebuildRow, space: SpaceId, position: i64) -> RebuildSpaceRow {
     RebuildSpaceRow {
         rebuild_id: of.id,
         space_id: space,
@@ -450,4 +450,41 @@ pub async fn deleting_what_a_rebuild_names<S: Store>(store: &S) {
     assert_eq!(store.space(b.id).await.unwrap(), None);
     let (_, spaces) = store.rebuild(first.id).await.unwrap().unwrap();
     assert!(spaces.is_empty());
+}
+
+/// A rebuild's deployment takes a space's lock as a person's does, also
+/// when it names the source of the version it rebuilds, which following
+/// does not have as its tried commit (stage 4, C58).
+pub async fn a_rebuild_locks_a_space_as_a_request_does<S: Store>(store: &S) {
+    use crate::model::{DeploymentSource, DeploymentState};
+    use openseat_types::api::deployments::DeploymentTrigger;
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sp = space("sales", &ada);
+    store.insert_space(&sp).await.unwrap();
+    let b = bundle(&sp, "sha256:sales");
+    store.insert_bundle(&b).await.unwrap();
+    let mut rebuilt = deployment(&b, &ada);
+    rebuilt.trigger = DeploymentTrigger::Rebuild;
+    rebuilt.keep_settings = true;
+    rebuilt.source = Some(DeploymentSource {
+        repository: "acme/sales".to_owned(),
+        git_ref: "main".to_owned(),
+        commit: "c1".to_owned(),
+    });
+    store.lock_space(&rebuilt).await.unwrap();
+    let read = store.deployment(rebuilt.id).await.unwrap().unwrap();
+    assert_eq!(read.trigger, DeploymentTrigger::Rebuild);
+    assert_eq!(read.source, rebuilt.source);
+    // The lock is held as for any deployment.
+    let mut other = deployment(&b, &ada);
+    other.trigger = DeploymentTrigger::Rebuild;
+    assert_eq!(store.lock_space(&other).await, Err(StoreError::InProgress));
+    let mut ended = read.clone();
+    ended.state = DeploymentState::Succeeded;
+    store
+        .update_deployment(&ended, DeploymentState::Queued)
+        .await
+        .unwrap();
+    store.lock_space(&other).await.unwrap();
 }
