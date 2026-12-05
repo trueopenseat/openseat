@@ -395,7 +395,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("insert_remain", Kind::R, Guard::None),
     ("note_remain_try", Kind::R, Guard::None),
     ("delete_remain", Kind::R, Guard::None),
-    ("update_rebuild_space_towards", Kind::R, Guard::None),
+    ("update_rebuild_space_remains", Kind::R, Guard::None),
 ];
 
 /// The kind and guard of a method; `None` for one the table leaves out.

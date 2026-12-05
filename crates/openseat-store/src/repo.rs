@@ -1889,11 +1889,16 @@ pub trait ImageRepo: Send + Sync {
 pub trait RemainsRepo: Send + Sync {
     /// Deletes a space with everything [`SpaceRepo::delete_space_cascade`]
     /// deletes and, in the same transaction, stores `event` (an event
-    /// already stored is kept) and the rows of `remains`. A row that names
-    /// what a stored row names already is not written again: the stored
-    /// row is kept as it is. `false`, and nothing written, when the space
-    /// does not exist; [`StoreError::Conflict`], and nothing written, when
-    /// its revision is not `revision`.
+    /// already stored is kept), the rows of `remains`, and the rows it makes
+    /// from the rows it deletes (C131(1), (9)): one `files` row of the
+    /// space with the ids of its deployments and runs (their logs), and one
+    /// `environment` row for each private environment of the space, on its
+    /// backend (empty when the environment has none); each made with the
+    /// space's stored name and `event`'s time. A row that names what a
+    /// stored row names already is not written again: the stored row is
+    /// kept as it is. `false`, and nothing written, when the space does not
+    /// exist; [`StoreError::Conflict`], and nothing written, when its
+    /// revision is not `revision`.
     fn delete_space_leaving(
         &self,
         id: SpaceId,
@@ -1909,9 +1914,9 @@ pub trait RemainsRepo: Send + Sync {
     fn list_remains(&self, limit: u32) -> impl Future<Output = StoreResult<Vec<Remain>>> + Send;
     /// The rows of one space, in the order of [`RemainsRepo::list_remains`].
     fn remains_of(&self, space: SpaceId) -> impl Future<Output = StoreResult<Vec<Remain>>> + Send;
-    /// Counts a failed try of the row that names what `remain` names: one
-    /// more try, at `at`, with `error`. [`StoreError::NotFound`] when there
-    /// is no such row.
+    /// Notes a look at the row that names what `remain` names: one more
+    /// try, at `at`, with `error`, also when the row only waits (C131(4)).
+    /// [`StoreError::NotFound`] when there is no such row.
     fn note_remain_try(
         &self,
         remain: &Remain,
@@ -1923,15 +1928,19 @@ pub trait RemainsRepo: Send + Sync {
     fn delete_remain(&self, remain: &Remain) -> impl Future<Output = StoreResult<bool>> + Send;
     /// Stores a space's row of a rebuild as
     /// [`RebuildRepo::update_rebuild_space`] does and, in the same
-    /// transaction when it is stored, deletes the row of remains of the
-    /// space's data on `backend`: a move towards that backend takes the
-    /// space's data there (C126(6)). The errors are those of
-    /// `update_rebuild_space`, and then nothing is deleted.
-    fn update_rebuild_space_towards(
+    /// transaction, stores the rows of `written` (a stored row that names
+    /// the same thing is kept) and deletes the rows that name what the rows
+    /// of `ended` name (C131(2)): a move writes the rows for the places it
+    /// is about to put data on and to leave with the phase that begins it,
+    /// and ends the row of a place that became the space's own with the
+    /// phase that says so. The errors are those of `update_rebuild_space`,
+    /// and then nothing is written or deleted.
+    fn update_rebuild_space_remains(
         &self,
         row: &RebuildSpaceRow,
         now: Millis,
-        backend: &str,
+        written: &[Remain],
+        ended: &[Remain],
     ) -> impl Future<Output = StoreResult<()>> + Send;
 }
 

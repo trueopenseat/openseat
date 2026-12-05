@@ -1833,6 +1833,25 @@ impl<S: Store + 'static> Deployer<S> {
             drop(check.take_hold());
         }
         let took = Duration::from_millis(inner.clock.now().saturating_sub(began));
+        // The space may have been deleted while its environment was built:
+        // the deletion made the environment's row of remains from its row
+        // and may have removed the environment before this build ended.
+        // What this build made is named again, so that the housekeeping
+        // removes it (C131(1)).
+        if spec.private_space_id.is_some()
+            && inner.store.environment(row.id).await?.is_none()
+            && inner.store.space(space_id).await?.is_none()
+        {
+            self.left_by_build(space, &backend, &spec.key).await;
+            return Err(Error::new(
+                ErrorCode::RequestNotFound,
+                format!(
+                    "space `{}` was deleted while its environment was built; what the build \
+                     made is removed",
+                    space.name
+                ),
+            ));
+        }
         let environment = match built {
             Ok(environment) => environment,
             Err(error) => {
@@ -1884,6 +1903,31 @@ impl<S: Store + 'static> Deployer<S> {
             environment_id: Some(row.id),
             spec: Some(spec),
         })
+    }
+
+    /// What a build made for a space deleted meanwhile (C131(1)): a row of
+    /// remains names it, and the housekeeping removes it; when the row
+    /// cannot be written, it is removed now.
+    async fn left_by_build(&self, space: &Space, backend: &str, key: &str) {
+        let row = openseat_store::model::Remain::new(
+            space.id,
+            space.name.as_str(),
+            Some(backend),
+            openseat_store::model::RemainKind::Environment,
+            Some(key),
+            self.now(),
+        );
+        if let Err(e) = self.inner.store.insert_remain(&row).await {
+            tracing::warn!(space = %space.name, "a row of remains for the environment of a deleted space could not be written: {e}; it is removed now");
+            if let Err(e) = self
+                .inner
+                .backends
+                .remove_environment_on(Some(backend), key)
+                .await
+            {
+                tracing::warn!(space = %space.name, "the environment of a deleted space could not be removed: {}", e.message);
+            }
+        }
     }
 
     /// The start phase: one instance of the new version must become

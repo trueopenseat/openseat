@@ -478,6 +478,20 @@ impl Client {
         self.send_waiting(wait, method, path, payload, if_match, auth)
     }
 
+    /// [`Client::send`], waiting for the answer as long as an upload is
+    /// waited for: for a request the Hub may answer only after it waited
+    /// for other work, such as the deletion of a space (C131(7)).
+    pub fn send_long(
+        &self,
+        method: Method,
+        path: &str,
+        payload: Payload<'_>,
+        if_match: Option<i64>,
+        auth: Auth<'_>,
+    ) -> Result<Reply> {
+        self.send_waiting(Wait::Long, method, path, payload, if_match, auth)
+    }
+
     fn send_waiting(
         &self,
         wait: Wait,

@@ -1959,33 +1959,78 @@ Deleting the space ends the tries and removes its data on both backends
 and with the Hub's user. If a step is under way, the deletion waits for
 it up to a minute. If the step does not end in that time, the deletion
 is refused with `deploy.in_progress`; the move goes on as before, and the
-space can be deleted again. A deletion that is refused changes nothing:
-the move's deployment is stopped only once the deletion holds the move,
-and only after every read the deletion needs has answered.
+space can be deleted again. A deletion that is refused by a check
+changes nothing: the move's deployment is stopped only once the deletion
+holds the move, and only after every check and every read the deletion
+needs has answered.
+
+A deletion ends the space's runs and cancels its deployments before it
+deletes the space's records. When that last step fails (the database
+did not answer, for example), the space is not deleted, and the answer
+says how many runs it had already ended and how many deployments it had
+already cancelled:
+
+```text
+space `sales` was not deleted: …. Before the deletion failed, it had ended 1 run(s) of the space and cancelled 1 deployment(s) of it; these stay ended. Nothing else of the space changed. Delete the space again
+```
+
+Those runs and deployments stay ended. The space still serves its last
+output, and its versions, settings and secrets are as they were. Run the
+deletion again once the database answers. When the answer of that step
+was lost, the deletion reads again whether the space is still there, and
+goes on as for a step that went through when it is gone.
 
 ### What a deleted space or a move left
 
 A deletion first removes the space's records and, in the same step, writes
 a row for each thing of the space that is still to be removed: its data on
 each backend it was on (both backends of a move), each of its private
-environments, and its files with the Hub (held archives, outputs and
-bundles). Only then is each thing removed, each on its own, and its row
+environments (made from the environments the step deletes, so that one
+built while the deletion waited is named too), and its files with the Hub
+(held archives, outputs, bundles, and the logs of its deployments and
+runs). Only then is each thing removed, each on its own, and its row
 deleted once it is gone. A thing that cannot be removed does not keep the
-others: the deletion answers that the space was deleted, and says how many
-things wait and what each is. A backend that answers `busy` is asked again
-for up to a minute first.
+others. The deletion tries these removals for ten seconds in all, a
+backend that answers `busy` included; what is not gone by then waits for
+the housekeeping. A deployment that was building the space's environment
+when the space was deleted removes what it built, or leaves a row for it.
 
-A move leaves a row in the same way when it cannot remove the space's data
-on the backend it left: on its old backend when it ends, on its new backend
-when it is undone. Such data is removed only while nothing names that
-backend for the space: no move towards it, no version on it. A move back
-to that backend ends the row.
+The deletion then answers that the space was deleted. An administrator is
+told how many things wait, what each is and why, with the paths on the
+Hub. An owner who is not an administrator is told only that some files
+are still being removed, and which kind:
 
-The Hub tries each row again in its housekeeping (at most 20 rows a pass,
-those tried longest ago first) and once at its start, until the thing is
-gone. A row whose backend is no longer configured is dropped, with the
-event `space.remains_dropped`. `openseat admin status` names each row with
-the time since it waits, how often it was tried, when last, and its error:
+```text
+space `sales` was deleted. Some of its files are still being removed: its data on the backend `b`. The Hub removes them by itself; its administrator sees the details
+```
+
+A move writes the rows for both of its backends in the same store write
+that records its first phase, and names its old backend in its own row,
+so that a restart of the Hub knows both. When the move ends, the row for
+the new backend goes, and the data the move left on the old one is
+removed; when that removal fails, its row stays. When the move is undone,
+the row for the old backend goes, and what the move put on the new one is
+removed. A directory the move found on the new backend that is not empty
+before the hand-over is not the space's data: it is not removed with the
+undo, and its row names it until the housekeeping removes it. A move
+stays held, and is tried again, while the end of its rows cannot be
+stored. Data a row names is removed only while nothing names that backend
+for the space: no move towards it, no version on it.
+
+A move towards a backend that has a row of the space first removes what
+is there, and ends the row. While that fails, the move does not go on:
+the space stays where it is, the rebuild's row of the space says why, and
+the row of remains notes the try.
+
+The Hub tries each row again in its housekeeping (at most 20 rows a pass)
+and once at its start, until the thing is gone. Each look at a row is
+noted as a try, also when the row only waits, and the rows looked at
+longest ago come first, so rows that wait do not keep the others from
+being tried. A row whose backend is no longer configured is kept, and
+named with that reason, until the backend is configured again.
+`openseat admin status` names each row (at most 200, and says when there
+are more) with the time since it waits, how often it was tried, when
+last, and its error:
 
 ```text
 remains of space `sales`: its data on `b`, since 2026-05-04T10:12:00Z; tried 3 time(s), last at 2026-05-04T11:00:00Z: busy: a unit of the space's user is still stopping. The Hub tries again in its housekeeping until it is gone

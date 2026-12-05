@@ -466,18 +466,31 @@ Delete a space with its versions, settings and secrets.
 
 The space's records are gone when the command answers. Its data on the
 backends, its private environments and its files with the Hub are removed
-after that, each on its own. When some of them cannot be removed yet, the
-command still succeeds, and prints after `Deleted …` what waits and why:
+after that, each on its own, for up to ten seconds in all. The command
+waits up to ten minutes for the answer: before the deletion removes the
+space's records, it waits for a move's step under way (up to a minute)
+and for the space's runs and deployments to end. When some things cannot
+be removed yet, the command still succeeds, and prints after `Deleted …`
+what waits. An administrator is told what waits and why:
 
 ```text
 space `sales` was deleted, but 1 thing(s) of it could not be removed yet: its data on `b`: busy: … The Hub tries again in its housekeeping until they are gone; `openseat admin status` names them
+```
+
+An owner who is not an administrator is told less:
+
+```text
+space `sales` was deleted. Some of its files are still being removed: its data on the backend `b`. The Hub removes them by itself; its administrator sees the details
 ```
 
 With `--json` the answer is `{"deleted": <name>}`; when things wait it
 also has `remains`, their number, and `message`. The API answers such a
 deletion `200` with `remains` and `message`, and any other `204`. The Hub removes them later; see
 [Troubleshooting](troubleshooting.md#what-a-deleted-space-or-a-move-left).
-A refused deletion changes nothing.
+A deletion refused by a check changes nothing. One whose last step fails
+has already ended the space's runs and cancelled its deployments; its
+answer says how many, and those stay ended. See
+[Troubleshooting](troubleshooting.md#a-space-stays-stopped-after-a-move).
 
 ### `openseat content-types list`
 

@@ -1347,7 +1347,9 @@ pub fn delete(ctx: &Ctx, args: DeleteArgs) -> Result<()> {
             ));
         }
     }
-    let reply = client.send(
+    // The Hub ends the space's runs and deployments first, and waits for a
+    // move's step: the answer may take minutes (C131(7)).
+    let reply = client.send_long(
         Method::Delete,
         &space_path(&name),
         Payload::Empty,

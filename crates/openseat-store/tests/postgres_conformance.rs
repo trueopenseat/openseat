@@ -501,8 +501,8 @@ cases! {
     images_images_are_recorded_and_counted => conformance::images::images_are_recorded_and_counted,
     remains_a_deletion_leaves_its_rows_in_one_step =>
         conformance::remains::a_deletion_leaves_its_rows_in_one_step,
-    remains_a_move_towards_a_backend_ends_its_remains_there =>
-        conformance::remains::a_move_towards_a_backend_ends_its_remains_there,
+    remains_a_move_writes_and_ends_its_rows_with_its_phase =>
+        conformance::remains::a_move_writes_and_ends_its_rows_with_its_phase,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -587,8 +587,8 @@ fn translated(sqlite: &str) -> String {
 fn migration_19_is_sqlite_s_translated() {
     let sqlite = statements(include_str!("../migrations/sqlite/0019_remains.sql"));
     let postgres = statements(include_str!("../migrations/postgres/0019_remains.sql"));
-    assert_eq!(sqlite.len(), 3, "{sqlite:#?}");
-    assert!(sqlite[1].ends_with(") STRICT"));
+    assert_eq!(sqlite.len(), 4, "{sqlite:#?}");
+    assert!(sqlite[2].ends_with(") STRICT"));
     let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
     assert_eq!(postgres, want);
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
@@ -1227,7 +1227,7 @@ const WRITE_METHODS: &[&str] = &[
     "insert_remain",
     "note_remain_try",
     "delete_remain",
-    "update_rebuild_space_towards",
+    "update_rebuild_space_remains",
 ];
 
 const POLICY: AttemptPolicy = AttemptPolicy {

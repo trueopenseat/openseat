@@ -399,7 +399,7 @@ impl SpaceRepo for SqliteStore {
 
     async fn delete_space_cascade(&self, id: SpaceId, revision: i64) -> StoreResult<()> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        if delete_cascade_in(&mut tx, &id.to_string(), revision).await? {
+        if delete_cascade_in(&mut tx, &id.to_string(), revision, None).await? {
             tx.commit().await.map_err(map_error)?;
         }
         Ok(())
@@ -758,6 +758,7 @@ pub(crate) async fn delete_cascade_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     id: &str,
     revision: i64,
+    leaving: Option<Millis>,
 ) -> StoreResult<bool> {
     let stored: Option<i64> = sqlx::query_scalar("SELECT revision FROM spaces WHERE id = ?")
         .bind(id)
@@ -770,6 +771,10 @@ pub(crate) async fn delete_cascade_in(
         Some(_) => {}
     }
     keep_rebuild_rows(tx, id).await?;
+    // The rows of remains made from the rows deleted here (C131(1)).
+    if let Some(since) = leaving {
+        super::remains::remains_of_cascade(tx, id, since).await?;
+    }
     // In the order that leaves no row referring to a deleted one.
     for sql in [
         "DELETE FROM auth_codes WHERE space_id = ?",

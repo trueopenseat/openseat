@@ -4,9 +4,9 @@
 use super::events::INSERT_EVENTS;
 use super::rebuilds::update_space_in;
 use super::spaces::delete_cascade_in;
-use super::tx::End;
+use super::tx::{End, Tx, TxResult};
 use super::{PgStore, get, parsed, sql, word};
-use crate::model::{Millis, RebuildSpaceRow, Remain, RemainKind};
+use crate::model::{Millis, RebuildSpaceRow, Remain, RemainKind, RemainLogs};
 use crate::repo::{RemainsRepo, StoreError, StoreResult};
 use openseat_types::event::Event;
 use openseat_types::id::SpaceId;
@@ -14,8 +14,8 @@ use sqlx::postgres::PgRow;
 
 /// The one statement of `insert_remain` (kind R): the row's key decides.
 const INSERT_REMAIN: &str = "INSERT INTO remains (space_id, space_name, backend, kind, item,
-        since, tries, tried_at, last_error)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        since, tries, tried_at, last_error, logs)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
      ON CONFLICT DO NOTHING";
 
 fn remain_from(row: &PgRow) -> StoreResult<Remain> {
@@ -31,7 +31,63 @@ fn remain_from(row: &PgRow) -> StoreResult<Remain> {
         tries: get(row, "tries")?,
         tried_at: get(row, "tried_at")?,
         last_error: get(row, "last_error")?,
+        logs: RemainLogs::from_text(&get::<String, _>(row, "logs")?),
     })
+}
+
+fn id_from(row: &PgRow) -> StoreResult<String> {
+    get(row, "id")
+}
+
+/// The rows of remains a deletion makes from the rows it deletes, in its
+/// transaction, before they go (C131(1), (9)): the Hub's own files of the
+/// space with the ids of its deployments' and runs' logs, and each private
+/// environment of the space on its backend. A row that is stored already
+/// is kept.
+pub(crate) async fn remains_of_cascade(tx: &mut Tx<'_>, id: &str, since: Millis) -> TxResult<()> {
+    let deployments = tx
+        .all(
+            sql("SELECT id FROM deployments WHERE space_id = $1 ORDER BY id").bind(id),
+            id_from,
+        )
+        .await?;
+    let runs = tx
+        .all(
+            sql("SELECT id FROM runs WHERE space_id = $1 ORDER BY id").bind(id),
+            id_from,
+        )
+        .await?;
+    let logs = RemainLogs {
+        deployments: deployments.iter().filter_map(|d| d.parse().ok()).collect(),
+        runs: runs.iter().filter_map(|r| r.parse().ok()).collect(),
+    };
+    tx.execute(
+        sql(
+            "INSERT INTO remains (space_id, space_name, backend, kind, item, since, tries,
+                tried_at, last_error, logs)
+             SELECT id, name, '', 'files', '', $1, 0, NULL, NULL, $2 FROM spaces WHERE id = $3
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(since)
+        .bind(logs.to_text())
+        .bind(id),
+    )
+    .await?;
+    tx.execute(
+        sql(
+            "INSERT INTO remains (space_id, space_name, backend, kind, item, since, tries,
+                tried_at, last_error, logs)
+             SELECT e.private_space_id, s.name, COALESCE(e.backend, ''), 'environment', e.key,
+                $1, 0, NULL, NULL, ''
+             FROM environments e JOIN spaces s ON s.id = e.private_space_id
+             WHERE e.private_space_id = $2
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(since)
+        .bind(id),
+    )
+    .await?;
+    Ok(())
 }
 
 /// The four columns that name a row, as stored.
@@ -56,6 +112,7 @@ fn insert(remain: &Remain) -> super::Query<'static> {
         .bind(remain.tries)
         .bind(remain.tried_at)
         .bind(remain.last_error.clone())
+        .bind(remain.logs.to_text())
 }
 
 impl RemainsRepo for PgStore {
@@ -67,6 +124,7 @@ impl RemainsRepo for PgStore {
         event: &Event,
     ) -> StoreResult<bool> {
         let key = id.to_string();
+        let since = event.created_at;
         let ids = vec![event.id.to_string()];
         let created = vec![event.created_at];
         let spaces = vec![event.space_id.map(|s| s.to_string())];
@@ -76,7 +134,7 @@ impl RemainsRepo for PgStore {
         let details = vec![event.detail.to_string()];
         let addrs = vec![event.source_addr.map(|a| a.to_string())];
         with_retry!(self, "delete_space_leaving", |tx| {
-            if !delete_cascade_in(tx, &key, revision).await? {
+            if !delete_cascade_in(tx, &key, revision, Some(since)).await? {
                 return Ok(End::Rollback(false));
             }
             tx.execute(
@@ -168,22 +226,30 @@ impl RemainsRepo for PgStore {
         })
     }
 
-    async fn update_rebuild_space_towards(
+    async fn update_rebuild_space_remains(
         &self,
         row: &RebuildSpaceRow,
         now: Millis,
-        backend: &str,
+        written: &[Remain],
+        ended: &[Remain],
     ) -> StoreResult<()> {
-        let space = row.space_id.to_string();
-        with_retry!(self, "update_rebuild_space_towards", |tx| {
+        let ended: Vec<_> = ended.iter().map(named).collect();
+        with_retry!(self, "update_rebuild_space_remains", |tx| {
             update_space_in(tx, row, now).await?;
-            tx.execute(
-                sql("DELETE FROM remains
-                     WHERE space_id = $1 AND backend = $2 AND kind = 'data'")
-                .bind(&space)
-                .bind(backend),
-            )
-            .await?;
+            for remain in written {
+                tx.execute(insert(remain)).await?;
+            }
+            for (space, backend, kind, item) in &ended {
+                tx.execute(
+                    sql("DELETE FROM remains
+                         WHERE space_id = $1 AND backend = $2 AND kind = $3 AND item = $4")
+                    .bind(space)
+                    .bind(backend)
+                    .bind(*kind)
+                    .bind(item),
+                )
+                .await?;
+            }
             Ok(End::Commit(()))
         })
     }

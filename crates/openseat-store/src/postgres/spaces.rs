@@ -470,7 +470,7 @@ impl SpaceRepo for PgStore {
     async fn delete_space_cascade(&self, id: SpaceId, revision: i64) -> StoreResult<()> {
         let id = id.to_string();
         with_retry!(self, "delete_space_cascade", |tx| {
-            if !delete_cascade_in(tx, &id, revision).await? {
+            if !delete_cascade_in(tx, &id, revision, None).await? {
                 return Ok(End::Rollback(()));
             }
             Ok(End::Commit(()))
@@ -781,12 +781,23 @@ pub(super) async fn space_exists(tx: &mut Tx<'_>, id: &str) -> TxResult<bool> {
 /// `delete_space_cascade` in the caller's transaction, from its guard on:
 /// `false`, and nothing deleted, when the space does not exist. Shared
 /// with `delete_space_leaving` (C126).
-pub(crate) async fn delete_cascade_in(tx: &mut Tx<'_>, id: &str, revision: i64) -> TxResult<bool> {
+pub(crate) async fn delete_cascade_in(
+    tx: &mut Tx<'_>,
+    id: &str,
+    revision: i64,
+    leaving: Option<Millis>,
+) -> TxResult<bool> {
     tx.guard_row(sql(LOCK_SPACE_TO_DELETE).bind(id)).await?;
     if revision_to_delete(tx, id, revision).await?.is_none() {
         return Ok(false);
     }
     keep_rebuild_rows(tx, id).await?;
+    // The rows of remains made from the rows deleted here (C131(1)). The
+    // space's row is held `FOR UPDATE`: no row that names it can be
+    // stored meanwhile.
+    if let Some(since) = leaving {
+        super::remains::remains_of_cascade(tx, id, since).await?;
+    }
     // In the order that leaves no row referring to a deleted one.
     for text in [
         "DELETE FROM auth_codes WHERE space_id = $1",

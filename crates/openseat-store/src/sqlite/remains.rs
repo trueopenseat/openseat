@@ -4,7 +4,7 @@
 use super::rebuilds::update_space_in;
 use super::spaces::delete_cascade_in;
 use super::{SqliteStore, execute, fetch_list, get, map_error, parsed, word};
-use crate::model::{Millis, RebuildSpaceRow, Remain, RemainKind};
+use crate::model::{Millis, RebuildSpaceRow, Remain, RemainKind, RemainLogs};
 use crate::repo::{RemainsRepo, StoreError, StoreResult};
 use openseat_types::event::Event;
 use openseat_types::id::SpaceId;
@@ -23,6 +23,7 @@ fn remain_from(row: &SqliteRow) -> StoreResult<Remain> {
         tries: get(row, "tries")?,
         tried_at: get(row, "tried_at")?,
         last_error: get(row, "last_error")?,
+        logs: RemainLogs::from_text(&get::<String>(row, "logs")?),
     })
 }
 
@@ -40,8 +41,8 @@ fn insert(remain: &Remain) -> super::Query<'static> {
     let (space, backend, kind, item) = named(remain);
     sqlx::query(
         "INSERT INTO remains (space_id, space_name, backend, kind, item, since, tries, tried_at,
-            last_error)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            last_error, logs)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT DO NOTHING",
     )
     .bind(space)
@@ -53,6 +54,64 @@ fn insert(remain: &Remain) -> super::Query<'static> {
     .bind(remain.tries)
     .bind(remain.tried_at)
     .bind(remain.last_error.clone())
+    .bind(remain.logs.to_text())
+}
+
+/// The rows of remains a deletion makes from the rows it deletes, in its
+/// transaction, before they go (C131(1), (9)): the Hub's own files of the
+/// space with the ids of its deployments' and runs' logs, and each private
+/// environment of the space on its backend. A row that is stored already
+/// is kept.
+pub(crate) async fn remains_of_cascade(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    id: &str,
+    since: Millis,
+) -> StoreResult<()> {
+    let ids = |table: &'static str| {
+        sqlx::query_scalar::<_, String>(match table {
+            "deployments" => "SELECT id FROM deployments WHERE space_id = ? ORDER BY id",
+            _ => "SELECT id FROM runs WHERE space_id = ? ORDER BY id",
+        })
+        .bind(id.to_owned())
+    };
+    let deployments = ids("deployments")
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_error)?;
+    let runs = ids("runs").fetch_all(&mut **tx).await.map_err(map_error)?;
+    let logs = RemainLogs {
+        deployments: deployments.iter().filter_map(|d| d.parse().ok()).collect(),
+        runs: runs.iter().filter_map(|r| r.parse().ok()).collect(),
+    };
+    execute(
+        sqlx::query(
+            "INSERT INTO remains (space_id, space_name, backend, kind, item, since, tries,
+                tried_at, last_error, logs)
+             SELECT id, name, '', 'files', '', ?, 0, NULL, NULL, ? FROM spaces WHERE id = ?
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(since)
+        .bind(logs.to_text())
+        .bind(id.to_owned()),
+        &mut **tx,
+    )
+    .await?;
+    execute(
+        sqlx::query(
+            "INSERT INTO remains (space_id, space_name, backend, kind, item, since, tries,
+                tried_at, last_error, logs)
+             SELECT e.private_space_id, s.name, COALESCE(e.backend, ''), 'environment', e.key,
+                ?, 0, NULL, NULL, ''
+             FROM environments e JOIN spaces s ON s.id = e.private_space_id
+             WHERE e.private_space_id = ?
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(since)
+        .bind(id.to_owned()),
+        &mut **tx,
+    )
+    .await?;
+    Ok(())
 }
 
 impl RemainsRepo for SqliteStore {
@@ -64,7 +123,7 @@ impl RemainsRepo for SqliteStore {
         event: &Event,
     ) -> StoreResult<bool> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        if !delete_cascade_in(&mut tx, &id.to_string(), revision).await? {
+        if !delete_cascade_in(&mut tx, &id.to_string(), revision, Some(event.created_at)).await? {
             return Ok(false);
         }
         execute(
@@ -162,21 +221,33 @@ impl RemainsRepo for SqliteStore {
             > 0)
     }
 
-    async fn update_rebuild_space_towards(
+    async fn update_rebuild_space_remains(
         &self,
         row: &RebuildSpaceRow,
         now: Millis,
-        backend: &str,
+        written: &[Remain],
+        ended: &[Remain],
     ) -> StoreResult<()> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         update_space_in(&mut tx, row, now).await?;
-        execute(
-            sqlx::query("DELETE FROM remains WHERE space_id = ? AND backend = ? AND kind = 'data'")
-                .bind(row.space_id.to_string())
-                .bind(backend.to_owned()),
-            &mut *tx,
-        )
-        .await?;
+        for remain in written {
+            execute(insert(remain), &mut *tx).await?;
+        }
+        for remain in ended {
+            let (space, backend, kind, item) = named(remain);
+            execute(
+                sqlx::query(
+                    "DELETE FROM remains
+                     WHERE space_id = ? AND backend = ? AND kind = ? AND item = ?",
+                )
+                .bind(space)
+                .bind(backend)
+                .bind(kind)
+                .bind(item),
+                &mut *tx,
+            )
+            .await?;
+        }
         tx.commit().await.map_err(map_error)
     }
 }

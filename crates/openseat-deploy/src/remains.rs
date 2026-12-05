@@ -1,58 +1,75 @@
-//! What deletions and moves still have to remove (stage 4, C126).
+//! What deletions and moves still have to remove (stage 4, C126, C131).
 //!
 //! A deletion writes, in the one store step that deletes the space's rows,
 //! a row of remains for each thing of the space still to be removed: its
 //! data on each backend that may hold some, each private environment, and
-//! the Hub's own files of the space. A move that could not remove what it
-//! left on a backend writes one for that backend. Each removal is tried by
-//! itself and deletes its row once what it names is gone; one that fails
-//! leaves its row with the error and the count of tries. The start of the
-//! Hub and the housekeeping try the rows again, a bounded number per pass,
-//! oldest try first, and `admin status` names every row.
+//! the Hub's own files of the space with its logs. The store makes the rows
+//! of the environments and of the files from the rows it deletes (C131(1)).
+//! A move writes the rows for the place it is about to put data on and for
+//! the place it leaves with the phase that begins it, and deletes a row
+//! when its place is known to hold nothing of the space or has become the
+//! space's own (C131(2)). Each removal is tried by itself and deletes its
+//! row once what it names is gone; one that fails leaves its row with the
+//! error and the count of tries. The start of the Hub and the housekeeping
+//! try the rows again, a bounded number per pass, the one looked at
+//! longest ago first; every look at a row is noted as its last try, also
+//! when the row only waits (C131(4)). `admin status` names every row.
 //!
-//! The data of a space that still lives is removed only under the space's
-//! gate, and only while no version of the space and no move of it names
-//! that backend: a row of remains never leads to the removal of data the
-//! space uses. A move towards a backend deletes the row for it in the
-//! store write that records the move's first phase.
+//! Every removal holds the space's gate. The data of a space that still
+//! lives is removed only while no version of the space and no move of it
+//! names that backend: a row of remains never leads to the removal of data
+//! the space uses. The space's container-side id is released only where a
+//! row of its data was really deleted, under the gate (C131(9)).
 
 use crate::util::remove_tree;
 use crate::{Deployer, locked};
 use openseat_exec::error::Error as Kind;
-use openseat_store::model::{Remain, RemainKind};
+use openseat_store::model::{Millis, Remain, RemainKind};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::error::{Error, Result};
 use openseat_types::id::SpaceId;
-use serde_json::json;
 use std::path::Path;
+use std::time::Duration;
 
 /// How many rows of remains one pass of the start or the housekeeping
-/// works on at most. Each can take up to [`crate::moving::DELETION_WAIT`]
-/// while its backend answers `busy`.
+/// works on at most. A deleted space's data or environment can take up to
+/// [`crate::moving::DELETION_WAIT`] while its backend answers `busy`.
 pub const PER_PASS: u32 = 20;
+
+/// How long a deletion tries its removals in all before it answers
+/// (C131(7)): what is not gone by then is the housekeeping's.
+pub const INLINE: Duration = Duration::from_secs(10);
 
 /// How many rows `admin status` names at most.
 const NAMED_MOST: u32 = 200;
 
+/// What names one row: its space, backend, kind and key.
+pub(crate) type RowKey = (SpaceId, String, &'static str, String);
+
+fn row_key(row: &Remain) -> RowKey {
+    (
+        row.space_id,
+        row.backend.clone().unwrap_or_default(),
+        row.kind.as_str(),
+        row.key.clone().unwrap_or_default(),
+    )
+}
+
 /// What one pass over rows of remains did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RemainsPass {
-    /// Rows whose thing is gone now, and the rows ended because their
-    /// backend is no longer configured.
+    /// Rows whose thing is gone now.
     pub removed: u64,
     /// One line per row that still waits, with why.
     pub errors: Vec<String>,
-    /// What each row that still waits names, with why.
-    pub waiting: Vec<(String, String)>,
+    /// Each row that still waits, with why.
+    pub waiting: Vec<(Remain, String)>,
 }
 
 /// How the work on one row ended.
 enum Outcome {
     /// What it names is gone, and so is the row.
     Removed,
-    /// Its backend is no longer configured: the row was ended, with an
-    /// event.
-    Dropped,
     /// It waits for a later pass, with why.
     Waits(String),
 }
@@ -66,16 +83,30 @@ pub(crate) fn what(row: &Remain) -> String {
             "its environment `{}` on `{on}`",
             row.key.as_deref().unwrap_or_default()
         ),
-        RemainKind::Files => "its files on the Hub (held archives, outputs, bundles)".to_owned(),
+        RemainKind::Files => {
+            "its files on the Hub (logs, held archives, outputs, bundles)".to_owned()
+        }
     }
 }
 
-/// What the caller of a deletion is told when things of the space wait
-/// (C122, C126(5)).
-pub(crate) fn waiting_message(name: &str, waiting: &[(String, String)]) -> String {
+/// What a row names, for a space's owner: no path of the Hub and no key.
+fn owner_what(row: &Remain) -> String {
+    match row.kind {
+        RemainKind::Data => format!(
+            "its data on the backend `{}`",
+            row.backend.as_deref().unwrap_or_default()
+        ),
+        RemainKind::Environment => "a private environment of it".to_owned(),
+        RemainKind::Files => "its files on the Hub".to_owned(),
+    }
+}
+
+/// What an administrator who deleted a space is told when things of it
+/// wait (C126(5)): each thing and why.
+pub(crate) fn waiting_message(name: &str, waiting: &[(Remain, String)]) -> String {
     let things = waiting
         .iter()
-        .map(|(what, why)| format!("{what}: {why}"))
+        .map(|(row, why)| format!("{}: {why}", what(row)))
         .collect::<Vec<_>>()
         .join("; ");
     format!(
@@ -86,6 +117,24 @@ pub(crate) fn waiting_message(name: &str, waiting: &[(String, String)]) -> Strin
     )
 }
 
+/// What an owner who is not an administrator is told (C131(7)): which
+/// kinds of things are still being removed, without the Hub's paths and
+/// without a command only an administrator can run.
+pub(crate) fn owner_message(name: &str, waiting: &[(Remain, String)]) -> String {
+    let mut things: Vec<String> = Vec::new();
+    for (row, _) in waiting {
+        let thing = owner_what(row);
+        if !things.contains(&thing) {
+            things.push(thing);
+        }
+    }
+    format!(
+        "space `{name}` was deleted. Some of its files are still being removed: {}. The Hub \
+         removes them by itself; its administrator sees the details",
+        things.join(", ")
+    )
+}
+
 /// Removes one leftover: a tree that is not there is gone already.
 fn remove_files(path: &Path, what: &str, errors: &mut Vec<String>) {
     if let Err(e) = remove_tree(path) {
@@ -93,154 +142,205 @@ fn remove_files(path: &Path, what: &str, errors: &mut Vec<String>) {
     }
 }
 
-/// Lets the space go from the set of spaces being worked on when dropped.
+/// Removes one log: a log that is not there is gone already.
+fn remove_log(path: &Path, errors: &mut Vec<String>) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => errors.push(format!("the log {}: {e}", path.display())),
+    }
+}
+
+/// Lets the row go from the set of rows being worked on when dropped.
 struct Working<'a, S: Store + 'static> {
     deployer: &'a Deployer<S>,
-    space: SpaceId,
+    key: RowKey,
 }
 
 impl<S: Store + 'static> Drop for Working<'_, S> {
     fn drop(&mut self) {
-        locked(&self.deployer.inner.moves.remains_working).remove(&self.space);
+        locked(&self.deployer.inner.moves.remains_working).remove(&self.key);
     }
 }
 
 impl<S: Store + 'static> Deployer<S> {
     /// The release of the space's container-side id on `backend` (C125(1),
-    /// C126(7)): called exactly where a row of remains for the space's
-    /// data on that backend is deleted because the data is gone, and
+    /// C126(7), C131(9)): called only from [`Self::end_remain`], for a row
+    /// of the space's data that is still there and that the caller deletes
+    /// next because the data is gone, while the space's gate is held, and
     /// nowhere else. It does nothing yet: the store's release of the id
     /// comes with C125(1).
     pub(crate) fn release_space_id(&self, space: SpaceId, backend: &str) {
         let _ = (space, backend);
     }
 
+    /// Ends the row of a thing that is gone, under the space's gate: for a
+    /// row of the space's data that is still stored, it releases the
+    /// space's id on the row's backend first and deletes the row after
+    /// (C131(9)), so that a release that fails would keep the row, and its
+    /// caller notes the try. A row that is gone already, ended by another,
+    /// releases nothing. Answers whether this call deleted the row.
+    pub(crate) async fn end_remain(&self, row: &Remain) -> Result<bool> {
+        let store = &self.inner.store;
+        if row.kind == RemainKind::Data
+            && let Some(backend) = row.backend.as_deref()
+        {
+            let stored = store
+                .remains_of(row.space_id)
+                .await?
+                .iter()
+                .any(|r| r.kind == RemainKind::Data && r.backend.as_deref() == Some(backend));
+            if !stored {
+                return Ok(false);
+            }
+            self.release_space_id(row.space_id, backend);
+        }
+        Ok(store.delete_remain(row).await?)
+    }
+
+    /// Notes a look at a row (C131(4)): one more try, now, with why it
+    /// waits. A row that is gone meanwhile is left so.
+    pub(crate) async fn note_look(&self, row: &Remain, why: &str) {
+        match self.inner.store.note_remain_try(row, self.now(), why).await {
+            Ok(()) | Err(StoreError::NotFound) => {}
+            Err(e) => {
+                tracing::warn!(space = %row.space_name, "a look at a row of remains could not be noted: {e}");
+            }
+        }
+    }
+
     /// One pass of the start or the housekeeping over the rows of remains:
-    /// at most [`PER_PASS`] rows, oldest try first.
+    /// at most [`PER_PASS`] rows, the one looked at longest ago first.
     pub async fn remains_pass(&self) -> Result<RemainsPass> {
         let rows = self.inner.store.list_remains(PER_PASS).await?;
-        Ok(self.work_on_remains(&rows).await)
+        Ok(self.work_on_remains(&rows, false, None).await)
     }
 
     /// Works on each of `rows`, each by itself: one that fails does not
-    /// stop the others (C126(3)).
-    pub(crate) async fn work_on_remains(&self, rows: &[Remain]) -> RemainsPass {
+    /// stop the others (C126(3)). `held` when the caller holds the gate of
+    /// the rows' space. With `until`, no row is begun and `busy` is not
+    /// asked again after that time: the rows not tried are the
+    /// housekeeping's (C131(7)).
+    pub(crate) async fn work_on_remains(
+        &self,
+        rows: &[Remain],
+        held: bool,
+        until: Option<Millis>,
+    ) -> RemainsPass {
         let mut pass = RemainsPass::default();
         for row in rows {
-            match self.work_on_remain(row).await {
-                Outcome::Removed | Outcome::Dropped => pass.removed += 1,
+            let outcome = if until.is_some_and(|until| self.now() >= until) {
+                Outcome::Waits("not tried yet; the Hub removes it in its housekeeping".to_owned())
+            } else {
+                self.work_on_remain(row, held, until).await
+            };
+            match outcome {
+                Outcome::Removed => pass.removed += 1,
                 Outcome::Waits(why) => {
                     pass.errors.push(format!(
                         "remains of space `{}`: {}: {why}",
                         row.space_name,
                         what(row)
                     ));
-                    pass.waiting.push((what(row), why));
+                    pass.waiting.push((row.clone(), why));
                 }
             }
         }
         pass
     }
 
-    /// Removes what one row names and deletes the row, or notes the try.
-    async fn work_on_remain(&self, row: &Remain) -> Outcome {
+    /// Removes what one row names and deletes the row, under the space's
+    /// gate; or notes the look, with why the row waits.
+    async fn work_on_remain(&self, row: &Remain, held: bool, until: Option<Millis>) -> Outcome {
         let inner = &self.inner;
-        // One worker per space at a time: a second one leaves it.
-        if !locked(&inner.moves.remains_working).insert(row.space_id) {
-            return Outcome::Waits("another removal of the space is under way".to_owned());
+        // Two removals at once are kept apart by row (C131(9)).
+        let key = row_key(row);
+        if !locked(&inner.moves.remains_working).insert(key.clone()) {
+            return self
+                .waits(row, "another removal of it is under way".to_owned())
+                .await;
         }
         let _working = Working {
             deployer: self,
-            space: row.space_id,
+            key,
         };
-        // A backend that is no longer configured: nothing can be removed
-        // there, and the row ends, with an event that says so (C126(4)).
+        // Every removal holds the space's gate; it is not waited for.
+        let gate = if held {
+            None
+        } else {
+            match self.gate(row.space_id).try_lock_owned() {
+                Ok(gate) => Some(gate),
+                Err(_) => {
+                    return self
+                        .waits(
+                            row,
+                            "a change, a move or a deletion of the space holds it".to_owned(),
+                        )
+                        .await;
+                }
+            }
+        };
+        // A backend that is not configured: nothing can be removed there.
+        // The row is kept and named (C131(8)).
         if let Some(backend) = row.backend.as_deref()
             && let Err(e) = inner.backends.configured(Some(backend))
             && matches!(Kind::of(&e), Some(Kind::Missing(_)))
         {
-            return self.drop_remain(row, backend).await;
+            return self
+                .waits(
+                    row,
+                    format!(
+                        "the backend `{backend}` is not configured; the row stays until it is \
+                         configured again"
+                    ),
+                )
+                .await;
         }
         let space = match inner.store.space(row.space_id).await {
             Ok(space) => space,
-            Err(e) => return Outcome::Waits(Error::from(e).message),
+            Err(e) => return self.waits(row, Error::from(e).message).await,
         };
+        let deleted = space.is_none();
         let removed = match space {
-            None => self.remove_deleted(row).await,
-            Some(_) => match self.remove_living(row).await {
-                Ok(true) => Ok(()),
-                // Something names the backend, or the space's gate is held:
-                // left for a later pass, and not counted as a try.
-                Ok(false) => {
-                    return Outcome::Waits(
-                        "the space still lives, and its gate is held or a version or a move of \
-                         it names that backend"
-                            .to_owned(),
-                    );
-                }
-                Err(e) => Err(e),
-            },
+            None => self.remove_deleted(row, until).await.map(|()| true),
+            Some(_) => self.remove_living(row).await,
         };
-        match removed {
-            Ok(()) => {
-                match inner.store.delete_remain(row).await {
-                    Ok(_) => {}
-                    Err(e) => return Outcome::Waits(Error::from(e).message),
-                }
-                if row.kind == RemainKind::Data
-                    && let Some(backend) = row.backend.as_deref()
-                {
-                    self.release_space_id(row.space_id, backend);
-                }
-                Outcome::Removed
+        let outcome = match removed {
+            Ok(true) => match self.end_remain(row).await {
+                Ok(_) => Outcome::Removed,
+                Err(e) => self.waits(row, e.message).await,
+            },
+            Ok(false) => {
+                self.waits(
+                    row,
+                    "the space still lives, and a version or a move of it names that backend"
+                        .to_owned(),
+                )
+                .await
             }
             Err(e) => {
                 tracing::warn!(space = %row.space_name, "{} could not be removed yet: {}; the Hub tries again", what(row), e.message);
-                match inner
-                    .store
-                    .note_remain_try(row, self.now(), &e.message)
-                    .await
-                {
-                    Ok(()) | Err(StoreError::NotFound) => {}
-                    Err(stored) => {
-                        tracing::warn!(space = %row.space_name, "a try of a row of remains could not be noted: {stored}");
-                    }
-                }
-                Outcome::Waits(e.message)
+                self.waits(row, e.message).await
+            }
+        };
+        if let Some(gate) = gate {
+            drop(gate);
+            if deleted {
+                self.forget_gate(row.space_id);
             }
         }
+        outcome
     }
 
-    /// Ends a row whose backend is no longer configured (C126(4)).
-    async fn drop_remain(&self, row: &Remain, backend: &str) -> Outcome {
-        if let Err(e) = self.inner.store.delete_remain(row).await {
-            return Outcome::Waits(Error::from(e).message);
-        }
-        tracing::warn!(space = %row.space_name, backend = %backend, "{} is not removed: the backend is no longer configured, and data of the space may remain there", what(row));
-        self.event(
-            "space.remains_dropped",
-            row.space_id,
-            None,
-            None,
-            json!({
-                "name": row.space_name,
-                "backend": backend,
-                "kind": row.kind.as_str(),
-                "key": row.key,
-                "message": format!(
-                    "the backend `{backend}` is no longer configured: {} of the deleted or \
-                     moved space `{}` may remain there",
-                    what(row),
-                    row.space_name
-                ),
-            }),
-        );
-        Outcome::Dropped
+    /// A row that waits: the look is noted (C131(4)).
+    async fn waits(&self, row: &Remain, why: String) -> Outcome {
+        self.note_look(row, &why).await;
+        Outcome::Waits(why)
     }
 
     /// Removes what a row of a deleted space names. `busy` is asked again
-    /// as a deletion asks it (C122(3)).
-    async fn remove_deleted(&self, row: &Remain) -> Result<()> {
+    /// as a deletion asks it (C122(3)), up to `until` when given.
+    async fn remove_deleted(&self, row: &Remain, until: Option<Millis>) -> Result<()> {
         let inner = &self.inner;
         let space = row.space_id;
         match row.kind {
@@ -253,7 +353,7 @@ impl<S: Store + 'static> Deployer<S> {
                 // first (C114); a kind that does not move has none.
                 if backends.moves(backend).await? {
                     match self
-                        .busy_again(|| backends.take_space(backend, space))
+                        .busy_again(until, || backends.take_space(backend, space))
                         .await
                     {
                         Ok(_) => {}
@@ -265,14 +365,14 @@ impl<S: Store + 'static> Deployer<S> {
                         Err(e) => return Err(e),
                     }
                 }
-                self.busy_again(|| backends.remove_space_on(Some(backend), space))
+                self.busy_again(until, || backends.remove_space_on(Some(backend), space))
                     .await
             }
             RemainKind::Environment => {
                 let Some(key) = row.key.as_deref() else {
                     return Ok(());
                 };
-                self.busy_again(|| {
+                self.busy_again(until, || {
                     inner
                         .backends
                         .remove_environment_on(row.backend.as_deref(), key)
@@ -281,8 +381,23 @@ impl<S: Store + 'static> Deployer<S> {
             }
             RemainKind::Files => {
                 let layout = inner.layout.clone();
+                let logs: Vec<_> = row
+                    .logs
+                    .deployments
+                    .iter()
+                    .map(|id| inner.logs.path(*id))
+                    .chain(
+                        row.logs
+                            .runs
+                            .iter()
+                            .map(|id| openseat_exec::runs::run_log(&inner.layout, *id)),
+                    )
+                    .collect();
                 let errors = tokio::task::spawn_blocking(move || {
                     let mut errors = Vec::new();
+                    for log in &logs {
+                        remove_log(log, &mut errors);
+                    }
                     remove_files(&layout.held_dir(space), "the held archives", &mut errors);
                     remove_files(&layout.outputs(space), "the outputs", &mut errors);
                     if let Some(bundles) = layout
@@ -305,31 +420,23 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// Removes the data a move left on a backend of a space that lives
-    /// (C126(6)): only under the space's gate, which is not waited for,
-    /// and only while no version of the space, its record, and no move of
-    /// it, in this process or in the store, names that backend. Nothing is
-    /// taken: what lies with the Hub's user may be the space's own data.
+    /// (C126(6)), under the space's gate, which the caller holds, and only
+    /// while no version of the space, its record, and no move of it, in
+    /// this process or in the store, names that backend. Nothing is taken:
+    /// what lies with the Hub's user may be the space's own data. One call,
+    /// without asking again on `busy`, so that the gate is not kept long.
     /// `false` when the row is left for a later pass.
     async fn remove_living(&self, row: &Remain) -> Result<bool> {
-        let inner = &self.inner;
-        let space = row.space_id;
         let (RemainKind::Data, Some(backend)) = (row.kind, row.backend.as_deref()) else {
             return Ok(false);
         };
-        let Ok(gate) = self.gate(space).try_lock_owned() else {
-            return Ok(false);
-        };
-        // Read again under the gate: a deletion that came first holds it.
-        if inner.store.space(space).await?.is_none() {
-            drop(gate);
-            return self.remove_deleted(row).await.map(|()| true);
-        }
-        if self.names_backend(space, backend).await? {
+        if self.names_backend(row.space_id, backend).await? {
             return Ok(false);
         }
-        self.busy_again(|| inner.backends.remove_space_on(Some(backend), space))
+        self.inner
+            .backends
+            .remove_space_on(Some(backend), row.space_id)
             .await?;
-        drop(gate);
         Ok(true)
     }
 
@@ -357,64 +464,66 @@ impl<S: Store + 'static> Deployer<S> {
             .is_some_and(|(_, (from, to))| from == backend || to == backend))
     }
 
-    /// The data a move left on `backend` of a space that lives on (C126(6)):
-    /// a row of remains names it before it is removed, and goes once it is
-    /// gone. A removal that fails leaves the row, with the error, for the
-    /// housekeeping; `error`, when given, is why the move did not remove
-    /// it, and nothing is tried now.
-    pub(crate) async fn remains_of_move(
-        &self,
-        space: SpaceId,
-        name: &str,
-        backend: &str,
-        error: Option<&Error>,
-    ) {
-        let inner = &self.inner;
-        let row = Remain::new(
+    /// The row of the space's data on `backend`, as a move writes it.
+    pub(crate) fn data_row(&self, space: SpaceId, name: &str, backend: &str) -> Remain {
+        Remain::new(
             space,
             name,
             Some(backend),
             RemainKind::Data,
             None,
             self.now(),
-        );
-        let stored = match inner.store.insert_remain(&row).await {
-            Ok(_) => true,
-            Err(e) => {
-                tracing::warn!(space = %name, backend = %backend, "a row of remains for what a move left could not be written: {e}");
-                false
-            }
-        };
+        )
+    }
+
+    /// Removes the data a move left on `backend` of a space that lives on
+    /// (C126(6)), whose row of remains is stored. The row goes once the
+    /// data is gone, under the space's gate: `held` when the caller holds
+    /// it, else it is taken if it is free, and otherwise the row is left to
+    /// the housekeeping. A removal that fails leaves the row with the
+    /// error. `error`, when given, is why the move did not remove it, and
+    /// nothing is tried now.
+    pub(crate) async fn remove_left(&self, row: &Remain, held: bool, error: Option<&Error>) {
+        let backend = row.backend.as_deref().unwrap_or_default();
         let failed = match error {
             Some(error) => error.clone(),
-            None => match inner.backends.remove_space_on(Some(backend), space).await {
+            None => match self
+                .inner
+                .backends
+                .remove_space_on(Some(backend), row.space_id)
+                .await
+            {
                 Ok(()) => {
-                    if stored && let Err(e) = inner.store.delete_remain(&row).await {
-                        tracing::warn!(space = %name, backend = %backend, "a row of remains could not be deleted: {e}; the housekeeping deletes it");
-                        return;
+                    let gate = if held {
+                        None
+                    } else {
+                        match self.gate(row.space_id).try_lock_owned() {
+                            Ok(gate) => Some(gate),
+                            // The housekeeping finds nothing to remove and
+                            // deletes the row under the gate.
+                            Err(_) => return,
+                        }
+                    };
+                    if let Err(e) = self.end_remain(row).await {
+                        tracing::warn!(space = %row.space_name, backend = %backend, "a row of remains could not be ended: {}; the housekeeping ends it", e.message);
+                        self.note_look(row, &e.message).await;
                     }
-                    self.release_space_id(space, backend);
+                    drop(gate);
                     return;
                 }
                 Err(e) => e,
             },
         };
-        tracing::warn!(space = %name, backend = %backend, "what the move left there could not be removed: {}; the housekeeping tries again", failed.message);
-        if stored
-            && let Err(e) = inner
-                .store
-                .note_remain_try(&row, self.now(), &failed.message)
-                .await
-        {
-            tracing::warn!(space = %name, "a try of a row of remains could not be noted: {e}");
-        }
+        tracing::warn!(space = %row.space_name, backend = %backend, "what the move left there could not be removed: {}; the housekeeping tries again", failed.message);
+        self.note_look(row, &failed.message).await;
     }
 
     /// Each row of remains, for `admin status` (C126(4)): its space,
     /// backend and kind, since when (the row's own time), and its last
-    /// error.
+    /// look with why it waits. Rows of a backend that is not configured are
+    /// named too (C131(8)).
     pub async fn remains_warnings(&self) -> Vec<String> {
-        let rows = match self.inner.store.list_remains(NAMED_MOST).await {
+        let rows = match self.inner.store.list_remains(NAMED_MOST + 1).await {
             Ok(rows) => rows,
             Err(e) => {
                 return vec![format!(
@@ -423,8 +532,10 @@ impl<S: Store + 'static> Deployer<S> {
                 )];
             }
         };
+        let more = rows.len() > NAMED_MOST as usize;
         let mut lines: Vec<String> = rows
             .iter()
+            .take(NAMED_MOST as usize)
             .map(|row| {
                 let tried = match (row.tried_at, row.last_error.as_deref()) {
                     (Some(at), Some(error)) => format!(
@@ -443,7 +554,7 @@ impl<S: Store + 'static> Deployer<S> {
                 )
             })
             .collect();
-        if rows.len() >= NAMED_MOST as usize {
+        if more {
             lines.push(format!(
                 "more than {NAMED_MOST} rows of remains wait; the first {NAMED_MOST} are named"
             ));

@@ -20,9 +20,9 @@ pub(crate) const INSERT_REBUILD: &str = "INSERT INTO rebuilds (id, created_at, u
 /// space's row is held `FOR KEY SHARE`, so that a delete of the space
 /// waits and then finds this row, which it keeps with the space's name.
 const INSERT_REBUILD_SPACE: &str = "INSERT INTO rebuild_spaces (rebuild_id, space_id, space_name,
-        position, state, phase, deployment_id, reason, held_since)
+        position, state, phase, deployment_id, reason, held_since, from_backend)
      SELECT $1::text, id, $2::text, $3::bigint, $4::text, $5::text, $6::text, $7::text,
-        $9::bigint
+        $9::bigint, $10::text
      FROM spaces WHERE id = $8
      FOR KEY SHARE";
 
@@ -54,6 +54,7 @@ fn rebuild_space_from(row: &PgRow) -> StoreResult<RebuildSpaceRow> {
         deployment_id: parsed_opt(row, "deployment_id")?,
         reason: get(row, "reason")?,
         held_since: get(row, "held_since")?,
+        from_backend: get(row, "from_backend")?,
     })
 }
 
@@ -151,7 +152,8 @@ impl RebuildRepo for PgStore {
                             .bind(space.deployment_id.map(|d| d.to_string()))
                             .bind(space.reason.clone())
                             .bind(space.space_id.to_string())
-                            .bind(space.held_since),
+                            .bind(space.held_since)
+                            .bind(space.from_backend.clone()),
                     )
                     .await?;
                 if stored == 0 {
@@ -339,7 +341,7 @@ pub(crate) async fn update_space_in(
         .execute(
             sql(
                 "UPDATE rebuild_spaces SET state = $1, phase = $2, deployment_id = $3,
-                    reason = $4, held_since = $10
+                    reason = $4, held_since = $10, from_backend = $11
                  WHERE rebuild_id = $5 AND space_id = $6
                    AND ($7 OR ($8 AND state IN ('waiting', 'deploying'))
                         OR ($9 AND state = 'deploying'))",
@@ -353,7 +355,8 @@ pub(crate) async fn update_space_in(
             .bind(running)
             .bind(ends)
             .bind(goes_on)
-            .bind(row.held_since),
+            .bind(row.held_since)
+            .bind(row.from_backend.clone()),
         )
         .await?
         > 0;
