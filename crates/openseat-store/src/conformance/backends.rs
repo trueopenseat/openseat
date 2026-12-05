@@ -673,3 +673,136 @@ pub async fn a_rebuild_locks_a_space_as_a_request_does<S: Store>(store: &S) {
         .unwrap();
     store.lock_space(&other).await.unwrap();
 }
+
+/// Ending a rebuild together with its waiting spaces, and finding the
+/// rebuilds that are over with a space that has not ended.
+pub async fn ending_a_rebuild_with_its_waiting_spaces<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let a = space("a", &ada);
+    let b = space("b", &ada);
+    let c = space("c", &ada);
+    for sp in [&a, &b, &c] {
+        store.insert_space(sp).await.unwrap();
+    }
+    let first = rebuild(&ada);
+    let mut done = rebuild_space(&first, &a, 0);
+    done.state = RebuildSpaceState::Succeeded;
+    let mut begun = rebuild_space(&first, &b, 1);
+    begun.state = RebuildSpaceState::Deploying;
+    let rows = [done.clone(), begun.clone(), rebuild_space(&first, &c, 2)];
+    assert!(store.insert_rebuild(&first, &rows).await.unwrap());
+    assert_eq!(store.unsettled_rebuilds().await.unwrap(), Vec::new());
+
+    // What is no end is refused, and changes nothing.
+    for (state, waiting) in [
+        (RebuildState::Running, RebuildSpaceState::Skipped),
+        (RebuildState::Cancelled, RebuildSpaceState::Waiting),
+        (RebuildState::Cancelled, RebuildSpaceState::Deploying),
+        (RebuildState::Cancelled, RebuildSpaceState::Succeeded),
+    ] {
+        assert_eq!(
+            store
+                .end_rebuild(first.id, state, waiting, "no", T0 + 1)
+                .await,
+            Err(StoreError::Conflict),
+            "{state:?} {waiting:?}"
+        );
+    }
+    assert_eq!(
+        store
+            .end_rebuild(
+                RebuildId::new(),
+                RebuildState::Cancelled,
+                RebuildSpaceState::Skipped,
+                "no",
+                T0
+            )
+            .await,
+        Err(StoreError::NotFound)
+    );
+    let (running, _) = store.running_rebuild().await.unwrap().unwrap();
+    assert_eq!(running, first);
+
+    // One step: the rebuild ends, the waiting space with it; the one
+    // deploying and the one that ended keep their state.
+    let (ended, spaces) = store
+        .end_rebuild(
+            first.id,
+            RebuildState::Cancelled,
+            RebuildSpaceState::Skipped,
+            "the rebuild was cancelled",
+            T0 + 2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ended.state, RebuildState::Cancelled);
+    assert_eq!(ended.updated_at, T0 + 2);
+    assert_eq!(ended.revision, 2);
+    let mut skipped = rebuild_space(&first, &c, 2);
+    skipped.state = RebuildSpaceState::Skipped;
+    skipped.reason = Some("the rebuild was cancelled".to_owned());
+    assert_eq!(spaces, vec![done.clone(), begun.clone(), skipped.clone()]);
+    assert_eq!(
+        store.rebuild(first.id).await.unwrap(),
+        Some((ended.clone(), spaces.clone()))
+    );
+    assert_eq!(store.running_rebuild().await.unwrap(), None);
+    // Once over, it is not ended again.
+    assert_eq!(
+        store
+            .end_rebuild(
+                first.id,
+                RebuildState::Finished,
+                RebuildSpaceState::Failed,
+                "no",
+                T0 + 3
+            )
+            .await,
+        Err(StoreError::Conflict)
+    );
+
+    // Over, with a space still deploying: it is found until that space
+    // takes its end. A running rebuild and one that is settled are not.
+    let second = rebuild(&ada);
+    assert!(
+        store
+            .insert_rebuild(&second, &[rebuild_space(&second, &a, 0)])
+            .await
+            .unwrap()
+    );
+    let settled = RebuildRow {
+        state: RebuildState::Finished,
+        ..rebuild(&ada)
+    };
+    let mut ended_row = rebuild_space(&settled, &a, 0);
+    ended_row.state = RebuildSpaceState::Failed;
+    assert!(store.insert_rebuild(&settled, &[ended_row]).await.unwrap());
+    let left = RebuildRow {
+        created_at: T0 + 10,
+        state: RebuildState::Finished,
+        ..rebuild(&ada)
+    };
+    assert!(
+        store
+            .insert_rebuild(&left, &[rebuild_space(&left, &b, 0)])
+            .await
+            .unwrap()
+    );
+    let found = store.unsettled_rebuilds().await.unwrap();
+    assert_eq!(
+        found,
+        vec![
+            (ended.clone(), spaces.clone()),
+            (left.clone(), vec![rebuild_space(&left, &b, 0)]),
+        ]
+    );
+    let mut failed = begun.clone();
+    failed.state = RebuildSpaceState::Failed;
+    failed.reason = Some("the build failed".to_owned());
+    store.update_rebuild_space(&failed, T0 + 4).await.unwrap();
+    let mut gone = rebuild_space(&left, &b, 0);
+    gone.state = RebuildSpaceState::Skipped;
+    store.update_rebuild_space(&gone, T0 + 4).await.unwrap();
+    assert_eq!(store.unsettled_rebuilds().await.unwrap(), Vec::new());
+}

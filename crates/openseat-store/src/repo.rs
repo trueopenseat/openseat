@@ -26,7 +26,7 @@ use crate::model::{Activated, GoneVariant, PurgedVariant};
 use crate::model::{BackendRow, KindClash, ProtectionCheck, RebuildRow, RebuildSpaceRow};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
-use openseat_types::api::rebuilds::RebuildState;
+use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
 use openseat_types::id::{
@@ -1740,6 +1740,28 @@ pub trait RebuildRepo: Send + Sync {
         state: RebuildState,
         now: Millis,
     ) -> impl Future<Output = StoreResult<RebuildRow>> + Send;
+    /// Ends a running rebuild in `state` and, in the same step, gives each
+    /// of its spaces still `waiting` the end `waiting` (`skipped` or
+    /// `failed`) with `reason`. A space that is `deploying` keeps its
+    /// state: its deployment records its end. Returns the rebuild with its
+    /// spaces as stored. [`StoreError::Conflict`] when it is not running,
+    /// when `state` is `running`, or when `waiting` is not `skipped` or
+    /// `failed`; [`StoreError::NotFound`] when it does not exist.
+    fn end_rebuild(
+        &self,
+        id: RebuildId,
+        state: RebuildState,
+        waiting: RebuildSpaceState,
+        reason: &str,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<(RebuildRow, Vec<RebuildSpaceRow>)>> + Send;
+    /// The rebuilds that are over and still have a space `waiting` or
+    /// `deploying`, oldest first, each with its spaces in order. A Hub
+    /// that stopped at the wrong moment leaves such rows; the next one
+    /// gives them their end.
+    fn unsettled_rebuilds(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<(RebuildRow, Vec<RebuildSpaceRow>)>>> + Send;
 }
 
 /// Everything a database implementation provides.

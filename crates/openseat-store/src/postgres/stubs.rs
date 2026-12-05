@@ -20,7 +20,7 @@ use crate::repo::{
 use openseat_types::ErrorCode;
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
-use openseat_types::api::rebuilds::RebuildState;
+use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::RunState;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeploymentId, ForeignBundleId, GrantId,
@@ -954,6 +954,21 @@ impl RebuildRepo for PgStore {
         _state: RebuildState,
         _now: Millis,
     ) -> StoreResult<RebuildRow> {
+        Err(not_in_this_build())
+    }
+
+    async fn end_rebuild(
+        &self,
+        _id: RebuildId,
+        _state: RebuildState,
+        _waiting: RebuildSpaceState,
+        _reason: &str,
+        _now: Millis,
+    ) -> StoreResult<(RebuildRow, Vec<RebuildSpaceRow>)> {
+        Err(not_in_this_build())
+    }
+
+    async fn unsettled_rebuilds(&self) -> StoreResult<Vec<(RebuildRow, Vec<RebuildSpaceRow>)>> {
         Err(not_in_this_build())
     }
 }

@@ -250,6 +250,83 @@ impl RebuildRepo for SqliteStore {
             }
         }
     }
+
+    async fn end_rebuild(
+        &self,
+        id: RebuildId,
+        state: RebuildState,
+        waiting: RebuildSpaceState,
+        reason: &str,
+        now: Millis,
+    ) -> StoreResult<WithSpaces> {
+        let key = id.to_string();
+        if state == RebuildState::Running
+            || !matches!(
+                waiting,
+                RebuildSpaceState::Skipped | RebuildSpaceState::Failed
+            )
+        {
+            return match self.rebuild_on(&key, &self.readers).await? {
+                Some(_) => Err(StoreError::Conflict),
+                None => Err(StoreError::NotFound),
+            };
+        }
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let changed = execute(
+            sqlx::query(
+                "UPDATE rebuilds SET state = ?, updated_at = ?, revision = revision + 1
+                 WHERE id = ? AND state = 'running'",
+            )
+            .bind(state.as_str())
+            .bind(now)
+            .bind(key.clone()),
+            &mut *tx,
+        )
+        .await?;
+        if changed == 0 {
+            return match self.rebuild_on(&key, &mut *tx).await? {
+                Some(_) => Err(StoreError::Conflict),
+                None => Err(StoreError::NotFound),
+            };
+        }
+        execute(
+            sqlx::query(
+                "UPDATE rebuild_spaces SET state = ?, reason = ?
+                 WHERE rebuild_id = ? AND state = 'waiting'",
+            )
+            .bind(waiting.as_str())
+            .bind(reason.to_owned())
+            .bind(key.clone()),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)?;
+        let row = self.rebuild_on(&key, &self.readers).await?;
+        self.with_spaces(row).await?.ok_or(StoreError::NotFound)
+    }
+
+    async fn unsettled_rebuilds(&self) -> StoreResult<Vec<WithSpaces>> {
+        let rows = fetch_list(
+            sqlx::query(
+                "SELECT * FROM rebuilds
+                 WHERE state <> 'running'
+                   AND EXISTS (SELECT 1 FROM rebuild_spaces
+                               WHERE rebuild_spaces.rebuild_id = rebuilds.id
+                                 AND rebuild_spaces.state IN ('waiting', 'deploying'))
+                 ORDER BY created_at, id",
+            ),
+            &self.readers,
+            rebuild_from,
+        )
+        .await?;
+        let mut found = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(with) = self.with_spaces(Some(row)).await? {
+                found.push(with);
+            }
+        }
+        Ok(found)
+    }
 }
 
 fn insert_space(space: &RebuildSpaceRow) -> super::Query<'static> {
