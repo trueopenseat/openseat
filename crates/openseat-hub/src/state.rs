@@ -178,6 +178,7 @@ impl App {
         all.extend(self.config_file_warning.get().cloned());
         all.extend(self.deployer.held_moves());
         all.extend(self.deployer.left_data());
+        all.extend(self.deployer.uncancelled_runs());
         all
     }
 

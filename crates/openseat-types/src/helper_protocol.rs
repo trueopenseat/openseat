@@ -546,6 +546,52 @@ pub fn is_run_unit(unit: &str) -> bool {
         .is_some_and(|id| run_unit(&id) == unit)
 }
 
+/// The stop time (`TimeoutStopUSec`) of a run's unit. The step that
+/// writes a run's result runs within it, and with the two seconds of an
+/// instance a slow host could end that step before it wrote the result.
+pub const RUN_STOP_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The stop time of every other unit of the Hub: an instance's, a
+/// build's, a probe's.
+pub const UNIT_STOP_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What the helper waits for a unit beyond the longest time systemd can
+/// take to stop it: for its own looks at the unit.
+pub const STOP_WAIT_MARGIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The stop time of a unit of the Hub, by its name.
+pub fn stop_time(unit: &str) -> std::time::Duration {
+    if is_run_unit(unit) {
+        RUN_STOP_TIME
+    } else {
+        UNIT_STOP_TIME
+    }
+}
+
+/// How long the helper waits for a unit to be gone after it told systemd
+/// to stop it: the longest systemd can take, and a margin.
+///
+/// systemd uses the stop time once for each stage of a stop. With no
+/// `ExecStop` (no unit of the Hub has one) these are:
+///
+/// 1. SIGTERM to the unit's processes, and a wait for them to end;
+/// 2. SIGKILL to what is left, and a wait again, as a process in an
+///    uninterruptible sleep can outlive it;
+/// 3. the `ExecStopPost` step, which writes a run's result; a unit without
+///    one passes this stage at once;
+/// 4. SIGTERM to what is still left, the step itself included when it ran
+///    out of time, and a wait;
+/// 5. SIGKILL to that, and a wait.
+///
+/// Each stage ends as soon as nothing is left to wait for, so a stop
+/// normally takes far less. At most it is five stop times for a run (50
+/// seconds) and four for any other unit (8 seconds). A run's time limit
+/// leads into the same stages.
+pub fn stop_wait(unit: &str) -> std::time::Duration {
+    let stages = if is_run_unit(unit) { 5 } else { 4 };
+    stop_time(unit) * stages + STOP_WAIT_MARGIN
+}
+
 /// Whether a unit name is one of the Hub's: an instance's, a build's or a
 /// run's.
 pub fn is_hub_unit(unit: &str) -> bool {

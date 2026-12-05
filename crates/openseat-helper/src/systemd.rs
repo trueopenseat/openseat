@@ -14,7 +14,7 @@
 //! the unit's first program runs or systemd failed to set the unit up.
 
 use crate::unit::{Handles, Unit, render};
-use openseat_types::helper_protocol::{UnitInfo, UnitState, is_hub_unit};
+use openseat_types::helper_protocol::{UnitInfo, UnitState, is_hub_unit, is_run_unit, stop_wait};
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -255,14 +255,6 @@ fn running(state: UnitState) -> bool {
     matches!(state, UnitState::Activating | UnitState::Active)
 }
 
-/// How long the unit is given to disappear once systemd was told to stop
-/// it. The unit's own stop time-out is two seconds for an instance and ten
-/// for a run (`unit::RUN_STOP_TIME_USEC`); systemd may use it twice for a
-/// run, for the wait from SIGTERM to SIGKILL and for the step that writes
-/// its result. Below the client's own time for a call (30 seconds besides
-/// the grace).
-const STOP_WAIT: Duration = Duration::from_secs(25);
-
 /// Stops a unit: asks its processes to end, waits up to `grace` for them
 /// to do so, then has systemd end what is left and forgets the unit.
 /// `poll` is how often the unit is looked at while waiting.
@@ -294,7 +286,11 @@ pub fn stop_with_grace(
         Ok(()) | Err(SystemdError::NotFound(_)) => {}
         Err(e) => return Err(e),
     }
-    let deadline = Instant::now() + STOP_WAIT;
+    // The longest systemd can take to stop the unit, and a margin
+    // (`stop_wait` says what systemd does with the unit's stop time). The
+    // Hub's client allows this, the grace and the rest of the request.
+    let wait = stop_wait(unit);
+    let deadline = Instant::now() + wait;
     loop {
         match systemd.status(unit)? {
             Some(record) if running(record.info.state) => {}
@@ -302,13 +298,19 @@ pub fn stop_with_grace(
         }
         if Instant::now() >= deadline {
             return Err(SystemdError::Failed(format!(
-                "`{unit}` is still running {STOP_WAIT:?} after systemd was told to stop it"
+                "`{unit}` is still running {wait:?} after systemd was told to stop it"
             )));
         }
         std::thread::sleep(poll);
     }
-    // A unit that ended with a failure stays known until it is reset.
-    let _ = systemd.reset_failed(unit);
+    // A unit that ended with a failure stays known until it is reset. A
+    // run's unit is not reset here: systemd's record of it may be the only
+    // record of how the run ended, when its result was not written
+    // (C128(3)). `finish_run` resets it once the end is recorded, and
+    // `remove_run` in any case.
+    if !is_run_unit(unit) {
+        let _ = systemd.reset_failed(unit);
+    }
     Ok(())
 }
 
@@ -838,7 +840,11 @@ pub mod fake {
         fail_start_of: Option<(String, String)>,
         journals: BTreeMap<String, Vec<String>>,
         network_fails: Option<NetworkFails>,
+        on_status: Option<(String, StatusHook)>,
     }
+
+    /// What a test does when the helper next asks for a unit's status.
+    type StatusHook = Box<dyn FnOnce() + Send>;
 
     /// How the network units of a test fail, and what `pasta` says then.
     #[derive(Clone, Debug)]
@@ -971,6 +977,13 @@ pub mod fake {
                 unit.to_owned(),
                 lines.iter().map(|l| (*l).to_owned()).collect(),
             );
+        }
+
+        /// The next time the helper asks for the status of `unit`, `hook`
+        /// runs first: what changes then happens between the helper's
+        /// earlier steps and its later ones.
+        pub fn on_next_status(&self, unit: &str, hook: impl FnOnce() + Send + 'static) {
+            self.state().on_status = Some((unit.to_owned(), Box::new(hook)));
         }
 
         /// Every network unit (`unit::network`) started from now on fails
@@ -1115,6 +1128,16 @@ pub mod fake {
         }
 
         fn status(&self, unit: &str) -> Result<Option<UnitRecord>> {
+            let hook = {
+                let mut state = self.state();
+                match &state.on_status {
+                    Some((of, _)) if of == unit => state.on_status.take().map(|(_, hook)| hook),
+                    _ => None,
+                }
+            };
+            if let Some(hook) = hook {
+                hook();
+            }
             Ok(self.state().units.get(unit).cloned())
         }
 
@@ -1440,6 +1463,40 @@ mod tests {
             [Call::Stop(UNIT.into()), Call::ResetFailed(UNIT.into())]
         );
         assert!(fake.units().is_empty());
+    }
+
+    /// A run's unit that failed keeps systemd's record of how its program
+    /// ended after a stop: when its result was not written, that record
+    /// is the only one (C128(3)). The unit of an instance is forgotten.
+    #[test]
+    fn a_stop_does_not_reset_a_run_unit_that_failed() {
+        let fake = FakeSystemd::new();
+        let run = openseat_types::paths::run_unit(&openseat_types::id::InstanceId::new());
+        fake.insert(
+            UnitInfo {
+                unit: run.clone(),
+                state: UnitState::Active,
+                exit_code: None,
+                signal: None,
+                oom_killed: false,
+            },
+            Some(61200),
+        );
+        fake.set_ended(&run, Some(1), None, "exit-code", Some((2, 9)));
+        stop_with_grace(&fake, &run, Duration::from_secs(5), POLL).unwrap();
+        assert_eq!(fake.calls(), [Call::Stop(run.clone())]);
+        let kept = fake.status(&run).unwrap().unwrap();
+        assert_eq!(kept.info.exit_code, Some(1));
+    }
+
+    /// The helper waits for every stage systemd can spend a unit's stop
+    /// time on, and a margin: five for a run, whose stop has a step after
+    /// it, and four for any other unit.
+    #[test]
+    fn the_wait_for_a_stop_covers_every_stage_of_it() {
+        let run = openseat_types::paths::run_unit(&openseat_types::id::InstanceId::new());
+        assert_eq!(stop_wait(&run), Duration::from_secs(55));
+        assert_eq!(stop_wait(UNIT), Duration::from_secs(13));
     }
 
     #[test]

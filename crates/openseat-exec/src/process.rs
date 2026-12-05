@@ -490,6 +490,13 @@ impl Backend for ProcessBackend {
             .mode(0o700)
             .create(&dir)
             .map_err(|e| io_error("cannot create the run's runtime directory", &e))?;
+        // The record that this backend was asked to start the run comes
+        // before anything is started (C128(6)). It is in the runtime
+        // directory, so it does not outlive a restart of the host.
+        if let Err(e) = std::fs::write(dir.join(RUN_ASKED_FILE), b"") {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(io_error("cannot record the run's start", &e));
+        }
         let started = runs::prepare_scratch_blocking(&self.layout, &spec)
             .await
             .map_err(|e| io_error("cannot make the run's directories", &e))
@@ -578,12 +585,15 @@ impl Backend for ProcessBackend {
         }
     }
 
-    /// The run's state file is written once its process was made; its
-    /// result file only after that.
+    /// The record of the start is written before the program is started,
+    /// the state file once its process was made, and the result file
+    /// only after that. All three are in the run's runtime directory: a
+    /// restart of the host removes them, and the run then reads as one
+    /// with no record of its start. This backend is for testing only.
     async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
         let dir = self.layout.run_run_dir(&run.instance_id);
         let mut known = false;
-        for name in [RUN_STATE_FILE, RUN_RESULT_FILE] {
+        for name in [RUN_ASKED_FILE, RUN_STATE_FILE, RUN_RESULT_FILE] {
             match std::fs::symlink_metadata(dir.join(name)) {
                 Ok(_) => known = true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -742,6 +752,8 @@ impl ProcessBackend {
 
 const RUN_STATE_FILE: &str = "run.json";
 const RUN_RESULT_FILE: &str = "result.json";
+/// Written, empty, before the run's program is started.
+const RUN_ASKED_FILE: &str = "asked";
 
 /// What is kept about a run that was started.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

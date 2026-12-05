@@ -848,24 +848,29 @@ Someone cancelled the run, or the deployment it belonged to.
 HTTP none. Fault: hub.
 
 The Hub found neither a result nor a unit for the run. This happens when the
-host restarts while a run is going: the message then says that the run was
-started and is gone. It also happens when the Hub stops just after it
-recorded a run as `running` and before it asked for the run to be started:
-the next Hub finds nothing of the run, the backend has no record of the
-start, and the message says that the Hub stopped before the run was
-started. A run with `retries` set is tried again; otherwise start it again
-with `openseat run <space>`.
+host restarts while a run is going: the message then says that the backend
+was asked to start the run and that its unit is gone. It also happens when
+the Hub stops just after it recorded a run as `running` and before it
+asked for the run to be started: the next Hub finds nothing of the run,
+and the message says that no record of its start was found. The `process`
+backend's record is gone after a restart of the host too, so there the
+message cannot tell the two apart. A run with `retries` set is tried
+again; otherwise start it again with `openseat run <space>`.
 
 On the `systemd` backend a run whose unit failed before it wrote its result
-is not `lost`: when systemd recorded an exit status of the run's program,
-the run is `failed` with that status, and when a signal ended the program
-it is `failed` without one. A signal, or an exit status of 0, at or after
-the run's time limit (from systemd's own times of the unit) makes the run
-`timed_out`, and an exit status of 0 before it `succeeded`. The helper
-writes such an answer as the run's result, so that it holds after the
-unit is gone; when it cannot, its log says so. Only a status systemd gives for one of its own
-set-up steps (200 to 243), or none at all, ends the run with the message
-"the run's sandbox could not be set up". The helper's log has what systemd
+is not `lost`. First, an exit at or after the run's time limit (from
+systemd's own times of the unit) makes the run `timed_out`, whatever its
+exit status or signal: a program may catch the limit's SIGTERM and exit
+with a status of its own. Before the limit, when systemd recorded an exit
+status of the run's program, the run is `failed` with that status, and
+when a signal ended the program it is `failed` without one; an exit status
+of 0 is `succeeded`. A status systemd gives for one of its own set-up steps
+(200 to 243), or none at all, ends the run with the message "the run's
+sandbox could not be set up". The helper writes each of these answers as
+the run's result, the set-up step included, so that it holds after the
+unit is gone. When it cannot write it, its log says so, and it keeps the
+unit, so that the next look reads systemd's record again and gives the
+same answer. The helper's log has what systemd
 said of the unit: its state, its own result word (`Result`), the exit
 status or signal, and how the step that writes the result ended.
 

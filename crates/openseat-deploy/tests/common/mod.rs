@@ -127,6 +127,10 @@ pub struct Scripted {
     required: Arc<Mutex<Vec<Protection>>>,
     /// The runs whose status a Hub has asked for.
     looked_at: Arc<Mutex<std::collections::HashSet<RunId>>>,
+    /// While set, a removal of a run never returns and removes nothing:
+    /// the Hub that asked for it stops there.
+    hold_removals: Arc<std::sync::atomic::AtomicBool>,
+    removals_held: Arc<AtomicUsize>,
 }
 
 impl Scripted {
@@ -139,7 +143,20 @@ impl Scripted {
             envs: Arc::new(Mutex::new(None)),
             required: Arc::new(Mutex::new(Vec::new())),
             looked_at: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            hold_removals: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            removals_held: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// While held, every removal of a run asked from now on stops the Hub
+    /// that asked for it there: it never returns, and removes nothing.
+    pub fn hold_removals(&self, hold: bool) {
+        self.hold_removals.store(hold, Ordering::SeqCst);
+    }
+
+    /// How many removals of runs were held.
+    pub fn removals_held(&self) -> usize {
+        self.removals_held.load(Ordering::SeqCst)
     }
 
     /// Whether a Hub has asked how the run is doing: a Hub that started
@@ -264,6 +281,10 @@ impl Backend for Scripted {
         Backend::finish_run(&self.fake, run, keep_output).await
     }
     async fn remove_run(&self, run: &RunRef) -> Result<()> {
+        if self.hold_removals.load(Ordering::SeqCst) {
+            self.removals_held.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
         Backend::remove_run(&self.fake, run).await
     }
     async fn hub_socket_dir(

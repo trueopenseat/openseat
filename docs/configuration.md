@@ -803,6 +803,12 @@ change is recorded as the event `backend.state_changed`.
 | `closed` | No: a first deployment fails with `backend.closed` | Go on: instances serve, runs run, redeployments, rollbacks and rebuilds work. |
 | `stopped` | No | Its instances, runs and builds under way are stopped; a build is not waited for. Its spaces answer `503` `backend.stopped` on the Hub's error page, and deployments, runs and rebuilds of them fail with `backend.stopped`. `open` starts them again. |
 
+A Hub that starts while a backend is `stopped` cancels the runs it finds
+still going on it. When the database refuses to record such a cancel, the
+Hub starts all the same, tries the cancel again about once a second until
+it is recorded, and lists the run under `warnings` in `openseat admin
+status` meanwhile, with how often it tried and why the last try failed.
+
 The default backend cannot be closed (`409` `backend.is_default`): move
 `default = true` to another entry first. It can be stopped. A new space
 without `[backend]` then fails with `backend.stopped`.

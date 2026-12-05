@@ -450,6 +450,37 @@ async fn a_run_ended_at_its_time_limit_is_timed_out_also_when_its_result_cannot_
     second.remove_run(&run).await.unwrap();
 }
 
+/// The `process` kind records that it was asked to start a run before it
+/// starts the run's program (C128(6)): the program finds the record there
+/// when it begins. The record is in the runtime directory, so a restart of
+/// the host takes it away; without it the run reads as one with no record
+/// of its start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_record_of_a_runs_start_comes_before_its_program() {
+    use openseat_exec::conformance::runs;
+    use openseat_types::spec::{RunEnd, RunStatus};
+    let fixture = Fixture::new();
+    let mut spec = fixture.harness.run_spec("");
+    let dir = fixture.layout.run_run_dir(&spec.instance_id);
+    spec.command[2] = format!("test -e '{}'", dir.join("asked").display());
+    let backend = fixture.backend();
+    let run = backend.start_run(spec).await.unwrap();
+    let status = runs::wait_ended(&backend, &run, Duration::from_secs(20)).await;
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0)
+        },
+        "the program did not find the record"
+    );
+    assert_eq!(backend.run_was_started(&run).await, Some(true));
+    // A restart of the host empties the runtime directory.
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(backend.run_was_started(&run).await, Some(false));
+    backend.remove_run(&run).await.unwrap();
+}
+
 /// A run past its time limit whose process does not end at SIGKILL gets
 /// no record of an end while the process lives: the look is an error.
 /// Once the process is gone, the next look records the end at the time
