@@ -52,6 +52,18 @@ fn served_by_helper(kind: BackendKind) -> bool {
     }
 }
 
+/// Whether content of the entry's backend runs as the Hub's own user,
+/// with nothing between it and the files the Hub can write: the `process`
+/// kind, which is for testing only.
+pub fn runs_as_hub_user(entry: &BackendConfig) -> bool {
+    match entry.kind {
+        BackendKind::Process => true,
+        BackendKind::Systemd => false,
+        #[cfg(feature = "test-kind")]
+        BackendKind::Test => false,
+    }
+}
+
 /// Whether the entry's backend is given by the test that configures it
 /// (`startup::build_with_backends`), not built here: the `test` kind of
 /// test builds. Never in a release build.

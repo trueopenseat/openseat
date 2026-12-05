@@ -1005,11 +1005,9 @@ pub async fn run(config_path: &Path) -> (String, bool) {
 /// allow_unprotected` for the next start. The Hub's user is the owner of
 /// the data directory ([`hub_uid`]).
 fn writable_config_warning(config: &HubConfig, path: &Path) -> Option<String> {
-    use openseat_types::config::BackendKind;
-    if !config
-        .backends
-        .iter()
-        .any(|entry| entry.kind == BackendKind::Process)
+    if !openseat_exec::kinds::entries(config)
+        .into_iter()
+        .any(openseat_exec::kinds::runs_as_hub_user)
     {
         return None;
     }

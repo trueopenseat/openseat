@@ -67,11 +67,8 @@ const ANSWERS: [&str; 18] = [
 ];
 
 /// The fixtures that were recorded from a real Podman 4.9.3 by
-/// `tests/research/record-podman-fixtures.sh`, on x86_64. The others are
-/// written from the documentation: the two creates whose body the review
-/// round of 4.3-C changed (their answers were recorded for the earlier
-/// body), and the network's create and inspect, until the recorder runs
-/// again. The manifest says the same, file by file.
+/// `tests/research/record-podman-fixtures.sh`, on x86_64: every answer.
+/// The manifest says the same, file by file.
 const RECORDED: &[&str] = &[
     "ping",
     "info",
@@ -80,11 +77,15 @@ const RECORDED: &[&str] = &[
     "images",
     "tag",
     "untag",
+    "create",
+    "create-absent-image",
+    "create-network",
     "start",
     "stop",
     "kill",
     "wait",
     "inspect",
+    "inspect-network",
     "list",
     "delete",
 ];

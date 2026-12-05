@@ -1,6 +1,6 @@
 {
-  "source": "documentation",
-  "note": "Written from the documentation, not recorded. The create of an instance whose space allows the network (Net::Pasta); the answer is the one recorded for create.json, with another id.",
+  "source": "recorded",
+  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
   "call": "create",
   "args": {
     "image": "bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731",
@@ -229,10 +229,10 @@
       "Content-Type": "application/json",
       "Libpod-Api-Version": "4.9.3",
       "Server": "Libpod/4.9.3 (linux)",
-      "X-Reference-Id": "0xc000790078"
+      "X-Reference-Id": "0xc00051e0f0"
     },
     "body": {
-      "Id": "5b0e3c8d1f2a4b6c9d7e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+      "Id": "d27859cc049132bb073db8df09b1c5e039d61bafcd1f845dd0d29fbe135aa1b3",
       "Warnings": []
     }
   }

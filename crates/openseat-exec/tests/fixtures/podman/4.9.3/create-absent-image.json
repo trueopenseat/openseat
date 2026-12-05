@@ -1,6 +1,6 @@
 {
-  "source": "documentation",
-  "note": "Written from the documentation, not recorded. The answer was recorded from Podman 4.9.3 on x86_64 for the body before the review round of piece 4.3-C pinned more fields; the request body is the current one and has not yet been sent to a real Podman. Run tests/research/record-podman-fixtures.sh to record it again.",
+  "source": "recorded",
+  "note": "Recorded from Podman 4.9.3 on x86_64 by tests/research/record-podman-fixtures.sh.",
   "call": "create",
   "args": {
     "image": "0000000000000000000000000000000000000000000000000000000000000000"
@@ -212,7 +212,7 @@
       "Content-Type": "application/json",
       "Libpod-Api-Version": "4.9.3",
       "Server": "Libpod/4.9.3 (linux)",
-      "X-Reference-Id": "0xc00089c010"
+      "X-Reference-Id": "0xc0006d62d0"
     },
     "body": {
       "cause": "image not known",
