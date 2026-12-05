@@ -75,7 +75,7 @@ pub async fn versions_of(
             source,
             trigger: app.store.version_trigger(v.id).await?,
             created_at: Timestamp::from_millis(v.created_at),
-            backend: None,
+            backend: v.backend,
         });
     }
     Ok(items)

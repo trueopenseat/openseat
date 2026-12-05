@@ -135,6 +135,8 @@ struct Hub {
     runtime: tokio::runtime::Runtime,
     app: Arc<App>,
     user: UserId,
+    /// The administrator's one-time password, when this Hub made it.
+    otp: Option<String>,
 }
 
 impl Hub {
@@ -144,34 +146,50 @@ impl Hub {
             .enable_all()
             .build()
             .unwrap();
+        let hub = Self::build(runtime, fakes, config(dir, with_b, b_more), with_b);
+        hub.unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// A Hub of `config`, or why its start is refused.
+    fn build(
+        runtime: tokio::runtime::Runtime,
+        fakes: &Fakes,
+        config: HubConfig,
+        with_b: bool,
+    ) -> std::result::Result<Self, String> {
         listener::install_crypto_provider();
         let mut given: Vec<(String, Arc<dyn KindBackend>)> =
             vec![("a".to_owned(), Arc::new(fakes.a.clone()))];
         if with_b {
             given.push(("b".to_owned(), Arc::new(fakes.b.clone())));
         }
-        let (app, user) = runtime.block_on(async {
+        let built = runtime.block_on(async {
             let app = startup::build_with_backends(
-                config(dir, with_b, b_more),
+                config,
                 None,
                 Arc::new(openseat_auth::SystemClock),
                 openseat_hub::eval_child::Checker::new(env!("CARGO_BIN_EXE_openseat-hub")),
                 Arc::new(openseat_dispatch::SystemClock::new()),
                 given,
             )
-            .await
-            .unwrap();
+            .await?;
             startup::recover(&app).await.unwrap();
-            let user = match app.store.user_by_name("admin").await.unwrap() {
-                Some(user) => user.id,
+            let (user, otp) = match app.store.user_by_name("admin").await.unwrap() {
+                Some(user) => (user.id, None),
                 None => {
-                    app.auth.init_admin("admin", None).await.unwrap();
-                    app.store.user_by_name("admin").await.unwrap().unwrap().id
+                    let made = app.auth.init_admin("admin", None).await.unwrap();
+                    (made.user.id, Some(made.password))
                 }
             };
-            (app, user)
+            Ok::<_, String>((app, user, otp))
         });
-        Self { runtime, app, user }
+        let (app, user, otp) = built?;
+        Ok(Self {
+            runtime,
+            app,
+            user,
+            otp,
+        })
     }
 
     fn stop(self) {
@@ -548,12 +566,19 @@ fn nothing_of_a_space_falls_through_to_another_backend() {
 /// Deployments, runs, instances and the environment's check of the two
 /// spaces on `b` refuse with `code`, and no fake is asked anything.
 fn refuses_everywhere(hub: &Hub, fakes: &Fakes, service: &Space, job: &Space, code: ErrorCode) {
+    // A deployment is refused at its plan phase, where the backend is
+    // chosen (4.1-C): on a stopped backend with `backend.stopped`, and on
+    // one that is no longer configured with `backend.unknown` (C32).
+    let deployment_code = match code {
+        ErrorCode::BackendMissing => ErrorCode::BackendUnknown,
+        code => code,
+    };
     let (got, message) = hub.deploy(service.id, &service_files_again()).unwrap_err();
-    assert_eq!(got, code, "a deployment: {message}");
+    assert_eq!(got, deployment_code, "a deployment: {message}");
     let (got, message) = hub
         .deploy(job.id, &script(&project("job", "script-bash")))
         .unwrap_err();
-    assert_eq!(got, code, "a deployment of a job: {message}");
+    assert_eq!(got, deployment_code, "a deployment of a job: {message}");
     // An instance asked for by a request.
     let acquired = hub.on(hub.app.dispatcher.acquire(service.id, Request::page()));
     assert!(acquired.lease().is_none());
@@ -701,4 +726,462 @@ fn a_backend_of_its_own_capacity_needs_its_limits() {
     );
     let app = build("max_instances = 1\n").unwrap();
     runtime.block_on(app.store.close());
+}
+
+// ---- Piece 4.1-C: choosing a backend, and its state ----
+
+/// The configuration of `config`, with `default = true` on `b`.
+fn config_b_default(dir: &Path) -> HubConfig {
+    let text = format!(
+        "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8443\"\n\
+         data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+         [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+         [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
+         [[backends]]\nname = \"a\"\nkind = \"test\"\n\
+         [[backends]]\nname = \"b\"\nkind = \"test\"\ndefault = true\n",
+        dir.display()
+    );
+    HubConfig::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// What a route answered: the status, the body, and the error's code.
+struct Answer {
+    status: u16,
+    body: serde_json::Value,
+    code: Option<String>,
+}
+
+impl Hub {
+    /// A token of the administrator with every scope, from the one-time
+    /// password this Hub made.
+    fn token(&self) -> String {
+        let otp = self.otp.clone().expect("this Hub made the administrator");
+        self.on(async {
+            let client: std::net::IpAddr = [127, 0, 0, 1].into();
+            let mut request = openseat_types::api::auth::TokenRequest {
+                username: "admin".to_owned(),
+                password: otp,
+                label: "test".to_owned(),
+                admin: true,
+                provider: None,
+            };
+            let refused = self
+                .app
+                .auth
+                .exchange_password(&request, client)
+                .await
+                .unwrap_err();
+            let change: openseat_types::api::auth::PasswordChangeRequired =
+                serde_json::from_value(refused.detail.unwrap()).unwrap();
+            let password = "a password of the test";
+            self.app
+                .auth
+                .change_password_with_token(&change.change_token, password, Some(client))
+                .await
+                .unwrap();
+            request.password = password.to_owned();
+            self.app
+                .auth
+                .exchange_password(&request, client)
+                .await
+                .unwrap()
+                .token
+        })
+    }
+
+    /// Sends one request to the API.
+    fn api(
+        &self,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Answer {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        self.on(async {
+            let mut request = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"));
+            if body.is_some() {
+                request = request.header("content-type", "application/json");
+            }
+            let body = body.map(|b| b.to_string()).unwrap_or_default();
+            let mut request = request.body(axum::body::Body::from(body)).unwrap();
+            request.extensions_mut().insert(openseat_hub::api::Ctx {
+                request_id: "test-request".to_owned(),
+                client: [127, 0, 0, 1].into(),
+                https: false,
+            });
+            let response = openseat_hub::api::router(Arc::clone(&self.app))
+                .oneshot(request)
+                .await
+                .unwrap();
+            let (parts, body) = response.into_parts();
+            let bytes = body.collect().await.unwrap().to_bytes();
+            Answer {
+                status: parts.status.as_u16(),
+                body: serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+                code: parts
+                    .extensions
+                    .get::<openseat_hub::api::ErrorMark>()
+                    .map(|mark| mark.0.code.as_str().to_owned()),
+            }
+        })
+    }
+
+    /// Sets a backend's state through the API.
+    fn set_state(&self, token: &str, name: &str, state: &str) -> Answer {
+        self.api(
+            token,
+            "POST",
+            &openseat_types::api::backends::state_path(name),
+            Some(serde_json::json!({ "state": state })),
+        )
+    }
+
+    /// What the proxy's slots answer for a page request of `space`: the
+    /// code of a refusal, or `None` when a slot or the starting page is
+    /// given.
+    fn page(&self, space: SpaceId) -> Option<ErrorCode> {
+        use openseat_proxy::{DispatcherSlots, Grant, Slots};
+        let slots = openseat_hub::state::BackendSlots {
+            slots: DispatcherSlots::new(
+                Arc::new(self.app.dispatcher.clone()),
+                Arc::new(openseat_hub::state::BackendConnector(Arc::clone(
+                    &self.app.backends,
+                ))),
+            ),
+            store: self.app.store.clone(),
+            backends: Arc::clone(&self.app.backends),
+        };
+        match self.on(slots.acquire(space, Request::page())) {
+            Grant::Refused(refusal) => Some(refusal.code),
+            Grant::Granted(_) | Grant::Wait(_) => None,
+        }
+    }
+
+    /// The `backend.state_changed` events, oldest first, as (actor, from,
+    /// to, backend).
+    fn state_changes(&self) -> Vec<(Option<UserId>, String, String, String)> {
+        use openseat_store::repo::EventRepo;
+        self.on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+        self.on(self.app.events.flush());
+        let mut events = self
+            .on(self.app.store.list_events(None, None, 500))
+            .unwrap();
+        events.reverse();
+        events
+            .into_iter()
+            .filter(|e| e.kind == "backend.state_changed")
+            .map(|e| {
+                let text = |key: &str| e.detail[key].as_str().unwrap_or_default().to_owned();
+                (e.actor_id, text("from"), text("to"), text("backend"))
+            })
+            .collect()
+    }
+
+    fn backend<'a>(list: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == name)
+            .unwrap_or_else(|| panic!("no `{name}` in {list}"))
+    }
+}
+
+fn project_on(name: &str, content_type: &str, backend: &str) -> String {
+    format!(
+        "{}\n[backend]\nname = \"{backend}\"\n",
+        project(name, content_type)
+    )
+}
+
+/// [4.1-C] `admin backends close <default>` is `409` `backend.is_default`.
+/// Closing `b` leaves its instances serving, lets a redeployment of a space
+/// on it succeed, survives a restart, and refuses a new space's first
+/// deployment. Stopping `b` stops its instances and its runs; its spaces
+/// answer `503` `backend.stopped`; `open` lets them start again. Stopping
+/// the default does the same to its spaces, and a new space without
+/// `[backend]` then fails with `backend.stopped`. Each change is a
+/// `backend.state_changed` event with its actor.
+#[test]
+fn an_administrator_closes_stops_and_opens_a_backend() {
+    let dir = temp();
+    let fakes = Fakes::new();
+    let hub = Hub::start(dir.path(), &fakes, true, "");
+    let token = hub.token();
+    let svc = hub.space("svc", "fastapi", None);
+    hub.deploy(
+        svc.id,
+        &service(&project_on("svc", "fastapi", "b"), UV_LOCK),
+    )
+    .unwrap();
+    let job = hub.space("job", "script-bash", None);
+    hub.deploy(job.id, &script(&project_on("job", "script-bash", "b")))
+        .unwrap();
+    hub.until("an instance of `svc` on b", |hub| {
+        hub.on(hub.app.dispatcher.acquire(svc.id, Request::page()))
+            .lease()
+            .is_some()
+    });
+
+    // The list: both, with their spaces and instances.
+    let list = hub.api(&token, "GET", "/api/v1/admin/backends", None);
+    assert_eq!(list.status, 200, "{}", list.body);
+    let a = Hub::backend(&list.body, "a");
+    assert_eq!(
+        (a["default"].clone(), a["state"].clone()),
+        (true.into(), "open".into())
+    );
+    let b = Hub::backend(&list.body, "b");
+    assert_eq!(b["state"], "open");
+    assert_eq!(b["spaces"], 2);
+    assert_eq!(b["kind"], "test");
+    assert_eq!(b["instances"], 1, "{b}");
+
+    // The default cannot be closed; what is not a backend is not found,
+    // and `missing` is not a state to set.
+    let refused = hub.set_state(&token, "a", "closed");
+    assert_eq!(refused.status, 409);
+    assert_eq!(refused.code.as_deref(), Some("backend.is_default"));
+    let refused = hub.set_state(&token, "nowhere", "open");
+    assert_eq!(refused.status, 404);
+    assert_eq!(refused.code.as_deref(), Some("request.not_found"));
+    let refused = hub.set_state(&token, "b", "missing");
+    assert_eq!(refused.status, 400, "{}", refused.body);
+
+    // Closed: its spaces go on, a new space is refused.
+    let closed = hub.set_state(&token, "b", "closed");
+    assert_eq!(closed.status, 200, "{}", closed.body);
+    assert_eq!(closed.body["state"], "closed");
+    assert!(
+        hub.on(hub.app.dispatcher.acquire(svc.id, Request::page()))
+            .lease()
+            .is_some()
+    );
+    hub.deploy(job.id, &script(&project_on("job", "script-bash", "b")))
+        .unwrap();
+    let new = hub.space("new", "script-bash", None);
+    let (code, message) = hub
+        .deploy(new.id, &script(&project_on("new", "script-bash", "b")))
+        .unwrap_err();
+    assert_eq!(code, ErrorCode::BackendClosed, "{message}");
+    assert_eq!(hub.on(hub.app.store.space_backend(new.id)).unwrap(), None);
+    let user = hub.user;
+    hub.stop();
+    let hub = Hub::start(dir.path(), &fakes, true, "");
+    let list = hub.api(&token, "GET", "/api/v1/admin/backends", None);
+    assert_eq!(Hub::backend(&list.body, "b")["state"], "closed");
+
+    // Stopped: its instances and its runs stop, its spaces are
+    // unavailable, a deployment is refused.
+    fakes.b.set_run_behaviour(RunBehaviour::Hangs);
+    let run = hub
+        .on(hub.app.deployer.request_run(job.id, Some(user)))
+        .unwrap();
+    hub.until("the run to start on b", |_| {
+        fakes.b.running_runs().contains(&run.id)
+    });
+    hub.until("an instance of `svc` on b", |hub| {
+        hub.on(hub.app.dispatcher.acquire(svc.id, Request::page()))
+            .lease()
+            .is_some()
+    });
+    fakes.clear();
+    let stopped = hub.set_state(&token, "b", "stopped");
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    assert_eq!(stopped.body["state"], "stopped");
+    assert_eq!(stopped.body["instances"], 0);
+    assert!(has(&fakes.b, |c| matches!(c, Call::Stop { .. })));
+    hub.until("the run to be stopped", |hub| {
+        hub.on(hub.app.deployer.run(run.id))
+            .unwrap()
+            .state
+            .is_terminal()
+    });
+    assert!(has(
+        &fakes.b,
+        |c| matches!(c, Call::StopRun { run: r } if *r == run.id)
+    ));
+    assert!(hub.app.dispatcher.status(svc.id).is_none());
+    assert_eq!(hub.page(svc.id), Some(ErrorCode::BackendStopped));
+    assert_eq!(ErrorCode::BackendStopped.http_status(), Some(503));
+    let (code, message) = hub
+        .deploy(job.id, &script(&project_on("job", "script-bash", "b")))
+        .unwrap_err();
+    assert_eq!(code, ErrorCode::BackendStopped, "{message}");
+    assert!(fakes.a.calls().is_empty(), "{:?}", fakes.a.calls());
+
+    // Open: the space starts again.
+    let opened = hub.set_state(&token, "b", "open");
+    assert_eq!(opened.status, 200, "{}", opened.body);
+    hub.until("an instance of `svc` on b again", |hub| {
+        hub.on(hub.app.dispatcher.acquire(svc.id, Request::page()))
+            .lease()
+            .is_some()
+    });
+    assert_eq!(hub.page(svc.id), None);
+
+    // The default stopped: a new space without `[backend]` is refused.
+    let on_a = hub.space("on-a", "script-bash", None);
+    assert_eq!(hub.set_state(&token, "a", "stopped").status, 200);
+    let (code, message) = hub
+        .deploy(on_a.id, &script(&project("on-a", "script-bash")))
+        .unwrap_err();
+    assert_eq!(code, ErrorCode::BackendStopped, "{message}");
+    assert_eq!(hub.set_state(&token, "a", "open").status, 200);
+    hub.deploy(on_a.id, &script(&project("on-a", "script-bash")))
+        .unwrap();
+
+    let changes = hub.state_changes();
+    let expected: Vec<(Option<UserId>, String, String, String)> = [
+        ("open", "closed", "b"),
+        ("closed", "stopped", "b"),
+        ("stopped", "open", "b"),
+        ("open", "stopped", "a"),
+        ("stopped", "open", "a"),
+    ]
+    .into_iter()
+    .map(|(from, to, name)| (Some(user), from.into(), to.into(), name.into()))
+    .collect();
+    assert_eq!(changes, expected);
+    hub.stop();
+}
+
+/// [4.1-C] With `default = true` moved onto `b` while the database records
+/// `b` as `closed`, the Hub refuses to start and names both ways out;
+/// `openseat-hub backend open b` refuses while a Hub holds the database;
+/// after it, the Hub starts.
+#[test]
+fn a_closed_default_refuses_the_start_until_it_is_opened() {
+    let dir = temp();
+    let fakes = Fakes::new();
+    let hub = Hub::start(dir.path(), &fakes, true, "");
+    let token = hub.token();
+    assert_eq!(hub.set_state(&token, "b", "closed").status, 200);
+    // The offline command does not change a database a Hub holds.
+    let refused = hub
+        .on(openseat_hub::backend_records::open_offline(
+            &config_b_default(dir.path()),
+            "b",
+        ))
+        .unwrap_err();
+    assert!(
+        refused.contains("while the Hub service is stopped"),
+        "{refused}"
+    );
+    hub.stop();
+
+    let refused = Hub::build(runtime(), &fakes, config_b_default(dir.path()), true)
+        .err()
+        .expect("a closed default refuses the start");
+    assert!(refused.contains("`b` is closed"), "{refused}");
+    assert!(refused.contains("move `default = true` back"), "{refused}");
+    assert!(refused.contains("openseat-hub backend open b"), "{refused}");
+
+    let rt = runtime();
+    let said = rt
+        .block_on(openseat_hub::backend_records::open_offline(
+            &config_b_default(dir.path()),
+            "b",
+        ))
+        .unwrap();
+    assert!(said.contains("is open (it was closed)"), "{said}");
+    drop(rt);
+    let hub = Hub::build(runtime(), &fakes, config_b_default(dir.path()), true).unwrap();
+    assert_eq!(
+        hub.on(hub.app.backends.state_of("b")).unwrap(),
+        openseat_types::api::backends::BackendState::Open
+    );
+    let changes = hub.state_changes();
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    assert_eq!(
+        (changes[1].0, changes[1].2.as_str()),
+        (None, "open"),
+        "the offline command acts for no user"
+    );
+    hub.stop();
+}
+
+/// [4.1-C] With `b`'s entry removed while a space is on it, the Hub
+/// starts; `admin backends` shows `b` `missing`; the space is
+/// `platform_changed` with `state_detail` `backend_missing`; a request to
+/// it is `503` `backend.missing`; a deployment fails with
+/// `backend.unknown`; deleting it is `503` `backend.missing`, and succeeds
+/// after the entry is put back. An entry named `b` of another kind is
+/// refused at start.
+#[test]
+fn a_space_on_a_removed_entry_is_unavailable_until_the_entry_is_back() {
+    let dir = temp();
+    let fakes = Fakes::new();
+    let hub = Hub::start(dir.path(), &fakes, true, "");
+    let token = hub.token();
+    let svc = hub.space("svc", "fastapi", None);
+    hub.deploy(
+        svc.id,
+        &service(&project_on("svc", "fastapi", "b"), UV_LOCK),
+    )
+    .unwrap();
+    hub.stop();
+
+    let hub = Hub::start(dir.path(), &fakes, false, "");
+    let list = hub.api(&token, "GET", "/api/v1/admin/backends", None);
+    assert_eq!(list.status, 200, "{}", list.body);
+    let b = Hub::backend(&list.body, "b");
+    assert_eq!(
+        (b["state"].clone(), b["spaces"].clone()),
+        ("missing".into(), 1.into())
+    );
+    let shown = hub.api(&token, "GET", "/api/v1/spaces/svc", None);
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    assert_eq!(shown.body["state"], "platform_changed");
+    assert_eq!(shown.body["state_detail"], "backend_missing");
+    assert_eq!(shown.body["backend"], "b");
+    assert_eq!(hub.page(svc.id), Some(ErrorCode::BackendMissing));
+    let (code, message) = hub
+        .deploy(
+            svc.id,
+            &service(&project_on("svc", "fastapi", "b"), UV_LOCK),
+        )
+        .unwrap_err();
+    assert_eq!(code, ErrorCode::BackendUnknown, "{message}");
+    let refused = hub.api(&token, "DELETE", "/api/v1/spaces/svc", None);
+    assert_eq!(refused.status, 503, "{}", refused.body);
+    assert_eq!(refused.code.as_deref(), Some("backend.missing"));
+    // An entry named `b` of another kind is refused.
+    let clash = hub
+        .on(openseat_hub::backend_records::at_start(
+            &hub.app.store,
+            &hub.app.config,
+            &[
+                ("a".to_owned(), "test".to_owned()),
+                ("b".to_owned(), "process".to_owned()),
+            ],
+            hub.app.now(),
+        ))
+        .unwrap_err();
+    assert!(clash.contains("`b` is of kind `process`"), "{clash}");
+    assert!(
+        fakes
+            .a
+            .calls()
+            .iter()
+            .all(|c| !matches!(c, Call::Prepare { .. } | Call::Start { .. }))
+    );
+    hub.stop();
+
+    let hub = Hub::start(dir.path(), &fakes, true, "");
+    let deleted = hub.api(&token, "DELETE", "/api/v1/spaces/svc", None);
+    assert!(deleted.status < 300, "{} {}", deleted.status, deleted.body);
+    hub.stop();
 }

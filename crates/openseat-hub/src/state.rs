@@ -5,15 +5,19 @@ use openseat_auth::Auth;
 use openseat_content::Registry;
 use openseat_deploy::spec_builder::effective_settings;
 use openseat_deploy::{AddressRule, DeployConfig, Deployer};
-use openseat_dispatch::{Dispatcher, Lease};
+use openseat_dispatch::{Dispatcher, Lease, Refusal, Request};
 use openseat_exec::set::Backends;
 use openseat_exec::{Capabilities, Established};
-use openseat_proxy::{BoxIo, Connector, Resolved, SpaceResolver, SpaceRoute};
+use openseat_proxy::{
+    BoxIo, Connector, DispatcherSlots, Grant, Resolved, Slots, SpaceResolver, SpaceRoute,
+};
 use openseat_store::model::Space;
-use openseat_store::repo::{AddressRepo, DeploymentRepo, SpaceRepo};
+use openseat_store::repo::{AddressRepo, BackendRepo, DeploymentRepo, SpaceRepo};
 use openseat_store::sqlite::{EventWriter, SqliteStore};
 use openseat_telemetry::Metrics;
+use openseat_types::ErrorCode;
 use openseat_types::api::addresses::AddressKind;
+use openseat_types::api::backends::BackendState;
 use openseat_types::config::{HubConfig, Protection};
 use openseat_types::id::SpaceId;
 use openseat_types::paths::Layout;
@@ -554,6 +558,64 @@ impl Connector for BackendConnector {
                 .await
                 .map_err(|e| io::Error::other(e.message))?;
             Ok(Box::new(stream) as BoxIo)
+        })
+    }
+}
+
+/// The proxy's slots: the dispatcher's, and for a space on a stopped or
+/// missing backend, which the dispatcher no longer runs, `503`
+/// `backend.stopped` or `backend.missing` on the error page in place of
+/// "not deployed" or the starting page (C32, C59). A granted slot is
+/// never delayed by the check.
+pub struct BackendSlots {
+    pub slots: DispatcherSlots,
+    pub store: SqliteStore,
+    pub backends: Arc<Backends>,
+}
+
+/// How long a page on a stopped or missing backend waits before it
+/// tries again.
+const BACKEND_RETRY: Duration = Duration::from_secs(60);
+
+impl BackendSlots {
+    /// Why the backend of `space` runs nothing, if it does not.
+    pub async fn backend_refusal(&self, space: SpaceId) -> Option<Refusal> {
+        let name = self.store.space_backend(space).await.ok()??;
+        let (code, message) = match self.backends.state_of(&name).await.ok()? {
+            BackendState::Stopped | BackendState::Unknown => (
+                ErrorCode::BackendStopped,
+                format!(
+                    "This space is unavailable: the administrator stopped its backend `{name}`. \
+                     It is back when the backend is opened again."
+                ),
+            ),
+            BackendState::Missing => (
+                ErrorCode::BackendMissing,
+                format!(
+                    "This space is unavailable: its backend `{name}` is not in the Hub's \
+                     configuration. It is back when the administrator puts the entry back."
+                ),
+            ),
+            BackendState::Open | BackendState::Closed => return None,
+        };
+        Some(Refusal {
+            code,
+            message,
+            retry_after: BACKEND_RETRY,
+        })
+    }
+}
+
+impl Slots for BackendSlots {
+    fn acquire(&self, space: SpaceId, request: Request) -> PortFuture<'_, Grant> {
+        Box::pin(async move {
+            match self.slots.acquire(space, request).await {
+                Grant::Granted(slot) => Grant::Granted(slot),
+                other => match self.backend_refusal(space).await {
+                    Some(refusal) => Grant::Refused(refusal),
+                    None => other,
+                },
+            }
         })
     }
 }

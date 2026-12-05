@@ -694,16 +694,12 @@ async fn build_app(
         .iter()
         .map(|(entry, _)| (entry.name.clone(), entry.kind.as_str().to_owned()))
         .collect();
-    let clashes = store
-        .sync_backends(&configured, now_ms())
-        .await
-        .map_err(|e| format!("the backends cannot be recorded: {e}"))?;
-    if let Some(clash) = clashes.first() {
-        return Err(format!(
-            "the backend `{}` is of kind `{}` in `[[backends]]`, and the database records it \
-             as `{}`. A backend keeps its kind: give the new one another name",
-            clash.name, clash.configured, clash.recorded
-        ));
+    // Before anything reads the backend of a space, a version, a run or
+    // an environment: a closed default refuses the start, the rows of an
+    // upgraded database are assigned, and missing backends are noted
+    // (C32, C59, C60).
+    for line in crate::backend_records::at_start(&store, &config, &configured, now_ms()).await? {
+        tracing::warn!("{line}");
     }
     // Every unit gets its Hub socket through the wrapper of the backend
     // it runs on.
@@ -894,9 +890,16 @@ async fn build_app(
 /// What answers requests: the API and pages of the Hub host, and the
 /// proxy for the hosts of spaces.
 pub fn server(app: &Arc<App>) -> Arc<Server> {
-    let proxy = ProxyService::new(
-        Arc::new(app.dispatcher.clone()),
-        Arc::new(BackendConnector(Arc::clone(&app.backends))),
+    let slots = crate::state::BackendSlots {
+        slots: openseat_proxy::DispatcherSlots::new(
+            Arc::new(app.dispatcher.clone()),
+            Arc::new(BackendConnector(Arc::clone(&app.backends))),
+        ),
+        store: app.store.clone(),
+        backends: Arc::clone(&app.backends),
+    };
+    let proxy = ProxyService::with_slots(
+        Arc::new(slots),
         app.auth.decider(),
         Arc::clone(&app.signer),
         app.resolver.clone(),

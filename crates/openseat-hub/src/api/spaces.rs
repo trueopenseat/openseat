@@ -17,7 +17,7 @@ use openseat_store::repo::{
 };
 use openseat_types::api::spaces::{
     CreateSpace, CurrentOutput, External, LastRun, OWNER_ME, RoleFilter, Space, SpaceKind,
-    SpaceListQuery, SpaceState, SpaceSummary, UpdateSpace,
+    SpaceListQuery, SpaceState, SpaceSummary, StateDetail, UpdateSpace,
 };
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::{Page, Timestamp};
@@ -50,6 +50,17 @@ pub(crate) async fn state_of(app: &App, space: &model::Space) -> (SpaceState, Op
         // the next request.
         None => (SpaceState::Idle, None),
     }
+}
+
+/// `backend_missing` for a space on a backend that is no longer
+/// configured (C32).
+async fn backend_detail(app: &App, space: &model::Space) -> Option<StateDetail> {
+    let missing = app
+        .deployer
+        .backend_missing(space.id)
+        .await
+        .unwrap_or(false);
+    missing.then_some(StateDetail::BackendMissing)
 }
 
 async fn active_version(app: &App, space: &model::Space) -> ApiResult<Option<u32>> {
@@ -137,6 +148,7 @@ pub async fn space_out(app: &App, space: model::Space, viewer: UserId) -> ApiRes
             state: run.state,
             reason: run.reason,
         });
+    let state_detail = backend_detail(app, &space).await;
     Ok(Space {
         id: space.id,
         // A space without a type misses nothing.
@@ -160,9 +172,9 @@ pub async fn space_out(app: &App, space: model::Space, viewer: UserId) -> ApiRes
         revision: space.revision,
         created_at: Timestamp::from_millis(space.created_at),
         updated_at: Timestamp::from_millis(space.updated_at),
-        backend: None,
         unprotected: Vec::new(),
-        state_detail: None,
+        state_detail,
+        backend: space.backend,
     })
 }
 

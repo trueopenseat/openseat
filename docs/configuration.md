@@ -614,7 +614,7 @@ of kind `systemd`.
 | `kind` | `"systemd"` or `"process"` | none, required | See below. At most one entry may be of kind `systemd`. |
 | `default` | true or false | `false` | The backend of a space that names none. Exactly one entry must have `default = true`, also when there is only one entry. |
 | `require` | list of protections | `[isolation] require` for `systemd`, none otherwise | The protections this backend must report, in place of `[isolation] require`. A `systemd` entry may not have it when `[isolation] require` is written too: keep one of the two. In effect from this release. |
-| `publishers` | list of group names | empty: everyone who may deploy | The Hub groups whose members may deploy to it. The default backend takes none. Read and checked; it takes effect with a later part of stage 4. |
+| `publishers` | list of group names | empty: everyone who may deploy | The Hub groups whose members may deploy to it. The default backend takes none. A deployment by anyone else, also a later deployment, a rollback or a followed deployment, fails with `403` `backend.not_allowed`. For a deployment by a rebuild, the space's owner is checked. |
 | `max_instances`, `max_memory` | integer, size | unset | The capacity of a kind that counts its own. Refused for `systemd` and `process`, which count in `[limits]`; `max_instances` is at least 1 and `max_memory` more than 0. |
 
 ```toml
@@ -636,6 +636,67 @@ Kinds:
     runtime directory is `<data_dir>/run`, not `/run/openseat`. A space on
     it cannot be made `public`. The Hub warns at every start, in
     `openseat-hub check`, and in every deployment log.
+
+### Which backend a space is on
+
+A space chooses its backend at its first deployment: the one its project
+file names in `[backend] name` (see
+[project-file.md](./project-file.md#backend)), or the default one. The
+choice is recorded before anything is built, and it does not change
+afterwards. A later deployment whose project file names another backend
+fails with `409` `backend.mismatch`; a space is moved with
+`openseat admin rebuild <space> --to-backend <name>` once a kind supports
+moves. A first deployment fails, and the space stays on no backend, when
+the name is not configured (`400` `backend.unknown`), when the backend is
+closed (`409` `backend.closed`), when it is stopped (`503`
+`backend.stopped`), or when `publishers` does not admit the user (`403`
+`backend.not_allowed`). Nothing ever falls through to another backend.
+
+### Backend states
+
+Each backend is `open`, `closed` or `stopped`. The database keeps the
+state, with who changed it last; a restart keeps it. An administrator
+changes it with `openseat admin backends open|close|stop <name>`. Each
+change is recorded as the event `backend.state_changed`.
+
+| State | New spaces | Its spaces |
+| --- | --- | --- |
+| `open` | Yes | Run, and deploy as usual. |
+| `closed` | No: a first deployment fails with `backend.closed` | Go on: instances serve, runs run, redeployments, rollbacks and rebuilds work. |
+| `stopped` | No | Its instances and runs under way are stopped. Its spaces answer `503` `backend.stopped` on the Hub's error page, and deployments, runs and rebuilds of them fail with `backend.stopped`. `open` starts them again. |
+
+The default backend cannot be closed (`409` `backend.is_default`): move
+`default = true` to another entry first. It can be stopped. A new space
+without `[backend]` then fails with `backend.stopped`.
+
+If `default = true` is moved onto a backend that the database records as
+`closed`, the Hub refuses to start and names the two ways out: move
+`default = true` back, or open the backend with
+`openseat-hub backend open <name>` while the Hub is stopped, as
+`init-admin` is run. The command opens the database itself, so it fails
+while a Hub runs.
+
+### Removing or renaming a backend
+
+A backend keeps its name: the database records the name with each space,
+version and environment. Before you remove an entry, stop or delete the
+spaces on it (`openseat admin backends` shows how many there are). The
+Hub starts without the entry all the same. It then logs the spaces still
+on the missing backend, and `openseat admin backends` shows it as
+`missing`. Its spaces are `platform_changed` with the detail
+`backend_missing`. A request to them is `503` `backend.missing`. A
+deployment fails with `backend.unknown`, and deleting one is `503`
+`backend.missing`. Put the entry back, with the same name and kind, to
+serve or delete them again. Instances the backend left running are seen
+by no other backend: stop its spaces before the entry goes.
+
+Renaming the only entry, for example from `default` to `main`, is the
+same as removing it and adding a new one. Every space stays on the old
+name and is unavailable, and the instances that ran under the old name
+are no longer served: no backend of the new configuration takes them back.
+The Hub's log names this case at start. Keep the name the
+database records. An entry that reuses a recorded name for another kind
+is refused at start.
 
 ### What a Hub with the testing backend refuses
 

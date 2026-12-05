@@ -8,10 +8,13 @@ mod common;
 use common::*;
 use openseat_dispatch::InstanceState;
 use openseat_exec::fake::{Behaviour, Call};
+use openseat_exec::set::BackendState;
 use openseat_store::model::EnvironmentState;
-use openseat_store::repo::{BackendRepo, EnvironmentRepo, SpaceRepo};
+use openseat_store::model::{Deployment, DeploymentState, Space};
+use openseat_store::repo::{BackendRepo, EnvironmentRepo, GroupRepo, SpaceRepo};
 use openseat_types::api::Phase;
 use openseat_types::error::ErrorCode;
+use openseat_types::id::SpaceId;
 
 /// [4.1-B] A first deployment that fails after its data directory was
 /// prepared leaves `spaces.backend` set to the backend that prepared it;
@@ -93,9 +96,9 @@ async fn a_version_is_recorded_on_the_backend_of_its_space() {
 }
 
 /// A space recorded on a backend that is not configured is not deployed
-/// on the default instead: the deployment fails with `backend.missing`
-/// before anything is built, and its deletion refuses before anything is
-/// deleted (C53).
+/// on the default instead: the deployment fails in its plan phase with
+/// `backend.unknown`, naming the backend, before anything is built (C32),
+/// and its deletion refuses before anything is deleted (C53).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_space_on_a_backend_that_is_not_configured_is_refused_and_nothing_falls_to_another() {
     let hub = Hub::new().await;
@@ -111,9 +114,10 @@ async fn a_space_on_a_backend_that_is_not_configured_is_refused_and_nothing_fall
     let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
     let ended = hub.finish(begun.id).await;
     let error = hub
-        .assert_failed(&ended, ErrorCode::BackendMissing, Phase::Restore)
+        .assert_failed(&ended, ErrorCode::BackendUnknown, Phase::Plan)
         .await;
     assert!(error.message.contains("`gone`"), "{}", error.message);
+    assert!(error.message.contains("[[backends]]"), "{}", error.message);
     assert_eq!(hub.backend.prepares_begun(), 0);
     assert_eq!(hub.starts(), 0);
     assert!(
@@ -134,4 +138,474 @@ async fn a_space_on_a_backend_that_is_not_configured_is_refused_and_nothing_fall
             .iter()
             .any(|c| matches!(c, Call::RemoveSpace { .. }))
     );
+}
+
+/// A project file with `[backend] name` when `backend` is given.
+fn naming(name: &str, backend: Option<&str>) -> String {
+    match backend {
+        Some(backend) => project(name, &format!("[backend]\nname = \"{backend}\"\n")),
+        None => project(name, ""),
+    }
+}
+
+/// Whether the fake prepared the space's directory or runs an instance
+/// of it.
+fn touched(fake: &openseat_exec::fake::FakeBackend, space: SpaceId) -> bool {
+    fake.calls()
+        .iter()
+        .any(|c| matches!(c, Call::PrepareSpace { space: s } if *s == space))
+        || fake.specs().iter().any(|spec| spec.space_id == space)
+}
+
+async fn failed(hub: &Hub, begun: &Deployment, code: ErrorCode) -> String {
+    let ended = hub.finish(begun.id).await;
+    hub.assert_failed(&ended, code, Phase::Plan).await.message
+}
+
+/// [4.1-C] A new space whose project file has `[backend] name = "b"` is
+/// on `b`; one without, on the default. A later deployment naming `a`
+/// fails in the plan phase with `backend.mismatch`; one naming `b` passes
+/// (C28).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_is_on_the_backend_its_first_project_file_names_and_stays_there() {
+    let (hub, b) = Hub::with_backends_a_and_b().await;
+    let named = hub.space("named").await;
+    let plain = hub.space("plain").await;
+    hub.deploy(
+        named.id,
+        &fastapi_files(&naming("named", Some("b")), MAIN_PY),
+    )
+    .await;
+    hub.deploy(plain.id, &fastapi_files(&naming("plain", None), MAIN_PY))
+        .await;
+    assert_eq!(hub.reload(named.id).await.backend.as_deref(), Some("b"));
+    assert_eq!(hub.reload(plain.id).await.backend.as_deref(), Some("a"));
+    assert_eq!(
+        hub.active_version(named.id).await.backend.as_deref(),
+        Some("b")
+    );
+    assert!(touched(&b.fake, named.id));
+    assert!(!touched(&hub.fake, named.id));
+    assert!(!touched(&b.fake, plain.id));
+
+    // A later project file naming another backend fails its plan.
+    let begun = hub
+        .begin(
+            named.id,
+            &fastapi_files(&naming("named", Some("a")), MAIN_PY),
+        )
+        .await;
+    let message = failed(&hub, &begun, ErrorCode::BackendMismatch).await;
+    assert!(
+        message.contains("`b`") && message.contains("--to-backend a"),
+        "{message}"
+    );
+    assert!(!touched(&hub.fake, named.id));
+    // Naming its own backend, or none, passes.
+    hub.deploy(
+        named.id,
+        &fastapi_files(&naming("named", Some("b")), "# again\n"),
+    )
+    .await;
+    hub.deploy(named.id, &fastapi_files(&naming("named", None), "# more\n"))
+        .await;
+    assert_eq!(hub.reload(named.id).await.backend.as_deref(), Some("b"));
+    assert!(!touched(&hub.fake, named.id));
+    // `[backend] image` has no effect on a backend without images, and
+    // says so.
+    let with_image = project("named", "[backend]\nname = \"b\"\nimage = \"geo\"\n");
+    let done = hub
+        .deploy(named.id, &fastapi_files(&with_image, "# image\n"))
+        .await;
+    assert!(
+        hub.log_lines(done.id)
+            .iter()
+            .any(|l| l.contains("image = \"geo\"") && l.contains("no images")),
+        "{:?}",
+        hub.log_lines(done.id)
+    );
+}
+
+/// [4.1-C] A first deployment naming an unknown backend fails with
+/// `backend.unknown`; a closed one, `backend.closed`; one whose
+/// `publishers` excludes the user, `backend.not_allowed`. A later
+/// deployment and a rollback by a user `b` no longer admits fail the same
+/// way. In no case is the space deployed elsewhere (C29, C31).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backend_that_is_unknown_closed_or_not_allowed_refuses_and_nothing_falls_through() {
+    let mut config = config();
+    config.publishers.insert("b".into(), vec!["team".into()]);
+    let (hub, b) = Hub::with_backends_a_and_b_and(config).await;
+    let member = hub.user("bob").await;
+    hub.group("team", &[member]).await;
+    let untouched = |space: &Space| {
+        assert!(!touched(&hub.fake, space.id), "{:?}", hub.fake.calls());
+        assert!(!touched(&b.fake, space.id), "{:?}", b.fake.calls());
+    };
+
+    // Unknown: the message lists the backends there are.
+    let unknown = hub.space("unknown").await;
+    let begun = hub
+        .begin(
+            unknown.id,
+            &fastapi_files(&naming("unknown", Some("gone")), MAIN_PY),
+        )
+        .await;
+    let message = failed(&hub, &begun, ErrorCode::BackendUnknown).await;
+    assert!(
+        message.contains("`gone`") && message.contains("`a`, `b`"),
+        "{message}"
+    );
+    assert_eq!(ErrorCode::BackendUnknown.http_status(), Some(400));
+
+    // Not among `b`'s publishers: the test's user is in no group.
+    let refused = hub.space("refused").await;
+    let begun = hub
+        .begin(
+            refused.id,
+            &fastapi_files(&naming("refused", Some("b")), MAIN_PY),
+        )
+        .await;
+    let message = failed(&hub, &begun, ErrorCode::BackendNotAllowed).await;
+    assert!(
+        message.contains("`alice`") && message.contains("`team`"),
+        "{message}"
+    );
+
+    // Closed: even for a member.
+    hub.store
+        .set_backend_state("b", BackendState::Closed, None, hub.now())
+        .await
+        .unwrap();
+    let closed = hub.space("closed").await;
+    let begun = hub
+        .begin_as(
+            closed.id,
+            member,
+            &fastapi_files(&naming("closed", Some("b")), MAIN_PY),
+        )
+        .await;
+    let message = failed(&hub, &begun, ErrorCode::BackendClosed).await;
+    assert!(message.contains("`b` is closed"), "{message}");
+    for space in [&unknown, &refused, &closed] {
+        untouched(space);
+        assert_eq!(hub.store.space_backend(space.id).await.unwrap(), None);
+    }
+
+    // A member deploys twice to `b` while it is open.
+    hub.store
+        .set_backend_state("b", BackendState::Open, None, hub.now())
+        .await
+        .unwrap();
+    let kept = hub.space("kept").await;
+    for main in [MAIN_PY, "# two\n"] {
+        let begun = hub
+            .begin_as(
+                kept.id,
+                member,
+                &fastapi_files(&naming("kept", Some("b")), main),
+            )
+            .await;
+        let ended = hub.finish(begun.id).await;
+        assert_eq!(ended.state, DeploymentState::Succeeded);
+    }
+    let active = hub.active_version(kept.id).await;
+    // Then `b` no longer admits them.
+    let team = hub.store.group_by_name("team").await.unwrap().unwrap();
+    hub.store
+        .remove_group_member(team.id, member)
+        .await
+        .unwrap();
+    let begun = hub
+        .begin_as(
+            kept.id,
+            member,
+            &fastapi_files(&naming("kept", None), "# 3\n"),
+        )
+        .await;
+    failed(&hub, &begun, ErrorCode::BackendNotAllowed).await;
+    let refused = hub
+        .deployer
+        .activate_version(kept.id, member, 1, false)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.code,
+        ErrorCode::BackendNotAllowed,
+        "{}",
+        refused.message
+    );
+    assert_eq!(hub.active_version(kept.id).await.id, active.id);
+    assert_eq!(hub.reload(kept.id).await.backend.as_deref(), Some("b"));
+    assert!(!touched(&hub.fake, kept.id));
+}
+
+/// [4.1-C] A rollback to a version built on another backend fails with
+/// `backend.mismatch`, and the space keeps what it runs (C31).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_to_a_version_of_another_backend_is_refused() {
+    let (hub, b) = Hub::with_backends_a_and_b().await;
+    let space = hub.space("sales").await;
+    hub.deploy(space.id, &fastapi_files(&naming("sales", None), MAIN_PY))
+        .await;
+    // As a move does.
+    hub.store
+        .set_space_backend(space.id, "a", "b")
+        .await
+        .unwrap();
+    hub.deploy(space.id, &fastapi_files(&naming("sales", None), "# on b\n"))
+        .await;
+    let on_b = hub.active_version(space.id).await;
+    assert_eq!(on_b.backend.as_deref(), Some("b"));
+    let refused = hub
+        .deployer
+        .activate_version(space.id, hub.user, 1, false)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::BackendMismatch);
+    assert!(
+        refused.message.contains("built on the backend `a`")
+            && refused.message.contains("`openseat versions`"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(hub.active_version(space.id).await.id, on_b.id);
+    assert!(touched(&b.fake, space.id));
+    // A version of its own backend is activated.
+    hub.deploy(space.id, &fastapi_files(&naming("sales", None), "# 3\n"))
+        .await;
+    let change = hub
+        .deployer
+        .activate_version(space.id, hub.user, 2, false)
+        .await
+        .unwrap();
+    hub.succeeded(&change).await;
+    assert_eq!(hub.active_version(space.id).await.id, on_b.id);
+}
+
+/// [4.1-C] `close` of the default backend is `backend.is_default`.
+/// Closing `b` leaves its instances serving and lets a redeployment, a
+/// rollback and a rebuild of a space on it succeed; it refuses a new
+/// space's first deployment. Each change is a `backend.state_changed`
+/// event with its actor (C59).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_backend_takes_no_new_space_and_its_spaces_go_on() {
+    let (hub, b) = Hub::with_backends_a_and_b().await;
+    let admin = hub.user("operator").await;
+    let refused = hub
+        .deployer
+        .set_backend_state("a", BackendState::Closed, admin)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::BackendIsDefault);
+    assert_eq!(refused.code.http_status(), Some(409));
+    assert!(
+        refused.message.contains("default = true"),
+        "{}",
+        refused.message
+    );
+
+    let space = hub.space("sales").await;
+    hub.deploy(
+        space.id,
+        &fastapi_files(&naming("sales", Some("b")), MAIN_PY),
+    )
+    .await;
+    let row = hub
+        .deployer
+        .set_backend_state("b", BackendState::Closed, admin)
+        .await
+        .unwrap();
+    assert_eq!(row.state, BackendState::Closed);
+    let event = hub.events.last("backend.state_changed").unwrap();
+    assert_eq!(event.actor_id, Some(admin));
+    assert_eq!(event.detail["backend"], "b");
+    assert_eq!(event.detail["from"], "open");
+    assert_eq!(event.detail["to"], "closed");
+    // Its instance serves on.
+    assert_eq!(hub.instances(space.id, InstanceState::Ready).len(), 1);
+    // A redeployment, a rollback and a rebuild succeed.
+    hub.deploy(
+        space.id,
+        &fastapi_files(&naming("sales", Some("b")), "# 2\n"),
+    )
+    .await;
+    let change = hub
+        .deployer
+        .activate_version(space.id, hub.user, 1, false)
+        .await
+        .unwrap();
+    hub.succeeded(&change).await;
+    let rebuild = hub
+        .deployer
+        .start_rebuild(
+            admin,
+            openseat_types::api::rebuilds::RebuildRequest {
+                spaces: vec!["sales".parse().unwrap()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    hub.until("the rebuild to end", || async {
+        hub.deployer
+            .rebuild(rebuild.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            != openseat_types::api::rebuilds::RebuildState::Running
+    })
+    .await;
+    let rebuilt = hub.deployer.rebuild(rebuild.id).await.unwrap().unwrap();
+    assert_eq!(
+        rebuilt.spaces[0].state,
+        openseat_types::api::rebuilds::RebuildSpaceState::Succeeded,
+        "{rebuilt:?}"
+    );
+    // A new space is refused there.
+    let new = hub.space("new").await;
+    let begun = hub
+        .begin(new.id, &fastapi_files(&naming("new", Some("b")), MAIN_PY))
+        .await;
+    failed(&hub, &begun, ErrorCode::BackendClosed).await;
+    assert!(!touched(&b.fake, new.id));
+    assert!(!touched(&hub.fake, new.id));
+}
+
+/// [4.1-C] Stopping `b` stops its spaces' instances and their runs under
+/// way; a new space naming it fails with `backend.stopped`; `open` gives
+/// the spaces their instances back. Stopping the default does the same
+/// to its spaces, and a new space without `[backend]` then fails with
+/// `backend.stopped` (C59).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_backend_runs_nothing_until_it_is_opened() {
+    let (hub, b) = Hub::with_backends_a_and_b().await;
+    hub.deployer.start_runner();
+    let admin = hub.user("operator").await;
+    let service = hub.space("svc").await;
+    hub.deploy(
+        service.id,
+        &fastapi_files(&naming("svc", Some("b")), MAIN_PY),
+    )
+    .await;
+    let on_a = hub.space("other").await;
+    hub.deploy(on_a.id, &fastapi_files(&naming("other", None), MAIN_PY))
+        .await;
+    let job = job_on(&hub, "job", Some("b")).await;
+    b.fake
+        .set_run_behaviour(openseat_exec::fake::RunBehaviour::Hangs);
+    let run = hub
+        .deployer
+        .request_run(job.id, Some(hub.user))
+        .await
+        .unwrap();
+    hub.until("the run to start on b", || async {
+        b.fake.running_runs().contains(&run.id)
+    })
+    .await;
+    let running = hub.instances(service.id, InstanceState::Ready);
+    assert_eq!(running.len(), 1);
+
+    hub.deployer
+        .set_backend_state("b", BackendState::Stopped, admin)
+        .await
+        .unwrap();
+    let stopped = |c: &Call| matches!(c, Call::Stop { instance, .. } if *instance == running[0]);
+    assert!(b.fake.calls().iter().any(stopped), "{:?}", b.fake.calls());
+    assert!(hub.dispatcher.status(service.id).is_none());
+    // The runner looks at a run as the clock moves.
+    for _ in 0..4000 {
+        if hub.deployer.run(run.id).await.unwrap().state.is_terminal() {
+            break;
+        }
+        hub.clock.advance(std::time::Duration::from_millis(500));
+        hub.breathe().await;
+    }
+    let cancelled = hub.deployer.run(run.id).await.unwrap();
+    assert_eq!(
+        cancelled.state,
+        openseat_types::api::runs::RunState::Cancelled
+    );
+    assert!(
+        b.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::StopRun { run: r } if *r == run.id))
+    );
+    assert!(hub.events.last("run.cancelled").is_some());
+    assert!(hub.deployer.backend_stopped(service.id).await.unwrap());
+    // The space on `a` is not touched.
+    assert_eq!(hub.instances(on_a.id, InstanceState::Ready).len(), 1);
+    let new = hub.space("new").await;
+    let begun = hub
+        .begin(new.id, &fastapi_files(&naming("new", Some("b")), MAIN_PY))
+        .await;
+    failed(&hub, &begun, ErrorCode::BackendStopped).await;
+    // A restarted Hub gives the dispatcher nothing of it either.
+    let specs = hub.deployer.wanted_specs().await.unwrap();
+    assert!(specs.stopped.contains(&service.id), "{:?}", specs.stopped);
+    assert!(!specs.wanted.iter().any(|(s, _)| *s == service.id));
+
+    // Opened again, the space gets its instance back on `b`.
+    hub.deployer
+        .set_backend_state("b", BackendState::Open, admin)
+        .await
+        .unwrap();
+    hub.until("the dispatcher to know the space again", || async {
+        hub.dispatcher.status(service.id).is_some()
+    })
+    .await;
+    // A request starts its instance there.
+    let openseat_dispatch::Acquired::Granted(lease) = hub
+        .dispatcher
+        .acquire(service.id, openseat_dispatch::Request::held())
+        .await
+    else {
+        panic!("the space did not grant a slot");
+    };
+    assert!(
+        b.fake
+            .specs()
+            .iter()
+            .any(|spec| spec.instance_id == *lease.instance_id())
+    );
+    drop(lease);
+    assert!(!touched(&hub.fake, service.id));
+
+    // The default may be stopped too: a new space naming no backend fails.
+    hub.deployer
+        .set_backend_state("a", BackendState::Stopped, admin)
+        .await
+        .unwrap();
+    assert!(hub.dispatcher.status(on_a.id).is_none());
+    let begun = hub
+        .begin(new.id, &fastapi_files(&naming("new", None), MAIN_PY))
+        .await;
+    let message = failed(&hub, &begun, ErrorCode::BackendStopped).await;
+    assert!(message.contains("`a`"), "{message}");
+    assert_eq!(hub.store.space_backend(new.id).await.unwrap(), None);
+}
+
+/// A deployed `script-bash` space, on `backend` when given.
+async fn job_on(hub: &Hub, name: &str, backend: Option<&str>) -> Space {
+    let space = hub
+        .deployer
+        .ensure_space(&name.parse().unwrap(), "script-bash", None, None, hub.user)
+        .await
+        .unwrap()
+        .0;
+    let more = match backend {
+        Some(backend) => format!("[backend]\nname = \"{backend}\"\n"),
+        None => String::new(),
+    };
+    let project = format!(
+        "schema_version = 1\n\n[space]\nname = \"{name}\"\ntype = \"script-bash\"\n\n{more}"
+    );
+    hub.deploy(
+        space.id,
+        &[("openseat.toml", &project), ("main.sh", "echo hello\n")],
+    )
+    .await;
+    hub.reload(space.id).await
 }

@@ -10,7 +10,7 @@ use openseat_deploy::{Deployer, FollowParts, HEAD_DEADLINE, MAX_FETCHES, MAX_TRI
 use openseat_store::model::{
     Approved, Deployment, DeploymentSource, DeploymentState, Integration, MailKind, Source, Space,
 };
-use openseat_store::repo::{DeploymentRepo, IntegrationRepo, MailRepo};
+use openseat_store::repo::{DeploymentRepo, GroupRepo, IntegrationRepo, MailRepo};
 use openseat_store::sqlite::SqliteStore;
 use openseat_types::api::deployments::DeploymentTrigger;
 use openseat_types::api::integrations::{IntegrationKind, Template};
@@ -208,7 +208,11 @@ fn broken() -> Commit {
 
 /// A `fastapi` space that follows `main` with the test's user.
 async fn following() -> Following {
-    let hub = Hub::new().await;
+    following_on(Hub::new().await).await
+}
+
+/// [`following`] on this Hub.
+async fn following_on(hub: Hub) -> Following {
     let git = Arc::new(FakeGit::default());
     *git.deployer.lock().unwrap() = Some(hub.deployer.clone());
     *git.now.lock().unwrap() = hub.now();
@@ -1209,4 +1213,54 @@ async fn a_rebuild_keeps_following_and_a_push_during_it_is_deployed_once_after_i
     assert_eq!(f.hub.active_version(f.space.id).await.number, 3);
     assert!(f.next_poll().await.deployed.is_empty());
     assert_eq!(f.git.fetched(), [COMMIT_A, COMMIT_B]);
+}
+
+/// [4.1-C] A followed deployment is checked against the follower: once
+/// the backend's `publishers` no longer admit the user who set the
+/// source, the push fails in the plan phase with `backend.not_allowed`,
+/// and the space keeps its version on its own backend (C29).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followed_deployment_is_checked_against_the_follower() {
+    let mut config = config();
+    config.publishers.insert("b".into(), vec!["team".into()]);
+    let (hub, b) = Hub::with_backends_a_and_b_and(config).await;
+    hub.group("team", &[hub.user]).await;
+    let f = following_on(hub).await;
+    let on_b = project("sales", "[backend]\nname = \"b\"\n");
+    let files = |main: &str| {
+        Commit::Files(
+            fastapi_files(&on_b, main)
+                .into_iter()
+                .map(|(n, c)| (n.to_owned(), c.to_owned()))
+                .collect(),
+        )
+    };
+    f.git.point_at(COMMIT_A, files(MAIN_PY));
+    let report = f.next_poll().await;
+    let id = f.deployed(&report).await;
+    assert_eq!(f.hub.deployment(id).await.state, DeploymentState::Succeeded);
+    assert_eq!(f.hub.reload(f.space.id).await.backend.as_deref(), Some("b"));
+    let version = f.hub.active_version(f.space.id).await;
+
+    let team = f.hub.store.group_by_name("team").await.unwrap().unwrap();
+    f.hub
+        .store
+        .remove_group_member(team.id, f.hub.user)
+        .await
+        .unwrap();
+    f.git.point_at(COMMIT_B, files("# b\n"));
+    let pushed = f.next_poll().await;
+    let id = f.deployed(&pushed).await;
+    let row = f.hub.deployment(id).await;
+    assert_eq!(row.state, DeploymentState::Failed);
+    assert_eq!(row.error_code, Some(ErrorCode::BackendNotAllowed));
+    assert_eq!(f.hub.active_version(f.space.id).await.id, version.id);
+    assert!(
+        !f.hub
+            .fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, openseat_exec::fake::Call::PrepareSpace { .. }))
+    );
+    let _ = b;
 }

@@ -1,11 +1,12 @@
 //! `admin users`, `admin groups`, `admin tokens`, `admin status`,
-//! `admin rebuild` and `admin rebuilds`, and `tokens` for a user's own
-//! tokens.
+//! `admin backends`, `admin rebuild` and `admin rebuilds`, and `tokens`
+//! for a user's own tokens.
 
 use super::{Ctx, parse_word};
 use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, opt, table, word};
 use openseat_types::api::admin::{self, AdminStatus};
+use openseat_types::api::backends::{self, BackendInfo, BackendState, SetBackendState};
 use openseat_types::api::groups::{self, Group, GroupBody, group_path};
 use openseat_types::api::identities::{Identity, LinkIdentity, identities_path, identity_path};
 use openseat_types::api::rebuilds::{
@@ -56,6 +57,12 @@ enum AdminCommand {
         #[command(subcommand)]
         command: super::mail::AdminMailCommand,
     },
+    /// The backends: where content runs, their state, spaces and
+    /// instances. With a word, change one backend's state.
+    Backends {
+        #[command(subcommand)]
+        command: Option<BackendsCommand>,
+    },
     /// Rebuild spaces against the platform the server has now, such as
     /// after an upgrade of its host: each active version is deployed again
     /// with the space's settings, one space after another. A space that
@@ -87,6 +94,19 @@ enum AdminCommand {
         #[arg(long)]
         cancel: bool,
     },
+}
+
+#[derive(clap::Subcommand)]
+enum BackendsCommand {
+    /// Let the backend take new spaces again, and start its spaces again
+    /// after a stop.
+    Open { name: String },
+    /// Take no new space on the backend; its spaces go on. The default
+    /// backend cannot be closed.
+    Close { name: String },
+    /// Stop the backend's instances and its runs under way; its spaces are
+    /// unavailable until it is opened.
+    Stop { name: String },
 }
 
 #[derive(clap::Subcommand)]
@@ -928,6 +948,82 @@ fn rebuild(ctx: &Ctx, request: RebuildRequest, no_wait: bool) -> Result<()> {
     Ok(())
 }
 
+/// `admin backends [open|close|stop <name>]`.
+fn backends(ctx: &Ctx, command: Option<BackendsCommand>) -> Result<()> {
+    let client = ctx.client()?;
+    let Some(command) = command else {
+        let list: Vec<BackendInfo> = client.get(backends::LIST.path)?;
+        ctx.out.emit(&list, || print_backends(&list));
+        return Ok(());
+    };
+    let (name, state) = match command {
+        BackendsCommand::Open { name } => (name, BackendState::Open),
+        BackendsCommand::Close { name } => (name, BackendState::Closed),
+        BackendsCommand::Stop { name } => (name, BackendState::Stopped),
+    };
+    let info: BackendInfo = client.call(
+        Method::Post,
+        &backends::state_path(&name),
+        &SetBackendState { state },
+        None,
+    )?;
+    ctx.out.emit(&info, || {
+        println!(
+            "The backend `{}` is {}.",
+            output::clean(&info.name),
+            info.state
+        );
+        match info.state {
+            BackendState::Closed => println!("It takes no new space; its spaces go on."),
+            BackendState::Stopped => {
+                println!("Its instances and runs are stopped; its spaces are unavailable.")
+            }
+            _ => {}
+        }
+    });
+    Ok(())
+}
+
+fn print_backends(list: &[BackendInfo]) {
+    let rows: Vec<Vec<String>> = list
+        .iter()
+        .map(|b| {
+            let mut name = output::clean(&b.name);
+            if b.default {
+                name.push_str(" (default)");
+            }
+            vec![
+                name,
+                output::clean(&b.kind),
+                b.state.to_string(),
+                b.spaces.to_string(),
+                b.instances.to_string(),
+                if b.publishers.is_empty() {
+                    "everyone".to_owned()
+                } else {
+                    b.publishers
+                        .iter()
+                        .map(|g| output::clean(g))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+            ]
+        })
+        .collect();
+    table(
+        &["NAME", "KIND", "STATE", "SPACES", "INSTANCES", "PUBLISHERS"],
+        &rows,
+    );
+    for b in list {
+        if b.testing_only {
+            println!("{}: for testing only.", output::clean(&b.name));
+        }
+        if let Some(warning) = &b.warning {
+            println!("{}: {}", output::clean(&b.name), output::clean(warning));
+        }
+    }
+}
+
 /// `admin rebuilds <id> [--cancel]`.
 fn show_rebuild(ctx: &Ctx, id: RebuildId, cancel: bool) -> Result<()> {
     let client = ctx.client()?;
@@ -950,6 +1046,7 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
         AdminCommand::Users { command } => users(ctx, command),
         AdminCommand::Groups { command } => groups(ctx, command),
         AdminCommand::Status => status(ctx),
+        AdminCommand::Backends { command } => backends(ctx, command),
         AdminCommand::Integrations { command } => super::integrations::admin(ctx, *command),
         AdminCommand::Mail { command } => super::mail::admin(ctx, command),
         AdminCommand::Rebuild {

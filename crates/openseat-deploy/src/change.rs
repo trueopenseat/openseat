@@ -502,6 +502,9 @@ impl<S: Store + 'static> Deployer<S> {
                 version: target,
                 keep_settings,
             } => {
+                // Asked again under the space's gate: a move may have
+                // ended since the request (C31).
+                self.check_rollback(&space, &target, change.user_id).await?;
                 let settings = if keep_settings {
                     space.settings.clone()
                 } else {
@@ -574,6 +577,7 @@ impl<S: Store + 'static> Deployer<S> {
                 version: target,
                 keep_settings,
             } => {
+                self.check_rollback(space, &target, change.user_id).await?;
                 let Some(job) = target.plan.job().cloned() else {
                     return Err(no_instances(space).into());
                 };
@@ -1203,6 +1207,9 @@ impl<S: Store + 'static> Deployer<S> {
                     ),
                 )
             })?;
+        // A version of another backend is never activated, and the space's
+        // backend must admit the user (C29, C31).
+        self.check_rollback(&space, &version, user).await?;
         self.begin_change(
             space_id,
             user,

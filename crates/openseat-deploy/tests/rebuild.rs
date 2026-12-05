@@ -10,10 +10,13 @@ use openseat_deploy::approval::Part;
 use openseat_deploy::rebuild::{NO_ACTIVE_VERSION, OWNER_INTEGRATION};
 use openseat_exec::env::Platform;
 use openseat_exec::fake::Behaviour;
+use openseat_exec::fake::Call;
 use openseat_store::model::{
     Attachment, DeploymentState, Integration, RebuildRow, ServerRole, Space, User,
 };
-use openseat_store::repo::{DeploymentRepo, IntegrationRepo, RebuildRepo, UserRepo};
+use openseat_store::repo::{
+    BackendRepo, DeploymentRepo, GroupRepo, IntegrationRepo, RebuildRepo, UserRepo,
+};
 use openseat_types::api::deployments::DeploymentTrigger;
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::api::integrations::{IntegrationKind, Template};
@@ -597,4 +600,103 @@ async fn a_space_deleted_during_a_rebuild_is_skipped_and_the_rest_goes_on() {
     assert_eq!(state_of(&ended, "c"), RebuildSpaceState::Succeeded);
     assert_eq!(next.active_version(c.id).await.number, 2);
     let _: SpaceId = b.id;
+}
+
+/// [4.1-C] A rebuild of all spaces skips, with the reason, a space on a
+/// stopped backend and one on a backend that is no longer configured, and
+/// rebuilds the others (C59, C32). A rebuild checks `publishers` against
+/// the space's owner, not the administrator who asked (C29).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_skips_spaces_on_a_stopped_or_missing_backend_and_checks_the_owner() {
+    let mut config = config();
+    config.publishers.insert("b".into(), vec!["team".into()]);
+    let (hub, b) = Hub::with_backends_a_and_b_and(config).await;
+    let admin = admin(&hub).await;
+    hub.group("team", &[hub.user]).await;
+    let on_a = deployed(&hub, "on-a").await;
+    let gone = deployed(&hub, "gone").await;
+    hub.store
+        .set_space_backend(gone.id, "a", "removed")
+        .await
+        .unwrap();
+    let stopped = hub.space("stopped").await;
+    let project = project("stopped", "[backend]\nname = \"b\"\n");
+    hub.deploy(stopped.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    hub.store
+        .set_backend_state(
+            "b",
+            openseat_exec::set::BackendState::Stopped,
+            None,
+            hub.now(),
+        )
+        .await
+        .unwrap();
+    b.fake.clear_calls();
+
+    let rebuild = hub
+        .deployer
+        .start_rebuild(
+            admin,
+            RebuildRequest {
+                all: true,
+                ..RebuildRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let rebuild = ended(&hub, rebuild.id).await;
+    let reason = |name: &str| {
+        rebuild
+            .spaces
+            .iter()
+            .find(|s| s.space.as_str() == name)
+            .and_then(|s| s.reason.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(state_of(&rebuild, "gone"), RebuildSpaceState::Skipped);
+    assert!(
+        reason("gone").contains("`removed`") && reason("gone").contains("[[backends]]"),
+        "{}",
+        reason("gone")
+    );
+    assert_eq!(state_of(&rebuild, "stopped"), RebuildSpaceState::Skipped);
+    assert!(
+        reason("stopped").contains("`b` is stopped")
+            && reason("stopped").contains("admin backends open b"),
+        "{}",
+        reason("stopped")
+    );
+    assert_eq!(state_of(&rebuild, "on-a"), RebuildSpaceState::Succeeded);
+    assert_ne!(
+        hub.reload(on_a.id).await.active_version_id,
+        on_a.active_version_id
+    );
+    assert!(
+        b.fake.calls().iter().all(|c| matches!(c, Call::List)),
+        "{:?}",
+        b.fake.calls()
+    );
+
+    // Open again, `b` admits the space's owner only by `publishers`: once
+    // the owner leaves the group, the administrator's rebuild fails.
+    hub.store
+        .set_backend_state("b", openseat_exec::set::BackendState::Open, None, hub.now())
+        .await
+        .unwrap();
+    let team = hub.store.group_by_name("team").await.unwrap().unwrap();
+    hub.store
+        .remove_group_member(team.id, hub.user)
+        .await
+        .unwrap();
+    let again = hub
+        .deployer
+        .start_rebuild(admin, named(&["stopped"]))
+        .await
+        .unwrap();
+    let again = ended(&hub, again.id).await;
+    assert_eq!(state_of(&again, "stopped"), RebuildSpaceState::Failed);
+    let deployment = again.spaces[0].deployment_id.unwrap();
+    let row = hub.store.deployment(deployment).await.unwrap().unwrap();
+    assert_eq!(row.error_code, Some(ErrorCode::BackendNotAllowed));
 }

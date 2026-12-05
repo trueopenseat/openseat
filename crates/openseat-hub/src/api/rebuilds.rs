@@ -6,7 +6,7 @@ use super::{ApiResult, Caller, Json, accepted, invalid, not_found, ok};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
-use openseat_store::repo::SpaceRepo;
+use openseat_store::repo::{BackendRepo, SpaceRepo};
 use openseat_types::api::rebuilds::RebuildRequest;
 use openseat_types::id::RebuildId;
 use openseat_types::{Error, ErrorCode};
@@ -36,12 +36,10 @@ pub async fn create(
     // A rebuild is deployments: nothing is built on a backend that lacks
     // a protection the operator requires. Each space is on its own
     // backend; a rebuild of all of them touches every backend.
+    // Only backends with spaces count: a rebuild of all spaces builds
+    // nothing on a backend without any (F10 of the review of 4.1-B).
     let backends: BTreeSet<String> = if body.all {
-        app.backends
-            .names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
+        app.store.space_counts().await?.into_keys().collect()
     } else {
         let mut on = BTreeSet::new();
         for name in &body.spaces {
@@ -53,6 +51,12 @@ pub async fn create(
         on
     };
     for backend in backends {
+        // A space on a backend that is no longer configured, or on a
+        // stopped one, is skipped by the rebuild with its reason; it does
+        // not refuse the rebuild of the others (C32, C59).
+        if app.backends.get(&backend).is_none() {
+            continue;
+        }
         let missing = app.missing_protections_on(&backend)?;
         if missing.is_empty() {
             continue;

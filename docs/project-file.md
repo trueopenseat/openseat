@@ -271,6 +271,28 @@ timezone = "Asia/Singapore"
 See [reports.md](./reports.md) for how variants are rendered, served at
 `<address>/.openseat/variants/<name>/`, scheduled and mailed.
 
+## `[backend]`
+
+Where the space runs, on a Hub with several backends (stage 4). Read at
+the space's first deployment only.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `name` | text | the default backend | A backend of the Hub's `[[backends]]`. `openseat admin backends` lists them. |
+| `image` | text | none | An image of the backend. It has no effect on a backend without images; the deployment log says so. |
+
+The first deployment records the backend; it stays the space's backend.
+A later deployment that names another backend fails with `409`
+`backend.mismatch` in its plan phase. Leave `name` out, or name the
+space's backend, to deploy again. A first deployment fails with `400`
+`backend.unknown` when the name is not configured, `409` `backend.closed`
+when the backend takes no new space, and `403` `backend.not_allowed` when
+its `publishers` do not admit you. The space is deployed nowhere else.
+
+If the space follows a branch and someone moves it to another backend,
+a project file that still names the old backend fails each push with
+`backend.mismatch`. Change `[backend] name` in the branch, or remove it.
+
 ## `[compat]`
 
 For content moved from another program (stage 3b), stored with the

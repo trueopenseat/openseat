@@ -1534,6 +1534,10 @@ names are those of the `[[backends]]` entries of the Hub's
 configuration; a Hub without the table has one backend, `default`.
 Remove `[backend]` to use the space's backend, or name one that exists.
 
+A deployment of a space whose own backend is no longer in the
+configuration fails with this code too. Put the backend's entry back in
+`[[backends]]`, with the same name and kind, and restart the Hub.
+
 ### `backend.closed`
 
 HTTP 409. Fault: caller.
@@ -1565,8 +1569,9 @@ status <space>` shows the space's backend.
 
 HTTP 503. Fault: operator.
 
-The space's backend was stopped by an administrator. Its spaces serve
-the "unavailable" page, and nothing is started on it. An administrator
+The space's backend was stopped by an administrator. Its spaces answer
+with an error page that says they are unavailable, and nothing is
+started on it: no instance, no run, no deployment, no rebuild. An administrator
 opens it again with `openseat admin backends open <name>`.
 
 ### `backend.missing`

@@ -702,6 +702,7 @@ impl<S: Store + 'static> Deployer<S> {
         space: &Space,
         id: ForeignBundleId,
         deployment: DeploymentId,
+        user: UserId,
         log: &DeployLog,
     ) -> Result<(BundleId, ForeignBundle)> {
         let inner = &self.inner;
@@ -742,6 +743,7 @@ impl<S: Store + 'static> Deployer<S> {
                     &python,
                     &add_requirements,
                     deployment,
+                    user,
                     log,
                 )
                 .await?;
@@ -787,6 +789,7 @@ impl<S: Store + 'static> Deployer<S> {
         python: &str,
         add: &[String],
         deployment: DeploymentId,
+        user: UserId,
         log: &DeployLog,
     ) -> Result<String> {
         let package_file = checked_path(package_file)?;
@@ -863,11 +866,10 @@ impl<S: Store + 'static> Deployer<S> {
         // Whatever ends this work, nothing of the resolution stays: a
         // cancelled or timed-out deployment drops it mid-way.
         // The resolution runs in a build sandbox of the space's backend,
-        // which is recorded first (C54), as a deployment's restore does.
-        let backend = space
-            .backend
-            .clone()
-            .unwrap_or_else(|| self.inner.backends.default_name().to_owned());
+        // which is chosen and checked as a deployment's plan does, and
+        // recorded first (C54), as its restore does. A foreign bundle names
+        // no backend: the space's, or the default for a new space.
+        let backend = self.choose_backend_named(space, None, user).await?;
         self.inner.backends.choose_for(space.id, &backend).await?;
         let guard = DiscardOnDrop::new(self.inner.backends.clone(), space.id, id);
         let resolved = self.inner.backends.resolve(space.id, request, sink).await;
@@ -1075,7 +1077,11 @@ fn project_text(name: &str, conversion: &Conversion) -> Result<String> {
                     "the converted project file is not UTF-8",
                 )
             })?;
-            ProjectFile::parse(&text)?
+            // A converted bundle names no backend (C28): the space's is
+            // kept, or a new space gets the default.
+            let mut file = ProjectFile::parse(&text)?;
+            file.backend = Default::default();
+            file
         }
         None => {
             let mut runtime = conversion.type_settings.clone();

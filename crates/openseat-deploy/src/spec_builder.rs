@@ -617,6 +617,7 @@ mod tests {
             aliases_per_space: 5,
             domains_per_space: 3,
             domains_upstream: false,
+            publishers: Default::default(),
         }
     }
 

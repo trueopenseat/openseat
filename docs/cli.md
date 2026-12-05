@@ -314,6 +314,9 @@ space without a type says so.
 | `-s`, `--space <NAME>` | The space. |
 | `--all` | List every space you may see. |
 
+It also shows the backend the space is on, on a Hub of stage 4, and says
+so when that backend is no longer in the server's configuration.
+
 ### `openseat logs`
 
 Print what a space's instances wrote.
@@ -342,7 +345,10 @@ with their reason codes, and changes.
 
 List the versions of a space: for each, the commit it was fetched from, if
 any, and `BY`, `request` for a deployment a person asked for or `follow`
-for one that following a branch made.
+for one that following a branch made. `BACKEND` is the backend the
+version was built on. A version built on another backend than the
+space's is marked with `*`: it cannot be activated (`backend.mismatch`),
+so deploy the space again instead.
 
 ### `openseat rollback`
 
@@ -593,6 +599,8 @@ Administration. Needs the admin role and a token from `openseat login
 | `admin tokens create --label <LABEL> --scope <SCOPE> [--user <NAME>] [--expires <TIME>]` | Create a token, for yourself or another user. The scope is `read`, `deploy`, `deploy:<space>`, `run`, `run:<space>` or `admin`, and may be repeated. `--expires` is a time or a duration from now. The value is printed once. A token for Posit Connect's clients is made only by its user, with `openseat tokens create --connect`. |
 | `admin tokens revoke <ID>` | Revoke a token by its id. |
 | `admin status` | The node, backend, protections, database, versions and host budget. |
+| `admin backends` | The backends: kind, state, how many spaces and instances, and who may deploy to each. A backend the database records and the configuration no longer has is shown as `missing`. |
+| `admin backends open\|close\|stop <NAME>` | Change a backend's state. `close`: it takes no new space, and its spaces go on; the default backend cannot be closed (`backend.is_default`). `stop`: its instances and runs under way are stopped, and its spaces are unavailable (`backend.stopped`). `open`: it takes new spaces again and its spaces start again. See [configuration.md](./configuration.md#backend-states). |
 | `admin mail test <ADDRESS>` | Send one mail to the address now, without the outbox, and print the server's answer or the error. Ends with exit code 1 when the mail was not sent. See [mail.md](./mail.md). |
 | `admin integrations list` | The integrations, with how many users are connected. |
 | `admin integrations show <NAME>` | One integration and the redirect address to register at the service. |
@@ -703,6 +711,27 @@ Create the first administrator and print its one-time password.
 
 The password is printed on standard output, the explanation on standard
 error. Run it while the Hub is stopped.
+
+### `openseat-hub backend open <NAME>` and `openseat-hub backend assign <NAME>`
+
+Change what the database records of a backend. Run them while the Hub is
+stopped: they open the database themselves, and fail while a Hub holds
+it. Both are recorded as events.
+
+*   `backend open <NAME>` opens a backend the database records as
+    `closed` or `stopped`. It is the way out when `default = true` was
+    moved onto a closed backend and the Hub refuses to start.
+*   `backend assign <NAME>` puts every space deployed before the upgrade
+    to stage 4, with its versions and environments, on the backend
+    `<NAME>` of the configuration. It is needed only when the default
+    backend is not of kind `systemd`, the kind earlier stages ran on: the
+    Hub then refuses its first start after the upgrade and names this
+    command. It works only before that first start; afterwards it
+    assigns nothing.
+
+```bash
+openseat-hub backend open gpu --config /etc/openseat/hub.toml
+```
 
 ### `openseat-hub detect-interpreters`
 

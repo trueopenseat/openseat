@@ -1,7 +1,7 @@
 //! The Hub server binary: `serve`, and the operator's commands.
 
 use clap::{Parser, Subcommand};
-use openseat_hub::{backup, check, config, interpreters, rotate_keys, startup};
+use openseat_hub::{backend_records, backup, check, config, interpreters, rotate_keys, startup};
 use openseat_types::api::Timestamp;
 use openseat_types::paths::DEFAULT_CONFIG_FILE;
 use std::path::PathBuf;
@@ -50,6 +50,12 @@ enum Command {
     /// Add a secret-encryption key and seal every stored secret value
     /// again under it. Run while the Hub is stopped.
     RotateKeys(ConfigArg),
+    /// Change what the database records of a backend. Run while the Hub
+    /// is stopped.
+    Backend {
+        #[command(subcommand)]
+        command: BackendCommand,
+    },
     /// Evaluate one content type definition from standard input. The Hub
     /// runs this itself, as a child process, for a check.
     #[command(name = openseat_hub::eval_child::COMMAND, hide = true)]
@@ -57,6 +63,27 @@ enum Command {
         /// Only try whether this process may lower its resource limits.
         #[arg(long)]
         probe: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackendCommand {
+    /// Open a backend that the database records as closed or stopped: the
+    /// way out when the default backend is closed and the Hub refuses to
+    /// start.
+    Open {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// The backend's name in `[[backends]]`.
+        name: String,
+    },
+    /// Put every space deployed before the upgrade to stage 4 on this
+    /// backend. Only before the first start after the upgrade.
+    Assign {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// The backend's name in `[[backends]]`.
+        name: String,
     },
 }
 
@@ -103,6 +130,18 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         Command::RotateKeys(config) => {
             let config = config::load(&config.config)?;
             print!("{}", rotate_keys::run(&config).await?);
+        }
+        Command::Backend {
+            command: BackendCommand::Open { config, name },
+        } => {
+            let config = config::load(&config.config)?;
+            print!("{}", backend_records::open_offline(&config, &name).await?);
+        }
+        Command::Backend {
+            command: BackendCommand::Assign { config, name },
+        } => {
+            let config = config::load(&config.config)?;
+            print!("{}", backend_records::assign_offline(&config, &name).await?);
         }
         // Handled in `main`, before any thread is started.
         Command::EvalDefinition { probe } => return Ok(openseat_hub::eval_child::run(probe)),

@@ -15,8 +15,8 @@ use openseat_types::api::secrets::{
     DeleteSecretQuery, PutSecret, SecretBatch, SecretSummary, secret_path, secrets_path,
 };
 use openseat_types::api::spaces::{
-    self, Space, SpaceKind, SpaceListQuery, SpaceState, SpaceSummary, SpaceUpdated, UpdateSpace,
-    space_path,
+    self, Space, SpaceKind, SpaceListQuery, SpaceState, SpaceSummary, SpaceUpdated, StateDetail,
+    UpdateSpace, space_path,
 };
 use openseat_types::api::versions::{ActivateVersion, Version, activate_path, versions_path};
 use openseat_types::api::{Method, Page, PageQuery, PrincipalKind, SpaceRole, SseFrame, Timestamp};
@@ -181,6 +181,15 @@ pub fn status(ctx: &Ctx, args: StatusArgs) -> Result<()> {
             );
         }
         println!("state:    {}", state_text(space.state));
+        if let Some(backend) = &space.backend {
+            println!("backend:  {}", output::clean(backend));
+        }
+        if space.state_detail == Some(StateDetail::BackendMissing) {
+            println!(
+                "          Its backend is no longer in the server's configuration. The space \
+                 is unavailable until the operator puts the entry back."
+            );
+        }
         if let Some(at) = space.next_probe_at {
             println!("next try: {at}");
         }
@@ -492,11 +501,23 @@ pub fn versions(ctx: &Ctx, args: SpaceArg) -> Result<()> {
             .to_query()
         )
     })?;
+    // A version built on another backend than the space's cannot be
+    // activated: it is marked.
+    let on = if page.items.iter().any(|v| v.backend.is_some()) {
+        client.get::<Space>(&space_path(&name))?.backend
+    } else {
+        None
+    };
+    let elsewhere = |v: &Version| matches!((&v.backend, &on), (Some(b), Some(s)) if b != s);
     ctx.out.emit(&page, || {
         let rows: Vec<_> = page
             .items
             .iter()
             .map(|v| {
+                let mut backend = v.backend.as_deref().map(output::clean).unwrap_or_default();
+                if elsewhere(v) {
+                    backend.push_str(" *");
+                }
                 vec![
                     v.number.to_string(),
                     if v.active { "active" } else { "" }.to_owned(),
@@ -508,6 +529,7 @@ pub fn versions(ctx: &Ctx, args: SpaceArg) -> Result<()> {
                         .map(|s| crate::output::clean(&s.commit))
                         .unwrap_or_default(),
                     v.trigger.as_str().to_owned(),
+                    backend,
                 ]
             })
             .collect();
@@ -520,9 +542,17 @@ pub fn versions(ctx: &Ctx, args: SpaceArg) -> Result<()> {
                 "BUNDLE",
                 "COMMIT",
                 "BY",
+                "BACKEND",
             ],
             &rows,
         );
+        if page.items.iter().any(elsewhere) {
+            println!(
+                "* built on another backend than the space's ({}): it cannot be activated. \
+                 Deploy the space again instead.",
+                on.as_deref().map(output::clean).unwrap_or_default()
+            );
+        }
     });
     Ok(())
 }
