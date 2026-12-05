@@ -35,6 +35,10 @@ pub enum Error {
     Unassigned(String),
     /// The space is recorded on another backend than the one chosen.
     Mismatch { recorded: String, chosen: String },
+    /// The kind's part on the host is working on the same thing for
+    /// another request (the helper's `busy`, C117(4)): asking again later
+    /// can succeed. What is named is what is busy.
+    Busy(String),
 }
 
 /// The internal part. Never serialised to a client.
@@ -56,14 +60,15 @@ impl Error {
             Error::Missing(_) => ErrorCode::BackendMissing,
             Error::Unassigned(_) => ErrorCode::InstanceLost,
             Error::Mismatch { .. } => ErrorCode::BackendMismatch,
+            Error::Busy(_) => ErrorCode::DeployInProgress,
         }
     }
 
     /// Whether asking again may give another answer: a stopped backend can
-    /// be opened, and a missing entry put back. Nothing else changes by
-    /// itself.
+    /// be opened, a missing entry put back, and what is busy becomes free.
+    /// Nothing else changes by itself.
     pub const fn retryable(&self) -> bool {
-        matches!(self, Error::Stopped(_) | Error::Missing(_))
+        matches!(self, Error::Stopped(_) | Error::Missing(_) | Error::Busy(_))
     }
 
     /// The error that `error` carries, if it is one of these.
@@ -79,6 +84,7 @@ impl Error {
                 recorded: name,
                 chosen: detail.chosen.unwrap_or_default(),
             }),
+            "busy" => Some(Error::Busy(name)),
             _ => None,
         }
     }
@@ -93,7 +99,7 @@ impl Error {
             Error::Mismatch { recorded, chosen } => {
                 Some(serde_json::json!({ "backend": recorded, "chosen": chosen }))
             }
-            Error::Unsupported | Error::Unassigned(_) => None,
+            Error::Unsupported | Error::Unassigned(_) | Error::Busy(_) => None,
         }
     }
 
@@ -114,6 +120,7 @@ impl Error {
             Error::Mismatch { recorded, chosen } => {
                 ("mismatch", Some(recorded.clone()), Some(chosen.clone()))
             }
+            Error::Busy(what) => ("busy", Some(what.clone()), None),
         };
         Detail {
             backend_error: kind.to_owned(),
@@ -140,6 +147,10 @@ impl fmt::Display for Error {
             Error::Mismatch { recorded, chosen } => write!(
                 f,
                 "the space is on the backend `{recorded}`, not on `{chosen}`"
+            ),
+            Error::Busy(what) => write!(
+                f,
+                "{what} is being worked on by another request; ask again when it is done"
             ),
         }
     }
@@ -194,6 +205,13 @@ pub fn unsupported_here(message: impl Into<String>) -> CodedError {
     Error::Unsupported.coded(message.into())
 }
 
+/// The error of an operation that found what it works on busy with
+/// another request (`what`), with the kind's own words: asking again
+/// later can succeed ([`Error::retryable`]).
+pub fn busy(what: impl Into<String>, message: impl Into<String>) -> CodedError {
+    Error::Busy(what.into()).coded(message.into())
+}
+
 /// The error of an operation the kind does not implement.
 pub fn unsupported(operation: &str) -> CodedError {
     Error::Unsupported.coded(format!(
@@ -216,11 +234,17 @@ mod tests {
                 recorded: "a".into(),
                 chosen: "b".into(),
             },
+            Error::Busy("the space `s`".into()),
         ] {
             let coded = CodedError::from(error.clone());
             assert_eq!(coded.code, error.code());
             assert_eq!(Error::of(&coded), Some(error));
         }
+        // Busy is asked again; a refusal by a rule is final (C117(4)).
+        let busy = busy("the space `s`", "another request moves it");
+        assert_eq!(Error::of(&busy), Some(Error::Busy("the space `s`".into())));
+        assert!(Error::of(&busy).unwrap().retryable());
+        assert_eq!(busy.code, ErrorCode::DeployInProgress);
         assert_eq!(
             Error::of(&unsupported("take_space")),
             Some(Error::Unsupported)

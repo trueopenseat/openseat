@@ -40,6 +40,12 @@
 //!     the helper's hand-over does; an entry with an extended attribute
 //!     in the `user` or `trusted` namespace is refused. Attributes of the
 //!     `security` namespace are the system's (SELinux labels) and are kept.
+//! *   Only the helper's move of a space asks for more ([`Allow::MOVE`],
+//!     C117): a file with more than one hard link is accepted when the
+//!     tree holds every one of its names, and a socket is given like any
+//!     other entry. Archives, finished trees and maintenance keep the
+//!     rules above: an archive cannot carry either, and a finished tree
+//!     has no use for them.
 
 pub use crate::{Limits, Refusal, Summary};
 
@@ -115,6 +121,8 @@ pub(crate) enum Kind {
     Leave,
     File,
     Link,
+    /// A socket file: only when the walk's [`Allow`] accepts sockets.
+    Socket,
 }
 
 /// One accepted entry, as a walk gives it to its visitor.
@@ -146,7 +154,34 @@ pub(crate) fn show(path: &[Vec<u8>]) -> String {
     names::show_path(&parts)
 }
 
+/// What a walk accepts beyond the tree rules: only the helper's move of a
+/// space asks for more than [`Allow::NONE`] (C117).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Allow {
+    /// A regular file with more than one hard link, the walk accepting
+    /// it where the caller checks that every name lies in the tree.
+    pub hard_links: bool,
+    /// A socket file, which is given like any other entry. A socket in a
+    /// stopped space's data is never used again; it is not a way out.
+    pub sockets: bool,
+}
+
+impl Allow {
+    /// The tree rules alone.
+    pub const NONE: Allow = Allow {
+        hard_links: false,
+        sockets: false,
+    };
+    /// A move of a space: hard links whose every name lies inside the
+    /// tree, and sockets.
+    pub const MOVE: Allow = Allow {
+        hard_links: true,
+        sockets: true,
+    };
+}
+
 struct Walk<'f> {
+    allow: Allow,
     limits: Limits,
     device: u64,
     path: Vec<Vec<u8>>,
@@ -161,12 +196,23 @@ pub(crate) fn visit(
     limits: Limits,
     visit: &mut dyn FnMut(&Entry<'_>) -> Result<(), Refusal>,
 ) -> Result<Summary, Refusal> {
+    visit_allowing(tree, limits, Allow::NONE, visit)
+}
+
+/// As [`visit`], accepting what `allow` names beyond the rules.
+fn visit_allowing(
+    tree: BorrowedFd<'_>,
+    limits: Limits,
+    allow: Allow,
+    visit: &mut dyn FnMut(&Entry<'_>) -> Result<(), Refusal>,
+) -> Result<Summary, Refusal> {
     let top = rustix::fs::fstat(tree)
         .map_err(|e| Refusal::new("", format!("cannot look at the tree: {e}")))?;
     if file_type(&top) != FileType::Directory {
         return Err(Refusal::new("", "the tree is not a directory"));
     }
     let mut walk = Walk {
+        allow,
         limits,
         device: top.st_dev,
         path: Vec::new(),
@@ -257,7 +303,7 @@ impl Walk<'_> {
                 if stat.st_mode & 0o6000 != 0 {
                     return Err(self.refuse("has a set-user-id or set-group-id bit"));
                 }
-                if stat.st_nlink != 1 {
+                if stat.st_nlink != 1 && !self.allow.hard_links {
                     return Err(self.refuse("has more than one hard link"));
                 }
                 let bytes = self.summary.bytes.saturating_add(size_of(&stat));
@@ -274,6 +320,12 @@ impl Walk<'_> {
             FileType::Symlink => {
                 self.summary.links += 1;
                 self.give(Kind::Link, parent, &name, &stat, None)
+            }
+            FileType::Socket if self.allow.sockets => {
+                if stat.st_mode & 0o6000 != 0 {
+                    return Err(self.refuse("has a set-user-id or set-group-id bit"));
+                }
+                self.give(Kind::Socket, parent, &name, &stat, None)
             }
             _ => Err(self.refuse("is a socket, a pipe or a device")),
         }
@@ -308,6 +360,12 @@ pub fn check(tree: BorrowedFd<'_>, limits: Limits) -> Result<Summary, Refusal> {
 /// Opens a regular file of the tree that a walk accepted, for reading,
 /// and checks that it is still that file.
 pub(crate) fn open_file(entry: &Entry<'_>) -> Result<OwnedFd, Refusal> {
+    open_file_allowing(entry, false)
+}
+
+/// As [`open_file`]; with `hard_links`, a file with more than one name is
+/// opened too, and the caller judges its names.
+fn open_file_allowing(entry: &Entry<'_>, hard_links: bool) -> Result<OwnedFd, Refusal> {
     let file = rustix::fs::openat(entry.parent, entry.name, FILE_FLAGS, Mode::empty()).map_err(
         |e| match e {
             Errno::LOOP | Errno::NOENT => {
@@ -324,7 +382,7 @@ pub(crate) fn open_file(entry: &Entry<'_>) -> Result<OwnedFd, Refusal> {
     if stat.st_mode & 0o6000 != 0 {
         return Err(entry.refuse("has a set-user-id or set-group-id bit"));
     }
-    if stat.st_nlink != 1 {
+    if stat.st_nlink != 1 && !hard_links {
         return Err(entry.refuse("has more than one hard link"));
     }
     Ok(file)
@@ -388,7 +446,20 @@ fn strip_attributes(fd: BorrowedFd<'_>) -> Result<(), String> {
 /// `user` or `trusted` namespace. The reason on failure.
 fn foreign_attributes(fd: BorrowedFd<'_>) -> Result<(), String> {
     let mut list = vec![0u8; 64 * 1024];
-    let length = match rustix::fs::flistxattr(fd, &mut list[..]) {
+    let listed = rustix::fs::flistxattr(fd, &mut list[..]);
+    foreign_in(&list, listed)
+}
+
+/// As [`foreign_attributes`], for a file reached by a path (a descriptor's
+/// name under `/proc`, the file being open only by `O_PATH`).
+fn foreign_attributes_at(path: &str) -> Result<(), String> {
+    let mut list = vec![0u8; 64 * 1024];
+    let listed = rustix::fs::listxattr(path, &mut list[..]);
+    foreign_in(&list, listed)
+}
+
+fn foreign_in(list: &[u8], listed: rustix::io::Result<usize>) -> Result<(), String> {
+    let length = match listed {
         Ok(length) => length,
         Err(Errno::OPNOTSUPP) => 0,
         Err(e) => return Err(format!("cannot list its extended attributes: {e}")),
@@ -442,13 +513,15 @@ pub fn make_read_only(tree: BorrowedFd<'_>) -> io::Result<()> {
                 .map_err(|why| entry.refuse(why))
         }
         Kind::Link => chown_link(entry, uid, gid),
+        Kind::Socket => Err(entry.refuse("is a socket, a pipe or a device")),
     })
     .map_err(io::Error::other)?;
     give(tree, 0o555).map_err(|why| io::Error::other(format!("the tree's top {why}")))
 }
 
 /// Gives every entry of the tree, the top included, to `uid` and `gid`,
-/// changing no mode. Links themselves change owner; what they point to
+/// setting no mode (removing an ACL leaves the group's bits as the ACL's
+/// mask had them). Links themselves change owner; what they point to
 /// is not looked at. POSIX ACLs are removed, and an entry with an extended
 /// attribute of the `user` or `trusted` namespace is refused. Refuses a
 /// tree that breaks the rules.
@@ -469,6 +542,7 @@ pub fn give_to(tree: BorrowedFd<'_>, uid: u32, gid: u32) -> io::Result<()> {
             give(file.as_fd()).map_err(|why| entry.refuse(why))
         }
         Kind::Link => chown_link(entry, uid, gid),
+        Kind::Socket => Err(entry.refuse("is a socket, a pipe or a device")),
     })
     .map_err(io::Error::other)?;
     give(tree).map_err(|why| io::Error::other(format!("the tree's top {why}")))
@@ -506,21 +580,106 @@ fn judge(stat: &Stat, from: Option<Ids>, to: Ids) -> Result<bool, String> {
     ))
 }
 
+/// Why [`give_between`] did not finish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GiveError {
+    /// The tree breaks a rule, and the walk stopped at that entry.
+    Refused(Refusal),
+    /// The caller asked the walk to stop (its `stop` said so) before the
+    /// next entry: what was given stays given, and the same walk repeated
+    /// finishes it.
+    Stopped,
+}
+
+impl std::fmt::Display for GiveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GiveError::Refused(refusal) => refusal.fmt(f),
+            GiveError::Stopped => f.write_str("the walk was stopped before its end"),
+        }
+    }
+}
+
+impl std::error::Error for GiveError {}
+
+/// The names of a file with more than one hard link, as a walk counts
+/// them: how many links the file has and how many of its names the tree
+/// holds.
+#[derive(Default)]
+struct Names {
+    files: std::collections::HashMap<(u64, u64), (u64, u64, String)>,
+}
+
+impl Names {
+    fn count(&mut self, entry: &Entry<'_>) -> Result<(), Refusal> {
+        let stat = entry.stat;
+        let key = (stat.st_dev, stat.st_ino);
+        let links = stat.st_nlink;
+        let names = self
+            .files
+            .entry(key)
+            .or_insert_with(|| (links, 0, entry.shown()));
+        if names.0 != links {
+            return Err(entry.refuse("was given another name while the tree was read"));
+        }
+        names.1 += 1;
+        Ok(())
+    }
+
+    /// Refuses a file of which the tree holds fewer names than it has.
+    fn all_inside(&self) -> Result<(), Refusal> {
+        for (links, seen, shown) in self.files.values() {
+            if seen != links {
+                return Err(Refusal::new(
+                    shown.clone(),
+                    "has a hard link whose name lies outside the tree",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the open file, `fstat` saying `stat`, still has exactly the
+    /// names the tree was seen to hold.
+    fn still_inside(&self, stat: &Stat) -> bool {
+        stat.st_nlink == 1
+            || self
+                .files
+                .get(&(stat.st_dev, stat.st_ino))
+                .is_some_and(|(links, seen, _)| *links == stat.st_nlink && seen == links)
+    }
+}
+
+/// The reason a walk stopped on its caller's word, kept apart from every
+/// reason a tree is refused for.
+const STOPPED: &str = "\u{0}stopped";
+
 /// Gives every entry beneath the top of the tree that belongs to `from`
 /// (user and group) to `to`, and accepts one that is `to`'s already: a
-/// walk that was interrupted is repeated to its end. Changes no mode. The
-/// top itself is not changed: [`give_one`] does that, before or after, as
-/// the caller needs.
+/// walk that was interrupted is repeated to its end. The top itself is
+/// not changed: [`give_one`] does that, before or after, as the caller
+/// needs.
+///
+/// No mode is asked for, but the kernel changes some as an owner changes:
+/// `fchown` clears the set-user-id and set-group-id bits (which the walk
+/// refuses anyway) and removes a file's capabilities
+/// (`security.capability`), and removing a POSIX ACL leaves the group's
+/// permission bits as the ACL's mask had them.
 ///
 /// The tree rules hold ([`check`]): a socket, pipe or device, a file with
 /// a set-user-id or set-group-id bit, a file with more than one hard link,
 /// a mount point or a name with a control character stops the walk, as
 /// does a directory with a set-user-id or set-group-id bit and an entry
-/// that belongs to anyone but `from` or `to`. A symbolic link is given as
-/// a link, through a descriptor of the link itself; what it points to is
-/// never looked at. POSIX ACLs are removed from what is given, and an
-/// entry with an extended attribute of the `user` or `trusted` namespace
-/// stops the walk.
+/// that belongs to anyone but `from` or `to`. What `allow` names is
+/// accepted beyond them ([`Allow::MOVE`] for a move of a space, C117): a
+/// file with more than one hard link when every one of its names lies in
+/// the tree (the names are counted against the link count in a first
+/// pass, and the count is checked again on the open file before it is
+/// given), and a socket, given through a descriptor of the socket itself.
+/// A symbolic link is given as a link, through a descriptor of the link
+/// itself; what it points to is never looked at. POSIX ACLs are removed
+/// from what is given, and an entry with an extended attribute of the
+/// `user` or `trusted` namespace stops the walk.
 ///
 /// Every check of an entry that is changed is made with `fstat` on the
 /// open descriptor that is then changed, and that descriptor is the entry
@@ -529,12 +688,53 @@ fn judge(stat: &Stat, from: Option<Ids>, to: Ids) -> Result<bool, String> {
 /// only checks, extended attributes included (it opens each regular file
 /// to read them); a refusal then leaves the tree as it was.
 /// A refusal of a walk that changes can leave it partly given.
+///
+/// `stop` is asked before each entry; when it says true, the walk ends
+/// there with [`GiveError::Stopped`].
 pub fn give_between(
     tree: BorrowedFd<'_>,
     from: Option<Ids>,
     to: Ids,
     change: bool,
-) -> Result<Summary, Refusal> {
+    allow: Allow,
+    stop: &dyn Fn() -> bool,
+) -> Result<Summary, GiveError> {
+    let refused = |refusal: Refusal| {
+        if refusal.reason == STOPPED {
+            GiveError::Stopped
+        } else {
+            GiveError::Refused(refusal)
+        }
+    };
+    let halt = |entry: &Entry<'_>| -> Result<(), Refusal> {
+        if stop() {
+            Err(entry.refuse(STOPPED))
+        } else {
+            Ok(())
+        }
+    };
+    let mut names = Names::default();
+    if allow.hard_links {
+        visit_allowing(tree, UNLIMITED, allow, &mut |entry| {
+            halt(entry)?;
+            match entry.kind {
+                Kind::File if entry.stat.st_nlink != 1 => names.count(entry),
+                _ => Ok(()),
+            }
+        })
+        .map_err(refused)?;
+        names.all_inside().map_err(GiveError::Refused)?;
+    }
+    let names = &names;
+    let open = |entry: &Entry<'_>| -> Result<OwnedFd, Refusal> {
+        let file = open_file_allowing(entry, allow.hard_links)?;
+        let stat = rustix::fs::fstat(&file)
+            .map_err(|e| entry.refuse(format!("cannot be looked at: {e}")))?;
+        if !names.still_inside(&stat) {
+            return Err(entry.refuse("has a hard link whose name lies outside the tree"));
+        }
+        Ok(file)
+    };
     let (uid, gid) = (Uid::from_raw(to.uid), Gid::from_raw(to.gid));
     let give = |fd: BorrowedFd<'_>| -> Result<(), String> {
         let stat = rustix::fs::fstat(fd).map_err(|e| format!("cannot be looked at: {e}"))?;
@@ -546,9 +746,10 @@ pub fn give_between(
     };
     if !change {
         foreign_attributes(tree)
-            .map_err(|why| Refusal::new("", format!("the tree's top {why}")))?;
+            .map_err(|why| GiveError::Refused(Refusal::new("", format!("the tree's top {why}"))))?;
     }
-    visit(tree, UNLIMITED, &mut |entry| {
+    visit_allowing(tree, UNLIMITED, allow, &mut |entry| {
+        halt(entry)?;
         // What `statat` saw decides early, and changes nothing.
         judge(entry.stat, from, to).map_err(|why| entry.refuse(why))?;
         if !change {
@@ -559,7 +760,11 @@ pub fn give_between(
                     Some(dir) => foreign_attributes(dir),
                     None => return Err(entry.refuse("was not opened")),
                 },
-                Kind::File => foreign_attributes(open_file(entry)?.as_fd()),
+                Kind::File => foreign_attributes(open(entry)?.as_fd()),
+                Kind::Socket => {
+                    let socket = open_socket(entry)?;
+                    foreign_attributes_at(&fd_path(socket.as_fd()))
+                }
                 Kind::Enter | Kind::Link => Ok(()),
             };
             return checked.map_err(|why| entry.refuse(why));
@@ -571,12 +776,66 @@ pub fn give_between(
                 None => Err(entry.refuse("was not opened")),
             },
             Kind::File => {
-                let file = open_file(entry)?;
+                let file = open(entry)?;
                 give(file.as_fd()).map_err(|why| entry.refuse(why))
             }
             Kind::Link => give_link(entry, from, to),
+            Kind::Socket => give_socket(entry, from, to),
         }
     })
+    .map_err(refused)
+}
+
+/// The name under `/proc` of an open descriptor, through which an
+/// attribute of a file that is open only by `O_PATH` is reached.
+fn fd_path(fd: BorrowedFd<'_>) -> String {
+    use std::os::fd::AsRawFd;
+    format!("/proc/self/fd/{}", fd.as_raw_fd())
+}
+
+/// Opens the socket of `entry` with `O_PATH | O_NOFOLLOW` (a socket is
+/// never opened for use) and checks that it is the socket the walk saw.
+fn open_socket(entry: &Entry<'_>) -> Result<OwnedFd, Refusal> {
+    let socket = rustix::fs::openat(
+        entry.parent,
+        entry.name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| entry.refuse(format!("cannot be opened: {e}")))?;
+    let stat = rustix::fs::fstat(&socket)
+        .map_err(|e| entry.refuse(format!("cannot be looked at: {e}")))?;
+    if file_type(&stat) != FileType::Socket || !same_file(entry.stat, &stat) {
+        return Err(entry.refuse("was swapped for something else while the tree was read"));
+    }
+    Ok(socket)
+}
+
+/// Gives the socket of `entry` through a descriptor of the socket itself,
+/// as [`give_link`] gives a link.
+fn give_socket(entry: &Entry<'_>, from: Option<Ids>, to: Ids) -> Result<(), Refusal> {
+    let socket = open_socket(entry)?;
+    let stat = rustix::fs::fstat(&socket)
+        .map_err(|e| entry.refuse(format!("cannot be looked at: {e}")))?;
+    if !judge(&stat, from, to).map_err(|why| entry.refuse(why))? {
+        return Ok(());
+    }
+    let path = fd_path(socket.as_fd());
+    for acl in ACLS {
+        match rustix::fs::removexattr(path.as_str(), acl) {
+            Ok(()) | Err(Errno::NODATA) | Err(Errno::OPNOTSUPP) => {}
+            Err(e) => return Err(entry.refuse(format!("cannot lose its ACL: {e}"))),
+        }
+    }
+    foreign_attributes_at(&path).map_err(|why| entry.refuse(why))?;
+    rustix::fs::chownat(
+        &socket,
+        "",
+        Some(Uid::from_raw(to.uid)),
+        Some(Gid::from_raw(to.gid)),
+        AtFlags::EMPTY_PATH,
+    )
+    .map_err(|e| entry.refuse(format!("cannot be given its owner: {e}")))
 }
 
 /// Gives the link of `entry` through an `O_PATH | O_NOFOLLOW` descriptor

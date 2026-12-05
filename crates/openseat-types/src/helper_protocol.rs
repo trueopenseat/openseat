@@ -378,6 +378,11 @@ pub enum HelperErrorCode {
     /// that says it is not the run asked about; every other refusal of a
     /// question about a run means the helper could not find out.
     OtherRun,
+    /// Another request works on the same space right now (version 4,
+    /// answered only to the operations of a move): the same request asked
+    /// again later can succeed. Every other refusal of a move is final
+    /// until something changes on the host (C117).
+    Busy,
 }
 
 /// The result of a request.
@@ -2094,5 +2099,18 @@ mod tests {
             serde_json::to_string(&Reply::Empty { empty: true }).unwrap(),
             r#"{"kind":"empty","empty":true}"#
         );
+    }
+
+    /// Busy is its own answer, apart from a refusal by a rule (C117(4)).
+    #[test]
+    fn busy_is_an_answer_of_its_own() {
+        let busy = Outcome::Error {
+            code: HelperErrorCode::Busy,
+            message: "x".into(),
+        };
+        let text = serde_json::to_string(&busy).unwrap();
+        assert_eq!(text, r#"{"status":"error","code":"busy","message":"x"}"#);
+        assert_eq!(serde_json::from_str::<Outcome>(&text).unwrap(), busy);
+        assert_ne!(HelperErrorCode::Busy, HelperErrorCode::Refused);
     }
 }

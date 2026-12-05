@@ -159,6 +159,8 @@ pub fn pack(
                 let h = header(&name, b'5', mode, 0, mtime, &[]).ok_or_else(too_long)?;
                 write_all(out, &h, &shown)
             }
+            // Never given by a walk with the archive's rules.
+            Kind::Socket => Err(entry.refuse("is a socket, a pipe or a device")),
             Kind::Link => {
                 let target = rustix::fs::readlinkat(entry.parent, entry.name, Vec::new())
                     .map_err(|e| entry.refuse(format!("cannot be read: {e}")))?;
@@ -490,6 +492,8 @@ pub fn unpack_as(
                 });
                 summary.directories += 1;
             }
+            // An archive's header never names a socket.
+            Kind::Socket => return Err(refuse("is a socket, a pipe or a device".to_owned())),
             Kind::Link => {
                 if h.link.is_empty() {
                     return Err(refuse("is a link to nothing".to_owned()));
