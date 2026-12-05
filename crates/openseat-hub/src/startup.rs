@@ -915,8 +915,9 @@ pub async fn recover(app: &App) -> Result<(), String> {
         );
     }
     // The Hub sockets of runs that went on while no Hub looked are bound
-    // again in the directories the runs see.
-    bind_running_runs(app).await;
+    // again in the directories the runs see. Those of runs whose backend
+    // is not configured are kept by every sweep.
+    let unplaced = bind_running_runs(app).await;
     // Runs go on while no Hub looks. Those found going are watched
     // again, those that ended meanwhile are recorded with how they ended,
     // and those that wait are started when their turn comes.
@@ -962,11 +963,22 @@ pub async fn recover(app: &App) -> Result<(), String> {
     for space in &specs.platform_changed {
         tracing::warn!(%space, "the space's environment was built for another platform; deploy it again");
     }
+    // A space whose spec cannot be read is held: its instances are left
+    // running, and none is stopped because a record is missing.
+    for (space, error) in &specs.failed {
+        tracing::warn!(
+            %space,
+            "what the space should run cannot be read: {}. Its running instances are left \
+             alone until it can be read.",
+            error.message
+        );
+    }
+    let held_spaces = specs.failed.iter().map(|(space, _)| *space).collect();
     // A backend that cannot be reached now (its helper is not running)
     // does not keep the Hub from serving its API, nor the spaces of the
     // other backends: its spaces are held, and its adoption is tried
     // again until it lists. Deployments to it fail meanwhile.
-    let held = adopt(app, specs.wanted)
+    let held = adopt(app, specs.wanted, held_spaces, &unplaced)
         .await
         .map_err(|e| format!("adopting the running instances failed: {}", e.message))?;
     if !held.is_empty() {
@@ -987,7 +999,7 @@ pub async fn recover(app: &App) -> Result<(), String> {
                 if dispatcher.held_backends().is_empty() {
                     tracing::info!(spaces = report.spaces, "instances adopted");
                     for sockets in &sockets {
-                        sweep_hub_sockets(sockets).await;
+                        sweep_hub_sockets(sockets, &unplaced).await;
                     }
                     return;
                 }
@@ -1005,13 +1017,21 @@ pub async fn recover(app: &App) -> Result<(), String> {
     Ok(())
 }
 
-/// Binds the Hub socket of every run the store says is running.
-async fn bind_running_runs(app: &App) {
+/// Binds the Hub socket of every run the store says is running. Returns
+/// the units of runs that could not be placed on a configured backend:
+/// their directories are kept by the sweeps, as the runs may still go.
+///
+/// A run whose version is recorded on no backend (a row of an upgraded
+/// installation that is not assigned yet) is bound on the backend that
+/// lists its directory, if one does: that is a fact of the backend, as an
+/// instance's listing is, not a guess.
+async fn bind_running_runs(app: &App) -> HashSet<InstanceId> {
+    let mut unplaced = HashSet::new();
     let runs = match openseat_store::repo::RunRepo::list_unfinished_runs(&app.store).await {
         Ok(runs) => runs,
         Err(e) => {
             tracing::warn!("the runs whose Hub sockets to bind cannot be read: {e}");
-            return;
+            return unplaced;
         }
     };
     for run in runs {
@@ -1028,30 +1048,38 @@ async fn bind_running_runs(app: &App) {
             let name = match recorded {
                 Ok(Some(name)) => name,
                 Ok(None) => {
-                    tracing::warn!(run = %run.id, "the run is on no backend; its Hub socket is not bound");
+                    for (_, sockets) in &app.socket_backends {
+                        sockets.adopt(run.space_id, instance, run.version_id).await;
+                    }
+                    unplaced.insert(instance.clone());
                     continue;
                 }
                 Err(e) => {
                     tracing::warn!(run = %run.id, "the run's backend cannot be read: {e}");
+                    unplaced.insert(instance.clone());
                     continue;
                 }
             };
             match app.socket_backends.iter().find(|(n, _)| *n == name) {
                 Some((_, sockets)) => sockets.adopt(run.space_id, instance, run.version_id).await,
-                None => tracing::warn!(
-                    run = %run.id,
-                    "the run is on the backend `{name}`, which is not configured; its Hub \
-                     socket is not bound"
-                ),
+                None => {
+                    tracing::warn!(
+                        run = %run.id,
+                        "the run is on the backend `{name}`, which is not configured; its Hub \
+                         socket is not bound, and its directory is kept"
+                    );
+                    unplaced.insert(instance.clone());
+                }
             }
         }
     }
+    unplaced
 }
 
 /// Removes the Hub socket directories no unit uses, once every unit that
-/// runs was adopted.
-async fn sweep_hub_sockets(sockets: &crate::hub_socket::SocketBackend) {
-    let removed = sockets.sweep().await;
+/// runs was adopted. Those of `kept` stay.
+async fn sweep_hub_sockets(sockets: &crate::hub_socket::SocketBackend, kept: &HashSet<InstanceId>) {
+    let removed = sockets.sweep(kept).await;
     if removed > 0 {
         tracing::info!(
             removed,
@@ -1065,8 +1093,10 @@ async fn sweep_hub_sockets(sockets: &crate::hub_socket::SocketBackend) {
 async fn adopt(
     app: &App,
     wanted: Vec<(SpaceId, WantedSpec)>,
+    held_spaces: Vec<SpaceId>,
+    unplaced: &HashSet<InstanceId>,
 ) -> openseat_types::Result<Vec<String>> {
-    let adopted = app.dispatcher.adopt(wanted).await?;
+    let adopted = app.dispatcher.adopt_with(wanted, held_spaces).await?;
     let held: Vec<String> = adopted.held.iter().map(|(name, _)| name.clone()).collect();
     for (name, why) in &adopted.held {
         tracing::error!(
@@ -1078,7 +1108,7 @@ async fn adopt(
     }
     for (name, sockets) in &app.socket_backends {
         if !held.contains(name) {
-            sweep_hub_sockets(sockets).await;
+            sweep_hub_sockets(sockets, unplaced).await;
         }
     }
     tracing::info!(
@@ -1087,6 +1117,7 @@ async fn adopt(
         starting = adopted.starting.len(),
         draining = adopted.draining.len(),
         stopped = adopted.stopped.len(),
+        kept = adopted.kept.len(),
         held = held.len(),
         "instances adopted"
     );
