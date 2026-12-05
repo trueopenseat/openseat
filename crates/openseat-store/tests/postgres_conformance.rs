@@ -570,8 +570,6 @@ async fn the_trigger_retires_a_connect_token_s_hash_in_the_store_s_schema() {
     store.delete_tokens_of_user(owner.id).await.unwrap();
     assert!(store.connect_key_known("connect-hash").await.unwrap());
     assert!(!store.connect_key_known("hub-hash").await.unwrap());
-    // Run by a role whose search path names another schema first, the
-    // function still writes into its own.
     let mut conn = case.admin().await;
     let hash: Option<String> =
         sqlx::query_scalar("SELECT hash FROM retired_connect_keys WHERE hash = $1")
@@ -580,7 +578,46 @@ async fn the_trigger_retires_a_connect_token_s_hash_in_the_store_s_schema() {
             .await
             .unwrap();
     assert_eq!(hash.as_deref(), Some("connect-hash"));
+    // Run by a role whose search path names another schema first, one
+    // with a table of the same name, the function still writes into its
+    // own (review B1-4).
+    let other = format!("o_{}", random_hex());
+    sqlx::raw_sql(MAKE_OTHER).execute(&mut conn).await.unwrap();
+    sqlx::query("SELECT pg_temp.make_other($1)")
+        .bind(&other)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let late = Token {
+        form: TokenForm::Connect,
+        ..token(&owner, "late-hash")
+    };
+    store.insert_token(&late).await.unwrap();
+    sqlx::query("SELECT set_config('search_path', $1, false)")
+        .bind(format!("{other}, {}", case.schema))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM tokens WHERE hash = $1")
+        .bind("late-hash")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let in_other: i64 = sqlx::query_scalar("SELECT count(*) FROM retired_connect_keys")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(in_other, 0, "the trigger wrote into the other schema");
+    assert!(store.connect_key_known("late-hash").await.unwrap());
 }
+
+/// Makes a schema with a table named as the store's retired keys.
+const MAKE_OTHER: &str = "CREATE FUNCTION pg_temp.make_other(schema text) RETURNS void
+    LANGUAGE plpgsql AS $$
+    BEGIN
+        EXECUTE format('CREATE SCHEMA %I', schema);
+        EXECUTE format('CREATE TABLE %I.retired_connect_keys (hash text PRIMARY KEY)', schema);
+    END $$";
 
 #[tokio::test]
 async fn every_unique_key_is_named_in_the_mapping() {
@@ -762,9 +799,19 @@ fn a_pg_variable_in_the_environment_is_refused() {
 #[tokio::test]
 async fn a_certificate_for_another_name_is_refused() {
     let Some(case) = case().await else { return };
-    let Some(other) = case.server.other_name.clone() else {
-        eprintln!("skipped: the server's file names no `other_name`");
-        return;
+    let required = std::env::var("OPENSEAT_REQUIRE_POSTGRES").as_deref() == Ok("1");
+    let other = match (&case.server.other_name, case.server.tls) {
+        (Some(other), TlsMode::VerifyFull | TlsMode::VerifyCa) => other.clone(),
+        _ => {
+            // Review B1-5: a run that must test Postgres must test this.
+            assert!(
+                !required,
+                "OPENSEAT_REQUIRE_POSTGRES=1, and the server's file names no \
+                 `other_name` or has `tls = disable`"
+            );
+            eprintln!("skipped: the server's file names no `other_name`, or no TLS");
+            return;
+        }
     };
     // The certificate's own name connects in both modes.
     for tls in [TlsMode::VerifyFull, TlsMode::VerifyCa] {

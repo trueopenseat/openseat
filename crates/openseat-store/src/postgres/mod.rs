@@ -141,11 +141,14 @@ pub struct PgSettings {
     /// certificate or socket sign-in.
     pub password: Option<Password>,
     pub tls: TlsMode,
-    /// The trusted CAs, added to the system's.
+    /// The trusted CAs, added to the system's. The system's are read
+    /// from its store, or, as OpenSSL does, from `SSL_CERT_FILE` and
+    /// `SSL_CERT_DIR` alone when either is set in the Hub's environment.
     pub ca: Option<PathBuf>,
     pub client: Option<ClientCertificate>,
-    /// Connections in all: three quarters for requests, the rest for
-    /// background work; the `hub` lease has one more of its own.
+    /// Connections in all, at least 3: one for the `hub` lease, and of the
+    /// rest a fifth for background work and the others for requests (12,
+    /// 3 and 1 of the default 16).
     pub pool_size: u32,
     /// To connect, and to wait for a free connection.
     pub connect_timeout: Duration,
