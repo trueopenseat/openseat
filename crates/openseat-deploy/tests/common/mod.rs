@@ -422,6 +422,26 @@ impl Hub {
 
     /// A Hub with these content types and no others.
     pub async fn with_types(config: DeployConfig, registry: Registry) -> Self {
+        Self::on(Self::host(registry).await, config)
+    }
+
+    /// A Hub whose set has two backends, each over a fake of its own:
+    /// `a`, the default, which is [`Hub::backend`], and `b`, returned.
+    pub async fn with_backends_a_and_b() -> (Self, Scripted) {
+        let host = Self::host(Registry::builtin().unwrap()).await;
+        let b = Scripted::new(FakeBackend::new());
+        let hub = Self::on_set(
+            host,
+            config(),
+            build_settings(),
+            platform(),
+            "a",
+            vec![("b", b.clone())],
+        );
+        (hub, b)
+    }
+
+    async fn host(registry: Registry) -> Host {
         let dir = tempfile::Builder::new()
             .prefix("osd")
             .tempdir_in("/tmp")
@@ -452,7 +472,7 @@ impl Hub {
         store.insert_user(&user).await.unwrap();
         let keys = Arc::new(Keys::load_or_create(&dir.path().join("keys")).unwrap());
         let fake = FakeBackend::new();
-        let host = Host {
+        Host {
             dir: Arc::new(dir),
             layout,
             store,
@@ -462,8 +482,7 @@ impl Hub {
             keys,
             user: user.id,
             registry: Arc::new(registry),
-        };
-        Self::on(host, config)
+        }
     }
 
     /// A Hub process on a host: the first one, or one started after
@@ -486,6 +505,19 @@ impl Hub {
         settings: BuildSettings,
         platform: Platform,
     ) -> Self {
+        Self::on_set(host, config, settings, platform, DEFAULT, Vec::new())
+    }
+
+    /// A Hub process whose set has the host's backend, named `default`,
+    /// and `others` beside it.
+    fn on_set(
+        host: Host,
+        config: DeployConfig,
+        settings: BuildSettings,
+        platform: Platform,
+        default: &str,
+        others: Vec<(&str, Scripted)>,
+    ) -> Self {
         let events = Arc::new(EventLog::default());
         let envs = Arc::new(EnvBuilder::with_platform(
             host.layout.clone(),
@@ -493,14 +525,24 @@ impl Hub {
             platform,
         ));
         *host.backend.envs.lock().unwrap() = Some(envs.clone());
+        let mut set = vec![Named {
+            name: default.to_owned(),
+            required: host.backend.required.lock().unwrap().clone(),
+            backend: Arc::new(host.backend.clone()),
+        }];
+        for (name, other) in others {
+            *other.envs.lock().unwrap() = Some(envs.clone());
+            let required = other.required.lock().unwrap().clone();
+            set.push(Named {
+                name: name.to_owned(),
+                required,
+                backend: Arc::new(other),
+            });
+        }
         let backends = Arc::new(
             Backends::new(
-                vec![Named {
-                    name: DEFAULT.to_owned(),
-                    required: host.backend.required.lock().unwrap().clone(),
-                    backend: Arc::new(host.backend.clone()),
-                }],
-                DEFAULT,
+                set,
+                default,
                 Arc::new(StoreRecords::new(host.store.clone())),
             )
             .unwrap(),
