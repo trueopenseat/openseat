@@ -76,10 +76,16 @@ fn hub_toml(dir: &Path, port: u16, auth: &str) -> String {
          [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
          [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n[safeguards]\nallow_unprotected = true\n\
-         {auth}",
+         {NAMES_NOT_RESOLVED}{auth}",
         dir.display()
     )
 }
+
+/// The hosts of the `github` template, listed so that making an integration
+/// of it here does not depend on what this machine's resolver answers for
+/// them: nothing in these tests calls them.
+const NAMES_NOT_RESOLVED: &str =
+    "[integrations]\nallow_private_hosts = [\"api.github.com\", \"github.com\"]\n";
 
 /// Writes the client secret where only its owner can read it.
 fn write_secret(dir: &Path) -> std::path::PathBuf {
