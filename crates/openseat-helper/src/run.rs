@@ -158,14 +158,39 @@ pub fn ended(dir: &Path) -> Result<(), String> {
         &variable("EXIT_CODE"),
         &variable("EXIT_STATUS"),
     );
-    write_result(&dir, &text)
+    write_result(&dir, &text, Writer::RunEnded).map(|_| ())
+}
+
+/// Who writes a run's result, and so under which temporary name and
+/// whether over a result that is there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writer {
+    /// `run-ended`, the unit's own last step: it knows how the unit
+    /// ended, and its record replaces any other.
+    RunEnded,
+    /// The helper, from systemd's record of a unit that left no result:
+    /// never over a result that is there.
+    Helper,
+}
+
+/// What became of a result written with [`write_result`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Written {
+    Written,
+    /// A result was there already and was left as it was.
+    WasThere,
 }
 
 /// Writes the result under a temporary name and renames it, so that a
-/// reader sees the whole file or none.
-pub fn write_result(dir: impl AsFd, text: &str) -> Result<(), String> {
+/// reader sees the whole file or none. The temporary file is made new
+/// (no link is followed, nothing there is opened) in `dir` itself, root's
+/// and with mode 0600, and the rename stays in `dir`.
+pub fn write_result(dir: impl AsFd, text: &str, writer: Writer) -> Result<Written, String> {
     let dir = dir.as_fd();
-    let temporary = "result.tmp";
+    let temporary = match writer {
+        Writer::RunEnded => "result.tmp",
+        Writer::Helper => "result.helper.tmp",
+    };
     let _ = rustix::fs::unlinkat(dir, temporary, rustix::fs::AtFlags::empty());
     let file = rustix::fs::openat(
         dir,
@@ -178,8 +203,45 @@ pub fn write_result(dir: impl AsFd, text: &str) -> Result<(), String> {
     file.write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("cannot write the result file: {e}"))?;
-    rustix::fs::renameat(dir, temporary, dir, RUN_RESULT_FILE_NAME)
-        .map_err(|e| format!("cannot put the result file in place: {e}"))
+    drop(file);
+    let placed = match writer {
+        Writer::RunEnded => rustix::fs::renameat(dir, temporary, dir, RUN_RESULT_FILE_NAME),
+        Writer::Helper => rustix::fs::renameat_with(
+            dir,
+            temporary,
+            dir,
+            RUN_RESULT_FILE_NAME,
+            rustix::fs::RenameFlags::NOREPLACE,
+        ),
+    };
+    match placed {
+        Ok(()) => Ok(Written::Written),
+        Err(Errno::EXIST) if writer == Writer::Helper => {
+            let _ = rustix::fs::unlinkat(dir, temporary, rustix::fs::AtFlags::empty());
+            Ok(Written::WasThere)
+        }
+        Err(e) => {
+            let _ = rustix::fs::unlinkat(dir, temporary, rustix::fs::AtFlags::empty());
+            Err(format!("cannot put the result file in place: {e}"))
+        }
+    }
+}
+
+/// The text of the result file that says `status`, for a run whose unit
+/// left none; `None` for an answer that is not an end.
+fn result_of(status: &RunStatus) -> Option<String> {
+    let RunStatus::Ended { end, exit_code } = status else {
+        return None;
+    };
+    let text = match (end, exit_code) {
+        (RunEnd::Success, _) => result_text("success", "exited", "0"),
+        (RunEnd::Failed, Some(n)) => result_text("exit-code", "exited", &n.to_string()),
+        (RunEnd::Failed, None) => result_text("signal", "", ""),
+        (RunEnd::TimedOut, _) => result_text("timeout", "", ""),
+        (RunEnd::OomKilled, _) => result_text("oom-kill", "", ""),
+    };
+    // The file must say what was answered.
+    (parse_result(&text) == *status).then_some(text)
 }
 
 fn running(state: UnitState) -> bool {
@@ -377,10 +439,10 @@ impl Helper {
 
     pub(crate) fn run_status(&self, run: RunId, instance: &InstanceId) -> Done<RunStatus> {
         self.bound(run, instance)?;
-        self.status_of(instance)
+        self.status_of(run, instance)
     }
 
-    fn status_of(&self, instance: &InstanceId) -> Done<RunStatus> {
+    fn status_of(&self, run: RunId, instance: &InstanceId) -> Done<RunStatus> {
         if let Some(status) = self.read_result(instance)? {
             return Ok(status);
         }
@@ -424,18 +486,19 @@ impl Helper {
                 )
             });
         };
-        Ok(match record {
-            Some(ref record) if running(record.info.state) => RunStatus::Running,
+        let ended = |end, exit_code| RunStatus::Ended { end, exit_code };
+        let (status, what) = match record {
+            Some(ref record) if running(record.info.state) => return Ok(RunStatus::Running),
             // The result is written by a process in the unit's own control
             // group, which a unit at its memory limit may not get to run:
             // systemd's own record of why the unit failed stands in.
             Some(ref record)
                 if record.info.state == UnitState::Failed && record.info.oom_killed =>
             {
-                RunStatus::Ended {
-                    end: RunEnd::OomKilled,
-                    exit_code: None,
-                }
+                (
+                    ended(RunEnd::OomKilled, None),
+                    "that it was killed for its memory".to_owned(),
+                )
             }
             Some(ref record) if record.info.state == UnitState::Failed => {
                 match (record.info.exit_code, record.info.signal) {
@@ -452,89 +515,122 @@ impl Helper {
                         // its `Result` word (`timeout` there is also what a
                         // stop-post step that ran out of time leaves).
                         match (status, record.times.ended_at_limit()) {
-                            (0, Ok(true)) => {
-                                note("that its time limit ended it (exit status 0 at the limit)");
-                                RunStatus::Ended {
-                                    end: RunEnd::TimedOut,
-                                    exit_code: None,
-                                }
-                            }
-                            (0, Err(why)) => {
-                                note(&format!(
+                            (0, Ok(true)) => (
+                                ended(RunEnd::TimedOut, None),
+                                "that its time limit ended it (exit status 0 at the limit)"
+                                    .to_owned(),
+                            ),
+                            (0, Ok(false)) => (
+                                ended(RunEnd::Success, Some(0)),
+                                "that it succeeded (exit status 0 before its time limit)"
+                                    .to_owned(),
+                            ),
+                            (0, Err(why)) => (
+                                ended(RunEnd::Failed, None),
+                                format!(
                                     "that it failed, with no status: its program exited 0, and \
                                      whether its time limit ended it cannot be told: {why}"
-                                ));
-                                RunStatus::Ended {
-                                    end: RunEnd::Failed,
-                                    exit_code: None,
-                                }
-                            }
-                            _ => {
-                                note(&format!("that it failed with exit status {status}"));
-                                RunStatus::Ended {
-                                    end: RunEnd::Failed,
-                                    exit_code: Some(status),
-                                }
-                            }
+                                ),
+                            ),
+                            _ => (
+                                ended(RunEnd::Failed, Some(status)),
+                                format!("that it failed with exit status {status}"),
+                            ),
                         }
                     }
                     // A signal ended the program: its time limit's, when it
                     // came at or after the limit.
                     (None, Some(signal)) => match record.times.ended_at_limit() {
-                        Ok(true) => {
-                            note(&format!(
-                                "that its time limit ended it (signal {signal} at the limit)"
-                            ));
-                            RunStatus::Ended {
-                                end: RunEnd::TimedOut,
-                                exit_code: None,
-                            }
-                        }
-                        Ok(false) => {
-                            note(&format!(
+                        Ok(true) => (
+                            ended(RunEnd::TimedOut, None),
+                            format!("that its time limit ended it (signal {signal} at the limit)"),
+                        ),
+                        Ok(false) => (
+                            ended(RunEnd::Failed, None),
+                            format!(
                                 "that it failed, ended by signal {signal} before its time limit"
-                            ));
-                            RunStatus::Ended {
-                                end: RunEnd::Failed,
-                                exit_code: None,
-                            }
-                        }
-                        Err(why) => {
-                            note(&format!(
+                            ),
+                        ),
+                        Err(why) => (
+                            ended(RunEnd::Failed, None),
+                            format!(
                                 "that it failed, ended by signal {signal}; whether its time \
                                  limit ended it cannot be told: {why}"
-                            ));
-                            RunStatus::Ended {
-                                end: RunEnd::Failed,
-                                exit_code: None,
-                            }
-                        }
+                            ),
+                        ),
                     },
                     (Some(status), _) => {
                         let step = crate::systemd::setup_failure(status).unwrap_or_default();
                         note("that it was not set up");
-                        RunStatus::SetupFailed {
+                        return Ok(RunStatus::SetupFailed {
                             message: format!(
                                 "the run's unit failed before it left a result, at {step} \
                                  (exit status {status}); see the run's log"
                             ),
-                        }
+                        });
                     }
                     (None, None) => {
                         note("that it was not set up");
-                        RunStatus::SetupFailed {
+                        return Ok(RunStatus::SetupFailed {
                             message:
                                 "the run's unit failed before it left a result; see the run's log"
                                     .to_owned(),
-                        }
+                        });
                     }
                 }
             }
             _ => {
                 note("lost");
-                RunStatus::Lost
+                return Ok(RunStatus::Lost);
             }
-        })
+        };
+        // The answer is written as the run's result before it is given,
+        // so that it outlives the unit, which `finish_run` resets: a Hub
+        // that asks again, after a restart or for an answer it did not
+        // hear, gets the same end. A result that is there wins.
+        match self.record_result(run, instance, &status) {
+            Ok(Written::Written) => note(&format!("{what}; recorded as the run's result")),
+            Ok(Written::WasThere) => {
+                if let Some(there) = self.read_result(instance)? {
+                    note(&format!(
+                        "{what}; a result appeared meanwhile and is the answer"
+                    ));
+                    return Ok(there);
+                }
+                note(&what);
+            }
+            Err(why) => note(&format!(
+                "{what}; the result could not be recorded, so this answer will not survive a \
+                 reset of the unit: {why}"
+            )),
+        }
+        Ok(status)
+    }
+
+    /// Writes `status` as the result of `run`, whose unit left none, into
+    /// the run's result directory: root's own, closed to everyone else, and
+    /// holding this run's id, all checked on the directory written into.
+    fn record_result(
+        &self,
+        run: RunId,
+        instance: &InstanceId,
+        status: &RunStatus,
+    ) -> Result<Written, String> {
+        let text = result_of(status).ok_or("the answer is not an end")?;
+        let dir = self
+            .result_dir(instance)
+            .map_err(|refusal| refusal.message)?
+            .ok_or("the run has no result directory")?;
+        let stat = files::stat_fd(&dir).map_err(|e| e.to_string())?;
+        if stat.st_uid != 0 || stat.st_mode & 0o077 != 0 {
+            return Err("the result directory is not root's own".to_owned());
+        }
+        let (_, id) = files::read_owned_file(&dir, OsStr::new(RUN_ID_FILE_NAME), 0, 64)
+            .map_err(|e| e.to_string())?;
+        if String::from_utf8_lossy(&id).trim() != run.to_string() {
+            return Err("the result directory is not this run's".to_owned());
+        }
+        write_result(&dir, &text, Writer::Helper)
     }
 
     pub(crate) fn start_run(&self, operation: &Operation) -> Done<Reply> {
@@ -811,7 +907,7 @@ impl Helper {
         }
         let _busy = self.busy(run)?;
         let bound = self.bound(run, instance)?;
-        let status = self.status_of(instance)?;
+        let status = self.status_of(run, instance)?;
         let _ = self.systemd.reset_failed(&unit);
         self.release(&unit);
         if !self.is_known(&unit) {
@@ -1073,11 +1169,21 @@ mod tests {
     fn the_result_appears_whole() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = files::open_root(tmp.path()).unwrap();
-        write_result(&dir, &result_text("exit-code", "exited", "2")).unwrap();
+        write_result(
+            &dir,
+            &result_text("exit-code", "exited", "2"),
+            Writer::RunEnded,
+        )
+        .unwrap();
         // A second end overwrites, and a stale temporary file is no
         // obstacle.
         std::fs::write(tmp.path().join("result.tmp"), "old").unwrap();
-        write_result(&dir, &result_text("success", "exited", "0")).unwrap();
+        write_result(
+            &dir,
+            &result_text("success", "exited", "0"),
+            Writer::RunEnded,
+        )
+        .unwrap();
         let text = std::fs::read_to_string(tmp.path().join(RUN_RESULT_FILE_NAME)).unwrap();
         assert_eq!(
             parse_result(&text),
@@ -1087,5 +1193,33 @@ mod tests {
             }
         );
         assert!(!tmp.path().join("result.tmp").exists());
+        // The helper never writes over a result that is there.
+        assert_eq!(
+            write_result(&dir, &result_text("timeout", "", ""), Writer::Helper),
+            Ok(Written::WasThere)
+        );
+        let again = std::fs::read_to_string(tmp.path().join(RUN_RESULT_FILE_NAME)).unwrap();
+        assert_eq!(again, text);
+        assert!(!tmp.path().join("result.helper.tmp").exists());
+    }
+
+    /// Every end the helper answers from systemd's record is written as
+    /// a result that reads back as that end.
+    #[test]
+    fn each_end_answered_without_a_result_is_written_as_itself() {
+        let ended = |end, exit_code| RunStatus::Ended { end, exit_code };
+        for status in [
+            ended(RunEnd::Success, Some(0)),
+            ended(RunEnd::Failed, Some(1)),
+            ended(RunEnd::Failed, Some(0)),
+            ended(RunEnd::Failed, None),
+            ended(RunEnd::TimedOut, None),
+            ended(RunEnd::OomKilled, None),
+        ] {
+            let text = result_of(&status).unwrap_or_else(|| panic!("{status:?}"));
+            assert_eq!(parse_result(&text), status);
+        }
+        assert_eq!(result_of(&RunStatus::Lost), None);
+        assert_eq!(result_of(&RunStatus::Running), None);
     }
 }

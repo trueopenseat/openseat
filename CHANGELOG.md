@@ -4932,6 +4932,23 @@ backends: the run was never recorded `timed_out`.
   did not give is `failed` with no status, and the log line says which
   time was missing; the log line has the three times. In the earlier
   round both an exit 0 and a signal at the limit were `failed`. An exit 0
-  before the limit is still `failed` with status 0: whether it becomes
-  `succeeded` is open. New test:
+  before the limit is `succeeded` with status 0. New test:
   `the_time_limit_of_a_run_that_left_no_result_is_read_from_systemds_times`.
+- Every end the helper answers from systemd's record (`succeeded`,
+  `failed` with or without a status, `timed_out`, killed for memory) is
+  first written as the run's result, with the function `run-ended` uses
+  (a new temporary file in the result directory, no link followed, root's
+  and mode 0600, renamed into place), but never over a result that is
+  there: a result that is there is the answer. Before, the answer lasted
+  only as long as systemd kept the failed unit, and `finish_run` resets
+  it: a Hub that stopped between `finish_run` and recording the end, or a
+  `finish_run` asked again, found the run `lost`, and a succeeded run's
+  output, already handed over, was removed. The helper writes only into a
+  result directory that is root's, closed to everyone else and holds the
+  run's id; a result that cannot be written leaves the answer as it is,
+  and the log says it will not survive a reset of the unit. "Not set up"
+  and `lost` write nothing. New tests:
+  `an_end_answered_without_a_result_is_the_same_after_the_unit_is_reset`,
+  `an_end_whose_result_cannot_be_written_is_answered_all_the_same`,
+  `each_end_answered_without_a_result_is_written_as_itself`, and
+  `the_result_appears_whole` now also for a result that is there.
