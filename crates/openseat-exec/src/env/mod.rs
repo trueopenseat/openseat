@@ -837,6 +837,10 @@ impl EnvBuilder {
     }
 
     /// Builds the environment, or returns the finished one with this key.
+    /// A finished one whose record names another platform than this
+    /// host's is not used: it is built again in its place, which is what
+    /// a rebuild after an upgrade is for. No instance runs from it then,
+    /// as the space's state is `platform_changed`.
     ///
     /// Safe to repeat after a crash or a failure: an unfinished directory
     /// is removed first. Two calls for one key build once.
@@ -855,7 +859,11 @@ impl EnvBuilder {
             path: path.to_path_buf(),
             reused: true,
         };
-        if self.record(&spec.key).is_some() {
+        let usable = |key: &str| {
+            self.record(key)
+                .is_some_and(|record| !platform_changed(&record, &self.platform))
+        };
+        if usable(&spec.key) {
             return Ok(reused(&env_dir));
         }
         let key_lock = {
@@ -864,7 +872,7 @@ impl EnvBuilder {
         };
         let _one_build_of_this_key = key_lock.lock().await;
         // Another caller may have finished it while this one waited.
-        if self.record(&spec.key).is_some() {
+        if usable(&spec.key) {
             return Ok(reused(&env_dir));
         }
         let _slot =
