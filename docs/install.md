@@ -469,7 +469,8 @@ Use `apt-get`, not `dpkg -i`: the package depends on `passt` and
 
 The package installs `openseat-hub` and the client `openseat` in
 `/usr/bin`, the helper, a pinned uv and the shim of the `podman` kind in
-`/usr/lib/openseat` (see [platforms.md](./platforms.md#the-shim)), and three
+`/usr/lib/openseat` with the kind's system-call filter `seccomp.json` (see
+[platforms.md](./platforms.md#the-shim)), and three
 units. It creates the system user `openseat` and these paths:
 
 | Path | Owner; mode |
@@ -671,6 +672,13 @@ the quick start, from [8. Write a small application](#8-write-a-small-applicatio
 on. Each instance is a unit `openseat-i-<instance id>.service` of an
 unprivileged user from `isolation.uid_range`, and keeps serving while
 `openseat-hub.service` restarts.
+
+### Containers (optional)
+
+The `podman` backend, which runs apps in rootless Podman containers, needs
+a separate set-up that root runs once: see [podman.md](./podman.md).
+Nothing of it is needed for the `systemd` backend, and the package is the
+same either way: the set-up changes none of the paths in the table above.
 
 ### 7. Back up
 

@@ -6,7 +6,8 @@
 #       the client, openseat-pam (host-account sign-in), the units, the
 #       sysusers and tmpfiles entries, the PAM service file, the example
 #       configurations, a pinned uv binary, and the shim of the `podman`
-#       kind (/usr/lib/openseat/shim, static, for musl).
+#       kind (/usr/lib/openseat/shim, static, for musl) with its
+#       system-call filter (/usr/lib/openseat/seccomp.json).
 #   openseat-<version>-x86_64-unknown-linux-gnu.tar.gz
 #       The client alone.
 #
@@ -36,7 +37,7 @@
 # machine that builds them, but for the shim, which is static. Needs cargo,
 # the Rust target x86_64-unknown-linux-musl (`rustup target add
 # x86_64-unknown-linux-musl`), dpkg-deb, curl, sha256sum, tar, gzip, strip
-# and readelf, and libpam's development files (`libpam0g-dev`), which
+# readelf and jq, and libpam's development files (`libpam0g-dev`), which
 # openseat-pam links; with --sign also gpg and gpgv.
 set -euo pipefail
 
@@ -217,6 +218,11 @@ put 0755 "$work/uv/uv" usr/lib/openseat/uv
 put 0755 "$bin/openseat-pam" usr/lib/openseat/openseat-pam
 # The shim of the `podman` kind, mounted read-only into its containers.
 put 0755 "$shim" usr/lib/openseat/shim
+# The system-call filter of every container of the `podman` kind (C101),
+# made by scripts/seccomp.sh; CI checks that it is what the script makes.
+jq -e '.defaultAction and (.syscalls | length > 0)' packaging/seccomp.json >/dev/null ||
+    die "packaging/seccomp.json is not a system-call filter; run scripts/seccomp.sh"
+put 0644 packaging/seccomp.json usr/lib/openseat/seccomp.json
 strip --strip-unneeded "$pkg/usr/bin/openseat-hub" "$pkg/usr/bin/openseat" \
     "$pkg/usr/lib/openseat/openseat-helper" "$pkg/usr/lib/openseat/openseat-pam" \
     "$pkg/usr/lib/openseat/shim"

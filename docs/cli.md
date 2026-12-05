@@ -745,6 +745,25 @@ it. Both are recorded as events.
 openseat-hub backend open gpu --config /etc/openseat/hub.toml
 ```
 
+### `openseat-hub containers setup --print` and `openseat-hub containers recover --print`
+
+Print the scripts that prepare a host for the `podman` backend. The Hub
+never runs them and never changes the host: root reads them and runs
+them. Without `--print` each command refuses and says so. See
+[podman.md](./podman.md).
+
+*   `containers setup --print` prints the set-up.
+*   `containers setup --print --undo` prints its undo.
+*   `containers setup --print --network-rules` prints only the address
+    rules, for this host's addresses of the moment. Run it again when an
+    address of the host changes.
+*   `containers recover --print` prints the command that repairs Podman's
+    state after the runtime user's manager restarted.
+
+```bash
+openseat-hub containers setup --print --config /etc/openseat/hub.toml > podman-setup.sh
+```
+
 ### `openseat-hub detect-interpreters`
 
 Find installed Python and R and print them as `[[interpreters.*]]` entries
