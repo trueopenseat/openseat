@@ -2754,3 +2754,47 @@ Connecting to an instance without following links (C74).
   `scripts/host-tests.sh` builds fifteen programs) and `e2e_systemd.rs`
   (a space made `platform_changed` serves a new version after a
   rebuild).
+
+### Stage 5, piece 5.1-B1
+
+- The first half of the Postgres store, `openseat_store::postgres`
+  (feature `postgres`, on by default). The Hub does not use it yet.
+  `PgStore` implements every trait of `Store`: users, groups,
+  identities, tokens, sign-in attempts, sessions, device codes and
+  provider records, SAML sign-ins, host accounts, leases, events and
+  environments are written; every other method answers
+  `storage.database_unavailable` with "not in this build".
+- Connecting: TLS with `verify-full` by default, `verify-ca`, or none
+  only for a Unix socket directory; the password is never in a log
+  line, an error, `Debug` output or the process list, and no statement
+  text is logged. Connection settings from `PG…` variables in the
+  environment are refused, by name. Two pools, for requests and for
+  background work.
+- At start the store refuses, with `storage.database_unsupported`, a
+  server older than 15, a database not in UTF8 or without the collation
+  `"C"`, transactions that do not start at read committed, a role that
+  is a superuser, a schema the role does not own, and a `search_path`
+  that names anything but the schema. The Hub's lease of the database is
+  taken with `hold_hub`; another holder gives `storage.database_in_use`.
+- One baseline migration, `migrations/postgres/0017_baseline.sql`, at
+  the SQLite migration of the same number; its tables, keys, references,
+  indexes and checks are compared with SQLite's by a test. Migrations run
+  in one transaction each under an advisory lock.
+- Every write runs in one retry wrapper: up to five tries on a
+  serialization failure or a deadlock, once more on a connection lost
+  before the commit, and "outcome unknown" when the commit's answer is
+  lost. The first statement of each write is its guard, named in one
+  table (`postgres::kinds`). Server errors are mapped by their SQLSTATE;
+  the server's message, which can hold a row's values, is never passed
+  on.
+- Tests: `tests/postgres_conformance.rs` runs the conformance cases of
+  these repositories and the tests specific to Postgres when
+  `OPENSEAT_TEST_POSTGRES` names a server, and skips with a reason
+  otherwise; with `OPENSEAT_REQUIRE_POSTGRES=1` it fails instead. Each
+  guarded write is paused after its guard by a test-only hook, and a
+  second writer is shown to wait; without the guard the anomaly is shown.
+  `tests/sqlite_pins.rs` pins the SHA-256 of every SQLite migration and
+  of the SQL texts of every file of `src/sqlite`.
+- CI: a `postgres` job runs the suite on PostgreSQL 15 and 19, the
+  official Alpine images pinned by digest, with a certificate and a
+  password made in the job.
