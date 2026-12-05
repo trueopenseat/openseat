@@ -254,8 +254,13 @@ impl MailRepo for PgStore {
                 return Err(unmatched(stored).into());
             };
             // The retry, under a savepoint: if it cannot be stored, the end
-            // and the mail are all the same. Only a refused key is
-            // swallowed (`23505`, `23503`); any other error fails the end.
+            // and the mail are all the same, as on SQLite. Every answer of
+            // the store is swallowed, a refused key as much as any other:
+            // the caller retries a run's end while the process runs (C41),
+            // and an error that comes again each time would keep the run
+            // `running` for ever. Only a failure that runs the whole
+            // transaction again (a serialization failure, a deadlock, a lost
+            // connection) is passed on.
             let mut retry = None;
             if let Some(wanted) = &writes.retry {
                 tx.execute(sql("SAVEPOINT retry")).await?;
@@ -264,10 +269,15 @@ impl MailRepo for PgStore {
                         tx.execute(sql("RELEASE SAVEPOINT retry")).await?;
                         retry = Some(wanted.clone());
                     }
-                    Ok(0)
-                    | Err(TxError::Store(
-                        StoreError::NameTaken | StoreError::ExternalNameTaken | StoreError::InUse,
-                    )) => {
+                    Ok(0) => {
+                        tx.execute(sql("ROLLBACK TO SAVEPOINT retry")).await?;
+                    }
+                    Err(TxError::Store(e)) => {
+                        tracing::warn!(
+                            run = %run.id,
+                            error = %e,
+                            "the retry of a run could not be stored; the run ends without one"
+                        );
                         tx.execute(sql("ROLLBACK TO SAVEPOINT retry")).await?;
                     }
                     Err(e) => return Err(e),

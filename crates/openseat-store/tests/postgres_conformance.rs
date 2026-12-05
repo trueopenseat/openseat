@@ -561,6 +561,72 @@ async fn a_purge_returns_what_it_purged_when_a_later_space_fails() {
     assert_eq!(spaces, [(later.id, "east")]);
 }
 
+/// B2-2 of the review of 5.1-B2: a retry that the database refuses with
+/// an error other than a refused key (here a trigger's exception) leaves the
+/// run's end and its mail, as on SQLite, instead of failing the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_refused_by_any_error_leaves_the_end_and_its_mail() {
+    use openseat_store::model::{EndWrites, MailKind};
+    use openseat_store::repo::{MailRepo, RunRepo};
+    use openseat_types::api::runs::RunState;
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let ada = conformance::user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let report = conformance::space("report", &ada);
+    store.insert_space(&report).await.unwrap();
+    let version = conformance::schedules::stored_version(&store, &report).await;
+    let wanted = conformance::mail::settings(report.id, ada.id, &[], &["owner"]);
+    store.put_mail_settings(&wanted, 0).await.unwrap();
+    let mut admin = case.admin().await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_retry() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.retry_of IS NOT NULL THEN
+                 RAISE EXCEPTION 'refused by the test' USING ERRCODE = '23514';
+             END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER refuse_retry BEFORE INSERT ON runs
+             FOR EACH ROW EXECUTE FUNCTION refuse_retry();",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+
+    let first = conformance::runs::run(&version, &ada);
+    store.insert_run(&first).await.unwrap();
+    let mut retry = conformance::runs::run(&version, &ada);
+    retry.retry_of = Some(first.id);
+    let mut failed = first.clone();
+    failed.state = RunState::Failed;
+    failed.started_at = Some(failed.created_at);
+    failed.finished_at = Some(failed.created_at + 7);
+    failed.updated_at = failed.created_at + 7;
+    failed.reason = Some(openseat_types::error::ErrorCode::RunFailed);
+    let ended = store
+        .end_run(
+            &failed,
+            RunState::Queued,
+            &EndWrites {
+                mail: Some(MailKind::Failure),
+                retry: Some(retry.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ended.retry, None);
+    assert_eq!(ended.run.state, RunState::Failed);
+    assert_eq!(store.run(retry.id).await.unwrap(), None);
+    assert_eq!(
+        store.run(first.id).await.unwrap().unwrap().state,
+        RunState::Failed
+    );
+    let rows = store.mail_of_run(first.id).await.unwrap();
+    let entries: Vec<&str> = rows.iter().map(|r| r.entry.as_str()).collect();
+    assert_eq!(entries, ["owner"]);
+}
+
 /// What `check` reads for the safeguards, through `HubStore` (5.1-C2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backends_the_facts_of_the_safeguards() {
