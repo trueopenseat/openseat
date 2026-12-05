@@ -143,17 +143,33 @@ impl PgStore {
         Ok(lease)
     }
 
+    /// The lease's own connection, with the check every connection of
+    /// the pools gets (C46): its `search_path` gives the schema alone.
     async fn lease_connection(&self) -> StoreResult<PgConnection> {
         let timeout = self.inner.connect_timeout;
-        tokio::time::timeout(timeout, PgConnection::connect_with(&self.inner.options))
-            .await
-            .map_err(|_| {
-                StoreError::Unavailable(format!(
-                    "no connection to the database within {} s",
-                    timeout.as_secs()
-                ))
-            })?
-            .map_err(map_error)
+        let late = || {
+            StoreError::Unavailable(format!(
+                "no connection to the database within {} s",
+                timeout.as_secs()
+            ))
+        };
+        let mut conn =
+            tokio::time::timeout(timeout, PgConnection::connect_with(&self.inner.options))
+                .await
+                .map_err(|_| late())?
+                .map_err(map_error)?;
+        let checked = tokio::time::timeout(
+            timeout,
+            super::check_search_path(&mut conn, &self.inner.schema),
+        )
+        .await
+        .map_err(|_| late())
+        .and_then(|checked| checked);
+        if let Err(e) = checked {
+            let _ = conn.close().await;
+            return Err(e);
+        }
+        Ok(conn)
     }
 }
 

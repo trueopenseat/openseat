@@ -8,7 +8,7 @@ use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::id::{InstanceId, OutputId, RunId};
 use openseat_types::plan::VersionPlan;
 
-pub(crate) fn job_plan() -> VersionPlan {
+pub fn job_plan() -> VersionPlan {
     serde_json::from_value(serde_json::json!({
         "kind": "job",
         "plan_version": 1,
@@ -25,7 +25,7 @@ pub(crate) fn job_plan() -> VersionPlan {
     .expect("a valid job plan")
 }
 
-pub(crate) fn run(of: &Version, by: &User) -> Run {
+pub fn run(of: &Version, by: &User) -> Run {
     Run {
         id: RunId::new(),
         created_at: T0,
@@ -55,7 +55,7 @@ pub(crate) fn run(of: &Version, by: &User) -> Run {
     }
 }
 
-pub(crate) fn output(of: &Run) -> Output {
+pub fn output(of: &Run) -> Output {
     Output {
         id: of.id.to_string().parse::<OutputId>().expect("an id"),
         created_at: T0,

@@ -311,7 +311,7 @@ where
 
 pub(crate) const T0: i64 = 1_800_000_000_000;
 
-pub(crate) fn user(name: &str) -> User {
+pub fn user(name: &str) -> User {
     User {
         id: UserId::new(),
         created_at: T0,
@@ -329,7 +329,7 @@ pub(crate) fn user(name: &str) -> User {
     }
 }
 
-pub(crate) fn space(name: &str, owner: &User) -> Space {
+pub fn space(name: &str, owner: &User) -> Space {
     Space {
         id: SpaceId::new(),
         created_at: T0,
@@ -350,7 +350,7 @@ pub(crate) fn space(name: &str, owner: &User) -> Space {
     }
 }
 
-pub(crate) fn group(name: &str) -> Group {
+pub fn group(name: &str) -> Group {
     Group {
         id: GroupId::new(),
         created_at: T0,
@@ -361,7 +361,7 @@ pub(crate) fn group(name: &str) -> Group {
     }
 }
 
-pub(crate) fn device_code(device_hash: &str, user_hash: &str) -> DeviceCode {
+pub fn device_code(device_hash: &str, user_hash: &str) -> DeviceCode {
     DeviceCode {
         id: DeviceCodeId::new(),
         created_at: T0,
@@ -384,7 +384,7 @@ pub(crate) fn device_code(device_hash: &str, user_hash: &str) -> DeviceCode {
     }
 }
 
-pub(crate) fn token(owner: &User, hash: &str) -> Token {
+pub fn token(owner: &User, hash: &str) -> Token {
     Token {
         id: TokenId::new(),
         created_at: T0,
@@ -402,7 +402,7 @@ pub(crate) fn token(owner: &User, hash: &str) -> Token {
     }
 }
 
-pub(crate) fn session(owner: &User, value_hash: &str) -> Session {
+pub fn session(owner: &User, value_hash: &str) -> Session {
     Session {
         id: SessionId::new(),
         created_at: T0,
@@ -452,7 +452,7 @@ pub(crate) async fn generated_address<S: Store>(store: &S, of: &Space) -> Addres
         .expect("a stored space has its generated address")
 }
 
-pub(crate) fn alias(of: &Space, value: &str) -> Address {
+pub fn alias(of: &Space, value: &str) -> Address {
     Address {
         id: AddressId::new(),
         created_at: T0,
@@ -465,14 +465,14 @@ pub(crate) fn alias(of: &Space, value: &str) -> Address {
     }
 }
 
-pub(crate) fn domain(of: &Space, value: &str) -> Address {
+pub fn domain(of: &Space, value: &str) -> Address {
     Address {
         kind: AddressKind::Domain,
         ..alias(of, value)
     }
 }
 
-pub(crate) fn auth_code(from: &Session, of: &Space, code_hash: &str) -> AuthCode {
+pub fn auth_code(from: &Session, of: &Space, code_hash: &str) -> AuthCode {
     AuthCode {
         id: AuthCodeId::new(),
         created_at: T0,
@@ -488,7 +488,7 @@ pub(crate) fn auth_code(from: &Session, of: &Space, code_hash: &str) -> AuthCode
     }
 }
 
-pub(crate) fn bundle(of: &Space, content_hash: &str) -> Bundle {
+pub fn bundle(of: &Space, content_hash: &str) -> Bundle {
     Bundle {
         id: BundleId::new(),
         created_at: T0,
@@ -499,7 +499,7 @@ pub(crate) fn bundle(of: &Space, content_hash: &str) -> Bundle {
     }
 }
 
-pub(crate) fn deployment(of: &Bundle, by: &User) -> Deployment {
+pub fn deployment(of: &Bundle, by: &User) -> Deployment {
     Deployment {
         id: DeploymentId::new(),
         created_at: T0,
@@ -522,7 +522,7 @@ pub(crate) fn deployment(of: &Bundle, by: &User) -> Deployment {
     }
 }
 
-pub(crate) fn change(of: &Space, by: &User, kind: ChangeKind) -> Change {
+pub fn change(of: &Space, by: &User, kind: ChangeKind) -> Change {
     Change {
         id: ChangeId::new(),
         created_at: T0,
@@ -537,7 +537,7 @@ pub(crate) fn change(of: &Space, by: &User, kind: ChangeKind) -> Change {
     }
 }
 
-pub(crate) fn plan() -> Plan {
+pub fn plan() -> Plan {
     serde_json::from_value(serde_json::json!({
         "plan_version": 1,
         "slot_unit": "request",
@@ -555,7 +555,7 @@ pub(crate) fn plan() -> Plan {
     .expect("a valid plan")
 }
 
-pub(crate) fn version(of: &Bundle) -> Version {
+pub fn version(of: &Bundle) -> Version {
     Version {
         id: VersionId::new(),
         created_at: T0,
@@ -574,7 +574,7 @@ pub(crate) fn version(of: &Bundle) -> Version {
     }
 }
 
-pub(crate) fn environment(key: &str) -> Environment {
+pub fn environment(key: &str) -> Environment {
     Environment {
         id: EnvironmentId::new(),
         created_at: T0,

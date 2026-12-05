@@ -3926,3 +3926,59 @@ container is started yet, and a `podman` entry is still refused.
   piece 4.3-D; until then the scripts use the defaults), the client's
   use of these constants in place of its own (4.3-F), and every check
   the Hub makes of the set-up (4.3-F).
+
+### Stage 5, piece 5.1-B2: the second half of the Postgres store
+
+- `PgStore` now implements every method of `Store`: spaces, addresses,
+  deployments and versions, runs and outputs, schedules, mail, variants,
+  foreign bundles, integrations and connections, the Hub socket's rows,
+  backends and rebuilds. No method answers "not in this build" any more.
+  The Hub does not use the Postgres store yet (piece 5.1-C2).
+- Each write method takes the guard that `postgres::kinds` names for it,
+  as the first statement of its transaction, and runs in the retry
+  wrapper. The rules of the SQLite store are kept: a deployment waits
+  for the space and is refused while another runs or while the space
+  follows a branch; a deleted space keeps the rows of rebuilds, and a
+  running rebuild skips the space with "the space was deleted"; a
+  backend's state cannot be set to `missing` or `unknown`.
+- Tests: `tests/postgres_conformance.rs` runs every case of the
+  conformance suite on Postgres; the list `LEFT_OUT` is gone. The kinds
+  test calls every write method of the store, and fails for one the
+  table leaves out. Thirteen more races, for the guards of this half
+  where a second writer can show the anomaly. A test asks the server to
+  prepare every statement of `src/postgres`, with no type given for its
+  parameters.
+- `record_backends_at_start` and `assign_before_first_start` on Postgres
+  take an advisory key first, so that of two Hubs that start at once, or
+  a start and `openseat-hub backend assign`, exactly one gives the spaces
+  of before the upgrade to the default backend; a race test shows the
+  second finds the assignment made.
+- `prune_runs` locks the runs it deletes after it lists them, and lists
+  them again among the locked ones, so that an output made in between
+  keeps its run.
+- Fixed after the review of piece 5.1-B1:
+  - The deletes of sessions delete only the sessions their guard locked,
+    and `delete_user` locks the user's sessions right after the user. A
+    content session made at the same moment no longer makes the delete
+    fail with `InUse`.
+  - A sign-in counter deleted between its placing and its lock runs the
+    transaction again, instead of answering `storage.database_unavailable`.
+  - A race test learns that a writer waits from the server
+    (`pg_stat_activity`), not from a 300 ms clock.
+  - The connection of the `hub` lease gets the `search_path` check that
+    every pooled connection gets.
+  - The start checks run under the client's time limit. A store that
+    opens waits up to 10 minutes for another to finish a migration, and
+    a migration may run for an hour; if the lock is not granted, the
+    message names the server process that holds it.
+  - `pool_size` counts the lease's connection: of 16, 12 for requests,
+    3 for background work and 1 for the lease.
+  - The trigger test deletes a connect token through a search path that
+    names another schema first; the test of a certificate for another
+    name fails, instead of passing, when `OPENSEAT_REQUIRE_POSTGRES=1`
+    and the server's file has no `other_name` or no TLS.
+  - The scanner for SQL made at run time reads the whole crate, except
+    `ident.rs` and the SQLite code, and knows more ways to pass a text.
+  - `SSL_CERT_FILE` and `SSL_CERT_DIR` are not refused: like OpenSSL,
+    the system's CAs are read from them when either is set, as
+    `PgSettings::ca` says.

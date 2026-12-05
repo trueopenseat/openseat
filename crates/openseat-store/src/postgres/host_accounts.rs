@@ -48,12 +48,17 @@ impl HostAccountRepo for PgStore {
             let mut current: Vec<LoginAttempt> = Vec::with_capacity(asked.len());
             let mut refused: Option<LoginAttempt> = None;
             for (name, addr, policy) in &asked {
-                let row = tx
-                    .one(
+                let Some(row) = tx
+                    .optional(
                         sql(LOGIN_ATTEMPT).bind(*name).bind(addr),
                         login_attempt_from,
                     )
-                    .await?;
+                    .await?
+                else {
+                    // The counter went between its placing and its lock:
+                    // run again.
+                    return Err(super::tx::TxError::Retry(super::tx::COUNTER_GONE));
+                };
                 // A row of revision 0 was placed here: nothing is counted
                 // in it.
                 if row.revision > 0
