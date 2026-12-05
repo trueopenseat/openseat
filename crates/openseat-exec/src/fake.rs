@@ -16,7 +16,7 @@ use openseat_types::plan::EnvironmentPlan;
 use openseat_types::spec::{
     InstanceMetadata, InstanceSpec, OutputTree, RunEnd, RunFinished, RunSpec, RunStatus,
 };
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -264,13 +264,25 @@ struct Inner {
     moves: bool,
     /// What the three operations of a move fail with, while set.
     move_error: Option<Error>,
-    /// The spaces whose data directory holds something.
-    space_data: HashSet<SpaceId>,
-    /// The spaces whose data was handed to the Hub's user and not taken.
-    handed_over: HashSet<SpaceId>,
+    /// What one operation of a move fails with, by its name, while set.
+    move_errors: BTreeMap<&'static str, Error>,
+    /// The move operations that wait, each for one space, until let go.
+    paused: std::collections::BTreeSet<(&'static str, SpaceId)>,
+    /// The paused operations a call waits in now.
+    waiting_in: std::collections::BTreeSet<(&'static str, SpaceId)>,
+    /// The files of each space's data directory that holds any. A space
+    /// whose directory exists is in `spaces`.
+    space_files: BTreeMap<SpaceId, Files>,
+    /// The neutral form of handed-over spaces: what the Hub's user holds
+    /// (C78). Shared with the fakes that a test lets move spaces between
+    /// them, as backends of one Hub share its data directory.
+    moving: Arc<Mutex<BTreeMap<SpaceId, Files>>>,
     /// What plans environments, when a test gave one.
     environments: Option<Arc<dyn Environments>>,
 }
+
+/// The files of a data directory: name and text.
+pub type Files = BTreeMap<String, String>;
 
 /// A temporary directory that is removed when dropped.
 struct HubRoot(PathBuf);
@@ -342,8 +354,11 @@ impl FakeBackend {
                 hub_root: HubRoot::new(),
                 moves: true,
                 move_error: None,
-                space_data: HashSet::new(),
-                handed_over: HashSet::new(),
+                move_errors: BTreeMap::new(),
+                paused: std::collections::BTreeSet::new(),
+                waiting_in: std::collections::BTreeSet::new(),
+                space_files: BTreeMap::new(),
+                moving: Arc::new(Mutex::new(BTreeMap::new())),
                 environments: None,
                 establish_error: None,
                 flip: None,
@@ -415,19 +430,83 @@ impl FakeBackend {
         self.lock().move_error = error;
     }
 
-    /// Puts something into a space's data directory, or empties it.
-    pub fn set_space_data(&self, space: SpaceId, has_data: bool) {
+    /// Makes one operation of a move (`space_data_empty`,
+    /// `hand_over_space` or `take_space`) fail with this error until
+    /// cleared with `None`. The operation then changes nothing.
+    pub fn set_move_error_of(&self, operation: &'static str, error: Option<Error>) {
         let mut inner = self.lock();
-        if has_data {
-            inner.space_data.insert(space);
-        } else {
-            inner.space_data.remove(&space);
+        match error {
+            Some(error) => {
+                inner.move_errors.insert(operation, error);
+            }
+            None => {
+                inner.move_errors.remove(operation);
+            }
         }
     }
 
-    /// Whether the space's data was handed over and not taken back.
+    /// Puts something into a space's data directory, which is made if
+    /// needed, or empties it.
+    pub fn set_space_data(&self, space: SpaceId, has_data: bool) {
+        if has_data {
+            self.write_space_file(space, "data", "something");
+        } else {
+            let mut inner = self.lock();
+            inner.space_files.remove(&space);
+        }
+    }
+
+    /// Writes a file into a space's data directory, as its content would;
+    /// the directory is made if needed.
+    pub fn write_space_file(&self, space: SpaceId, name: &str, text: &str) {
+        let mut inner = self.lock();
+        if !inner.spaces.contains(&space) {
+            inner.spaces.push(space);
+        }
+        inner
+            .space_files
+            .entry(space)
+            .or_default()
+            .insert(name.to_owned(), text.to_owned());
+    }
+
+    /// The files of a space's data directory on this backend; `None` when
+    /// it has no directory.
+    pub fn space_files(&self, space: SpaceId) -> Option<Files> {
+        let inner = self.lock();
+        inner
+            .spaces
+            .contains(&space)
+            .then(|| inner.space_files.get(&space).cloned().unwrap_or_default())
+    }
+
+    /// Whether the space's data was handed over and not taken back: it is
+    /// in the neutral form, with the Hub's user.
     pub fn handed_over(&self, space: SpaceId) -> bool {
-        self.lock().handed_over.contains(&space)
+        self.moving_area()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&space)
+    }
+
+    /// What the Hub's user holds of a handed-over space.
+    pub fn handed_over_files(&self, space: SpaceId) -> Option<Files> {
+        self.moving_area()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&space)
+            .cloned()
+    }
+
+    /// Lets `other` take what this fake hands over and the reverse: the
+    /// two share the neutral form, as backends of one Hub do.
+    pub fn share_moving_with(&self, other: &FakeBackend) {
+        let area = Arc::clone(&self.lock().moving);
+        other.lock().moving = area;
+    }
+
+    fn moving_area(&self) -> Arc<Mutex<BTreeMap<SpaceId, Files>>> {
+        Arc::clone(&self.lock().moving)
     }
 
     /// What plans, checks and resolves environments for this fake, such
@@ -440,14 +519,76 @@ impl FakeBackend {
         self.lock().environments.clone()
     }
 
-    /// The error of a move operation, if it does not go ahead.
-    fn move_refusal(&self, call: Call, operation: &str) -> Option<Error> {
+    /// Makes one operation of a move (`space_data_empty`,
+    /// `hand_over_space` or `take_space`) of `space` wait before it does
+    /// anything, until let go with `false`: for a test that stops a Hub
+    /// at that moment.
+    pub fn pause_move_operation(&self, operation: &'static str, space: SpaceId, paused: bool) {
         let mut inner = self.lock();
+        if paused {
+            inner.paused.insert((operation, space));
+        } else {
+            inner.paused.remove(&(operation, space));
+        }
+    }
+
+    /// Whether a call of `operation` for `space` waits now, paused.
+    pub fn waits_in(&self, operation: &'static str, space: SpaceId) -> bool {
+        self.lock().waiting_in.contains(&(operation, space))
+    }
+
+    async fn pause_point(&self, operation: &'static str, space: SpaceId) {
+        loop {
+            {
+                let mut inner = self.lock();
+                if !inner.paused.contains(&(operation, space)) {
+                    inner.waiting_in.remove(&(operation, space));
+                    return;
+                }
+                inner.waiting_in.insert((operation, space));
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// The error of a move operation, if it does not go ahead. As the
+    /// helper does, every operation is refused while an instance or a run
+    /// of the space runs here.
+    fn move_refusal(&self, call: Call, operation: &'static str) -> Option<Error> {
+        let mut inner = self.lock();
+        let space = match &call {
+            Call::SpaceDataEmpty { space }
+            | Call::HandOverSpace { space }
+            | Call::TakeSpace { space } => Some(*space),
+            _ => None,
+        };
         inner.calls.push(call);
         if !inner.moves {
             return Some(unsupported(operation));
         }
-        inner.move_error.clone()
+        if let Some(error) = inner
+            .move_errors
+            .get(operation)
+            .cloned()
+            .or_else(|| inner.move_error.clone())
+        {
+            return Some(error);
+        }
+        let runs =
+            space.is_some_and(|space| {
+                inner.instances.values().any(|i| {
+                    i.exited.is_none() && i.spec.as_ref().is_some_and(|s| s.space_id == space)
+                }) || inner
+                    .runs
+                    .values()
+                    .any(|r| r.spec.space_id == space && r.status == RunStatus::Running)
+            });
+        runs.then(|| {
+            Error::new(
+                ErrorCode::DeployInProgress,
+                format!("`{operation}` is refused while a unit of the space runs"),
+            )
+        })
     }
     fn lock(&self) -> MutexGuard<'_, Inner> {
         // A panic in another test thread must not hide this test's result.
@@ -932,12 +1073,13 @@ impl Backend for FakeBackend {
         Ok(fake_space_data(space))
     }
 
+    /// Removes the space's directory here. What was handed over is the
+    /// Hub's, and stays.
     async fn remove_space(&self, space: SpaceId) -> Result<()> {
         let mut inner = self.lock();
         inner.calls.push(Call::RemoveSpace { space });
         inner.spaces.retain(|s| *s != space);
-        inner.space_data.remove(&space);
-        inner.handed_over.remove(&space);
+        inner.space_files.remove(&space);
         Ok(())
     }
 
@@ -1123,31 +1265,84 @@ impl Backend for FakeBackend {
         Ok(())
     }
 
+    /// Whether the space's data directory here is absent or holds no
+    /// file.
     async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {
+        self.pause_point("space_data_empty", space).await;
         if let Some(error) = self.move_refusal(Call::SpaceDataEmpty { space }, "space_data_empty") {
             return Err(error);
         }
-        Ok(!self.lock().space_data.contains(&space))
+        Ok(self
+            .lock()
+            .space_files
+            .get(&space)
+            .is_none_or(BTreeMap::is_empty))
     }
 
+    /// The directory's files go to the neutral form and the directory
+    /// goes. Repeatable as C78 says: once handed over, a second call
+    /// confirms. Refused when there is nothing to hand over, and when the
+    /// neutral form holds the space already while its directory is here.
     async fn hand_over_space(&self, space: SpaceId) -> Result<()> {
+        self.pause_point("hand_over_space", space).await;
         if let Some(error) = self.move_refusal(Call::HandOverSpace { space }, "hand_over_space") {
             return Err(error);
         }
-        self.lock().handed_over.insert(space);
-        Ok(())
+        let area = self.moving_area();
+        let mut moving = area.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock();
+        let here = inner.spaces.contains(&space);
+        match (here, moving.contains_key(&space)) {
+            (true, false) => {
+                let files = inner.space_files.remove(&space).unwrap_or_default();
+                inner.spaces.retain(|s| *s != space);
+                moving.insert(space, files);
+                Ok(())
+            }
+            (false, true) => Ok(()),
+            (true, true) => Err(Error::new(
+                ErrorCode::ConflictNameTaken,
+                "the space has a data directory here and is handed over already",
+            )),
+            (false, false) => Err(Error::new(
+                ErrorCode::InstanceLost,
+                "the space has no data directory here to hand over",
+            )),
+        }
     }
 
+    /// The neutral form becomes the space's data directory here, which
+    /// must be absent or empty. Repeatable: once taken, a second call
+    /// confirms.
     async fn take_space(&self, space: SpaceId) -> Result<PathBuf> {
+        self.pause_point("take_space", space).await;
         if let Some(error) = self.move_refusal(Call::TakeSpace { space }, "take_space") {
             return Err(error);
         }
+        let area = self.moving_area();
+        let mut moving = area.lock().unwrap_or_else(|e| e.into_inner());
         let mut inner = self.lock();
-        inner.handed_over.remove(&space);
-        if !inner.spaces.contains(&space) {
-            inner.spaces.push(space);
+        let here = inner.spaces.contains(&space);
+        let empty_here = inner.space_files.get(&space).is_none_or(BTreeMap::is_empty);
+        match (moving.contains_key(&space), here) {
+            (true, _) if !empty_here => Err(Error::new(
+                ErrorCode::ConflictNameTaken,
+                "the space's data directory here is not empty",
+            )),
+            (true, _) => {
+                let files = moving.remove(&space).unwrap_or_default();
+                if !inner.spaces.contains(&space) {
+                    inner.spaces.push(space);
+                }
+                inner.space_files.insert(space, files);
+                Ok(fake_space_data(space))
+            }
+            (false, true) => Ok(fake_space_data(space)),
+            (false, false) => Err(Error::new(
+                ErrorCode::InstanceLost,
+                "nothing of the space is handed over to take",
+            )),
         }
-        Ok(fake_space_data(space))
     }
 
     async fn establish(&self) -> Result<Capabilities> {
@@ -1456,9 +1651,59 @@ mod tests {
         fake.set_move_error(None);
         Backend::take_space(&fake, other).await.unwrap();
         assert!(!fake.handed_over(other));
+        assert_eq!(
+            fake.space_files(other).unwrap()["data"],
+            "something",
+            "the data came back"
+        );
 
         fake.set_moves(false);
         assert!(!crate::conformance::lifecycle::moves_a_space_or_refuses(&fake, space).await);
+    }
+
+    #[tokio::test]
+    async fn two_fakes_that_share_the_neutral_form_move_a_space_and_its_files() {
+        let (a, b) = (FakeBackend::new(), FakeBackend::new());
+        a.share_moving_with(&b);
+        let space = SpaceId::new();
+        a.write_space_file(space, "a.txt", "from a");
+        // Nothing to take yet, and nothing of the space on `b`.
+        assert!(Backend::take_space(&b, space).await.is_err());
+        assert!(Backend::hand_over_space(&b, space).await.is_err());
+        // Refused while an instance of the space runs on `a`.
+        let mut spec = spec();
+        spec.space_id = space;
+        let running = Backend::start(&a, spec.clone()).await.unwrap();
+        assert!(Backend::space_data_empty(&a, space).await.is_err());
+        assert!(Backend::hand_over_space(&a, space).await.is_err());
+        Backend::stop(&a, &running, Duration::ZERO).await.unwrap();
+        assert!(!Backend::space_data_empty(&a, space).await.unwrap());
+
+        Backend::hand_over_space(&a, space).await.unwrap();
+        // Repeated after a stop: it confirms.
+        Backend::hand_over_space(&a, space).await.unwrap();
+        assert_eq!(a.space_files(space), None);
+        assert!(b.handed_over(space));
+        // One operation fails as scripted, and changes nothing.
+        b.set_move_error_of(
+            "take_space",
+            Some(Error::new(ErrorCode::StorageNoSpace, "full")),
+        );
+        assert!(Backend::take_space(&b, space).await.is_err());
+        assert!(b.handed_over(space));
+        b.set_move_error_of("take_space", None);
+        Backend::take_space(&b, space).await.unwrap();
+        Backend::take_space(&b, space).await.unwrap();
+        assert!(!a.handed_over(space));
+        assert_eq!(b.space_files(space).unwrap()["a.txt"], "from a");
+        // A directory that holds files takes nothing.
+        b.write_space_file(space, "b.txt", "from b");
+        Backend::hand_over_space(&b, space).await.unwrap();
+        a.write_space_file(space, "stray", "x");
+        assert!(Backend::take_space(&a, space).await.is_err());
+        Backend::remove_space(&a, space).await.unwrap();
+        Backend::take_space(&a, space).await.unwrap();
+        assert_eq!(a.space_files(space).unwrap().len(), 2);
     }
 
     #[tokio::test]

@@ -84,6 +84,15 @@ enum AdminCommand {
         /// account is used.
         #[arg(long)]
         include_owner_integrations: bool,
+        /// Move the spaces to this backend. A space whose data directory
+        /// is not empty stops while its data moves. Needs two backends of
+        /// a kind that moves spaces; no kind of this release does.
+        #[arg(long, value_name = "BACKEND")]
+        to_backend: Option<String>,
+        /// With --to-backend: move even to a backend that lacks a
+        /// protection the space's backend has.
+        #[arg(long, requires = "to_backend")]
+        allow_weaker: bool,
         /// Start the rebuild and return; follow it with `admin rebuilds`.
         #[arg(long)]
         no_wait: bool,
@@ -894,6 +903,15 @@ fn rebuild_outcome(rebuild: &Rebuild) -> Result<String> {
 /// each space as it ends.
 fn rebuild(ctx: &Ctx, request: RebuildRequest, no_wait: bool) -> Result<()> {
     let client = ctx.client()?;
+    if let Some(to) = &request.to_backend {
+        ctx.out.progress(&format!(
+            "notice: each space moves to the backend `{}`. A space whose data directory is not \
+             empty stops first: its instances drain, its queued and running runs are \
+             cancelled, and requests wait until it starts on `{}`.",
+            output::clean(to),
+            output::clean(to)
+        ));
+    }
     let started: Rebuild = client.call(Method::Post, rebuilds::CREATE.path, &request, None)?;
     if no_wait {
         ctx.out.emit(&started, || {
@@ -921,6 +939,8 @@ fn rebuild(ctx: &Ctx, request: RebuildRequest, no_wait: bool) -> Result<()> {
         .iter()
         .map(|s| (s.space.clone(), s.state))
         .collect();
+    // The phase of each space's move, as last shown.
+    let mut phases: Vec<(SpaceName, String)> = Vec::new();
     let mut failed_reads = 0;
     let rebuild = loop {
         let now: Rebuild = match client.get(&rebuild_path(&started.id)) {
@@ -939,6 +959,20 @@ fn rebuild(ctx: &Ctx, request: RebuildRequest, no_wait: bool) -> Result<()> {
             Err(other) => return Err(other),
         };
         for space in &now.spaces {
+            if let Some(phase) = &space.phase {
+                let seen = phases.iter_mut().find(|(name, _)| *name == space.space);
+                if seen.as_ref().is_none_or(|(_, last)| last != phase) {
+                    ctx.out.progress(&format!(
+                        "{}: moving: {}",
+                        space.space,
+                        output::clean(phase)
+                    ));
+                    match seen {
+                        Some(entry) => entry.1.clone_from(phase),
+                        None => phases.push((space.space.clone(), phase.clone())),
+                    }
+                }
+            }
             let before = shown.iter_mut().find(|(name, _)| *name == space.space);
             let changed = before
                 .as_ref()
@@ -1092,6 +1126,8 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
             spaces,
             all,
             include_owner_integrations,
+            to_backend,
+            allow_weaker,
             no_wait,
         } => rebuild(
             ctx,
@@ -1099,7 +1135,8 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
                 spaces,
                 all,
                 include_owner_integrations,
-                ..RebuildRequest::default()
+                to_backend,
+                allow_weaker,
             },
             no_wait,
         ),

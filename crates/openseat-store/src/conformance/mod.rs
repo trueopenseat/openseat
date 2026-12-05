@@ -146,6 +146,10 @@ where
     Box::pin(backends::assigning_what_has_no_backend(&open().await)).await;
     Box::pin(backends::one_running_rebuild(&open().await)).await;
     Box::pin(backends::deleting_what_a_rebuild_names(&open().await)).await;
+    Box::pin(backends::a_move_activates_and_changes_the_backend_at_once(
+        &open().await,
+    ))
+    .await;
     Box::pin(backends::a_rebuild_locks_a_space_as_a_request_does(
         &open().await,
     ))

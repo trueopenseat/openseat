@@ -3699,3 +3699,74 @@ Fixes of the security review of the libpod client and the create body.
   Hub with its safeguards in force. The fake backend can fail its probe
   (`set_establish_error`) and change its declarations after a number of
   reads (`flip_after_reads`).
+
+### Stage 4, piece 4.1-E: the frame of a move, on fakes
+
+A space can be moved to another backend with `openseat admin rebuild
+<space> --to-backend <backend>` (C57, C78). No kind of this release
+supports moves: the Hub refuses the request with `400` `request.invalid`
+("moves need a kind that supports them") unless both backends implement
+the three operations of a move. Only the `test` kind does. What is built
+is the frame that a real move will use.
+
+- A move is a rebuild with `to_backend`. Each space's turn is a deployment
+  of its active version, with its settings kept, on the target. The
+  administrator starts it, so it approves nothing for the owner (C56).
+- The checks come before anything stops, when the move is asked for and
+  again at the space's turn: the space is on a configured backend that is
+  not stopped; the target is another backend, configured, open and not
+  stopped, and admits the space's owner; both backends move spaces; and
+  the target has every protection the source has, for instances and for
+  builds, unless `allow_weaker` (`409` `backend.weaker`, with the lost
+  protections in its detail). With `all`, the spaces on the target
+  already are left out.
+- The environment is built on the target while the space still serves.
+  Then the deployment takes the space's gate and keeps it to the end of
+  the move. Each phase is stored in the rebuild's row before it begins:
+  `stopping` (the dispatcher holds the space, its instances drain, its
+  queued and running runs are cancelled), `draining` (the old instances
+  and runs end; only then is the source asked whether the data directory
+  is empty), `handed_over`, `taken`, and `deploying`. An empty directory
+  is not handed over: the target prepares an empty one.
+- `Dispatcher::hold(space)` keeps every instance of the space from
+  starting, on either backend, except those of the version the move
+  allows with `Hold::allow`. Requests wait meanwhile; a page request gets
+  the starting page.
+- The activation and the change of `spaces.backend` are one step of the
+  store (`BackendRepo::update_space_moved`). For a script or a document
+  they are two steps (`activate_job_version`, then `set_space_backend`); a
+  Hub stopped in between finishes the second at its next start.
+- A move that fails is undone by its phase: before `handed_over` the space
+  starts again on its source; from `handed_over` on, the data goes back
+  first. A Hub stopped during a move does the same at its next start,
+  unless the space's record names the target, which finishes the move.
+  The spaces of such moves are left out of `wanted_specs`
+  (`StartupSpecs::moving`). If the data cannot be given back, the space
+  stays held with its phase stored; the task that drives rebuilds tries
+  again, and a look at the rebuild wakes it. Such an error does not fail
+  the Hub's start.
+- A cancel of the rebuild lets the move under way end as it would have;
+  the store lets a `deploying` row of an ended rebuild change its phase. A
+  cancel of the move's deployment undoes the move.
+- `space.moved` is written with `from`, `to`, `handed_over`, the
+  deployment and the rebuild, by the administrator.
+- Runs: no run of a moving space starts except the move's own render. A
+  run starts on its version's backend. A run whose version is on another
+  backend than the space's record fails with `backend.mismatch`: a run
+  queued for the old version during a move waits, and then fails. A
+  firing therefore waits, as during a deployment, but runs only if it
+  was queued after the move.
+- The CLI has `--to-backend` and `--allow-weaker`, prints a notice before
+  a space stops, and prints each phase of a move.
+- The `test` fake keeps a space's files, and two fakes share the neutral
+  form of a handed-over space (`FakeBackend::share_moving_with`). A move
+  operation can fail (`set_move_error_of`) or wait
+  (`pause_move_operation`, `waits_in`).
+- `Backends::moves(name)` answers false only when the kind answers
+  `Unsupported`.
+- Changed tests: `exec/tests/set.rs` now writes a file before the
+  hand-over, because a hand-over of nothing fails. In
+  `deploy/tests/rebuild.rs`, a request with `to_backend` is no longer
+  refused as such: a move to the space's own backend is
+  `request.invalid`, and one to a backend the Hub does not have is
+  `backend.unknown`.

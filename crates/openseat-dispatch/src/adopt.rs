@@ -99,7 +99,7 @@ impl Dispatcher {
         for (name, listed) in self.ctx.backend.list().await {
             match listed {
                 Ok(listed) => found.push((name, listed)),
-                Err(e) => self.hold(name, e.message, &mut report),
+                Err(e) => self.hold_backend(name, e.message, &mut report),
             }
         }
         let kept = self
@@ -248,7 +248,7 @@ impl Dispatcher {
         report
     }
 
-    fn hold(&self, name: String, why: String, report: &mut AdoptionReport) {
+    fn hold_backend(&self, name: String, why: String, report: &mut AdoptionReport) {
         self.ctx.budgets().hold(&name);
         report.held.push((name, why));
     }
@@ -268,7 +268,7 @@ impl Dispatcher {
             let stopped = match self.ctx.backend.state_of(&name).await {
                 Ok(state) => state == BackendState::Stopped,
                 Err(e) => {
-                    self.hold(name, e.message, report);
+                    self.hold_backend(name, e.message, report);
                     continue;
                 }
             };

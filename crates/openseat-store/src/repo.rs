@@ -1709,6 +1709,17 @@ pub trait BackendRepo: Send + Sync {
         from: &str,
         to: &str,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Stores `space` as [`SpaceRepo::update_space`] does and, in the same
+    /// step, moves its backend from `from` to `to`: the activation of a
+    /// move (C57). Nothing is stored when either part is refused:
+    /// [`StoreError::Conflict`] when the space's revision or its backend
+    /// is not the one given, [`StoreError::NotFound`] as `update_space`.
+    fn update_space_moved(
+        &self,
+        space: &Space,
+        from: &str,
+        to: &str,
+    ) -> impl Future<Output = StoreResult<Space>> + Send;
     /// The spaces on a backend, by id.
     fn spaces_on(&self, name: &str) -> impl Future<Output = StoreResult<Vec<SpaceId>>> + Send;
     /// How many spaces each backend has; a backend with none is left out.
@@ -1756,9 +1767,11 @@ pub trait RebuildRepo: Send + Sync {
     /// but for one case: a space that had not ended (`waiting` or
     /// `deploying`) takes its end (`succeeded`, `failed` or `skipped`),
     /// which is how the deployment under way at a cancellation is
-    /// recorded. [`StoreError::NotFound`] when the row does not exist,
-    /// [`StoreError::Conflict`] for any other change to a rebuild that is
-    /// over.
+    /// recorded, and a space that is `deploying` stays so with another
+    /// phase, which is how a move under way at a cancellation goes on to
+    /// its end (C57). [`StoreError::NotFound`] when the row does not
+    /// exist, [`StoreError::Conflict`] for any other change to a rebuild
+    /// that is over.
     fn update_rebuild_space(
         &self,
         row: &RebuildSpaceRow,

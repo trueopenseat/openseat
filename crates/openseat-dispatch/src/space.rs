@@ -50,6 +50,12 @@ pub(crate) struct Ctx {
     /// They are left running, untouched and counted against their budget,
     /// until their space gets a spec (see [`crate::api::Dispatcher::adopt_with`]).
     pub held_spaces: Mutex<HashMap<SpaceId, Vec<(String, openseat_exec::ListedInstance)>>>,
+    /// The spaces a move holds (C57), each with the hold's token and the
+    /// version whose instances may start: the move's own deployment's,
+    /// once it has one. No other instance of a held space starts.
+    pub holds: Mutex<HashMap<SpaceId, (u64, Option<openseat_types::id::VersionId>)>>,
+    /// The token of the next hold.
+    pub next_hold: AtomicU64,
     /// Backend calls in flight.
     pub in_flight: AtomicUsize,
     /// Set by `shutdown`.
@@ -75,6 +81,8 @@ impl Ctx {
             options,
             budgets: Mutex::new(budgets),
             held_spaces: Mutex::new(HashMap::new()),
+            holds: Mutex::new(HashMap::new()),
+            next_hold: AtomicU64::new(1),
             in_flight: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
         }
@@ -115,6 +123,22 @@ impl Ctx {
     pub fn release(&self, backend: &str, memory: u64) {
         let budget = self.backend.budget_of(backend);
         self.budgets().release(&budget, memory);
+    }
+
+    /// The holds. Taken only for a moment, and after a space's own lock,
+    /// never before.
+    pub fn holds(
+        &self,
+    ) -> MutexGuard<'_, HashMap<SpaceId, (u64, Option<openseat_types::id::VersionId>)>> {
+        self.holds.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a move holds the space and an instance of `version` may
+    /// not start.
+    pub fn held_back(&self, space: SpaceId, version: openseat_types::id::VersionId) -> bool {
+        self.holds()
+            .get(&space)
+            .is_some_and(|(_, allowed)| *allowed != Some(version))
     }
 }
 

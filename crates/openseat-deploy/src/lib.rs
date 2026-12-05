@@ -19,6 +19,7 @@
 //! * [`follower`]: following a branch of a space's Git source.
 //! * [`retention`]: the hourly clean-up, and deleting a space.
 //! * [`rebuild`]: rebuilding spaces against the present platform (stage 4).
+//! * [`moving`]: moving spaces to another backend, as a rebuild (stage 4).
 //!
 //! At start the Hub calls [`Deployer::recover`], then
 //! [`Deployer::wanted_specs`] and hands the result to the dispatcher's
@@ -33,6 +34,7 @@ pub mod deploy_log;
 pub mod deployment;
 pub mod follower;
 pub mod foreign;
+pub mod moving;
 pub mod outbox;
 pub mod output;
 pub mod rebuild;
@@ -189,6 +191,8 @@ pub(crate) struct Inner<S> {
     /// that two changes of one backend never overlap (C59). Not the set's
     /// start gate, which starts wait for.
     pub(crate) state_changes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The moves this process drives (stage 4, C57).
+    pub(crate) moves: moving::Moves,
 }
 
 /// What a Hub answers when a first deployment's project file asks for a
@@ -268,6 +272,7 @@ impl<S: Store + 'static> Deployer<S> {
                 held_uploads: foreign::Counts::default(),
                 rebuilds: rebuild::Rebuilds::default(),
                 state_changes: Mutex::new(HashMap::new()),
+                moves: moving::Moves::default(),
             }),
         }
     }

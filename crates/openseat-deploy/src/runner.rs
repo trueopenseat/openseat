@@ -1180,6 +1180,16 @@ impl<S: Store + 'static> Deployer<S> {
                 run.trigger != RunTrigger::Refresh || !deploying.contains(&run.space_id)
             });
         }
+        // A moving space starts no run but its move's own render (C57):
+        // the others wait, and those queued before the move were cancelled.
+        if !waiting.is_empty() {
+            let moving = match self.moving_spaces().await {
+                Ok(moving) => moving,
+                Err(_) => waiting.iter().map(|run| run.space_id).collect(),
+            };
+            waiting
+                .retain(|run| run.trigger == RunTrigger::Deploy || !moving.contains(&run.space_id));
+        }
         let mut contexts: HashMap<RunId, Option<Context>> = HashMap::new();
         // The budgets that had no room in this pass. The oldest run that
         // did not fit keeps its turn: no later run on the same budget
@@ -1752,8 +1762,25 @@ impl<S: Store + 'static> Deployer<S> {
     /// Prepares a run's start and returns what to ask the backend for.
     async fn launch(&self, run: &Run, target: &RunRef, context: &Context) -> Result<RunSpec> {
         let inner = &self.inner;
-        inner.backends.require_for(context.space.id).await?;
-        inner.backends.prepare_space(context.space.id).await?;
+        // On its version's backend: a move's render runs on the target
+        // before the space's record names it (C57). Any other run of a
+        // version built elsewhere than the space is now, such as one
+        // queued before a move, would find no data there.
+        let on = backend_of(&context.version)?;
+        if run.trigger != RunTrigger::Deploy
+            && let Some(recorded) = inner.store.space_backend(context.space.id).await?
+            && recorded != on
+        {
+            return Err(Error::from(openseat_exec::error::Error::Mismatch {
+                recorded,
+                chosen: on.to_owned(),
+            }));
+        }
+        inner.backends.require_on(on)?;
+        inner
+            .backends
+            .prepare_space_on(on, context.space.id)
+            .await?;
         let env_key = match context.version.environment_id {
             Some(id) => Some(
                 inner

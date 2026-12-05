@@ -150,6 +150,9 @@ impl RebuildRepo for SqliteStore {
             row.state,
             RebuildSpaceState::Succeeded | RebuildSpaceState::Failed | RebuildSpaceState::Skipped
         );
+        // A move under way when its rebuild ended goes on: its phases are
+        // still stored (C57).
+        let goes_on = row.state == RebuildSpaceState::Deploying;
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let running = execute(
             sqlx::query(
@@ -163,12 +166,13 @@ impl RebuildRepo for SqliteStore {
         .await?
             > 0;
         // A rebuild that is over: only a space that had not ended may
-        // take its end.
+        // take its end, and one that is deploying may stay so.
         let changed = execute(
             sqlx::query(
                 "UPDATE rebuild_spaces SET state = ?, phase = ?, deployment_id = ?, reason = ?
                  WHERE rebuild_id = ? AND space_id = ?
-                   AND (? OR (? AND state IN ('waiting', 'deploying')))",
+                   AND (? OR (? AND state IN ('waiting', 'deploying'))
+                        OR (? AND state = 'deploying'))",
             )
             .bind(row.state.as_str())
             .bind(row.phase.clone())
@@ -177,7 +181,8 @@ impl RebuildRepo for SqliteStore {
             .bind(rebuild_id.clone())
             .bind(space_id.clone())
             .bind(running)
-            .bind(ends),
+            .bind(ends)
+            .bind(goes_on),
             &mut *tx,
         )
         .await?

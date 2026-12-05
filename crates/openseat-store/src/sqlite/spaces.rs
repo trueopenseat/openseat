@@ -138,6 +138,75 @@ pub(super) async fn check_active_version(
     }
 }
 
+impl SqliteStore {
+    /// `update_space` within `tx`: the space as stored, which the caller
+    /// commits.
+    pub(super) async fn update_space_on(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
+        space: &Space,
+    ) -> StoreResult<Space> {
+        // The space as it was, for the variants that leave its settings.
+        let before = fetch_opt(
+            sqlx::query("SELECT * FROM spaces WHERE id = ?").bind(space.id.to_string()),
+            &mut **tx,
+            space_from,
+        )
+        .await?;
+        if let Some(before) = &before
+            && before.revision == space.revision
+        {
+            check_active_version(tx, space, before.active_version_id).await?;
+        }
+        let done = sqlx::query(
+            "UPDATE spaces SET updated_at = ?, revision = revision + 1, name = ?, type = ?,
+                kind = ?, title = ?, owner_id = ?, visibility = ?, settings = ?,
+                active_version_id = ?, secrets_revision = ?, node_id = ?
+             WHERE id = ? AND revision = ?",
+        )
+        .bind(space.updated_at)
+        .bind(space.name.as_str())
+        .bind(&space.content_type)
+        .bind(kind_text(space))
+        .bind(&space.title)
+        .bind(space.owner_id.to_string())
+        .bind(visibility_text(space.visibility))
+        .bind(settings_json(space))
+        .bind(space.active_version_id.map(|v| v.to_string()))
+        .bind(space.secrets_revision)
+        .bind(&space.node_id)
+        .bind(space.id.to_string())
+        .bind(space.revision)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_error)?;
+        if done.rows_affected() == 0 {
+            let found: Option<i64> = sqlx::query_scalar("SELECT 1 FROM spaces WHERE id = ?")
+                .bind(space.id.to_string())
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(map_error)?;
+            return Err(match found {
+                Some(_) => StoreError::Conflict,
+                None => StoreError::NotFound,
+            });
+        }
+        super::schedules::sync_schedule(tx, space).await?;
+        // A variant that leaves by this write is kept for seven days, as
+        // one that leaves by an activation (C9, C30).
+        if let Some(before) = &before {
+            super::variants::record_gone(tx, before, space).await?;
+        }
+        super::runs::drop_changed_variants(tx, space, space.updated_at).await?;
+        let backend = stored_backend(tx, space.id).await?;
+        Ok(Space {
+            revision: space.revision + 1,
+            backend,
+            ..space.clone()
+        })
+    }
+}
+
 impl SpaceRepo for SqliteStore {
     async fn insert_space(&self, space: &Space) -> StoreResult<()> {
         // A version refers to its space, so none can be stored before it.
@@ -267,61 +336,9 @@ impl SpaceRepo for SqliteStore {
 
     async fn update_space(&self, space: &Space) -> StoreResult<Space> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        // The space as it was, for the variants that leave its settings.
-        let before = fetch_opt(
-            sqlx::query("SELECT * FROM spaces WHERE id = ?").bind(space.id.to_string()),
-            &mut *tx,
-            space_from,
-        )
-        .await?;
-        if let Some(before) = &before
-            && before.revision == space.revision
-        {
-            check_active_version(&mut tx, space, before.active_version_id).await?;
-        }
-        let done = sqlx::query(
-            "UPDATE spaces SET updated_at = ?, revision = revision + 1, name = ?, type = ?,
-                kind = ?, title = ?, owner_id = ?, visibility = ?, settings = ?,
-                active_version_id = ?, secrets_revision = ?, node_id = ?
-             WHERE id = ? AND revision = ?",
-        )
-        .bind(space.updated_at)
-        .bind(space.name.as_str())
-        .bind(&space.content_type)
-        .bind(kind_text(space))
-        .bind(&space.title)
-        .bind(space.owner_id.to_string())
-        .bind(visibility_text(space.visibility))
-        .bind(settings_json(space))
-        .bind(space.active_version_id.map(|v| v.to_string()))
-        .bind(space.secrets_revision)
-        .bind(&space.node_id)
-        .bind(space.id.to_string())
-        .bind(space.revision)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_error)?;
-        if done.rows_affected() == 0 {
-            drop(tx);
-            return Err(match self.space_on(&self.writer, space.id).await? {
-                Some(_) => StoreError::Conflict,
-                None => StoreError::NotFound,
-            });
-        }
-        super::schedules::sync_schedule(&mut tx, space).await?;
-        // A variant that leaves by this write is kept for seven days, as
-        // one that leaves by an activation (C9, C30).
-        if let Some(before) = &before {
-            super::variants::record_gone(&mut tx, before, space).await?;
-        }
-        super::runs::drop_changed_variants(&mut tx, space, space.updated_at).await?;
-        let backend = stored_backend(&mut tx, space.id).await?;
+        let stored = self.update_space_on(&mut tx, space).await?;
         tx.commit().await.map_err(map_error)?;
-        Ok(Space {
-            revision: space.revision + 1,
-            backend,
-            ..space.clone()
-        })
+        Ok(stored)
     }
 
     async fn delete_space(&self, id: SpaceId, revision: i64) -> StoreResult<()> {

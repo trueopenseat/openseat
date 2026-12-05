@@ -416,12 +416,17 @@ impl Backends {
     /// A run's backend: its version's. A run whose version is not stored
     /// yet, the render of a deployment under way, is on the backend this
     /// node started it on.
+    ///
+    /// Where this node started the run comes first: it is the version's
+    /// backend for a stored version, and for the render of a move's
+    /// deployment it is the target, while the store still names the
+    /// space's source (C57). After a restart the store decides.
     async fn of_run(&self, run: &RunRef) -> Result<&Named> {
-        if let Some(name) = self.records.run(run.run_id).await? {
+        let started = self.node().runs(&run.instance_id).cloned();
+        if let Some(name) = started {
             return self.named(&name);
         }
-        let started = self.node().runs(&run.instance_id).cloned();
-        match started {
+        match self.records.run(run.run_id).await? {
             Some(name) => self.named(&name),
             None => Err(BackendError::Unassigned(format!("the run `{}`", run.run_id)).into()),
         }
@@ -470,6 +475,30 @@ impl Backends {
     /// `Pending` one is not.
     pub async fn require_for(&self, space: SpaceId) -> Result<()> {
         require(self.of_space(space).await?)
+    }
+
+    /// As [`Backends::require_for`], on the backend `name`: a move's
+    /// target, which the space's record does not name yet (C57).
+    pub fn require_on(&self, name: &str) -> Result<()> {
+        require(self.named(name)?)
+    }
+
+    /// Whether the backend `name` moves spaces: it implements the three
+    /// operations of a move (C57). Asked of a space that exists nowhere,
+    /// so that nothing is read or changed; a kind that does not move
+    /// answers `Unsupported` without looking. Any other answer, an error
+    /// included, comes from a kind that implements the operation: whether
+    /// it works is seen when the move asks it.
+    pub async fn moves(&self, name: &str) -> Result<bool> {
+        match self
+            .named(name)?
+            .backend
+            .space_data_empty(SpaceId::new())
+            .await
+        {
+            Err(e) if BackendError::of(&e) == Some(BackendError::Unsupported) => Ok(false),
+            Ok(_) | Err(_) => Ok(true),
+        }
     }
 
     /// What a backend's instances are counted against. A name that is not
@@ -653,6 +682,33 @@ impl Backends {
 
     pub async fn prepare_space(&self, space: SpaceId) -> Result<PathBuf> {
         let named = self.of_space(space).await?;
+        self.prepare_space_with(named, space).await
+    }
+
+    /// As [`Backends::prepare`], on the backend `name`: the environment of
+    /// a move's deployment is built on its target, which the space's
+    /// record does not name until the move's activation (C57).
+    pub async fn prepare_on(
+        &self,
+        name: &str,
+        spec: EnvironmentSpec,
+        log: LogSink,
+    ) -> Result<EnvironmentRef> {
+        let named = self.named(name)?;
+        let _starting = self.starting(named).await;
+        self.check_starting(named).await?;
+        require(named)?;
+        named.backend.prepare(spec, log).await
+    }
+
+    /// As [`Backends::prepare_space`], on the backend `name`: a move's
+    /// target (C57).
+    pub async fn prepare_space_on(&self, name: &str, space: SpaceId) -> Result<PathBuf> {
+        let named = self.named(name)?;
+        self.prepare_space_with(named, space).await
+    }
+
+    async fn prepare_space_with(&self, named: &Named, space: SpaceId) -> Result<PathBuf> {
         let _starting = self.starting(named).await;
         self.check_starting(named).await?;
         named.backend.prepare_space(space).await
@@ -665,6 +721,13 @@ impl Backends {
             .backend
             .space_data_empty(space)
             .await
+    }
+
+    /// Whether the space's data directory on the backend `name` is empty:
+    /// a move asks its source, which the record names, and gives the
+    /// target's data back by name (C57). Works on a stopped backend.
+    pub async fn space_data_empty_on(&self, name: &str, space: SpaceId) -> Result<bool> {
+        self.named(name)?.backend.space_data_empty(space).await
     }
 
     /// Has the backend `name` hand the space's data to the Hub's user. The
