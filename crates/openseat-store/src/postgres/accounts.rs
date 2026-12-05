@@ -17,6 +17,9 @@ use std::net::IpAddr;
 pub(crate) const NEXT_USER_NUMBER: &str = "UPDATE user_numbers SET last = last + 1 RETURNING last";
 /// The guard of `delete_user`: the parent deleted.
 pub(crate) const LOCK_USER_TO_DELETE: &str = "SELECT 1 FROM users WHERE id = $1 FOR UPDATE";
+/// The second guard of `delete_user`: the user's sessions, in id order.
+pub(crate) const LOCK_SESSIONS_OF_USER_TO_DELETE: &str =
+    "SELECT id FROM sessions WHERE user_id = $1 ORDER BY id FOR UPDATE";
 /// The guard of a decision that a user owns.
 pub(crate) const LOCK_USER: &str = "SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE";
 /// The guard of `delete_group`.
@@ -258,6 +261,11 @@ impl UserRepo for PgStore {
                 Some(stored) if stored != revision => return Err(StoreError::Conflict.into()),
                 Some(_) => {}
             }
+            // The user's sessions locked too: a content session or a code
+            // refers to a session, not to the user, so the user's lock
+            // does not hold them back. No session can be added now.
+            tx.lock_ids(sql(LOCK_SESSIONS_OF_USER_TO_DELETE).bind(&id))
+                .await?;
             for text in [
                 "DELETE FROM auth_codes
                  WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
@@ -762,12 +770,17 @@ impl TokenRepo for PgStore {
             .await?;
             tx.guard_row(sql(LOCK_LOGIN_ATTEMPT).bind(user_name).bind(&addr))
                 .await?;
-            let current = tx
-                .one(
+            let Some(current) = tx
+                .optional(
                     sql(LOGIN_ATTEMPT).bind(user_name).bind(&addr),
                     login_attempt_from,
                 )
-                .await?;
+                .await?
+            else {
+                // The counter went between its placing and its lock: a
+                // sign-in or the retention deleted it. Run again.
+                return Err(super::tx::TxError::Retry(super::tx::COUNTER_GONE));
+            };
             if current.revision > 0
                 && current.failures >= policy.free_failures
                 && now < current.next_allowed_at

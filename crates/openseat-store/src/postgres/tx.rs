@@ -37,6 +37,10 @@ pub const MAX_TRIES: u32 = 5;
 /// The statement of an advisory guard; its key is bound.
 pub const ADVISORY_LOCK: &str = "SELECT pg_advisory_xact_lock($1)";
 
+/// The code a transaction is run again for when a counter it placed went
+/// before its lock (kind C): SQLSTATE `02000`, no data.
+pub(crate) const COUNTER_GONE: &str = "02000";
+
 /// Why a transaction ended without its value.
 #[derive(Debug)]
 pub(crate) enum TxError {
@@ -303,6 +307,33 @@ impl<'c> Tx<'c> {
         }
         self.reached(Point::AfterGuard).await;
         Ok(())
+    }
+
+    /// Takes a row guard, as `guard_row` does, that locks several rows
+    /// and answers their ids: the rows the transaction may change. Rows
+    /// that a later statement sees but this one did not lock were
+    /// committed after the guard, and are left alone. `None` when a test
+    /// took the guard out.
+    pub(crate) async fn guard_ids(&mut self, query: Query<'_>) -> TxResult<Option<Vec<String>>> {
+        let ids = self.lock_ids(query).await?;
+        self.reached(Point::AfterGuard).await;
+        Ok(ids)
+    }
+
+    /// Locks more rows after the guard, as part of it, and answers their
+    /// ids: a statement a test takes out with the guard, and that is not
+    /// counted. `None` when a test took the guards out.
+    pub(crate) async fn lock_ids(&mut self, query: Query<'_>) -> TxResult<Option<Vec<String>>> {
+        if self.unguarded() {
+            return Ok(None);
+        }
+        self.note(sqlx::Execute::sql(&query));
+        let rows = query.fetch_all(&mut *self.tx).await?;
+        let ids = rows
+            .iter()
+            .map(|row| super::get(row, "id"))
+            .collect::<StoreResult<Vec<String>>>()?;
+        Ok(Some(ids))
     }
 
     /// Takes the advisory guards of the scopes `(kind, id)`, in ascending

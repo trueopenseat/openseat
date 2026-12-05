@@ -15,7 +15,13 @@ use sqlx::postgres::PgRow;
 /// (kind P): a retry inserted meanwhile waits, and then refers to a run
 /// that is gone, instead of making the delete fail.
 pub(crate) const LOCK_RUNS_TO_DELETE: &str =
-    "SELECT 1 FROM runs WHERE id = ANY($1) ORDER BY id FOR UPDATE";
+    "SELECT id FROM runs WHERE id = ANY($1) ORDER BY id FOR UPDATE";
+/// The runs of a space that `prune_runs` may delete.
+const PRUNABLE: &str = "SELECT id FROM runs
+    WHERE space_id = $1 AND state NOT IN ('queued', 'running')
+       AND id NOT IN (SELECT id FROM runs WHERE space_id = $1 ORDER BY id DESC LIMIT $2)
+       AND id NOT IN (SELECT run_id FROM outputs WHERE space_id = $1)
+    ORDER BY id";
 /// The output deleted (kind P).
 pub(crate) const LOCK_OUTPUT_TO_DELETE: &str = "SELECT 1 FROM outputs WHERE id = $1 FOR UPDATE";
 
@@ -227,23 +233,22 @@ impl RunRepo for PgStore {
         with_retry!(self, "prune_runs", |tx| {
             // The count kept is a decision over the space's runs.
             tx.guard_row(sql(LOCK_SPACE).bind(&space)).await?;
-            let ids = tx
-                .all(
-                    sql("SELECT id FROM runs
-                         WHERE space_id = $1 AND state NOT IN ('queued', 'running')
-                            AND id NOT IN (SELECT id FROM runs WHERE space_id = $1
-                                ORDER BY id DESC LIMIT $2)
-                            AND id NOT IN (SELECT run_id FROM outputs WHERE space_id = $1)
-                         ORDER BY id")
-                    .bind(&space)
-                    .bind(i64::from(keep)),
-                    text_from,
-                )
+            let listed = tx
+                .all(sql(PRUNABLE).bind(&space).bind(i64::from(keep)), text_from)
                 .await?;
-            if ids.is_empty() {
+            if listed.is_empty() {
                 return Ok(End::Commit(Vec::new()));
             }
-            tx.guard_row(sql(LOCK_RUNS_TO_DELETE).bind(&ids)).await?;
+            let mut ids = listed;
+            // The runs locked, then listed again: an output may have come
+            // for one of them between the list and the lock. A locked run
+            // can get nothing new that refers to it.
+            if let Some(locked) = tx.lock_ids(sql(LOCK_RUNS_TO_DELETE).bind(&ids)).await? {
+                ids = tx
+                    .all(sql(PRUNABLE).bind(&space).bind(i64::from(keep)), text_from)
+                    .await?;
+                ids.retain(|id| locked.contains(id));
+            }
             let mut pruned = Vec::with_capacity(ids.len());
             for id in &ids {
                 // What refers to the run forgets it; the run's record goes.

@@ -1546,6 +1546,129 @@ async fn deleted_sessions_are_locked_before_their_content_sessions_go() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_comes_after_the_guard_is_not_deleted() {
+    // Review B1-1, probe 1: the guard locks the sessions there are; one
+    // inserted after it is listed, but not locked, so a content session
+    // can come for it before the delete. Only the locked sessions go.
+    both_ways(|store, guarded| async move {
+        let u = user("u");
+        store.insert_user(&u).await.unwrap();
+        store.insert_session(&session(&u, "s1")).await.unwrap();
+        if !guarded {
+            store.without_guard("delete_sessions_of_user");
+        }
+        let mut after_guard = store.pause("delete_sessions_of_user", Point::AfterGuard);
+        // After the list, the delete of codes and of content sessions.
+        let mut after_list = store.pause("delete_sessions_of_user", Point::AfterStatement(3));
+        let a = store.clone();
+        let deleting = tokio::spawn(async move { a.delete_sessions_of_user(u.id, None).await });
+        after_guard.reached().await;
+        let late = session(&u, "s2");
+        store.insert_session(&late).await.unwrap();
+        after_guard.release();
+        after_list.reached().await;
+        let opened = content_session(&late);
+        store.insert_content_session(&opened).await.unwrap();
+        after_list.release();
+        let deleted = deleting.await.unwrap();
+        if guarded {
+            assert_eq!(deleted, Ok(1));
+            assert!(store.session(late.id).await.unwrap().is_some());
+        } else {
+            assert_eq!(deleted, Err(StoreError::InUse));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_user_s_sessions_are_locked_before_their_content_sessions_go() {
+    // Review B1-1, probe 2: a content session refers to a session, not to
+    // the user, so the user's lock alone does not hold it back.
+    both_ways(|store, guarded| async move {
+        let u = user("u");
+        store.insert_user(&u).await.unwrap();
+        let s = session(&u, "s");
+        store.insert_session(&s).await.unwrap();
+        if !guarded {
+            store.without_guard("delete_user");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        // Held once the content sessions are deleted: statement 3, after
+        // the read of the revision and the delete of codes.
+        let (deleted, inserted, waited) = race(
+            &store,
+            "delete_user",
+            Point::AfterStatement(3),
+            async move { a.delete_user(u.id, 1).await },
+            async move { b.insert_content_session(&content_session(&s)).await },
+        )
+        .await;
+        assert_eq!(waited, guarded);
+        if guarded {
+            deleted.unwrap();
+            assert_eq!(inserted, Err(StoreError::InUse));
+        } else {
+            inserted.unwrap();
+            assert_eq!(deleted, Err(StoreError::InUse));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_counter_deleted_before_its_lock_is_placed_again() {
+    // Review B1-2: the counter goes between its placing and its lock; the
+    // transaction runs again, and the failure is counted.
+    let Some(store) = fresh().await else { return };
+    store
+        .reserve_login_attempt("ada", addr(), NOW, POLICY)
+        .await
+        .unwrap();
+    let mut placed = store.pause("reserve_login_attempt", Point::AfterStatement(1));
+    let a = store.clone();
+    let reserving =
+        tokio::spawn(async move { a.reserve_login_attempt("ada", addr(), NOW, POLICY).await });
+    placed.reached().await;
+    store.delete_login_attempt("ada", addr()).await.unwrap();
+    placed.release();
+    assert!(matches!(
+        reserving.await.unwrap().unwrap(),
+        LoginReservation::Allowed(_)
+    ));
+    let failures = store
+        .login_attempt("ada", addr())
+        .await
+        .unwrap()
+        .unwrap()
+        .failures;
+    assert_eq!(failures, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn counters_deleted_before_their_locks_are_placed_again() {
+    // Review B1-2, for several names at once.
+    let Some(store) = fresh().await else { return };
+    let keys = vec![
+        ("ada".to_owned(), addr(), POLICY),
+        ("hub".to_owned(), addr(), POLICY),
+    ];
+    store.reserve_login_attempts(&keys, NOW).await.unwrap();
+    let mut placed = store.pause("reserve_login_attempts", Point::AfterStatement(2));
+    let (a, k) = (store.clone(), keys.clone());
+    let reserving = tokio::spawn(async move { a.reserve_login_attempts(&k, NOW).await });
+    placed.reached().await;
+    store.delete_login_attempt("hub", addr()).await.unwrap();
+    placed.release();
+    assert!(matches!(
+        reserving.await.unwrap().unwrap(),
+        LoginReservations::Allowed(_)
+    ));
+    let hub = store.login_attempt("hub", addr()).await.unwrap().unwrap();
+    assert_eq!(hub.failures, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_counter_of_a_name_guards_each_failed_sign_in() {
     both_ways(|store, guarded| async move {
         store
