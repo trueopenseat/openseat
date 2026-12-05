@@ -1189,3 +1189,88 @@ fn a_space_on_a_removed_entry_is_unavailable_until_the_entry_is_back() {
     assert!(deleted.status < 300, "{} {}", deleted.status, deleted.body);
     hub.stop();
 }
+
+/// [4.1-E] A move end to end through the API, with two `test` fakes that
+/// share the neutral form: refused with `400` `request.invalid` while `b`
+/// is of a kind that does not move; then the space stops, its data goes
+/// from `a` to `b`, and it serves on `b`. The rebuild shows the target,
+/// and `space.moved` is written.
+#[test]
+fn a_space_moves_to_another_backend_through_the_api() {
+    let dir = temp();
+    let fakes = Fakes::new();
+    fakes.a.share_moving_with(&fakes.b);
+    let hub = Hub::start(dir.path(), &fakes, true, "");
+    let token = hub.token();
+    let space = hub.space("sales", "fastapi", None);
+    hub.deploy(space.id, &service(&project("sales", "fastapi"), UV_LOCK))
+        .unwrap();
+    assert_eq!(
+        hub.on(hub.app.store.space_backend(space.id))
+            .unwrap()
+            .as_deref(),
+        Some("a")
+    );
+    fakes.a.write_space_file(space.id, "notes.txt", "kept");
+    let body = serde_json::json!({ "spaces": ["sales"], "to_backend": "b" });
+
+    // A kind that does not move.
+    fakes.b.set_moves(false);
+    let refused = hub.api(&token, "POST", "/api/v1/admin/rebuilds", Some(body.clone()));
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(refused.code.as_deref(), Some("request.invalid"));
+    assert!(
+        refused.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("moves need a kind that supports them"),
+        "{}",
+        refused.body
+    );
+    fakes.b.set_moves(true);
+    assert_eq!(hub.page(space.id), None, "nothing stopped");
+
+    let started = hub.api(&token, "POST", "/api/v1/admin/rebuilds", Some(body));
+    assert_eq!(started.status, 202, "{}", started.body);
+    assert_eq!(started.body["to_backend"], "b");
+    let id: openseat_types::id::RebuildId = started.body["id"].as_str().unwrap().parse().unwrap();
+    let path = openseat_types::api::rebuilds::rebuild_path(&id);
+    let mut done = serde_json::Value::Null;
+    hub.until("the move to end", |hub| {
+        done = hub.api(&token, "GET", &path, None).body;
+        done["state"] == "finished" && done["spaces"][0]["state"] != "deploying"
+    });
+    assert_eq!(done["spaces"][0]["state"], "succeeded", "{done}");
+    assert!(done["spaces"][0].get("phase").is_none_or(|p| p.is_null()));
+    assert_eq!(
+        hub.on(hub.app.store.space_backend(space.id))
+            .unwrap()
+            .as_deref(),
+        Some("b")
+    );
+    assert_eq!(fakes.b.space_files(space.id).unwrap()["notes.txt"], "kept");
+    assert_eq!(fakes.a.space_files(space.id), None);
+    assert!(!fakes.a.handed_over(space.id));
+    assert!(has(
+        &fakes.a,
+        |c| matches!(c, Call::HandOverSpace { space: s } if *s == space.id)
+    ));
+    assert!(has(
+        &fakes.b,
+        |c| matches!(c, Call::TakeSpace { space: s } if *s == space.id)
+    ));
+    assert_eq!(hub.page(space.id), None, "it serves on `b`");
+    hub.on(hub.app.events.flush());
+    let events = {
+        use openseat_store::repo::EventRepo;
+        hub.on(hub.app.store.list_events(None, None, 500)).unwrap()
+    };
+    let moved = events
+        .iter()
+        .find(|e| e.kind == "space.moved")
+        .expect("space.moved is written");
+    assert_eq!(moved.detail["from"], "a");
+    assert_eq!(moved.detail["to"], "b");
+    assert_eq!(moved.detail["handed_over"], true);
+    hub.stop();
+}

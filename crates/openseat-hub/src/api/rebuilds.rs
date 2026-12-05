@@ -25,20 +25,18 @@ pub async fn create(
     Json(body): Json<RebuildRequest>,
 ) -> ApiResult<Response> {
     caller.require_admin()?;
-    // Moving spaces needs two kinds that support it; none does yet.
-    if body.to_backend.is_some() || body.allow_weaker {
-        return Err(invalid(
-            "Moving spaces to another backend (`to_backend`, `allow_weaker`) needs a kind that \
-             supports moves, and no kind of this release does. Leave both out to rebuild the \
-             spaces where they are.",
-        ));
+    // A move builds on its target alone; a rebuild in place on the
+    // backend of each space. Only backends with spaces count: a rebuild
+    // of all spaces builds nothing on a backend without any (F10 of the
+    // review of 4.1-B). Whether both backends of a move implement its
+    // three operations is the deployer's check (`request.invalid`,
+    // "moves need a kind that supports them"), with the move's others.
+    if let Some(to) = &body.to_backend {
+        refuse_unless_both_move(&app, &body, to).await?;
     }
-    // A rebuild is deployments: nothing is built on a backend that lacks
-    // a protection the operator requires. Each space is on its own
-    // backend; a rebuild of all of them touches every backend.
-    // Only backends with spaces count: a rebuild of all spaces builds
-    // nothing on a backend without any (F10 of the review of 4.1-B).
-    let backends: BTreeSet<String> = if body.all {
+    let backends: BTreeSet<String> = if let Some(to) = &body.to_backend {
+        BTreeSet::from([to.clone()])
+    } else if body.all {
         app.store.space_counts().await?.into_keys().collect()
     } else {
         let mut on = BTreeSet::new();
@@ -75,6 +73,45 @@ pub async fn create(
     }
     let rebuild = app.deployer.start_rebuild(caller.user_id(), body).await?;
     Ok(accepted(&rebuild))
+}
+
+/// `400` `request.invalid` unless the target and the backend of every
+/// space the request names, or of every space for `all`, implement the
+/// three operations of a move (C57). Only test builds have such a kind.
+async fn refuse_unless_both_move(app: &App, body: &RebuildRequest, to: &str) -> ApiResult<()> {
+    let mut names: BTreeSet<String> = if body.all {
+        app.store.space_counts().await?.into_keys().collect()
+    } else {
+        let mut on = BTreeSet::new();
+        for name in &body.spaces {
+            if let Some(space) = app.store.space_by_name(name.as_str()).await? {
+                on.insert(app.backend_of(&space));
+            }
+        }
+        on
+    };
+    names.insert(to.to_owned());
+    for name in names {
+        let moves = match app.backends.get(&name) {
+            Some(_) => app.backends.moves(&name).await?,
+            // Not configured: the deployer names it, for the target; a
+            // space on such a backend is skipped with its reason.
+            None => name != to,
+        };
+        if !moves {
+            let what = if app.backends.get(&name).is_none() {
+                format!("This Hub has no backend `{name}`.")
+            } else {
+                format!("The backend `{name}` is of a kind that cannot move spaces.")
+            };
+            return Err(invalid(format!(
+                "{what} The move is refused: moves need a kind that supports them, and no \
+                 kind of this release does. Leave out `to_backend` and `allow_weaker` to \
+                 rebuild the spaces where they are."
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A rebuild with each space's state, deployment and reason.

@@ -3567,6 +3567,41 @@ fn admin_rebuild_follows_the_rebuild_and_exits_1_when_a_space_failed() {
     )
     .expect(2);
 
+    // [4.1-E] A move: `--allow-weaker` only with `--to-backend`, and a
+    // notice before anything stops.
+    run(
+        home.signed_in(&mock)
+            .args(["admin", "rebuild", "a", "--allow-weaker"]),
+        "",
+    )
+    .expect(2);
+    let ran = run(
+        home.signed_in(&mock).args([
+            "admin",
+            "rebuild",
+            "a",
+            "--to-backend",
+            "gpu",
+            "--allow-weaker",
+        ]),
+        "",
+    );
+    let sent: RebuildRequest = mock.calls("POST", "/api/v1/admin/rebuilds")[1].json();
+    assert_eq!(
+        sent,
+        RebuildRequest {
+            spaces: vec!["a".parse().unwrap()],
+            to_backend: Some("gpu".into()),
+            allow_weaker: true,
+            ..RebuildRequest::default()
+        }
+    );
+    let said = format!("{}{}", ran.stdout, ran.stderr);
+    assert!(
+        said.contains("notice: each space moves to the backend `gpu`") && said.contains("stops"),
+        "{ran:#?}"
+    );
+
     let ran = run(
         home.signed_in(&mock)
             .args(["admin", "rebuilds", &started.id.to_string(), "--cancel"]),
