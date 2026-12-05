@@ -22,7 +22,11 @@ const ALLOWED: &[(&str, &[&str])] = &[
         "openseat-content",
         &["openseat-types", "openseat-telemetry"],
     ),
-    ("openseat-exec", &["openseat-types", "openseat-telemetry"]),
+    // The shim's library: the `podman` kind's archives and trees (4.3-M).
+    (
+        "openseat-exec",
+        &["openseat-types", "openseat-telemetry", "openseat-shim"],
+    ),
     ("openseat-helper", &["openseat-types", "openseat-shim"]),
     // The first process of every container (stage 4, C82): no workspace
     // crate, and only `rustix` and `nix` outside (`SOLE_DEPENDENCIES`).

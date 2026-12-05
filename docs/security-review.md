@@ -514,18 +514,20 @@ The check is therefore only as strong as the directories it admits.
     limited to `data/bundles/<space>` and `data/runs/<run>`, for
     maintenance only; a category directory itself (`data/bundles`,
     `data/spaces`, ...) and anything deeper are refused. This holds only
-    if piece 4.3-M makes `bundles/<space>` and `runs/<run>` the runtime
-    user's, with only `work` and `output` writable by the space: if
-    `runs/<run>` were the space's, content could replace `work` with a
-    link before a later mount of it.
-*   **What this narrowing breaks.** The plan's maintenance operations that
-    create a first entry of a category (a space's first data directory,
-    its first bundle directory, the run directory of a new run, an
-    environment's directory) need the category's directory mounted. It is
-    refused, as it has been since the first review round. Piece 4.3-M must
-    create these entries from the Hub's side (as the runtime user, through
-    the set-up's helper) or the table must name the category directories
-    as places for maintenance, with the ownership rule above.
+    if `bundles/<space>` and `runs/<run>` are the runtime user's, with
+    only `work` and `output` writable by the space: if `runs/<run>` were
+    the space's, content could replace `work` with a link before a later
+    mount of it. Piece 4.3-M makes them so (`trees::prepare_bundles`,
+    `trees::prepare_run`). The category directories themselves are
+    refused but for maintenance (below).
+*   **Category directories (piece 4.3-M, C116(2)).** Making a first entry
+    of a category (a space's data directory, its bundle directory, a run's
+    directory, an environment's directory) needs the category's directory
+    mounted. `spec::category_of` names `data` and its four categories;
+    `spec::check` admits one only for a maintenance container, which runs
+    the shim's own operations and no content, and counts it as that
+    container's one tree. `place_of` still gives `None` for each, so no
+    other role can mount one.
 *   **In the container.** A target equals its source, so it lies under
     `/var/lib/openseat-podman` or `/run/openseat-ctr` in the image's root.
     An image may hold a link at such a path, and crun follows it within
@@ -539,15 +541,22 @@ The check is therefore only as strong as the directories it admits.
     operator configured can hold such a link (C81: nothing is pulled).
     `inspect` reports targets as written, so the check after the create
     (`podman::drift`) cannot see it. Not tried on a host.
-*   **What would close the second point.** Fresh memory-backed mounts at
-    `/var/lib/openseat-podman` and `/run/openseat-ctr` before the binds:
-    the binds' targets then lie in directories the image cannot hold
-    links in. This changes the body and the mount table, so it is left to
-    the plan.
+*   **What closes the second point (C116(1)).** Fresh memory-backed
+    mounts at `/var/lib/openseat-podman` and `/run/openseat-ctr` before
+    the binds: the binds' targets then lie in directories the image cannot
+    hold links in. Since piece 4.3-M a maintenance container's body has
+    them (`spec::root_mask`: read-only, `notmpcopyup` so that Podman
+    copies nothing of the image into them, `nosuid`, `nodev`, `noexec`),
+    right after the shim. Instances, runs, builds, probes and the
+    self-test get them with piece 4.3-F, which also teaches `drift` to
+    expect them. A link the image holds at a parent of a root (`/var`,
+    `/var/lib`, `/run`) is not covered. Research section F8 (F8-15) tries
+    the masks on a real Podman; it has not run yet.
 
-## Planned: the `podman` kind's transfer directory (stage 4, piece 4.3-E, 2026-12-05)
+## The `podman` kind's transfer directory (stage 4, pieces 4.3-E and 4.3-M, 2026-12-05)
 
-**Not read by either reading; nothing uses it yet.** The set-up of the
+**Not read by either reading.** Planned by 4.3-E, built by 4.3-M (below
+the plan's text). The set-up of the
 `podman` kind makes `/var/lib/openseat-podman/transfer`, the Hub's user's
 and the runtime user's group, mode 3730 (C115(6)): the runtime user may
 create entries there but may not remove or rename the Hub's, and cannot
@@ -558,3 +567,31 @@ relative to a descriptor of `transfer` the Hub holds open, never by a
 path, and must give each operation a name content cannot guess, so that
 a link or directory the runtime user planted there in advance is refused
 instead of followed. A reader of 4.3-M should check exactly this.
+
+What piece 4.3-M built (`crates/openseat-exec/src/podman/transfer.rs`):
+
+*   `Transfer::open` opens `transfer` once, with `openat2` and
+    `RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS` (one component at a
+    time with `O_NOFOLLOW` on a kernel without `openat2`), and refuses it
+    unless it is the Hub's user's, sticky and closed to others. This is
+    the only path under the kind's data tree the Hub opens.
+*   `OpDir::make` names each operation directory `op-` and 32 hexadecimal
+    digits from `getrandom` (128 bits), makes it with `mkdirat` relative
+    to the held descriptor (an entry already there is a refusal, never
+    reused), opens it with `openat2(RESOLVE_BENEATH |
+    RESOLVE_NO_SYMLINKS)` (else `O_NOFOLLOW | O_DIRECTORY`), checks that it
+    is a directory of the Hub's user, of `transfer`'s group, and empty,
+    and only then gives it mode 0770.
+*   The archive in it is opened relative to that descriptor without
+    following a link and without blocking, and read only when it is a
+    regular file with one link, owned by the runtime user, and no larger
+    than the limits allow (`transfer::archive_bound`). Its entries are
+    unpacked by `openseat_shim::archive`'s rules into an empty directory
+    of the Hub's; a refusal names the entry and leaves that directory
+    empty. The archive is removed whatever the outcome.
+*   An operation directory is removed with what it holds by
+    `openseat_shim::walk::remove` through the held descriptor, after its
+    operation and, for what a stopped Hub left, at the next start
+    (`Transfer::clean`, which leaves any other entry alone and lists it).
+*   The paths of an operation directory appear only in a maintenance
+    container's create body, as its mount; the Hub never opens them.

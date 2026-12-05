@@ -852,6 +852,37 @@ fn maint_packs_unpacks_empties_makes_and_removes() {
 }
 
 #[test]
+fn maint_clear_empties_a_tree_and_leaves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("kept"), b"kept").unwrap();
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("d/e")).unwrap();
+    std::fs::write(tree.join("d/e/f"), b"x").unwrap();
+    std::fs::write(tree.join("exit"), b"status=0\n").unwrap();
+    std::os::unix::fs::symlink(&outside, tree.join("out")).unwrap();
+    std::os::unix::fs::symlink(&outside, tree.join("d/out")).unwrap();
+    // A directory its owner may not enter is still emptied (C94).
+    std::fs::set_permissions(
+        tree.join("d"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let cleared = maint(&[s("clear"), &tree]);
+    assert!(cleared.status.success(), "{cleared:?}");
+    assert!(tree.is_dir());
+    assert_eq!(std::fs::read_dir(&tree).unwrap().count(), 0);
+    assert_eq!(std::fs::read(outside.join("kept")).unwrap(), b"kept");
+    // The tree itself given as a link is refused, and nothing is removed.
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    assert_eq!(maint(&[s("clear"), &link]).status.code(), Some(1));
+    assert!(outside.join("kept").exists());
+    assert_eq!(maint(&[s("clear")]).status.code(), Some(2));
+}
+
+#[test]
 fn maint_finish_build_makes_an_environment_read_only_or_removes_it() {
     let dir = tempfile::tempdir().unwrap();
     let env = dir.path().join("env");
