@@ -5,9 +5,9 @@
 //!
 //! These tests need a server: `OPENSEAT_TEST_POSTGRES` names its file, as
 //! for `openseat-store`'s `postgres_conformance.rs`. Without one, each
-//! test writes one line naming the variable and passes; with
-//! `OPENSEAT_REQUIRE_POSTGRES=1` the test
-//! `a_server_is_named_when_one_is_required` fails as well.
+//! test writes one line naming the variable and passes, and the test
+//! `a_server_is_named_unless_the_postgres_tests_are_skipped` fails unless
+//! `OPENSEAT_SKIP_POSTGRES=1` says they are skipped on purpose.
 //!
 //! The Hubs run `openseat-hub serve` on the `process` backend, with their
 //! database reached directly or through a proxy of the test's that can
@@ -31,11 +31,11 @@ const ADMIN_PASSWORD: &str = "the administrator's long password";
 const UNAVAILABLE: &str = openseat_store::repo::UNAVAILABLE_MESSAGE;
 
 #[test]
-fn a_server_is_named_when_one_is_required() {
+fn a_server_is_named_unless_the_postgres_tests_are_skipped() {
     assert!(
-        pg::server().is_some() || !pg::required(),
-        "OPENSEAT_REQUIRE_POSTGRES=1, and OPENSEAT_TEST_POSTGRES names no server: the tests \
-         of a Hub on PostgreSQL did not run"
+        pg::server().is_some() || pg::skipped(),
+        "OPENSEAT_TEST_POSTGRES names no server, and OPENSEAT_SKIP_POSTGRES is not 1: the \
+         tests of a Hub on PostgreSQL did not run"
     );
 }
 
@@ -323,53 +323,202 @@ fn rotate_keys_and_init_admin_are_refused_while_a_hub_runs() {
 // ---------------------------------------------------------------------
 // A database out of reach.
 
-/// [5.1-C2] A Hub cut off from its database (packets dropped) reports not
-/// ready by 20 s and exits by 30 s; a second Hub takes the lease once the
-/// first's has run out, never before.
+// A job, and the database as the tests read it.
+
+/// A bash job space, deployed with the CLI: its script writes a line to
+/// `ticks` every 0.2 s until `gate` exists.
+fn ticking_job(hub: &Hub, space: &str, ticks: &Path, gate: &Path) {
+    let dir = hub.dir.path().join("projects").join(space);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("main.sh"),
+        format!(
+            "#!/bin/bash\nwhile [ ! -e {gate} ]; do echo tick >> {ticks}; sleep 0.2; done\n\
+             echo done\n",
+            gate = gate.display(),
+            ticks = ticks.display()
+        ),
+    )
+    .unwrap();
+    let init = hub.cli("admin", Some(&dir), &["init"], None);
+    assert_eq!(init.code, 0, "{}", init.all());
+    deploy(hub, &dir);
+}
+
+fn deploy(hub: &Hub, dir_or_space: &Path) {
+    let ran = hub.cli("admin", Some(dir_or_space), &["deploy"], None);
+    assert_eq!(ran.code, 0, "the deployment failed:\n{}", ran.all());
+}
+
+/// Asks for a run of `space`; its id.
+fn run_job(hub: &Hub, token: &str, space: &str) -> String {
+    let reply = hub.api(
+        "POST",
+        &format!("/api/v1/spaces/{space}/runs"),
+        Some(token),
+        None,
+    );
+    assert_eq!(reply.status, 202, "{}", reply.text());
+    reply.json()["id"].as_str().unwrap().to_owned()
+}
+
+fn run_state(hub: &Hub, token: &str, id: &str) -> String {
+    let reply = hub.api("GET", &format!("/api/v1/runs/{id}"), Some(token), None);
+    reply.json()["state"].as_str().unwrap_or("").to_owned()
+}
+
+fn lines(path: &Path) -> usize {
+    std::fs::read_to_string(path).map_or(0, |text| text.lines().count())
+}
+
+/// Runs `work` on the database of `db`, beside the Hubs, on a store of
+/// its own that only reads.
+fn on_database<T: Send>(
+    db: &TestDatabase,
+    work: impl AsyncFnOnce(&openseat_store::postgres::PgStore) -> T + Send,
+) -> T {
+    let settings = db.settings();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let store = openseat_store::postgres::PgStore::open_with(
+                            &settings,
+                            0,
+                            openseat_store::postgres::Migrations::None,
+                        )
+                        .await
+                        .unwrap();
+                        let done = work(&store).await;
+                        store.close().await;
+                        done
+                    })
+            })
+            .join()
+            .unwrap()
+    })
+}
+
+/// The `hub` lease as the server has it: its holder, and how long it is
+/// still valid.
+fn lease_of(db: &TestDatabase) -> (String, Duration) {
+    on_database(db, async |store| {
+        let (holder, since, _) = store.server_report().await.unwrap().lease.unwrap();
+        let left = u64::try_from(30_000 - since).unwrap_or(0);
+        (holder, Duration::from_millis(left))
+    })
+}
+
+/// How many runs the space `space` has, read from the database.
+fn runs_of(db: &TestDatabase, space: &str) -> usize {
+    use openseat_store::repo::{RunRepo, SpaceRepo};
+    let space = space.to_owned();
+    on_database(db, async move |store| {
+        let space = store.space_by_name(&space).await.unwrap().unwrap();
+        store.list_runs(space.id, None, 100).await.unwrap().len()
+    })
+}
+
+/// [5.1-C2, C56] A Hub cut off from its database (packets dropped) with a
+/// job running: from 20 s it starts no work and sends no write, and keeps
+/// the job; `/live` and `/ready` stay `200`. A second Hub takes the lease
+/// once the first's has run out by the server's clock, never before, and
+/// the first leaves with `storage.database_in_use` when it next reaches
+/// the database.
 #[test]
-fn a_hub_cut_off_from_its_database_stops_and_exits_and_a_second_takes_over_after() {
-    let Some(server) = server("a_hub_cut_off_from_its_database") else {
+fn a_hub_cut_off_keeps_its_job_writes_nothing_and_leaves_when_another_took_over() {
+    let Some(server) = server("a_hub_cut_off_keeps_its_job") else {
         return;
     };
     let db = fresh(server);
     let proxy = Proxy::start(server);
     let mut first = hub_on(&db, proxy.port, "");
-    first.start();
-    assert_eq!(ready(&first), 200);
-
+    let token = admin(&mut first);
+    let ticks = first.dir.path().join("ticks");
+    let gate = first.dir.path().join("gate");
+    ticking_job(&first, "ticking", &ticks, &gate);
+    run_job(&first, &token, "ticking");
+    assert!(
+        until(Duration::from_secs(60), || lines(&ticks) > 0).is_some(),
+        "the job runs"
+    );
+    let read = Instant::now();
+    let (holder, left) = lease_of(&db);
     proxy.set(HOLD);
     let cut = Instant::now();
     let mut second = hub_on(&db, server.port, "");
     second.launch();
-    let not_ready = until(Duration::from_secs(25), || ready(&first) != 200)
-        .expect("the first Hub reports not ready");
-    assert!(not_ready <= Duration::from_secs(22), "{not_ready:?}");
-    // Not ready yet, the second has not taken over.
-    assert_ne!(ready(&second), 200);
+
+    // From 20 s after the cut no write of the first's is sent, nor is any
+    // work started: a write and a run asked for now never land.
+    std::thread::sleep(Duration::from_secs(21));
+    let (late_user, took) = create_user(&first, &token, "late");
+    assert_ne!(late_user.status, 201, "{}", late_user.text());
+    assert!(took <= Duration::from_secs(36), "{took:?}");
+    let late_run = first.api("POST", "/api/v1/spaces/ticking/runs", Some(&token), None);
+    assert_ne!(late_run.status, 202, "{}", late_run.text());
+    assert_eq!(live(&first), 200);
+    assert_eq!(ready(&first), 200);
+
+    // The second takes the lease once it ran out, never before.
+    let mut taken = None;
+    while cut.elapsed() < Duration::from_secs(80) {
+        let (now, _) = lease_of(&db);
+        if now != holder {
+            taken = Some(read.elapsed());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let taken = taken.expect("the second Hub takes the lease");
+    assert!(
+        taken + Duration::from_millis(500) >= left,
+        "taken {taken:?} after the lease was read valid for {left:?}"
+    );
+    // The job kept running all along.
+    let before = lines(&ticks);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(lines(&ticks) > before, "the job was stopped");
+
+    // Packets flow again: the first finds the other holder and leaves.
+    proxy.set(PASS);
     let status = first
-        .ended_within(Duration::from_secs(35).saturating_sub(cut.elapsed()))
-        .expect("the first Hub exits");
-    let exited = cut.elapsed();
+        .ended_within(Duration::from_secs(20))
+        .expect("the first Hub leaves");
     assert!(!status.success());
-    assert!(exited <= Duration::from_secs(32), "{exited:?}");
     let log = first.log();
     assert!(log.contains("storage.database_in_use"), "{log}");
-
-    let taken = until(Duration::from_secs(30), || ready(&second) == 200)
-        .map(|_| cut.elapsed())
-        .expect("the second Hub takes over");
-    assert!(taken >= not_ready, "{taken:?} before {not_ready:?}");
-    proxy.set(PASS);
+    assert!(
+        until(Duration::from_secs(40), || ready(&second) == 200).is_some(),
+        "{}",
+        second.log()
+    );
+    // Nothing the first was asked after its deadline was written.
+    let users = on_database(&db, async |store| {
+        use openseat_store::repo::UserRepo;
+        store.user_by_name("late").await.unwrap()
+    });
+    assert!(users.is_none(), "a write of the cut-off Hub landed");
+    assert_eq!(
+        runs_of(&db, "ticking"),
+        1,
+        "a run was started after the cut"
+    );
+    std::fs::write(&gate, "").unwrap();
 }
 
-/// [5.1-C2] With the server stopped for a while (shorter than the 20 s a
-/// Hub keeps working without its lease, and than `access.max_stale`):
-/// API writes get `503` `storage.database_unavailable` with the fixed
-/// message within 6 s each; `/live` and `/ready` stay `200`; once it is
-/// back, a write succeeds within 10 s.
-#[test]
-fn a_short_stop_of_the_server_answers_writes_503_and_keeps_the_hub_ready() {
-    let Some(server) = server("a_short_stop_of_the_server") else {
+/// What a 60-second loss of the database must leave as it was, under
+/// load: writes answer `503` `storage.database_unavailable` with the fixed
+/// message, none waits longer than `limit`; `/live` and `/ready` stay
+/// `200`; a running job ends `succeeded` after the database is back; then
+/// a write succeeds within 10 s, a deployment succeeds, and no row was
+/// written twice.
+fn sixty_seconds_without_the_database(name: &str, mode: u8, limit: Duration) {
+    let Some(server) = server(name) else {
         return;
     };
     let db = fresh(server);
@@ -378,32 +527,64 @@ fn a_short_stop_of_the_server_answers_writes_503_and_keeps_the_hub_ready() {
     let token = admin(&mut hub);
     let (made, _) = create_user(&hub, &token, "before");
     assert_eq!(made.status, 201, "{}", made.text());
+    let ticks = hub.dir.path().join("ticks");
+    let gate = hub.dir.path().join("gate");
+    ticking_job(&hub, "ticking", &ticks, &gate);
+    let run = run_job(&hub, &token, "ticking");
+    assert!(
+        until(Duration::from_secs(60), || lines(&ticks) > 0).is_some(),
+        "the job runs"
+    );
 
-    proxy.set(REFUSE);
+    proxy.set(mode);
     let stopped = Instant::now();
     let mut n = 0;
-    while stopped.elapsed() < Duration::from_secs(12) {
+    let mut refused = 0;
+    while stopped.elapsed() < Duration::from_secs(60) {
         n += 1;
         let (reply, took) = create_user(&hub, &token, &format!("during-{n}"));
-        assert_eq!(reply.status, 503, "{}", reply.text());
-        assert_eq!(reply.json()["code"], "storage.database_unavailable");
-        assert_eq!(reply.json()["message"], UNAVAILABLE);
-        assert!(took <= Duration::from_secs(6), "{took:?}");
+        assert!(took <= limit, "a call waited {took:?}");
+        if reply.status != 201 {
+            assert_eq!(reply.status, 503, "{}", reply.text());
+            assert_eq!(reply.json()["code"], "storage.database_unavailable");
+            assert_eq!(reply.json()["message"], UNAVAILABLE);
+            refused += 1;
+        }
         assert_eq!(live(&hub), 200);
         assert_eq!(ready(&hub), 200);
+        // The job writes throughout, and ends while the database is away.
+        if stopped.elapsed() > Duration::from_secs(40) && !gate.exists() {
+            std::fs::write(&gate, "").unwrap();
+        }
         std::thread::sleep(Duration::from_secs(1));
     }
-    let log = hub.log();
-    // The cause is in the log, not in the answer (P5).
-    assert!(log.contains("WARN") || log.contains("warn"), "{log}");
+    assert!(refused > 0, "no write was refused");
+    let ticked = lines(&ticks);
+    assert!(
+        ticked > 100,
+        "the job did not write throughout: {ticked} lines"
+    );
 
     proxy.set(PASS);
     let back = until(Duration::from_secs(10), || {
         create_user(&hub, &token, "after").0.status == 201
     });
-    assert!(back.is_some(), "a write succeeds once the server is back");
+    assert!(
+        back.is_some(),
+        "a write succeeds within 10 s:\n{}",
+        hub.log()
+    );
+    assert!(
+        until(Duration::from_secs(60), || run_state(&hub, &token, &run)
+            == "succeeded")
+        .is_some(),
+        "the run ends succeeded once the database is back: {}",
+        run_state(&hub, &token, &run)
+    );
     assert_eq!(ready(&hub), 200);
-    // Each refused write wrote nothing: only the users made before and after.
+    deploy(&hub, &hub.dir.path().join("projects").join("ticking"));
+    // No row twice: one user of each name asked for, one run, two
+    // deployments.
     let users = hub.api("GET", "/api/v1/users", Some(&token), None);
     let names: Vec<String> = users.json()["items"]
         .as_array()
@@ -411,8 +592,47 @@ fn a_short_stop_of_the_server_answers_writes_503_and_keeps_the_hub_ready() {
         .iter()
         .map(|u| u["name"].as_str().unwrap().to_owned())
         .collect();
-    assert!(!names.iter().any(|n| n.starts_with("during-")), "{names:?}");
+    let mut unique = names.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), names.len(), "{names:?}");
     assert!(names.iter().any(|n| n == "before") && names.iter().any(|n| n == "after"));
+    assert_eq!(runs_of(&db, "ticking"), 1);
+    let deployments = hub.api(
+        "GET",
+        "/api/v1/spaces/ticking/deployments",
+        Some(&token),
+        None,
+    );
+    let states: Vec<String> = deployments.json()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["state"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(states, ["succeeded", "succeeded"], "{states:?}");
+}
+
+/// [5.1-C2, C56] The server stopped for 60 seconds under load.
+#[test]
+fn sixty_seconds_with_the_server_stopped_cost_no_job_and_no_row_twice() {
+    sixty_seconds_without_the_database(
+        "sixty_seconds_with_the_server_stopped",
+        REFUSE,
+        Duration::from_secs(6),
+    );
+}
+
+/// [5.1-C2, C56] The same with every packet to and from the server
+/// dropped for 60 seconds: no call waits longer than the client's limit
+/// (`statement_timeout` and 5 s).
+#[test]
+fn sixty_seconds_of_dropped_packets_cost_no_job_and_no_row_twice() {
+    sixty_seconds_without_the_database(
+        "sixty_seconds_of_dropped_packets",
+        HOLD,
+        Duration::from_secs(36),
+    );
 }
 
 /// [5.1-C2] With the server stopped for longer than `access.max_stale`

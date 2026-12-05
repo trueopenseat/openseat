@@ -261,7 +261,7 @@ pub fn health_of(app: &App) -> Arc<Health> {
         },
         Duration::from_millis(app.config.access.max_stale.as_millis()),
     )
-    .with_gate(Arc::new(move || holding.healthy()))
+    .with_gate(Arc::new(move || !holding.is_lost()))
 }
 
 /// Chooses the certificate by the server name the client asks for: the

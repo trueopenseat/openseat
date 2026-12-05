@@ -780,7 +780,9 @@ async fn build_app(
         lease_wait,
     )
     .await?;
-    let holding = crate::database::Holding::start(opened.store.kind(), opened.hold);
+    // Renewed since it was taken (C56); a lease lost from here on stops
+    // the start.
+    let holding = opened.holding;
     let store = opened.store;
     let keys = Keys::load_or_create(&config.server.keys_dir).map_err(|e| {
         format!(
@@ -1314,6 +1316,16 @@ async fn sweep_runs(app: &App) {
 pub async fn housekeeping(app: &App) {
     let report = app.deployer.run_once(now_ms()).await;
     tracing::info!(?report, "clean-up done");
+    // A space's lock whose commit landed after this Hub gave it up
+    // (C56(7)).
+    match app.deployer.release_undriven_locks().await {
+        Ok(0) => {}
+        Ok(released) => tracing::warn!(released, "deployments that nothing drove were ended"),
+        Err(e) => tracing::warn!(
+            "deployments that nothing drives were not looked for: {}",
+            e.message
+        ),
+    }
     sweep_runs(app).await;
     if let Err(e) = app.auth.sweep().await {
         tracing::warn!("removing expired sessions failed: {}", e.message);
@@ -1489,6 +1501,14 @@ fn announce_missing(app: &App, name: &str) {
     }
 }
 
+/// The end of a Hub that found another holding its database (C56).
+fn left() -> String {
+    format!(
+        "the Hub left: another Hub holds the database's lease now ({})",
+        ErrorCode::StorageDatabaseInUse.as_str()
+    )
+}
+
 /// Runs the server until it is asked to stop.
 pub async fn serve(config_path: &Path) -> Result<(), String> {
     let config = config::load(config_path)?;
@@ -1501,7 +1521,13 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     let app = build(config, Some(telemetry.metrics().clone())).await?;
     let tls = listener::tls_config(&app.config, &app.certificates)?;
     announce(&app);
-    recover(&app).await?;
+    // A lease that another Hub takes while this one recovers stops the
+    // start (C56).
+    let mut lost = app.holding.lost();
+    tokio::select! {
+        recovered = recover(&app) => recovered?,
+        _ = lost.wait_for(|lost| *lost) => return Err(left()),
+    }
 
     let address = app.config.server.listen;
     let tcp = tokio::net::TcpListener::bind(address).await.map_err(|e| {
@@ -1548,31 +1574,22 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
         shutdown::REQUEST_LIMIT,
     ));
 
-    app.holding.exit_on_loss();
-    let mut losing = app.holding.stopping();
-    let lost = tokio::select! {
-        signal = shutdown::requested() => {
-            tracing::info!("{signal} received: finishing open requests; instances keep running");
-            false
-        }
-        _ = losing.wait_for(|stopping| *stopping) => {
-            // C44: no work is started any more; `/ready` answers 503, and
-            // the process exits before the lease can pass to another Hub.
-            tracing::error!(
-                "the database's lease is being lost: no work is started any more, and the Hub \
-                 exits when the lease runs out"
-            );
-            app.deployer.release_runs();
-            app.dispatcher.shutdown();
-            true
+    let signal = tokio::select! {
+        signal = shutdown::requested() => signal,
+        _ = lost.wait_for(|lost| *lost) => {
+            // C56: another Hub holds the database now. This one leaves at
+            // once and touches neither runs nor instances: a successor on
+            // this host has adopted them.
+            let _ = stop.send(true);
+            cleaner.abort();
+            access_watch.abort();
+            if let Some((_, task)) = log_export {
+                task.abort();
+            }
+            return Err(left());
         }
     };
-    if lost {
-        // The health addresses keep answering until the lease's watchdog
-        // ends the process; a signal ends it sooner.
-        let signal = shutdown::requested().await;
-        tracing::info!("{signal} received while the lease is being lost");
-    }
+    tracing::info!("{signal} received: finishing open requests; instances keep running");
     let _ = stop.send(true);
     let _ = serving.await;
     cleaner.abort();
@@ -1590,13 +1607,6 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     app.events.flush().await;
     let limit = shutdown::TELEMETRY_LIMIT;
     let _ = tokio::task::spawn_blocking(move || telemetry.shutdown(limit)).await;
-    if lost {
-        app.store.close().await;
-        return Err(format!(
-            "the Hub stopped: it could not keep the database's lease ({})",
-            ErrorCode::StorageDatabaseInUse.as_str()
-        ));
-    }
     // A clean stop gives the lease up: the next Hub starts at once.
     app.holding.release().await;
     app.store.close().await;

@@ -9,8 +9,10 @@ Hub requires of the connection.
 lease (below), and never uses SQLite in its place. Moving an existing
 installation from SQLite, and `backup` on PostgreSQL, come in a later part
 of stage 5; until then `backup` refuses on PostgreSQL and names
-`pg_dump`, and a Hub moved by hand is refused by its data directory's
-installation id (see [troubleshooting.md](./troubleshooting.md#storageinstallation_mismatch)).
+`pg_dump`. A data directory that holds an installation id is refused
+beside a database of another installation or a new one, and a data
+directory with a SQLite database and no installation id is refused on
+PostgreSQL (see [troubleshooting.md](./troubleshooting.md#storageinstallation_mismatch)).
 Without `[database]`, the Hub uses SQLite in `server.data_dir` as before.
 
 ## What the server must be
@@ -106,15 +108,21 @@ write whose answer is lost then (the server committed, the answer did not
 arrive) is read again: a run's end every 5 seconds while the Hub runs, a
 run's output, a deployment's lock and its activation for up to a minute.
 Other writes give `503` `storage.database_unavailable`, and whether they
-took effect is not known: a request that adds a row (a user, a token, a
-space) can be found done when it is sent again, and is then refused as a
-duplicate.
+took effect is not known. Only a create under a name the caller chose (a
+user, a group, a space) is refused as a duplicate when it is sent again
+after it took effect; a create whose identifier the Hub makes (a token, a
+deployment, a run request, a session) is not recognised, and sent again
+makes a second one.
 
 ## Two Hubs on one database
 
 One Hub at a time uses a database. A Hub takes the `hub` lease when it
 starts, timed by the database's own clock so that the hosts' clocks do
-not matter, and renews it every 10 seconds for 30.
+not matter, and renews it every 10 seconds for 30, from the moment it is
+taken. The lease names the Hub's process by a random identity made at its
+start, beside its pid and host, so that two processes with the same pid
+and host name are never taken for one another; every connection of the
+Hub carries the identity in its `application_name`.
 
 *   **A second Hub** started while the first runs waits up to 35 seconds
     for the lease and then refuses to start with
@@ -124,17 +132,28 @@ not matter, and renews it every 10 seconds for 30.
 *   **A Hub killed** (`SIGKILL`, a crash, a host that went away) keeps the
     lease until it runs out: a Hub started again within 30 seconds waits
     for that.
-*   **A Hub cut off from its database** that cannot renew the lease for
-    20 seconds stops starting work (no new run, no new instance) and
-    answers `503` on `/.openseat-hub/ready`; at 30 seconds it exits, before
-    the lease can pass to another Hub. Runs and instances already going
-    are not stopped by it: the next Hub adopts them, and a job whose Hub
-    died can run again (stage 5.2 bounds this). The service manager
-    starts it again, and it waits for the lease like any second Hub.
-*   **Commands that write** take the lease too, and refuse with
-    `storage.database_in_use` while a Hub runs: `init-admin`,
-    `rotate-keys`, `backend open` and `backend assign`. Stop the Hub
-    first.
+*   **A Hub cut off from its database** that has not renewed the lease
+    for 20 seconds sends no write any more: it starts no work and answers
+    writes with `503` `storage.database_unavailable`. Its apps keep
+    serving, sessions hold until `access.max_stale`, running jobs keep
+    running and their ends are recorded when the database is back;
+    `/.openseat-hub/live` and `/.openseat-hub/ready` stay `200` until
+    `access.max_stale` has passed. It keeps asking, and once the database
+    answers and the lease still carries its fencing number, it renews
+    the lease, also after it ran out, and carries on.
+*   **A Hub that finds another holder** leaves at once with
+    `storage.database_in_use`, and leaves its runs and instances as they
+    are. A second Hub takes the lease only once it has run out by the
+    database's clock, and then ends the sessions of the Hub that held it
+    before, so that none of its statements commits afterwards. This needs
+    the Hub's role to be a member of the role of those sessions, which
+    the same role is; a session it may not end is named in its log. A job
+    of a Hub that was cut off can then run a second time on another host
+    until stage 5.2 bounds it.
+*   **Commands that write** take the lease too, renew it while they
+    work, and refuse with `storage.database_in_use` while a Hub runs:
+    `init-admin`, `rotate-keys`, `backend open` and `backend assign`.
+    Stop the Hub first.
 *   **Migrations.** A new, empty schema is migrated when the first Hub
     starts. A schema that has tables is migrated only by the Hub that
     holds the lease: a newer release started beside a running Hub waits,

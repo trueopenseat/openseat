@@ -283,12 +283,16 @@ impl<S: Store + 'static> Deployer<S> {
     /// the run used (C8). Returns whether it is current now.
     pub(crate) async fn publish(&self, output: &Output) -> Result<bool> {
         let inner = &self.inner;
+        let mut tries = 0;
         let published = loop {
             match inner.store.publish_output(output.id, self.now()).await {
                 Ok(published) => break published,
                 // The outcome is unknown (C41): published if the space
-                // now serves this output; else tried again.
-                Err(StoreError::Unavailable(_)) => {
+                // now serves this output, or served it and a later one
+                // superseded it; else tried again, up to
+                // [`crate::util::REREADS`] times (C56(7)).
+                Err(StoreError::Unavailable(why)) => {
+                    tries += 1;
                     tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
                     match inner
                         .store
@@ -296,8 +300,18 @@ impl<S: Store + 'static> Deployer<S> {
                         .await
                     {
                         Ok(Some(current)) if current.id == output.id => break true,
-                        Ok(_) | Err(StoreError::Unavailable(_)) => {}
+                        Ok(_) => {
+                            if let Ok(Some(stored)) = inner.store.output(output.id).await
+                                && stored.superseded_at.is_some()
+                            {
+                                break true;
+                            }
+                        }
+                        Err(StoreError::Unavailable(_)) => {}
                         Err(e) => return Err(e.into()),
+                    }
+                    if tries >= crate::util::REREADS {
+                        return Err(StoreError::Unavailable(why).into());
                     }
                 }
                 Err(e) => return Err(e.into()),

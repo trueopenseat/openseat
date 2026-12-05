@@ -96,6 +96,7 @@ pub fn pg_settings(database: &DatabaseConfig, hub_uid: u32) -> Result<PgSettings
         connect_timeout: millis(database.connect_timeout),
         statement_timeout: millis(database.statement_timeout),
         lock_timeout: millis(database.lock_timeout),
+        identity: openseat_store::process_identity().to_owned(),
     })
 }
 

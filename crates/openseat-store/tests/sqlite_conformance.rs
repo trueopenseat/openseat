@@ -165,6 +165,70 @@ fn conformance_user() -> openseat_store::model::User {
     }
 }
 
+/// The lock on the database is given up at `close`, not when the last
+/// clone of the store goes: a task that still holds a clone does not keep
+/// the next open out (the fault of
+/// `backends::nothing_of_a_space_falls_through_to_another_backend`).
+#[tokio::test]
+async fn a_closed_database_opens_again_at_once_while_a_clone_lives() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    let mut kept = Vec::new();
+    for round in 0..20 {
+        let store = SqliteStore::open(&path, NOW)
+            .await
+            .unwrap_or_else(|e| panic!("round {round}: {e}"));
+        // Another process is kept out while it is open.
+        assert!(SqliteStore::open(&path, NOW).await.is_err());
+        let clone = store.clone();
+        store.close().await;
+        drop(store);
+        kept.push(clone);
+    }
+}
+
+/// C56(6): a database that had tables before the migration that makes
+/// the installation's id takes the id it is given; a new one makes its
+/// own, and what a database says is read before anything is migrated.
+#[tokio::test]
+async fn an_upgraded_database_takes_the_installation_s_id_it_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    let peek = SqliteStore::peek_installation(&path).await.unwrap();
+    assert!(!peek.tables && peek.id.is_none());
+    assert!(!path.exists(), "the peek made the database");
+    stage_1_database(&path).await;
+    SqliteStore::open(&path, NOW).await.unwrap().close().await;
+    let pool = one_connection(&path).await.unwrap();
+    for sql in UNDO_18 {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+    let peek = SqliteStore::peek_installation(&path).await.unwrap();
+    assert!(peek.tables);
+    assert_eq!(peek.id, None);
+    let store = SqliteStore::open_adopting(&path, NOW, Some("kept-in-the-data-directory"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.installation_id().await.unwrap(),
+        "kept-in-the-data-directory"
+    );
+    store.close().await;
+    let peek = SqliteStore::peek_installation(&path).await.unwrap();
+    assert_eq!(peek.id.as_deref(), Some("kept-in-the-data-directory"));
+    // A new database makes an id of its own.
+    let fresh = dir.path().join("fresh.db");
+    let store = SqliteStore::open_adopting(&fresh, NOW, Some("kept-in-the-data-directory"))
+        .await
+        .unwrap();
+    assert_ne!(
+        store.installation_id().await.unwrap(),
+        "kept-in-the-data-directory"
+    );
+    store.close().await;
+}
+
 #[tokio::test]
 async fn a_backup_is_a_database_another_store_can_open() {
     let dir = tempfile::tempdir().unwrap();

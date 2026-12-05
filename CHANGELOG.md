@@ -4059,3 +4059,71 @@ container is started yet, and a `podman` entry is still refused.
     first go on, but does not count as the guard's.
   - A test on PostgreSQL that finds no server says so, and fails when
     `OPENSEAT_REQUIRE_POSTGRES=1`.
+
+### Stage 5, piece 5.1-C2: changed after its review
+
+The `hub` lease follows C56, which amends C41 and C44.
+
+- Each process makes a random identity at its start. The lease's holder
+  and the `application_name` of every connection carry it, so two Hubs
+  with the same pid and host name never renew each other's lease.
+- The store fences itself. It counts 20 s from the moment a renewal was
+  sent, on a clock that does not step and goes on while the host
+  sleeps. After that it begins no transaction and sends no `COMMIT`; it
+  answers `storage.database_unavailable` instead. Migrations are fenced
+  as well. A renewal that gets no answer within 5 s drops its
+  connection. The lease is renewed from the moment it is taken,
+  including during migrations and the installation check. Commands that
+  write (`init-admin`, `rotate-keys`, `backend ...`) renew it too.
+- A Hub that cannot renew keeps its apps and jobs running. It starts no
+  work and answers writes with `503`. `/live` and `/ready` stay `200`
+  until `access.max_stale`. The Hub keeps trying, and renews even after
+  the lease ran out, as long as its fencing number is still the one
+  stored. When it finds another holder, it stops at once with
+  `storage.database_in_use` and changes neither runs nor instances. A
+  lease lost while the Hub is starting stops the start.
+- A Hub that takes the lease ends the old holder's sessions. That needs
+  the role to be a member of the old holder's role (the same role is
+  enough) or to hold `pg_signal_backend`. A session it may not end is
+  left alone and logged as a warning. `postgres.md` describes this.
+- The installation's id:
+  - An upgrade, or a database restored from a backup of the previous
+    release, takes the data directory's id in migration 18's
+    transaction.
+  - A new, empty database beside a data directory that holds an id is
+    refused before anything is migrated.
+  - `installation_id` is written to a new file readable only by its
+    owner, synced, and then renamed into place. An empty file is
+    refused.
+  - The check runs before any migration.
+  - A data directory with `hub.db` and no id is refused for PostgreSQL.
+- Deployments:
+  - A deployment lock whose answer was lost is read again. Ones left
+    unfinished by this node, that no task drives, are ended by
+    housekeeping.
+  - An activation whose answer was lost is recognised by the space's
+    active version alone. What it did (refresh runs, cancelled runs,
+    purged outputs) is rebuilt from what is stored.
+  - Reading a run's end and a publication again is bounded. A
+    superseded output counts as published.
+  - A row that cannot be read ends the loop with an error rather than
+    being taken for a database that is away. Mail that may have been
+    written before a lost answer is logged as a warning, not sent
+    again.
+- The SQLite process lock is released at `close`, not when the last
+  clone of the store is dropped, so a Hub stopped in the same process
+  can be opened again at once.
+- The store's own texts for `storage.database_unsupported` and
+  `storage.database_in_use` go to the log. The answer carries a fixed
+  message.
+- Tests:
+  - `e2e_postgres` has a Hub cut off with a job running that writes
+    nothing after 20 s, keeps its job, and leaves once another Hub took
+    the lease.
+  - It also has 60-second losses of the server under load (stopped, and
+    black-holed): a run ends `succeeded` once the server is back, and no
+    row is written twice.
+  - The race tests name the lock's type and query, and fail on a guard
+    they do not know.
+  - `OPENSEAT_SKIP_POSTGRES=1` lets a job without a server pass the
+    sentinel test. CI's `check` job sets it.

@@ -974,8 +974,12 @@ at start refuses to start with this code.
 While the database is away, spaces that are already serving keep serving
 to known viewers for up to `access.max_stale`. A write that was answered
 with this code may or may not have taken effect: the server can commit it
-and lose the answer. Sending it again is safe; one that adds a row is then
-refused as a duplicate if the first did take effect.
+and lose the answer. Before sending it again, the client reads whether it
+did. Only a create under a name the caller chose (a user, a group, a
+space) is refused as a duplicate when it is sent again after it took
+effect. A create whose identifier the Hub makes (a token, a deployment, a
+run request, a session, an upload) is not recognised: sent again, it
+makes a second one.
 
 The next codes belong to a Hub on PostgreSQL. Each stops a Hub or a
 command; none is an answer to a request.
@@ -993,12 +997,15 @@ The operator stops the other Hub, or points this one at a database of its
 own. A Hub stopped cleanly gives the lease up at once; one that was killed
 keeps it for up to 30 seconds.
 
-The same code ends a running Hub that could not renew its lease: after 20
-seconds without a renewal it starts no more work and `/.openseat-hub/ready`
-answers `503`; at 30 seconds it exits with this code in its log, before
-the lease can pass to another Hub. The operator looks for the reason the
-database could not be reached (the log's warnings say), and the service
-manager starts the Hub again.
+The same code ends a running Hub that finds another Hub holding its lease:
+it leaves at once, and leaves its runs and instances as they are for the
+Hub that holds the database now. A Hub that only cannot renew its lease
+does not leave: 20 seconds after its last renewal it starts no more work
+and answers writes with `storage.database_unavailable`, while its apps and
+jobs keep running; it keeps asking, and carries on once the database
+answers and the lease is still its own, also after it ran out. The
+operator looks for the reason the database could not be reached (the
+log's warnings say).
 
 `init-admin`, `rotate-keys`, `backend open` and `backend assign` refuse
 with this code while a Hub runs on the database: stop the Hub first.
@@ -1028,7 +1035,14 @@ database (another schema or another server than before), or a data
 directory copied from another installation. The operator points the
 configuration back at the database this data directory belongs to, or
 uses the data directory that belongs to this database. A new database
-for an existing data directory is not supported in this release.
+for an existing data directory is not supported in this release, and is
+refused with this code before anything is written to it; so is a data
+directory that holds a SQLite database and no `installation_id` on a Hub
+configured for PostgreSQL, and an empty `installation_id`, which the
+operator removes for the Hub to write it again. A database of a release
+before the installation id (a backup of it restored, or an upgrade) takes
+the data directory's id at its upgrade. The check is made before anything
+is migrated, and the file is written whole, for its owner alone.
 
 ### `storage.database_unsupported`
 

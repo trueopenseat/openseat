@@ -230,6 +230,9 @@ impl<'c> Tx<'c> {
         store: &'c PgStore,
         method: &'static str,
     ) -> TxResult<Tx<'c>> {
+        // No transaction is begun once the `hub` lease's local deadline
+        // has passed (C56).
+        store.fence()?;
         let tx = sqlx::Connection::begin(conn).await?;
         let mut tx = Tx {
             tx,
@@ -369,6 +372,13 @@ impl<'c> Tx<'c> {
             End::Commit(value) => {
                 self.reached(Point::BeforeCommit).await;
                 self.fault_before_commit().await?;
+                // Nor is a commit sent then: the transaction is rolled
+                // back (C56).
+                if let Err(e) = self.store.fence() {
+                    self.note("ROLLBACK");
+                    let _ = self.tx.rollback().await;
+                    return Err(TxError::Store(e));
+                }
                 self.note("COMMIT");
                 committing.store(true, Ordering::SeqCst);
                 let Tx {

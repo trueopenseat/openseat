@@ -1816,3 +1816,27 @@ async fn rebuilds_are_for_administrators_with_the_admin_scope_and_one_runs_at_a_
     .await;
     assert_eq!(all.status, StatusCode::ACCEPTED, "{:?}", all.json());
 }
+
+/// A Hub stopped and built again at once on its data directory, while a
+/// clone of the first one's state lives on: the database's hold is given
+/// up at the stop, not when the last clone goes (the lock fault of
+/// `backends::nothing_of_a_space_falls_through_to_another_backend`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_stopped_is_built_again_at_once_while_a_clone_of_it_lives() {
+    let dir = tempfile::Builder::new()
+        .prefix("osh")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let mut kept = Vec::new();
+    for round in 0..5 {
+        let app = startup::build(config(dir.path(), "allow_insecure_cookies = true"), None)
+            .await
+            .unwrap_or_else(|e| panic!("round {round}: {e}"));
+        startup::recover(&app).await.unwrap();
+        app.dispatcher.shutdown();
+        app.events.flush().await;
+        app.holding.release().await;
+        app.store.close().await;
+        kept.push(app);
+    }
+}

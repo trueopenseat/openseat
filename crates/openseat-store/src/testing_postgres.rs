@@ -51,6 +51,15 @@ pub fn server() -> Option<&'static TestServer> {
         .as_ref()
 }
 
+/// The variable that says the Postgres tests are skipped on purpose: a
+/// run without a server and without it fails its sentinel tests.
+pub const SKIP: &str = "OPENSEAT_SKIP_POSTGRES";
+
+/// Whether `OPENSEAT_SKIP_POSTGRES=1`.
+pub fn skipped() -> bool {
+    std::env::var(SKIP).as_deref() == Ok("1")
+}
+
 /// Whether `OPENSEAT_REQUIRE_POSTGRES=1`.
 pub fn required() -> bool {
     std::env::var(REQUIRE).as_deref() == Ok("1")

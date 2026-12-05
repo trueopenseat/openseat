@@ -104,8 +104,11 @@ pub struct SqliteStore {
     /// write wait its turn here and not fail as busy in the database.
     writer: SqlitePool,
     readers: SqlitePool,
-    /// Held for as long as any clone of the store lives.
-    _process_lock: Arc<File>,
+    /// The lock that keeps a second process off the database, held from
+    /// the open until [`SqliteStore::close`], whatever clones of the store
+    /// live on: a task that still holds a clone must not keep the next
+    /// open out.
+    process_lock: Arc<std::sync::Mutex<Option<File>>>,
 }
 
 impl SqliteStore {
@@ -115,6 +118,18 @@ impl SqliteStore {
     /// Fails with [`StoreError::Unavailable`] if another process has the
     /// database open, or if the database was written by a newer release.
     pub async fn open(path: &Path, now: Millis) -> StoreResult<SqliteStore> {
+        Self::open_adopting(path, now, None).await
+    }
+
+    /// As [`SqliteStore::open`]. `adopt` is the installation's id the data
+    /// directory holds: when the migration that makes the id runs on a
+    /// database that had migrations before, the database takes it instead
+    /// of a new one (C56).
+    pub async fn open_adopting(
+        path: &Path,
+        now: Millis,
+        adopt: Option<&str>,
+    ) -> StoreResult<SqliteStore> {
         let process_lock = lock_for_this_process(path)?;
         let options = SqliteConnectOptions::new()
             .filename(path)
@@ -127,7 +142,10 @@ impl SqliteStore {
             .connect_with(options.clone().create_if_missing(true))
             .await
             .map_err(map_error)?;
-        migrate(&writer, now).await?;
+        if let Err(e) = migrate(&writer, now, adopt).await {
+            writer.close().await;
+            return Err(e);
+        }
         let readers = SqlitePoolOptions::new()
             .max_connections(8)
             .connect_with(options.read_only(true))
@@ -136,7 +154,7 @@ impl SqliteStore {
         Ok(SqliteStore {
             writer,
             readers,
-            _process_lock: Arc::new(process_lock),
+            process_lock: Arc::new(std::sync::Mutex::new(Some(process_lock))),
         })
     }
 
@@ -212,10 +230,69 @@ impl SqliteStore {
         sqlx::query("SELECT 1").execute(&self.readers).await.is_ok()
     }
 
-    /// Closes the connections. Outstanding clones stop working.
+    /// Closes the connections and gives the lock on the database up, so
+    /// that it can be opened again at once. Outstanding clones stop
+    /// working.
     pub async fn close(&self) {
         self.writer.close().await;
         self.readers.close().await;
+        let file = self
+            .process_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(file) = file {
+            let _ = file.unlock();
+        }
+    }
+
+    /// What the database at `path` says of its installation, read before
+    /// anything is migrated (C56): no table and no id when there is no
+    /// file. It only reads.
+    pub async fn peek_installation(path: &Path) -> StoreResult<crate::model::InstallationPeek> {
+        if !path.exists() {
+            return Ok(crate::model::InstallationPeek {
+                tables: false,
+                id: None,
+            });
+        }
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(map_error)?;
+        let peeked = async {
+            let tables: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE type = 'table'")
+                    .fetch_one(&pool)
+                    .await
+                    .map_err(map_error)?;
+            let has_installation: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'installation'",
+            )
+            .fetch_one(&pool)
+            .await
+            .map_err(map_error)?;
+            let id = if has_installation > 0 {
+                sqlx::query_scalar("SELECT id FROM installation")
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(map_error)?
+            } else {
+                None
+            };
+            Ok(crate::model::InstallationPeek {
+                tables: tables > 0,
+                id,
+            })
+        }
+        .await;
+        pool.close().await;
+        peeked
     }
 }
 
@@ -249,7 +326,10 @@ fn lock_for_this_process(path: &Path) -> StoreResult<File> {
     }
 }
 
-async fn migrate(writer: &SqlitePool, now: Millis) -> StoreResult<()> {
+/// The migration that makes the installation's id (C45).
+const INSTALLATION_MIGRATION: i64 = 18;
+
+async fn migrate(writer: &SqlitePool, now: Millis, adopt: Option<&str>) -> StoreResult<()> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             number INTEGER PRIMARY KEY NOT NULL,
@@ -290,7 +370,10 @@ async fn migrate(writer: &SqlitePool, now: Millis) -> StoreResult<()> {
         .map_err(map_error)?;
     let mut done = Ok(());
     for (number, sql) in pending {
-        done = apply(&mut conn, *number, sql, now).await;
+        // A database that had migrations takes the data directory's id
+        // (C56).
+        let adopt = adopt.filter(|_| *number == INSTALLATION_MIGRATION && applied > 0);
+        done = apply(&mut conn, *number, sql, now, adopt).await;
         if done.is_err() {
             break;
         }
@@ -354,6 +437,7 @@ async fn apply(
     number: i64,
     sql: &str,
     now: Millis,
+    adopt: Option<&str>,
 ) -> StoreResult<()> {
     use sqlx::Connection;
     let mut tx = conn.begin().await.map_err(map_error)?;
@@ -361,6 +445,13 @@ async fn apply(
         .execute(&mut *tx)
         .await
         .map_err(map_error)?;
+    if let Some(id) = adopt {
+        sqlx::query("UPDATE installation SET id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+    }
     let broken = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&mut *tx)
         .await
@@ -402,9 +493,7 @@ fn map_error(e: sqlx::Error) -> StoreError {
 
 /// A stored value that does not have the form its column must have.
 fn corrupt(column: &str, value: &str) -> StoreError {
-    StoreError::Unavailable(format!(
-        "the database holds an invalid value in `{column}`: `{value}`"
-    ))
+    StoreError::Unavailable(format!("{} `{column}`: `{value}`", crate::repo::CORRUPT))
 }
 
 /// Reads a text column and parses it.

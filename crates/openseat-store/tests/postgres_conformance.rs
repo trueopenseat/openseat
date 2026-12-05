@@ -21,9 +21,10 @@
 //! the database `openseat_test` and the roles named `openseat_t_…`; each
 //! case gets a role and a schema of its own there. Without the variable
 //! every test that needs the server writes one line naming it to the
-//! terminal, past the harness's capture, and passes; with
-//! `OPENSEAT_REQUIRE_POSTGRES=1` the test
-//! `a_server_is_named_when_one_is_required` fails as well.
+//! terminal, past the harness's capture, and passes; the test
+//! `a_server_is_named_unless_the_postgres_tests_are_skipped` fails unless
+//! `OPENSEAT_SKIP_POSTGRES=1` says that they are skipped on purpose, as
+//! CI's jobs without a server do (L-9 of the review of 5.1-C2).
 
 use openseat_store::conformance::{self, schema::differences};
 use openseat_store::model::{
@@ -36,12 +37,15 @@ use openseat_store::model::{
 };
 use openseat_store::postgres::kinds::{Guard, KINDS};
 use openseat_store::postgres::tx::ADVISORY_LOCK;
-use openseat_store::postgres::{Fault, Password, PgSettings, PgStore, Point, TlsMode, UNIQUE_KEYS};
+use openseat_store::postgres::{
+    Fault, Migrations, Password, PgSettings, PgStore, Point, TlsMode, UNIQUE_KEYS,
+};
 use openseat_store::repo::{
     EnvironmentRepo, EventRepo, GroupRepo, HostAccountRepo, LeaseRepo, ProviderRepo, SamlRepo,
     SessionRepo, SpaceRepo, StoreError, TokenRepo, UserRepo, VariantRepo,
 };
 use openseat_store::sqlite::SqliteStore;
+use openseat_store::{LeaseTiming, lease_clock};
 use openseat_types::api::tokens::TokenForm;
 use openseat_types::event::Event;
 use openseat_types::id::{EventId, GroupId, SessionId, TokenId, UserId};
@@ -147,17 +151,18 @@ fn say_skipped() {
     );
 }
 
-/// The one test that fails without a server, and only when
-/// `OPENSEAT_REQUIRE_POSTGRES=1`, as CI sets it: the others skip with a
-/// line each.
+/// The one test that fails without a server, unless
+/// `OPENSEAT_SKIP_POSTGRES=1` says the Postgres tests are skipped on
+/// purpose: the others skip with a line each, so a run without a server
+/// is never all green by accident.
 #[test]
-fn a_server_is_named_when_one_is_required() {
-    let required = std::env::var("OPENSEAT_REQUIRE_POSTGRES").as_deref() == Ok("1");
+fn a_server_is_named_unless_the_postgres_tests_are_skipped() {
+    let skipped = std::env::var("OPENSEAT_SKIP_POSTGRES").as_deref() == Ok("1");
     let named = std::env::var_os("OPENSEAT_TEST_POSTGRES").is_some();
     assert!(
-        named || !required,
-        "OPENSEAT_REQUIRE_POSTGRES=1, and OPENSEAT_TEST_POSTGRES names no server: \
-         the Postgres tests did not run"
+        named || skipped,
+        "OPENSEAT_TEST_POSTGRES names no server, and OPENSEAT_SKIP_POSTGRES is not 1: the \
+         Postgres tests did not run"
     );
 }
 
@@ -1592,16 +1597,21 @@ const WAITS_FOR_A_LOCK: &str = "SELECT l.locktype FROM pg_stat_activity w
 
 /// The types of lock a wait on the guard of `method` is: an advisory lock
 /// for an advisory guard, a row's (its transaction's, or the tuple's) for
-/// a guard that is a statement.
-fn guard_locks(method: &str) -> Vec<&'static str> {
+/// a guard that is a statement; none for a method without a guard. A
+/// method that `KINDS` does not list is a mistake of the test (L-9 of the
+/// review of 5.1-C2). A row's wait is not told apart from another row's
+/// here: `both_ways` runs each race with the guard taken out as well, and
+/// there the second must not wait.
+fn guard_locks(method: &str) -> &'static [&'static str] {
     let guard = KINDS
         .iter()
         .find(|(name, _, _)| *name == method)
-        .map(|(_, _, guard)| guard);
+        .map(|(_, _, guard)| guard)
+        .unwrap_or_else(|| panic!("`{method}` is not a write method of `KINDS`"));
     match guard {
-        Some(Guard::Advisory(_)) => vec!["advisory"],
-        Some(Guard::First(_)) => vec!["transactionid", "tuple"],
-        _ => vec!["advisory", "transactionid", "tuple", "relation"],
+        Guard::Advisory(_) => &["advisory"],
+        Guard::First(_) => &["transactionid", "tuple"],
+        Guard::None => &[],
     }
 }
 
@@ -2189,21 +2199,290 @@ async fn the_code_guards_its_grant() {
 // ---------------------------------------------------------------------
 // The `hub` lease (C44).
 
+/// A lease's timing for a test, in milliseconds.
+fn timing(ttl: u64, writes_for: u64, answer_within: u64) -> LeaseTiming {
+    LeaseTiming {
+        ttl: Duration::from_millis(ttl),
+        writes_for: Duration::from_millis(writes_for),
+        answer_within: Duration::from_millis(answer_within),
+    }
+}
+
+impl Case {
+    /// A store of its own on the case's schema, as another process with
+    /// the identity `identity` would open it (C56).
+    async fn open_as(&self, identity: &str) -> PgStore {
+        let mut settings = self.settings();
+        settings.identity = identity.to_owned();
+        PgStore::open(&settings, NOW)
+            .await
+            .expect("the store opens")
+    }
+}
+
+/// How many server sessions carry the identity `identity`.
+async fn sessions_of(admin: &mut PgConnection, identity: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE application_name = $1 AND pid <> pg_backend_pid()",
+    )
+    .bind(format!("openseat-hub {identity}"))
+    .fetch_one(&mut *admin)
+    .await
+    .unwrap()
+}
+
+/// A write of the store, to see whether it is sent: a lease of another
+/// name.
+async fn a_write(store: &PgStore, name: &str) -> Result<(), StoreError> {
+    store
+        .acquire_lease(name, "test", 60_000, NOW)
+        .await
+        .map(|_| ())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_hub_lease_has_one_holder_by_the_server_s_clock() {
     let Some(store) = fresh().await else { return };
-    let mut first = store.hold_hub("hub-a", 60_000).await.unwrap();
+    let mut first = store
+        .hold_hub("hub-a", timing(60_000, 40_000, 5_000))
+        .await
+        .unwrap();
     let fencing = first.lease().fencing;
-    match store.hold_hub("hub-b", 60_000).await {
+    match store.hold_hub("hub-b", timing(60_000, 40_000, 5_000)).await {
         Err(StoreError::HeldElsewhere(why)) => assert!(why.contains("hub-a"), "{why}"),
         Err(other) => panic!("expected HeldElsewhere, got {other:?}"),
         Ok(_) => panic!("two holders"),
     }
     assert_eq!(first.renew().await.unwrap().fencing, fencing);
     first.release().await.unwrap();
-    let second = store.hold_hub("hub-b", 60_000).await.unwrap();
+    let second = store
+        .hold_hub("hub-b", timing(60_000, 40_000, 5_000))
+        .await
+        .unwrap();
     assert_eq!(second.lease().fencing, fencing + 1);
     assert!(second.lease().expires_at > 0);
+}
+
+/// C56(1), H-1: two processes whose pid and host name are the same, as
+/// two containers with pid 1 and one host name, are two holders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_holders_with_the_same_pid_and_host_never_renew_one_another_s_lease() {
+    let Some(case) = case().await else { return };
+    let a = case.open_as("a0000000000000000000000000000001").await;
+    let b = case.open_as("b0000000000000000000000000000002").await;
+    let text = "hub pid 1 on hub-0";
+    let mut first = a.hold_hub(text, timing(2_000, 1_500, 1_000)).await.unwrap();
+    assert!(
+        first
+            .lease()
+            .holder
+            .ends_with("[a0000000000000000000000000000001]"),
+        "{}",
+        first.lease().holder
+    );
+    // While the first's lease is valid the second neither takes nor renews it.
+    match b.hold_hub(text, timing(2_000, 1_500, 1_000)).await {
+        Err(StoreError::HeldElsewhere(_)) => {}
+        Err(other) => panic!("expected HeldElsewhere, got {other:?}"),
+        Ok(_) => panic!("the same pid and host took a valid lease"),
+    }
+    tokio::time::sleep(Duration::from_millis(2_300)).await;
+    let second = b.hold_hub(text, timing(2_000, 1_500, 1_000)).await.unwrap();
+    assert_eq!(second.lease().fencing, first.lease().fencing + 1);
+    // The first finds another holder, and sends no write any more.
+    match first.renew().await {
+        Err(StoreError::HeldElsewhere(_)) => {}
+        other => panic!("expected HeldElsewhere, got {other:?}"),
+    }
+    a.record(true);
+    assert!(matches!(
+        a_write(&a, "after").await,
+        Err(StoreError::Unavailable(_))
+    ));
+    assert!(a.recorded().is_empty(), "a write was sent");
+    a_write(&b, "after").await.unwrap();
+}
+
+/// C56(2), M-1: a renewal that its limit cut off drops its connection, and
+/// the next is tried on a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_cut_off_by_its_limit_drops_its_connection() {
+    let Some(case) = case().await else { return };
+    let store = case.open_as("c0000000000000000000000000000003").await;
+    let mut lease = store
+        .hold_hub("hub", timing(30_000, 20_000, 500))
+        .await
+        .unwrap();
+    let fencing = lease.lease().fencing;
+    let mut admin = case.admin().await;
+    let mut locker = admin.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM leases WHERE name = 'hub' FOR UPDATE")
+        .execute(&mut *locker)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    match lease.renew().await {
+        Err(StoreError::Unavailable(_)) => {}
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the renewal waited {:?}",
+        started.elapsed()
+    );
+    assert!(!lease.has_connection(), "the cut-off connection was kept");
+    locker.commit().await.unwrap();
+    assert_eq!(lease.renew().await.unwrap().fencing, fencing);
+}
+
+/// C56(2), H-2: the local deadline is counted from before the renewal was
+/// sent, not from its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_local_deadline_is_counted_from_before_the_renewal_was_sent() {
+    let Some(case) = case().await else { return };
+    let store = case.open_as("d0000000000000000000000000000004").await;
+    let mut lease = store
+        .hold_hub("hub", timing(30_000, 1_000, 5_000))
+        .await
+        .unwrap();
+    let mut admin = case.admin().await;
+    sqlx::query("BEGIN").execute(&mut admin).await.unwrap();
+    sqlx::query("SELECT 1 FROM leases WHERE name = 'hub' FOR UPDATE")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let unlock = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        sqlx::query("COMMIT").execute(&mut admin).await.unwrap();
+        admin
+    });
+    let before = lease_clock();
+    lease.renew().await.unwrap();
+    let answered = lease_clock();
+    assert!(answered >= before + Duration::from_millis(600));
+    assert!(lease.renewed_at() <= before + Duration::from_millis(50));
+    let _admin = unlock.await.unwrap();
+    // 1 s after it was sent, 0.3 s or less after its answer: no write.
+    let due = before + Duration::from_millis(1_050);
+    tokio::time::sleep(due.saturating_sub(lease_clock())).await;
+    assert!(matches!(
+        a_write(&store, "late").await,
+        Err(StoreError::Unavailable(_))
+    ));
+}
+
+/// C56(3): no commit is sent once the local deadline has passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_commit_is_sent_after_the_local_deadline() {
+    let Some(case) = case().await else { return };
+    let store = case.open_as("e0000000000000000000000000000005").await;
+    let _lease = store
+        .hold_hub("hub", timing(30_000, 1_000, 5_000))
+        .await
+        .unwrap();
+    let mut pause = store.pause("acquire_lease", Point::BeforeCommit);
+    store.record(true);
+    let writer = store.clone();
+    let write = tokio::spawn(async move { a_write(&writer, "held").await });
+    pause.reached().await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    pause.release();
+    assert!(matches!(
+        write.await.unwrap(),
+        Err(StoreError::Unavailable(_))
+    ));
+    let sent: Vec<String> = store.recorded().into_iter().map(|s| s.sql).collect();
+    assert!(!sent.iter().any(|sql| sql == "COMMIT"), "{sent:?}");
+    let mut admin = case.admin().await;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM leases WHERE name = 'held'")
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+/// C56(3), H-3: a holder paused in the middle of a write commits nothing
+/// after another took the lease over, and sends no write after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_holder_commits_nothing_after_the_take_over() {
+    let Some(case) = case().await else { return };
+    let a_id = "f0000000000000000000000000000006";
+    let a = case.open_as(a_id).await;
+    let b = case.open_as("f0000000000000000000000000000007").await;
+    let _first = a
+        .hold_hub("hub", timing(2_000, 1_500, 1_000))
+        .await
+        .unwrap();
+    let mut pause = a.pause("acquire_lease", Point::AfterStatement(1));
+    let writer = a.clone();
+    let write = tokio::spawn(async move { a_write(&writer, "paused").await });
+    pause.reached().await;
+    let mut admin = case.admin().await;
+    assert!(sessions_of(&mut admin, a_id).await >= 2);
+    tokio::time::sleep(Duration::from_millis(2_300)).await;
+    let _second = b
+        .hold_hub("hub", timing(30_000, 20_000, 5_000))
+        .await
+        .unwrap();
+    // The take-over ended every session of the first.
+    assert_eq!(sessions_of(&mut admin, a_id).await, 0);
+    pause.release();
+    assert!(write.await.unwrap().is_err());
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM leases WHERE name = 'paused'")
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "the paused write committed after the take-over");
+    a.record(true);
+    assert!(matches!(
+        a_write(&a, "next").await,
+        Err(StoreError::Unavailable(_))
+    ));
+    assert!(
+        a.recorded().is_empty(),
+        "a write was sent after the deadline"
+    );
+}
+
+/// C56(6): a schema that had tables before the migration that makes the
+/// installation's id takes the id its data directory holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schema_upgraded_takes_the_installation_s_id_it_is_given() {
+    let Some(upgraded) = case().await else { return };
+    let store = upgraded.open().await;
+    store.close().await;
+    let mut admin = upgraded.admin().await;
+    sqlx::query("DROP TABLE installation")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM schema_migrations WHERE number = 18")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let store = PgStore::open_with(&upgraded.settings(), NOW, Migrations::None)
+        .await
+        .unwrap();
+    let peek = store.peek_installation().await.unwrap();
+    assert!(peek.tables);
+    assert_eq!(peek.id, None);
+    store
+        .migrate(NOW, Some("kept-in-the-data-directory"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.installation_id().await.unwrap(),
+        "kept-in-the-data-directory"
+    );
+    // A new schema makes an id of its own; nothing is adopted into it.
+    let Some(other) = case().await else { return };
+    let store = PgStore::open_with(&other.settings(), NOW, Migrations::None)
+        .await
+        .unwrap();
+    let peek = store.peek_installation().await.unwrap();
+    assert!(!peek.tables);
+    assert_eq!(peek.id, None);
 }
 
 // ---------------------------------------------------------------------

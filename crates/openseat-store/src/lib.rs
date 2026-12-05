@@ -8,6 +8,7 @@
 pub mod any;
 pub mod conformance;
 pub mod events;
+pub mod hold;
 pub mod ident;
 pub mod model;
 #[cfg(feature = "postgres")]
@@ -20,4 +21,5 @@ pub mod testing_faults;
 pub mod testing_postgres;
 
 pub use any::{DatabaseKind, HubHold, HubStore};
+pub use hold::{LeaseTiming, lease_clock, process_identity};
 pub use repo::{StoreError, StoreResult};

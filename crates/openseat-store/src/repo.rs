@@ -77,6 +77,18 @@ pub enum StoreError {
     HeldElsewhere(String),
 }
 
+/// How the text of `Unavailable` begins for a stored value that does not
+/// have the form its column must have.
+pub(crate) const CORRUPT: &str = "the database holds an invalid value in";
+
+impl StoreError {
+    /// Whether this is a stored value that cannot be read: reading it again
+    /// gives the same answer, unlike a database that is away (C56(7)).
+    pub fn is_corrupt(&self) -> bool {
+        matches!(self, StoreError::Unavailable(why) if why.starts_with(CORRUPT))
+    }
+}
+
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -107,11 +119,33 @@ impl std::error::Error for StoreError {}
 pub const UNAVAILABLE_MESSAGE: &str = "The Hub cannot reach its database at the moment. Try \
     again shortly; if this lasts, the administrator finds the cause in the Hub's log.";
 
+/// What a caller is told of a database the store refuses to use; the
+/// reason goes to the log.
+pub const UNUSABLE_MESSAGE: &str = "The Hub cannot use its database as it is set up now; the \
+     administrator finds the cause in the Hub's log.";
+
+/// What a caller is told of a database another Hub holds.
+pub const IN_USE_MESSAGE: &str = "Another Hub holds this Hub's database; the administrator finds \
+     the holder in the Hub's log.";
+
 impl From<StoreError> for Error {
     fn from(e: StoreError) -> Error {
-        if let StoreError::Unavailable(why) = &e {
-            tracing::warn!("the database is unavailable: {why}");
-            return Error::new(ErrorCode::StorageDatabaseUnavailable, UNAVAILABLE_MESSAGE);
+        match &e {
+            StoreError::Unavailable(why) => {
+                tracing::warn!("the database is unavailable: {why}");
+                return Error::new(ErrorCode::StorageDatabaseUnavailable, UNAVAILABLE_MESSAGE);
+            }
+            // The store's own refusal names schemas, the search path or a
+            // holder: for the log, not for a caller (C56(8)).
+            StoreError::Unsupported(why) => {
+                tracing::warn!("the database cannot be used: {why}");
+                return Error::new(ErrorCode::StorageDatabaseUnsupported, UNUSABLE_MESSAGE);
+            }
+            StoreError::HeldElsewhere(why) => {
+                tracing::warn!("the database is in use: {why}");
+                return Error::new(ErrorCode::StorageDatabaseInUse, IN_USE_MESSAGE);
+            }
+            _ => {}
         }
         let code = match e {
             StoreError::Conflict | StoreError::InUse => ErrorCode::ConflictRevision,
@@ -1899,5 +1933,24 @@ mod tests {
             e.message,
             "the value cannot be stored: a text holds the character U+0000"
         );
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_read_is_told_from_a_database_that_is_away() {
+        assert!(StoreError::Unavailable(format!("{CORRUPT} `state`")).is_corrupt());
+        assert!(!StoreError::Unavailable("connection refused".to_owned()).is_corrupt());
+        assert!(!StoreError::Conflict.is_corrupt());
+    }
+
+    #[test]
+    fn a_store_s_refusal_text_does_not_reach_a_caller() {
+        let e = Error::from(StoreError::Unsupported(
+            "the role's search_path is `secret_schema, public`".to_owned(),
+        ));
+        assert_eq!(e.code, ErrorCode::StorageDatabaseUnsupported);
+        assert_eq!(e.message, UNUSABLE_MESSAGE);
+        let e = Error::from(StoreError::HeldElsewhere("hub pid 1 on host-a".to_owned()));
+        assert_eq!(e.code, ErrorCode::StorageDatabaseInUse);
+        assert_eq!(e.message, IN_USE_MESSAGE);
     }
 }

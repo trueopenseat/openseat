@@ -258,6 +258,10 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(problem) => {
             eprintln!("openseat-hub: {problem}");
+            // A Hub that left because another holds its database leaves
+            // at once (C56): what still runs in the background is not
+            // waited for long.
+            runtime.shutdown_timeout(std::time::Duration::from_secs(2));
             ExitCode::FAILURE
         }
     }

@@ -74,6 +74,9 @@ jobs:
       # is not one, so it says so here; the suite fails without this
       # variable, so that a skipped security test is always visible.
       OPENSEAT_SKIP_HOST_TESTS: "1"
+      # No PostgreSQL here: the `postgres` job runs those tests. Their
+      # sentinels fail without a server unless this says so.
+      OPENSEAT_SKIP_POSTGRES: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Free disk space

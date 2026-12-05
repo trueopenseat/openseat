@@ -153,6 +153,9 @@ pub(crate) struct Inner<S> {
     /// One per space: held by whatever is changing what the space runs.
     gates: Mutex<HashMap<SpaceId, Arc<tokio::sync::Mutex<()>>>>,
     pub running: Mutex<HashMap<DeploymentId, Running>>,
+    /// Deployments this process is taking a space's lock for, until they
+    /// run: the housekeeping leaves them alone (C56(7)).
+    pub locking: Mutex<std::collections::HashSet<DeploymentId>>,
     pub changes: Mutex<BTreeMap<ChangeId, KnownChange>>,
     pub(crate) jobs: runner::Jobs,
     /// Set once the task that looks at schedules was started.
@@ -255,6 +258,7 @@ impl<S: Store + 'static> Deployer<S> {
                 counters: Counters::default(),
                 gates: Mutex::new(HashMap::new()),
                 running: Mutex::new(HashMap::new()),
+                locking: Mutex::new(std::collections::HashSet::new()),
                 changes: Mutex::new(BTreeMap::new()),
                 jobs: runner::Jobs::new(),
                 scheduler_started: std::sync::atomic::AtomicBool::new(false),

@@ -34,7 +34,6 @@ pub const CONTENT_DOMAIN: &str = "apps.test";
 pub const PYTHON: &str = "/usr/local/bin/python3";
 pub const ADMIN_PASSWORD: &str = "correct horse battery staple";
 
-/// The directory with the fixtures' files.
 /// The `[database]` table of the Hub whose files are in `dir`: none, so
 /// that it is on SQLite, unless `OPENSEAT_TEST_POSTGRES` names a server;
 /// then a role and schema of its own, the same on each call (5.1-C2).
@@ -90,6 +89,8 @@ pub async fn store_of(config_path: &Path) -> openseat_store::HubStore {
     }
 }
 
+/// The path of the fixture `name`, in the directory with the fixtures'
+/// files.
 pub fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")

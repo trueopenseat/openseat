@@ -134,3 +134,42 @@ async fn a_document_whose_activation_answers_unavailable_succeeds_with_its_outpu
         .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "two")]));
     deploy_document(&hub, &space, "# Two\n").await;
 }
+
+/// [M-4] A document's second deployment, whose activation committed with
+/// its answer lost: it is recognised by the space's active version
+/// alone, and succeeds with the new output current; the space's backend
+/// is set once the activation is known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_document_deployment_whose_activation_answers_unavailable_succeeds() {
+    let hub = Hub::new().await;
+    let space = document(&hub, "report").await;
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "one")]));
+    deploy_document(&hub, &space, "# One\n").await;
+    let first = hub
+        .store
+        .current_output(space.id, "")
+        .await
+        .unwrap()
+        .unwrap();
+
+    hub.store.arm("activate_job_version_with", 1);
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "two")]));
+    let files = document_files(space.name.as_str(), "# Two\n");
+    let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+    let second = tokio::time::timeout(WITHIN, hub.deploy(space.id, &files))
+        .await
+        .expect("the deployment ends");
+    assert_eq!(hub.store.fired("activate_job_version_with"), 1);
+    assert_eq!(second.state, DeploymentState::Succeeded, "{second:?}");
+    let stored = hub.store.space(space.id).await.unwrap().unwrap();
+    assert_eq!(stored.active_version_id, second.version_id);
+    let current = hub
+        .store
+        .current_output(space.id, "")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(current.id, first.id, "the new output is current");
+}

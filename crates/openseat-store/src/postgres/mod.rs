@@ -159,6 +159,11 @@ pub struct PgSettings {
     pub statement_timeout: Duration,
     /// Sent at connection: how long a guard waits.
     pub lock_timeout: Duration,
+    /// Names this process (C56): every connection carries it in
+    /// `application_name`, and the `hub` lease beside its holder. The
+    /// process's own, [`crate::process_identity`], unless a test gives each
+    /// of its stores one of their own.
+    pub identity: String,
 }
 
 impl PgSettings {
@@ -179,6 +184,7 @@ impl PgSettings {
             connect_timeout: Duration::from_secs(5),
             statement_timeout: Duration::from_secs(30),
             lock_timeout: Duration::from_secs(5),
+            identity: crate::process_identity().to_owned(),
         }
     }
 
@@ -217,6 +223,10 @@ struct Inner {
     installation: std::sync::OnceLock<String>,
     /// The schema, which every connection's `search_path` gives alone.
     schema: Arc<str>,
+    /// This process's identity (C56).
+    identity: Arc<str>,
+    /// What keeps writes from being sent without the `hub` lease (C56).
+    fence: leases::Fence,
     #[cfg(feature = "race-hooks")]
     hooks: tx::Hooks,
 }
@@ -242,6 +252,13 @@ fn refuse_environment() -> StoreResult<()> {
     }
 }
 
+/// The `application_name` of every connection of the process `identity`
+/// names (C56): a Hub that takes the `hub` lease from another ends the
+/// other's sessions by it.
+pub(crate) fn application_name(identity: &str) -> String {
+    format!("openseat-hub {identity}")
+}
+
 /// The connection options: every field set from `settings`, none from the
 /// environment or `~/.pgpass`; statements never logged.
 fn options(settings: &PgSettings) -> StoreResult<PgConnectOptions> {
@@ -258,7 +275,7 @@ fn options(settings: &PgSettings) -> StoreResult<PgConnectOptions> {
         .port(settings.port)
         .username(&settings.user)
         .database(&settings.name)
-        .application_name("openseat-hub")
+        .application_name(&application_name(&settings.identity))
         .ssl_mode(match settings.tls {
             TlsMode::VerifyFull => PgSslMode::VerifyFull,
             TlsMode::VerifyCa => PgSslMode::VerifyCa,
@@ -447,10 +464,12 @@ async fn migrate_within_limit(
     conn: &mut PgConnection,
     schema: &str,
     now: Millis,
+    fence: Option<&leases::Fence>,
+    adopt: Option<&str>,
 ) -> StoreResult<()> {
     tokio::time::timeout(
         migrate::MIGRATION_LIMIT,
-        migrate::migrate(conn, schema, now),
+        migrate::migrate(conn, schema, now, fence, adopt),
     )
     .await
     .map_err(|_| {
@@ -518,7 +537,7 @@ impl PgStore {
                 Migrations::None => false,
             };
             if migrate_now {
-                migrate_within_limit(&mut conn, &schema, now).await?;
+                migrate_within_limit(&mut conn, &schema, now, None, None).await?;
             } else {
                 migrate::refuse_newer(&mut conn).await?;
             }
@@ -558,6 +577,8 @@ impl PgStore {
                 connect_timeout: settings.connect_timeout,
                 installation: std::sync::OnceLock::new(),
                 schema: Arc::clone(&schema),
+                identity: Arc::from(settings.identity.as_str()),
+                fence: leases::Fence::default(),
                 #[cfg(feature = "race-hooks")]
                 hooks: tx::Hooks::default(),
             }),
@@ -571,11 +592,21 @@ impl PgStore {
 
     /// Applies the pending migrations, each in one transaction under the
     /// migration lock, on a connection of its own. A Hub calls it once it
-    /// holds the `hub` lease (C44).
-    pub async fn migrate(&self, now: Millis) -> StoreResult<()> {
+    /// holds the `hub` lease (C44), and no commit is sent once the lease's
+    /// local deadline has passed (C56). `adopt` is the installation's id
+    /// the data directory holds, which a schema that had tables before the
+    /// migration that makes the id takes (C56).
+    pub async fn migrate(&self, now: Millis, adopt: Option<&str>) -> StoreResult<()> {
         let mut conn = self.lease_connection().await?;
         let done = async {
-            migrate_within_limit(&mut conn, &self.inner.schema, now).await?;
+            migrate_within_limit(
+                &mut conn,
+                &self.inner.schema,
+                now,
+                Some(&self.inner.fence),
+                adopt,
+            )
+            .await?;
             migrate::installation_id(&mut conn).await
         }
         .await;
@@ -963,7 +994,7 @@ pub(crate) fn map_error(e: sqlx::Error) -> StoreError {
 /// A stored value that does not have the form its column must have. The
 /// value is not named (P5).
 pub(crate) fn corrupt(column: &str) -> StoreError {
-    StoreError::Unavailable(format!("the database holds an invalid value in `{column}`"))
+    StoreError::Unavailable(format!("{} `{column}`", crate::repo::CORRUPT))
 }
 
 pub(crate) fn get<'r, T, I>(row: &'r PgRow, column: I) -> StoreResult<T>
@@ -1146,9 +1177,16 @@ mod tests {
         let settings = PgSettings::new("localhost");
         spawnable(async move { PgStore::open(&settings, 0).await.map(|_| ()) });
         let migrated = store.clone();
-        spawnable(async move { migrated.migrate(0).await });
+        spawnable(async move { migrated.migrate(0, None).await });
         let held = store.clone();
-        spawnable(async move { held.hold_hub("h", 1).await.map(|_| ()) });
+        spawnable(async move {
+            let timing = crate::LeaseTiming {
+                ttl: Duration::from_secs(1),
+                writes_for: Duration::from_secs(1),
+                answer_within: Duration::from_secs(1),
+            };
+            held.hold_hub("h", timing).await.map(|_| ())
+        });
         spawnable(async move { store.server_report().await.map(|_| ()) });
     }
 }

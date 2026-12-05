@@ -50,9 +50,10 @@ async fn at_migration_16(database: &Path) {
         .unwrap();
     assert_eq!(highest, 16);
     connection.close().await.unwrap();
-    // A Hub of stage 3 wrote no installation id into its data directory;
-    // the eighteenth migration makes a new one at the upgrade.
-    let _ = std::fs::remove_file(database.with_file_name("installation_id"));
+    // The data directory keeps the installation id the Hub wrote: the
+    // database, taken back to before the eighteenth migration, takes it
+    // again at the upgrade (C56(6)), as a restored backup of the previous
+    // release does.
 }
 
 /// What the host's probe finds: `fs_isolation` partial (a path the

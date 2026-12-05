@@ -61,9 +61,25 @@ const LOCK_HOLDER: &str = "SELECT pid FROM pg_locks
       AND objid::bigint = ($1::bigint & 4294967295) AND objsubid = 1
     LIMIT 1";
 
+/// The migration that makes the installation's id (C45).
+pub(crate) const INSTALLATION_MIGRATION: i64 = 18;
+
+/// Gives the installation the id its data directory holds, in the
+/// transaction of [`INSTALLATION_MIGRATION`] (C56).
+const ADOPT_INSTALLATION: &str = "UPDATE installation SET id = $1";
+
 /// Applies the pending migrations, each in its own transaction under the
-/// migration lock.
-pub(crate) async fn migrate(conn: &mut PgConnection, schema: &str, now: Millis) -> StoreResult<()> {
+/// migration lock. `fence` is asked before each commit (C56). `adopt` is
+/// the id the data directory holds: when the migration that makes the
+/// installation's id runs on a schema that had migrations before, the
+/// schema takes it instead of a new one (C56).
+pub(crate) async fn migrate(
+    conn: &mut PgConnection,
+    schema: &str,
+    now: Millis,
+    fence: Option<&super::leases::Fence>,
+    adopt: Option<&str>,
+) -> StoreResult<()> {
     let key = advisory_key(schema, "migrations", "");
     loop {
         let mut tx = conn.begin().await.map_err(map_error)?;
@@ -107,12 +123,25 @@ pub(crate) async fn migrate(conn: &mut PgConnection, schema: &str, now: Millis) 
         // Through `Executor` on the connection's own type: `RawSql::execute`,
         // generic over its executor, makes the future not `Send`.
         (&mut *tx).execute(script(text)).await.map_err(map_error)?;
+        if number == INSTALLATION_MIGRATION
+            && !recorded.is_empty()
+            && let Some(id) = adopt
+        {
+            sql(ADOPT_INSTALLATION)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        }
         sql(RECORD)
             .bind(number)
             .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(map_error)?;
+        if let Some(fence) = fence {
+            fence.check()?;
+        }
         tx.commit().await.map_err(map_error)?;
     }
 }

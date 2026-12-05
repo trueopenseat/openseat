@@ -486,6 +486,9 @@ impl<S: Store + 'static> Deployer<S> {
             .clock
             .now()
             .saturating_add(inner.config.timeouts.queue.as_millis() as u64);
+        // From before its lock is asked for until it runs, the deployment
+        // is this process's to drive: the housekeeping leaves it alone.
+        let mut locking = Locking::new(&inner.locking);
         let row = loop {
             let now = self.now();
             let row = Deployment {
@@ -508,6 +511,7 @@ impl<S: Store + 'static> Deployer<S> {
                 source: source.clone(),
                 trigger,
             };
+            locking.set(row.id);
             // Under `holding`, so that the clean-up does not delete a space
             // without a type in between its last look and the deletion.
             let taken = {
@@ -517,8 +521,11 @@ impl<S: Store + 'static> Deployer<S> {
             match taken {
                 Ok(()) => break inner.store.deployment(row.id).await?.unwrap_or(row),
                 // The outcome is unknown (C41): the lock is this
-                // deployment's if its row is stored.
-                Err(StoreError::Unavailable(why)) => match self.reread_deployment(row.id).await {
+                // deployment's if its row is stored, which is read again
+                // like the others (C56(7)). A commit that lands later
+                // leaves a row nothing drives, which the housekeeping
+                // ends ([`Deployer::release_undriven_locks`]).
+                Err(StoreError::Unavailable(why)) => match self.reread_lock(row.id).await {
                     Some(stored) => break stored,
                     None => return Err(StoreError::Unavailable(why).into()),
                 },
@@ -593,6 +600,7 @@ impl<S: Store + 'static> Deployer<S> {
                 done: done_rx,
             },
         );
+        drop(locking);
         self.event(
             "deployment.queued",
             space_id,
@@ -2155,6 +2163,14 @@ impl<S: Store + 'static> Deployer<S> {
         let mut switched = false;
         let mut before = self.space(space_id).await?;
         let mut activated = None;
+        // For a job, what an activation found by reading again did is
+        // rebuilt from these (C56(7)).
+        let outputs_before = if planned.plan.is_job() {
+            inner.store.list_outputs(space_id).await.ok()
+        } else {
+            None
+        };
+        let mut sent_refresh = Vec::new();
         for _ in 0..CAS_ATTEMPTS {
             let mut space = self.space(space_id).await?;
             before = space.clone();
@@ -2178,7 +2194,8 @@ impl<S: Store + 'static> Deployer<S> {
             // For a job the version becomes active and its output current
             // in one update, with the refresh of its variants (C18).
             let stored = if planned.plan.is_job() {
-                self.activate_job(&space, started.output, &version)
+                sent_refresh = self.refresh_runs(&space, &version);
+                self.activate_job_with(&space, started.output, &sent_refresh)
                     .await
                     .map(|done| {
                         let stored = done.space.clone();
@@ -2199,36 +2216,33 @@ impl<S: Store + 'static> Deployer<S> {
             match stored {
                 Ok(_) => {
                     switched = true;
-                    // A script or a document: the record follows its
-                    // activation. A Hub stopped in between finishes this
-                    // at its next start.
-                    if planned.plan.is_job()
-                        && let Some(ends) = &planned.moving
-                    {
-                        match inner
-                            .store
-                            .set_space_backend(space_id, &ends.from, &ends.to)
-                            .await
-                        {
-                            Ok(_) | Err(StoreError::Conflict) => {}
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
                     break;
                 }
                 Err(StoreError::Conflict) => {}
                 // The outcome is unknown (C41): activated if the space's
-                // active version is this one, and on its new backend for
-                // a move; else tried again.
+                // active version is this one, and, for a service's move,
+                // on its new backend, which the same write sets. A job's
+                // backend record follows its activation below (C56(7)).
                 Err(StoreError::Unavailable(why)) => match self.reread_space(space_id).await {
                     Some(now)
                         if now.active_version_id == Some(version.id)
-                            && planned
-                                .moving
-                                .as_ref()
-                                .is_none_or(|ends| now.backend.as_deref() == Some(&ends.to)) =>
+                            && (planned.plan.is_job()
+                                || planned.moving.as_ref().is_none_or(|ends| {
+                                    now.backend.as_deref() == Some(&ends.to)
+                                })) =>
                     {
                         switched = true;
+                        if planned.plan.is_job() {
+                            activated = Some(
+                                self.activation_found(
+                                    now,
+                                    version.id,
+                                    &sent_refresh,
+                                    outputs_before.clone(),
+                                )
+                                .await,
+                            );
+                        }
                         break;
                     }
                     Some(_) => {}
@@ -2247,6 +2261,20 @@ impl<S: Store + 'static> Deployer<S> {
         }
         if !switched {
             return Err(StoreError::Conflict.into());
+        }
+        // A script or a document: the record follows its activation. A Hub
+        // stopped in between finishes this at its next start.
+        if planned.plan.is_job()
+            && let Some(ends) = &planned.moving
+        {
+            match inner
+                .store
+                .set_space_backend(space_id, &ends.from, &ends.to)
+                .await
+            {
+                Ok(_) | Err(StoreError::Conflict) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         self.report_schedule_change(
             &before,
@@ -2798,22 +2826,46 @@ fn check_project(space: &Space, project: &ProjectFile) -> Result<()> {
 }
 
 impl<S: Store + 'static> Deployer<S> {
-    /// A deployment's row read again after `Unavailable`, waiting between
-    /// reads while the database is out, for up to a minute (C41).
-    async fn reread_deployment(&self, id: DeploymentId) -> Option<Deployment> {
+    /// The deployment whose lock was asked for, read again after
+    /// `Unavailable` up to [`crate::util::REREADS`] times
+    /// [`crate::util::AFTER_UNAVAILABLE`] apart (C56(7)): a row that is not
+    /// there yet may be committed late, so its absence is read again too.
+    async fn reread_lock(&self, id: DeploymentId) -> Option<Deployment> {
         for _ in 0..crate::util::REREADS {
             tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
-            match self.inner.store.deployment(id).await {
-                Ok(found) => return found,
-                Err(StoreError::Unavailable(_)) => {}
-                Err(_) => return None,
+            if let Ok(Some(found)) = self.inner.store.deployment(id).await {
+                return Some(found);
             }
         }
         None
     }
 
-    /// A space read again after `Unavailable`, as
-    /// [`Deployer::reread_deployment`].
+    /// Ends the unfinished deployments of this process that nothing
+    /// drives: a lock whose commit landed after the Hub had given it up
+    /// (C56(7)). Called by the housekeeping. Answers how many it ended.
+    pub async fn release_undriven_locks(&self) -> Result<usize> {
+        let inner = &self.inner;
+        let mut released = 0;
+        for row in inner.store.list_unfinished_deployments().await? {
+            if row.node_id != inner.config.node_id
+                || locked(&inner.running).contains_key(&row.id)
+                || locked(&inner.locking).contains(&row.id)
+            {
+                continue;
+            }
+            tracing::warn!(
+                deployment = %row.id,
+                "a deployment that nothing drives holds its space's lock: it is ended"
+            );
+            if self.mark_interrupted(row).await? {
+                released += 1;
+            }
+        }
+        Ok(released)
+    }
+
+    /// A space read again after `Unavailable`, waiting between reads while
+    /// the database is out, for up to a minute (C41).
     async fn reread_space(&self, id: SpaceId) -> Option<Space> {
         for _ in 0..crate::util::REREADS {
             tokio::time::sleep(crate::util::AFTER_UNAVAILABLE).await;
@@ -2824,5 +2876,35 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         None
+    }
+}
+
+/// A deployment whose space's lock this process is asking for, marked in
+/// [`crate::Inner::locking`] until it runs or is given up.
+struct Locking<'a> {
+    set: &'a std::sync::Mutex<std::collections::HashSet<DeploymentId>>,
+    id: Option<DeploymentId>,
+}
+
+impl<'a> Locking<'a> {
+    fn new(set: &'a std::sync::Mutex<std::collections::HashSet<DeploymentId>>) -> Self {
+        Locking { set, id: None }
+    }
+
+    /// Marks `id`, in place of the deployment marked before.
+    fn set(&mut self, id: DeploymentId) {
+        let mut set = locked(self.set);
+        if let Some(before) = self.id.replace(id) {
+            set.remove(&before);
+        }
+        set.insert(id);
+    }
+}
+
+impl Drop for Locking<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            locked(self.set).remove(&id);
+        }
     }
 }

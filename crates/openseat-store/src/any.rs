@@ -5,6 +5,7 @@
 //! holds. The methods are listed once, in [`forward!`]'s call below: a
 //! method added to a trait and not listed there does not compile.
 
+use crate::hold::LeaseTiming;
 use crate::model::{
     AccessRule, Address, AddressAdded, Approved, Attachment, AttemptPolicy, AuthCode, Bundle,
     Change, ChangeState, Connection, ContentSession, Deployment, DeploymentSource, DeploymentState,
@@ -96,6 +97,16 @@ impl HubHold {
     pub fn is_lease(&self) -> bool {
         !matches!(self, HubHold::File)
     }
+
+    /// When the last take or renewal that succeeded was sent, on
+    /// [`crate::lease_clock`]; `None` for a file's lock.
+    pub fn renewed_at(&self) -> Option<std::time::Duration> {
+        match self {
+            HubHold::File => None,
+            #[cfg(feature = "postgres")]
+            HubHold::Lease(lease) => Some(lease.renewed_at()),
+        }
+    }
 }
 
 impl From<SqliteStore> for HubStore {
@@ -183,16 +194,16 @@ impl HubStore {
 
     /// Makes the database this process's alone: on SQLite the store holds
     /// the lock on the file already; on Postgres the `hub` lease is taken
-    /// for `holder` for `ttl` by the database's clock, or
-    /// [`StoreError::HeldElsewhere`].
-    pub async fn hold_hub(&self, holder: &str, ttl: Millis) -> StoreResult<HubHold> {
+    /// for `holder` as `timing` says, by the database's clock, or
+    /// [`StoreError::HeldElsewhere`] (C44, C56).
+    pub async fn hold_hub(&self, holder: &str, timing: LeaseTiming) -> StoreResult<HubHold> {
         match self {
             HubStore::Sqlite(_) => {
-                let _ = (holder, ttl);
+                let _ = (holder, timing);
                 Ok(HubHold::File)
             }
             #[cfg(feature = "postgres")]
-            HubStore::Postgres(store) => store.hold_hub(holder, ttl).await.map(HubHold::Lease),
+            HubStore::Postgres(store) => store.hold_hub(holder, timing).await.map(HubHold::Lease),
         }
     }
 
