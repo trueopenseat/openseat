@@ -1220,10 +1220,20 @@ impl<S: Store + 'static> Deployer<S> {
                 let mut held: HashSet<String> = HashSet::new();
                 let mut gone = false;
                 for at in 0..waiting.len() {
-                    let run = &waiting[at];
+                    let mut run = waiting[at].clone();
                     if run.space_id != space || held.contains(&run.variant) {
                         continue;
                     }
+                    // No run fails because of a move (C114, C119): one that
+                    // names a version on the backend the space left takes the
+                    // version active where the space is now.
+                    if !contexts.contains_key(&run.id)
+                        && let Some(moved) = self.after_move(&run).await
+                    {
+                        waiting[at] = moved.clone();
+                        run = moved;
+                    }
+                    let run = &run;
                     let context = match contexts.get(&run.id) {
                         Some(known) => known.clone(),
                         None => {
@@ -1760,14 +1770,55 @@ impl<S: Store + 'static> Deployer<S> {
         });
     }
 
+    /// The run as it starts after a move of its space (C114, C119): a
+    /// queued run, other than a deployment's own, whose version is on
+    /// another backend than the space's record names is pointed at the
+    /// space's active version there, as every queued run of the space
+    /// that names a version elsewhere ([`BackendRepo::move_queued_runs`]),
+    /// and read again. `None` when nothing changed: the run is where its
+    /// space is, or the space has no active version on its backend.
+    ///
+    /// [`BackendRepo::move_queued_runs`]: openseat_store::repo::BackendRepo::move_queued_runs
+    async fn after_move(&self, run: &Run) -> Option<Run> {
+        if run.trigger == RunTrigger::Deploy || run.state != RunState::Queued {
+            return None;
+        }
+        let store = &self.inner.store;
+        let space = store.space(run.space_id).await.ok().flatten()?;
+        let recorded = space.backend.as_deref()?;
+        let version = store.version(run.version_id).await.ok().flatten()?;
+        if version.backend.as_deref().is_none_or(|on| on == recorded) {
+            return None;
+        }
+        let active = store
+            .version(space.active_version_id?)
+            .await
+            .ok()
+            .flatten()?;
+        if active.backend.as_deref() != Some(recorded) {
+            return None;
+        }
+        match store
+            .move_queued_runs(space.id, recorded, active.id, active.number, self.now())
+            .await
+        {
+            Ok(0) => None,
+            Ok(_) => store.run(run.id).await.ok().flatten(),
+            Err(e) => {
+                tracing::warn!(run = %run.id, "a run queued before a move could not take the active version: {e}");
+                None
+            }
+        }
+    }
+
     /// Prepares a run's start and returns what to ask the backend for.
     async fn launch(&self, run: &Run, target: &RunRef, context: &Context) -> Result<RunSpec> {
         let inner = &self.inner;
         // On its version's backend: a move's render runs on the target
         // before the space's record names it (C57). Any other run of a
         // version built elsewhere than the space is now would find no data
-        // there; a move gives its queued runs the version active on its
-        // target (C114), so none should be left.
+        // there; a queued run takes the version active on the space's
+        // backend when it is picked (C114, C119), so none should be left.
         let on = backend_of(&context.version)?;
         if run.trigger != RunTrigger::Deploy
             && let Some(recorded) = inner.store.space_backend(context.space.id).await?

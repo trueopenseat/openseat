@@ -786,7 +786,10 @@ impl Backends {
     /// The gate is held only to check the state: a take copies a whole
     /// tree, and no state change waits for it (C114). The state is read
     /// again after the take; a backend stopped meanwhile hands the data
-    /// back to the Hub's user, and the take answers `Stopped`.
+    /// back to the Hub's user, and the take answers `Stopped`: as before
+    /// the take, nothing is changed. When the data cannot be handed back,
+    /// the answer is the hand-over's error, which does not say that
+    /// nothing was changed (C119).
     pub async fn take_space(&self, name: &str, space: SpaceId) -> Result<PathBuf> {
         let named = self.named(name)?;
         {
@@ -799,14 +802,13 @@ impl Backends {
         {
             return Err(match named.backend.hand_over_space(space).await {
                 Ok(()) => stopped,
-                Err(e) => {
-                    let mut stopped = stopped;
-                    stopped.message = format!(
+                Err(e) => Error::new(
+                    ErrorCode::InstanceLost,
+                    format!(
                         "{}; the data it took could not be handed back: {}",
                         stopped.message, e.message
-                    );
-                    stopped
-                }
+                    ),
+                ),
             });
         }
         Ok(taken)

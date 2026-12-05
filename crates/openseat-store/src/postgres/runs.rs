@@ -214,6 +214,18 @@ impl RunRepo for PgStore {
         .await
     }
 
+    async fn list_unfinished_runs_of(&self, space: SpaceId) -> StoreResult<Vec<Run>> {
+        self.fetch_list(
+            sql(
+                "SELECT * FROM runs WHERE space_id = $1 AND state IN ('queued', 'running') \
+                 ORDER BY id",
+            )
+            .bind(space.to_string()),
+            run_from,
+        )
+        .await
+    }
+
     async fn update_run(&self, run: &Run, expected: RunState) -> StoreResult<Run> {
         with_retry!(self, "update_run", |tx| {
             match tx.optional(update_query(run, expected), run_from).await? {
