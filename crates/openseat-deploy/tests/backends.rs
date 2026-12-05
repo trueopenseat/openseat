@@ -533,7 +533,13 @@ async fn a_stopped_backend_runs_nothing_until_it_is_opened() {
             .iter()
             .any(|c| matches!(c, Call::StopRun { run: r } if *r == run.id))
     );
-    assert!(hub.events.last("run.cancelled").is_some());
+    // The event follows the state: the runner records it after the
+    // store has the run's end, and events are queued, never written with
+    // the state (`EventSink::record`).
+    hub.until("the event of the cancelled run", || async {
+        hub.events.last("run.cancelled").is_some()
+    })
+    .await;
     assert!(hub.deployer.backend_stopped(service.id).await.unwrap());
     // The space on `a` is not touched.
     assert_eq!(hub.instances(on_a.id, InstanceState::Ready).len(), 1);

@@ -5305,3 +5305,23 @@ These changes follow C122 and C124(8).
   `an_end_whose_result_cannot_be_written_is_answered_all_the_same`,
   `each_end_answered_without_a_result_is_written_as_itself`, and
   `the_result_appears_whole` now also for a result that is there.
+
+### Two tests about a stopped backend
+
+- A Hub that takes up runs at its start and cannot read whether a run's
+  backend is stopped now fails its start with the store's error. Before,
+  the error read as "not stopped", and a run found going on a stopped
+  backend went on with nothing to say so. New test:
+  `a_start_that_cannot_read_whether_a_runs_backend_is_stopped_fails`.
+- `a_run_found_going_on_a_stopped_backend_at_a_start_is_stopped` failed
+  about once in a hundred runs on a loaded machine: the first Hub of the
+  test, whose task goes on after it is dropped, was still in the run's
+  start when the test stopped the backend, read the state once more after
+  the start as the set does, and ended the run `failed` with
+  `backend.stopped`; the next Hub found nothing to take up. The test now
+  waits until the first Hub has looked at the run, which it does only once
+  its start is over.
+- `a_stopped_backend_runs_nothing_until_it_is_opened` looked for the
+  `run.cancelled` event as soon as the run's state was `cancelled`. Events
+  are queued after the state is stored and are never written with it, so
+  the test now waits for the event.
