@@ -1111,6 +1111,19 @@ impl<S: Store + 'static> Deployer<S> {
                 "the move was undone: the space is back on `{}` with its data",
                 ends.from
             )),
+            // A move that finished never leaves its deployment failed
+            // (C119): its activation was stored, and the version it made is
+            // the space's active one.
+            Ok(Some(crate::moving::MoveEnd::Moved)) if moved.is_err() => {
+                if let Some(version) = self.active_version_of(space.id).await {
+                    run.log.hub(&format!(
+                        "the activation was stored although its answer was an error ({}); the \
+                         move finished",
+                        moved.as_ref().err().map_or("", |e| e.message.as_str())
+                    ));
+                    return Ok(version);
+                }
+            }
             Ok(_) => {}
             Err(e) => run.log.hub(&format!(
                 "the move could not be finished or undone yet ({}); the space stays stopped, \
@@ -1119,6 +1132,13 @@ impl<S: Store + 'static> Deployer<S> {
             )),
         }
         moved
+    }
+
+    /// The space's active version, if it can be read.
+    async fn active_version_of(&self, space: SpaceId) -> Option<Version> {
+        let store = &self.inner.store;
+        let active = store.space(space).await.ok().flatten()?.active_version_id?;
+        store.version(active).await.ok().flatten()
     }
 
     /// What a publisher is told when the definition of an operator's

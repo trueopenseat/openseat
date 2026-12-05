@@ -214,8 +214,16 @@ pub fn allow_public() -> PublicCheck {
 }
 
 /// Whether the backend named is unprotected while the safeguards apply:
-/// `[safeguards] allow_unprotected` is not set (C50). The Hub answers it.
+/// `[safeguards] allow_unprotected` is not set (C50). The Hub answers it;
+/// a deployer without one refuses every move (C119). A deployer used on
+/// its own sets [`allow_unprotected_moves`] explicitly.
 pub type UnprotectedCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// A check of unprotected backends that finds none: for a deployer used
+/// without a Hub (its tests), set explicitly.
+pub fn allow_unprotected_moves() -> UnprotectedCheck {
+    Arc::new(|_| false)
+}
 
 /// Deployments, changes and retention for one Hub. Cheap to clone.
 pub struct Deployer<S> {
