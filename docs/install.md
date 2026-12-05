@@ -20,7 +20,7 @@ what has not; [platforms.md](./platforms.md) says on which systems.
     systemd. A Hub with it refuses to start as root or with any
     capability, and on a host where the helper or `openseat-pam` is set up
     (their directories or sockets under `/run` exist), since both trust
-    the Hub's user
+    the Hub's user. It also refuses any sign-in provider of type `pam`
     ([configuration.md](./configuration.md#what-a-hub-with-the-testing-backend-refuses)).
     Run it as your own unprivileged user, on a machine without the
     package's services. Setting up the helper or `openseat-pam` later needs

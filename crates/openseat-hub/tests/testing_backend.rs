@@ -1,6 +1,7 @@
 //! What a Hub with the testing backend (`process`) refuses at start (C49),
 //! whatever else is set: running with user id 0 or any capability, and
-//! running where the helper or `openseat-pam` is set up. Most tests give
+//! running where the helper or `openseat-pam` is set up, and any `pam`
+//! sign-in provider, `allow_unprotected` or not. Most tests give
 //! the user ids, the capabilities and the presence of each path
 //! themselves, through `refuse_testing_backend`'s arguments; `present`,
 //! the reading of `/proc/self/status`, every public `startup::build*` and
@@ -107,11 +108,59 @@ fn a_hub_without_the_testing_backend_is_never_refused_here() {
 
 #[test]
 fn the_testing_backend_starts_unprivileged_where_nothing_is_present() {
+    let process = config("process", "");
+    assert_eq!(refuse_testing_backend(&process, user(), |_| false), Ok(()));
+}
+
+#[test]
+fn a_pam_provider_is_refused_with_or_without_allow_unprotected() {
+    // A provider with its own socket, and one at the default socket; and
+    // another provider beside it, which changes nothing.
+    let oidc = "[[auth.providers]]\nid = \"corp\"\nname = \"Corp\"\ntype = \"oidc\"\n\
+                issuer = \"https://login.example.com\"\nclient_id = \"hub\"\n\
+                client_secret_file = \"/nonexistent/secret\"\n";
+    let providers = [
+        pam_provider(Path::new("/run/elsewhere/pam.sock")),
+        format!(
+            "{oidc}[[auth.providers]]\nid = \"host\"\nname = \"This server\"\ntype = \"pam\"\n"
+        ),
+    ];
+    for provider in providers {
+        for lifted in ["", "[safeguards]\nallow_unprotected = true\n"] {
+            let process = config("process", &format!("{lifted}{provider}"));
+            assert_eq!(
+                process.safeguards.allow_unprotected,
+                !lifted.is_empty(),
+                "{lifted}"
+            );
+            let refused = refuse_testing_backend(&process, user(), |_| false).unwrap_err();
+            assert!(refused.contains("backend `testing`"), "{refused}");
+            assert!(refused.contains("the testing backend"), "{refused}");
+            assert!(refused.contains("provider `host`"), "{refused}");
+            assert!(refused.contains("of type `pam`"), "{refused}");
+            assert!(refused.contains("this host's accounts"), "{refused}");
+            assert!(refused.contains("protects nothing"), "{refused}");
+            assert!(
+                refused.contains("`safeguards.allow_unprotected` does not lift this"),
+                "{refused}"
+            );
+            assert!(refused.contains("Remove the `pam` provider"), "{refused}");
+            assert!(refused.contains("`systemd`"), "{refused}");
+        }
+    }
+    // Without a `pam` provider the same Hub starts, the other provider
+    // and `allow_unprotected` included.
     let process = config(
         "process",
-        &pam_provider(Path::new("/run/elsewhere/pam.sock")),
+        &format!("[safeguards]\nallow_unprotected = true\n{oidc}"),
     );
     assert_eq!(refuse_testing_backend(&process, user(), |_| false), Ok(()));
+    // On another backend a `pam` provider is not refused here.
+    let systemd = config(
+        "systemd",
+        &pam_provider(Path::new("/run/elsewhere/pam.sock")),
+    );
+    assert_eq!(refuse_testing_backend(&systemd, user(), |_| false), Ok(()));
 }
 
 #[test]
@@ -434,6 +483,37 @@ fn every_build_function_refuses_a_file_at_the_socket_of_a_configured_pam_provide
             Some(why) => {
                 eprintln!("NOT SHOWN HERE: {name}: the provider's socket as the cause: {why}")
             }
+        }
+    }
+}
+
+#[test]
+fn build_refuses_a_pam_provider_whose_socket_is_absent_even_with_allow_unprotected() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for lifted in ["", "[safeguards]\nallow_unprotected = true\n"] {
+        let dir = tempfile::Builder::new()
+            .prefix("ost")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket = dir.path().join("pam.sock");
+        let text = config_text(
+            dir.path(),
+            "process",
+            &format!("{lifted}{}", pam_provider(&socket)),
+        );
+        let config = HubConfig::parse(&text).unwrap_or_else(|e| panic!("{}\n{text}", e.message));
+        let refused = runtime
+            .block_on(startup::build(config, None))
+            .err()
+            .unwrap_or_else(|| panic!("{lifted}: the Hub is built"));
+        assert!(refused.contains("the testing backend"), "{refused}");
+        assert!(!dir.path().join("data").exists());
+        match refused_here() {
+            None => assert!(refused.contains("of type `pam`"), "{lifted}: {refused}"),
+            Some(why) => eprintln!("NOT SHOWN HERE: the `pam` provider as the cause: {why}"),
         }
     }
 }

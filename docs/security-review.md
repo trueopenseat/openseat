@@ -34,7 +34,9 @@ inheritable, permitted, effective or ambient set, as `/proc/self/status`
 gives them (refused when that cannot be read), and where
 `/run/openseat-helper`, the helper's socket, `/run/openseat-pam`,
 `openseat-pam`'s socket or a configured `pam` provider's socket is present,
-since both root programs trust the Hub's user. Presence is anything but
+since both root programs trust the Hub's user. It also refuses any `pam`
+sign-in provider, with or without `safeguards.allow_unprotected` (stage
+4, piece 4.2-C). Presence is anything but
 "not found" from `symlink_metadata`, so a link to nothing and a path that
 cannot be examined count. The refusal is made in `startup::build`, which
 every way of building a Hub passes, and `openseat-hub check` reports it.
