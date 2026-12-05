@@ -468,7 +468,8 @@ Use `apt-get`, not `dpkg -i`: the package depends on `passt` and
     [Ubuntu 26.04](#ubuntu-2604).
 
 The package installs `openseat-hub` and the client `openseat` in
-`/usr/bin`, the helper and a pinned uv in `/usr/lib/openseat`, and three
+`/usr/bin`, the helper, a pinned uv and the shim of the `podman` kind in
+`/usr/lib/openseat` (see [platforms.md](./platforms.md#the-shim)), and three
 units. It creates the system user `openseat` and these paths:
 
 | Path | Owner; mode |
@@ -896,13 +897,18 @@ scripts/build-release.sh
 builds the release binaries and writes to `target/dist/`:
 
 *   `openseat-hub_<version>_amd64.deb`, the package for Ubuntu 24.04 on
-    x86_64: `openseat-hub` and `openseat` in `/usr/bin`, `openseat-helper`
-    and uv in `/usr/lib/openseat`, the three units, the `sysusers` and
+    x86_64: `openseat-hub` and `openseat` in `/usr/bin`, `openseat-helper`,
+    uv and the static shim in `/usr/lib/openseat`, the three units, the `sysusers` and
     `tmpfiles` entries, and the example configuration in
     `/usr/share/openseat`. uv is version 0.11.32, downloaded from its
     release and refused unless it has the SHA-256 written in the script.
 *   `openseat-<version>-x86_64-unknown-linux-gnu.tar.gz`, the client alone.
 *   A `.sha256` file beside each, and `SHA256SUMS`, which lists both.
+
+It needs the Rust target `x86_64-unknown-linux-musl` (`rustup target add
+x86_64-unknown-linux-musl`) and `readelf`: the shim is built static for
+musl, and the script refuses a shim that has a program interpreter, needs
+a shared library, or whose `shim selftest` does not run.
 
 `scripts/build-image.sh --out target/dist` then adds
 `openseat-hub-testing_<version>_amd64.image.tar.gz`, the image to try the
@@ -936,7 +942,10 @@ scripts/verify-release.sh --key openseat-release-key.asc <directory with the dow
 
 It requires that `SHA256SUMS` and every release file in the directory are
 signed by that key, that each file has the checksum `SHA256SUMS` lists, and
-that a `.sha256` file says the same. It prints the key's fingerprint, to
+that a `.sha256` file says the same; in the package, that the shim is
+static and, on a machine of the package's architecture, that `shim
+selftest` runs (this needs `dpkg-deb`; without it the check is skipped,
+saying so). It prints the key's fingerprint, to
 compare with the published one, and ends with `verify-release: OK` or with
 `verify-release: FAILED` and the reason. It needs `gpgv`, `sha256sum` and
 `base64`. The package alone, with its `.asc`, `SHA256SUMS` and

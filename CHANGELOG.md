@@ -3200,3 +3200,47 @@ Connecting to an instance without following links (C74).
   and, for tests, `FakeBackend::hold_prepares`.
 - The test `a_typeless_space_with_an_upload_under_way_is_kept` waits for
   the upload's writer to end instead of assuming it has.
+
+### Stage 4, piece 4.3-B: the shim
+
+- New crate `openseat-shim`: a library and the program `shim`, installed
+  as `/usr/lib/openseat/shim` (0755, root) and built static for musl with
+  the profile `shim` (`panic = "abort"`, LTO, `opt-level = "s"`). It
+  depends on `rustix` alone; `cargo xtask check-deps` now also requires
+  that (`SOLE_DEPENDENCIES`). See [platforms.md](docs/platforms.md#the-shim).
+- The library: `walk` (checks a tree through open directories, never
+  following a link; refuses links leading in, mount points, devices,
+  pipes, sockets, set-id files, hard links, control characters in names,
+  entries that change while read, and trees beyond `Limits`, naming the
+  entry; `make_read_only`, `give_to`, `is_empty`, `remove`), `archive`
+  (`pack`/`unpack`/`unpack_as` of a POSIX ustar subset: directories,
+  regular files, symbolic links; everything else refused, nothing written
+  outside the tree), `envfile` (the variables file the shim reads and
+  removes before the workload starts), `exit` (the exit record and
+  `read_claims`, which refuses a link, a pipe without blocking, a file of
+  another owner and one larger than 4 KiB) and `relay` (C107).
+- The relay of builds moved from the helper into `openseat_shim::relay`,
+  unchanged but for a seam: `trait Checks { program, before, after }`.
+  The helper's `relay::run` passes `HelperChecks`, which makes the check
+  of the user it made before; its protocol, messages and tests are as
+  they were (`the_relay_says_what_the_helper_protocol_says` checks that
+  the constants stayed the same).
+- `shim exec` and `shim relay` (C80, C94, C95): variables only from the
+  file, which is gone before the command starts; umask 0007; the command
+  in a process group of its own, standard output and error to the log;
+  `--deadline` sends `TERM` to the group and `KILL` 5 s later; the rest
+  of the group is ended and reaped; the record (`status`, `signal`,
+  `oom_kills`, `deadline`) is written to a fresh file and renamed into
+  place; the shim ends with the command's status, or 128 + its signal.
+  `shim maint` does the file work of maintenance containers, `shim probe`
+  the attempts of the protection probes, `shim selftest` prints what an
+  image is.
+- Not done: signals sent to the shim are not passed on to the command;
+  that needs `unsafe` or a dependency other than `rustix` (platforms.md
+  says so). Inherited file descriptors that are not close-on-exec are not
+  closed, for the same reason.
+- `scripts/build-release.sh` builds the shim for
+  `x86_64-unknown-linux-musl` and refuses one with a program interpreter
+  or a shared library, or whose `shim selftest` does not run;
+  `scripts/verify-release.sh` checks the shim in a package. CI builds it
+  static for both architectures and runs its tests as root.

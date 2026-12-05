@@ -211,6 +211,7 @@ expect_path /usr/bin/openseat-hub root:root 755
 expect_path /usr/bin/openseat root:root 755
 expect_path /usr/lib/openseat/openseat-helper root:root 755
 expect_path /usr/lib/openseat/uv root:root 755
+expect_path /usr/lib/openseat/shim root:root 755
 expect_path /usr/share/openseat/hub.toml.example root:root 644
 for unit in "${units[@]}"; do
     expect_path "/usr/lib/systemd/system/$unit" root:root 644

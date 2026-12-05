@@ -61,6 +61,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libpam0g-dev
+      # The package's shim is static, for musl (C82).
+      - name: Add the musl target
+        run: rustup target add x86_64-unknown-linux-musl
       - name: Build the package
         run: scripts/build-release.sh
       # Everything of the installation test up to its backup; the package
