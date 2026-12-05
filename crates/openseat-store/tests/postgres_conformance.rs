@@ -627,6 +627,33 @@ async fn a_retry_refused_by_any_error_leaves_the_end_and_its_mail() {
     assert_eq!(entries, ["owner"]);
 }
 
+/// B2-5 of the review of 5.1-B2: a connection put again while its
+/// integration is deleted, between the read of the connection and its
+/// update, is refused with `InUse`, as on SQLite, not `NotFound`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_put_while_its_integration_goes_is_in_use() {
+    use openseat_store::repo::IntegrationRepo;
+    let Some(store) = fresh().await else { return };
+    let ada = conformance::user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let github = conformance::integrations::integration("github");
+    store.insert_integration(&github).await.unwrap();
+    let first = conformance::integrations::connection(&ada, &github);
+    store.put_connection(&first).await.unwrap();
+
+    let mut again = first.clone();
+    again.updated_at += 1;
+    again.account_name = "ada-again".to_owned();
+    let mut read = store.pause("put_connection", Point::AfterStatement(1));
+    let a = store.clone();
+    let putting = tokio::spawn(async move { a.put_connection(&again).await });
+    read.reached().await;
+    store.delete_integration(github.id).await.unwrap();
+    read.release();
+    assert_eq!(putting.await.unwrap(), Err(StoreError::InUse));
+    assert_eq!(store.count_connections(github.id).await.unwrap(), 0);
+}
+
 /// What `check` reads for the safeguards, through `HubStore` (5.1-C2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backends_the_facts_of_the_safeguards() {
