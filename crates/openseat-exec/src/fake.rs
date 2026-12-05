@@ -243,6 +243,8 @@ struct Inner {
     stuck_stops: std::collections::HashSet<RunId>,
     /// `start_run` waits while this is set, as a slow start of a unit does.
     held_starts: bool,
+    /// `prepare` waits while this is set, as a long build does.
+    held_prepares: bool,
     /// `finish_run` waits, once it is recorded, while this is set.
     held_finishes: bool,
     /// What `run_status` answers instead of a status, while set.
@@ -327,6 +329,7 @@ impl FakeBackend {
                 stuck_removals: std::collections::HashSet::new(),
                 stuck_stops: std::collections::HashSet::new(),
                 held_starts: false,
+                held_prepares: false,
                 held_finishes: false,
                 failing_status: None,
                 failing_list: None,
@@ -573,6 +576,12 @@ impl FakeBackend {
         self.lock().held_starts = hold;
     }
 
+    /// Holds every `prepare` before it does anything, until released: a
+    /// build under way.
+    pub fn hold_prepares(&self, hold: bool) {
+        self.lock().held_prepares = hold;
+    }
+
     /// Holds every `finish_run` once it is recorded in [`FakeBackend::calls`],
     /// until released: the moment between the Hub reading how a run ended
     /// and storing it.
@@ -673,6 +682,9 @@ impl Backend for FakeBackend {
     }
 
     async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
+        while self.lock().held_prepares {
+            tokio::task::yield_now().await;
+        }
         let mut inner = self.lock();
         inner.calls.push(Call::Prepare {
             key: spec.key.clone(),

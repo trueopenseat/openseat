@@ -1178,3 +1178,242 @@ async fn a_version_not_stored_yet_starts_on_the_backend_named_and_never_elsewher
         BackendError::Unassigned(_)
     ));
 }
+
+/// [4.1-B] A start the set refuses before it asks a backend (stopped,
+/// missing, another backend than the version's, a required protection
+/// established missing) leaves nothing behind: the refusal says so, and a
+/// stop of the instance succeeds and reaches no backend. A stop of an
+/// instance this node never heard of is still `instance.lost`.
+#[tokio::test]
+async fn a_start_refused_by_the_set_leaves_nothing_to_stop() {
+    let mut two = Two::new();
+    two.required_b = vec![Protection::FsIsolation];
+    let set = two.set();
+    let (space_b, version_b) = two.space_on("b");
+    let (space_gone, version_gone) = two.space_on("gone");
+
+    let mut refused = Vec::new();
+    // A required protection established missing (C52).
+    two.b.set_protection(
+        Protection::FsIsolation,
+        Established::missing("read a file of the Hub"),
+        Established::Tested,
+    );
+    let spec = instance_spec(space_b, version_b);
+    refused.push((spec.instance_id.clone(), set.start(spec).await));
+    two.b.set_protection(
+        Protection::FsIsolation,
+        Established::Tested,
+        Established::Tested,
+    );
+    // A backend that is not configured.
+    let spec = instance_spec(space_gone, version_gone);
+    refused.push((spec.instance_id.clone(), set.start(spec).await));
+    // Another backend than the version's.
+    let spec = instance_spec(space_b, version_b);
+    refused.push((spec.instance_id.clone(), set.start_on("a", spec).await));
+    // A stopped backend.
+    two.records.set_state("b", BackendState::Stopped);
+    let spec = instance_spec(space_b, version_b);
+    refused.push((spec.instance_id.clone(), set.start(spec).await));
+
+    let codes: Vec<ErrorCode> = refused
+        .iter()
+        .map(|(_, r)| r.as_ref().unwrap_err().code)
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            ErrorCode::IsolationProtectionMissing,
+            ErrorCode::BackendMissing,
+            ErrorCode::BackendMismatch,
+            ErrorCode::BackendStopped,
+        ]
+    );
+    two.clear();
+    for (id, result) in &refused {
+        let error = result.as_ref().unwrap_err();
+        assert!(openseat_exec::error::refused_before_start(error), "{error}");
+        set.stop(&InstanceRef::new(id.clone()), grace())
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e}", error.code));
+    }
+    assert!(two.a.calls().is_empty(), "{:?}", two.a.calls());
+    assert!(two.b.calls().is_empty(), "{:?}", two.b.calls());
+    assert_eq!(two.b.instance_count(), 0);
+
+    let never = set
+        .stop(&InstanceRef::new(InstanceId::new()), grace())
+        .await
+        .unwrap_err();
+    assert_eq!(never.code, ErrorCode::InstanceLost);
+    // An error of the backend itself is no such refusal.
+    assert!(!openseat_exec::error::refused_before_start(&Error::new(
+        ErrorCode::BackendStopped,
+        "said by someone else"
+    )));
+}
+
+/// [4.1-B] A run that started just before its backend was found stopped is
+/// stopped and removed at once, and the start answers the refusal. When it
+/// cannot be stopped, the answer is not a refusal made before the start:
+/// the caller must stop it, and this node still knows where it runs.
+#[tokio::test]
+async fn a_run_found_stopped_after_its_start_is_removed_or_left_to_the_caller() {
+    for stoppable in [true, false] {
+        let fake = FakeBackend::new();
+        let inner = Arc::new(MemoryRecords::new());
+        let space = SpaceId::new();
+        let version = VersionId::new();
+        inner.set_space(space, "b");
+        inner.set_version(version, "b");
+        let records = Arc::new(StoppedDuringStart {
+            inner: inner.clone(),
+            looks: Default::default(),
+        });
+        let set = Backends::new(
+            vec![Named {
+                name: "b".into(),
+                required: Vec::new(),
+                backend: Arc::new(fake.clone()),
+            }],
+            "b",
+            records,
+        )
+        .unwrap();
+        fake.push_run_behaviour(RunBehaviour::Hangs);
+        let spec = run_spec(space, version);
+        inner.set_run(spec.run_id, version);
+        if !stoppable {
+            fake.fail_stops_of(spec.run_id);
+        }
+        let error = set.start_run(spec.clone()).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::BackendStopped);
+        if stoppable {
+            assert!(openseat_exec::error::refused_before_start(&error));
+            assert!(fake.running_runs().is_empty());
+            assert!(fake.removed_runs().contains(&spec.run_id));
+        } else {
+            assert!(
+                !openseat_exec::error::refused_before_start(&error),
+                "{error}"
+            );
+            assert_eq!(fake.running_runs(), [spec.run_id]);
+            fake.allow_stops_of(spec.run_id);
+            set.stop_run(&run_ref(&spec), grace()).await.unwrap();
+            set.remove_run(&run_ref(&spec)).await.unwrap();
+            assert!(fake.running_runs().is_empty());
+        }
+    }
+}
+
+/// [4.1-B] C59: a build holds its backend's gate as a start does. A stop
+/// of the backend waits for a build under way, and a build after it is
+/// refused.
+#[tokio::test]
+async fn a_stop_of_a_backend_waits_for_the_build_under_way() {
+    let two = Two::new();
+    let set = Arc::new(two.set());
+    let (space, _) = two.space_on("b");
+    two.b.hold_prepares(true);
+    let building = {
+        let set = Arc::clone(&set);
+        tokio::spawn(async move { set.prepare(env_spec(space), LogSink::discard()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopping = {
+        let set = Arc::clone(&set);
+        let records = two.records.clone();
+        let written = Arc::clone(&written);
+        tokio::spawn(async move {
+            set.change_state("b", async {
+                records.set_state("b", BackendState::Stopped);
+                written.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !written.load(std::sync::atomic::Ordering::SeqCst),
+        "the stop waits for the build under way"
+    );
+    two.b.hold_prepares(false);
+    building.await.unwrap().unwrap();
+    stopping.await.unwrap().unwrap();
+    assert_eq!(
+        refusal(set.prepare(env_spec(space), LogSink::discard()).await),
+        BackendError::Stopped("b".into())
+    );
+    assert_eq!(
+        refusal(
+            set.resolve(space, resolve_request(), LogSink::discard())
+                .await
+        ),
+        BackendError::Stopped("b".into())
+    );
+}
+
+/// [4.1-B] The clean-up of a run recorded nowhere asks every backend,
+/// also after one failed.
+#[tokio::test]
+async fn the_clean_up_of_a_run_recorded_nowhere_asks_every_backend() {
+    let two = Two::new();
+    let set = two.set();
+    let run = RunRef {
+        run_id: RunId::new(),
+        instance_id: InstanceId::new(),
+    };
+    two.a.fail_removals_of(run.run_id);
+    let error = set.remove_left_run(&run).await.unwrap_err();
+    assert!(!error.message.is_empty());
+    assert!(
+        two.b
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::RemoveRun { run: r } if *r == run.run_id)),
+        "{:?}",
+        two.b.calls()
+    );
+}
+
+/// [4.1-B] F10: the log of an instance this node does not know (it ended
+/// before a restart) is read on the one backend of a set of one, as
+/// before the set; a set of two guesses none and asks neither.
+#[tokio::test]
+async fn the_log_of_an_unknown_instance_is_read_only_where_there_is_no_other_backend() {
+    let fake = FakeBackend::new();
+    let one = Backends::new(
+        vec![Named {
+            name: "a".to_owned(),
+            required: Vec::new(),
+            backend: Arc::new(fake.clone()),
+        }],
+        "a",
+        Arc::new(MemoryRecords::new()),
+    )
+    .unwrap();
+    let ended = InstanceRef::new(InstanceId::new());
+    fake.insert_existing(&ended, None);
+    assert!(one.logs(&ended, 0, false).await.is_ok());
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|c| matches!(c, Call::Logs { instance, .. } if *instance == ended.instance_id))
+    );
+
+    let two = Two::new();
+    let set = two.set();
+    two.a.insert_existing(&ended, None);
+    let refused = set.logs(&ended, 0, false).await.err().unwrap();
+    assert_eq!(refused.code, ErrorCode::InstanceLost);
+    for fake in [&two.a, &two.b] {
+        assert!(
+            !fake.calls().iter().any(|c| matches!(c, Call::Logs { .. })),
+            "{:?}",
+            fake.calls()
+        );
+    }
+}
