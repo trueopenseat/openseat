@@ -479,6 +479,90 @@ if [ -e "$repo/crates/openseat-store/migrations/sqlite/0003_jobs.sql" ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# docs/upgrade.md, "Moving to PostgreSQL" (stage 5, piece 5.1-D1): the
+# upgraded installation is copied into a PostgreSQL server on this machine
+# with `openseat-hub db copy`, and the Hub on PostgreSQL serves every
+# space. OPENSEAT_E2E_POSTGRES=0 leaves the step out; so does a new package
+# without `db copy`.
+moved=0
+if [ "${OPENSEAT_E2E_POSTGRES:-1}" != 0 ] && openseat-hub db copy --help >/dev/null 2>&1; then
+    step "3b. Move to PostgreSQL with db copy, and a Hub on PostgreSQL"
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql
+    pg_version=$(find /etc/postgresql -mindepth 1 -maxdepth 1 -printf '%f\n' | sort -n | tail -n 1)
+    [ -n "$pg_version" ] || fail "no PostgreSQL server was installed"
+    # The Hub signs in over the server's socket with a password: a line
+    # before the package's own `peer` lines.
+    sudo sed -i '1i local openseat openseat_hub scram-sha-256' "/etc/postgresql/$pg_version/main/pg_hba.conf"
+    sudo systemctl reload postgresql
+    # A throwaway password, made here and never printed.
+    db_password=$(openssl rand -hex 24)
+    # docs/postgres.md, "Preparing the server".
+    sudo -u postgres psql --quiet -v ON_ERROR_STOP=1 -v password="$db_password" <<'SQL' ||
+CREATE ROLE openseat_hub LOGIN PASSWORD :'password';
+CREATE DATABASE openseat ENCODING 'UTF8';
+\c openseat
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+CREATE SCHEMA openseat AUTHORIZATION openseat_hub;
+ALTER ROLE openseat_hub IN DATABASE openseat SET search_path = openseat;
+GRANT CONNECT ON DATABASE openseat TO openseat_hub;
+SQL
+        fail "the role, the database and the schema could not be made"
+    sudo install -m 600 -o openseat -g openseat /dev/null /etc/openseat/database.password
+    printf '%s\n' "$db_password" | sudo tee /etc/openseat/database.password >/dev/null
+    sudo cp -a /etc/openseat/hub.toml /etc/openseat/hub-postgres.toml
+    sudo tee -a /etc/openseat/hub-postgres.toml >/dev/null <<'TOML'
+
+[database]
+kind = "postgres"
+host = "/var/run/postgresql"
+name = "openseat"
+user = "openseat_hub"
+schema = "openseat"
+password_file = "/etc/openseat/database.password"
+tls = "disable"
+TOML
+
+    # The copy, with the Hub stopped.
+    sudo systemctl stop openseat-hub.service
+    copied=$(sudo -u openseat openseat-hub db copy --config /etc/openseat/hub.toml \
+        --to /etc/openseat/hub-postgres.toml) || fail "db copy failed"
+    echo "$copied"
+    grep -q '^Copied ' <<<"$copied" || fail "db copy did not say what it copied"
+    if grep -qF "$db_password" <<<"$copied"; then fail "db copy printed the password"; fi
+    sudo test -e /var/lib/openseat/database_moved || fail "db copy wrote no database_moved"
+    sudo mv /etc/openseat/hub.toml /etc/openseat/hub-sqlite.toml
+    sudo mv /etc/openseat/hub-postgres.toml /etc/openseat/hub.toml
+    moved=1
+
+    say "the old configuration is refused, and check reports it"
+    if sudo -u openseat openseat-hub backup --config /etc/openseat/hub-sqlite.toml "$work/refused-backup" 2>"$work/refused.txt"; then
+        fail "backup with the old configuration was not refused"
+    fi
+    grep -q 'storage.database_moved' "$work/refused.txt" || fail "backup was refused for another reason: $(cat "$work/refused.txt")"
+    # `check` exits 1 on a problem, which the move is for the old one.
+    checked=$(sudo -u openseat openseat-hub check --config /etc/openseat/hub-sqlite.toml || true)
+    grep -q 'MOVED' <<<"$checked" || fail "check with the old configuration does not report the move: $checked"
+    checked=$(sudo -u openseat openseat-hub check --config /etc/openseat/hub.toml || true)
+    grep '^database: postgres' <<<"$checked" ||
+        fail "check with the configuration on PostgreSQL does not name the database: $checked"
+
+    say "the Hub on PostgreSQL serves every space without a deployment"
+    sudo systemctl start openseat-hub.service
+    wait_for 60 "the Hub on PostgreSQL answers" hub_answers
+    wait_for 120 "the space answers through the Hub on PostgreSQL" version_is 2
+    spaces=$(curl --silent --fail --max-time 10 -H "Authorization: Bearer $token" "$hub_url/api/v1/spaces" |
+        "$python_path" -c 'import json, sys; print(" ".join(s["name"] for s in json.load(sys.stdin)["items"]))')
+    for name in $spaces; do
+        served=$(curl --silent --max-time 10 --output /dev/null --write-out '%{http_code}' \
+            -H "Host: $name.$content_domain:$port" -H "Authorization: Bearer $token" "http://127.0.0.1:$port/")
+        case "$served" in
+        2??) say "  $name: $served" ;;
+        *) fail "the space $name answers $served on PostgreSQL" ;;
+        esac
+    done
+fi
+
+# ---------------------------------------------------------------------------
 step "4. The way back: $old_version again, and the backup restored"
 
 # docs/upgrade.md, "If the upgrade fails".
@@ -488,6 +572,14 @@ if systemctl is-active --quiet openseat-hub.service; then
     fail "installing the old package started the Hub, which the operator had stopped"
 fi
 [ "$(openseat-hub --version | awk '{print $NF}')" = "$old_version" ] || fail "openseat-hub --version is not $old_version"
+
+# Back from PostgreSQL first (docs/upgrade.md, "Moving to PostgreSQL"):
+# the configuration on SQLite again, without the marker. What the Hub
+# wrote on PostgreSQL is lost, as the guide says.
+if [ "$moved" = 1 ]; then
+    sudo mv /etc/openseat/hub-sqlite.toml /etc/openseat/hub.toml
+    sudo rm -f /etc/openseat/database.password /var/lib/openseat/database_moved
+fi
 
 # docs/upgrade.md, "Restore".
 sudo rm -f /var/lib/openseat/hub.db-wal /var/lib/openseat/hub.db-shm

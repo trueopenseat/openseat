@@ -27,6 +27,11 @@ impl DbRead {
             openseat_types::config::DatabaseKind::Sqlite => {
                 let path = config::layout(config).database();
                 let _ = writeln!(out, "database: sqlite, {}", path.display());
+                // A Hub with this configuration refuses to start (C48).
+                if let Err(why) = crate::database::refuse_moved(config::layout(config).data_dir()) {
+                    let _ = writeln!(out, "  MOVED: {why}");
+                    *problems += 1;
+                }
                 DbRead::Sqlite(path)
             }
             openseat_types::config::DatabaseKind::Postgres => {

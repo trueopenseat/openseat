@@ -1166,7 +1166,9 @@ operator looks for the reason the database could not be reached (the
 log's warnings say).
 
 `init-admin`, `rotate-keys`, `backend open` and `backend assign` refuse
-with this code while a Hub runs on the database: stop the Hub first.
+with this code while a Hub runs on the database: stop the Hub first. So
+does `db copy`, while a Hub has the SQLite file open or holds the
+PostgreSQL schema's `hub` lease.
 
 ### `storage.database_moved`
 
@@ -1174,10 +1176,11 @@ HTTP none. Fault: operator.
 
 The Hub is configured for SQLite, and the installation was moved to
 PostgreSQL: the file `<data_dir>/database_moved` exists. Starting on the old
-file would split the installation in two, so `serve`, `backup` and
-`rotate-keys` refuse. The operator points the configuration at the
-PostgreSQL database. To go back to SQLite before anything was written to
-PostgreSQL, the operator removes the file.
+file would split the installation in two, so `serve`, `backup`,
+`rotate-keys` and `db copy` refuse, and `check` reports it. `db copy`
+wrote the file when it committed. The operator points the configuration
+at the PostgreSQL database. To go back to SQLite before anything was
+written to PostgreSQL, the operator removes the file.
 
 ### `storage.installation_mismatch`
 

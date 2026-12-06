@@ -5,6 +5,13 @@
 //! published outputs never change once written and are copied with
 //! ordinary file tools, and environments are built again on demand. To restore: stop the Hub, put the database,
 //! keys and bundles back, start the Hub.
+//!
+//! On PostgreSQL (stage 5, piece 5.1-D1; C32, C52) the database is the
+//! server's to copy: `backup` writes the keys, the layout version and the
+//! `[database]` table (`database.toml`, which holds no secret: the
+//! password stays in the file it names), and prints the `pg_dump` command
+//! that writes the database's copy beside them, without a password.
+//! `docs/postgres.md` says how it is restored.
 
 use crate::config;
 use openseat_store::sqlite::SqliteStore;
@@ -15,6 +22,10 @@ use std::path::{Path, PathBuf};
 pub const DATABASE_FILE: &str = "hub.db";
 pub const KEYS_DIR: &str = "keys";
 pub const LAYOUT_FILE: &str = "layout_version";
+/// On PostgreSQL: the `[database]` table, without a secret (C52).
+pub const DATABASE_TABLE_FILE: &str = "database.toml";
+/// On PostgreSQL: the file the printed `pg_dump` command writes.
+pub const DUMP_FILE: &str = "backup.dump";
 /// Where the database's copy is made before it is moved into place.
 const STAGING_DIR: &str = ".partial";
 
@@ -89,14 +100,7 @@ fn copy_keys(from: &Path, to: &Path) -> Result<usize, String> {
 /// what was written, for the operator.
 pub async fn run(config: &HubConfig, dir: &Path) -> Result<String, String> {
     if config.database.kind == openseat_types::config::DatabaseKind::Postgres {
-        return Err(format!(
-            "`backup` copies a SQLite database, and this Hub's database is PostgreSQL. Back it \
-             up with the server's own tools (pg_dump of the schema `{}`), and copy the keys in \
-             {} with ordinary file tools; keep them as secret as the originals ({})",
-            config.database.schema,
-            config.server.keys_dir.display(),
-            openseat_types::ErrorCode::StorageDatabaseUnsupported.as_str()
-        ));
+        return postgres(config, dir);
     }
     crate::database::refuse_moved(config::layout(config).data_dir())?;
     let occupied = std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some());
@@ -128,6 +132,108 @@ pub async fn run(config: &HubConfig, dir: &Path) -> Result<String, String> {
         outputs = layout.data_dir().join("outputs").display(),
         db = layout.database().display(),
         keys_dir = config.server.keys_dir.display(),
+    ))
+}
+
+/// `text` as one word of a POSIX shell: as it is when it holds only
+/// characters a shell takes as they are, in single quotes otherwise.
+fn shell_word(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@,+".contains(c));
+    if plain {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+/// The `pg_dump` command that writes the database's copy into `dir`:
+/// the schema alone, in the custom format, with no owner and no rights,
+/// so that it is restored into a schema the role owns. No password: the
+/// tool asks for it, or reads the operator's own password file.
+pub fn pg_dump_command(database: &openseat_types::config::DatabaseConfig, dir: &Path) -> String {
+    use openseat_types::config::DatabaseTls;
+    let mut words = Vec::new();
+    if database.tls != DatabaseTls::Disable {
+        words.push(format!("PGSSLMODE={}", database.tls.as_str()));
+        if let Some(ca) = &database.tls_ca_file {
+            words.push(format!(
+                "PGSSLROOTCERT={}",
+                shell_word(&ca.display().to_string())
+            ));
+        }
+        if let (Some(cert), Some(key)) = (&database.tls_client_cert, &database.tls_client_key) {
+            words.push(format!(
+                "PGSSLCERT={}",
+                shell_word(&cert.display().to_string())
+            ));
+            words.push(format!(
+                "PGSSLKEY={}",
+                shell_word(&key.display().to_string())
+            ));
+        }
+    }
+    words.push("pg_dump".to_owned());
+    words.push("--format=custom".to_owned());
+    words.push("--no-owner".to_owned());
+    words.push("--no-privileges".to_owned());
+    words.push(format!("--schema={}", shell_word(&database.schema)));
+    words.push(format!(
+        "--host={}",
+        shell_word(database.host.as_deref().unwrap_or_default())
+    ));
+    words.push(format!("--port={}", database.port));
+    words.push(format!("--username={}", shell_word(&database.user)));
+    words.push(format!("--dbname={}", shell_word(&database.name)));
+    words.push(format!(
+        "--file={}",
+        shell_word(&dir.join(DUMP_FILE).display().to_string())
+    ));
+    words.join(" ")
+}
+
+/// The backup on PostgreSQL: the keys, the layout version and the
+/// `[database]` table, and the `pg_dump` command for the database.
+fn postgres(config: &HubConfig, dir: &Path) -> Result<String, String> {
+    let occupied = std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some());
+    if occupied {
+        return Err(format!(
+            "{} is not empty; a backup goes into a directory of its own",
+            dir.display()
+        ));
+    }
+    private_dir(dir)?;
+    let layout = config::layout(config);
+    let keys = copy_keys(&config.server.keys_dir, &dir.join(KEYS_DIR))?;
+    if let Ok(version) = std::fs::read(layout.layout_version_file()) {
+        private_file(&dir.join(LAYOUT_FILE), &version)?;
+    }
+    let table = toml::to_string(&config.database)
+        .map_err(|e| format!("the [database] table cannot be written: {e}"))?;
+    private_file(
+        &dir.join(DATABASE_TABLE_FILE),
+        format!(
+            "# The [database] table of the Hub this backup is of. The password is not here: it \
+             stays in the file `password_file` names.\n[database]\n{table}"
+        )
+        .as_bytes(),
+    )?;
+    Ok(format!(
+        "Backup written to {dir}:\n  {KEYS_DIR}/  {keys} key file(s); keep them as secret as the \
+         originals\n  {DATABASE_TABLE_FILE}  the [database] table, without the password\n\
+         The database itself is the server's to copy. Run, as the operator, with the role's \
+         password at hand (pg_dump asks for it):\n\n    {dump}\n\n\
+         Not included: bundles ({bundles}; copy them with ordinary file tools, they never \
+         change), the published outputs of scripts and documents ({outputs}; copy them the \
+         same way, or run each space again after a restore) and environments (built again \
+         on demand).\n\
+         To restore: see \"Backup and restore\" in docs/postgres.md.\n",
+        dir = dir.display(),
+        dump = pg_dump_command(&config.database, dir),
+        bundles = layout.data_dir().join("bundles").display(),
+        outputs = layout.data_dir().join("outputs").display(),
     ))
 }
 

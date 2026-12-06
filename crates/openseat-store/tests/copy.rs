@@ -156,6 +156,40 @@ mod on_postgres {
         server
     }
 
+    /// The tables of `made`'s schema, read from the catalogue.
+    const TABLES_OF_SCHEMA: &str =
+        "SELECT tablename::text FROM pg_tables WHERE schemaname = current_schema() ORDER BY 1";
+    /// The rows of one table, named by a bound value and quoted by the
+    /// server.
+    const ROWS_OF: &str = "SELECT (xpath('/row/n/text()', query_to_xml(format('SELECT count(*) AS n \
+        FROM %I', $1::text), false, true, '')))[1]::text::bigint";
+
+    /// Nothing is lost, read apart from the copy's own loop: every table
+    /// of the target's catalogue but the two not copied has as many rows
+    /// as the source's table of that name, read again from the source.
+    async fn every_table_has_the_source_s_rows(source: &Path, made: &TestDatabase) {
+        let mut admin = made.admin().await;
+        let tables: Vec<String> = sqlx::query_scalar(TABLES_OF_SCHEMA)
+            .fetch_all(&mut admin)
+            .await
+            .unwrap();
+        let mut export = SqliteStore::export(source).await.unwrap();
+        let mut checked = 0;
+        for name in tables.iter().filter(|t| !NOT_COPIED.contains(&t.as_str())) {
+            let spec = copy::table(name).unwrap_or_else(|| panic!("`{name}` is not listed"));
+            let read = copy::Source::digest(&mut export, spec).await.unwrap();
+            let written: i64 = sqlx::query_scalar(ROWS_OF)
+                .bind(name)
+                .fetch_one(&mut admin)
+                .await
+                .unwrap();
+            assert_eq!(read.rows, u64::try_from(written).unwrap(), "table `{name}`");
+            checked += 1;
+        }
+        assert_eq!(checked, TABLES.len());
+        assert!(export.finish().await.unwrap());
+    }
+
     /// Copies the SQLite database at `source` into `target`, as `db copy`
     /// does, holding the target's `hub` lease.
     async fn copy_into(source: &Path, target: &PgStore) -> Result<copy::Copied, CopyError> {
@@ -239,7 +273,7 @@ mod on_postgres {
         let (mut copied, mut refused, mut rows) = (0, Vec::new(), 0);
         for n in 0..databases {
             let source = dir.path().join(format!("{n}.db"));
-            let (_made, target) = fresh(server).await;
+            let (made, target) = fresh(server).await;
             let id = SqliteStore::export(&source)
                 .await
                 .unwrap()
@@ -250,6 +284,7 @@ mod on_postgres {
                     copied += 1;
                     rows += done.tables.iter().map(|(_, d)| d.rows).sum::<u64>();
                     assert_eq!(target.installation_id().await.unwrap(), id);
+                    every_table_has_the_source_s_rows(&source, &made).await;
                 }
                 Err(CopyError::Refused(why)) => {
                     assert!(

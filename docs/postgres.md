@@ -6,13 +6,14 @@ Hub requires of the connection.
 
 **State in this release.** The Hub runs on PostgreSQL: with
 `database.kind = "postgres"` it keeps every record there, takes the `hub`
-lease (below), and never uses SQLite in its place. Moving an existing
-installation from SQLite, and `backup` on PostgreSQL, come in a later part
-of stage 5; until then `backup` refuses on PostgreSQL and names
-`pg_dump`. A data directory that holds an installation id is refused
-beside a database of another installation or a new one, and a data
-directory with a SQLite database and no installation id is refused on
-PostgreSQL (see [troubleshooting.md](./troubleshooting.md#storageinstallation_mismatch)).
+lease (below), and never uses SQLite in its place. An installation on
+SQLite moves with `openseat-hub db copy` ([below](#moving-from-sqlite)),
+and `backup` on PostgreSQL writes the keys and prints the `pg_dump`
+command ([below](#backup-and-restore)). The copy back to SQLite comes in a
+later part of stage 5. A data directory that holds an installation id is
+refused beside a database of another installation or a new one, and a
+data directory with a SQLite database and no installation id is refused
+on PostgreSQL (see [troubleshooting.md](./troubleshooting.md#storageinstallation_mismatch)).
 Without `[database]`, the Hub uses SQLite in `server.data_dir` as before.
 
 ## What the server must be
@@ -194,14 +195,111 @@ Hub carries the identity in its `application_name`.
     until stage 5.2 bounds it.
 *   **Commands that write** take the lease too, renew it while they
     work, and refuse with `storage.database_in_use` while a Hub runs:
-    `init-admin`, `rotate-keys`, `backend open` and `backend assign`.
-    Stop the Hub first.
+    `init-admin`, `rotate-keys`, `backend open` and `backend assign`, and
+    `db copy` on its target. Stop the Hub first.
 *   **Migrations.** A new, empty schema is migrated when the first Hub
     starts. A schema that has tables is migrated only by the Hub that
     holds the lease: a newer release started beside a running Hub waits,
     and never changes the schema under it. An empty schema is looked at
     again under the migration lock: when another Hub migrated it in the
     meantime, nothing is applied before the lease is held.
+
+## Moving from SQLite
+
+With the Hub stopped:
+
+```bash
+sudo systemctl stop openseat-hub
+sudo -u openseat openseat-hub db copy --config /etc/openseat/hub.toml \
+    --to /etc/openseat/hub-postgres.toml
+```
+
+`--config` is the configuration of the installation as it is, on SQLite;
+`--to` is the same configuration with a `[database]` table of
+`kind = "postgres"`. The password stays in the file `password_file`
+names; nothing secret is on the command line. [upgrade.md](./upgrade.md#moving-to-postgresql)
+gives the whole move step by step. The copy:
+
+1.  takes the lock a Hub takes on the SQLite file, and refuses with
+    `storage.database_in_use` while a Hub has it open; it reads the file
+    read-only, in one transaction, and hashes the main file and the
+    write-ahead log;
+2.  makes the PostgreSQL schema when it has no table, and takes its `hub`
+    lease with the holder `db-copy`, without waiting: it refuses with
+    `storage.database_in_use` while a Hub holds it, and a Hub started on
+    the schema during the copy waits for it. It renews the lease as a Hub
+    does, and gives it up at the end;
+3.  refuses a source or a target at another schema version than the
+    release's, a target with rows (the two counters at their first value,
+    the schema's own installation id and its lease aside), and tables or
+    columns other than those the release copies;
+4.  copies every table but `leases` and `schema_migrations`, by column
+    name, in one PostgreSQL transaction with no statement timeout and its
+    references checked at the end. Ids, revisions, times and sealed
+    secrets are kept as they are, so the same keys must be used. A text
+    with U+0000, a text longer than 1024 bytes in an indexed column, and
+    a flag that is not 0 or 1 are refused, naming the table, the column
+    and the row's id; nothing is written;
+5.  reads every table back from both sides, in the order of its key, and
+    compares the number of rows and a SHA-256 over the values. It commits
+    only when all are equal, and only while it holds the lease;
+6.  hashes the SQLite files again: they must not have changed. Then it
+    writes `<data_dir>/database_moved` (mode 0600): the time, the schema
+    version and the target's host, database and schema.
+
+While `database_moved` exists, a Hub with the old configuration refuses
+to start, and `backup` and `rotate-keys` with it refuse, with
+`storage.database_moved`; `check` reports it. The installation's id moves
+with the data: a Hub on PostgreSQL with the same data directory finds the
+id it knows. A failed copy commits nothing, says why, and can be run
+again; it has written nothing to the SQLite file.
+
+Runs and deployments in progress when the Hub stopped are copied as they
+are, and the first start on PostgreSQL treats them as any start treats
+work a restart interrupted.
+
+## Backup and restore
+
+```bash
+sudo -u openseat openseat-hub backup --config /etc/openseat/hub.toml /var/backups/openseat/2026-12-01
+```
+
+On PostgreSQL `backup` writes, into an empty or absent directory, the
+key files (`keys/`), `layout_version`, and `database.toml`: the
+`[database]` table of the configuration, which holds no secret. Every
+file has mode 0600. The database itself is the server's to copy: the
+command prints the `pg_dump` command that writes `backup.dump` beside
+them, with the server, port, role, database and schema of the
+configuration and no password. Run it as the operator; `pg_dump` asks for
+the role's password, or reads it from the operator's own password file.
+Its version must be the server's or newer. The dump is consistent while
+the Hub runs.
+
+To restore, with the Hub stopped:
+
+1.  Make the schema again, empty and owned by the Hub's role, as when the
+    server was [prepared](#preparing-the-server):
+
+    ```sql
+    DROP SCHEMA openseat CASCADE;
+    CREATE SCHEMA openseat AUTHORIZATION openseat_hub;
+    ```
+
+2.  Restore everything but the schema itself, which now exists, as the
+    Hub's role:
+
+    ```bash
+    pg_restore -l backup.dump | grep -v ' SCHEMA - ' > list
+    pg_restore --no-owner --no-privileges --exit-on-error -L list \
+        --host=<host> --username=openseat_hub --dbname=<database> backup.dump
+    ```
+
+3.  Put the key files back into `keys_dir` and `layout_version` into the
+    data directory, as on SQLite ([upgrade.md](./upgrade.md#restore)), and
+    start the Hub.
+
+`tests/db_copy.rs` takes a backup of a Hub on PostgreSQL, restores it this
+way into a new schema, and starts a Hub that serves its space as before.
 
 ## Managed services
 
@@ -226,7 +324,7 @@ connection pooler must not be used in transaction mode.
 *   **No `PG*` variable.** A Hub configured for PostgreSQL refuses to
     start, and every command that opens the database refuses to run
     (`serve`, `check`, `init-admin`, `backup`, `rotate-keys`,
-    `backend open`, `backend assign`), while any of `PGHOST`,
+    `backend open`, `backend assign`, `db copy`), while any of `PGHOST`,
     `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGPASSFILE`,
     `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`,
     `PGAPPNAME` or `PGOPTIONS` is set, naming it and never its value. The

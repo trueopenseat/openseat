@@ -58,6 +58,10 @@ shown.
 Without the keys, the database's secrets cannot be read and every session
 and token is invalid. Keep a backup's `keys/` as secret as the originals.
 
+On PostgreSQL the database is in the server, and `backup` writes the keys,
+`layout_version` and the `[database]` table, and prints the `pg_dump`
+command for the database: see [postgres.md](./postgres.md#backup-and-restore).
+
 ## Backup
 
 ```bash
@@ -542,6 +546,63 @@ not be read", and so does `openseat deploy --follow <id>` for such a
 deployment. A client of stage 4 or later reads a trigger, a state or a
 protection it does not know and shows it as `unknown`, or leaves the
 protection out.
+
+## Moving to PostgreSQL
+
+An installation on SQLite moves to PostgreSQL with `openseat-hub db copy`
+([postgres.md](./postgres.md#moving-from-sqlite) says what it checks).
+The move, step by step:
+
+1.  Prepare the server, the role, the schema and the password file
+    ([postgres.md](./postgres.md#preparing-the-server)).
+2.  Upgrade to this release and start the Hub once on SQLite, so that its
+    database has this release's migrations; `db copy` refuses a database
+    at another schema version.
+3.  Take a backup, as above.
+4.  Write the new configuration: a copy of `hub.toml` with a `[database]`
+    table of `kind = "postgres"`. Keep `server.data_dir` and
+    `server.keys_dir`: the secrets are sealed by those keys, and the data
+    directory holds the bundles and the installation's id.
+5.  Stop the Hub, and copy:
+
+    ```bash
+    sudo systemctl stop openseat-hub
+    sudo -u openseat openseat-hub db copy --config /etc/openseat/hub.toml \
+        --to /etc/openseat/hub-postgres.toml
+    ```
+
+    It prints the number of tables and rows copied, and writes
+    `<data_dir>/database_moved`.
+6.  Put the new configuration in place of the old one, check it, and
+    start the Hub:
+
+    ```bash
+    sudo mv /etc/openseat/hub.toml /etc/openseat/hub-sqlite.toml
+    sudo mv /etc/openseat/hub-postgres.toml /etc/openseat/hub.toml
+    sudo -u openseat openseat-hub check --config /etc/openseat/hub.toml
+    sudo systemctl start openseat-hub
+    ```
+
+Every space is served as before, without a deployment: its versions,
+settings, secrets, outputs and runs are in PostgreSQL, and its bundles
+and data stay in the data directory. Instances that ran when the Hub
+stopped are adopted as at any restart.
+
+From now on the SQLite database is no longer the installation's. While
+`database_moved` exists, a Hub, `backup` and `rotate-keys` with the old
+configuration refuse with `storage.database_moved`: a Hub started on the
+old file would split the installation in two.
+
+**The way back.** Until the Hub has started on PostgreSQL, go back by
+putting the old configuration in place again and removing
+`<data_dir>/database_moved`: the SQLite file is as it was. Once the Hub
+has written to PostgreSQL, going back to SQLite loses what was written
+since; the copy back to SQLite comes in a later part of stage 5. Back up
+a Hub on PostgreSQL as [postgres.md](./postgres.md#backup-and-restore)
+says.
+
+`tests/e2e/upgrade.sh` moves the upgraded installation this way when the
+run names a PostgreSQL server, and checks that every space is served.
 
 ## Containers
 

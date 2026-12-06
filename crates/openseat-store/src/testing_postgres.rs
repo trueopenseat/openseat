@@ -149,6 +149,17 @@ const MAKE: &str = "CREATE FUNCTION pg_temp.make_hub(role text, password text, s
 
 const CALL_MAKE: &str = "SELECT pg_temp.make_hub($1, $2, $3)";
 
+/// Drops a schema with everything in it and makes it again, empty and
+/// owned by the role. Every name is bound, and quoted by the server.
+const REMAKE: &str = "CREATE FUNCTION pg_temp.remake_schema(role text, schema text)
+    RETURNS void LANGUAGE plpgsql AS $$
+    BEGIN
+        EXECUTE format('DROP SCHEMA %I CASCADE', schema);
+        EXECUTE format('CREATE SCHEMA %I AUTHORIZATION %I', schema, role);
+    END $$";
+
+const CALL_REMAKE: &str = "SELECT pg_temp.remake_schema($1, $2)";
+
 /// Ends every session of a role but the caller's.
 const END_SESSIONS: &str = "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
     WHERE usename = $1 AND pid <> pg_backend_pid()";
@@ -301,6 +312,43 @@ impl TestDatabase {
             .await
             .unwrap();
         conn
+    }
+
+    /// The role's password: for a client program the test runs as an
+    /// operator would, with the password at hand.
+    pub fn password(&self) -> &str {
+        &self.password
+    }
+
+    /// Drops the schema with everything in it and makes it again, empty
+    /// and owned by the role, as an operator does before a restore. The
+    /// role's sessions are ended first.
+    pub async fn remake_schema(&self) {
+        self.end_sessions().await;
+        let mut conn = self.server.admin(DATABASE).await;
+        sqlx::raw_sql(REMAKE).execute(&mut conn).await.unwrap();
+        sqlx::query(CALL_REMAKE)
+            .bind(&self.role)
+            .bind(&self.schema)
+            .execute(&mut conn)
+            .await
+            .expect("the schema is made again");
+        let _ = conn.close().await;
+    }
+
+    /// The arguments and the environment by which a client program of
+    /// PostgreSQL reaches this database as the role, without its password.
+    pub fn client(&self) -> (String, Vec<(&'static str, String)>) {
+        let server = self.server;
+        let arguments = format!(
+            "--host={} --port={} --username={} --dbname={DATABASE}",
+            server.host, server.port, self.role
+        );
+        let mut environment = vec![("PGSSLMODE", server.tls.as_str().to_owned())];
+        if let Some(ca) = &server.ca {
+            environment.push(("PGSSLROOTCERT", ca.display().to_string()));
+        }
+        (arguments, environment)
     }
 
     /// Ends every session of this role: what a server restart does to it.

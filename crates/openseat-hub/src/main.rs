@@ -2,8 +2,8 @@
 
 use clap::{Parser, Subcommand};
 use openseat_hub::{
-    backend_records, backup, check, config, containers, environment, interpreters, rotate_keys,
-    startup,
+    backend_records, backup, check, config, containers, db_copy, environment, interpreters,
+    rotate_keys, startup,
 };
 use openseat_types::api::Timestamp;
 use openseat_types::paths::DEFAULT_CONFIG_FILE;
@@ -66,6 +66,11 @@ enum Command {
         #[command(subcommand)]
         command: BackendCommand,
     },
+    /// Move the database. Run while the Hub is stopped.
+    Db {
+        #[command(subcommand)]
+        command: DbCommand,
+    },
     /// Print the scripts that set a host up for the `podman` backend. The
     /// Hub never runs them: root reads and runs them.
     Containers {
@@ -100,6 +105,23 @@ enum BackendCommand {
         config: ConfigArg,
         /// The backend's name in `[[backends]]`.
         name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum DbCommand {
+    /// Copy the installation's SQLite database into the PostgreSQL
+    /// database of another configuration, and bar the SQLite database
+    /// from then on (`database_moved` in its data directory).
+    Copy {
+        /// The configuration of the installation as it is: its database is
+        /// the SQLite file in its data directory.
+        #[command(flatten)]
+        config: ConfigArg,
+        /// The configuration with `[database] kind = "postgres"` that the
+        /// Hub uses from now on.
+        #[arg(long, value_name = "FILE")]
+        to: PathBuf,
     },
 }
 
@@ -218,6 +240,13 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         } => {
             let config = load_to_open(&config)?;
             print!("{}", backend_records::assign_offline(&config, &name).await?);
+        }
+        Command::Db {
+            command: DbCommand::Copy { config, to },
+        } => {
+            let from = load_to_open(&config)?;
+            let to = load_to_open(&ConfigArg { config: to })?;
+            print!("{}", db_copy::run(&from, &to).await?);
         }
         Command::Containers {
             command:

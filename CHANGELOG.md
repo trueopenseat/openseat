@@ -7021,3 +7021,69 @@ The lease follows C58 (1) to (6).
   - The operator reads only the store's own words.
   - A deleted space's id waits for the deletion of its data row.
 
+### Stage 5, piece 5.1-D1: moving to PostgreSQL, and backup on PostgreSQL
+
+- `openseat-hub db copy --config <file> --to <file>` copies an
+  installation's SQLite database into the PostgreSQL database of another
+  configuration, while the Hub is stopped (C30, C48, C50). It takes the
+  lock a Hub takes on the SQLite file and reads it read-only in one
+  transaction. It makes a PostgreSQL schema that has no table, and takes
+  the schema's `hub` lease with the holder `db-copy` and renews it.
+  Every table but `leases` and `schema_migrations` is copied by column
+  name, in one transaction. Each table is read back from both sides, and
+  the copy commits only when every count and SHA-256 digest is equal and
+  the lease still holds. The SQLite main file and write-ahead log are
+  hashed before and after, and must not change. On success it writes
+  `<data_dir>/database_moved`.
+- It refuses, before anything is written:
+  - a Hub on the SQLite file, or a Hub holding the target's lease
+    (`storage.database_in_use`);
+  - a source or target at another schema version;
+  - a target with rows;
+  - tables or columns other than those this release copies;
+  - a text with U+0000, a text longer than 1024 bytes in an indexed
+    column, or a flag that is neither 0 nor 1. These name the table, the
+    column and the row's id.
+- The store's copy interface, `openseat_store::copy`:
+  - `TABLES`, the 50 copied tables (52 less `leases` and `schema_migrations`) with their columns, kinds and keys;
+  - `differences`, which compares a schema with the list;
+  - `copy`, which streams rows and compares digests;
+  - `SqliteStore::export` and `PgStore::begin_import`, whose `commit`
+    ends with the read of the lease row that ends every write (C57).
+  `tests/write_fence.rs` names the copy as the one writer outside the
+  repositories and checks its order.
+- A Hub on PostgreSQL compares the data directory's installation id with
+  a schema that has tables only once it holds the lease. So a Hub started
+  on the target during a copy waits for the copy, rather than being
+  refused for the id the target's own migrations made. A new schema is
+  still compared before it is migrated.
+- With `database_moved`, `check` with the old configuration reports
+  `MOVED`, and `db copy` with it refuses, as `serve`, `backup` and
+  `rotate-keys` do.
+- `backup` on PostgreSQL writes the keys, `layout_version` and
+  `database.toml`, the `[database]` table without a secret. It prints
+  the `pg_dump` command for the schema, without a password. `postgres.md`
+  says how to restore with `pg_restore` and a list without the schema's
+  own entry (E-14).
+- `tests/e2e/upgrade.sh` moves the upgraded installation into a
+  PostgreSQL server on the machine with `db copy`, and checks:
+  - the old configuration is refused;
+  - every space answers through the Hub on PostgreSQL.
+  The way back restores the backup on SQLite.
+- Docs: `upgrade.md` (moving to PostgreSQL, step by step), `cli.md`
+  (`db copy`, `backup` on PostgreSQL), `postgres.md` (the copy, backup
+  and restore), `troubleshooting.md`.
+- Tests:
+  - `crates/openseat-store/tests/copy.rs`:
+    - the list is the schema of either database's migrations, and fails
+      on a table or column it does not know;
+    - every conformance database is copied with equal digests, or
+      refused for C39;
+    - an export needs the Hub's lock and changes no file;
+    - the copy commits only under the lease.
+  - `crates/openseat-hub/tests/db_copy.rs`:
+    - a copied installation serves on PostgreSQL with its secret, and
+      its old database is barred;
+    - every refusal leaves the target's tables as they were;
+    - a Hub started during a copy waits for it;
+    - a backup on PostgreSQL restores into a Hub that serves as before.

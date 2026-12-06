@@ -2,12 +2,14 @@
 //! `[database]` says (stage 5, pieces 5.1-C2 and its review, C44, C56).
 //!
 //! On PostgreSQL a Hub opens in the order of C44: it connects and checks
-//! the server; reads what the database says of its installation and
-//! compares it with the data directory's, before anything is migrated;
-//! migrates the schema only when it has no table yet; takes the `hub`
-//! lease, waiting up to [`START_WAIT`] for another Hub's to run out; and
-//! only then applies further migrations, so that a newer release started
-//! beside a running Hub never migrates under it.
+//! the server; migrates the schema only when it has no table yet, after
+//! it compared the data directory's installation id with the new schema;
+//! takes the `hub` lease, waiting up to [`START_WAIT`] for another Hub's
+//! (or a `db copy`'s) to run out; then reads what the database says of
+//! its installation and compares it with the data directory's, before
+//! anything is migrated; and only then applies further migrations, so
+//! that a newer release started beside a running Hub never migrates under
+//! it.
 //!
 //! The lease is renewed from the moment it is taken, every
 //! [`RENEW_EVERY`] for [`LEASE_TTL`], also while the Hub migrates and
@@ -186,8 +188,12 @@ async fn open_postgres(
         .await
         .map_err(|e| store_refusal(&e))?;
     // The data directory and the database, before anything is migrated.
+    // A schema with tables is compared under the lease: during a `db
+    // copy` into it the installation's id is the one its migrations made,
+    // until the copy commits, and a Hub started meanwhile waits for the
+    // copy's lease rather than being refused (C30, C48).
+    let data_dir = layout.data_dir();
     let checked = async {
-        let data_dir = layout.data_dir();
         let kept = read_kept(data_dir)?;
         if kept.is_none() && layout.database().exists() {
             return Err(with_code(
@@ -204,19 +210,19 @@ async fn open_postgres(
             .peek_installation()
             .await
             .map_err(|e| store_refusal(&e))?;
-        let adopt = compare_installation(kept.as_deref(), &peek, data_dir)?;
         // A new schema is migrated before the lease, which lives in it.
         if !peek.tables {
+            compare_installation(kept.as_deref(), &peek, data_dir)?;
             store
                 .migrate(now, None)
                 .await
                 .map_err(|e| store_refusal(&e))?;
         }
-        Ok(adopt)
+        Ok(kept)
     }
     .await;
-    let adopt = match checked {
-        Ok(adopt) => adopt,
+    let kept = match checked {
+        Ok(kept) => kept,
         Err(why) => {
             store.close().await;
             return Err(why);
@@ -232,11 +238,24 @@ async fn open_postgres(
     };
     // Renewed from now on, also while the schema is migrated (C56).
     let holding = Holding::start(DatabaseKind::Postgres, hold);
-    // Under the lease: no other Hub uses the schema while it changes.
-    if let Err(e) = store.migrate(now, adopt.as_deref()).await {
+    // Under the lease: the installation is compared before anything is
+    // migrated, and no other Hub uses the schema while it changes.
+    let migrated = async {
+        let peek = store
+            .peek_installation()
+            .await
+            .map_err(|e| store_refusal(&e))?;
+        let adopt = compare_installation(kept.as_deref(), &peek, data_dir)?;
+        store
+            .migrate(now, adopt.as_deref())
+            .await
+            .map_err(|e| store_refusal(&e))
+    }
+    .await;
+    if let Err(why) = migrated {
         holding.release().await;
         store.close().await;
-        return Err(store_refusal(&e));
+        return Err(why);
     }
     Ok(Opened {
         store: hub_store,
@@ -383,7 +402,7 @@ async fn keep_installation(store: &HubStore, data_dir: &Path) -> Result<(), Stri
 
 /// Writes `text` into `file` for its owner alone, whole or not at all: a
 /// file beside it, synced, then renamed over it (C56).
-fn write_private(file: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn write_private(file: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let failed = |e: std::io::Error| format!("{} cannot be written: {e}", file.display());

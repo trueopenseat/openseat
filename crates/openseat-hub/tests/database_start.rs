@@ -117,11 +117,13 @@ fn each_pg_variable_set_alone_refuses_every_command_that_opens_the_database() {
     // Every command that opens the database, not only `serve`.
     let backup = dir.path().join("backup");
     let backup = backup.to_str().unwrap();
+    let to = config.to_str().unwrap();
     for args in [
         &["check"][..],
         &["init-admin"],
         &["backup", backup],
         &["rotate-keys"],
+        &["db", "copy", "--to", to],
     ] {
         let all = refused(hub(&config, args, &[("PGPASSWORD", SECRET)]));
         assert!(
