@@ -7959,3 +7959,24 @@ point; these are the ones of the lease and the work gate.
   the source's data directory is there and not empty: the data never
   left it.
 - The documents say where the 8 GiB bound is checked from each side.
+
+### Stage 4, piece 4.3-L: from the runs on a test host with Podman 5.7
+
+- `tests/research/podman-43f.sh`: the Hub's tests (NEUTRAL, CUJ, MOVE) run
+  as the Hub's user from the checkout; where a parent of the checkout
+  (a home of mode 0750) does not let that user pass, the script gives it
+  a traverse-only access entry for the run and takes it back at the end.
+  Calls of the runtime user's and the Hub's user's helpers are bounded by
+  `CALL_LIMIT` (`timeout` cannot run a shell function). A failed listing
+  of a test program says why.
+- The neutral suite runs in an image of its own,
+  `tests/images/podman-neutral.Containerfile` (Python 3.13 on glibc, uv),
+  since on Alpine the Shiny fixture's `libsass` has no wheel and needs a
+  compiler. The other sections keep the Alpine test image.
+- `e2e_images` reads the store's ids needed with the Hub stopped (the Hub
+  holds its SQLite file while it runs); CUJ-HUB-UNKEPT waits for the
+  Hub's clean-up. `e2e_unstable_parts` sets its copied content types to
+  0644 whatever the checkout's mode.
+- On the test host (Ubuntu 26.04, x86_64, Podman 5.7.0 accepted by the
+  switch): NEUTRAL 42 tests run, 0 failed; CUJ-HUB 17 checks passed;
+  MOVE 15 passed; the earlier sections passed in the run before.
