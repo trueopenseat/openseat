@@ -6276,6 +6276,29 @@ The `podman` kind after its first review (C134).
   Hub's. The real-Podman suite now also checks adoption by a second backend
   object built from the first one's record. The research script prints a
   failed suite's whole panic message, `left` and `right` included.
+- After the fifth run on a real Podman and the third review (C137): a stop
+  now sends TERM, waits for the rest of the grace period counted from the
+  request and only then sends KILL, so an instance is never killed before
+  its grace has passed. A start refused because its id is in use (by a
+  running instance, a container of this Hub or a runtime directory) is
+  refused before anything is made and touches nothing of the first
+  instance. The allowed-network probe needs a listener of the Hub on an
+  address of the host before it calls the network closed (C137(1)). Not
+  seen is not gone (C137(2)): an access list that cannot be read fails the
+  second look and the Hub socket's bind, a container deleted with force
+  leaves a note of its scope that a later Hub still decides by, and a
+  restart of the user manager only makes the kind look again. A removal
+  refuses a space's data directory made meanwhile and finds the directory
+  left (C137(3)). The installation id is written whole and linked into
+  place (C137(4)). The probes of `check` before the first start carry the
+  fixed label `hub-check` and are cleaned by the Hub (C137(5)). The memory
+  probe counts a kill only when Podman reports its own container killed
+  for memory (C137(6)). The conformance suite lets the runtime set
+  environment variables only by the kind's own rule, which only the podman
+  test sets, and fake tests skipped as root say so (C137(7)). Signal 0 is
+  not a source of liveness when another process has conmon's pid, the CPU
+  quota is also found on a group above the instance's, and `check` refuses
+  any tree the Hub cannot write.
 
 ### Run states: changed after their third review and a hosted CI failure (C136)
 

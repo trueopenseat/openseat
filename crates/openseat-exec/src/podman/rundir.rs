@@ -27,6 +27,9 @@ use std::path::Path;
 pub const ENV_FILE: &str = "env";
 /// The name of the exit record in a runtime directory.
 pub const EXIT_FILE: &str = "exit";
+/// The Hub's note of a container it deleted with force: the path of its
+/// scope (C137(2)).
+pub const DELETED_FILE: &str = "hub-deleted";
 
 const ACL_VERSION: u32 = 2;
 const USER_OBJ: u16 = 0x01;
@@ -231,6 +234,71 @@ pub fn remove_env(dir: &Path) {
 /// the Hub fails it: the caller then has maintenance empty it.
 pub fn remove(parent: &Path, name: &str) -> io::Result<()> {
     crate::hub_dir::remove(parent, name)
+}
+
+/// Notes in the runtime directory `dir` that the Hub deletes its
+/// container with force, with the path of its scope and whether the Hub
+/// read that scope before (`seen`). The file is the Hub's: one of that
+/// name the workload left is removed first.
+pub fn note_deleted(dir: &Path, scope: &str, seen: bool) -> io::Result<()> {
+    if scope.contains('\n') {
+        return Err(io::Error::other("a scope's path with a line break"));
+    }
+    let fd = open_dir(dir)?;
+    match rustix::fs::unlinkat(&fd, DELETED_FILE, AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let file = rustix::fs::openat(
+        &fd,
+        DELETED_FILE,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?;
+    let text = format!("{} {scope}\n", u8::from(seen));
+    let mut file = std::fs::File::from(file);
+    io::Write::write_all(&mut file, text.as_bytes())?;
+    file.sync_all()
+}
+
+/// The note of [`note_deleted`] in `dir`: `None` when there is none. A
+/// note that is not this process's user's (the Hub's), or not one, is an
+/// error: not seen is not gone.
+pub fn read_deleted(dir: &Path) -> io::Result<Option<(String, bool)>> {
+    let hub = rustix::process::geteuid().as_raw();
+    let fd = open_dir(dir)?;
+    let file = match rustix::fs::openat(
+        &fd,
+        DELETED_FILE,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(file) => file,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let stat = rustix::fs::fstat(&file)?;
+    if stat.st_uid != hub || (stat.st_mode & 0o170_000) != 0o100_000 || stat.st_nlink != 1 {
+        return Err(io::Error::other("the note of the delete is not the Hub's"));
+    }
+    let mut text = String::new();
+    io::Read::read_to_string(
+        &mut io::Read::take(std::fs::File::from(file), 4096),
+        &mut text,
+    )?;
+    let line = text.trim_end_matches('\n');
+    let (seen, path) = line
+        .split_once(' ')
+        .ok_or_else(|| io::Error::other("the note of the delete is not one"))?;
+    let seen = match seen {
+        "1" => true,
+        "0" => false,
+        _ => return Err(io::Error::other("the note of the delete is not one")),
+    };
+    if !path.starts_with('/') || path.contains('\n') {
+        return Err(io::Error::other("the note of the delete is not one"));
+    }
+    Ok(Some((path.to_owned(), seen)))
 }
 
 /// The access-control list a path has, as the kernel holds it.

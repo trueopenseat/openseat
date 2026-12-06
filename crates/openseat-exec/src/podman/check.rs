@@ -98,6 +98,9 @@ pub struct Host {
     /// `kill(pid, 0)`: one of the sources of liveness (C134(1)).
     pub signal: crate::podman::lifetime::Signal,
     pub addresses: Arc<dyn Fn() -> Result<Vec<IpAddr>, String> + Send + Sync>,
+    /// Opens the allowed network's probe's listener on an address of the
+    /// host (C137(1)).
+    pub listen: crate::podman::establish::Listen,
 }
 
 impl std::fmt::Debug for Host {
@@ -138,6 +141,7 @@ impl Host {
             show: netrules::systemctl(),
             signal: crate::podman::lifetime::kill_zero(),
             addresses: Arc::new(host::host_addresses),
+            listen: Arc::new(|a| std::net::TcpListener::bind(std::net::SocketAddr::new(a, 0))),
         }
     }
 }
@@ -514,8 +518,19 @@ pub fn check_writable(host: &Host) -> Result<(), String> {
         &host.trees.logs,
         &host.trees.transfer,
     ] {
-        if let Err(rustix::io::Errno::ROFS) = rustix::fs::access(dir, rustix::fs::Access::WRITE_OK)
+        let written = rustix::fs::access(dir, rustix::fs::Access::WRITE_OK);
+        if let Err(e) = written
+            && e != rustix::io::Errno::ROFS
         {
+            // Any other refusal fails now too, not at the first start
+            // (D4 of the second review of 4.3-F).
+            return Err(format!(
+                "the Hub cannot write {}: {e}; the set-up gives it the podman kind's trees \
+                 (`openseat-hub containers setup`)",
+                dir.display()
+            ));
+        }
+        if let Err(rustix::io::Errno::ROFS) = written {
             return Err(format!(
                 "{} is read-only for the Hub: its unit does not let it write the podman kind's \
                  trees (`ProtectSystem=strict` without `ReadWritePaths=-{} -{}`, which the \
@@ -553,6 +568,34 @@ pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [D4 of the second review of 4.3-F] A tree the Hub cannot write
+    /// refuses the backend at its start, whatever the kernel's answer, not
+    /// only a read-only file system. Mutation caught: only `EROFS` refused.
+    #[test]
+    fn a_tree_the_hub_cannot_write_is_refused() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut host = Host::installed();
+        host.trees = Trees::at(&root.path().join("d"), &root.path().join("r"));
+        for dir in [
+            &host.trees.run_i,
+            &host.trees.run_h,
+            &host.trees.logs,
+            &host.trees.transfer,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        check_writable(&host).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&host.trees.logs, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let e = check_writable(&host).unwrap_err();
+        assert!(e.contains("cannot write"), "{e}");
+        std::fs::remove_dir(&host.trees.transfer).unwrap();
+        assert!(check_writable(&host).is_err());
+    }
 
     #[test]
     fn the_peer_is_the_runtime_user_and_neither_root_nor_the_hub() {
