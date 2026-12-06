@@ -96,6 +96,17 @@ pub fn insert_unnest(table: &str, columns: &[(&str, &str)]) -> Option<Built> {
     )))
 }
 
+/// `INSERT INTO <table> (<columns>) VALUES (?, …)` for SQLite: one bound
+/// value per column, in the order of `columns`.
+pub fn insert_values(table: &str, columns: &[&str]) -> Option<Built> {
+    let marks = vec!["?"; columns.len()].join(", ");
+    Some(Built(format!(
+        "INSERT INTO {} ({}) VALUES ({marks})",
+        quoted(table)?,
+        list(columns)?
+    )))
+}
+
 /// The query of a built statement, on Postgres.
 #[cfg(feature = "postgres")]
 pub(crate) fn pg(
@@ -141,6 +152,12 @@ mod tests {
                 .text(),
             "INSERT INTO \"t\" (\"a\", \"b\") SELECT * FROM unnest($1::bigint[], $2::text[])"
         );
+        assert_eq!(
+            insert_values("t", &["a", "only"]).unwrap().text(),
+            "INSERT INTO \"t\" (\"a\", \"only\") VALUES (?, ?)"
+        );
+        assert!(insert_values("t", &[]).is_none());
+        assert!(insert_values("t", &["a); DROP TABLE x; --"]).is_none());
         assert_eq!(
             count_rows("t").unwrap().text(),
             "SELECT count(*) AS n FROM \"t\""

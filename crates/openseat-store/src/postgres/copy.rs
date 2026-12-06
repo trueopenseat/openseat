@@ -1,5 +1,7 @@
-//! The Postgres side of a copy between databases (stage 5, piece 5.1-D1;
-//! C30, C50): one transaction that writes every table.
+//! The Postgres side of a copy between databases (stage 5, pieces 5.1-D1
+//! and 5.1-D2; C30, C50, C51): one transaction that writes every table
+//! ([`PgImport`]), or, for the copy back to SQLite, one `REPEATABLE READ`
+//! transaction that only reads ([`PgExport`]).
 //!
 //! The copy is the one writer of the store outside its repositories, and
 //! it keeps their rule (C56, C57(1)): it begins only while this store
@@ -13,7 +15,7 @@
 use super::leases::{HUB_LEASE, not_held_on_the_server, read_lease_for_commit};
 use super::{PgStore, map_error, sql};
 use crate::copy::{
-    ColumnKind, CopyError, Digest, Digester, Row, TableSpec, Target, Value, differences,
+    ColumnKind, CopyError, Digest, Digester, Row, Source, TableSpec, Target, Value, differences,
 };
 use crate::ident;
 use futures_util::TryStreamExt;
@@ -47,6 +49,11 @@ const USER_NUMBERS: &str = "SELECT last FROM user_numbers";
 const CLEAR_EXTERNAL_IDS: &str = "DELETE FROM external_ids";
 const CLEAR_USER_NUMBERS: &str = "DELETE FROM user_numbers";
 const CLEAR_INSTALLATION: &str = "DELETE FROM installation";
+
+/// The copy back reads every table in one snapshot, and writes nothing
+/// (C51).
+const BEGIN_SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+const END_SNAPSHOT: &str = "ROLLBACK";
 
 /// How many rows one insert writes.
 const BATCH: usize = 1000;
@@ -387,15 +394,142 @@ impl Target for PgImport {
     }
 
     async fn digest(&mut self, table: &'static TableSpec) -> Result<Digest, CopyError> {
+        digest_on(self.conn(), table).await
+    }
+}
+
+/// A Postgres schema read for a copy back to SQLite (stage 5, piece
+/// 5.1-D2; C51): one `REPEATABLE READ`, read-only transaction, so that
+/// every table and its digest are read in one snapshot. The caller holds
+/// the `hub` lease, so that no Hub writes meanwhile.
+pub struct PgExport {
+    conn: Option<PgConnection>,
+    schema_version: i64,
+    installation_id: String,
+}
+
+impl PgStore {
+    /// Begins the read of a copy back from this schema, whose tables and
+    /// columns must be those of [`crate::copy::TABLES`]. The caller holds
+    /// the `hub` lease ([`PgStore::hold_hub`]); without it nothing begins.
+    pub async fn begin_export(&self) -> Result<PgExport, CopyError> {
+        if self.inner.fence.server_check().is_none() {
+            return Err(CopyError::Refused(format!(
+                "the copy does not hold the source's `{HUB_LEASE}` lease"
+            )));
+        }
+        let found = differences(&self.schema().await?);
+        if !found.is_empty() {
+            return Err(CopyError::Refused(format!(
+                "the PostgreSQL schema's tables are not those this release copies: {}",
+                found.join("; ")
+            )));
+        }
+        let conn = self.lease_connection().await?;
+        let mut export = PgExport {
+            conn: Some(conn),
+            schema_version: 0,
+            installation_id: String::new(),
+        };
+        let opened = async {
+            let conn = export.conn();
+            for statement in [BEGIN_SNAPSHOT, NO_STATEMENT_TIMEOUT, NO_IDLE_LIMIT] {
+                sql(statement).execute(&mut *conn).await.map_err(failed)?;
+            }
+            let version = super::migrate::applied(conn).await?.unwrap_or(0);
+            let id = super::migrate::installation_id(conn).await?;
+            Ok::<_, CopyError>((version, id))
+        }
+        .await;
+        match opened {
+            Ok((version, Some(id))) => {
+                export.schema_version = version;
+                export.installation_id = id;
+                Ok(export)
+            }
+            Ok((_, None)) => {
+                export.finish().await;
+                Err(CopyError::Refused(
+                    "the PostgreSQL schema holds no installation: there is nothing to copy"
+                        .to_owned(),
+                ))
+            }
+            Err(e) => {
+                export.finish().await;
+                Err(e)
+            }
+        }
+    }
+}
+
+impl PgExport {
+    fn conn(&mut self) -> &mut PgConnection {
+        self.conn
+            .as_mut()
+            .expect("the connection lives until the export ends")
+    }
+
+    /// The number of the newest migration the schema has.
+    pub fn schema_version(&self) -> i64 {
+        self.schema_version
+    }
+
+    /// The installation's id the schema holds.
+    pub fn installation_id(&self) -> &str {
+        &self.installation_id
+    }
+
+    /// Ends the read and closes the connection.
+    pub async fn finish(mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            let _ = sql(END_SNAPSHOT).execute(&mut conn).await;
+            let _ = conn.close().await;
+        }
+    }
+}
+
+impl Source for PgExport {
+    /// Every value of Postgres can be stored in SQLite: nothing is
+    /// refused here (C51). The digest compares what was written.
+    async fn export(
+        &mut self,
+        table: &'static TableSpec,
+        to: mpsc::Sender<Row>,
+    ) -> Result<u64, CopyError> {
         let select = ident::select_ordered(table.name, &table.column_names(), table.key)
             .ok_or_else(|| unquotable(table))?;
-        let mut digester = Digester::new();
         let mut rows = ident::pg(&select).fetch(self.conn());
+        let mut count = 0;
         while let Some(row) = rows.try_next().await.map_err(failed)? {
-            digester.add(&read_row(table, &row).map_err(failed)?);
+            let row = read_row(table, &row).map_err(failed)?;
+            if to.send(row).await.is_err() {
+                return Err(CopyError::Store(crate::repo::StoreError::Unavailable(
+                    "the target stopped taking rows".to_owned(),
+                )));
+            }
+            count += 1;
         }
-        Ok(digester.finish())
+        Ok(count)
     }
+
+    async fn digest(&mut self, table: &'static TableSpec) -> Result<Digest, CopyError> {
+        digest_on(self.conn(), table).await
+    }
+}
+
+/// The digest of `table`, read in the order of its key on `conn`.
+async fn digest_on(
+    conn: &mut PgConnection,
+    table: &'static TableSpec,
+) -> Result<Digest, CopyError> {
+    let select = ident::select_ordered(table.name, &table.column_names(), table.key)
+        .ok_or_else(|| unquotable(table))?;
+    let mut digester = Digester::new();
+    let mut rows = ident::pg(&select).fetch(conn);
+    while let Some(row) = rows.try_next().await.map_err(failed)? {
+        digester.add(&read_row(table, &row).map_err(failed)?);
+    }
+    Ok(digester.finish())
 }
 
 #[cfg(test)]

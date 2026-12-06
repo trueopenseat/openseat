@@ -1,6 +1,7 @@
-//! The copy between databases (stage 5, piece 5.1-D1): the compiled-in
-//! list of tables against the schema the migrations make, and copies to
-//! Postgres of every database the conformance suite writes on SQLite.
+//! The copy between databases (stage 5, pieces 5.1-D1 and 5.1-D2): the
+//! compiled-in list of tables against the schema the migrations make,
+//! copies to Postgres of every database the conformance suite writes on
+//! SQLite, and the copy back of each into a new SQLite file.
 //!
 //! The Postgres tests use the server `OPENSEAT_TEST_POSTGRES` names; they
 //! say they are skipped without one, and fail where
@@ -128,6 +129,102 @@ async fn an_export_needs_the_hub_s_lock_and_changes_no_file() {
     );
     // A Hub opens it again.
     SqliteStore::open(&path, NOW).await.unwrap().close().await;
+}
+
+/// Every table's digest, read from the SQLite database at `path`.
+async fn digests(path: &Path) -> Vec<copy::Digest> {
+    let mut export = SqliteStore::export(path).await.unwrap();
+    let mut found = Vec::new();
+    for table in TABLES {
+        found.push(copy::Source::digest(&mut export, table).await.unwrap());
+    }
+    assert!(export.finish().await.unwrap());
+    found
+}
+
+/// C51: the copy back's target is a new file. Its place is held by the
+/// lock a Hub takes; it is made beside its place, filled and committed
+/// there, and renamed into place whole; nothing is at the place before.
+/// A file or a side file at the place is in the way. Here the source is
+/// another SQLite database, so that the target is tried without a server.
+#[tokio::test]
+async fn a_copy_back_makes_a_new_file_and_puts_it_in_place_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.db");
+    let store = SqliteStore::open(&source, NOW).await.unwrap();
+    openseat_store::repo::UserRepo::insert_user(
+        &store,
+        &openseat_store::conformance::user("someone"),
+    )
+    .await
+    .unwrap();
+    let id = store.installation_id().await.unwrap();
+    store.close().await;
+    drop(store);
+
+    let place = dir.path().join("hub.db");
+    // A Hub on the place refuses the copy.
+    let hub = SqliteStore::open(&place, NOW).await.unwrap();
+    assert!(matches!(
+        SqliteStore::lock_target(&place),
+        Err(CopyError::InUse(_))
+    ));
+    hub.close().await;
+    drop(hub);
+    let target = SqliteStore::lock_target(&place).unwrap();
+    assert!(
+        target.in_the_way().contains(&place),
+        "{:?}",
+        target.in_the_way()
+    );
+    // And the Hub cannot open the place while the copy holds it.
+    assert!(SqliteStore::open(&place, NOW).await.is_err());
+    target.release();
+    for file in [
+        place.clone(),
+        dir.path().join("hub.db-wal"),
+        dir.path().join("hub.db-shm"),
+    ] {
+        let _ = std::fs::remove_file(file);
+    }
+    std::fs::write(dir.path().join("hub.db-wal"), b"left over").unwrap();
+    let target = SqliteStore::lock_target(&place).unwrap();
+    assert_eq!(target.in_the_way(), vec![dir.path().join("hub.db-wal")]);
+    std::fs::remove_file(dir.path().join("hub.db-wal")).unwrap();
+    assert!(target.in_the_way().is_empty());
+
+    // An import abandoned leaves nothing.
+    let import = target.begin_import(NOW).await.unwrap();
+    import.abandon().await;
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("hub.db") && name != "hub.db.lock")
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    // An import committed is not in place until it is published.
+    let mut export = SqliteStore::export(&source).await.unwrap();
+    let mut import = target.begin_import(NOW).await.unwrap();
+    let copied = copy::copy(&mut export, &mut import).await.unwrap();
+    assert!(export.finish().await.unwrap());
+    import.commit().await.unwrap();
+    assert!(!place.exists());
+    target.publish(import).await.unwrap();
+    assert!(place.is_file());
+    let side: Vec<_> = target.in_the_way();
+    assert_eq!(side, vec![place.clone()], "only the database, whole");
+    target.release();
+    assert_eq!(digests(&place).await, digests(&source).await);
+    assert!(
+        copied
+            .tables
+            .iter()
+            .any(|(name, d)| *name == "users" && d.rows == 1)
+    );
+    let store = SqliteStore::open(&place, NOW).await.unwrap();
+    assert_eq!(store.installation_id().await.unwrap(), id);
+    store.close().await;
 }
 
 #[cfg(feature = "postgres")]
@@ -310,6 +407,95 @@ mod on_postgres {
         assert!(copied + refused.len() == databases as usize);
         assert!(copied > 60, "{copied} of {databases} copied");
         assert!(rows > 500, "{rows} rows");
+    }
+
+    /// Copies the schema of `source` back into a new SQLite file at
+    /// `place`, as `db copy` does, holding the source's `hub` lease.
+    async fn copy_back(source: &PgStore, place: &Path) -> Result<copy::Copied, CopyError> {
+        let target = SqliteStore::lock_target(place)?;
+        let lease = source.hold_hub("db-copy test", TIMING).await?;
+        let copied = async {
+            let mut export = source.begin_export().await?;
+            let mut import = target.begin_import(NOW).await?;
+            let copied = copy::copy(&mut export, &mut import).await;
+            export.finish().await;
+            match copied {
+                Ok(copied) => {
+                    import.commit().await?;
+                    target.publish(import).await?;
+                    Ok(copied)
+                }
+                Err(e) => {
+                    import.abandon().await;
+                    Err(e)
+                }
+            }
+        }
+        .await;
+        lease.release().await?;
+        target.release();
+        copied
+    }
+
+    /// C51, the store's part of the [5.1-D2] line: every database of the
+    /// conformance suite that goes to Postgres comes back into a new SQLite
+    /// file with every table's count and digest equal to the first SQLite
+    /// database's. The export reads nothing without the source's lease.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_copied_database_comes_back_to_a_new_sqlite_file_unchanged() {
+        let Some(server) =
+            server("every_copied_database_comes_back_to_a_new_sqlite_file_unchanged").await
+        else {
+            return;
+        };
+        let dir = Arc::new(tempfile::tempdir().unwrap());
+        let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let expect = openseat_store::conformance::Expectations {
+            nul_in_text: openseat_store::conformance::Outcome::Kept,
+            long_indexed_text: openseat_store::conformance::Outcome::Kept,
+        };
+        openseat_store::conformance::run(
+            || {
+                let dir = Arc::clone(&dir);
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async move {
+                    SqliteStore::open(&dir.path().join(format!("{n}.db")), NOW)
+                        .await
+                        .unwrap()
+                }
+            },
+            expect,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let databases = counter.load(std::sync::atomic::Ordering::Relaxed);
+        let mut back = 0;
+        for n in 0..databases {
+            let source = dir.path().join(format!("{n}.db"));
+            let (_made, middle) = fresh(server).await;
+            if n == 0 {
+                match middle.begin_export().await {
+                    Err(CopyError::Refused(why)) => assert!(why.contains("lease"), "{why}"),
+                    other => panic!("{:?}", other.map(|_| ())),
+                }
+            }
+            if copy_into(&source, &middle).await.is_err() {
+                // Refused for C39: the first test says why.
+                middle.close().await;
+                continue;
+            }
+            let place = dir.path().join(format!("{n}-back.db"));
+            let copied = copy_back(&middle, &place).await.unwrap();
+            middle.close().await;
+            assert_eq!(copied.tables.len(), TABLES.len());
+            assert_eq!(
+                digests(&place).await,
+                digests(&source).await,
+                "database {n}"
+            );
+            back += 1;
+        }
+        assert!(back > 60, "{back} of {databases} came back");
     }
 
     /// The copy keeps the rule of every write on Postgres (C56, C57): it
