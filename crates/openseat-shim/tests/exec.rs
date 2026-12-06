@@ -908,6 +908,51 @@ fn a_log_socket_that_goes_away_does_not_end_the_workload() {
     assert!(!text.contains("two"), "{text}");
 }
 
+/// C139, DH5: a Hub that is frozen (it listens and reads nothing) holds
+/// the workload's writes to its log no longer than the shim's write
+/// timeout: the connection is dropped, what comes is counted as lost,
+/// and the workload ends as it would. Mutation caught: no write timeout
+/// (the workload waits on its write until its time limit).
+#[test]
+fn a_frozen_hub_does_not_hold_the_workload() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("l");
+    let listener = std::os::unix::net::UnixListener::bind(&log).unwrap();
+    let scratch = dir.path().join("scratch");
+    std::fs::create_dir(&scratch).unwrap();
+    envfile::write(dir_fd(&scratch).as_fd(), "env", &BTreeMap::new(), 0o600).unwrap();
+    let began = Instant::now();
+    let mut child = Command::new(&*SHIM)
+        .args(["exec", "--env"])
+        .arg(scratch.join("env"))
+        .arg("--log")
+        .arg(&log)
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            "head -c 8000000 /dev/zero; echo done",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // Accepted and never read: the socket's buffer fills.
+    let (held, _) = listener.accept().unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if began.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            panic!("the workload was held by a Hub that reads nothing");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(status.code(), Some(0));
+    drop(held);
+}
+
 // ------------------------------------------------------------------- maint
 
 fn maint(args: &[&Path]) -> Output {

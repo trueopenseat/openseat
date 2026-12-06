@@ -153,6 +153,9 @@ pub fn make(
                         size: config.limits.output_size.as_bytes(),
                         files: u64::from(config.limits.output_files),
                     },
+                    // The runner's limit, which the configuration file does
+                    // not set: its one value (C139(3)).
+                    run_log_limit: openseat_types::spec::RUN_LOG_LIMIT,
                 },
                 records,
             ))

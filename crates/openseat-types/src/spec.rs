@@ -61,6 +61,12 @@ pub struct InstanceSpec {
     pub image: Option<String>,
 }
 
+/// The most a run may write to its log by default, in bytes (the runner's
+/// `runs.log_limit`): a run that writes more is stopped and its log cut.
+/// The kinds that keep a run's log themselves cut it a little above it
+/// (C139(3)).
+pub const RUN_LOG_LIMIT: u64 = 64 * 1024 * 1024;
+
 /// Everything a backend needs to start one run of a job. Placeholders are
 /// already replaced. A run has an instance id of its own: its unit, its
 /// runtime directory and its log are named by it.

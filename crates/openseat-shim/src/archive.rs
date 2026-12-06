@@ -42,6 +42,21 @@ pub const REFUSAL: &str = "refusal";
 /// The most characters of a refusal written to [`REFUSAL`].
 pub const REFUSAL_MAX: usize = 1024;
 
+/// The exit status of a `maint pack` whose reading of the tree or writing
+/// of the archive failed for a reason that is not the tree's content
+/// (C139(4)): a fault of that side, which may be tried again; no
+/// [`REFUSAL`] is written.
+pub const PACK_FAULT: u8 = 6;
+/// The exit status of a `maint pack` that found the disk or a quota full
+/// while it wrote the archive (C139(4)); no [`REFUSAL`] is written.
+pub const PACK_NO_SPACE: u8 = 7;
+
+/// The first field of a [`REFUSAL`] of the tree's content.
+pub const REFUSED_CONTENT: &str = "content: ";
+/// The first field of a [`REFUSAL`] at a limit of size or entries.
+pub const REFUSED_LIMIT: &str = "limit: ";
+
+use crate::RefusalKind;
 use crate::names;
 use crate::walk::{self, Kind};
 use rustix::fs::{FileType, Gid, Mode, OFlags, Timespec, Timestamps, Uid};
@@ -130,8 +145,10 @@ fn split_name(name: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 fn write_all(out: &mut impl Write, bytes: &[u8], entry: &str) -> Result<(), Refusal> {
-    out.write_all(bytes)
-        .map_err(|e| Refusal::new(entry, format!("cannot be written to the archive: {e}")))
+    out.write_all(bytes).map_err(|e| {
+        Refusal::new(entry, format!("cannot be written to the archive: {e}"))
+            .of(RefusalKind::of_write(&e))
+    })
 }
 
 fn padding(size: u64) -> usize {
@@ -178,8 +195,12 @@ pub fn pack(
             // Never given by a walk with the archive's rules.
             Kind::Socket => Err(entry.refuse("is a socket, a pipe or a device")),
             Kind::Link => {
-                let target = rustix::fs::readlinkat(entry.parent, entry.name, Vec::new())
-                    .map_err(|e| entry.refuse(format!("cannot be read: {e}")))?;
+                let target =
+                    rustix::fs::readlinkat(entry.parent, entry.name, Vec::new()).map_err(|e| {
+                        entry
+                            .refuse(format!("cannot be read: {e}"))
+                            .of(RefusalKind::of_errno(e))
+                    })?;
                 let target = target.as_bytes();
                 if target.len() > MAX_LINK {
                     return Err(entry.refuse(format!(
@@ -204,13 +225,20 @@ pub fn pack(
                              {MAX_HOLES} bytes an archive writes out"
                         )));
                     }
-                    Err(e) => return Err(entry.refuse(format!("cannot be read: {e}"))),
+                    Err(e) => {
+                        return Err(entry
+                            .refuse(format!("cannot be read: {e}"))
+                            .of(RefusalKind::of_io(&e)));
+                    }
                 }
                 let h = header(&name, b'0', mode, size, mtime, &[]).ok_or_else(too_long)?;
                 write_all(out, &h, &shown)?;
                 let mut source = std::fs::File::from(file).take(size);
-                let copied = io::copy(&mut source, out)
-                    .map_err(|e| entry.refuse(format!("cannot be copied into the archive: {e}")))?;
+                let copied = io::copy(&mut source, out).map_err(|e| {
+                    entry
+                        .refuse(format!("cannot be copied into the archive: {e}"))
+                        .of(RefusalKind::of_write(&e))
+                })?;
                 if copied != size {
                     return Err(entry.refuse("changed while it was packed"));
                 }
@@ -220,8 +248,10 @@ pub fn pack(
     })?;
     write_all(out, &zeros, "")?;
     write_all(out, &zeros, "")?;
-    out.flush()
-        .map_err(|e| Refusal::new("", format!("the archive cannot be written: {e}")))?;
+    out.flush().map_err(|e| {
+        Refusal::new("", format!("the archive cannot be written: {e}"))
+            .of(RefusalKind::of_write(&e))
+    })?;
     Ok(summary)
 }
 
@@ -358,7 +388,10 @@ fn read_block(input: &mut impl Read) -> Result<Option<[u8; BLOCK]>, Refusal> {
             Ok(0) => return Err(Refusal::new("", "the archive ends inside a block")),
             Ok(n) => done += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(Refusal::new("", format!("the archive cannot be read: {e}"))),
+            Err(e) => {
+                return Err(Refusal::new("", format!("the archive cannot be read: {e}"))
+                    .of(RefusalKind::of_io(&e)));
+            }
         }
     }
     Ok(Some(block))
@@ -383,11 +416,13 @@ fn close(
 ) -> Result<(), Refusal> {
     if let Some(mode) = open.mode {
         if let Some((uid, gid)) = owner {
-            rustix::fs::fchown(&open.fd, Some(uid), Some(gid))
-                .map_err(|e| refuse(format!("cannot be given its owner: {e}")))?;
+            rustix::fs::fchown(&open.fd, Some(uid), Some(gid)).map_err(|e| {
+                refuse(format!("cannot be given its owner: {e}")).of(RefusalKind::of_errno(e))
+            })?;
         }
-        rustix::fs::fchmod(&open.fd, Mode::from_bits_truncate(mode))
-            .map_err(|e| refuse(format!("cannot be given its mode: {e}")))?;
+        rustix::fs::fchmod(&open.fd, Mode::from_bits_truncate(mode)).map_err(|e| {
+            refuse(format!("cannot be given its mode: {e}")).of(RefusalKind::of_errno(e))
+        })?;
     }
     Ok(())
 }
@@ -454,7 +489,8 @@ pub fn unpack_as(
             return Err(refuse(format!(
                 "is one entry more than the {} allowed",
                 limits.max_entries
-            )));
+            ))
+            .of(RefusalKind::Limit));
         }
         let kind = match h.kind {
             b'0' | 0 => Kind::File,
@@ -505,7 +541,8 @@ pub fn unpack_as(
                 return Err(refuse(format!(
                     "makes the tree larger than the {} bytes allowed",
                     limits.max_bytes
-                )));
+                ))
+                .of(RefusalKind::Limit));
             }
         }
         // Leave the directories the entry is not in; open those it is in.
@@ -541,7 +578,7 @@ pub fn unpack_as(
         let parent = stack.last().map_or(into, |open| open.fd.as_fd());
         let made = |e: Errno| match e {
             Errno::EXIST => refuse("is in the archive twice, or is in the tree already".to_owned()),
-            e => refuse(format!("cannot be made: {e}")),
+            e => refuse(format!("cannot be made: {e}")).of(RefusalKind::of_errno(e)),
         };
         let mode = h.mode & 0o777;
         match kind {
@@ -585,16 +622,19 @@ pub fn unpack_as(
                     | OFlags::CLOEXEC;
                 let fd = rustix::fs::openat(parent, *last, flags, Mode::from_bits_truncate(0o600))
                     .map_err(made)?;
-                let stat = rustix::fs::fstat(&fd)
-                    .map_err(|e| refuse(format!("cannot be looked at: {e}")))?;
+                let stat = rustix::fs::fstat(&fd).map_err(|e| {
+                    refuse(format!("cannot be looked at: {e}")).of(RefusalKind::of_errno(e))
+                })?;
                 if walk::file_type(&stat) != FileType::RegularFile {
                     return Err(refuse(
                         "was swapped for something else while it was made".to_owned(),
                     ));
                 }
                 let mut file = std::fs::File::from(fd);
-                let copied = io::copy(&mut input.by_ref().take(h.size), &mut file)
-                    .map_err(|e| refuse(format!("cannot be written: {e}")))?;
+                let copied =
+                    io::copy(&mut input.by_ref().take(h.size), &mut file).map_err(|e| {
+                        refuse(format!("cannot be written: {e}")).of(RefusalKind::of_write(&e))
+                    })?;
                 if copied != h.size {
                     return Err(refuse(
                         "is cut short: the archive ends inside it".to_owned(),
@@ -616,11 +656,14 @@ pub fn unpack_as(
                     },
                 );
                 if let Some((uid, gid)) = owner {
-                    rustix::fs::fchown(&file, Some(uid), Some(gid))
-                        .map_err(|e| refuse(format!("cannot be given its owner: {e}")))?;
+                    rustix::fs::fchown(&file, Some(uid), Some(gid)).map_err(|e| {
+                        refuse(format!("cannot be given its owner: {e}"))
+                            .of(RefusalKind::of_errno(e))
+                    })?;
                 }
-                rustix::fs::fchmod(&file, Mode::from_bits_truncate(mode))
-                    .map_err(|e| refuse(format!("cannot be given its mode: {e}")))?;
+                rustix::fs::fchmod(&file, Mode::from_bits_truncate(mode)).map_err(|e| {
+                    refuse(format!("cannot be given its mode: {e}")).of(RefusalKind::of_errno(e))
+                })?;
                 summary.files += 1;
                 summary.bytes = summary.bytes.saturating_add(h.size);
             }
@@ -661,5 +704,101 @@ mod tests {
         let parsed = parse_header(&h).unwrap();
         assert_eq!(parsed.raw, name);
         assert_eq!((parsed.mode, parsed.size), (0o644, 5));
+    }
+
+    /// A writer whose every write fails with `errno`.
+    struct Failing(i32);
+
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from_raw_os_error(self.0))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(self.0))
+        }
+    }
+
+    fn tree_dir(path: &std::path::Path) -> OwnedFd {
+        rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap()
+    }
+
+    const WIDE: Limits = Limits {
+        max_bytes: u64::MAX,
+        max_entries: u64::MAX,
+        max_depth: 128,
+    };
+
+    /// C139(4), H5: a refusal at a limit and one of the content are told
+    /// apart by the refusal's kind, never by its words: an entry whose
+    /// name holds a limit's words, refused for its kind of file, is the
+    /// content's; a tree over the bytes or the entries allowed is a
+    /// limit's. Mutation caught: a limit's refusal left of the content's
+    /// kind (it would be "refused", not "too large").
+    #[test]
+    fn a_refusal_says_whether_a_limit_or_the_content_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"0123456789ab").unwrap();
+        let fd = tree_dir(dir.path());
+        let small = Limits {
+            max_bytes: 10,
+            ..WIDE
+        };
+        let r = pack(fd.as_fd(), &mut Vec::new(), small).unwrap_err();
+        assert_eq!(r.kind, RefusalKind::Limit, "{r}");
+        let few = Limits {
+            max_entries: 0,
+            ..WIDE
+        };
+        let r = pack(fd.as_fd(), &mut Vec::new(), few).unwrap_err();
+        assert_eq!(r.kind, RefusalKind::Limit, "{r}");
+
+        let hostile = tempfile::tempdir().unwrap();
+        let name = "makes the tree larger than the 10 bytes allowed";
+        let made = rustix::fs::mknodat(
+            rustix::fs::CWD,
+            hostile.path().join(name),
+            FileType::Fifo,
+            Mode::from_bits_truncate(0o600),
+            0,
+        );
+        made.unwrap();
+        let r = pack(tree_dir(hostile.path()).as_fd(), &mut Vec::new(), WIDE).unwrap_err();
+        assert!(r.to_string().contains("bytes allowed"), "{r}");
+        assert_eq!(r.kind, RefusalKind::Content, "{r}");
+    }
+
+    /// C139(4), H3: a write of the archive that fails is the writing side's
+    /// fault, never the tree's refusal: a full disk is told apart, and any
+    /// other error is a fault to be tried again. Mutation caught: the
+    /// writer's error left of the content's kind.
+    #[test]
+    fn a_failed_write_of_the_archive_is_not_the_trees_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"data").unwrap();
+        let fd = tree_dir(dir.path());
+        for (errno, kind) in [
+            (rustix::io::Errno::NOSPC, RefusalKind::NoSpace),
+            (rustix::io::Errno::DQUOT, RefusalKind::NoSpace),
+            (rustix::io::Errno::IO, RefusalKind::Io),
+            (rustix::io::Errno::ACCESS, RefusalKind::Io),
+        ] {
+            let r = pack(fd.as_fd(), &mut Failing(errno.raw_os_error()), WIDE).unwrap_err();
+            assert_eq!(r.kind, kind, "{errno}: {r}");
+        }
+        // Reading: an error of the kernel is a fault, a permission the
+        // content's.
+        assert_eq!(
+            RefusalKind::of_errno(rustix::io::Errno::IO),
+            RefusalKind::Io
+        );
+        assert_eq!(
+            RefusalKind::of_errno(rustix::io::Errno::ACCESS),
+            RefusalKind::Content
+        );
     }
 }

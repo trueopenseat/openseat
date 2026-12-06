@@ -1888,6 +1888,9 @@ impl<S: Store + 'static> Deployer<S> {
             // `backend.stopped`: the run is not lost, it was not started.
             let reason = match error.code {
                 ErrorCode::RunFailed => ErrorCode::RunFailed,
+                // The version's image has no record (C139(7)): refused
+                // before anything was made, with its own code.
+                ErrorCode::BackendImageMissing if made_nothing => ErrorCode::BackendImageMissing,
                 code if refused => code,
                 _ => ErrorCode::RunLost,
             };
@@ -2337,7 +2340,33 @@ impl<S: Store + 'static> Deployer<S> {
                 chosen: on.to_owned(),
             }));
         }
-        inner.backends.require_on(on)?;
+        // On a backend with images, the run's tools are those the record
+        // of its version's image lists (C138(4)); a version whose image
+        // has no record is refused, naming the image, before anything is
+        // made (C139(7)).
+        let image_tools = match &context.version.image_id {
+            Some(id) => Some(
+                inner
+                    .store
+                    .image(on, id)
+                    .await?
+                    .map(|row| crate::images::tools_of(&row))
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::BackendImageMissing,
+                            format!(
+                                "version {} runs on the image {id}, which backend `{on}` has \
+                                 no record of any more; deploy the bundle again",
+                                context.version.number
+                            ),
+                        )
+                    })?,
+            ),
+            None => None,
+        };
+        inner
+            .backends
+            .require_on_for(on, openseat_exec::Work::Runs)?;
         inner
             .backends
             .prepare_space_on(on, context.space.id)
@@ -2384,19 +2413,6 @@ impl<S: Store + 'static> Deployer<S> {
         };
         let secrets = self.open_secrets(context.space.id).await?;
         let address = self.primary_address(&context.space).await?;
-        // On a backend with images, the run's tools are those the record
-        // of its version's image lists (C138(4)).
-        let image_tools = match &context.version.image_id {
-            Some(id) => Some(
-                inner
-                    .store
-                    .image(on, id)
-                    .await?
-                    .map(|row| crate::images::tools_of(&row))
-                    .unwrap_or_default(),
-            ),
-            None => None,
-        };
         let mut spec = run_spec(
             crate::spec_builder::RunInputs {
                 address,

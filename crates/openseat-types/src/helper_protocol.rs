@@ -267,6 +267,9 @@ pub enum Operation {
 pub enum ProbeScope {
     Instances,
     Builds,
+    /// Shaped as a run where a run differs from an instance (C139(2)).
+    /// The helper sends none: its runs are units made as instances are.
+    Runs,
 }
 
 /// How a forbidden action ended.

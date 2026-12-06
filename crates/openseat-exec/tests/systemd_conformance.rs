@@ -49,8 +49,13 @@ async fn the_systemd_backend_passes_the_conformance_suite() {
     // Runs: to completion with their result, at the time limit, stopped,
     // with output handed over or refused, and outliving a backend object
     // as they outlive a Hub.
-    runs::run_all(&first, &harness).await;
-    runs::outlives_the_backend_object(|| host.backend(), &harness).await;
+    // The unit's `RestrictSUIDSGID=` forbids a set-user-id file: the
+    // workload's `chmod 4755` is refused (C139). A named pipe, a hard link
+    // to its own file and a link out are not forbidden by its properties
+    // (`@system-service` has `mknodat` and `linkat`; the link is its own
+    // file), so those must be made and refused by name.
+    runs::run_all(&first, &harness, &[runs::Hostile::SetId]).await;
+    runs::outlives_the_backend_object(|| host.backend(), &harness, None).await;
 
     // Before a probe nothing is declared.
     assert_eq!(first.capabilities().missing(&Protection::ALL).len(), 6);

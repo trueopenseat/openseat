@@ -446,7 +446,8 @@ impl FakeBackend {
         change(&mut self.lock().capabilities);
     }
 
-    /// Declares one protection's state, for instances and for builds.
+    /// Declares one protection's state, for instances and for builds; the
+    /// runs' column takes the instances' state.
     pub fn set_protection(
         &self,
         protection: Protection,
@@ -459,8 +460,29 @@ impl FakeBackend {
                 .iter_mut()
                 .find(|r| r.protection == protection)
             {
+                report.runs = instances.clone();
                 report.instances = instances;
                 report.builds = builds;
+            }
+        });
+    }
+
+    /// Declares `protection` as `established` for `work` alone, the other
+    /// columns as they were (C139(2)). [`FakeBackend::set_protection`]
+    /// gives the runs the instances' state.
+    pub fn set_protection_for(
+        &self,
+        protection: Protection,
+        work: crate::backend::Work,
+        established: Established,
+    ) {
+        self.update_capabilities(|caps| {
+            if let Some(report) = caps
+                .protections
+                .iter_mut()
+                .find(|r| r.protection == protection)
+            {
+                *report.of_mut(work) = established;
             }
         });
     }
@@ -1721,6 +1743,7 @@ impl Backend for FakeBackend {
             for report in &mut caps.protections {
                 report.instances = Established::pending("the probe could not run");
                 report.builds = Established::pending("the probe could not run");
+                report.runs = Established::pending("the probe could not run");
             }
             inner.capabilities = caps;
             return Err(error);
@@ -1752,6 +1775,12 @@ impl Backend for FakeBackend {
         let mut inner = self.lock();
         inner.asked.push("images");
         Ok(inner.images.clone())
+    }
+
+    /// No notes.
+    async fn unreadable_notes(&self) -> Vec<String> {
+        self.lock().asked.push("unreadable_notes");
+        Vec::new()
     }
 }
 

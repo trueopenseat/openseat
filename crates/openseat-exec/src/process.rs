@@ -336,6 +336,11 @@ impl Backend for ProcessBackend {
         Ok(Vec::new())
     }
 
+    /// No notes of its own: the helper keeps its records.
+    async fn unreadable_notes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Rotates the instances' logs.
     async fn housekeeping(&self) -> Result<()> {
         let backend = self.clone();

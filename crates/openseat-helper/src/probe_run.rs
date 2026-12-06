@@ -1264,6 +1264,8 @@ impl Helper {
         let name = match scope {
             ProbeScope::Instances => "own-control-group",
             ProbeScope::Builds => "build-own-control-group",
+            // Never asked: the helper's runs are units made as instances.
+            ProbeScope::Runs => "run-own-control-group",
         };
         let unit_group = match self.systemd.control_group(unit) {
             // The unit is gone: it never ran, or ended before the probe

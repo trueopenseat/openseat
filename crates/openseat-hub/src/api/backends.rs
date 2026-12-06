@@ -6,6 +6,7 @@ use crate::state::{App, config_protections};
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_exec::Established;
+use openseat_exec::Work;
 use openseat_store::repo::BackendRepo;
 use openseat_types::api::Timestamp;
 use openseat_types::api::backends::{
@@ -106,21 +107,22 @@ async fn infos(app: &App, strict: bool) -> Result<Vec<BackendInfo>, ApiError> {
                         let now = live
                             .as_ref()
                             .and_then(|live| live.report(report.protection));
-                        let at = |builds| {
+                        let at = |work| {
                             app.safeguards
-                                .decided_at(&entry.name, report.protection, builds)
+                                .decided_at(&entry.name, report.protection, work)
                                 .map(Timestamp::from_millis)
                         };
+                        let column =
+                            |work| shown(report.of(work), now.map(|r| r.of(work)), at(work));
                         Some(ProtectionInfo {
                             name,
-                            instances: shown(
-                                &report.instances,
-                                now.map(|r| &r.instances),
-                                at(false),
-                            ),
-                            builds: shown(&report.builds, now.map(|r| &r.builds), at(true)),
+                            instances: column(Work::Instances),
+                            builds: column(Work::Builds),
+                            runs: column(Work::Runs),
                             required: required.contains(&name),
-                            decided_at: at(false).or_else(|| at(true)),
+                            decided_at: at(Work::Instances)
+                                .or_else(|| at(Work::Builds))
+                                .or_else(|| at(Work::Runs)),
                         })
                     })
                     .collect()

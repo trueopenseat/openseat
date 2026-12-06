@@ -333,3 +333,62 @@ async fn a_run_on_an_image_runs_in_it_with_the_images_tools() {
     );
     assert_eq!(spec.command[0], "/image/quarto/bin/quarto");
 }
+
+/// [4.3-H, C139(7), H10] A run of a version whose image has no record any
+/// more is refused with `backend.image_missing`, naming the image's id,
+/// before anything of it is made or started. Mutation caught: the missing
+/// record read as an image without tools (the run failed later, as a
+/// tool missing, with a wrong message).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_whose_image_has_no_record_is_image_missing() {
+    use openseat_exec::fake::RunBehaviour;
+    let hub = Hub::new().await;
+    let mut found = image("docs", 'a', &["3.12"]);
+    found
+        .tools
+        .insert("quarto".into(), "/image/quarto/bin".into());
+    hub.fake.set_images(vec![found]);
+    hub.deployer.start_runner();
+    let space = hub
+        .deployer
+        .ensure_space(&"report".parse().unwrap(), "quarto", None, None, hub.user)
+        .await
+        .unwrap()
+        .0;
+    let project = "schema_version = 1\n\n[space]\nname = \"report\"\ntype = \"quarto\"\n";
+    hub.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("report.html", "<p>one</p>")]));
+    let deployed = hub
+        .deploy(
+            space.id,
+            &[("openseat.toml", project), ("report.qmd", "# One\n")],
+        )
+        .await;
+    assert_eq!(deployed.state, DeploymentState::Succeeded);
+    let started = hub.fake.run_specs().len();
+    hub.on_the_database("DELETE FROM images").await;
+    let run = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    let mut ended = None;
+    for _ in 0..4000 {
+        let now = hub.deployer.run(run.id).await.unwrap();
+        if now.state.is_terminal() {
+            ended = Some(now);
+            break;
+        }
+        hub.clock.advance(std::time::Duration::from_millis(500));
+        hub.breathe().await;
+    }
+    let ended = ended.expect("the run ended");
+    assert_eq!(
+        ended.reason,
+        Some(ErrorCode::BackendImageMissing),
+        "{ended:?}"
+    );
+    let message = ended.message.unwrap_or_default();
+    assert!(message.contains(&id('a')), "{message}");
+    assert_eq!(hub.fake.run_specs().len(), started, "nothing was started");
+}
