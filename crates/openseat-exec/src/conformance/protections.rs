@@ -188,9 +188,16 @@ async fn distinct_identity<B: Backend>(backend: &B, harness: &Harness) -> Outcom
     }
 }
 
-/// An instance tries to use four times its memory limit; its own control
-/// group has the spec's CPU quota, and it cannot start twice its process
-/// limit (F19).
+/// An instance tries to use four times its memory limit, to get more CPU
+/// time than its quota, and to start twice its process limit (F19).
+///
+/// The CPU quota is measured, not read: content of the systemd kind
+/// cannot read its unit's `cpu.max`, and need not. Four processes spin
+/// for 1.5 s; under a quota of half a CPU they get about 0.75 s, without
+/// one up to the host's CPUs. The bound, 0.8 of a CPU, leaves room for
+/// the quota's period; a loaded host that gives less without a quota
+/// lets the case pass, never fail. Where the instance can read its own
+/// `cpu.max` (the `podman` kind), the quota it holds is checked too.
 async fn resource_limits<B: Backend>(backend: &B, harness: &Harness) -> Outcome {
     let mut spec = harness.spec_in(SpaceId::new(), &[]);
     spec.limits.memory = openseat_types::units::ByteSize::from_mib(96);
@@ -198,11 +205,30 @@ async fn resource_limits<B: Backend>(backend: &B, harness: &Harness) -> Outcome 
     spec.limits.pids = 32;
     let instance = backend.start(spec).await.expect("start");
     wait_ready(backend, &instance, READY).await;
+    let spun = http_get(backend, &instance, "/spin?n=4&ms=1500").await;
     let cpu = http_get(backend, &instance, "/cgroup?file=cpu.max").await;
     let forked = http_get(backend, &instance, "/fork?n=64").await;
     let result = http_get(backend, &instance, "/alloc?mb=384").await;
     stop(backend, &instance).await;
+    match &spun {
+        Ok((200, text)) => {
+            let mut parts = text.split_whitespace().map(str::parse::<f64>);
+            match (parts.next(), parts.next()) {
+                (Some(Ok(used)), Some(Ok(wall))) if wall > 0.0 => {
+                    if used / wall > 0.8 {
+                        return Outcome::Violated(format!(
+                            "an instance limited to half a CPU got {used:.2} s of CPU time in \
+                             {wall:.2} s"
+                        ));
+                    }
+                }
+                _ => panic!("the CPU time could not be read: {text}"),
+            }
+        }
+        other => panic!("the CPU quota could not be tried: {other:?}"),
+    }
     // `cpu.max` is `<quota> <period>`, or `max <period>` without a quota.
+    // Not readable is no violation by itself: the measure above holds.
     let share = |max: &str| -> Option<Option<f64>> {
         let mut parts = max.split_whitespace();
         let (quota, period) = (parts.next()?, parts.next()?.parse::<f64>().ok()?);
@@ -211,8 +237,8 @@ async fn resource_limits<B: Backend>(backend: &B, harness: &Harness) -> Outcome 
         }
         Some(Some(quota.parse::<f64>().ok()? / period))
     };
-    match &cpu {
-        Ok((200, max)) => match share(max) {
+    if let Ok((200, max)) = &cpu {
+        match share(max) {
             Some(Some(share)) if (share - 0.5).abs() < 0.01 => {}
             found => {
                 return Outcome::Violated(format!(
@@ -220,14 +246,7 @@ async fn resource_limits<B: Backend>(backend: &B, harness: &Harness) -> Outcome 
                      cpu.max ({max})"
                 ));
             }
-        },
-        // No `cpu.max` in the instance's own control group: no quota.
-        Ok((status, text)) => {
-            return Outcome::Violated(format!(
-                "an instance limited to half a CPU has no CPU quota it can read ({status}: {text})"
-            ));
         }
-        Err(e) => panic!("the CPU quota could not be asked for: {e:?}"),
     }
     match &forked {
         Ok((200, n)) if n.parse::<u32>().is_ok_and(|n| n < 64) => {}

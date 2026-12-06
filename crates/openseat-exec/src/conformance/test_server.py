@@ -15,7 +15,9 @@ GET /nnp answers the process's NoNewPrivs flag (1: a set-user-id program
 gains nothing); /cgroup?file=<name> a file of its own control group;
 /fork?n=<n> how many of n child processes could be started; /umask the
 process's file mode mask, in octal; /exec?path=<program> what the
-program prints.
+program prints; /spin?n=<n>&ms=<ms> the CPU time, in seconds, that n
+child processes spinning for ms milliseconds of wall time got, and the
+wall time, as "<cpu> <wall>".
 """
 
 import http.server
@@ -119,6 +121,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     os.kill(pid, signal.SIGKILL)
                     os.waitpid(pid, 0)
                 self.answer(200, str(len(children)))
+            elif url.path == "/spin":
+                wall = int(query["ms"]) / 1000.0
+                before = os.times()
+                start = time.monotonic()
+                children = []
+                for _ in range(int(query["n"])):
+                    try:
+                        pid = os.fork()
+                    except OSError:
+                        break
+                    if pid == 0:
+                        end = time.monotonic() + wall
+                        while time.monotonic() < end:
+                            pass
+                        os._exit(0)
+                    children.append(pid)
+                for pid in children:
+                    os.waitpid(pid, 0)
+                after = os.times()
+                cpu = (after.children_user - before.children_user) + (
+                    after.children_system - before.children_system
+                )
+                self.answer(200, "%.3f %.3f" % (cpu, time.monotonic() - start))
             elif url.path == "/exec":
                 import subprocess
                 done = subprocess.run([query["path"]], capture_output=True, timeout=10)
