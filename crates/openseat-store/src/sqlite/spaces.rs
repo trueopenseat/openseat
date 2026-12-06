@@ -474,10 +474,15 @@ impl SqliteStore {
         if !path.is_file() {
             return Ok(None);
         }
-        let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(path)
-            .read_only(true)
-            .busy_timeout(std::time::Duration::from_secs(5));
+        let options = match super::options_for_check(path) {
+            Ok(options) => options,
+            Err(why) => {
+                return Ok(Some(BackendFacts {
+                    unread: Some(why),
+                    ..BackendFacts::default()
+                }));
+            }
+        };
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)

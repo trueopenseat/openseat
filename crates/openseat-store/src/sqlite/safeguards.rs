@@ -6,6 +6,7 @@
 
 use super::{SqliteStore, map_error};
 use crate::model::ProtectionCheck;
+use crate::repo::StoreError;
 use crate::repo::StoreResult;
 
 /// What the database holds that C50's start refusal counts, and what each
@@ -30,10 +31,7 @@ impl SqliteStore {
         if !path.is_file() {
             return Ok(SafeguardFacts::default());
         }
-        let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(path)
-            .read_only(true)
-            .busy_timeout(std::time::Duration::from_secs(5));
+        let options = super::options_for_check(path).map_err(StoreError::Unavailable)?;
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)

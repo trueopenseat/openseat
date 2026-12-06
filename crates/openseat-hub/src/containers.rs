@@ -18,9 +18,15 @@ use openseat_types::podman::{
     SETUP_FILE, SETUP_VERSION, SUBID_COUNT, SUBID_FLOOR, TMPFILES_FILE, TREE_MODES,
     check_run_root_mount,
 };
-use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+
+// What the kind reads of its host, shared with the kind's checks at start
+// (moved to `openseat_exec::podman::host` in 4.3-F).
+pub use openseat_exec::podman::host::{
+    addresses_from, host_addresses, host_rule_addresses, parse_fib_trie, parse_if_inet6,
+    paths_apart, uid_in_passwd,
+};
 
 /// What the scripts are made from: the keys of `[backends.podman]` that
 /// the set-up needs, from the configuration's `podman` entry, or the
@@ -144,24 +150,6 @@ fn deny_list(addresses: &[IpAddr]) -> (String, usize) {
         list.push_str(&format!(" {address}/{prefix}"));
     }
     (list, kept.len())
-}
-
-/// The addresses that get a rule of their own: none of loopback, none
-/// unspecified, none that the link-local ranges already deny.
-pub fn host_rule_addresses(addresses: &[IpAddr]) -> Vec<IpAddr> {
-    let mut kept: Vec<IpAddr> = addresses
-        .iter()
-        .copied()
-        .filter(|a| match a {
-            IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local(),
-            IpAddr::V6(v6) => {
-                !v6.is_loopback() && !v6.is_unspecified() && (v6.segments()[0] & 0xffc0) != 0xfe80
-            }
-        })
-        .collect();
-    kept.sort();
-    kept.dedup();
-    kept
 }
 
 // ---------------------------------------------------------------------------
@@ -1697,95 +1685,6 @@ pub fn recover_script(runtime_user: &str, uid: u32) -> Result<String, String> {
 // ---------------------------------------------------------------------------
 // The host.
 
-/// The user id of `user` in the text of `/etc/passwd`.
-/// Digits only: `u32::from_str` would also take a leading `+`.
-pub fn uid_in_passwd(passwd: &str, user: &str) -> Option<u32> {
-    passwd.lines().find_map(|line| {
-        let mut fields = line.split(':');
-        (fields.next() == Some(user))
-            .then(|| {
-                fields
-                    .nth(1)
-                    .filter(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()))
-                    .and_then(|uid| uid.parse().ok())
-            })
-            .flatten()
-    })
-}
-
-/// The IPv4 addresses of this host, from the text of `/proc/net/fib_trie`:
-/// each `/32 host LOCAL` entry.
-pub fn parse_fib_trie(text: &str) -> BTreeSet<Ipv4Addr> {
-    let mut last = None;
-    let mut found = BTreeSet::new();
-    for line in text.lines() {
-        let line = line.trim_start();
-        if let Some(rest) = line.strip_prefix("|-- ") {
-            last = rest.trim().parse().ok();
-        } else if line.starts_with("+-- ") {
-            last = None;
-        } else if line.starts_with("/32 host LOCAL")
-            && let Some(address) = last
-        {
-            found.insert(address);
-        }
-    }
-    found
-}
-
-/// The IPv6 addresses of this host, from the text of `/proc/net/if_inet6`.
-pub fn parse_if_inet6(text: &str) -> BTreeSet<Ipv6Addr> {
-    text.lines()
-        .filter_map(|line| {
-            let hex = line.split_whitespace().next()?;
-            (hex.len() == 32)
-                .then(|| u128::from_str_radix(hex, 16).ok())
-                .flatten()
-                .map(Ipv6Addr::from)
-        })
-        .collect()
-}
-
-/// Every address of this host's network namespace, IPv4 then IPv6.
-pub fn host_addresses() -> Result<Vec<IpAddr>, String> {
-    let v4 = std::fs::read_to_string("/proc/net/fib_trie");
-    let v6 = std::fs::read_to_string("/proc/net/if_inet6");
-    addresses_from(v4, v6)
-}
-
-/// The host's addresses from the two files as read. Anything but a
-/// missing `if_inet6` (IPv6 off) is a refusal, and so is a `fib_trie`
-/// without 127.0.0.1: a format the parser does not know, or another
-/// network namespace, would otherwise give rules that deny nothing.
-pub fn addresses_from(
-    v4: std::io::Result<String>,
-    v6: std::io::Result<String>,
-) -> Result<Vec<IpAddr>, String> {
-    let v4 =
-        v4.map_err(|e| format!("cannot read the host's addresses from /proc/net/fib_trie: {e}"))?;
-    let v6 = match v6 {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            return Err(format!(
-                "cannot read the host's IPv6 addresses from /proc/net/if_inet6: {e}"
-            ));
-        }
-    };
-    let v4 = parse_fib_trie(&v4);
-    if !v4.contains(&Ipv4Addr::LOCALHOST) {
-        return Err(
-            "/proc/net/fib_trie does not list 127.0.0.1: its format is not one this Hub \
-             reads, or this is not the host's network namespace; print the script on the \
-             host itself"
-                .to_owned(),
-        );
-    }
-    let mut all: Vec<IpAddr> = v4.into_iter().map(IpAddr::V4).collect();
-    all.extend(parse_if_inet6(&v6).into_iter().map(IpAddr::V6));
-    Ok(all)
-}
-
 // ---------------------------------------------------------------------------
 // The commands.
 
@@ -1820,49 +1719,6 @@ pub fn check_apart(s: &Settings, config: &HubConfig) -> Result<(), String> {
     // host resolves the paths.
     openseat_types::podman::check_apart_as_written(&hub, &s.socket)?;
     paths_apart(&hub, &openseat_types::podman::kind_dirs(&s.socket))
-}
-
-/// A path as the kernel resolves it: `..` refused, links followed as far
-/// as the path exists, the rest added as written.
-fn resolved(path: &Path) -> Result<PathBuf, String> {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(format!(
-            "{} is not an absolute path without `..`",
-            path.display()
-        ));
-    }
-    let mut existing = path;
-    let mut rest = Vec::new();
-    loop {
-        if let Ok(real) = existing.canonicalize() {
-            return Ok(rest.iter().rev().fold(real, |p, name| p.join(name)));
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_owned());
-                existing = parent;
-            }
-            _ => return Ok(path.to_path_buf()),
-        }
-    }
-}
-
-/// No path of `hub` is inside a path of `kind` or holds one, as written
-/// and as resolved.
-fn paths_apart(hub: &[&Path], kind: &[&Path]) -> Result<(), String> {
-    for h in hub {
-        for k in kind {
-            let (rh, rk) = (resolved(h)?, resolved(k)?);
-            if h.starts_with(k) || k.starts_with(h) || rh.starts_with(&rk) || rk.starts_with(&rh) {
-                return Err(openseat_types::podman::apart_refusal(h, k));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Reads the configuration file for the keys the scripts take

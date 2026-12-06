@@ -721,6 +721,15 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
             };
             names(found)
         }
+        // Asked of each named backend by the Hub's start (C83).
+        "establish_needed" => {
+            let mut asked = Vec::new();
+            for n in set.names() {
+                let _ = set.get(n).unwrap().backend.establish_needed(None).await;
+                asked.push((*n).to_owned());
+            }
+            names(asked)
+        }
         "establish" => names(
             set.establish_all()
                 .await
@@ -825,6 +834,8 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         "hub_socket_dirs",
         "images",
         "establish",
+        // Asked of each backend at the Hub's start, before `establish`.
+        "establish_needed",
         "housekeeping",
         "heal_all",
     ];

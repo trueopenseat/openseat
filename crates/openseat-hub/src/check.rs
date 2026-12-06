@@ -400,7 +400,14 @@ async fn records_for_check(
     use openseat_exec::set::MemoryRecords;
     let records = MemoryRecords::new();
     let database = config::layout(config).database();
-    let facts = openseat_store::sqlite::SqliteStore::read_backend_facts(&database).await;
+    // C132(4): only the database the configuration names, and only the
+    // data directory's file when that is SQLite.
+    let postgres = config.database.kind == openseat_types::config::DatabaseKind::Postgres;
+    let facts = if postgres {
+        Ok(None)
+    } else {
+        openseat_store::sqlite::SqliteStore::read_backend_facts(&database).await
+    };
     if let Ok(Some(facts)) = &facts {
         for (space, backend) in &facts.spaces {
             match backend {
@@ -425,6 +432,22 @@ async fn records_for_check(
     if !podman.is_empty() {
         let _ = writeln!(out, "container-side ids:");
         match &facts {
+            _ if postgres => {
+                let _ = writeln!(
+                    out,
+                    "  stored ids were not checked: the Hub keeps its records in the PostgreSQL \
+                     database `{}` (schema `{}`), which `check` does not open; a start checks \
+                     them there",
+                    config.database.name, config.database.schema
+                );
+            }
+            Ok(Some(facts)) if facts.unread.is_some() => {
+                let _ = writeln!(
+                    out,
+                    "  stored ids were not checked: {}",
+                    facts.unread.as_deref().unwrap_or_default()
+                );
+            }
             Err(e) => {
                 ok = false;
                 let _ = writeln!(
@@ -608,7 +631,7 @@ pub async fn check_content_types(
 
 /// `report` for backends that are already made.
 async fn report_with(config: &HubConfig, made: &[startup::Made]) -> (String, bool) {
-    let (text, ok, _) = report_and_identity(config, made).await;
+    let (text, ok, _) = report_and_identity(config, made, false).await;
     (text, ok)
 }
 
@@ -616,6 +639,7 @@ async fn report_with(config: &HubConfig, made: &[startup::Made]) -> (String, boo
 async fn report_and_identity(
     config: &HubConfig,
     made: &[startup::Made],
+    again: bool,
 ) -> (String, bool, Vec<String>) {
     let mut out = String::new();
     let mut problems = 0u32;
@@ -630,7 +654,38 @@ async fn report_and_identity(
         .filter(|(_, backend)| backend.capabilities().unprotected())
         .map(|(entry, _)| entry.name.clone())
         .collect();
+    // C83: a kind may take what the running Hub recorded, unless
+    // `--again` asks for every probe.
+    let records = if again {
+        Vec::new()
+    } else {
+        openseat_store::sqlite::SqliteStore::read_safeguard_facts(
+            &config::layout(config).database(),
+        )
+        .await
+        .map(|facts| facts.checks)
+        .unwrap_or_default()
+    };
     for (entry, backend) in made {
+        let last = records
+            .iter()
+            .find(|check| check.backend == entry.name && check.kind == entry.kind.as_str())
+            .and_then(|check| {
+                let (capabilities, _) = crate::safeguards::read_record(check).ok()?;
+                Some(openseat_exec::LastEstablished {
+                    hub_version: check.hub_version.clone(),
+                    kind_version: check.kind_version.clone(),
+                    capabilities,
+                })
+            });
+        if !backend.establish_needed(last).await {
+            let _ = writeln!(
+                out,
+                "backend `{}`: the protections the Hub recorded for this Hub and runtime are \
+                 taken; `openseat-hub check --again` probes each again",
+                entry.name
+            );
+        }
         let probed = match backend.establish().await {
             Err(e) => Some(Err(e.message)),
             Ok(_) => backend.attempts().map(Ok),
@@ -1160,6 +1215,12 @@ fn protections_of(
 /// Runs the check for a configuration file. The text goes to standard
 /// output; `false` means something must be fixed.
 pub async fn run(config_path: &Path) -> (String, bool) {
+    run_again(config_path, false).await
+}
+
+/// [`run`]; with `again` every kind probes, whatever the Hub recorded
+/// (`openseat-hub check --again`, C83).
+pub async fn run_again(config_path: &Path, again: bool) -> (String, bool) {
     match config::load(config_path) {
         Ok(config) => {
             listener::install_crypto_provider();
@@ -1175,7 +1236,7 @@ pub async fn run(config_path: &Path) -> (String, bool) {
                     return (format!("backend: INVALID\n  {problem}\n{ids}"), false);
                 }
             };
-            let (mut text, ok, identity_missing) = report_and_identity(&config, &made).await;
+            let (mut text, ok, identity_missing) = report_and_identity(&config, &made, again).await;
             text.push_str(&ids);
             let ok = ok && ids_ok;
             // With the other warnings, after them: the testing line stays
@@ -1503,6 +1564,105 @@ mod tests {
         assert!(text.contains(&outside.id.to_string()), "{text}");
         assert!(!text.contains(&inside.id.to_string()), "{text}");
         drop(store);
+    }
+
+    /// [4.3-F] C132(4): `check` leaves no file beside the database when it
+    /// reads the stored ids: immutable without side files, read-only with
+    /// both, and not at all with one of them alone; with PostgreSQL it
+    /// opens nothing and says the ids were not checked, naming the
+    /// database.
+    #[tokio::test]
+    async fn reading_the_stored_ids_leaves_no_file_in_the_data_directory() {
+        use openseat_store::repo::{SpaceRepo, UserRepo};
+        let dir = tempfile::tempdir().unwrap();
+        let text = |extra: &str| {
+            format!(
+                "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+                 data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+                 [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+                 [[backends]]\nname = \"containers\"\nkind = \"podman\"\ndefault = true\n\
+                 [[images]]\nname = \"default\"\nreference = \"localhost/openseat-base:1\"\n{extra}",
+                dir.path().display()
+            )
+        };
+        let config = HubConfig::parse(&text("")).unwrap();
+        let database = config::layout(&config).database();
+        let data = database.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&data).unwrap();
+        let store = openseat_store::sqlite::SqliteStore::open(&database, 1)
+            .await
+            .unwrap();
+        let owner = openseat_store::conformance::user("ada");
+        store.insert_user(&owner).await.unwrap();
+        let space = openseat_store::conformance::space("inside", &owner);
+        store.insert_space(&space).await.unwrap();
+        store
+            .allocate_container_uid(space.id, 10_000, 10_000)
+            .await
+            .unwrap();
+        let files = || {
+            let mut names: Vec<String> = std::fs::read_dir(&data)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        // A Hub has it open: both side files, read read-only.
+        let open = files();
+        let (_, out, ok) = records_for_check(&config).await;
+        assert!(ok && out.contains("containers: 1 stored"), "{out}");
+        assert_eq!(files(), open);
+        // Stopped: its readers close last and leave both side files; read
+        // read-only, and nothing changed.
+        store.close().await;
+        drop(store);
+        let stopped = files();
+        let (_, out, ok) = records_for_check(&config).await;
+        assert!(ok && out.contains("containers: 1 stored"), "{out}");
+        assert_eq!(files(), stopped);
+        // No side file (a last writer closed it): read immutable, and none
+        // made.
+        let last = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database))
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&last)
+            .await
+            .unwrap();
+        last.close().await;
+        let closed = files();
+        assert!(
+            !closed
+                .iter()
+                .any(|n| n.ends_with("-wal") || n.ends_with("-shm")),
+            "{closed:?}"
+        );
+        let (_, out, ok) = records_for_check(&config).await;
+        assert!(ok && out.contains("containers: 1 stored"), "{out}");
+        assert_eq!(files(), closed);
+        // One side file alone: nothing read, and said.
+        let mut shm = database.as_os_str().to_owned();
+        shm.push("-shm");
+        std::fs::write(&shm, b"").unwrap();
+        let alone = files();
+        let (_, out, _) = records_for_check(&config).await;
+        assert!(out.contains("stored ids were not checked"), "{out}");
+        assert!(out.contains("side files"), "{out}");
+        assert_eq!(files(), alone);
+        std::fs::remove_file(&shm).unwrap();
+        // PostgreSQL: the data directory's file is not the Hub's records.
+        let postgres = HubConfig::parse(&text(
+            "[database]\nkind = \"postgres\"\nhost = \"db.example.com\"\nname = \"hubrecords\"\n",
+        ))
+        .unwrap();
+        let (_, out, ok) = records_for_check(&postgres).await;
+        assert!(ok, "{out}");
+        assert!(out.contains("stored ids were not checked"), "{out}");
+        assert!(out.contains("`hubrecords`"), "{out}");
+        assert_eq!(files(), closed);
     }
 
     #[test]

@@ -4,12 +4,26 @@
 //! [`drift`], what the runtime made compared with the plan (C113(3));
 //! [`maint`], maintenance containers; [`transfer`], the operation
 //! directories through which trees cross (C90); and [`trees`], the kind's
-//! trees checked, made and removed (C89, C104). Nothing here starts,
-//! stops or tracks an instance by itself.
+//! trees checked, made and removed (C89, C104).
+//!
+//! The kind itself is [`kind::PodmanBackend`] (piece 4.3-F): the host's
+//! checks ([`check`], [`host`]), the ids ([`ids`]), the runtime and Hub
+//! socket directories ([`rundir`]), the address rules ([`netrules`]), the
+//! probes ([`establish`]) and when an instance is gone ([`lifetime`]).
 
 pub mod api;
+pub mod check;
 pub mod drift;
+pub mod establish;
+pub mod host;
+pub mod ids;
+pub mod kind;
+pub mod lifetime;
 pub mod maint;
+pub mod netrules;
+pub mod rundir;
 pub mod spec;
 pub mod transfer;
 pub mod trees;
+
+pub use kind::PodmanBackend;

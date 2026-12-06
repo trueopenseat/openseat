@@ -295,6 +295,13 @@ impl DynBackend for SocketBackend {
         self.inner.kind_version()
     }
 
+    fn establish_needed(
+        &self,
+        last: Option<openseat_exec::LastEstablished>,
+    ) -> BoxFuture<'_, bool> {
+        self.inner.establish_needed(last)
+    }
+
     fn attempts(&self) -> Option<Vec<ProbeCheck>> {
         self.inner.attempts()
     }

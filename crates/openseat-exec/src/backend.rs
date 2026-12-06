@@ -875,6 +875,18 @@ impl fmt::Debug for LogSink {
     }
 }
 
+/// What the Hub recorded at a backend's last establishment (C83), as
+/// `establish_needed` is told it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastEstablished {
+    /// The Hub's version then.
+    pub hub_version: String,
+    /// The kind's version text then (`kind_version`).
+    pub kind_version: String,
+    /// What the backend declared then.
+    pub capabilities: Capabilities,
+}
+
 /// Where a unit's Hub socket goes, and whose connections it takes
 /// (stage 2b, S2B-24).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1042,6 +1054,21 @@ pub trait Backend: Send + Sync + 'static {
     /// established. Empty for a kind that drives nothing of its own.
     fn kind_version(&self) -> String;
 
+    /// Told what the Hub recorded at the backend's last establishment,
+    /// before the Hub's first `establish` (C83): whether that
+    /// establishment must probe again. A kind that probes nothing, or that
+    /// probes at every establishment, answers `true` and keeps nothing. A
+    /// kind that answers `false` takes the recorded declarations as its
+    /// own at its next `establish` and launches no probe for them.
+    ///
+    /// The default answers `true` (probe again): it never keeps a record
+    /// the kind did not compare. The Hub's wrapper forwards it through
+    /// `DynBackend`, where it has no default (C124(1)).
+    fn establish_needed(&self, last: Option<LastEstablished>) -> impl Future<Output = bool> + Send {
+        let _ = last;
+        async { true }
+    }
+
     /// The single attempts of the last `establish`, for `check` to list:
     /// a kind that probes its host says what it tried and how each
     /// ended. `None` for a kind that probes nothing, or before a probe.
@@ -1106,6 +1133,7 @@ pub trait DynBackend: Send + Sync + 'static {
     fn establish(&self) -> BoxFuture<'_, Result<Capabilities>>;
     fn housekeeping(&self) -> BoxFuture<'_, Result<()>>;
     fn kind_version(&self) -> String;
+    fn establish_needed(&self, last: Option<LastEstablished>) -> BoxFuture<'_, bool>;
     fn attempts(&self) -> Option<Vec<ProbeCheck>>;
     fn images(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>>;
 }
@@ -1209,6 +1237,9 @@ impl<T: Backend> DynBackend for T {
     }
     fn kind_version(&self) -> String {
         Backend::kind_version(self)
+    }
+    fn establish_needed(&self, last: Option<LastEstablished>) -> BoxFuture<'_, bool> {
+        Box::pin(Backend::establish_needed(self, last))
     }
     fn attempts(&self) -> Option<Vec<ProbeCheck>> {
         Backend::attempts(self)

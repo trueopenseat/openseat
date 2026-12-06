@@ -508,6 +508,18 @@ async fn establish_at_start(backends: &Backends, observer: &Arc<crate::safeguard
     // probe that fails now keeps a protection found missing before.
     for name in backends.names() {
         observer.start_from_record(name).await;
+        // C83: a kind compares what was recorded and may take it, so that
+        // its next establishment runs no probe for it.
+        if let Some(named) = backends.get(name) {
+            let last = observer.last_established(name).await;
+            if !named.backend.establish_needed(last).await {
+                tracing::info!(
+                    backend = %name,
+                    "the protections recorded for this Hub and runtime are taken; no probe runs \
+                     for them (`openseat-hub check --again` probes each again)"
+                );
+            }
+        }
     }
     for (name, result) in backends.establish_all().await {
         let Some(named) = backends.get(&name) else {
