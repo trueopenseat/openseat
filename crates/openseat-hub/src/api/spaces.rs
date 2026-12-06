@@ -53,14 +53,19 @@ pub(crate) async fn state_of(app: &App, space: &model::Space) -> (SpaceState, Op
 }
 
 /// `backend_missing` for a space on a backend that is no longer
-/// configured (C32).
+/// configured (C32); `image_missing` for a space whose active version's
+/// image id its backend no longer holds (§5, piece 4.3-I).
 async fn backend_detail(app: &App, space: &model::Space) -> Option<StateDetail> {
     let missing = app
         .deployer
         .backend_missing(space.id)
         .await
         .unwrap_or(false);
-    missing.then_some(StateDetail::BackendMissing)
+    if missing {
+        return Some(StateDetail::BackendMissing);
+    }
+    let image = app.deployer.image_missing(space.id).await.unwrap_or(false);
+    image.then_some(StateDetail::ImageMissing)
 }
 
 async fn active_version(app: &App, space: &model::Space) -> ApiResult<Option<u32>> {

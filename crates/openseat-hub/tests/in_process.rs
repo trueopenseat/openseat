@@ -269,9 +269,10 @@ async fn every_route_of_the_api_is_mounted() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_image_list_is_mounted_and_answers_501_until_it_is_built() {
-    // Stage 4.3: the route exists from piece 4.3-D; its handler is piece
-    // 4.3-I's. An administrator gets `501`; nobody else learns more.
+async fn the_image_list_answers_an_administrator_and_nobody_else() {
+    // Stage 4.3: the route exists from piece 4.3-D; piece 4.3-I built its
+    // handler. An administrator gets the list (empty here: a `process`
+    // backend runs nothing in an image); nobody else learns more.
     let fixture = fixture().await;
     let path = openseat_types::api::images::LIST.path;
     let answer = send(
@@ -284,10 +285,8 @@ async fn the_image_list_is_mounted_and_answers_501_until_it_is_built() {
     )
     .await;
     assert!(!answer.unrouted);
-    assert_eq!(answer.status, StatusCode::NOT_IMPLEMENTED);
-    // A code of its own, not `request.not_found`: the route exists
-    // (C125(8)).
-    assert_eq!(answer.json()["code"], "request.not_built");
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.json());
+    assert_eq!(answer.json(), serde_json::json!([]));
     let anonymous = send(&fixture, "GET", path, None, &[], Body::empty()).await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
     // Authorisation comes first: a signed-in user who is not an
@@ -308,7 +307,8 @@ async fn the_image_list_is_mounted_and_answers_501_until_it_is_built() {
     let refused = send(&fixture, "GET", path, Some(&carol), &[], Body::empty()).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
     assert_eq!(refused.json()["code"], "auth.forbidden");
-    // A rebuild by image is refused, never ignored, until it is built.
+    // A rebuild by image is accepted since piece 4.3-I; an image no
+    // backend configures is refused with its own code and the names.
     let by_image = json(
         &fixture,
         "POST",
@@ -323,11 +323,9 @@ async fn the_image_list_is_mounted_and_answers_501_until_it_is_built() {
         "{:?}",
         by_image.json()
     );
-    assert!(
-        by_image.json()["message"]
-            .as_str()
-            .unwrap()
-            .contains("`image`"),
+    assert_eq!(
+        by_image.json()["code"],
+        "backend.image_unknown",
         "{:?}",
         by_image.json()
     );

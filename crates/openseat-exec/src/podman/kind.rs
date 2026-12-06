@@ -514,6 +514,43 @@ impl PodmanBackend {
         Error::new(code, text)
     }
 
+    /// `backend.image_missing` for an image the runtime does not hold
+    /// (§5, piece 4.3-I): nothing is pulled. An image id is said absent to
+    /// the records, so that its spaces show `platform_changed` with
+    /// `image_missing` until the keep tags' pass finds it again.
+    pub(super) fn image_gone(&self, image: &str) -> Error {
+        if super::images::is_image_id(image) {
+            self.records
+                .note_images(&self.settings.name, &[image.to_owned()], &[]);
+        }
+        Error::new(
+            ErrorCode::BackendImageMissing,
+            format!(
+                "the image {image} is not in the runtime user's storage, and nothing is pulled. \
+                 Load it again as the runtime user, or rebuild the space onto a current image \
+                 with `openseat admin rebuild`"
+            ),
+        )
+    }
+
+    /// The error of a create that failed: libpod's `404` to a create names
+    /// an image it does not hold (piece 4.3-I).
+    pub(super) fn create_error(
+        &self,
+        what: &str,
+        plan: &crate::podman::spec::ContainerPlan,
+        e: &ApiError,
+    ) -> Error {
+        match e {
+            ApiError::Status { code: 404, .. } => {
+                let mut gone = self.image_gone(&plan.image_id);
+                gone.message = format!("{what}: {}", gone.message);
+                gone
+            }
+            e => self.api_error(what, e),
+        }
+    }
+
     fn maint_error(&self, what: &str, e: MaintError) -> Error {
         match e {
             MaintError::Busy { why, detail } => {
@@ -529,6 +566,87 @@ impl PodmanBackend {
             }
             e => Error::new(ErrorCode::BackendRuntimeRefused, format!("{what}: {e}")),
         }
+    }
+
+    /// `openseat-hub detect-interpreters --image <name>` (§4, piece
+    /// 4.3-I): a self-test container in the image of the `[[images]]`
+    /// entry `name` tries each usual interpreter and tool
+    /// ([`super::images::detect_args`]) and says what ran, as a starting
+    /// list for the entry. Made like a self-test: no network, the probes'
+    /// id, its own runtime directory and log. Nothing is pulled: an image
+    /// the runtime does not hold is `backend.image_missing`; a name no
+    /// entry has is `backend.image_unknown`. Needs an established backend.
+    pub async fn detect_in_image(&self, name: &str) -> Result<(String, super::images::Detected)> {
+        use super::images as img;
+        let live = self.live()?;
+        let Some(entry) = self.settings.images.iter().find(|i| i.name == name) else {
+            let names: Vec<&str> = self
+                .settings
+                .images
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect();
+            return Err(Error::new(
+                ErrorCode::BackendImageUnknown,
+                format!(
+                    "no `[[images]]` entry is named `{}`; the entries are: {}",
+                    name.escape_default(),
+                    names.join(", ")
+                ),
+            ));
+        };
+        let found = live
+            .client
+            .image_inspect(&entry.reference)
+            .await
+            .map_err(|e| match e {
+                ApiError::Status { code: 404, .. } => Error::new(
+                    ErrorCode::BackendImageMissing,
+                    format!(
+                        "`{}` is not in the runtime user's image storage, and nothing is \
+                         pulled. Load or build it as the runtime user first",
+                        entry.reference
+                    ),
+                ),
+                e => self.api_error("cannot inspect the image", &e),
+            })?;
+        api::check_image(&found).map_err(|e| self.api_error("the image", &e))?;
+        let test = img::SelfTest {
+            client: &live.client,
+            info: &live.info,
+            service: live.service,
+            setup: live.setup,
+            trees: &self.host.trees,
+            hub_label: &live.hub_label,
+            maker: &self.maker,
+            runtime_uid: live.runtime.0,
+            hub_uid: self.host.hub.0,
+            probe_id: live.probe_id,
+            book: &self.probes,
+        };
+        let answer = match test
+            .run_with(&found.id, image_env(&found.config.env), img::detect_args)
+            .await
+        {
+            Ok(answer) => answer,
+            Err(Undecided::Unavailable(why)) => {
+                return Err(Error::new(ErrorCode::BackendRuntimeUnavailable, why));
+            }
+            Err(Undecided::Refused(why) | Undecided::Failed(why)) => {
+                return Err(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    format!("the container that looks in the image could not run: {why}"),
+                ));
+            }
+        };
+        let Some(answer) = answer else {
+            return Err(Error::new(
+                ErrorCode::BackendImageUnusable,
+                "the container that looks in the image gave no answer: the Hub's shim does not \
+                 run in it (the image needs a C library the shim runs with)",
+            ));
+        };
+        Ok((found.id, img::detected(&answer)))
     }
 
     /// Where a path the Hub names in an instance's spec is for that
@@ -1378,10 +1496,7 @@ impl PodmanBackend {
             .image_inspect(&image)
             .await
             .map_err(|e| match e {
-                ApiError::Status { code: 404, .. } => Error::new(
-                    ErrorCode::BackendImageMissing,
-                    format!("the image {image} is not in the runtime user's storage"),
-                ),
+                ApiError::Status { code: 404, .. } => self.image_gone(&image),
                 e => self.api_error("cannot inspect the instance's image", &e),
             })?;
         api::check_image(&found_image).map_err(|e| self.api_error("the instance's image", &e))?;
@@ -1498,7 +1613,7 @@ impl PodmanBackend {
             Err(e) => {
                 let left = matches!(e, ApiError::LeftOver { .. }).then_some(plan.name.as_str());
                 self.undo_start(live, spec, left).await;
-                return Err(self.api_error("the instance's container was not made", &e));
+                return Err(self.create_error("the instance's container was not made", &plan, &e));
             }
         };
         let compared = async {
@@ -2202,6 +2317,107 @@ impl PodmanBackend {
         Ok(())
     }
 
+    /// One pass of the keep tags (piece 4.3-I, §5, C81): each image id the
+    /// records say stored versions or environments need gets the tag
+    /// `localhost/openseat/keep:<id>`, and a keep tag of an id no longer
+    /// needed is removed. The Hub never removes an image; only its own
+    /// tags. What the pass found absent, and present, is told to the
+    /// records (`platform_changed` with `image_missing`).
+    ///
+    /// An unsure read changes nothing: when the records cannot say which
+    /// ids are needed, or the runtime's list of images fails, no tag is
+    /// added or removed. Records that do not know the needed ids at all
+    /// (`Unsupported`) leave the tags as they are, silently. `check`
+    /// (`observe`) changes nothing.
+    async fn keep_images(&self, live: &Live) -> Option<Error> {
+        use super::images::{self as img, KEEP_REPO};
+        if self.settings.observe {
+            return None;
+        }
+        let needed = match self.records.images_needed().await {
+            Ok(needed) => needed,
+            Err(e) if crate::error::Error::of(&e) == Some(crate::error::Error::Unsupported) => {
+                return None;
+            }
+            Err(e) => {
+                return Some(Error::new(
+                    e.code,
+                    format!(
+                        "the keep tags of images were left as they are: the image ids versions \
+                         need cannot be read: {}",
+                        e.message
+                    ),
+                ));
+            }
+        };
+        let listed = match live.client.images().await {
+            Ok(listed) => listed,
+            Err(e) => {
+                return Some(self.api_error(
+                    "the keep tags of images were left as they are: the runtime's images \
+                     cannot be listed",
+                    &e,
+                ));
+            }
+        };
+        let pass = img::keep_pass(&needed, &listed);
+        let mut first = None;
+        let mut present = pass.present.clone();
+        let mut absent = Vec::new();
+        let mut tag = pass.tag.clone();
+        // An id the list does not show is looked up by itself: only a
+        // `404` makes it absent.
+        for id in &pass.unlisted {
+            match live.client.image_inspect(id).await {
+                Ok(found) if found.id == *id => {
+                    present.push(id.clone());
+                    tag.push(id.clone());
+                }
+                Ok(_) => {}
+                Err(ApiError::Status { code: 404, .. }) => absent.push(id.clone()),
+                Err(e) => {
+                    first.get_or_insert(
+                        self.api_error("an image versions need cannot be looked up", &e),
+                    );
+                }
+            }
+        }
+        for id in &tag {
+            match live.client.tag(id, KEEP_REPO, id).await {
+                Ok(()) => {}
+                // Gone since the list: said absent, not an error.
+                Err(ApiError::Status { code: 404, .. }) => {
+                    present.retain(|p| p != id);
+                    absent.push(id.clone());
+                }
+                Err(e) => {
+                    first.get_or_insert(self.api_error("an image's keep tag was not added", &e));
+                }
+            }
+        }
+        for (image, kept) in &pass.untag {
+            match live.client.untag(image, KEEP_REPO, kept).await {
+                Ok(()) | Err(ApiError::Status { code: 404, .. }) => {}
+                Err(e) => {
+                    first.get_or_insert(self.api_error("an image's keep tag was not removed", &e));
+                }
+            }
+        }
+        if !absent.is_empty() {
+            tracing::warn!(
+                backend = %self.settings.name,
+                "the runtime no longer has the image(s) {} that stored versions need: their \
+                 spaces show `platform_changed` (`image_missing`) and their instances do not \
+                 start (`backend.image_missing`). Load the image again, or rebuild the spaces \
+                 with `openseat admin rebuild --image <name>`",
+                absent.join(", ")
+            );
+        }
+        self.records
+            .note_images(&self.settings.name, &absent, &present);
+        first
+    }
+
     async fn housekeeping_inner(&self, live: &Live) -> Result<()> {
         let mut first: Option<Error> = None;
         if let Err(e) = trees::housekeeping(&live.maint).await {
@@ -2371,6 +2587,10 @@ impl PodmanBackend {
         }
         // Bundle copies no instance has (C134(7)).
         if let Err(e) = self.remove_orphan_bundles(live, &names).await {
+            first.get_or_insert(e);
+        }
+        // The keep tags of the images versions need (piece 4.3-I, §5).
+        if let Some(e) = self.keep_images(live).await {
             first.get_or_insert(e);
         }
         match first {

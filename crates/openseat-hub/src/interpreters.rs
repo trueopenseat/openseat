@@ -163,6 +163,121 @@ pub const R_REPOSITORY_NOTE: &str = "\
 # `Rscript` must be in the same directory as each `R` listed above.
 ";
 
+/// `openseat-hub detect-interpreters --image <name>` (§4, piece 4.3-I):
+/// a container of the Hub, in the image of the `[[images]]` entry `name`
+/// of the configuration's `podman` backend, tries the usual interpreters
+/// and tools; what ran is printed as a starting list for the entry. As
+/// `check`, it establishes the backend under its own label and stores
+/// nothing. R is said, and not listed: the Hub does not run R on a
+/// `podman` backend yet (C108).
+pub async fn in_image(config_path: &Path, name: &str) -> Result<String, String> {
+    use openseat_exec::backend::Backend;
+    let config = crate::config::load(config_path)?;
+    crate::listener::install_crypto_provider();
+    // The entry of the kind with images: the one with its settings.
+    let Some(entry) = config
+        .backends
+        .iter()
+        .find(|b| b.podman_settings().is_some())
+    else {
+        return Err(
+            "the configuration has no backend of kind `podman`: `--image` looks inside an image \
+             of one. Without `--image`, the command looks at this host"
+                .to_owned(),
+        );
+    };
+    let Some(image) = config.images.iter().find(|i| i.name == name) else {
+        let names: Vec<&str> = config.images.iter().map(|i| i.name.as_str()).collect();
+        return Err(format!(
+            "no `[[images]]` entry is named `{}`; the entries are: {}. Add the entry with its \
+             `name` and `reference` first",
+            name.escape_default(),
+            if names.is_empty() {
+                "none".to_owned()
+            } else {
+                names.join(", ")
+            }
+        ));
+    };
+    let (records, _, _) = crate::check::records_for_check(&config).await;
+    let builds = crate::config::build_settings(&config);
+    let slots = openseat_exec::env::BuildSlots::new(builds.max_concurrent);
+    let settings = openseat_exec::kinds::podman_settings(
+        &config,
+        entry,
+        &crate::config::layout(&config),
+        builds,
+        &slots,
+        true,
+        crate::config::deploy_config(&config).runs.log_limit,
+    )?;
+    let backend = openseat_exec::podman::PodmanBackend::installed(settings, records);
+    backend.establish().await.map_err(|e| {
+        format!(
+            "the backend `{}` cannot be used: {} ({}). `openseat-hub check` says more",
+            entry.name,
+            e.message,
+            e.code.as_str()
+        )
+    })?;
+    let (id, found) = backend
+        .detect_in_image(name)
+        .await
+        .map_err(|e| format!("{} ({})", e.message, e.code.as_str()))?;
+    Ok(image_toml(name, &image.reference, &id, &found))
+}
+
+/// What `detect-interpreters --image` prints for what it found.
+pub fn image_toml(
+    name: &str,
+    reference: &str,
+    id: &str,
+    found: &openseat_exec::podman::images::Detected,
+) -> String {
+    let mut out = format!(
+        "# Found in the image `{name}` ({reference}, id {}) by a container of the Hub,\n\
+         # which tried the usual paths. Put what fits into its [[images]] entry, and\n\
+         # remove what publishers should not use.\n",
+        &id[..id.len().min(12)]
+    );
+    if found.python.is_empty() {
+        out.push_str("# No Python interpreter was found in the usual paths.\n");
+    } else {
+        let list: Vec<String> = found
+            .python
+            .iter()
+            .map(|(version, path)| {
+                format!(
+                    "{{ version = {}, path = {} }}",
+                    quoted(version),
+                    quoted(path)
+                )
+            })
+            .collect();
+        out.push_str(&format!("python = [{}]\n", list.join(", ")));
+    }
+    if found.tools.is_empty() {
+        out.push_str(
+            "# No uv was found: a Python environment on this backend needs the tool `uv`.\n\
+             # Add it to the image, for example in /opt/uv.\n",
+        );
+    } else {
+        let list: Vec<String> = found
+            .tools
+            .iter()
+            .map(|(tool, dir)| format!("{tool} = {}", quoted(&dir.to_string_lossy())))
+            .collect();
+        out.push_str(&format!("tools = {{ {} }}\n", list.join(", ")));
+    }
+    for (version, path) in &found.r {
+        out.push_str(&format!(
+            "# Found R {version} at {path}, which is not listed: the Hub does not run R on a\n\
+             # `podman` backend in this release (an R bundle is `backend.image_unusable`).\n"
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +287,44 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// [4.3-I] `detect-interpreters --image` prints the entry's lines
+    /// for what ran, says R and refuses to list it (C108), and says when
+    /// no uv was found.
+    #[test]
+    fn what_is_found_in_an_image_is_printed_as_its_entry() {
+        use openseat_exec::podman::images::Detected;
+        let found = Detected {
+            python: vec![("3.12".into(), "/usr/local/bin/python3.12".into())],
+            r: vec![("4.4".into(), "/usr/bin/R".into())],
+            tools: BTreeMap::from([("uv".to_owned(), PathBuf::from("/opt/uv"))]),
+        };
+        let id = "a".repeat(64);
+        let text = image_toml("default", "localhost/py:1", &id, &found);
+        assert!(text.contains("id aaaaaaaaaaaa)"), "{text}");
+        assert!(
+            text.contains(
+                "python = [{ version = \"3.12\", path = \"/usr/local/bin/python3.12\" }]\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("tools = { uv = \"/opt/uv\" }\n"), "{text}");
+        assert!(
+            text.contains("Found R 4.4 at /usr/bin/R, which is not listed"),
+            "{text}"
+        );
+        // What is not a comment parses as the entry's keys.
+        let keys: String = text
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let table: toml::Table = toml::from_str(&keys).unwrap();
+        assert!(table.contains_key("python") && table.contains_key("tools"));
+        let none = image_toml("bare", "localhost/bare:1", &id, &Detected::default());
+        assert!(none.contains("No Python interpreter"), "{none}");
+        assert!(none.contains("No uv was found"), "{none}");
     }
 
     #[test]

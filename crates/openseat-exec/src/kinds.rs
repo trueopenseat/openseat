@@ -143,43 +143,10 @@ pub fn make(
         )),
         // The kind's settings, its images and the Hub's limits of a
         // bundle; the host as installed (piece 4.3-F).
-        BackendKind::Podman => {
-            builds.backend = "podman".to_owned();
-            // F18 of the review of 4.3-F: no settings is an error, never
-            // the defaults.
-            let podman = entry.podman_settings().ok_or_else(|| {
-                format!(
-                    "the backend `{}` is of kind `podman` and its settings cannot be read",
-                    entry.name
-                )
-            })?;
-            Arc::new(crate::podman::PodmanBackend::installed(
-                crate::podman::kind::Settings {
-                    name: entry.name.clone(),
-                    podman,
-                    images: config.images.clone(),
-                    layout: layout.clone(),
-                    keys_dir: config.server.keys_dir.clone(),
-                    bundle_limits: openseat_shim::Limits {
-                        max_bytes: config.limits.bundle_size.as_bytes(),
-                        max_entries: u64::from(config.limits.bundle_files),
-                        max_depth: openseat_shim::DEPTH_CEILING,
-                    },
-                    observe,
-                    builds,
-                    slots: slots.clone(),
-                    build_limits: crate::podman::kind::build_limits(&config.builds),
-                    output_limits: crate::runs::OutputLimits {
-                        size: config.limits.output_size.as_bytes(),
-                        files: u64::from(config.limits.output_files),
-                    },
-                    // The runner's limit, as the Hub gives it to the runner
-                    // (C139(3), R13).
-                    run_log_limit,
-                },
-                records,
-            ))
-        }
+        BackendKind::Podman => Arc::new(crate::podman::PodmanBackend::installed(
+            podman_settings(config, entry, layout, builds, slots, observe, run_log_limit)?,
+            records,
+        )),
         // The kind that only test builds have is never built here: the
         // test gives its fake (`startup::build_with_backends`).
         #[cfg(feature = "test-kind")]
@@ -194,6 +161,52 @@ pub fn make(
     check_declarations(&backend.capabilities())
         .map_err(|why| format!("the backend `{}`: {why}", entry.name))?;
     Ok(backend)
+}
+
+/// The settings of the `podman` kind for `entry`, as [`make`] builds it
+/// (also for `openseat-hub detect-interpreters --image`, piece 4.3-I).
+#[allow(clippy::too_many_arguments)]
+pub fn podman_settings(
+    config: &HubConfig,
+    entry: &BackendConfig,
+    layout: &Layout,
+    mut builds: BuildSettings,
+    slots: &BuildSlots,
+    observe: bool,
+    run_log_limit: u64,
+) -> Result<crate::podman::kind::Settings, String> {
+    builds.backend = "podman".to_owned();
+    // F18 of the review of 4.3-F: no settings is an error, never the
+    // defaults.
+    let podman = entry.podman_settings().ok_or_else(|| {
+        format!(
+            "the backend `{}` is of kind `podman` and its settings cannot be read",
+            entry.name
+        )
+    })?;
+    Ok(crate::podman::kind::Settings {
+        name: entry.name.clone(),
+        podman,
+        images: config.images.clone(),
+        layout: layout.clone(),
+        keys_dir: config.server.keys_dir.clone(),
+        bundle_limits: openseat_shim::Limits {
+            max_bytes: config.limits.bundle_size.as_bytes(),
+            max_entries: u64::from(config.limits.bundle_files),
+            max_depth: openseat_shim::DEPTH_CEILING,
+        },
+        observe,
+        builds,
+        slots: slots.clone(),
+        build_limits: crate::podman::kind::build_limits(&config.builds),
+        output_limits: crate::runs::OutputLimits {
+            size: config.limits.output_size.as_bytes(),
+            files: u64::from(config.limits.output_files),
+        },
+        // The runner's limit, as the Hub gives it to the runner (C139(3),
+        // R13).
+        run_log_limit,
+    })
 }
 
 /// Refuses what a kind may declare but this stage cannot serve: a backend

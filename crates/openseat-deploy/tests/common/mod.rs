@@ -1218,4 +1218,13 @@ impl Records for SaidRecords {
     fn container_uids(&self) -> openseat_exec::BoxFuture<'_, Result<Vec<StoredUid>>> {
         self.store.container_uids()
     }
+    fn images_needed(&self) -> openseat_exec::BoxFuture<'_, Result<Vec<String>>> {
+        self.store.images_needed()
+    }
+    fn note_images(&self, backend: &str, absent: &[String], present: &[String]) {
+        self.store.note_images(backend, absent, present);
+    }
+    fn images_absent(&self, backend: &str) -> Vec<String> {
+        self.store.images_absent(backend)
+    }
 }

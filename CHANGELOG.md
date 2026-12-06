@@ -7006,3 +7006,70 @@ The `podman` kind after its first review (C134).
   `a_run_the_runtime_forgot_is_lost_only_once_its_scope_is_empty`), R9,
   R12, RUN-TREE-WATCH among the real Podman checks, and
   `a_run_with_a_log_socket_ends_with_its_workload` (shim).
+
+### Stage 4, piece 4.3-I: living with images (§5, C81)
+
+- `GET /api/v1/admin/images` answers (it answered `501` since piece
+  4.3-D). For each configured image of each backend with images: the id
+  its reference resolves to now with its state and platform, and each
+  older id recorded under the same name that stored versions still need,
+  each with how many versions and spaces are on it
+  (`Deployer::image_list`). A backend that cannot list its images fails
+  the answer. The CLI has `openseat admin images`.
+- `RebuildRequest.image` is accepted (it was refused with `400`). The
+  rebuild of piece 4.0-C takes, as its spaces, those whose active
+  version runs on an older id of the named image, sorted by name. It is
+  refused with `backend.image_unknown` when no backend has the name,
+  with `backend.image_unusable` or `backend.image_missing` when the
+  current id cannot be used, and with `request.invalid` together with
+  `spaces`, `all` or `to_backend`. The event `rebuild.started` names the
+  image. The CLI has `openseat admin rebuild --image <NAME>`.
+- Keep tags. The `podman` kind tags each image id a stored version or an
+  environment needs `localhost/openseat/keep:<id>`, and removes the keep
+  tags of ids no longer needed, in its housekeeping (at the start, then
+  every hour). It never removes an image. The store has
+  `ImageRepo::images_needed`, and the kinds read it through
+  `Records::images_needed`. Records that do not know it (the default,
+  `MemoryRecords` until told, and `check`) leave every tag as it is.
+- A missing image. The kind says which needed ids are gone, in its
+  housekeeping and when a start, a run or a create finds the image
+  absent (`404`). It tells the records (`Records::note_images`); the Hub
+  keeps this in memory (`AbsentImages`, read through
+  `Backends::images_absent`). A space whose active version is on such an
+  id shows `platform_changed` with the detail `image_missing`
+  (`Deployer::image_missing`). A start refused with
+  `backend.image_missing` by any kind is noted the same way.
+- `openseat-hub detect-interpreters --image <NAME>` starts a self-test
+  container from the image of that `[[images]]` entry, tries the usual
+  paths, and prints the entry's `python` and `tools` lines for what ran.
+  An R it finds is said in a comment and not listed (C108). It stores
+  and pulls nothing. `kinds::podman_settings` builds the kind's settings
+  for it and for `kinds::make`.
+- Documents: docs/podman.md has "Living with images" with the steps of
+  updating an image (CUJ-C3), and the command; docs/cli.md has `admin
+  images`, `admin rebuild --image` and `detect-interpreters --image`;
+  docs/troubleshooting.md says more under `backend.image_missing` and
+  `backend.image_unknown`.
+- Real-Podman checks: `tests/research/podman-43f.sh` has a section
+  `LIVE`, run by default. It builds two images in the job, both `FROM`
+  the test image, and takes turns with the new test
+  `living_with_images_on_the_real_podman` through gate files: CUJ-OLD-ID,
+  CUJ-KEEP, CUJ-PRUNE, CUJ-CONTINUE, CUJ-NEWID, CUJ-OLD-START,
+  CUJ-REBUILD, CUJ-UNKEPT and CUJ-GONE, each on a line of its own.
+- Changed statements of tests:
+  - `in_process.rs`: the image list answers an administrator with `200`
+    (an empty list on a `process` backend), not `501`; a rebuild by an
+    image no backend has is `backend.image_unknown`, not a `400` about
+    the field.
+  - `sqlite_pins.rs`: the pin of `src/sqlite/images.rs` counts the new
+    statement of `images_needed` (the Postgres store has the same).
+- New tests: the store's conformance (`images_needed`), the kind's keep
+  pass and detection (unit tests), two on the fake Podman (keep tags;
+  a gone image said absent and `backend.image_missing`), two in the
+  deployer (`a_rebuild_by_image_takes_the_spaces_on_an_older_id_of_it`,
+  `a_start_refused_for_a_missing_image_marks_its_spaces`), the Hub's
+  `tests/images.rs`, the CLI's
+  `admin_images_lists_the_ids_and_rebuild_takes_an_image`, and the
+  output of `detect-interpreters --image`.
+- No migration, error code, route or table was added: 139 error codes,
+  91 routes, 51 tables, 19 migrations.

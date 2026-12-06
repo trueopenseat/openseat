@@ -87,6 +87,26 @@
 #            line or its `F43-FAILED|<check>|<detail>` line, and goes on
 #            to the next; it fails at the end. A check it did not reach
 #            is a FAIL with its panic
+#   LIVE     piece 4.3-I, CUJ-C3: living with an image whose reference
+#            moves. Two images are built in the job, both FROM the test
+#            image: the first under $CUJ_IMAGE, the second under its tag
+#            `next`. The test `living_with_images_on_the_real_podman` and
+#            this section take turns through gate files: the test finds
+#            the first id (CUJ-OLD-ID), keeps it with a keep tag and starts
+#            an instance on it; here the keep tag is seen on that id
+#            (CUJ-KEEP), the reference moves to the second id and `podman
+#            image prune` removes nothing a version needs (CUJ-PRUNE); the
+#            test's instance goes on answering (CUJ-CONTINUE), the image's
+#            id is the second (CUJ-NEWID), a new instance of the old
+#            version starts on the old id (CUJ-OLD-START), and once only
+#            the new id is needed, as after `rebuild --image`, the keep tag
+#            moves (CUJ-REBUILD); here the old id's keep tag is seen gone
+#            and the new id's present (CUJ-UNKEPT), and the old id is
+#            removed; the test then finds it absent and a start on it is
+#            `backend.image_missing` (CUJ-GONE). The test prints one
+#            `F43-CHECK` or `F43-FAILED|<check>|<detail>` line per check;
+#            each check of this section prints what it saw. A gate not
+#            opened in time is a FAIL that says which
 
 # The sections are called by name ("s_$s").
 # shellcheck disable=SC2317
@@ -731,9 +751,134 @@ s_RUNS() {
   fi
 }
 
+# The image of CUJ-C3 (LIVE), as the runtime user names it.
+CUJ_IMAGE=localhost/openseat-cuj-43i:1
+CUJ_NEXT=localhost/openseat-cuj-43i:next
+KEEP_REPO=localhost/openseat/keep
+
+# Waits until the test opens the gate $1 or ends (its process $2 is
+# gone): 0 when the gate is open. A poll, bounded by ten minutes; nothing
+# is decided by the time it takes.
+gate_wait() {
+  local gate=$1 pid=$2
+  for _ in $(seq 1 6000); do
+    [ -e "$GATES/$gate" ] && return 0
+    kill -0 "$pid" 2> /dev/null || { [ -e "$GATES/$gate" ]; return; }
+    sleep 0.1
+  done
+  return 1
+}
+# Opens the gate $1 for the test, with the text $2.
+gate_open() {
+  printf '%s' "${2:-}" > "$GATES/$1.tmp"
+  chown "$HUB" "$GATES/$1.tmp"
+  mv "$GATES/$1.tmp" "$GATES/$1"
+}
+# The tags the runtime user's store has on the id $1, one line.
+tags_of() { pm image inspect -f '{{range .RepoTags}}{{.}} {{end}}' "$1" 2>&1 | tr '\n' ' '; }
+
+s_LIVE() {
+  sec "LIVE: CUJ-C3, living with an image whose reference moves (piece 4.3-I)"
+  write_config
+  if [ ! -x "$SUITEBIN" ]; then
+    res LIVE FAIL "the test was not built"
+    return
+  fi
+  if ! pm image exists "$IMAGE"; then
+    res LIVE FAIL "the test image $IMAGE is not there (the section IMAGE builds it)"
+    return
+  fi
+  # Two images with two ids: only a label differs. Built here, never
+  # pulled: both are FROM the test image, which is local.
+  install -d -m 0755 "$WORK/cuj"
+  local n
+  for n in 1 2; do
+    printf 'FROM %s\nLABEL cuj43i="%s"\n' "$IMAGE" "$n" > "$WORK/cuj/Containerfile.$n"
+  done
+  pm rmi -f "$CUJ_IMAGE" "$CUJ_NEXT" > /dev/null 2>&1
+  if ! pm build -q --pull=never -t "$CUJ_IMAGE" -f "$WORK/cuj/Containerfile.1" "$WORK/cuj" > "$WORK/cuj-build.log" 2>&1 \
+    || ! pm build -q --pull=never -t "$CUJ_NEXT" -f "$WORK/cuj/Containerfile.2" "$WORK/cuj" >> "$WORK/cuj-build.log" 2>&1; then
+    res LIVE FAIL "the two images were not built: $(tail -n 3 "$WORK/cuj-build.log" | tr '\n' ' ')"
+    return
+  fi
+  local old new
+  old=$(pm image inspect -f '{{.Id}}' "$CUJ_IMAGE")
+  new=$(pm image inspect -f '{{.Id}}' "$CUJ_NEXT")
+  if [ -z "$old" ] || [ "$old" = "$new" ]; then
+    res LIVE FAIL "the two images do not have two ids: '$old' and '$new'"
+    return
+  fi
+  res LIVE-IMAGES INFO "$CUJ_IMAGE is $old; $CUJ_NEXT is $new"
+  GATES=$WORK/gates
+  install -d -m 0700 -o "$HUB" -g "$HUB" "$GATES"
+  ashub env OPENSEAT_PODMAN_CONFIG="$CONFIG" OPENSEAT_PODMAN_GATES="$GATES" \
+    OPENSEAT_PODMAN_CUJ_IMAGE="$CUJ_IMAGE" "$SUITEBIN" --test-threads=1 --exact \
+    living_with_images_on_the_real_podman --nocapture > "$WORK/live.log" 2>&1 &
+  local pid=$! seen
+  # Step 2: the keep tag; the reference moves; the prune.
+  if ! gate_wait kept "$pid"; then
+    res CUJ-KEEP FAIL "the test did not open the gate kept: $(panics live)"
+  else
+    seen=$(cat "$GATES/kept")
+    if [ "$seen" != "$old" ]; then
+      res CUJ-KEEP FAIL "the test found the id '$seen', the image is $old"
+    elif tags_of "$old" | grep -q "$KEEP_REPO:$old"; then
+      res CUJ-KEEP PASS "$old has the tags $(tags_of "$old")"
+    else
+      res CUJ-KEEP FAIL "$old has no keep tag: its tags are $(tags_of "$old")"
+    fi
+  fi
+  pm tag "$new" "$CUJ_IMAGE" > "$WORK/cuj-move.log" 2>&1
+  pm untag "$new" "$CUJ_NEXT" >> "$WORK/cuj-move.log" 2>&1
+  if [ "$(pm image inspect -f '{{.Id}}' "$CUJ_IMAGE" 2>&1)" != "$new" ]; then
+    res CUJ-MOVE FAIL "the reference did not move: $(tr '\n' ' ' < "$WORK/cuj-move.log")"
+  fi
+  pm image prune -f > "$WORK/cuj-prune.log" 2>&1
+  if pm image exists "$old"; then
+    res CUJ-PRUNE PASS "the old id is still there after the prune; it removed: $(tr '\n' ' ' < "$WORK/cuj-prune.log" | cut -c1-200)"
+  else
+    res CUJ-PRUNE FAIL "the prune removed the old id a version needs; its output: $(tr '\n' ' ' < "$WORK/cuj-prune.log" | cut -c1-300); the old id's tags before: see CUJ-KEEP"
+  fi
+  gate_open moved
+  # Step 4: the keep tag moved; the old id goes.
+  if ! gate_wait rebuilt "$pid"; then
+    res CUJ-UNKEPT FAIL "the test did not open the gate rebuilt: $(panics live)"
+  elif tags_of "$old" | grep -q "$KEEP_REPO:"; then
+    res CUJ-UNKEPT FAIL "the old id keeps a keep tag after the rebuild: $(tags_of "$old")"
+  elif ! tags_of "$new" | grep -q "$KEEP_REPO:$new"; then
+    res CUJ-UNKEPT FAIL "the new id has no keep tag: $(tags_of "$new")"
+  else
+    res CUJ-UNKEPT PASS "the old id's tags: '$(tags_of "$old")'; the new id's: $(tags_of "$new")"
+  fi
+  if ! pm rmi "$old" > "$WORK/cuj-rmi.log" 2>&1; then
+    res CUJ-GONE-SETUP INFO "the old id was not removed: $(tr '\n' ' ' < "$WORK/cuj-rmi.log"); containers on it: $(pm ps -a --filter "ancestor=$old" --format '{{.Names}} {{.Status}}' 2>&1 | tr '\n' ' ')"
+  fi
+  gate_open gone
+  wait "$pid"
+  local check line failed
+  for check in CUJ-OLD-ID CUJ-CONTINUE CUJ-NEWID CUJ-OLD-START CUJ-REBUILD CUJ-GONE; do
+    line=$(grep -m1 -o "F43-CHECK|$check|.*" "$WORK/live.log" | cut -d'|' -f3-)
+    failed=$(grep -m1 -o "F43-FAILED|$check|.*" "$WORK/live.log" | cut -d'|' -f3-)
+    if [ -n "$line" ]; then
+      res "$check" PASS "$line"
+    elif [ -n "$failed" ]; then
+      res "$check" FAIL "$failed"
+    elif grep -q '^skipped' "$WORK/live.log"; then
+      res "$check" FAIL "the test was skipped: $(grep -m1 '^skipped' "$WORK/live.log")"
+    else
+      res "$check" FAIL "not reached: $(panics live)"
+    fi
+  done
+  if grep -q 'test result: FAILED' "$WORK/live.log"; then
+    panic_lines LIVE live
+    show live 80
+  fi
+  pm rmi -f "$CUJ_IMAGE" "$CUJ_NEXT" "$old" "$new" > /dev/null 2>&1
+}
+
 sections=("$@")
 if [ ${#sections[@]} = 0 ]; then
-  sections=(IMAGE SUITE RECORD RESTART NET DELEGATE READ ENV RUNS)
+  sections=(IMAGE SUITE RECORD RESTART NET DELEGATE READ ENV RUNS LIVE)
 fi
 s_BUILD
 s_SETUP

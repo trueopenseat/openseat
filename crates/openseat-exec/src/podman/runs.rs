@@ -1028,10 +1028,7 @@ impl PodmanBackend {
             .image_inspect(image)
             .await
             .map_err(|e| match e {
-                ApiError::Status { code: 404, .. } => Error::new(
-                    ErrorCode::BackendImageMissing,
-                    format!("the image {image} is not in the runtime user's storage"),
-                ),
+                ApiError::Status { code: 404, .. } => self.image_gone(image),
                 e => self.api_error("cannot inspect the run's image", &e),
             })?;
         api::check_image(&found_image).map_err(|e| self.api_error("the run's image", &e))?;
@@ -1209,7 +1206,10 @@ impl PodmanBackend {
             Ok(created) => created,
             Err(e) => {
                 let left = matches!(e, ApiError::LeftOver { .. }).then(|| plan.name.clone());
-                return Err((self.api_error("the run's container was not made", &e), left));
+                return Err((
+                    self.create_error("the run's container was not made", &plan, &e),
+                    left,
+                ));
             }
         };
         let made = Some(created.id.clone());

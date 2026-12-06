@@ -9,6 +9,7 @@ use openseat_types::api::admin::{self, AdminStatus};
 use openseat_types::api::backends::{self, BackendInfo, BackendState, SetBackendState};
 use openseat_types::api::groups::{self, Group, GroupBody, group_path};
 use openseat_types::api::identities::{Identity, LinkIdentity, identities_path, identity_path};
+use openseat_types::api::images::{ImageIdInfo, ImageInfo};
 use openseat_types::api::rebuilds::{
     self, Rebuild, RebuildRequest, RebuildSpaceState, RebuildState, cancel_path, rebuild_path,
 };
@@ -72,13 +73,18 @@ enum AdminCommand {
         /// The spaces to rebuild.
         #[arg(
             value_name = "SPACE",
-            required_unless_present = "all",
-            conflicts_with = "all"
+            required_unless_present_any = ["all", "image"],
+            conflicts_with_all = ["all", "image"]
         )]
         spaces: Vec<SpaceName>,
         /// Every space with an active version.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "image")]
         all: bool,
+        /// The spaces whose active version runs on an older id of this
+        /// configured image: after its reference moved to a new id, each
+        /// is built again on the new one. `admin images` lists the ids.
+        #[arg(long, value_name = "NAME", conflicts_with = "to_backend")]
+        image: Option<String>,
         /// Rebuild spaces with an integration attached as `owner` too.
         /// Their owners must approve them again before the owner's
         /// account is used.
@@ -97,6 +103,10 @@ enum AdminCommand {
         #[arg(long)]
         no_wait: bool,
     },
+    /// The images of the backends that run content in images: the id each
+    /// configured reference resolves to now, and each older id stored
+    /// versions still need, with how many versions and spaces are on it.
+    Images,
     /// Show a rebuild, or cancel it after the deployment under way.
     Rebuilds {
         id: RebuildId,
@@ -925,6 +935,70 @@ fn rebuild_outcome(rebuild: &Rebuild) -> Result<String> {
     Ok(line)
 }
 
+/// The rows of `admin images`: one per id, the current one first, then
+/// the older ones stored versions still need.
+fn image_rows(images: &[ImageInfo]) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let row = |name: &str, which: &str, id: &ImageIdInfo| {
+        let mut state = id.state.to_string();
+        if let Some(reason) = &id.reason {
+            state = format!("{state}: {reason}");
+        }
+        vec![
+            name.to_owned(),
+            which.to_owned(),
+            id.id.chars().take(12).collect(),
+            state,
+            format!("{} {} {}", id.os, id.os_version, id.arch),
+            id.versions.to_string(),
+            id.spaces.to_string(),
+        ]
+    };
+    for image in images {
+        match &image.current {
+            Some(id) => rows.push(row(&image.name, "current", id)),
+            None => rows.push(vec![
+                image.name.clone(),
+                "current".to_owned(),
+                "-".to_owned(),
+                format!("absent: the runtime has no image `{}`", image.reference),
+                "-".to_owned(),
+                "-".to_owned(),
+                "-".to_owned(),
+            ]),
+        }
+        for id in &image.older {
+            rows.push(row(&image.name, "older", id));
+        }
+    }
+    rows
+}
+
+/// `admin images` (piece 4.3-I).
+fn images(ctx: &Ctx) -> Result<()> {
+    let client = ctx.client()?;
+    let images = client.images()?;
+    ctx.out.emit(&images, || {
+        if images.is_empty() {
+            println!("No backend of this server runs content in images.");
+            return;
+        }
+        table(
+            &[
+                "IMAGE", "WHICH", "ID", "STATE", "PLATFORM", "VERSIONS", "SPACES",
+            ],
+            &image_rows(&images),
+        );
+        if images.iter().any(|i| !i.older.is_empty()) {
+            println!(
+                "An older id stays on the host while versions need it. \
+                 `openseat admin rebuild --image <IMAGE>` builds its spaces on the current id."
+            );
+        }
+    });
+    Ok(())
+}
+
 /// `admin rebuild`: starts a rebuild and follows it to its end, printing
 /// each space as it ends.
 fn rebuild(ctx: &Ctx, request: RebuildRequest, no_wait: bool) -> Result<()> {
@@ -1154,6 +1228,7 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
             include_owner_integrations,
             to_backend,
             allow_weaker,
+            image,
             no_wait,
         } => rebuild(
             ctx,
@@ -1163,10 +1238,11 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
                 include_owner_integrations,
                 to_backend,
                 allow_weaker,
-                image: None,
+                image,
             },
             no_wait,
         ),
+        AdminCommand::Images => images(ctx),
         AdminCommand::Rebuilds { id, cancel } => show_rebuild(ctx, id, cancel),
         AdminCommand::Tokens { command } => {
             let client = ctx.client()?;

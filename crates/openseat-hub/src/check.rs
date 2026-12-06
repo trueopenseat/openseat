@@ -391,7 +391,7 @@ pub fn outbound_proxy_warning(config: &HubConfig) -> Option<String> {
 /// the check; empty records where there is no database. With them, the
 /// lines on the stored container-side ids of each `podman` entry, and
 /// whether they pass.
-async fn records_for_check(
+pub(crate) async fn records_for_check(
     config: &HubConfig,
 ) -> (
     std::sync::Arc<dyn openseat_exec::set::Records>,

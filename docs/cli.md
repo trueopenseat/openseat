@@ -636,7 +636,8 @@ Administration. Needs the admin role and a token from `openseat login
 | `admin integrations update <NAME> [--display-name <TEXT>] [--client-secret-file <FILE>] [--scope <SCOPE>]... [--no-scopes]` | Change what may be changed. New scopes make every user connect again. |
 | `admin integrations delete <NAME> [--yes]` | Remove an integration with its connections and sources; the service is asked to revoke each token. |
 | `admin integrations disconnect <USER> <INTEGRATION>` | Remove a user's connection. |
-| `admin rebuild <SPACE>... \| --all [--include-owner-integrations] [--to-backend <BACKEND> [--allow-weaker]] [--no-wait]` | Rebuild spaces against the platform the server has now, such as after an upgrade of its host, or move them to another backend. Below. |
+| `admin images` | The images of the backends that run content in images (`podman`): for each configured image, the id its reference resolves to now and its state, and each older id that stored versions still need, with its platform and how many versions and spaces are on it. See [podman.md](./podman.md#living-with-images). |
+| `admin rebuild <SPACE>... \| --all \| --image <NAME> [--include-owner-integrations] [--to-backend <BACKEND> [--allow-weaker]] [--no-wait]` | Rebuild spaces against the platform the server has now, such as after an upgrade of its host or of an image, or move them to another backend. Below. |
 | `admin rebuilds <ID> [--cancel]` | Show a rebuild, or cancel it after the deployment under way. |
 
 ```bash
@@ -692,6 +693,23 @@ throughout. The deployment is by you, with the trigger `rebuild`.
 ```bash
 openseat admin rebuild --all
 openseat admin rebuild sales-report forecasts --no-wait
+```
+
+**Rebuilding the spaces of an image.** `openseat admin rebuild --image
+<NAME>` rebuilds the spaces whose active version runs on an older id of
+the configured image `<NAME>`: after its reference was built again and
+now resolves to a new id, each such space is deployed again, as above,
+and its new version is built on the new id. The spaces are those `admin
+images` counts under the image's older ids. It is refused with `400`
+`backend.image_unknown` when no backend has an image of that name, and
+with `409` `backend.image_unusable` or `503` `backend.image_missing` when the
+image's current id cannot be used. It does not go with space names,
+`--all` or `--to-backend`. See [podman.md](./podman.md#living-with-images)
+for the steps of updating an image.
+
+```bash
+openseat admin images
+openseat admin rebuild --image python
 ```
 
 **Moving.** `openseat admin rebuild <SPACE>... --to-backend <BACKEND>`
@@ -908,7 +926,16 @@ openseat-hub containers setup --print --config /etc/openseat/hub.toml > podman-s
 ### `openseat-hub detect-interpreters`
 
 Find installed Python and R and print them as `[[interpreters.*]]` entries
-for the configuration. Takes no `--config`.
+for the configuration. Without `--image` it reads no configuration
+(`--config` is not used).
+
+`openseat-hub detect-interpreters --image <NAME> [--config <FILE>]`
+looks inside the image of the `[[images]]` entry `<NAME>` of the `podman`
+backend instead, and prints that entry's `python` and `tools` lines for
+what ran in it. An R it finds is said in a comment and not listed: the
+Hub does not run R on a `podman` backend in this release. Run it as the
+Hub's user. It stores nothing and pulls nothing. See
+[podman.md](./podman.md#images).
 
 ### `openseat-hub rotate-keys`
 
