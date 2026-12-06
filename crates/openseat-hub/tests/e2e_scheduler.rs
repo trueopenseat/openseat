@@ -89,7 +89,7 @@ struct World {
     port: u16,
     app: Arc<App>,
     clock: Arc<MovedClock>,
-    _stop: tokio::sync::watch::Sender<bool>,
+    stop: tokio::sync::watch::Sender<bool>,
     token: String,
 }
 
@@ -183,7 +183,7 @@ impl World {
             port,
             app,
             clock,
-            _stop: stop,
+            stop,
             token,
         }
     }
@@ -272,6 +272,25 @@ impl Drop for World {
         if common::test_backend() == common::TestBackend::Systemd {
             common::delete_spaces_at(self.port, "localhost", &self.token);
         }
+        // The Hub stops as the service does, and its database is closed
+        // before the test returns. A pool merely dropped closes its
+        // connections on threads of their own, later: the last one to
+        // close removes the database's `-wal` and `-shm` files by name,
+        // which on the systemd backend may by then be those of the next
+        // test's Hub in the same directory.
+        let _ = self.stop.send(true);
+        self.app.deployer.release_runs();
+        self.app.dispatcher.shutdown();
+        let app = self.app.clone();
+        self.runtime.block_on(async move {
+            app.events.flush().await;
+            if tokio::time::timeout(Duration::from_secs(60), app.store.close())
+                .await
+                .is_err()
+            {
+                eprintln!("NOTE: the database of this test's Hub did not close in a minute");
+            }
+        });
     }
 }
 

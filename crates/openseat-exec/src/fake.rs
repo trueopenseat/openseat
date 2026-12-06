@@ -218,6 +218,11 @@ impl FakeInstance {
     }
 }
 
+/// What [`FakeBackend::prepare_with`] runs instead of the fake's answer.
+pub type PrepareWith = Arc<
+    dyn Fn(EnvironmentSpec, LogSink) -> BoxFuture<'static, Result<EnvironmentRef>> + Send + Sync,
+>;
+
 struct Inner {
     capabilities: Capabilities,
     /// Set: `establish` fails with it, leaving every protection pending.
@@ -262,6 +267,9 @@ struct Inner {
     held_stops: bool,
     /// `prepare` waits while this is set, as a long build does.
     held_prepares: bool,
+    /// What `prepare` does instead of its own answer, when set: for a test
+    /// that builds through a real builder.
+    prepare_with: Option<PrepareWith>,
     /// `finish_run` waits, once it is recorded, while this is set.
     held_finishes: bool,
     /// What `run_status` answers instead of a status, while set.
@@ -383,6 +391,7 @@ impl FakeBackend {
                 removed_runs: Vec::new(),
                 healed: Vec::new(),
                 failing_heals: HashMap::new(),
+                prepare_with: None,
                 asked: Vec::new(),
                 failing_removals: 0,
                 stuck_removals: std::collections::HashSet::new(),
@@ -930,6 +939,12 @@ impl FakeBackend {
         self.lock().held_stops = hold;
     }
 
+    /// Every `prepare` from now on is `with`'s, for example a real
+    /// builder's with a runner of the test's; `None` ends it.
+    pub fn prepare_with(&self, with: Option<PrepareWith>) {
+        self.lock().prepare_with = with;
+    }
+
     /// Holds every `prepare` before it does anything, until released: a
     /// build under way.
     pub fn hold_prepares(&self, hold: bool) {
@@ -1071,6 +1086,13 @@ impl Backend for FakeBackend {
     async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
         while self.lock().held_prepares {
             tokio::task::yield_now().await;
+        }
+        let with = self.lock().prepare_with.clone();
+        if let Some(with) = with {
+            self.lock().calls.push(Call::Prepare {
+                key: spec.key.clone(),
+            });
+            return with(spec, log).await;
         }
         // As the environment builder does, under the key's lock, before it
         // reads whether the environment is there and whole.

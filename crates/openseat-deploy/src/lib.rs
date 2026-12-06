@@ -134,6 +134,11 @@ pub(crate) struct Running {
     /// The deployment of a move: a deletion does not cancel it before it
     /// holds the space's gate (C122).
     pub moving: bool,
+    /// The error the deployment ended with, set before its state is
+    /// stored and kept until the task ends, after the log's result is
+    /// written: a deployment read as ended finds its error in one of the
+    /// two.
+    pub error: Option<ErrorBody>,
 }
 
 /// A change this process knows: whether it has ended, and its error.

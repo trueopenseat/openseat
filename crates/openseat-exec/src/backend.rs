@@ -643,7 +643,7 @@ impl EnvironmentHold {
     pub fn keep_until_healed(self, error: &Error) -> std::result::Result<Arc<HeldKey>, Self> {
         match self.kept_by {
             Some((held, backend)) => {
-                held.keep(self.guard, backend, error.clone());
+                held.healing(self.guard, backend, error.clone());
                 Ok(held)
             }
             None => Err(self),
@@ -696,8 +696,12 @@ pub struct HeldFailure {
     pub since: i64,
     /// The backend that puts it right; `None` when it is not known.
     pub backend: Option<String>,
-    /// How many times it failed.
+    /// How many times it failed. A heal under way is not counted until it
+    /// ends or is cut off (C137(10)).
     pub tries: u64,
+    /// A heal of the key is under way: the key is being put back, and is
+    /// not tried again until that heal ends (C137(10)).
+    pub healing: bool,
 }
 
 fn now_millis() -> i64 {
@@ -748,6 +752,7 @@ impl HeldKey {
                 held.next_try = std::time::Instant::now() + held.pause;
                 held.failure.error = error;
                 held.failure.tries += 1;
+                held.failure.healing = false;
                 if held.failure.backend.is_none() {
                     held.failure.backend = backend;
                 }
@@ -763,6 +768,7 @@ impl HeldKey {
                         since: now_millis(),
                         backend,
                         tries: 1,
+                        healing: false,
                     },
                     next_try: std::time::Instant::now() + first,
                     pause: first,
@@ -771,11 +777,76 @@ impl HeldKey {
         }
     }
 
-    /// Replaces why the key is held, keeping since when, the tries and the
-    /// pause: the heal that the hold was stored for failed with `error`.
+    /// Holds the key while its first heal runs, with the hold of the build
+    /// in place (C133(1), C137(10)): `being` says it is being put back. It
+    /// is not a try, and the key is not due for another until the heal
+    /// ends ([`HeldKey::release`], [`HeldKey::update`]) or is cut off
+    /// ([`HeldKey::cut`]). A key already held keeps its first time and
+    /// its tries.
+    pub fn healing(
+        &self,
+        guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+        backend: Option<String>,
+        being: Error,
+    ) {
+        let first = self.first;
+        let mut state = self.lock();
+        match state.as_mut() {
+            Some(held) => {
+                held.failure.error = being;
+                held.failure.healing = true;
+                if held.failure.backend.is_none() {
+                    held.failure.backend = backend;
+                }
+                if held._guard.is_none() {
+                    held._guard = Some(guard);
+                }
+            }
+            None => {
+                *state = Some(Held {
+                    _guard: Some(guard),
+                    failure: HeldFailure {
+                        error: being,
+                        since: now_millis(),
+                        backend,
+                        tries: 0,
+                        healing: true,
+                    },
+                    next_try: std::time::Instant::now() + first,
+                    pause: first,
+                });
+            }
+        }
+    }
+
+    /// The heal the hold was stored for failed with `error`: a try, and
+    /// the next one comes after the pause.
     pub fn update(&self, error: Error) {
         if let Some(held) = self.lock().as_mut() {
             held.failure.error = error;
+            Self::ended(held);
+        }
+    }
+
+    /// The heal the hold was stored for was cut off: a try, and the reason
+    /// says so (C137(10)).
+    pub fn cut(&self) {
+        if let Some(held) = self.lock().as_mut()
+            && held.failure.healing
+        {
+            held.failure.error = Error::new(
+                held.failure.error.code,
+                "putting back the earlier environment after a build in its place was cut off",
+            );
+            Self::ended(held);
+        }
+    }
+
+    fn ended(held: &mut Held) {
+        if held.failure.healing {
+            held.failure.healing = false;
+            held.failure.tries += 1;
+            held.next_try = std::time::Instant::now() + held.pause;
         }
     }
 
@@ -789,7 +860,7 @@ impl HeldKey {
     pub fn due(&self) -> bool {
         self.lock()
             .as_ref()
-            .is_some_and(|held| std::time::Instant::now() >= held.next_try)
+            .is_some_and(|held| !held.failure.healing && std::time::Instant::now() >= held.next_try)
     }
 
     /// The key was put right or removed: the hold goes.
@@ -800,6 +871,19 @@ impl HeldKey {
 
 /// The refusal of a start or a deployment of a held key (C129(1)).
 pub fn held_refusal(key: &str, failure: &HeldFailure) -> Error {
+    if failure.healing {
+        let mut error = Error::new(
+            failure.error.code,
+            format!(
+                "the environment `{key}` is being put back after a build in its place ended \
+                 ({}). Nothing starts from it until it is back; `openseat admin status` names \
+                 it",
+                failure.error.message
+            ),
+        );
+        error.detail = Some(serde_json::json!({ "environment": key }));
+        return error;
+    }
     let mut error = Error::new(
         failure.error.code,
         format!(

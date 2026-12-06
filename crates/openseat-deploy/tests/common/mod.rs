@@ -418,19 +418,32 @@ impl Environments for Scripted {
 /// The name of the one backend of these tests.
 pub const DEFAULT: &str = "default";
 
+/// What a test does as an event is recorded, in the task that records it.
+pub type OnEvent = Box<dyn Fn(&Event) + Send + Sync>;
+
 /// Keeps every event.
 #[derive(Default)]
 pub struct EventLog {
     events: Mutex<Vec<Event>>,
+    on_event: Mutex<Option<OnEvent>>,
 }
 
 impl EventSink for EventLog {
     fn record(&self, event: Event) {
+        if let Some(on_event) = &*self.on_event.lock().unwrap() {
+            on_event(&event);
+        }
         self.events.lock().unwrap().push(event);
     }
 }
 
 impl EventLog {
+    /// Calls `on_event` with each event as it is recorded, before it is
+    /// kept.
+    pub fn on_event(&self, on_event: Option<OnEvent>) {
+        *self.on_event.lock().unwrap() = on_event;
+    }
+
     pub fn all(&self) -> Vec<Event> {
         self.events.lock().unwrap().clone()
     }

@@ -2304,3 +2304,221 @@ async fn a_note_that_is_not_understood_holds_the_key_with_its_own_code() {
     assert!(set.held_environments().is_empty());
     set.prepare(spec, LogSink::discard()).await.unwrap();
 }
+
+/// C137(10): a key held while its first heal runs is "being put back":
+/// a start of it is refused at once with that reason and does not wait
+/// for the heal; the housekeeping's pass does not try it, and the heal's
+/// beginning is not a try. Once the heal ends without success, it is one
+/// try, and the key is due again after the pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_whose_heal_is_under_way_is_refused_at_once_and_passed_by() {
+    let two = Two::new();
+    let set = two
+        .set()
+        .with_held_pauses(Duration::from_millis(100), Duration::from_millis(400));
+    let (space, version) = two.space_on("a");
+    let key = "a5".repeat(32);
+    let hold = set.hold_environment("a", &key).await.unwrap();
+    // What the builder does when its first heal begins.
+    let kept = hold
+        .keep_until_healed(&Error::new(
+            ErrorCode::DeployInterrupted,
+            "the earlier environment is being put back after a build in its place ended",
+        ))
+        .unwrap();
+    // Longer than the first pause: before, the key was due by now.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let began = std::time::Instant::now();
+    let e = set
+        .start(instance_from(space, version, &key))
+        .await
+        .unwrap_err();
+    assert!(
+        began.elapsed() < Duration::from_millis(250),
+        "refused at once"
+    );
+    assert!(e.message.contains("being put back"), "{e}");
+    assert!(!e.message.contains("cut off"), "{e}");
+    assert!(set.heal_held().await.is_empty());
+    assert!(
+        !two.a.healed().contains(&Some(key.clone())),
+        "the heal under way is not tried again: {:?}",
+        two.a.healed()
+    );
+    let listed = set.held_environments();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, key);
+    assert_eq!(listed[0].1.tries, 0, "its beginning is not a try");
+    assert!(listed[0].1.healing);
+
+    // The heal failed: one try, due again after the pause.
+    kept.update(heal_failure());
+    let listed = set.held_environments();
+    assert_eq!(listed[0].1.tries, 1);
+    assert!(!listed[0].1.healing);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(set.heal_held().await, std::slice::from_ref(&key));
+}
+
+/// A runner whose build fails at once and whose discard of the build
+/// never ends: the first heal after a failed build in place is under way
+/// until its caller is dropped.
+struct DiscardNeverEnds {
+    layout: openseat_types::paths::Layout,
+}
+
+impl openseat_exec::env::BuildRunner for DiscardNeverEnds {
+    async fn run(
+        &self,
+        job: &openseat_exec::env::BuildJob,
+    ) -> Result<openseat_exec::env::BuildOutcome, Error> {
+        let env = self.layout.environment(&job.environment_key);
+        std::fs::create_dir_all(env.join("lib")).unwrap();
+        Ok(openseat_exec::env::BuildOutcome::Failed {
+            step: 0,
+            code: Some(1),
+        })
+    }
+
+    fn discard(&self, key: &str, build: BuildId) -> BoxFuture<'static, Result<(), Error>> {
+        let _ = (key, build);
+        Box::pin(std::future::pending())
+    }
+}
+
+/// A set whose backend `a` builds through a real builder in `dir` with
+/// [`DiscardNeverEnds`], and the key of an environment there built for
+/// another platform.
+fn building_in_place(two: &Two, dir: &Path) -> (Backends, String) {
+    use openseat_exec::env::{BuildSettings, EnvBuilder, EnvRecord, Platform, RECORD_FILE};
+    let layout = openseat_types::paths::Layout::new(dir.join("data"), dir.join("run"));
+    let here = Platform {
+        os: "ubuntu".into(),
+        os_version: "24.04".into(),
+        arch: "x86_64".into(),
+    };
+    let key = "c7".repeat(32);
+    let env = layout.environment(&key);
+    std::fs::create_dir_all(env.join("lib")).unwrap();
+    std::fs::write(env.join("lib/earlier"), "earlier").unwrap();
+    let record = EnvRecord {
+        key: key.clone(),
+        kind: EnvKind::PythonUvLock,
+        platform: Platform {
+            os_version: "22.04".into(),
+            ..here.clone()
+        },
+        interpreter: Interpreter {
+            version: "3.13".into(),
+            path: "/usr/bin/python3".into(),
+        },
+        private_space_id: None,
+        built_at: 0,
+    };
+    std::fs::write(env.join(RECORD_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
+    let builder = Arc::new(EnvBuilder::with_platform(
+        layout.clone(),
+        BuildSettings::default(),
+        here,
+    ));
+    let runner = Arc::new(DiscardNeverEnds { layout });
+    two.a.prepare_with(Some(Arc::new(move |spec, log| {
+        let (builder, runner) = (Arc::clone(&builder), Arc::clone(&runner));
+        Box::pin(async move { builder.prepare(spec, log, &*runner).await })
+    })));
+    (two.set(), key)
+}
+
+/// The spec of a build in place of `key`, holding starts of it.
+async fn in_place(set: &Backends, space: SpaceId, key: &str) -> EnvironmentSpec {
+    let hold = set.hold_environment("a", key).await.unwrap();
+    EnvironmentSpec {
+        key: key.to_owned(),
+        lockfile: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/uv/uv.lock"),
+        before_replacing: Some(ReplaceCheck::new(|| Box::pin(async { Ok(()) })).holding(hold)),
+        ..env_spec(space)
+    }
+}
+
+/// Waits until the first heal of `key` is under way.
+async fn healing(set: &Backends, key: &str) {
+    for _ in 0..400 {
+        if set
+            .held_environments()
+            .iter()
+            .any(|(k, f)| k == key && f.healing)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the heal never began: {:?}", set.held_environments());
+}
+
+/// What a key whose first heal was cut off looks like: held, named in
+/// `held_environments` (what `admin status` shows) as cut off, one try,
+/// and every start of it refused.
+async fn cut_off_and_held(set: &Backends, two: &Two, key: &str) {
+    let listed = set.held_environments();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].0, key);
+    let failure = &listed[0].1;
+    assert!(!failure.healing);
+    assert_eq!(failure.tries, 1);
+    assert!(failure.error.message.contains("cut off"), "{failure:?}");
+    let (space, version) = two.space_on("a");
+    let e = set
+        .start(instance_from(space, version, key))
+        .await
+        .unwrap_err();
+    assert!(e.message.contains("cut off"), "{e}");
+}
+
+/// C133(1), C137(10): a stop of the backend cancels a build in place
+/// during its first heal (`Build::Cancelled` in the set): the key stays
+/// held, named as cut off, and its starts are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_of_the_backend_during_the_first_heal_leaves_the_key_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = Two::new();
+    let (set, key) = building_in_place(&two, dir.path());
+    let set = Arc::new(set);
+    let (space, _) = two.space_on("a");
+    let spec = in_place(&set, space, &key).await;
+    let build = {
+        let set = Arc::clone(&set);
+        tokio::spawn(async move { set.prepare(spec, LogSink::discard()).await })
+    };
+    healing(&set, &key).await;
+    change(&set, &two.records, "a", BackendState::Stopped).await;
+    let ended = tokio::time::timeout(Duration::from_secs(2), build)
+        .await
+        .expect("the build ends at the stop")
+        .unwrap();
+    assert_eq!(refusal(ended), BackendError::Stopped("a".into()));
+    two.records.set_state("a", BackendState::Open);
+    cut_off_and_held(&set, &two, &key).await;
+}
+
+/// C133(1), C137(10): a deletion of the space, a cancel or a time limit
+/// ends the deployment's task, which drops the build during its first
+/// heal: the key stays held, named as cut off, and its starts are
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_ended_during_the_first_heal_leaves_the_key_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = Two::new();
+    let (set, key) = building_in_place(&two, dir.path());
+    let set = Arc::new(set);
+    let (space, _) = two.space_on("a");
+    let spec = in_place(&set, space, &key).await;
+    let build = {
+        let set = Arc::clone(&set);
+        tokio::spawn(async move { set.prepare(spec, LogSink::discard()).await })
+    };
+    healing(&set, &key).await;
+    build.abort();
+    assert!(build.await.unwrap_err().is_cancelled());
+    cut_off_and_held(&set, &two, &key).await;
+}

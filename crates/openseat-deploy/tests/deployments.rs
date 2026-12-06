@@ -688,6 +688,58 @@ async fn faults_of_the_bundle_fail_the_plan_phase_with_their_code() {
     assert_eq!(hub.reload(space.id).await.settings, first.settings);
 }
 
+/// A deployment read the moment it is stored as failed, before its log
+/// has the result, already says why it failed: the failed state is not
+/// readable before the error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_read_as_failed_says_why_before_its_log_has_the_result() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    // The deployment's task stops at its `deployment.failed` event, which
+    // comes after the failed state is stored and before the log's result.
+    let (at_event, mut reached) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    hub.events.on_event(Some(Box::new(move |event| {
+        if event.kind == "deployment.failed" {
+            let _ = at_event.send(());
+            let _ = wait
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(30));
+        }
+    })));
+    let begun = hub
+        .begin(
+            space.id,
+            &[
+                ("openseat.toml", "schema_version = 1\n[space"),
+                ("uv.lock", UV_LOCK),
+            ],
+        )
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), reached.recv())
+        .await
+        .expect("the deployment fails")
+        .unwrap();
+    let failed = hub.deployment(begun.id).await;
+    assert_eq!(failed.state, DeploymentState::Failed);
+    let error = hub.deployer.deployment_error(&failed).unwrap();
+    go_on.send(()).unwrap();
+    assert_eq!(error.code, ErrorCode::PlanInvalidProjectFile);
+    assert_eq!(error.phase, Some(Phase::Plan));
+    assert!(
+        !error.message.contains("no longer kept"),
+        "{}",
+        error.message
+    );
+
+    // Once the task has ended, the log has the same error.
+    let ended = hub.finish(begun.id).await;
+    hub.events.on_event(None);
+    assert_eq!(hub.deployer.deployment_error(&ended), Some(error));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_deployment_stops_and_the_previous_version_keeps_serving() {
     let hub = Hub::new().await;
