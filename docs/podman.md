@@ -700,7 +700,9 @@ from the reference.
     the new id, after its self-test.
 *   **Keep tags.** So that `podman image prune` does not remove an id a
     version still needs, the backend gives each such id a tag of its own,
-    `localhost/openseat/keep:<id>`. An image with a tag is not dangling,
+    `localhost/openseat/keep/<installation>:<id>`, where `<installation>`
+    is `hub-` and the installation's id (from `<data dir>/podman-installation-id`).
+    An image with a tag is not dangling,
     so `podman image prune` leaves it. An id is kept from the moment it
     is chosen: the tag is added when a deployment chooses the image for
     an environment, before the build starts, and at every start of an
@@ -712,14 +714,24 @@ from the reference.
     that ends. The Hub never removes an image, only its own tags.
     `podman image prune -a` and `podman rmi` remove an image with a tag
     too: do not use them on ids a version needs.
-*   **Only its own tags.** The backend records each id it tagged in
-    `<data dir>/podman-images/keep-tags.json` (written whole, then
-    renamed into place), and removes only tags it recorded. A keep tag
-    it did not record (from another installation that shares the
-    runtime user, or from an earlier database of this one) is left as it
-    is, and `openseat-hub check` names it once, with how to remove it.
-    When the store cannot say which ids are needed (an error, or no id
-    at all while versions are stored), the housekeeping removes nothing.
+*   **Only its own tags.** The backend adds and removes tags only in its
+    own installation's name, so two installations that share the runtime
+    user and need the same image id each keep their own tag, and one
+    never removes the other's. When the store cannot say which ids are
+    needed (an error), or says that none is (such as a Hub started on an
+    empty database), the housekeeping removes nothing, and says so once
+    in its log; the last tags then stay until an id is needed again or
+    the operator removes them.
+*   **Tags of the old form.** Earlier releases tagged
+    `localhost/openseat/keep:<id>` and recorded each id in
+    `<data dir>/podman-images/keep-tags.json`. At the first housekeeping
+    after the upgrade, the backend gives each recorded id that is still
+    needed its new tag first, and only then removes the old one, so the
+    image is never without a tag in between. A recorded old tag of an id
+    no longer needed is removed, and the record shrinks to what is left.
+    An old-form tag it did not record (from another installation, or from
+    an earlier database of this one) is left as it is, and
+    `openseat-hub check` names it once, with how to remove it.
 *   **`openseat admin images`.** For each configured image: the id its
     reference resolves to now (`current`) and its state, and each older
     id of the same name (`older`) while a stored version or an
@@ -1107,8 +1119,12 @@ of the Hub or by its own time limit, is continued from the note (see "A
 repeat finishes").
 
 **What crosses, and how.** The rules of a move hold in both directions,
-applied by the count before anything stops and again by the packer
-(C142(3), (4)):
+applied by the count and again by the packer (C142(3), (4)). From
+`podman` the count comes before anything stops. From `systemd` there is
+no count (the helper cannot count): the rules refuse at the take on
+`podman`, after the space has stopped and been handed over, and the move
+is undone. This is the same departure as for room (see "The cost of the
+copies"), until the helper counts:
 
 | What | Rule |
 |---|---|
@@ -1124,7 +1140,7 @@ applied by the count before anything stops and again by the packer
 | Sparse files | The holes are written out as zeros; more than 64 MiB of holes in all is refused |
 | Modification times | Kept for files, directories and links, to the second. Times before 1970 and parts of a second are not carried: such a time arrives as 1970 or cut to the second |
 | Extended attributes and ACLs | Attributes of the `user` and `trusted` namespaces and POSIX ACLs (access and default) are refused by name, in both directions. Other attributes (such as `security` labels) are neither carried nor refused. The helper, giving the data to the Hub's user, removes POSIX ACLs and refuses attributes of the `user` and `trusted` namespaces |
-| A single file | Less than 8 GiB (8,589,934,592 bytes), the most the archive's header holds. A larger file is refused by name, before anything stops; no size is ever cut (Q74 leaves larger files to the owner) |
+| A single file | Less than 8 GiB (8,589,934,592 bytes), the most the archive's header holds. A larger file is refused by name (from `podman` before anything stops, from `systemd` at the take); no size is ever cut (Q74 leaves larger files to the owner) |
 | Size | At most 64 GiB of file content, 1,000,000 entries and 128 levels; more is refused, as a limit |
 
 An archive that goes on after its end marker is refused, as is a size
@@ -1154,14 +1170,18 @@ of the Hub, an operation reads its note and finishes:
 *   `taken`: the space's tree here is whole; a repeated take, or an undo
     (a hand-over), only continues removing the neutral form first.
 *   `hand-over`: the copy being made is partial; it is removed, and the
-    space's tree, which is whole, stays.
+    space's tree, which is whole, stays. When the neutral form is in
+    place already (it is renamed there only once whole), a repeat goes on
+    to `handed-over`, and an undo removes the neutral form and keeps the
+    space's tree, with no copy back.
 *   `take`: the space's tree here is partial; it is removed and the take
     starts again from the neutral form, which is whole until the take
     ends.
 
 A state the note does not explain (a whole copy missing where the note
 says it must be) is an error that names the note and the paths, and
-nothing is removed. Without a note, data here and a neutral form
+nothing is removed: the note and any partial copy stay for the operator
+(C144(4)). Without a note, data here and a neutral form
 together are refused, as the helper refuses them. While a note is
 there, the space's emptiness and size are not answered: its move is not
 finished. A note that cannot be read is an error that names its path,
@@ -1184,7 +1204,10 @@ space's move exists, the `podman` kind itself refuses a start, a run, a
 build, the preparation of the space's data and the removal of that space
 (`backend.runtime_refused`, naming the note; `busy` while an operation of
 the move runs), also after a restart of the Hub and before the Hub takes
-the move up again. A note of a space that no longer exists is named by
+the move up again. The count before a move holds nothing of this
+(C144(1)): it runs while the space still serves, and its starts, runs
+and builds go on; only the move's own operations wait for the count. The
+hand-over counts the stopped space again before it copies. A note of a space that no longer exists is named by
 `openseat-hub check` and removed by that space's removal. The removal's
 maintenance container mounts the kind's whole `data/spaces` directory,
 not only the space's tree: a tree cannot be removed through a mount of
@@ -1347,8 +1370,11 @@ package as it was before the set-up (ZU1).
 
 *   Moves (piece 4.3-K) on a real host: a space with data moved from
     `systemd` to `podman` and back, the refusals of each side, and the
-    count and room before the stop. They were tried against the fake
-    Podman and the fake backends only. `tests/research/podman-43f.sh`
+    count and room before the stop, a failure of the `podman` hand-over
+    past the count and of the helper's take, and a Hub killed while the
+    `podman` take is under way, whose restart repeats that take before
+    the undo. They were tried against the fake Podman and the fake
+    backends only. `tests/research/podman-43f.sh`
     holds the real checks (section `MOVE`, `MOVE-*` lines, from the
     Hub's test `e2e_move`).
 

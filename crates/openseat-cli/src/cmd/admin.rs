@@ -1010,8 +1010,8 @@ fn images(ctx: &Ctx) -> Result<()> {
             &image_rows(&images),
         );
         println!(
-            "SPACES: spaces whose active version is on the id. VERSIONS: stored versions on \
-             it, kept ones included. An id stays on the host, with its keep tag, while a \
+            "SPACES: spaces whose active version is on the id. VERSIONS: retained versions \
+             on it, apart from the active ones. An id stays on the host, with its keep tag, while a \
              version or an environment refers to it."
         );
         if images.iter().any(|i| i.configured && !i.older.is_empty()) {

@@ -215,6 +215,9 @@ struct Knobs {
     /// (libpod answers 404 for a missing network or secret too).
     create_404: Option<String>,
     create_404_removes: bool,
+    /// With `create_404`: only creates of containers of this role answer
+    /// `404`.
+    create_404_role: Option<&'static str>,
 }
 
 /// The host's architecture in the runtime's words.
@@ -267,6 +270,7 @@ impl Default for Knobs {
             removed_images: Vec::new(),
             create_404: None,
             create_404_removes: false,
+            create_404_role: None,
         }
     }
 }
@@ -984,9 +988,12 @@ impl Fake {
                         }
                     } else if path == "/containers/create"
                         && serde_json::from_slice::<Value>(&body).is_ok_and(|b| {
+                            let role_matches = knobs_now
+                                .create_404_role
+                                .is_none_or(|r| b["labels"][ROLE_LABEL] == r);
                             b["image"].as_str().is_some_and(|i| {
                                 knobs_now.removed_images.iter().any(|r| r == i)
-                                    || knobs_now.create_404.as_deref() == Some(i)
+                                    || (knobs_now.create_404.as_deref() == Some(i) && role_matches)
                             })
                         })
                     {
@@ -6484,9 +6491,9 @@ fn fixture_image_id() -> String {
 }
 
 /// [4.3-I, §5] The keep tags follow the ids the records say are needed,
-/// in the housekeeping: a needed id gets `localhost/openseat/keep:<id>`
-/// once, the tag of an id no longer needed is removed, the image itself
-/// is never removed, and records that do not know the needed ids leave
+/// in the housekeeping: a needed id gets
+/// `localhost/openseat/keep/<installation>:<id>` once, the tag of an id
+/// no longer needed is removed, the image itself is never removed, and records that do not know the needed ids leave
 /// every tag as it is. Mutation caught: the pass removing the tags when
 /// the records answer `Unsupported`.
 #[tokio::test]
@@ -6499,7 +6506,8 @@ async fn the_keep_tags_follow_the_ids_versions_need() {
     let new = "e".repeat(64);
     place.fake.set(|k| k.extra_images = vec![new.clone()]);
     let backend = established(&place).await;
-    let keep = |id: &str| format!("localhost/openseat/keep:{id}");
+    let data_dir = place.settings.layout.data_dir().to_path_buf();
+    let keep = |id: &str| keep_of(&data_dir, id);
     // Not known: nothing is tagged, and the pass is no error.
     backend.housekeeping().await.unwrap();
     assert!(place.fake.tags().is_empty(), "{:?}", place.fake.tags());
@@ -6613,6 +6621,38 @@ async fn a_gone_image_versions_need_is_said_absent_and_image_missing() {
     );
 }
 
+/// [4.3-I, C141(3), IF2] A build step whose create answers `404` because
+/// the image went after the build's inspect: the inspect after it says
+/// so, and the build is `backend.image_missing` with the id said absent.
+/// Mutation caught: the step's create error read as the runtime's.
+#[tokio::test]
+async fn a_build_step_whose_image_went_is_image_missing() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    let id = fixture_image_id();
+    place.fake.set(|k| {
+        k.create_404 = Some(id.clone());
+        k.create_404_removes = true;
+        k.create_404_role = Some("build");
+    });
+    let e = backend
+        .prepare(spec, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendImageMissing, "{e}");
+    assert_eq!(
+        place.records.images_absent(&place.settings.name),
+        std::slice::from_ref(&id)
+    );
+}
+
 // ------------------------------------------------------------------ moves
 
 /// What a tree holds, for comparing two: each entry's path, its kind, its
@@ -6678,7 +6718,18 @@ fn known_space(place: &Place) -> SpaceId {
     space
 }
 
+/// A space's neutral form; its directory `moving` made as the package
+/// makes it (0700), when it is not there.
 fn neutral(place: &Place, space: SpaceId) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = place.settings.layout.moving_dir();
+    if !dir.exists() {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&dir)
+            .unwrap();
+    }
     place.settings.layout.moving(space)
 }
 
@@ -7199,7 +7250,10 @@ async fn a_move_s_crossings_are_asked_by_the_rules_of_a_move() {
     assert!(pack.contains(" --move"), "{pack}");
     let measured = started.iter().position(|c| c.starts_with("maint measure"));
     let packed = started.iter().position(|c| c.starts_with("maint pack"));
-    assert!(measured < packed, "the count comes first: {started:?}");
+    assert!(
+        matches!((measured, packed), (Some(m), Some(p)) if m < p),
+        "a count, and it comes first: {started:?}"
+    );
 }
 
 /// [4.3-K] C142(5), K4: a crossing that failed and removed what it made
@@ -7318,16 +7372,31 @@ async fn while_a_move_is_noted_nothing_of_the_space_starts_or_is_removed() {
     if as_root() {
         return;
     }
-    let place = Place::new();
+    let mut place = Place::new();
+    with_python_image(&mut place);
     let backend = established(&place).await;
     let spec = place.spec(Network::Deny);
     let space = spec.space_id;
     place.records.set_space(space, "pod");
     noted(&place, space, "taken");
+    // A run and a build of other spaces, noted too.
+    let run = run_spec(&place, &["true"]);
+    let run_space = run.space_id;
+    noted(&place, run_space, "take");
+    let built = known_space(&place);
+    let environment = planned(&place, &backend, built).await;
+    noted(&place, built, "hand-over");
     // A restart: a new backend over the same directories.
     drop(backend);
     let backend = established(&place).await;
     let e = backend.start(spec.clone()).await.unwrap_err();
+    assert!(e.message.contains("not settled"), "{e}");
+    let e = backend.start_run(run).await.unwrap_err();
+    assert!(e.message.contains("not settled"), "{e}");
+    let e = backend
+        .prepare(environment, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
     assert!(e.message.contains("not settled"), "{e}");
     let e = backend.prepare_space(space).await.unwrap_err();
     assert!(e.message.contains("not settled"), "{e}");
@@ -7366,10 +7435,173 @@ async fn while_a_move_is_noted_nothing_of_the_space_starts_or_is_removed() {
     );
     backend.remove_space(space).await.unwrap();
     assert!(!move_note(&place, space).exists());
+    for other in [run_space, built] {
+        std::fs::remove_file(move_note(&place, other)).unwrap();
+    }
     assert!(backend.unreadable_notes().await.is_empty());
 }
 
-/// The ids of the keep tags this place's backend recorded as its own.
+/// [4.3-K] C144(1), KF1: the count before a move is made while the space
+/// still serves, and may take long. Meanwhile its instances start as
+/// before; only the move's own operations wait for the count. Mutation
+/// caught: the count taking the hold of a move (a start answered `busy`).
+#[tokio::test]
+async fn a_count_before_a_move_lets_the_space_work_on() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = Arc::new(established(&place).await);
+    let spec = place.spec(Network::Deny);
+    let space = spec.space_id;
+    backend.prepare_space(space).await.unwrap();
+    fill_for_a_move(&space_tree(&place, space));
+    place
+        .fake
+        .set(|k| k.maint_delay = Some(("measure".into(), 600_000)));
+    let counting = {
+        let backend = backend.clone();
+        tokio::spawn(async move { backend.space_data_size(space).await })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !place
+        .fake
+        .world
+        .lock()
+        .unwrap()
+        .maint_started
+        .iter()
+        .any(|c| c.contains(" measure "))
+    {
+        assert!(std::time::Instant::now() < deadline, "the count began");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let started = backend.start(spec.clone()).await.unwrap();
+    let e = backend.hand_over_space(space).await.unwrap_err();
+    assert!(
+        matches!(
+            backend_error(&e),
+            Some(openseat_exec::error::Error::Busy(_))
+        ) && e.message.contains("counted"),
+        "{e}"
+    );
+    place.fake.set(|k| k.maint_delay = None);
+    let size = counting.await.unwrap().unwrap();
+    assert!(size.is_some_and(|n| n > 0), "{size:?}");
+    backend
+        .stop(&started, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(space_tree(&place, space).join("private.txt").exists());
+}
+
+/// [4.3-K] C144(4), KF4: a note `hand-over` with neither the space's data
+/// nor its neutral form there is a state the note cannot explain. Both
+/// sides refuse, again and again, with the note and the partial copy left
+/// for the operator, and never answer "not found" (which the frame reads
+/// as "nothing changed"). Mutation caught: the note removed before the
+/// error.
+#[tokio::test]
+async fn a_state_the_note_cannot_explain_keeps_its_note() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let space = known_space(&place);
+    noted(&place, space, "hand-over");
+    let partial = neutral(&place, space)
+        .parent()
+        .unwrap()
+        .join(format!(".{space}.partial"));
+    std::fs::create_dir_all(&partial).unwrap();
+    std::fs::write(partial.join("half.txt"), "half").unwrap();
+    for _ in 0..2 {
+        let e = backend.hand_over_space(space).await.unwrap_err();
+        assert!(e.message.contains("nothing is decided"), "{e}");
+        let e = backend.take_space(space).await.unwrap_err();
+        assert!(e.message.contains("nothing is decided"), "{e}");
+        assert!(
+            !matches!(
+                backend_error(&e),
+                Some(
+                    openseat_exec::error::Error::Refused(_)
+                        | openseat_exec::error::Error::NotFound(_)
+                )
+            ),
+            "never `refused` or `not found`: {e}"
+        );
+        assert_eq!(note_says(&place, space).as_deref(), Some("hand-over"));
+        assert!(partial.join("half.txt").exists());
+    }
+}
+
+/// [4.3-K] KF5: an undo of a hand-over noted `hand-over` whose whole copy
+/// is in place already: both copies are whole, and the data here was
+/// never touched. The take removes the neutral form and keeps the data,
+/// with no copy through an archive. Mutation caught: the data here removed
+/// and taken back from the neutral form.
+#[tokio::test]
+async fn an_undo_of_a_hand_over_not_yet_said_keeps_the_data_here() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let space = known_space(&place);
+    backend.prepare_space(space).await.unwrap();
+    fill_for_a_move(&space_tree(&place, space));
+    let wanted = shape(&space_tree(&place, space));
+    fill_for_a_move(&neutral(&place, space));
+    noted(&place, space, "hand-over");
+    let before = place.fake.world.lock().unwrap().maint_started.len();
+    backend.take_space(space).await.unwrap();
+    let started = place.fake.world.lock().unwrap().maint_started[before..].to_vec();
+    assert!(
+        !started
+            .iter()
+            .any(|c| c.contains(" pack ") || c.contains(" unpack ") || c.contains(" remove ")),
+        "no copy and no removal here: {started:?}"
+    );
+    assert_eq!(shape(&space_tree(&place, space)), wanted);
+    assert!(!neutral(&place, space).exists());
+    assert_eq!(note_says(&place, space), None);
+}
+
+/// [4.3-K] KF9: the neutral forms' directory `moving` open to others is
+/// named, and no neutral form in it is written or read.
+#[tokio::test]
+async fn a_moving_directory_open_to_others_is_refused() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let space = known_space(&place);
+    fill_for_a_move(&neutral(&place, space));
+    mode(&place.settings.layout.moving_dir(), 0o755);
+    let e = backend.take_space(space).await.unwrap_err();
+    assert!(e.message.contains("mode 0700"), "{e}");
+    let other = known_space(&place);
+    backend.prepare_space(other).await.unwrap();
+    fill_for_a_move(&space_tree(&place, other));
+    let e = backend.hand_over_space(other).await.unwrap_err();
+    assert!(e.message.contains("mode 0700"), "{e}");
+    assert!(space_tree(&place, other).join("private.txt").exists());
+    assert!(neutral(&place, space).join("private.txt").exists());
+    mode(&place.settings.layout.moving_dir(), 0o700);
+    backend.take_space(space).await.unwrap();
+}
+
+/// This installation's keep tag of `id` (C144(2)): its repository names
+/// the installation id of the Hub's data directory `data_dir`.
+fn keep_of(data_dir: &Path, id: &str) -> String {
+    let label = kind::installation_label(data_dir, false).unwrap();
+    openseat_exec::podman::images::keep_tag(&label, id)
+}
+
+/// The ids of the keep tags of the old form this place's backend recorded
+/// as its own.
 fn keep_record_of(place: &Place) -> BTreeSet<String> {
     openseat_exec::podman::images::read_keep_record(
         &place
@@ -7385,15 +7617,14 @@ fn keep_record_of(place: &Place) -> BTreeSet<String> {
 /// [4.3-I, C141(1)] An id is kept from the moment it is chosen: the plan
 /// of an environment tags its image before the build starts, and every
 /// start of an instance and of a run tags the id it runs on, with no
-/// housekeeping between; each id so tagged is in the record of this
-/// installation's keep tags. Mutation caught: the tag added only by the
+/// housekeeping between, with this installation's tag. Mutation caught: the tag added only by the
 /// hourly pass (an image pruned between the choice and the pass).
 #[tokio::test]
 async fn an_id_is_kept_from_the_moment_it_is_chosen() {
     if as_root() {
         return;
     }
-    let keep = |id: &str| format!("localhost/openseat/keep:{id}");
+    let keep = |place: &Place| keep_of(place.settings.layout.data_dir(), &fixture_image_id());
     let id = fixture_image_id();
     let kept = |place: &Place| place.fake.tags().get(&id).cloned().unwrap_or_default();
 
@@ -7410,8 +7641,7 @@ async fn an_id_is_kept_from_the_moment_it_is_chosen() {
         .prepare(spec, openseat_exec::backend::LogSink::discard())
         .await
         .unwrap();
-    assert_eq!(kept(&place), BTreeSet::from([keep(&id)]));
-    assert_eq!(keep_record_of(&place), BTreeSet::from([id.clone()]));
+    assert_eq!(kept(&place), BTreeSet::from([keep(&place)]));
     let calls = place.fake.calls().split_off(since);
     let tagged_at = calls.iter().position(|c| c.ends_with("/tag")).unwrap();
     assert!(
@@ -7426,8 +7656,7 @@ async fn an_id_is_kept_from_the_moment_it_is_chosen() {
     let place = Place::new();
     let backend = established(&place).await;
     backend.start(place.spec(Network::Deny)).await.unwrap();
-    assert_eq!(kept(&place), BTreeSet::from([keep(&id)]));
-    assert_eq!(keep_record_of(&place), BTreeSet::from([id.clone()]));
+    assert_eq!(kept(&place), BTreeSet::from([keep(&place)]));
 
     // A run.
     let place = Place::new();
@@ -7440,8 +7669,7 @@ async fn an_id_is_kept_from_the_moment_it_is_chosen() {
         .start_run(run_spec(&place, &["/bin/true"]))
         .await
         .unwrap();
-    assert_eq!(kept(&place), BTreeSet::from([keep(&id)]));
-    assert_eq!(keep_record_of(&place), BTreeSet::from([id.clone()]));
+    assert_eq!(kept(&place), BTreeSet::from([keep(&place)]));
     assert!(
         !place.fake.calls()[since..]
             .iter()
@@ -7450,49 +7678,76 @@ async fn an_id_is_kept_from_the_moment_it_is_chosen() {
     );
 }
 
-/// [4.3-I, C141(2)] The pass removes only the keep tags this
-/// installation recorded, and only those of ids nothing needs: a keep
-/// tag it did not record stays; records that cannot say what is needed
-/// remove nothing. Mutation caught: the pass untagging every keep tag of
-/// an id not needed.
+/// [4.3-I, C141(2), C144(2)] Two installations on one runtime user, with
+/// the SAME image id: each keeps it with its own tag, and each pass
+/// removes only its own, once its own records no longer need the id. A
+/// keep tag of the old form this installation did not record stays and is
+/// named by `check`; records that cannot say what is needed, or need no
+/// id at all (a Hub on an empty database, IF4), remove nothing. Mutation
+/// caught: a keep tag without the installation (the other installation's
+/// tag removed with this one's).
 #[tokio::test]
 async fn only_the_keep_tags_this_hub_added_are_removed() {
     if as_root() {
         return;
     }
     let place = Place::new();
-    let ours = fixture_image_id();
-    let theirs = "d".repeat(64);
-    place.fake.set(|k| k.extra_images = vec![theirs.clone()]);
-    let keep = |id: &str| format!("localhost/openseat/keep:{id}");
-    let backend = established(&place).await;
-    // Another installation's keep tag, not in this one's record.
+    let shared = fixture_image_id();
+    let other_id = "d".repeat(64);
+    let old_form = |id: &str| format!("localhost/openseat/keep:{id}");
+    place.fake.set(|k| k.extra_images = vec![other_id.clone()]);
+    let a = established(&place).await;
+    // The second installation: another data directory, the same runtime.
+    let mut second = place.settings.clone();
+    let b_data = place.root.path().join("hub-data-2");
+    std::fs::create_dir(&b_data).unwrap();
+    second.layout = Layout::new(&b_data, place.root.path().join("hub-run"));
+    let b_records = Arc::new(MemoryRecords::new());
+    let b = PodmanBackend::new(second, place.host.clone(), b_records.clone());
+    b.establish().await.unwrap();
+    let (keep_a, keep_b) = (
+        keep_of(place.settings.layout.data_dir(), &shared),
+        keep_of(&b_data, &shared),
+    );
+    assert_ne!(keep_a, keep_b);
+    // An old-form tag nobody here recorded.
     place
         .fake
         .world
         .lock()
         .unwrap()
         .tags
-        .insert(theirs.clone(), BTreeSet::from([keep(&theirs)]));
-    // This one's: added at a start.
-    backend.start(place.spec(Network::Deny)).await.unwrap();
-    assert_eq!(keep_record_of(&place), BTreeSet::from([ours.clone()]));
-    // Records that cannot say: nothing removed.
-    backend.housekeeping().await.unwrap();
-    assert_eq!(place.fake.tags().len(), 2, "{:?}", place.fake.tags());
-    // Nothing needed any more: only this installation's tag goes.
-    place.records.set_images_needed(&[]);
-    backend.housekeeping().await.unwrap();
+        .insert(other_id.clone(), BTreeSet::from([old_form(&other_id)]));
+    // Both start on the same id.
+    a.start(place.spec(Network::Deny)).await.unwrap();
+    let spec_b = place.spec(Network::Deny);
+    b_records.add_space(spec_b.space_id);
+    b.start(spec_b).await.unwrap();
+    let tags = |place: &Place| place.fake.tags().get(&shared).cloned().unwrap_or_default();
     assert_eq!(
-        place.fake.tags(),
-        BTreeMap::from([(theirs.clone(), BTreeSet::from([keep(&theirs)]))])
+        tags(&place),
+        BTreeSet::from([keep_a.clone(), keep_b.clone()])
     );
-    assert!(keep_record_of(&place).is_empty());
-    // Again: the foreign tag still stays.
-    backend.housekeeping().await.unwrap();
-    assert!(place.fake.tags().contains_key(&theirs));
-    // `check` (observe) names it, in a note of the backend's images;
-    // this installation's own tags are not named.
+    // Records that cannot say, or that need nothing: nothing removed.
+    a.housekeeping().await.unwrap();
+    place.records.set_images_needed(&[]);
+    a.housekeeping().await.unwrap();
+    assert_eq!(
+        tags(&place),
+        BTreeSet::from([keep_a.clone(), keep_b.clone()])
+    );
+    // A's versions moved to another id; B's still need the shared one.
+    place.records.set_images_needed(&[&other_id]);
+    b_records.set_images_needed(&[&shared]);
+    a.housekeeping().await.unwrap();
+    b.housekeeping().await.unwrap();
+    assert_eq!(tags(&place), BTreeSet::from([keep_b.clone()]));
+    assert!(
+        place.fake.tags()[&other_id].contains(&old_form(&other_id)),
+        "the old-form tag nobody recorded stays: {:?}",
+        place.fake.tags()
+    );
+    // `check` (observe) names it, in a note of the backend's images.
     let mut observing = place.settings.clone();
     observing.observe = true;
     let check = PodmanBackend::new(observing, place.host.clone(), place.records.clone());
@@ -7506,8 +7761,53 @@ async fn only_the_keep_tags_this_hub_added_are_removed() {
         .collect();
     let named: Vec<&String> = notes.iter().filter(|n| n.contains("did not add")).collect();
     assert_eq!(named.len(), 1, "{notes:?}");
-    assert!(named[0].contains(&keep(&theirs)), "{notes:?}");
-    assert!(!named[0].contains(&keep(&ours)), "{notes:?}");
+    assert!(named[0].contains(&old_form(&other_id)), "{notes:?}");
+    assert!(!named[0].contains(&keep_b), "{notes:?}");
+}
+
+/// [4.3-I, C144(2)] A keep tag of the old form this installation recorded
+/// is replaced at the next pass: the new tag is added first, the old one
+/// removed after, and the record forgets it. Where the new tag cannot be
+/// added, the old one stays: the image is never without a tag. Mutation
+/// caught: the old tag removed before the new one was added.
+#[tokio::test]
+async fn a_recorded_old_keep_tag_is_replaced_without_an_untagged_moment() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let id = fixture_image_id();
+    let old_form = format!("localhost/openseat/keep:{id}");
+    let backend = established(&place).await;
+    let images_dir = place
+        .settings
+        .layout
+        .data_dir()
+        .join(openseat_exec::podman::images::IMAGES_DIR);
+    openseat_exec::podman::images::write_keep_record(
+        &images_dir,
+        &openseat_exec::podman::images::KeepRecord {
+            ids: BTreeSet::from([id.clone()]),
+        },
+    )
+    .unwrap();
+    place
+        .fake
+        .world
+        .lock()
+        .unwrap()
+        .tags
+        .insert(id.clone(), BTreeSet::from([old_form.clone()]));
+    place.records.set_images_needed(&[&id]);
+    let since = place.fake.calls().len();
+    backend.housekeeping().await.unwrap();
+    let keep = keep_of(place.settings.layout.data_dir(), &id);
+    assert_eq!(place.fake.tags()[&id], BTreeSet::from([keep]));
+    assert!(keep_record_of(&place).is_empty());
+    let calls = place.fake.calls().split_off(since);
+    let tagged = calls.iter().position(|c| c.ends_with("/tag")).unwrap();
+    let untagged = calls.iter().position(|c| c.ends_with("/untag")).unwrap();
+    assert!(tagged < untagged, "{calls:?}");
 }
 
 /// [4.3-I, C141(3)] Missing is decided by asking about the image, on

@@ -283,10 +283,10 @@ async fn the_images_their_older_ids_and_the_spaces_on_them() {
     );
     let now = py.current.as_ref().unwrap();
     assert_eq!((now.id.clone(), now.state), (id('c'), ImageState::Usable));
-    assert_eq!((now.versions, now.spaces), (2, 2));
+    assert_eq!((now.versions, now.spaces), (0, 2));
     assert_eq!(py.older.len(), 1, "{py:?}");
     assert_eq!(py.older[0].id, id('a'));
-    assert_eq!((py.older[0].versions, py.older[0].spaces), (1, 1));
+    assert_eq!((py.older[0].versions, py.older[0].spaces), (0, 1));
 
     // The space on the older id is shown as it runs until its backend
     // says the id is gone; then it is `platform_changed`, `image_missing`.
@@ -367,7 +367,7 @@ async fn an_older_id_is_listed_while_anything_refers_to_it() {
             .map(|o| (o.id.clone(), o.spaces, o.versions, o.environments))
             .collect()
     };
-    assert_eq!(older(&fixture.list().await), [(id('a'), 1, 1, 0)]);
+    assert_eq!(older(&fixture.list().await), [(id('a'), 1, 0, 0)]);
     let retired = fixture.list().await;
     let retired = retired.iter().find(|i| i.name == "retired").unwrap();
     assert!(

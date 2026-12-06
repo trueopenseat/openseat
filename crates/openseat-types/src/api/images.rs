@@ -95,7 +95,8 @@ pub struct ImageIdInfo {
     pub arch: String,
     /// The spaces whose active version is on the id.
     pub spaces: u64,
-    /// The stored versions on the id, retained ones included.
+    /// The retained versions on the id: stored versions that no space
+    /// has active (the active ones are counted in `spaces`).
     pub versions: u64,
     /// The environments built on the id.
     #[serde(default)]

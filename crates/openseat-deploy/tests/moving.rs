@@ -1830,6 +1830,51 @@ async fn a_first_hand_over_refused_after_its_walk_is_finished_before_the_undo() 
     assert_back(&hub, &b, space.id, &["notes.txt"]).await;
 }
 
+/// C144, found by the first real run of MOVE: an entry the move's rules
+/// refuse (a pipe) makes the source refuse its hand-over before anything
+/// changes. The helper's take, which confirms data in place by walking it,
+/// refuses the same entry, and so does the hand-over the take asks for.
+/// The undo ends: the source's data directory is there and not empty, so
+/// the data never left it. Before, the undo was tried again without end
+/// and the space stayed stopped. The phase is not left at `given_back`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hand_over_refused_by_the_rules_ends_its_undo_with_the_data_in_place() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    hub.fake.set_unmovable(space.id, Some("a-pipe"));
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    let done = ended(&hub, rebuild.id).await;
+    let row = &done.spaces[0];
+    assert_eq!(row.state, RebuildSpaceState::Failed, "{row:?}");
+    assert_eq!(row.phase, None);
+    assert!(
+        row.reason.as_deref().is_some_and(|r| r.contains("a-pipe")),
+        "{row:?}"
+    );
+    assert_eq!(
+        data_calls(&hub.fake, space.id),
+        [
+            "empty",
+            "hand_over",
+            "hand_over",
+            "take",
+            "hand_over",
+            "empty"
+        ]
+    );
+    hub.fake.set_unmovable(space.id, None);
+    assert_back(&hub, &b, space.id, &["notes.txt"]).await;
+}
+
 /// C122 (E5): a take cut off after its rename, its tree in the target's
 /// data directory with the mark `taking`: the undo asks for the take
 /// again, which finishes it, and only then has the target hand the data

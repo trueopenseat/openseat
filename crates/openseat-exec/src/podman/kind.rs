@@ -304,6 +304,9 @@ struct Lifetimes {
     removing: BTreeMap<SpaceId, usize>,
     /// Spaces an operation of a move works on now (4.3-K): one at a time.
     moving: BTreeSet<SpaceId>,
+    /// Spaces whose data is being counted before a move (C144(1)): the
+    /// space still serves, so only the move's own operations wait for it.
+    counting: BTreeSet<SpaceId>,
     /// For tests: the Hub's next removals of a move's neutral form stop
     /// after this many entries, as one cut off by a stop or its bound.
     cut_hub_removal: Option<u64>,
@@ -331,9 +334,16 @@ pub struct PodmanBackend {
     /// an id is chosen (C141(1)), so that the pass never removes a tag
     /// added after it read the ids needed.
     keeping: tokio::sync::Mutex<()>,
+    /// Held while the images are examined (IF5).
+    examining: tokio::sync::Mutex<()>,
+    /// The ids this process gave its keep tag since the pass last removed
+    /// one (IF3): a start on such an id asks nothing of the runtime.
+    kept: Mutex<BTreeSet<String>>,
     /// Whether the keep tags this installation did not add were named in
     /// the log (once).
     foreign_tags_said: std::sync::atomic::AtomicBool,
+    /// Whether an empty list of the ids needed was said in the log (once).
+    empty_said: std::sync::atomic::AtomicBool,
     watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The probe containers counted (C134(6)).
     probes: Mutex<establish::ProbeBook>,
@@ -478,7 +488,10 @@ impl PodmanBackend {
             establishing: tokio::sync::Mutex::new(()),
             housekeeping: tokio::sync::Mutex::new(()),
             keeping: tokio::sync::Mutex::new(()),
+            examining: tokio::sync::Mutex::new(()),
+            kept: Mutex::new(BTreeSet::new()),
             foreign_tags_said: std::sync::atomic::AtomicBool::new(false),
+            empty_said: std::sync::atomic::AtomicBool::new(false),
             watcher: Mutex::new(None),
             probes: Mutex::new(establish::ProbeBook::default()),
             maker: maint::new_maker(),
@@ -559,42 +572,45 @@ impl PodmanBackend {
         }
     }
 
-    /// Adds the keep tag of the image id `image` now (C141(1)): when an
-    /// environment is built on it, and at each start of an instance or a
-    /// run on it, so that `podman image prune` leaves it from the moment
-    /// it is chosen. The id goes into the record of the tags this
-    /// installation added before the tag is added. `check` adds nothing.
-    /// An image that is gone is `backend.image_missing`; a tag that
-    /// cannot be added or recorded fails the start: an id that is not
-    /// kept could be pruned under a version.
+    /// Adds this installation's keep tag of the image id `image` now
+    /// (C141(1), C144(2)): when an environment is built on it, and at each
+    /// start of an instance or a run on it, so that `podman image prune`
+    /// leaves it from the moment it is chosen. An id this process tagged
+    /// already, and the pass has not untagged since, asks nothing of the
+    /// runtime (IF3). An image that is gone is `backend.image_missing`. A
+    /// tag the runtime refused for another reason does not fail the start:
+    /// it is said in the log, and the next pass adds it. `check` adds
+    /// nothing.
     async fn keep_now(&self, live: &Live, image: &str) -> Result<()> {
-        use super::images::{self as img, KEEP_REPO};
+        use super::images as img;
         if self.settings.observe || !img::is_image_id(image) {
             return Ok(());
         }
+        // Under the pass's lock: a tag added here is never removed by a
+        // pass that read the ids needed before this id was stored (I13).
         let _keeping = self.keeping.lock().await;
-        let dir = self.settings.layout.data_dir().join(img::IMAGES_DIR);
-        let mut record = img::read_keep_record(&dir).map_err(|why| {
-            Error::new(
-                ErrorCode::BackendRuntimeRefused,
-                format!("the image {image} was not kept with a tag: {why}"),
-            )
-        })?;
-        if record.ids.insert(image.to_owned()) {
-            img::write_keep_record(&dir, &record).map_err(|e| {
-                io_error(
-                    &format!(
-                        "the image {image} was not kept with a tag: the record of the keep \
-                         tags"
-                    ),
-                    &e,
-                )
-            })?;
+        if lock(&self.kept).contains(image) {
+            return Ok(());
         }
-        match live.client.tag(image, KEEP_REPO, image).await {
-            Ok(()) => Ok(()),
+        match live
+            .client
+            .tag(image, &img::keep_repo(&live.hub_label), image)
+            .await
+        {
+            Ok(()) => {
+                lock(&self.kept).insert(image.to_owned());
+                Ok(())
+            }
             Err(ApiError::Status { code: 404, .. }) => Err(self.image_gone(image)),
-            Err(e) => Err(self.api_error("the image's keep tag was not added", &e)),
+            Err(e) => {
+                tracing::warn!(
+                    backend = %self.settings.name,
+                    "the keep tag of the image {image} was not added now: {}; the next \
+                     housekeeping adds it",
+                    self.api_error("the image's keep tag was not added", &e).message
+                );
+                Ok(())
+            }
         }
     }
 
@@ -2439,28 +2455,32 @@ impl PodmanBackend {
         Ok(())
     }
 
-    /// The pass of the keep tags, in each housekeeping (§5, C81, C141):
-    /// it repairs and removes; the tag is added when an id is chosen
-    /// ([`Self::keep_now`]). Each needed id present without its tag
-    /// `localhost/openseat/keep:<id>` gets it. A keep tag this
-    /// installation added (its record) of an id nothing needs any more is
-    /// removed; one it did not add is left, and named once in the log.
-    /// The Hub never removes an image. What the pass found absent, and
-    /// present, is told to the records (`platform_changed` with
-    /// `image_missing`).
+    /// The pass of the keep tags, in each housekeeping (§5, C81, C141,
+    /// C144(2)): it repairs and removes; the tag is added when an id is
+    /// chosen ([`Self::keep_now`]). Each needed id present without this
+    /// installation's tag `localhost/openseat/keep/<installation>:<id>`
+    /// gets it. This installation's tag of an id nothing needs any more is
+    /// removed; another installation's tags are its own, also on the same
+    /// id. An old-form tag `localhost/openseat/keep:<id>` this installation
+    /// recorded is replaced: the new tag is added first, and the old one
+    /// removed only once the new one is there; an old-form tag it did not
+    /// record is left, and named once in the log. The Hub never removes an
+    /// image. What the pass found absent, and present, is told to the
+    /// records (`platform_changed` with `image_missing`).
     ///
-    /// The ids needed are read after the runtime's list, under the lock
-    /// [`Self::keep_now`] takes: a tag added while the pass runs is never
+    /// The runtime's list is read first; the ids needed are read after it,
+    /// under the lock [`Self::keep_now`] takes, which the pass holds until
+    /// its last tag is removed: a tag added while the pass runs is never
     /// removed by it (I13). An unsure read removes nothing: records that
     /// cannot tell (`Unsupported`, which the Hub's records also answer for
-    /// an empty list while versions exist), an error, an unreadable record
-    /// of the tags, or a failed list. `check` (`observe`) changes nothing.
+    /// an empty list while versions exist), an empty list (a Hub opened on
+    /// an empty or another database, IF4), an error, an unreadable record,
+    /// or a failed list. `check` (`observe`) changes nothing.
     async fn keep_images(&self, live: &Live) -> Option<Error> {
         use super::images::{self as img, KEEP_REPO};
         if self.settings.observe {
             return None;
         }
-        let _keeping = self.keeping.lock().await;
         let listed = match live.client.images().await {
             Ok(listed) => listed,
             Err(e) => {
@@ -2471,6 +2491,7 @@ impl PodmanBackend {
                 ));
             }
         };
+        let _keeping = self.keeping.lock().await;
         let mut first = None;
         let needed = match self.records.images_needed().await {
             Ok(needed) => Some(needed),
@@ -2487,16 +2508,21 @@ impl PodmanBackend {
             }
         };
         let dir = self.settings.layout.data_dir().join(img::IMAGES_DIR);
-        let mut record = match img::read_keep_record(&dir) {
-            Ok(record) => record,
-            Err(why) => {
+        let read = {
+            let dir = dir.clone();
+            maint::blocking(move || img::read_keep_record(&dir)).await
+        };
+        let mut record = match read {
+            Ok(Ok(record)) => record,
+            Ok(Err(why)) => {
                 return Some(Error::new(
                     ErrorCode::BackendRuntimeRefused,
                     format!("the keep tags of images were left as they are: {why}"),
                 ));
             }
+            Err(e) => return Some(self.maint_error("the record of the keep tags", e)),
         };
-        let pass = img::keep_pass(needed.as_deref(), &record.ids, &listed);
+        let pass = img::keep_pass(needed.as_deref(), &record.ids, &listed, &live.hub_label);
         if !pass.foreign.is_empty()
             && !self
                 .foreign_tags_said
@@ -2504,18 +2530,31 @@ impl PodmanBackend {
         {
             tracing::warn!(
                 backend = %self.settings.name,
-                "keep tags this Hub did not add are left as they are: {}. Another installation, \
-                 or an earlier database of this one, added them; remove them with `podman \
-                 untag` once nothing needs those images",
+                "keep tags of the old form this Hub did not add are left as they are: {}. \
+                 Another installation, or an earlier database of this one, added them; remove \
+                 them with `podman untag` once nothing needs those images",
                 pass.foreign
                     .iter()
-                    .map(|(_, kept)| img::keep_tag(kept))
+                    .map(|(_, kept)| img::old_keep_tag(kept))
                     .collect::<Vec<_>>()
                     .join(", ")
             );
         }
         // Records that cannot say: nothing is added or removed.
-        needed.as_ref()?;
+        let needed = needed?;
+        if needed.is_empty()
+            && !self
+                .empty_said
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::info!(
+                backend = %self.settings.name,
+                "no stored version or environment needs an image: no keep tag is removed. A \
+                 Hub opened on an empty or another database must not remove the tags of this \
+                 data directory's installation; remove them with `podman untag` once nothing \
+                 needs those images"
+            );
+        }
         let mut present = pass.present.clone();
         let mut absent = Vec::new();
         let mut tag = pass.tag.clone();
@@ -2536,20 +2575,14 @@ impl PodmanBackend {
                 }
             }
         }
-        // Recorded before tagged: a tag is never left unrecorded.
-        let before = record.clone();
-        record.ids.extend(tag.iter().cloned());
-        if record != before
-            && let Err(e) = img::write_keep_record(&dir, &record)
-        {
-            return Some(io_error(
-                "the keep tags of images were left as they are: the record of the keep tags",
-                &e,
-            ));
-        }
+        let repo = img::keep_repo(&live.hub_label);
+        let mut tagged_now = BTreeSet::new();
         for id in &tag {
-            match live.client.tag(id, KEEP_REPO, id).await {
-                Ok(()) => {}
+            match live.client.tag(id, &repo, id).await {
+                Ok(()) => {
+                    tagged_now.insert(id.clone());
+                    lock(&self.kept).insert(id.clone());
+                }
                 // Gone since the list: said absent, not an error.
                 Err(ApiError::Status { code: 404, .. }) => {
                     present.retain(|p| p != id);
@@ -2560,39 +2593,56 @@ impl PodmanBackend {
                 }
             }
         }
-        let mut removed = BTreeSet::new();
-        for (image, kept) in &pass.untag {
-            match live.client.untag(image, KEEP_REPO, kept).await {
+        // The old form replaced: removed only where the new tag is there
+        // (it was, or was added just now), so the image is never without
+        // one (C144(2)).
+        let mut untag: Vec<img::Untag> = pass.untag.clone();
+        for id in &pass.migrate {
+            if !tag.contains(id) || tagged_now.contains(id) {
+                untag.push(img::Untag {
+                    image: id.clone(),
+                    repo: KEEP_REPO.to_owned(),
+                    tag: id.clone(),
+                });
+            }
+        }
+        let mut old_gone = BTreeSet::new();
+        for gone in &untag {
+            match live.client.untag(&gone.image, &gone.repo, &gone.tag).await {
                 Ok(()) | Err(ApiError::Status { code: 404, .. }) => {
-                    removed.insert(kept.clone());
+                    if gone.repo == KEEP_REPO {
+                        old_gone.insert(gone.tag.clone());
+                    } else {
+                        lock(&self.kept).remove(&gone.tag);
+                    }
                 }
                 Err(e) => {
                     first.get_or_insert(self.api_error("an image's keep tag was not removed", &e));
                 }
             }
         }
-        // An id whose last tag of this installation went leaves the
-        // record; one still needed stays.
-        let still: BTreeSet<&str> = pass
-            .untag
+        // An old-form tag removed leaves the record, unless the same id
+        // still has an old-form tag of this installation's elsewhere.
+        let still: BTreeSet<&str> = untag
             .iter()
-            .filter(|(_, kept)| !removed.contains(kept))
-            .map(|(_, kept)| kept.as_str())
-            .collect();
-        let needed_now: BTreeSet<&str> = needed
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(String::as_str)
+            .filter(|u| u.repo == KEEP_REPO && !old_gone.contains(&u.tag))
+            .map(|u| u.tag.as_str())
             .collect();
         let before = record.clone();
-        record.ids.retain(|id| {
-            !removed.contains(id) || still.contains(id.as_str()) || needed_now.contains(id.as_str())
-        });
-        if record != before
-            && let Err(e) = img::write_keep_record(&dir, &record)
-        {
-            first.get_or_insert(io_error("the record of the keep tags", &e));
+        record
+            .ids
+            .retain(|id| !old_gone.contains(id) || still.contains(id.as_str()));
+        if record != before {
+            let written = maint::blocking(move || img::write_keep_record(&dir, &record)).await;
+            match written {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    first.get_or_insert(io_error("the record of the keep tags", &e));
+                }
+                Err(e) => {
+                    first.get_or_insert(self.maint_error("the record of the keep tags", e));
+                }
+            }
         }
         if !absent.is_empty() {
             tracing::warn!(
@@ -3064,6 +3114,16 @@ impl Backend for PodmanBackend {
             {
                 return Err(id_in_use(&spec.instance_id));
             }
+            // An operation of a move that began after the check above is
+            // seen here, under the lock it takes its hold with; one that
+            // begins later sees this start (KF3).
+            if lifetimes.moving.contains(&spec.space_id) {
+                return Err(crate::error::busy(
+                    "space",
+                    "a start of the space waits: an operation of the space's move runs on this \
+                     backend",
+                ));
+            }
             lifetimes.starting.insert(name.clone(), spec.space_id);
         }
         let started = self.start_inner(&live, &spec).await;
@@ -3422,6 +3482,10 @@ impl Backend for PodmanBackend {
     /// seen is not gone (C134(1)). Two entries that resolve to one id are
     /// refused, naming both. `check` stores nothing.
     async fn images(&self) -> Result<Vec<FoundImage>> {
+        // One examination at a time (IF5): a second request waits, and
+        // finds the verdict the first stored instead of testing the same
+        // id again.
+        let _one = self.examining.lock().await;
         self.images_with(true).await
     }
 
@@ -3636,16 +3700,16 @@ impl PodmanBackend {
             && let Ok(listed) = live.client.images().await
             && let Ok(record) = img::read_keep_record(&dir)
         {
-            let foreign = img::keep_pass(None, &record.ids, &listed).foreign;
+            let foreign = img::keep_pass(None, &record.ids, &listed, &live.hub_label).foreign;
             if !foreign.is_empty() {
                 let tags: BTreeSet<String> = foreign
                     .iter()
-                    .map(|(_, kept)| img::keep_tag(kept))
+                    .map(|(_, kept)| img::old_keep_tag(kept))
                     .collect();
                 first.notes.push(format!(
-                    "keep tags this Hub did not add are left as they are: {}. Another \
-                     installation, or an earlier database of this one, added them; remove \
-                     them with `podman untag` once nothing needs those images",
+                    "keep tags of the old form this Hub did not add are left as they are: \
+                     {}. Another installation, or an earlier database of this one, added \
+                     them; remove them with `podman untag` once nothing needs those images",
                     tags.into_iter().collect::<Vec<_>>().join(", ")
                 ));
             }

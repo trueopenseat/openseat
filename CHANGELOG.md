@@ -7907,3 +7907,55 @@ point; these are the ones of the lease and the work gate.
   password file to be read before opening, which only a build with
   PostgreSQL does; that part now runs only in such a build. The step had
   not run in CI since the test changed, because the step before it failed.
+
+### Stage 4, pieces 4.3-K and 4.3-I, after the review of their fixes (C144)
+
+- A count before a move no longer stops the space's work (C144(1)). The
+  `podman` kind's count holds the space only against another count and
+  a move; starts, runs and builds go on meanwhile. The kind refuses them
+  once the move's note exists, and the hand-over counts the stopped
+  space again before the copy. A move's hold also waits for a start of
+  the space that is under way, and a start waits for an operation of a
+  move: no start can slip in between a check and the hand-over.
+- A keep tag names the installation (C144(2)):
+  `localhost/openseat/keep/<installation>:<id>`, with the installation's
+  id from `<data dir>/podman-installation-id`. Two installations that
+  share the runtime user and need the same image each keep their own tag,
+  and neither removes the other's. A tag of the old form
+  (`localhost/openseat/keep:<id>`) the installation recorded is replaced
+  at the first housekeeping: the new tag is added before the old one is
+  removed, so the image is never without a tag. The record only shrinks
+  now. A Hub whose store says that no id is needed (an empty database)
+  removes no tag, and says so once in its log. The record is read and
+  written off the async threads, the housekeeping lists the images
+  before it takes its lock, a start does not tag again an id
+  already tagged, and a tag that fails at a start is said in the log
+  and repaired by the housekeeping instead of failing the start.
+- The real test cuts a step off at a named phase (C144(3)). MOVE-RESTART
+  kills the Hub while the `podman` take is under way (its note says
+  `take`, the neutral form is there), checks that the note still says
+  `take`, and that the restarted Hub says it repeated that take before
+  it undid the move. MOVE-FAIL-HANDOVER-PODMAN makes the `podman`
+  hand-over refuse past the count (a pipe the instance makes as it
+  stops); MOVE-FAIL-TAKE-SYSTEMD makes the helper refuse its take. The
+  frame says in its log when it repeats an operation to its end before an
+  undo.
+- A state the note cannot explain keeps its note (C144(4)): a `hand-over`
+  note with neither the data nor the neutral form there is an error that
+  names the note, and the partial copy stays for the operator.
+- An undo of a `podman` hand-over that renamed its whole copy into place
+  but had not yet said so keeps the data here and removes the neutral
+  form. `moving/` must be a directory of the Hub's user's, closed to
+  others, as `podman-moves/` must. A build step whose image went away is
+  `backend.image_missing`, as a start is. `admin images` reads each image
+  once at a time per backend, and `VERSIONS` counts the retained versions
+  apart from the active ones, which `SPACES` counts.
+- The undo of a hand-over the source refuses by the move's rules now ends
+  (found by the first real run of MOVE). The helper's take, which
+  confirms data in place by walking it, refused the same entry (a pipe)
+  as the hand-over, and the undo was tried again without end with the
+  space stopped. When the source refuses its hand-over again, the undo
+  keeps its phase, and a take and a hand-over both refused end it when
+  the source's data directory is there and not empty: the data never
+  left it.
+- The documents say where the 8 GiB bound is checked from each side.
