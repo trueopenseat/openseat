@@ -13,10 +13,10 @@
 use openseat_helper::files::Owner;
 use openseat_helper::host::Accounts;
 use openseat_helper::log::{Event, Log, Record};
-use openseat_helper::request::{Caller, Helper, Policy};
+use openseat_helper::request::{Caller, Helper, MoveStep, Policy};
 use openseat_helper::server::{ServerLimits, check_caller, serve_as, serve_connection};
 use openseat_helper::systemd::fake::{Call, FakeSystemd, Started};
-use openseat_helper::systemd::{Result as SystemdResult, Systemd, UnitRecord};
+use openseat_helper::systemd::{Result as SystemdResult, Systemd, UnitRecord, UnitTimes};
 use openseat_helper::unit::{Handles, Host, Unit, Value};
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{
@@ -127,6 +127,9 @@ impl Systemd for Shared {
     fn list(&self) -> SystemdResult<Vec<UnitRecord>> {
         self.0.list()
     }
+    fn every_unit(&self) -> SystemdResult<Vec<UnitRecord>> {
+        self.0.every_unit()
+    }
     fn control_group(&self, unit: &str) -> SystemdResult<Option<String>> {
         self.0.control_group(unit)
     }
@@ -232,6 +235,21 @@ fn host() -> Host {
     }
 }
 
+/// `getent passwd|group <id>...` over the files `passwd` and `group` next
+/// to it: prints the entries of the ids it finds, exits 2 when it finds
+/// none, as `getent` does. The ids it is asked about are added to `asked`.
+const FAKE_GETENT: &str = r#"#!/bin/sh
+db="$(dirname "$0")/$1"
+shift
+echo "$@" >> "$(dirname "$0")/asked"
+status=2
+for id in "$@"; do
+    [ -f "$db" ] || continue
+    if grep -E "^[^:]*:[^:]*:$id:" "$db"; then status=0; fi
+done
+exit $status
+"#;
+
 impl World {
     fn new() -> Self {
         Self::with(|_| {})
@@ -268,6 +286,29 @@ impl World {
         // Accounts of unit users go to the test's directory, not to `/run`.
         policy.userdb = dir.path().join("userdb");
         policy.host.netns_dir = dir.path().join("netns");
+        // The host's processes as the test plants them; see `World::process`.
+        policy.proc_dir = dir.path().join("proc");
+        std::fs::create_dir(&policy.proc_dir).unwrap();
+        // The helper sees other users' processes only when pid 1 and its
+        // parent are shown (J2); both are root's.
+        let parent = rustix::process::getppid().map_or(1, |p| p.as_raw_nonzero().get() as u32);
+        for pid in [1, parent] {
+            let process = policy.proc_dir.join(pid.to_string());
+            std::fs::create_dir_all(&process).unwrap();
+            std::fs::write(
+                process.join("status"),
+                "Name:\tinit\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n",
+            )
+            .unwrap();
+        }
+        // systemd's dynamic users and the name service, as the test plants
+        // them; see `World::dynamic_user` and `World::foreign_account`.
+        policy.dynamic_uid_dir = dir.path().join("dynamic-uid");
+        let nss = dir.path().join("nss");
+        std::fs::create_dir(&nss).unwrap();
+        policy.getent = nss.join("getent");
+        std::fs::write(&policy.getent, FAKE_GETENT).unwrap();
+        std::fs::set_permissions(&policy.getent, std::fs::Permissions::from_mode(0o755)).unwrap();
         change(&mut policy);
         let systemd = Arc::new(FakeSystemd::new());
         let (log, records) = Log::memory();
@@ -311,6 +352,23 @@ impl World {
         let response = self.helper.handle(&request, caller);
         assert_eq!((response.version, response.id), (PROTOCOL_VERSION, id));
         response.outcome
+    }
+
+    /// As [`World::call`], the walk of a move asking `stop` before each
+    /// entry, as it asks whether the Hub is still there.
+    fn call_until(&self, operation: Operation, stop: &dyn Fn() -> bool) -> Outcome {
+        let id = self.next.get();
+        self.next.set(id + 1);
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            id,
+            operation,
+        };
+        let caller = Caller {
+            uid: Some(HUB.uid),
+            pid: Some(1),
+        };
+        self.helper.handle_until(&request, caller, stop).outcome
     }
 
     fn done(&self, operation: Operation) -> Reply {
@@ -3078,6 +3136,26 @@ fn the_status_of_a_run_has_four_answers() {
         .systemd
         .set_state(&run.unit(), UnitState::Failed, None);
     assert!(matches!(run.status(&world), RunStatus::SetupFailed { .. }));
+    // That answer is written as the run's result too (C128(2)); the next
+    // case starts without it.
+    assert!(run.run_dir.join("result/result").exists());
+    std::fs::remove_file(run.run_dir.join("result/result")).unwrap();
+    // Both answers without a result are logged with what systemd said of
+    // the unit, so that a run lost on a host can be explained.
+    let noted: Vec<String> = world
+        .records
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|record| record.subject.as_deref() == Some(run.unit().as_str()))
+        .map(|record| record.message.clone())
+        .filter(|message| message.contains("left no result"))
+        .collect();
+    assert_eq!(noted.len(), 2, "{noted:?}");
+    assert!(noted[0].contains("answered lost"), "{noted:?}");
+    assert!(noted[0].contains("systemd knows no such unit"), "{noted:?}");
+    assert!(noted[1].contains("not set up"), "{noted:?}");
+    assert!(noted[1].contains("state Failed"), "{noted:?}");
     // Killed for its memory before the result was written: systemd's own
     // record says so.
     world.systemd.set_oom_killed(&run.unit());
@@ -3103,6 +3181,530 @@ fn the_status_of_a_run_has_four_answers() {
     assert!(!run.scratch.join("work").exists());
     assert!(!run.scratch.join("output").exists());
     assert_eq!(run.status(&world), RunStatus::Lost);
+    world.victim.assert_untouched();
+}
+
+/// A run whose unit ended with no result is answered from systemd's own
+/// record of the unit's program (C123(2)): an exit status is a failure
+/// with that status, a signal a failure without one, and only a status
+/// systemd gives for one of its set-up steps (200 to 243), or none at
+/// all, is a run that was not set up. Each answer is logged with
+/// systemd's own `Result` word and how the stop-post step ended.
+#[test]
+fn a_run_that_left_no_result_is_answered_from_systemds_record_of_its_program() {
+    let world = run_world();
+    let run = Run::new(&world);
+    world.done(run.start());
+    let failed = |status| RunStatus::Ended {
+        end: RunEnd::Failed,
+        exit_code: status,
+    };
+    // Each answer is recorded as the run's result; each case starts
+    // without one.
+    let ended = |status, signal, result: &str, stop_post| {
+        let _ = std::fs::remove_file(run.run_dir.join("result/result"));
+        world
+            .systemd
+            .set_ended(&run.unit(), status, signal, result, stop_post);
+        run.status(&world)
+    };
+    let last_note = || {
+        world
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter(|record| record.subject.as_deref() == Some(run.unit().as_str()))
+            .map(|record| record.message.clone())
+            .find(|message| message.contains("left no result"))
+            .unwrap()
+    };
+    // The program exited with 1; the step that writes the result was
+    // cut off by systemd's stop time.
+    assert_eq!(
+        ended(Some(1), None, "exit-code", Some((2, 9))),
+        failed(Some(1))
+    );
+    let note = last_note();
+    assert!(note.contains("failed with exit status 1"), "{note}");
+    assert!(note.contains(r#"result "exit-code""#), "{note}");
+    assert!(note.contains("stop-post step killed by signal 9"), "{note}");
+    // A program's own status, also next to systemd's range.
+    assert_eq!(
+        ended(Some(2), None, "exit-code", Some((1, 1))),
+        failed(Some(2))
+    );
+    assert!(last_note().contains("stop-post step exited with 1"));
+    assert_eq!(ended(Some(199), None, "exit-code", None), failed(Some(199)));
+    assert_eq!(ended(Some(244), None, "exit-code", None), failed(Some(244)));
+    // Ended by a signal: failed, with no status.
+    assert_eq!(ended(None, Some(9), "signal", None), failed(None));
+    let note = last_note();
+    assert!(note.contains("ended by signal 9"), "{note}");
+    assert!(note.contains(r#"result "signal""#), "{note}");
+    assert!(note.contains("stop-post step not ended"), "{note}");
+    // systemd's own statuses for its set-up steps: not set up, and the
+    // message names the step.
+    for status in [200, 203, 243] {
+        match ended(Some(status), None, "exit-code", None) {
+            RunStatus::SetupFailed { message } => {
+                assert!(
+                    message.contains(&format!("exit status {status}")),
+                    "{message}"
+                )
+            }
+            other => panic!("{status}: {other:?}"),
+        }
+        assert!(last_note().contains("not set up"));
+    }
+    match ended(Some(203), None, "exit-code", None) {
+        RunStatus::SetupFailed { message } => {
+            assert!(message.contains("running the program"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+    // No status at all: not set up.
+    assert!(matches!(
+        ended(None, None, "resources", None),
+        RunStatus::SetupFailed { .. }
+    ));
+    assert!(last_note().contains(r#"result "resources""#));
+    // A result written after all wins over systemd's record.
+    run.end(&world, "success", "exited", "0");
+    assert_eq!(
+        run.status(&world),
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0)
+        }
+    );
+    world.victim.assert_untouched();
+}
+
+/// Whether a run's time limit ended a program that left no result is read
+/// from systemd's own times of the unit (when it became active, when its
+/// program exited, and the run-time limit the helper set) together with
+/// systemd's word for the end. An exit at or after the limit with the word
+/// `timeout` is `timed_out` whatever its status or signal, a status of
+/// systemd's set-up range included (C128(1)); that is the end systemd made
+/// for the limit, and the word `run-ended` writes for it. Any other end is
+/// read as `run-ended` would have written it (C136(4)): before the limit,
+/// or after it with another word, an exit status of 0 is `succeeded` and
+/// any other a failure with it. Times systemd does not give make an exit 0
+/// a failure with no status, and the log says which time is missing.
+#[test]
+fn the_time_limit_of_a_run_that_left_no_result_is_read_from_systemds_times() {
+    let world = run_world();
+    let run = Run::new(&world);
+    world.done(run.start());
+    let failed = |status| RunStatus::Ended {
+        end: RunEnd::Failed,
+        exit_code: status,
+    };
+    let timed_out = RunStatus::Ended {
+        end: RunEnd::TimedOut,
+        exit_code: None,
+    };
+    // Active at 1 s, a limit of 2 s: the limit is at 3 s.
+    let ended = |status, signal, result: &str, main_exit, runtime_max| {
+        let _ = std::fs::remove_file(run.run_dir.join("result/result"));
+        world
+            .systemd
+            .set_ended(&run.unit(), status, signal, result, None);
+        world.systemd.set_times(
+            &run.unit(),
+            UnitTimes {
+                active_enter: 1_000_000,
+                main_exit,
+                runtime_max,
+            },
+        );
+        run.status(&world)
+    };
+    let last_note = || {
+        world
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter(|record| record.subject.as_deref() == Some(run.unit().as_str()))
+            .map(|record| record.message.clone())
+            .find(|message| message.contains("left no result"))
+            .unwrap()
+    };
+    const LIMIT: u64 = 2_000_000;
+    // Exit 0 at the limit and after it, with systemd's word for the
+    // limit: the limit ended the program.
+    assert_eq!(ended(Some(0), None, "timeout", 3_000_000, LIMIT), timed_out);
+    assert!(last_note().contains("time limit ended it"));
+    assert_eq!(ended(Some(0), None, "timeout", 4_000_000, LIMIT), timed_out);
+    // After the limit with another word: the program ended by itself
+    // before systemd's timer fired, and `run-ended` would have written
+    // `success` (C136(4)).
+    assert_eq!(
+        ended(Some(0), None, "success", 3_000_001, LIMIT),
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0),
+        }
+    );
+    assert!(
+        last_note().contains("so not by the limit"),
+        "{}",
+        last_note()
+    );
+    assert_eq!(
+        ended(Some(1), None, "exit-code", 3_000_001, LIMIT),
+        failed(Some(1))
+    );
+    // Exit 0 before the limit is the program's success, also when
+    // systemd's word is `timeout`, and with no limit at all.
+    let succeeded = RunStatus::Ended {
+        end: RunEnd::Success,
+        exit_code: Some(0),
+    };
+    assert_eq!(ended(Some(0), None, "timeout", 2_999_999, LIMIT), succeeded);
+    assert!(last_note().contains("that it succeeded"));
+    assert_eq!(
+        ended(Some(0), None, "success", 9_000_000, u64::MAX),
+        succeeded
+    );
+    // A signal before the limit is a failure, also when systemd's word
+    // is `timeout`; at the limit it is the limit's.
+    assert_eq!(
+        ended(None, Some(15), "timeout", 2_999_999, LIMIT),
+        failed(None)
+    );
+    assert!(last_note().contains("before its time limit"));
+    assert_eq!(
+        ended(None, Some(15), "timeout", 3_000_000, LIMIT),
+        timed_out
+    );
+    // Any status at the limit's end is the limit's: a program that turns
+    // the limit's SIGTERM into an exit with a status of its own, or one of
+    // systemd's set-up range (C128(1)). systemd keeps its first word,
+    // `timeout`. Before the limit, a non-zero status is a failure with it.
+    assert_eq!(ended(Some(1), None, "timeout", 3_000_000, LIMIT), timed_out);
+    assert!(
+        last_note().contains("time limit ended it (exit status 1 at the limit)"),
+        "{}",
+        last_note()
+    );
+    assert_eq!(
+        ended(Some(143), None, "timeout", 3_500_000, LIMIT),
+        timed_out
+    );
+    assert_eq!(
+        ended(Some(203), None, "timeout", 3_000_000, LIMIT),
+        timed_out
+    );
+    assert_eq!(
+        ended(Some(1), None, "exit-code", 2_999_999, LIMIT),
+        failed(Some(1))
+    );
+    assert!(matches!(
+        ended(Some(203), None, "exit-code", 2_999_999, LIMIT),
+        RunStatus::SetupFailed { .. }
+    ));
+    // Times systemd did not give: an exit 0 is a failure with no status,
+    // a signal a failure, and the note says which time is missing.
+    assert_eq!(ended(Some(0), None, "success", 0, LIMIT), failed(None));
+    let note = last_note();
+    assert!(note.contains("cannot be told"), "{note}");
+    assert!(
+        note.contains("no time at which the program exited"),
+        "{note}"
+    );
+    assert_eq!(ended(Some(0), None, "success", 3_000_000, 0), failed(None));
+    assert!(last_note().contains("no run-time limit"));
+    let _ = std::fs::remove_file(run.run_dir.join("result/result"));
+    world.systemd.set_times(&run.unit(), UnitTimes::default());
+    assert_eq!(run.status(&world), failed(None));
+    assert!(last_note().contains("no time at which the unit became active"));
+    assert_eq!(ended(None, Some(15), "signal", 0, LIMIT), failed(None));
+    assert!(last_note().contains("cannot be told"));
+    world.victim.assert_untouched();
+}
+
+/// A run whose unit failed after its program exited, before it wrote
+/// its result, ending one way or the other.
+fn ended_without_a_result(world: &World, status: i32) -> Run {
+    let run = Run::new(world);
+    world.done(run.start());
+    let user = world.uid_of(&run.data_dir);
+    let output = run.scratch.join("output");
+    std::fs::write(output.join("index.html"), b"<p>report</p>").unwrap();
+    for entry in walk(&output) {
+        chown(
+            &entry,
+            Owner {
+                uid: user,
+                gid: user,
+            },
+        );
+    }
+    world
+        .systemd
+        .set_ended(&run.unit(), Some(status), None, "exit-code", Some((2, 9)));
+    world.systemd.set_times(
+        &run.unit(),
+        UnitTimes {
+            active_enter: 1_000_000,
+            main_exit: 2_000_000,
+            runtime_max: 90_000_000,
+        },
+    );
+    run
+}
+
+/// An end answered from systemd's record is written as the run's result
+/// before it is given, so it outlives the unit, which `finish_run`
+/// resets. A Hub that stopped between `finish_run` and recording the end
+/// asks again and gets the same end and the same output; so does a
+/// `finish_run` asked again after its answer was not heard.
+#[test]
+fn an_end_answered_without_a_result_is_the_same_after_the_unit_is_reset() {
+    let world = run_world();
+    for (status, end) in [(0, RunEnd::Success), (1, RunEnd::Failed)] {
+        let answer = RunStatus::Ended {
+            end,
+            exit_code: Some(status),
+        };
+        let keep = end == RunEnd::Success;
+        let kept = |tree: &OutputTree| match tree {
+            OutputTree::Accepted { files, .. } => *files == 1,
+            OutputTree::None => !keep,
+            _ => false,
+        };
+
+        // The Hub stops between `finish_run` and recording the end; the
+        // next one looks and finishes again.
+        let run = ended_without_a_result(&world, status);
+        assert_eq!(run.status(&world), answer);
+        let result = run.run_dir.join("result/result");
+        assert_eq!(owner_and_mode(&result), (0, 0o600));
+        let (first, tree) = run.finish(&world, keep);
+        assert_eq!(first, answer);
+        assert!(kept(&tree), "{tree:?}");
+        assert!(
+            world.systemd.status(&run.unit()).unwrap().is_none(),
+            "reset"
+        );
+        assert_eq!(run.status(&world), answer, "the next Hub's look");
+        let (again, tree_again) = run.finish(&world, keep);
+        assert_eq!(again, answer);
+        assert_eq!(tree_again, tree);
+        if keep {
+            assert!(run.scratch.join("output/index.html").exists());
+        }
+
+        // `finish_run` asked again after its answer was not heard.
+        let run = ended_without_a_result(&world, status);
+        let (first, tree) = run.finish(&world, keep);
+        assert_eq!(first, answer);
+        assert!(kept(&tree), "{tree:?}");
+        let (again, tree_again) = run.finish(&world, keep);
+        assert_eq!(again, answer);
+        assert_eq!(tree_again, tree);
+    }
+    world.victim.assert_untouched();
+}
+
+/// A result that cannot be written does not keep the end from being
+/// answered, and it does not cost the record the answer came from: the
+/// unit is not reset, so the next look reads systemd's record again and
+/// answers the same (C128(3)). A result directory that is not closed to
+/// everyone but root gets nothing written into it. A file left at a name
+/// another call used is no obstacle: each call writes under a name of its
+/// own (C128(4)).
+#[test]
+fn an_end_whose_result_cannot_be_written_is_answered_all_the_same() {
+    let world = run_world();
+    let answer = RunStatus::Ended {
+        end: RunEnd::Failed,
+        exit_code: Some(1),
+    };
+    let note = |run: &Run| {
+        world
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter(|record| record.subject.as_deref() == Some(run.unit().as_str()))
+            .map(|record| record.message.clone())
+            .find(|message| message.contains("left no result"))
+            .unwrap()
+    };
+    // What an earlier helper left under the name every call once shared.
+    let run = ended_without_a_result(&world, 1);
+    std::fs::create_dir(run.run_dir.join("result/result.helper.tmp")).unwrap();
+    assert_eq!(run.status(&world), answer);
+    assert!(run.run_dir.join("result/result").exists());
+
+    // A result directory open to others.
+    let run = ended_without_a_result(&world, 1);
+    chmod(&run.run_dir.join("result"), 0o755);
+    assert_eq!(run.status(&world), answer);
+    let said = note(&run);
+    assert!(said.contains("not root's own"), "{said}");
+    assert!(said.contains("the unit is kept"), "{said}");
+    assert!(!run.run_dir.join("result/result").exists());
+    // Finished: the same answer, and the unit stays.
+    let (first, tree) = run.finish(&world, false);
+    assert_eq!(first, answer);
+    assert_eq!(tree, OutputTree::None);
+    assert!(
+        world.systemd.status(&run.unit()).unwrap().is_some(),
+        "the unit is kept"
+    );
+    // A Hub that did not hear the answer asks again, and gets it again.
+    assert_eq!(run.status(&world), answer);
+    let (again, tree_again) = run.finish(&world, false);
+    assert_eq!(again, answer);
+    assert_eq!(tree_again, tree);
+    // Once the result can be written, it is, and the unit goes.
+    chmod(&run.run_dir.join("result"), 0o700);
+    let (last, _) = run.finish(&world, false);
+    assert_eq!(last, answer);
+    assert!(run.run_dir.join("result/result").exists());
+    assert!(world.systemd.status(&run.unit()).unwrap().is_none());
+    assert_eq!(run.status(&world), answer);
+    world.victim.assert_untouched();
+}
+
+/// "Not set up" is written as the run's result too, with the step
+/// systemd named, so it is the same answer after the unit is reset
+/// (C128(2)). So is "not set up" with no status at all.
+#[test]
+fn a_not_set_up_answer_is_the_same_after_the_unit_is_reset() {
+    let world = run_world();
+    for (status, step) in [
+        (Some(226), Some("making the filesystem view")),
+        (None, None),
+    ] {
+        let run = Run::new(&world);
+        world.done(run.start());
+        world
+            .systemd
+            .set_ended(&run.unit(), status, None, "exit-code", Some((2, 9)));
+        let (first, _) = run.finish(&world, false);
+        let RunStatus::SetupFailed { message } = &first else {
+            panic!("{first:?}")
+        };
+        if let (Some(status), Some(step)) = (status, step) {
+            assert!(message.contains(step), "{message}");
+            assert!(
+                message.contains(&format!("exit status {status}")),
+                "{message}"
+            );
+        }
+        assert!(
+            world.systemd.status(&run.unit()).unwrap().is_none(),
+            "reset"
+        );
+        assert_eq!(run.status(&world), first, "the next Hub's look");
+        let (again, _) = run.finish(&world, false);
+        assert_eq!(again, first);
+    }
+    world.victim.assert_untouched();
+}
+
+/// The result directory must be root's: one that is not is refused, and
+/// nothing is written into it, also when it is closed to everyone else.
+#[test]
+fn nothing_is_written_into_a_result_directory_that_is_not_roots() {
+    let world = run_world();
+    let run = ended_without_a_result(&world, 1);
+    let user = world.uid_of(&run.data_dir);
+    let dir = run.run_dir.join("result");
+    chown(
+        &dir,
+        Owner {
+            uid: user,
+            gid: user,
+        },
+    );
+    assert_eq!(owner_and_mode(&dir), (user, 0o700));
+    world.refused(
+        Operation::RunStatus {
+            run_id: run.id,
+            instance_id: run.instance.clone(),
+        },
+        HelperErrorCode::Refused,
+        "does not belong to root",
+    );
+    assert!(!dir.join("result").exists());
+    world.victim.assert_untouched();
+}
+
+/// The Hub's user owns the directory around a run's result directory, and
+/// can put another run's result directory in its place after the helper
+/// checked the run. The run's id is read again on the directory written
+/// into, so nothing is written for one run into another's.
+#[test]
+fn a_result_is_never_written_into_another_runs_directory() {
+    let world = run_world();
+    let run = ended_without_a_result(&world, 1);
+    let other = Run::new(&world);
+    world.done(other.start());
+    let (ours, theirs) = (run.run_dir.join("result"), other.run_dir.join("result"));
+    let swap = (ours.clone(), theirs.clone());
+    world.systemd.on_next_status(&run.unit(), move || {
+        let (ours, theirs) = swap;
+        std::fs::rename(&ours, ours.with_file_name("result.away")).unwrap();
+        std::fs::rename(&theirs, &ours).unwrap();
+    });
+    assert_eq!(
+        run.status(&world),
+        RunStatus::Ended {
+            end: RunEnd::Failed,
+            exit_code: Some(1)
+        }
+    );
+    // The other run's directory, now in this run's place, got nothing.
+    assert!(!ours.join("result").exists());
+    assert_eq!(
+        std::fs::read_to_string(ours.join("run")).unwrap(),
+        other.id.to_string()
+    );
+    let said = world
+        .records
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .map(|record| record.message.clone())
+        .find(|message| message.contains("left no result"))
+        .unwrap();
+    assert!(said.contains("not this run's"), "{said}");
+    world.victim.assert_untouched();
+}
+
+/// A stop of a run's unit that already failed, before the Hub read its
+/// end, keeps systemd's record of the end (C128(3)): the run is answered
+/// with its program's status, not as lost.
+#[test]
+fn a_stop_keeps_the_end_of_a_run_unit_that_failed() {
+    let world = run_world();
+    let run = ended_without_a_result(&world, 1);
+    world.done(Operation::Stop {
+        unit: run.unit(),
+        grace_ms: 0,
+    });
+    assert!(world.systemd.status(&run.unit()).unwrap().is_some());
+    assert_eq!(
+        run.status(&world),
+        RunStatus::Ended {
+            end: RunEnd::Failed,
+            exit_code: Some(1)
+        }
+    );
+    // Removing the run resets the unit.
+    world.done(run.remove());
+    assert!(world.systemd.status(&run.unit()).unwrap().is_none());
     world.victim.assert_untouched();
 }
 
@@ -4050,4 +4652,2062 @@ fn a_resolution_reads_only_requirement_lines_and_runs_in_a_build_sandbox() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+// ---- Protocol 4: the three operations of a move (C78, C99) ----
+
+/// The neutral form of a space in the world's data directory.
+fn neutral(world: &World, space: SpaceId) -> PathBuf {
+    world.data.join("moving").join(space.to_string())
+}
+
+/// The target prepared the space before the neutral form came: as a kind
+/// does whose `moving` is filled after its `prepare_space`. One helper
+/// plays both ends, and `prepare_space` refuses while a neutral form is
+/// there (J9), so the form is put aside meanwhile.
+fn prepare_before_the_neutral_form(world: &World, space: SpaceId) -> PathBuf {
+    let moving = neutral(world, space);
+    let aside = moving.with_file_name("aside");
+    std::fs::rename(&moving, &aside).unwrap();
+    let prepared = world.prepare_space(space);
+    std::fs::rename(&aside, &moving).unwrap();
+    prepared
+}
+
+/// What every request of another kind than the move's own answers while
+/// a move of the space is not finished (J9).
+const UNFINISHED: &str = "a move of this space is not finished";
+
+/// Gives every entry of `path`, links as links, to `owner`, and keeps
+/// every mode (a change of owner clears set-id bits).
+fn chown_tree(path: &Path, owner: Owner) {
+    for entry in walk(path) {
+        chown_keeping_mode(&entry, owner);
+    }
+}
+
+fn chown_keeping_mode(path: &Path, owner: Owner) {
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    chown(path, owner);
+    if !meta.file_type().is_symlink() {
+        chmod(path, meta.mode() & 0o7777);
+    }
+}
+
+/// A space's data as its unit would leave it: modes 0600 and 0755, a link
+/// leading out to the victim, a link to a directory outside, an empty
+/// directory and a nested file. Everything is the space's user's.
+fn fill_space(world: &World, data: &Path) -> Owner {
+    let uid = world.uid_of(data);
+    let user = Owner { uid, gid: uid };
+    std::fs::write(data.join("private"), b"only the owner reads this").unwrap();
+    chmod(&data.join("private"), 0o600);
+    std::fs::write(data.join("tool"), b"#!/bin/sh\n").unwrap();
+    chmod(&data.join("tool"), 0o755);
+    symlink(&world.victim.file, data.join("out")).unwrap();
+    symlink(&world.victim.dir, data.join("outdir")).unwrap();
+    std::fs::create_dir(data.join("empty")).unwrap();
+    std::fs::create_dir_all(data.join("a/b")).unwrap();
+    std::fs::write(data.join("a/b/deep"), b"deep").unwrap();
+    chmod(&data.join("a/b/deep"), 0o640);
+    chown_tree(data, user);
+    user
+}
+
+/// Every entry of the tree, by its path relative to the tree: its kind,
+/// its mode and what a file holds or a link points to.
+fn shape(tree: &Path) -> Vec<(PathBuf, u32, Vec<u8>)> {
+    let mut out: Vec<_> = walk(tree)
+        .into_iter()
+        .skip(1)
+        .map(|path| {
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let what = if meta.file_type().is_symlink() {
+                std::fs::read_link(&path)
+                    .unwrap()
+                    .into_os_string()
+                    .into_encoded_bytes()
+            } else if meta.is_file() {
+                std::fs::read(&path).unwrap()
+            } else {
+                Vec::new()
+            };
+            let relative = path.strip_prefix(tree).unwrap().to_path_buf();
+            (relative, meta.mode(), what)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The owners of every entry of the tree, the top included.
+fn owners(tree: &Path) -> std::collections::BTreeSet<(u32, u32)> {
+    walk(tree)
+        .iter()
+        .map(|p| {
+            let meta = std::fs::symlink_metadata(p).unwrap();
+            (meta.uid(), meta.gid())
+        })
+        .collect()
+}
+
+fn path_of(reply: Reply) -> PathBuf {
+    match reply {
+        Reply::Path { path } => path,
+        other => panic!("not a path: {other:?}"),
+    }
+}
+
+fn empty_of(world: &World, space: SpaceId) -> bool {
+    match world.done(Operation::SpaceDataEmpty { space_id: space }) {
+        Reply::Empty { empty } => empty,
+        other => panic!("not an answer about emptiness: {other:?}"),
+    }
+}
+
+#[test]
+fn a_space_is_handed_over_and_taken_back_unchanged() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    assert!(empty_of(&world, space), "a new space's data is empty");
+    let user = fill_space(&world, &data);
+    assert!(!empty_of(&world, space));
+    let before = shape(&data);
+
+    let moving = path_of(world.done(Operation::HandOverSpace { space_id: space }));
+    assert_eq!(moving, neutral(&world, space));
+    assert!(!data.exists(), "no data is left with the kind");
+    assert!(
+        !data.parent().unwrap().exists(),
+        "the space's directory is gone with it"
+    );
+    assert_eq!(shape(&moving), before, "modes, links and content are kept");
+    assert_eq!(
+        owners(&moving),
+        [(HUB.uid, HUB.gid)].into(),
+        "every entry, links included, is the Hub's user's"
+    );
+    world.victim.assert_untouched();
+    // Nothing of the space is left here, but the data is not gone: it is
+    // not answered "empty" while it is in `moving` (J9).
+    world.refused(
+        Operation::SpaceDataEmpty { space_id: space },
+        HelperErrorCode::Refused,
+        UNFINISHED,
+    );
+    // A second call confirms.
+    assert_eq!(
+        path_of(world.done(Operation::HandOverSpace { space_id: space })),
+        moving
+    );
+
+    let taken = path_of(world.done(Operation::TakeSpace { space_id: space }));
+    assert_eq!(taken, data);
+    assert!(!moving.exists(), "the neutral form is gone");
+    assert_eq!(shape(&data), before);
+    let given = owners(&data);
+    assert_eq!(given.len(), 1, "{given:?}");
+    let (uid, gid) = given.into_iter().next().unwrap();
+    assert!(
+        (FIRST_ID..=LAST_ID).contains(&uid) && gid == uid,
+        "{uid}:{gid}"
+    );
+    // The id is the space's again: a later space gets another one.
+    let other = world.prepare_space(SpaceId::new());
+    assert_ne!(world.uid_of(&other), uid);
+    let _ = user;
+    // A second take confirms, and the space is not empty.
+    assert_eq!(
+        path_of(world.done(Operation::TakeSpace { space_id: space })),
+        data
+    );
+    assert!(!empty_of(&world, space));
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn a_link_leading_out_is_given_as_a_link_and_its_target_is_untouched() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    let moving = path_of(world.done(Operation::HandOverSpace { space_id: space }));
+    for link in ["out", "outdir"] {
+        let meta = std::fs::symlink_metadata(moving.join(link)).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!((meta.uid(), meta.gid()), (HUB.uid, HUB.gid));
+    }
+    world.victim.assert_untouched();
+    world.done(Operation::TakeSpace { space_id: space });
+    let meta = std::fs::symlink_metadata(data.join("out")).unwrap();
+    assert!(meta.file_type().is_symlink());
+    assert_eq!(meta.uid(), world.uid_of(&data));
+    world.victim.assert_untouched();
+}
+
+/// What one hostile entry is, and how it is planted in a space's data.
+type Hostile = Box<dyn Fn(&Path, &Victim)>;
+
+/// A hard link whose names all lie in the tree is given; one with a name
+/// outside it is not (C117(5), below).
+#[test]
+fn a_fifo_a_device_a_set_id_file_a_hard_link_or_a_stranger_s_file_stop_the_walk() {
+    let mut cases: Vec<(&str, Hostile)> = vec![
+        (
+            "a socket, a pipe or a device",
+            Box::new(|data, _| {
+                rustix::fs::mknodat(
+                    rustix::fs::CWD,
+                    data.join("pipe"),
+                    rustix::fs::FileType::Fifo,
+                    rustix::fs::Mode::from_bits_truncate(0o644),
+                    0,
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "set-user-id",
+            Box::new(|data, _| {
+                std::fs::write(data.join("sh"), b"#!/bin/sh\n").unwrap();
+                chmod(&data.join("sh"), 0o4755);
+            }),
+        ),
+        (
+            "set-user-id",
+            Box::new(|data, _| {
+                std::fs::create_dir(data.join("shared")).unwrap();
+                chmod(&data.join("shared"), 0o2775);
+            }),
+        ),
+        (
+            "outside the tree",
+            Box::new(|data, victim| {
+                std::fs::create_dir(data.join("deep")).unwrap();
+                std::fs::hard_link(&victim.file, data.join("deep/shadow")).unwrap();
+            }),
+        ),
+        (
+            "control character",
+            Box::new(|data, _| std::fs::write(data.join("a\nb"), b"").unwrap()),
+        ),
+    ];
+    // A device, where this machine lets root make one.
+    let probe = tempfile::tempdir().unwrap();
+    let device = rustix::fs::mknodat(
+        rustix::fs::CWD,
+        probe.path().join("null"),
+        rustix::fs::FileType::CharacterDevice,
+        rustix::fs::Mode::from_bits_truncate(0o666),
+        rustix::fs::makedev(1, 3),
+    );
+    if device.is_ok() {
+        cases.push((
+            "a socket, a pipe or a device",
+            Box::new(|data, _| {
+                rustix::fs::mknodat(
+                    rustix::fs::CWD,
+                    data.join("null"),
+                    rustix::fs::FileType::CharacterDevice,
+                    rustix::fs::Mode::from_bits_truncate(0o666),
+                    rustix::fs::makedev(1, 3),
+                )
+                .unwrap();
+            }),
+        ));
+    } else {
+        eprintln!("NOT TRIED HERE: a device in the tree; this machine refuses mknod: {device:?}");
+    }
+    for (n, (word, plant)) in cases.iter().enumerate() {
+        let world = World::new();
+        let space = SpaceId::new();
+        let data = world.prepare_space(space);
+        let user = fill_space(&world, &data);
+        plant(&data, &world.victim);
+        // Everything planted is the space's user's, but the victim's own
+        // name, which keeps its owner through its other name.
+        for entry in walk(&data) {
+            if std::fs::symlink_metadata(&entry).unwrap().ino()
+                != std::fs::metadata(&world.victim.file).unwrap().ino()
+            {
+                chown_keeping_mode(&entry, user);
+            }
+        }
+        let before = (shape(&data), owners(&data));
+        world.refused(
+            Operation::HandOverSpace { space_id: space },
+            HelperErrorCode::Refused,
+            word,
+        );
+        // Checked before anything changed: the data is where it was, as
+        // it was, and nothing is in `moving`.
+        assert_eq!((shape(&data), owners(&data)), before, "case {n}");
+        assert!(!neutral(&world, space).exists(), "case {n}");
+        world.victim.assert_untouched();
+
+        // The same entry in a neutral form stops a take, and the neutral
+        // form stays the Hub's.
+        let moving = neutral(&world, space);
+        std::fs::remove_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&moving).unwrap();
+        fill_space(&world, &moving);
+        plant(&moving, &world.victim);
+        for entry in walk(&moving) {
+            if std::fs::symlink_metadata(&entry).unwrap().ino()
+                != std::fs::metadata(&world.victim.file).unwrap().ino()
+            {
+                chown_keeping_mode(&entry, HUB);
+            }
+        }
+        chmod(&moving, 0o700);
+        world.refused(
+            Operation::TakeSpace { space_id: space },
+            HelperErrorCode::Refused,
+            word,
+        );
+        assert!(moving.exists() && !data.exists(), "case {n}");
+        assert_eq!(world.uid_of(&moving), HUB.uid, "case {n}");
+        world.victim.assert_untouched();
+    }
+}
+
+#[test]
+fn an_entry_of_another_user_stops_the_walk_and_root_s_files_are_never_given() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    std::fs::write(data.join("roots"), b"x").unwrap();
+    world.refused(
+        Operation::HandOverSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "belongs to user 0",
+    );
+    assert_eq!(world.uid_of(&data.join("roots")), 0);
+    // A link of another user too, though it is only a link.
+    std::fs::remove_file(data.join("roots")).unwrap();
+    symlink("/etc/passwd", data.join("strange")).unwrap();
+    chown(&data.join("strange"), HUB);
+    std::fs::write(data.join("hubs"), b"x").unwrap();
+    // Another user of the range, never the space's own: the helper
+    // chooses the space's id from the same four, and a stranger that is
+    // the giver is no stranger (the test failed one run in four when it
+    // named 61186 whatever the space's id was).
+    let space_uid = world.uid_of(&data);
+    let stranger = (FIRST_ID..=LAST_ID).find(|id| *id != space_uid).unwrap();
+    chown(
+        &data.join("hubs"),
+        Owner {
+            uid: stranger,
+            gid: stranger,
+        },
+    );
+    world.refused(
+        Operation::HandOverSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "neither the giver nor the receiver",
+    );
+}
+
+#[test]
+fn an_extended_attribute_stops_the_walk_and_an_acl_is_stripped() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    let user = fill_space(&world, &data);
+    // An ACL that lets user 61186 read a file: version 2, then entries
+    // of a tag, permissions and an id. USER_OBJ rw, USER 61186 r,
+    // GROUP_OBJ none, MASK r, OTHER none.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (0x01u16, 6u16, u32::MAX),
+        (0x02, 4, 61186),
+        (0x04, 0, u32::MAX),
+        (0x10, 4, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&perm.to_le_bytes());
+        acl.extend_from_slice(&id.to_le_bytes());
+    }
+    let acl_set = rustix::fs::setxattr(
+        data.join("private"),
+        "system.posix_acl_access",
+        &acl,
+        rustix::fs::XattrFlags::empty(),
+    );
+    let user_set = rustix::fs::setxattr(
+        data.join("tool"),
+        "user.origin",
+        b"x",
+        rustix::fs::XattrFlags::empty(),
+    );
+    if user_set.is_ok() {
+        world.refused(
+            Operation::HandOverSpace { space_id: space },
+            HelperErrorCode::Refused,
+            "extended attribute",
+        );
+        rustix::fs::removexattr(data.join("tool"), "user.origin").unwrap();
+    } else {
+        eprintln!("NOT TRIED HERE: a `user.` attribute; this file system refuses it: {user_set:?}");
+    }
+    let _ = user;
+    let moving = path_of(world.done(Operation::HandOverSpace { space_id: space }));
+    match acl_set {
+        Ok(()) => {
+            let mut buf = [0u8; 256];
+            let left = rustix::fs::getxattr(
+                moving.join("private"),
+                "system.posix_acl_access",
+                &mut buf[..],
+            );
+            assert_eq!(left, Err(rustix::io::Errno::NODATA), "the ACL is stripped");
+        }
+        Err(e) => eprintln!("NOT TRIED HERE: an ACL; this file system refuses it: {e}"),
+    }
+}
+
+#[test]
+fn an_interrupted_hand_over_is_finished_by_a_second_call() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    let user = fill_space(&world, &data);
+    let before = shape(&data);
+    // What a hand-over stopped halfway leaves: the data renamed, some
+    // entries the Hub's, the top still the space's user's.
+    let moving = neutral(&world, space);
+    std::fs::create_dir_all(moving.parent().unwrap()).unwrap();
+    chown(moving.parent().unwrap(), HUB);
+    chmod(moving.parent().unwrap(), 0o700);
+    std::fs::rename(&data, &moving).unwrap();
+    for half in ["private", "out", "a/b/deep", "a/b"] {
+        chown(&moving.join(half), HUB);
+    }
+    assert_eq!(owners(&moving).len(), 2);
+    assert_eq!(world.uid_of(&moving), user.uid);
+    // Nothing of the space starts meanwhile? It has no data directory.
+    let again = path_of(world.done(Operation::HandOverSpace { space_id: space }));
+    assert_eq!(again, moving);
+    assert_eq!(owners(&moving), [(HUB.uid, HUB.gid)].into());
+    assert_eq!(shape(&moving), before);
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn an_interrupted_take_is_finished_by_a_second_call() {
+    for top_given in [true, false] {
+        let world = World::new();
+        let space = SpaceId::new();
+        let data = world.prepare_space(space);
+        fill_space(&world, &data);
+        let before = shape(&data);
+        world.done(Operation::HandOverSpace { space_id: space });
+        let moving = neutral(&world, space);
+        // What a take stopped halfway leaves: the neutral form renamed
+        // into place, and, if it got that far, the top and some entries
+        // given to a user of the range.
+        let home = data.parent().unwrap();
+        std::fs::create_dir(home).unwrap();
+        chmod(home, 0o755);
+        std::fs::rename(&moving, &data).unwrap();
+        let user = Owner {
+            uid: 61185,
+            gid: 61185,
+        };
+        if top_given {
+            chown(&data, user);
+            for half in ["tool", "outdir", "a"] {
+                chown(&data.join(half), user);
+            }
+        }
+        let taken = path_of(world.done(Operation::TakeSpace { space_id: space }));
+        assert_eq!(taken, data);
+        assert_eq!(shape(&data), before, "top given: {top_given}");
+        let given = owners(&data);
+        assert_eq!(given.len(), 1, "{given:?}");
+        let (uid, _) = given.into_iter().next().unwrap();
+        if top_given {
+            assert_eq!(uid, user.uid, "the user that the first call chose");
+        }
+        assert!((FIRST_ID..=LAST_ID).contains(&uid));
+        world.victim.assert_untouched();
+    }
+}
+
+#[test]
+fn a_move_is_refused_while_a_unit_of_the_space_runs_and_nothing_of_it_starts_meanwhile() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let uid = world.uid_of(&instance.data_dir);
+    let unit = instance_unit(&instance.id);
+    world.systemd.insert(
+        UnitInfo {
+            unit: unit.clone(),
+            state: UnitState::Active,
+            exit_code: None,
+            signal: None,
+            oom_killed: false,
+        },
+        Some(uid),
+    );
+    for operation in [
+        Operation::SpaceDataEmpty {
+            space_id: instance.space,
+        },
+        Operation::HandOverSpace {
+            space_id: instance.space,
+        },
+    ] {
+        world.refused(operation, HelperErrorCode::Refused, "known to systemd");
+    }
+    assert!(instance.data_dir.exists());
+    // Ended, and still known to systemd: it still counts (C117(1)).
+    world.systemd.set_state(&unit, UnitState::Failed, Some(1));
+    world.refused(
+        Operation::HandOverSpace {
+            space_id: instance.space,
+        },
+        HelperErrorCode::Refused,
+        "known to systemd",
+    );
+    // Forgotten: nothing of the space's user is left.
+    world.systemd.reset_failed(&unit).unwrap();
+    assert!(empty_of(&world, instance.space));
+    world.done(Operation::HandOverSpace {
+        space_id: instance.space,
+    });
+    // With the data handed over, nothing of the space starts (J9).
+    world.refused(instance.start(), HelperErrorCode::Refused, UNFINISHED);
+}
+
+#[test]
+fn a_take_needs_an_absent_or_empty_data_directory_and_keeps_an_empty_one_s_user() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    world.done(Operation::HandOverSpace { space_id: space });
+    // The target prepared the space and something wrote to it.
+    let prepared = prepare_before_the_neutral_form(&world, space);
+    let user = world.uid_of(&prepared);
+    std::fs::write(prepared.join("new"), b"x").unwrap();
+    chown(
+        &prepared.join("new"),
+        Owner {
+            uid: user,
+            gid: user,
+        },
+    );
+    world.refused(
+        Operation::TakeSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "not empty",
+    );
+    assert!(neutral(&world, space).exists());
+    std::fs::remove_file(prepared.join("new")).unwrap();
+    world.done(Operation::TakeSpace { space_id: space });
+    assert_eq!(owners(&data), [(user, user)].into());
+    // Nothing to take, and nothing to hand over, are said as such.
+    let other = SpaceId::new();
+    world.refused(
+        Operation::TakeSpace { space_id: other },
+        HelperErrorCode::NotFound,
+        "nothing",
+    );
+    world.refused(
+        Operation::HandOverSpace { space_id: other },
+        HelperErrorCode::NotFound,
+        "no data directory",
+    );
+    assert!(empty_of(&world, other), "an absent directory is empty");
+}
+
+#[test]
+fn a_neutral_form_planted_as_a_link_or_of_another_owner_is_refused() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let moving = neutral(&world, space);
+    std::fs::create_dir_all(moving.parent().unwrap()).unwrap();
+    chown(moving.parent().unwrap(), HUB);
+    // A link where the neutral form should be.
+    symlink(&world.victim.dir, &moving).unwrap();
+    world.refused(
+        Operation::TakeSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "link",
+    );
+    std::fs::remove_file(&moving).unwrap();
+    // A neutral form of root's: not handed over by anyone.
+    std::fs::create_dir(&moving).unwrap();
+    world.refused(
+        Operation::TakeSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "",
+    );
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn every_existing_operation_is_still_read_in_protocol_one_and_the_new_ones_only_in_four() {
+    let world = World::new();
+    let caller = Caller {
+        uid: Some(HUB.uid),
+        pid: Some(1),
+    };
+    let space = SpaceId::new();
+    let build = BuildId::new();
+    let run = openseat_types::id::RunId::new();
+    let instance = Instance::new(&world);
+    let key = "b".repeat(64);
+    let existing = vec![
+        instance.start(),
+        Operation::Stop {
+            unit: instance_unit(&instance.id),
+            grace_ms: 0,
+        },
+        Operation::List,
+        Operation::UnitStatus {
+            unit: instance_unit(&instance.id),
+        },
+        Operation::PrepareSpace { space_id: space },
+        Operation::RemoveSpace { space_id: space },
+        Operation::PrepareBuild {
+            build_id: build,
+            environment_key: key.clone(),
+        },
+        Operation::RemoveBuild {
+            build_id: build,
+            environment_key: key.clone(),
+        },
+        Operation::FinishBuild {
+            build_id: build,
+            environment_key: key,
+        },
+        Operation::RunStatus {
+            run_id: run,
+            instance_id: instance.id.clone(),
+        },
+        Operation::FinishRun {
+            run_id: run,
+            instance_id: instance.id.clone(),
+            keep_output: false,
+        },
+        Operation::RemoveRun {
+            run_id: run,
+            instance_id: instance.id.clone(),
+        },
+    ];
+    for operation in existing {
+        let name = operation.name();
+        assert_eq!(operation.introduced_in(), 1, "{name}");
+        assert_eq!(operation.version(), 2, "{name}");
+        let response = world.helper.handle(
+            &Request {
+                version: 1,
+                id: 9,
+                operation,
+            },
+            caller,
+        );
+        assert_eq!(response.version, 1, "{name}");
+        if let Outcome::Error { code, message } = &response.outcome {
+            // Refused or not found for what is on the disk, never for
+            // its version.
+            assert_ne!(*code, HelperErrorCode::UnsupportedVersion, "{name}");
+            assert!(!message.contains("protocol version"), "{name}: {message}");
+        }
+    }
+    // The three of a move need version 4.
+    for operation in [
+        Operation::SpaceDataEmpty { space_id: space },
+        Operation::HandOverSpace { space_id: space },
+        Operation::TakeSpace { space_id: space },
+    ] {
+        let name = operation.name();
+        for version in 1..4 {
+            let response = world.helper.handle(
+                &Request {
+                    version,
+                    id: 10,
+                    operation: operation.clone(),
+                },
+                caller,
+            );
+            assert!(
+                matches!(&response.outcome, Outcome::Error { code: HelperErrorCode::Invalid, message } if message.contains("protocol version 4")),
+                "{name} in {version}: {response:?}"
+            );
+        }
+    }
+}
+
+// ---- Protocol 4, after its root review (C117) ----
+
+/// Puts a unit there as systemd would know it, running as `uid`.
+fn known_unit(world: &World, unit: &str, state: UnitState, uid: u32) {
+    world.systemd.insert(
+        UnitInfo {
+            unit: unit.to_owned(),
+            state,
+            exit_code: None,
+            signal: None,
+            oom_killed: false,
+        },
+        Some(uid),
+    );
+}
+
+/// A process of the host as `/proc` shows it: its effective user `uid`.
+fn plant_process(world: &World, pid: u32, uid: u32) -> PathBuf {
+    let dir = world.helper.policy().proc_dir.join(pid.to_string());
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("status"),
+        format!("Name:\tpython\nUid:\t0\t{uid}\t0\t0\nGid:\t0\t0\t0\t0\n"),
+    )
+    .unwrap();
+    set_state(&dir, 'S');
+    dir
+}
+
+/// The state of a planted process (`S` sleeping, `Z` a zombie), in its
+/// `/proc/<pid>/stat`, with the same start time.
+fn set_state(process: &Path, state: char) {
+    let pid = process.file_name().unwrap().to_str().unwrap();
+    std::fs::write(
+        process.join("stat"),
+        format!("{pid} (python) {state} 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 0 0\n"),
+    )
+    .unwrap();
+}
+
+/// Puts a planted process into `unit`'s control group, as
+/// `/proc/<pid>/cgroup` shows it.
+fn in_unit(process: &Path, unit: &str) {
+    std::fs::write(process.join("cgroup"), format!("0::/system.slice/{unit}\n")).unwrap();
+}
+
+#[test]
+fn a_move_is_refused_while_any_unit_or_process_of_the_space_s_user_is_there() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    let uid = world.uid_of(&data);
+    let instance = InstanceId::new();
+    // A run, a unit of a kind no name pattern of the helper knows, an
+    // instance that exited and remains (`RemainAfterExit`, children left
+    // in its control group), a failed build: each is the space's user's.
+    let units = [
+        (run_unit(&instance), UnitState::Active),
+        (
+            "openseat-zz-a-later-kind.service".to_owned(),
+            UnitState::Active,
+        ),
+        (instance_unit(&instance), UnitState::Exited),
+        (build_unit(BuildId::new()), UnitState::Failed),
+    ];
+    for (unit, state) in &units {
+        known_unit(&world, unit, *state, uid);
+        for operation in [
+            Operation::SpaceDataEmpty { space_id: space },
+            Operation::HandOverSpace { space_id: space },
+        ] {
+            world.refused(operation, HelperErrorCode::Refused, unit);
+        }
+        assert!(data.join("private").exists(), "{unit}");
+        assert!(!neutral(&world, space).exists(), "{unit}");
+        world.systemd.reset_failed(unit).unwrap();
+    }
+    // A process of the user that no unit holds.
+    let process = plant_process(&world, 4242, uid);
+    world.refused(
+        Operation::HandOverSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "process 4242",
+    );
+    std::fs::remove_dir_all(process).unwrap();
+    world.done(Operation::HandOverSpace { space_id: space });
+    // A take into an empty data directory keeps its user, and a unit of
+    // that user refuses it.
+    let prepared = prepare_before_the_neutral_form(&world, space);
+    let target = world.uid_of(&prepared);
+    known_unit(&world, &run_unit(&instance), UnitState::Active, target);
+    world.refused(
+        Operation::TakeSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "known to systemd",
+    );
+    assert!(neutral(&world, space).exists());
+    world.systemd.reset_failed(&run_unit(&instance)).unwrap();
+    world.done(Operation::TakeSpace { space_id: space });
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn the_id_of_a_run_or_of_any_unit_systemd_knows_is_given_to_no_other_space() {
+    let world = World::new();
+    let instance = InstanceId::new();
+    known_unit(&world, &run_unit(&instance), UnitState::Active, FIRST_ID);
+    known_unit(
+        &world,
+        "openseat-zz-a-later-kind.service",
+        UnitState::Exited,
+        FIRST_ID + 1,
+    );
+    known_unit(
+        &world,
+        &instance_unit(&instance),
+        UnitState::Failed,
+        FIRST_ID + 2,
+    );
+    let data = world.prepare_space(SpaceId::new());
+    assert_eq!(world.uid_of(&data), LAST_ID);
+    match world.call(Operation::PrepareSpace {
+        space_id: SpaceId::new(),
+    }) {
+        Outcome::Error { message, .. } => assert!(message.contains("in use"), "{message}"),
+        Outcome::Ok { reply } => panic!("an id of a unit was given again: {reply:?}"),
+    }
+}
+
+#[test]
+fn a_neutral_form_swapped_right_before_a_take_renames_it_is_put_back_and_nothing_is_given() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    let moving = path_of(world.done(Operation::HandOverSpace { space_id: space }));
+    let aside = moving.with_extension("aside");
+    let (m, a) = (moving.clone(), aside.clone());
+    world.helper.on_move_step(move |step, _| {
+        if step == MoveStep::BeforeTakeRename {
+            // The Hub's user owns `moving` and renames in it at will.
+            std::fs::rename(&m, &a).unwrap();
+            std::fs::create_dir(&m).unwrap();
+            std::fs::write(m.join("impostor"), b"x").unwrap();
+            chown_tree(&m, HUB);
+        }
+    });
+    world.refused(
+        Operation::TakeSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "replaced meanwhile",
+    );
+    assert!(moving.join("impostor").exists(), "what replaced it is back");
+    assert!(!data.exists(), "nothing was taken");
+    assert_eq!(
+        owners(&aside),
+        [(HUB.uid, HUB.gid)].into(),
+        "the tree that was walked was not given"
+    );
+    assert_eq!(owners(&moving), [(HUB.uid, HUB.gid)].into());
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn a_hand_over_removes_the_account_before_it_frees_the_id_and_under_the_lock() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    let uid = world.uid_of(&data);
+    let userdb = world.helper.policy().userdb.clone();
+    openseat_helper::users::ensure_account(&userdb, uid).unwrap();
+    let account = userdb.join(format!("{uid}.user"));
+    assert!(account.exists());
+    let seen = Arc::new(Mutex::new(None));
+    let (s, a) = (Arc::clone(&seen), account.clone());
+    world.helper.on_move_step(move |step, helper| {
+        if step == MoveStep::HandOverIdFreed {
+            *s.lock().unwrap() = Some((a.exists(), helper.files_locked()));
+        }
+    });
+    world.done(Operation::HandOverSpace { space_id: space });
+    assert_eq!(
+        *seen.lock().unwrap(),
+        Some((false, true)),
+        "(the account was there, the lock was held) when the id became free"
+    );
+    assert!(!account.exists());
+}
+
+#[test]
+fn a_half_given_neutral_form_goes_with_its_space_and_a_take_of_nothing_makes_nothing() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    let uid = world.uid_of(&data);
+    let userdb = world.helper.policy().userdb.clone();
+    openseat_helper::users::ensure_account(&userdb, uid).unwrap();
+    // The Hub's time is over part way through the walk.
+    let moving = neutral(&world, space);
+    let m = moving.clone();
+    let asked = std::cell::Cell::new(0);
+    let stop = || {
+        if m.exists() {
+            asked.set(asked.get() + 1);
+        }
+        asked.get() > 2
+    };
+    match world.call_until(Operation::HandOverSpace { space_id: space }, &stop) {
+        Outcome::Error { code, message } => {
+            assert_eq!(code, HelperErrorCode::Failed, "{message}");
+            assert!(message.contains("asked again"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        world.uid_of(&moving),
+        uid,
+        "half given: the top is the user's"
+    );
+    // The id is the half-given tree's until the space is removed.
+    known_unit(
+        &world,
+        &run_unit(&InstanceId::new()),
+        UnitState::Exited,
+        uid,
+    );
+    world.refused(
+        Operation::RemoveSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "known to systemd",
+    );
+    assert!(moving.exists());
+    for unit in world.systemd.units() {
+        world.systemd.reset_failed(&unit).unwrap();
+    }
+    world.done(Operation::RemoveSpace { space_id: space });
+    assert!(!moving.exists(), "the half-given tree went with its space");
+    assert!(!data.parent().unwrap().exists());
+    assert!(!userdb.join(format!("{uid}.user")).exists());
+    world.victim.assert_untouched();
+
+    // A take with nothing to take makes nothing.
+    let fresh = World::new();
+    let other = SpaceId::new();
+    fresh.refused(
+        Operation::TakeSpace { space_id: other },
+        HelperErrorCode::NotFound,
+        "nothing",
+    );
+    assert!(!fresh.data.join("spaces").join(other.to_string()).exists());
+    assert!(!fresh.data.join("moving").exists());
+}
+
+#[test]
+fn a_busy_space_is_answered_busy_and_a_walk_whose_caller_left_is_finished_when_asked_again() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    let user = fill_space(&world, &data);
+    let userdb = world.helper.policy().userdb.clone();
+    openseat_helper::users::ensure_account(&userdb, user.uid).unwrap();
+    let before = shape(&data);
+
+    // The Hub's time is over part way through a hand-over: the walk stops
+    // at the next entry, and the tree is left partly given.
+    let moving = neutral(&world, space);
+    let m = moving.clone();
+    let stop = || m.exists() && owners(&m).contains(&(HUB.uid, HUB.gid));
+    let Outcome::Error { code, message } =
+        world.call_until(Operation::HandOverSpace { space_id: space }, &stop)
+    else {
+        panic!("the walk did not stop");
+    };
+    assert_eq!(code, HelperErrorCode::Failed, "{message}");
+    let partly = owners(&moving);
+    assert!(
+        partly.contains(&(user.uid, user.gid)) && partly.contains(&(HUB.uid, HUB.gid)),
+        "{partly:?}"
+    );
+    assert!(
+        userdb.join(format!("{}.user", user.uid)).exists(),
+        "the id is still the space's, and so is the account"
+    );
+    world.done(Operation::HandOverSpace { space_id: space });
+    assert_eq!(owners(&moving), [(HUB.uid, HUB.gid)].into());
+    assert_eq!(shape(&moving), before);
+    assert!(
+        !userdb.join(format!("{}.user", user.uid)).exists(),
+        "no account is left"
+    );
+
+    // While a take works on the space, another move of it is busy, not
+    // refused: the same request asked again later can succeed.
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&answers);
+    world.helper.on_move_step(move |step, helper| {
+        if step == MoveStep::BeforeTakeRename {
+            for operation in [
+                Operation::HandOverSpace { space_id: space },
+                Operation::TakeSpace { space_id: space },
+                Operation::SpaceDataEmpty { space_id: space },
+            ] {
+                let request = Request {
+                    version: PROTOCOL_VERSION,
+                    id: 7,
+                    operation,
+                };
+                let caller = Caller {
+                    uid: Some(HUB.uid),
+                    pid: Some(1),
+                };
+                seen.lock()
+                    .unwrap()
+                    .push(helper.handle(&request, caller).outcome);
+            }
+        }
+    });
+    // The take stopped too, and finished when asked again.
+    let d = data.clone();
+    // Once an entry beneath the top is the space's user's.
+    let stop = || d.exists() && owners(&d).len() > 1 && walk(&d).len() > 1;
+    let Outcome::Error { code, .. } =
+        world.call_until(Operation::TakeSpace { space_id: space }, &stop)
+    else {
+        panic!("the take did not stop");
+    };
+    assert_eq!(code, HelperErrorCode::Failed);
+    for outcome in answers.lock().unwrap().iter() {
+        match outcome {
+            Outcome::Error { code, message } => {
+                assert_eq!(*code, HelperErrorCode::Busy, "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(answers.lock().unwrap().len(), 3);
+    world.done(Operation::TakeSpace { space_id: space });
+    assert_eq!(shape(&data), before);
+    let taken = owners(&data);
+    assert_eq!(taken.len(), 1, "{taken:?}");
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn hard_links_inside_the_tree_and_a_socket_are_moved_with_it() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    let user = fill_space(&world, &data);
+    std::fs::write(data.join("one"), b"1").unwrap();
+    std::fs::hard_link(data.join("one"), data.join("a/two")).unwrap();
+    std::fs::hard_link(data.join("one"), data.join("a/b/three")).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(data.join("sock")).unwrap());
+    chown_tree(&data, user);
+    let before = shape(&data);
+    let moving = path_of(world.done(Operation::HandOverSpace { space_id: space }));
+    assert_eq!(owners(&moving), [(HUB.uid, HUB.gid)].into());
+    assert_eq!(shape(&moving), before);
+    world.done(Operation::TakeSpace { space_id: space });
+    assert_eq!(shape(&data), before);
+    assert_eq!(owners(&data).len(), 1);
+    let ino = |p: &str| std::fs::metadata(data.join(p)).unwrap().ino();
+    assert_eq!(ino("one"), ino("a/two"));
+    assert_eq!(ino("one"), ino("a/b/three"));
+    assert_eq!(std::fs::metadata(data.join("one")).unwrap().nlink(), 3);
+    assert!(std::os::unix::fs::FileTypeExt::is_socket(
+        &std::fs::symlink_metadata(data.join("sock"))
+            .unwrap()
+            .file_type()
+    ));
+    world.victim.assert_untouched();
+}
+
+/// Whether the account of `uid` is in the test's user database.
+fn has_account(world: &World, uid: u32) -> bool {
+    let userdb = &world.helper.policy().userdb;
+    userdb.join(format!("openseat-u{uid}.user")).exists()
+        && userdb.join(format!("{uid}.user")).exists()
+}
+
+/// An id systemd gave to a dynamic user, an id the name service resolves
+/// to an account the helper did not make, and an id a live process holds
+/// are never chosen; the id that is chosen has its account from then on
+/// (J1).
+#[test]
+fn an_id_of_a_dynamic_user_a_foreign_account_or_a_live_process_is_never_chosen() {
+    let world = World::new();
+    let policy = world.helper.policy();
+    std::fs::create_dir(&policy.dynamic_uid_dir).unwrap();
+    std::fs::write(policy.dynamic_uid_dir.join(FIRST_ID.to_string()), b"").unwrap();
+    std::fs::write(
+        policy.getent.with_file_name("passwd"),
+        format!(
+            "someone:x:{}:{}::/:/bin/false\n",
+            FIRST_ID + 1,
+            FIRST_ID + 1
+        ),
+    )
+    .unwrap();
+    plant_process(&world, 4242, FIRST_ID + 2);
+    let data = world.prepare_space(SpaceId::new());
+    assert_eq!(world.uid_of(&data), LAST_ID);
+    // What systemd or a process holds is not even a candidate: the name
+    // service is not asked about it, and no account of it is written.
+    let asked = std::fs::read_to_string(policy.getent.with_file_name("asked")).unwrap();
+    for held in [FIRST_ID, FIRST_ID + 2] {
+        assert!(
+            !asked.contains(&held.to_string()),
+            "{held} was asked: {asked}"
+        );
+    }
+    assert!(
+        has_account(&world, LAST_ID),
+        "the chosen id has its account"
+    );
+    for id in FIRST_ID..LAST_ID {
+        assert!(!has_account(&world, id), "{id}");
+    }
+    match world.call(Operation::PrepareSpace {
+        space_id: SpaceId::new(),
+    }) {
+        Outcome::Error { message, .. } => assert!(message.contains("in use"), "{message}"),
+        Outcome::Ok { reply } => panic!("a held id was chosen: {reply:?}"),
+    }
+}
+
+/// A group of the name service holds its id as a user does.
+#[test]
+fn an_id_of_a_foreign_group_is_never_chosen() {
+    let world = World::new();
+    let nss = world.helper.policy().getent.with_file_name("group");
+    let lines: String = (FIRST_ID..LAST_ID)
+        .map(|id| format!("team{id}:x:{id}:\n"))
+        .collect();
+    std::fs::write(nss, lines).unwrap();
+    let data = world.prepare_space(SpaceId::new());
+    assert_eq!(world.uid_of(&data), LAST_ID);
+    match world.call(Operation::PrepareSpace {
+        space_id: SpaceId::new(),
+    }) {
+        Outcome::Error { message, .. } => assert!(message.contains("in use"), "{message}"),
+        Outcome::Ok { reply } => panic!("an id of a group was chosen: {reply:?}"),
+    }
+}
+
+/// An account the helper made itself (a space removed before its id was
+/// given out again) does not hold the id; an account of another name for
+/// the same kind of id does.
+#[test]
+fn an_account_of_the_helper_s_own_does_not_hold_its_id() {
+    let world = World::new();
+    let lines: String = (FIRST_ID..=LAST_ID)
+        .map(|id| {
+            let name = if id == FIRST_ID {
+                format!("someone-u{id}")
+            } else {
+                format!("openseat-u{id}")
+            };
+            format!("{name}:x:{id}:{id}::/:/usr/sbin/nologin\n")
+        })
+        .collect();
+    std::fs::write(world.helper.policy().getent.with_file_name("passwd"), lines).unwrap();
+    let chosen: std::collections::BTreeSet<u32> = (FIRST_ID + 1..=LAST_ID)
+        .map(|_| world.uid_of(&world.prepare_space(SpaceId::new())))
+        .collect();
+    assert_eq!(chosen, (FIRST_ID + 1..=LAST_ID).collect());
+    match world.call(Operation::PrepareSpace {
+        space_id: SpaceId::new(),
+    }) {
+        Outcome::Error { message, .. } => assert!(message.contains("in use"), "{message}"),
+        Outcome::Ok { reply } => panic!("the foreign account's id was chosen: {reply:?}"),
+    }
+}
+
+/// A space busy longer than the policy's time says since when and what
+/// holds it (C121 (5)).
+#[test]
+fn a_space_busy_for_long_says_since_when_and_what_holds_it() {
+    let world = World::with(|policy| policy.busy_report_after = Duration::ZERO);
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    let uid = world.uid_of(&data);
+    let unit = instance_unit(&InstanceId::new());
+    known_unit(&world, &unit, UnitState::Active, uid);
+    world.systemd.set_active_state(&unit, "deactivating", true);
+    let since = || match world.call(Operation::HandOverSpace { space_id: space }) {
+        Outcome::Error { code, message } => {
+            assert_eq!(code, HelperErrorCode::Busy, "{message}");
+            assert!(message.contains(&format!("`{unit}`")), "{message}");
+            let (_, since) = message
+                .split_once("; busy since ")
+                .unwrap_or_else(|| panic!("no time in: {message}"));
+            since.split_once(" (").unwrap().0.to_owned()
+        }
+        other => panic!("{other:?}"),
+    };
+    let first = since();
+    assert!(first.starts_with("20") && first.ends_with('Z'), "{first}");
+    // Asked again a second later: since the same time.
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(since(), first);
+    // Within the time, nothing more is said.
+    let quiet = World::new();
+    let space = SpaceId::new();
+    let data = quiet.prepare_space(space);
+    known_unit(&quiet, &unit, UnitState::Active, quiet.uid_of(&data));
+    quiet.systemd.set_active_state(&unit, "deactivating", true);
+    match quiet.call(Operation::HandOverSpace { space_id: space }) {
+        Outcome::Error { code, message } => {
+            assert_eq!(code, HelperErrorCode::Busy, "{message}");
+            assert!(!message.contains("busy since"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// systemd takes an id between the helper's look and its choice: the
+/// helper writes the account first and looks again, and takes another id
+/// (J1).
+#[test]
+fn an_id_systemd_takes_while_it_is_chosen_is_left_to_systemd() {
+    let dynamic = std::cell::RefCell::new(PathBuf::new());
+    let world = World::with(|policy| {
+        // The name service is asked right before the account is written:
+        // systemd takes the first id it is asked about.
+        let script = format!(
+            "#!/bin/sh\nshift\nmkdir -p '{dir}'\n: > '{dir}'/\"$1\"\nexit 2\n",
+            dir = policy.dynamic_uid_dir.display()
+        );
+        std::fs::write(&policy.getent, script).unwrap();
+        *dynamic.borrow_mut() = policy.dynamic_uid_dir.clone();
+    });
+    let data = world.prepare_space(SpaceId::new());
+    let chosen = world.uid_of(&data);
+    let taken: Vec<u32> = std::fs::read_dir(&*dynamic.borrow())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_str().unwrap().parse().unwrap())
+        .collect();
+    assert!(!taken.is_empty());
+    assert!(!taken.contains(&chosen), "{chosen} is also systemd's");
+    for id in taken {
+        assert!(!has_account(&world, id), "the account of {id} was left");
+    }
+    assert!(has_account(&world, chosen));
+}
+
+/// Hostile names in systemd's directory count as their numbers at most:
+/// a link is not followed, and a name that is not an id is nothing (J1).
+#[test]
+fn a_hostile_entry_of_the_dynamic_user_directory_changes_nothing_else() {
+    let world = World::new();
+    let dir = world.helper.policy().dynamic_uid_dir.clone();
+    std::fs::create_dir(&dir).unwrap();
+    symlink(&world.victim.dir, dir.join(FIRST_ID.to_string())).unwrap();
+    symlink("/nonexistent", dir.join(format!("direct:{}", FIRST_ID + 1))).unwrap();
+    for name in [
+        "abc",
+        "direct:",
+        "direct:x",
+        "61186junk",
+        "-61187",
+        "+61187",
+        " 61187",
+    ] {
+        std::fs::write(dir.join(name), b"").unwrap();
+    }
+    let mut chosen: Vec<u32> = (0..2)
+        .map(|_| world.uid_of(&world.prepare_space(SpaceId::new())))
+        .collect();
+    chosen.sort();
+    assert_eq!(chosen, [FIRST_ID + 2, LAST_ID]);
+    match world.call(Operation::PrepareSpace {
+        space_id: SpaceId::new(),
+    }) {
+        Outcome::Error { message, .. } => assert!(message.contains("in use"), "{message}"),
+        Outcome::Ok { reply } => panic!("a held id was chosen: {reply:?}"),
+    }
+    world.victim.assert_untouched();
+}
+
+/// When `/proc` hides the processes of other users, nothing that needs
+/// them is done: a move, a choice of an id and a removal refuse and say
+/// what to change (J2).
+#[test]
+fn a_proc_that_hides_other_users_processes_stops_moves_choices_and_removals() {
+    let parent = rustix::process::getppid().map_or(1, |p| p.as_raw_nonzero().get() as u32);
+    for hidden in [1, parent] {
+        let world = World::new();
+        let space = SpaceId::new();
+        let data = world.prepare_space(space);
+        fill_space(&world, &data);
+        let before = shape(&data);
+        std::fs::remove_dir_all(world.helper.policy().proc_dir.join(hidden.to_string())).unwrap();
+        for operation in [
+            Operation::SpaceDataEmpty { space_id: space },
+            Operation::HandOverSpace { space_id: space },
+            Operation::RemoveSpace { space_id: space },
+            Operation::PrepareSpace {
+                space_id: SpaceId::new(),
+            },
+        ] {
+            world.refused(operation, HelperErrorCode::Refused, "hidepid");
+        }
+        assert_eq!(shape(&data), before, "nothing changed");
+        assert!(!neutral(&world, space).exists());
+        assert_eq!(
+            std::fs::read_dir(world.data.join("spaces"))
+                .unwrap()
+                .count(),
+            1,
+            "no other space was prepared"
+        );
+        // A status without its `Uid:` line is not a process shown.
+        let shown = world.helper.policy().proc_dir.join(hidden.to_string());
+        std::fs::create_dir_all(&shown).unwrap();
+        std::fs::write(shown.join("status"), "Name:\tinit\n").unwrap();
+        world.refused(
+            Operation::HandOverSpace { space_id: space },
+            HelperErrorCode::Refused,
+            "hidepid",
+        );
+    }
+}
+
+/// A take's undo puts back a substitute that is not a directory too: a
+/// link or a file, put in place of the neutral form right before the take
+/// renames it (J7).
+#[test]
+fn a_substitute_that_is_not_a_directory_is_put_back_by_a_take() {
+    for kind in ["link", "file"] {
+        let world = World::new();
+        let space = SpaceId::new();
+        let data = world.prepare_space(space);
+        fill_space(&world, &data);
+        let moving = path_of(world.done(Operation::HandOverSpace { space_id: space }));
+        let aside = moving.with_extension("aside");
+        let (m, a, target) = (moving.clone(), aside.clone(), world.victim.dir.clone());
+        world.helper.on_move_step(move |step, _| {
+            if step == MoveStep::BeforeTakeRename {
+                std::fs::rename(&m, &a).unwrap();
+                if kind == "link" {
+                    symlink(&target, &m).unwrap();
+                } else {
+                    std::fs::write(&m, b"x").unwrap();
+                }
+                std::os::unix::fs::lchown(&m, Some(HUB.uid), Some(HUB.gid)).unwrap();
+            }
+        });
+        world.refused(
+            Operation::TakeSpace { space_id: space },
+            HelperErrorCode::Refused,
+            "put back",
+        );
+        let back = std::fs::symlink_metadata(&moving).unwrap();
+        assert_eq!(back.file_type().is_symlink(), kind == "link", "{kind}");
+        assert!(
+            std::fs::symlink_metadata(&data).is_err(),
+            "{kind}: nothing was taken"
+        );
+        assert!(
+            !data.parent().unwrap().join("taking").exists(),
+            "{kind}: the mark of the take went with the undo"
+        );
+        assert_eq!(owners(&aside), [(HUB.uid, HUB.gid)].into(), "{kind}");
+        world.victim.assert_untouched();
+    }
+}
+
+/// A unit or a process of the space's user that comes while the walk of
+/// a hand-over runs stops the id from being freed: the last look is right
+/// before the account goes (J8). The data was renamed by then, so the
+/// answer is "failed", never "refused" (C121 (6)).
+#[test]
+fn a_unit_that_comes_during_a_hand_over_keeps_the_id_from_being_freed() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    let uid = world.uid_of(&data);
+    assert!(has_account(&world, uid));
+    let moving = neutral(&world, space);
+    let unit = run_unit(&InstanceId::new());
+    let started = std::cell::Cell::new(false);
+    // The walk asks `stop` for each entry; the unit comes once the data
+    // has been renamed into `moving`.
+    let stop = || {
+        if moving.exists() && !started.get() {
+            started.set(true);
+            known_unit(&world, &unit, UnitState::Active, uid);
+        }
+        false
+    };
+    match world.call_until(Operation::HandOverSpace { space_id: space }, &stop) {
+        Outcome::Error { code, message } => {
+            assert_eq!(code, HelperErrorCode::Failed, "{message}");
+            assert!(message.contains("known to systemd"), "{message}");
+            assert!(message.contains("already renamed"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(world.uid_of(&moving), uid, "the top is still the user's");
+    assert!(has_account(&world, uid), "the account is kept");
+    // Asked again while the unit is there: the data is half given, renamed
+    // by the call before, and the answer is "failed" again.
+    match world.call(Operation::HandOverSpace { space_id: space }) {
+        Outcome::Error { code, message } => {
+            assert_eq!(code, HelperErrorCode::Failed, "{message}");
+            assert!(message.contains("known to systemd"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    world.systemd.reset_failed(&unit).unwrap();
+    world.done(Operation::HandOverSpace { space_id: space });
+    assert_eq!(world.uid_of(&moving), HUB.uid);
+    assert!(!has_account(&world, uid));
+}
+
+/// What a move left is not taken for an empty or a fresh space, and
+/// nothing of the space starts on it: a hand-over that stopped half way,
+/// and a take that stopped half way (J9).
+#[test]
+fn what_a_move_left_is_not_empty_is_not_prepared_again_and_starts_nothing() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let space = instance.space;
+    fill_space(&world, &instance.data_dir);
+    let home = instance.data_dir.parent().unwrap().to_path_buf();
+    let moving = neutral(&world, space);
+    let other_requests = |world: &World| {
+        for operation in [
+            Operation::SpaceDataEmpty { space_id: space },
+            Operation::PrepareSpace { space_id: space },
+            instance.start(),
+        ] {
+            world.refused(operation, HelperErrorCode::Refused, UNFINISHED);
+        }
+        assert!(world.systemd.started().is_empty(), "nothing was started");
+    };
+
+    // A hand-over stopped half way.
+    let m = moving.clone();
+    let asked = std::cell::Cell::new(0);
+    let stop = || {
+        if m.exists() {
+            asked.set(asked.get() + 1);
+        }
+        asked.get() > 2
+    };
+    assert!(matches!(
+        world.call_until(Operation::HandOverSpace { space_id: space }, &stop),
+        Outcome::Error { .. }
+    ));
+    other_requests(&world);
+    assert!(
+        !instance.data_dir.exists(),
+        "no new data directory was made"
+    );
+    world.done(Operation::HandOverSpace { space_id: space });
+    other_requests(&world);
+
+    // A take stopped half way: the top is the space's, entries are still
+    // the Hub's.
+    let d = instance.data_dir.clone();
+    let stop = || d.exists() && owners(&d).len() > 1;
+    assert!(matches!(
+        world.call_until(Operation::TakeSpace { space_id: space }, &stop),
+        Outcome::Error { .. }
+    ));
+    assert!(home.join("taking").exists(), "the take is marked");
+    other_requests(&world);
+    // The take repeated: the mark goes, and the space is the space's.
+    world.done(Operation::TakeSpace { space_id: space });
+    assert!(!home.join("taking").exists());
+    assert!(!empty_of(&world, space));
+    world.done(instance.start());
+}
+
+/// A take that stopped half way, asked again while a unit of the space's
+/// user is there, is answered "failed": the data was renamed by the first
+/// call (C121 (6)). A take refused before anything was renamed stays
+/// "refused".
+#[test]
+fn a_take_that_renamed_the_data_is_never_answered_refused() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    world.done(Operation::HandOverSpace { space_id: space });
+    // Before the rename: the neutral form is not the Hub's.
+    let moving = neutral(&world, space);
+    chown(
+        &moving,
+        Owner {
+            uid: 4321,
+            gid: 4321,
+        },
+    );
+    world.refused(
+        Operation::TakeSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "neutral form of the space does not belong",
+    );
+    chown(&moving, HUB);
+    // Stopped half way: renamed, the top the space's, the mark there.
+    let d = data.clone();
+    let stop = || d.exists() && owners(&d).len() > 1;
+    assert!(matches!(
+        world.call_until(Operation::TakeSpace { space_id: space }, &stop),
+        Outcome::Error { .. }
+    ));
+    let uid = world.uid_of(&data);
+    let unit = run_unit(&InstanceId::new());
+    known_unit(&world, &unit, UnitState::Active, uid);
+    match world.call(Operation::TakeSpace { space_id: space }) {
+        Outcome::Error { code, message } => {
+            assert_eq!(code, HelperErrorCode::Failed, "{message}");
+            assert!(message.contains("already renamed"), "{message}");
+            assert!(message.contains("known to systemd"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    world.systemd.reset_failed(&unit).unwrap();
+    world.done(Operation::TakeSpace { space_id: space });
+    assert!(!empty_of(&world, space));
+}
+
+/// A take that stopped half way is handed over by a hand-over, as a frame's
+/// undo does; the mark goes with the data (J9).
+#[test]
+fn a_half_taken_space_can_be_handed_over() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    let before = shape(&data);
+    world.done(Operation::HandOverSpace { space_id: space });
+    let d = data.clone();
+    let stop = || d.exists() && owners(&d).len() > 1;
+    assert!(matches!(
+        world.call_until(Operation::TakeSpace { space_id: space }, &stop),
+        Outcome::Error { .. }
+    ));
+    let moving = path_of(world.done(Operation::HandOverSpace { space_id: space }));
+    assert_eq!(owners(&moving), [(HUB.uid, HUB.gid)].into());
+    assert_eq!(shape(&moving), before);
+    assert!(
+        !data.parent().unwrap().exists(),
+        "nothing of the space is left"
+    );
+}
+
+/// A transient state is answered busy, a final one refused (J10): a
+/// removal or a preparation while a move works on the space, in whatever
+/// protocol version it is asked, and a unit stopped a moment ago that
+/// systemd still knows.
+#[test]
+fn transient_states_are_busy_and_final_ones_refused() {
+    let world = World::new();
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    fill_space(&world, &data);
+    let uid = world.uid_of(&data);
+
+    // A unit stopped a moment ago: busy.
+    let unit = instance_unit(&InstanceId::new());
+    known_unit(&world, &unit, UnitState::Active, uid);
+    world.systemd.set_active_state(&unit, "inactive", false);
+    for operation in [
+        Operation::SpaceDataEmpty { space_id: space },
+        Operation::HandOverSpace { space_id: space },
+    ] {
+        world.refused(operation, HelperErrorCode::Busy, "a moment ago");
+    }
+    // A live process of the user in no unit, or in a unit that is not the
+    // stopping one: refused, and named.
+    let process = plant_process(&world, 4242, uid);
+    world.refused(
+        Operation::HandOverSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "process 4242 (in no unit)",
+    );
+    in_unit(&process, "elsewhere.service");
+    world.refused(
+        Operation::HandOverSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "unit `elsewhere.service`",
+    );
+    // The unit is stopping, its stop job shown, and the process is still
+    // in it: busy, with what is left (C121 (5)).
+    in_unit(&process, &unit);
+    world.systemd.set_active_state(&unit, "deactivating", true);
+    world.refused(
+        Operation::HandOverSpace { space_id: space },
+        HelperErrorCode::Busy,
+        "stopping, with process 4242 left",
+    );
+    // A start queued after the unit stopped: it comes back, refused.
+    world.systemd.set_active_state(&unit, "inactive", true);
+    world.refused(
+        Operation::HandOverSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "known to systemd",
+    );
+    std::fs::remove_dir_all(process).unwrap();
+    // A failed unit is final.
+    world.systemd.set_state(&unit, UnitState::Failed, Some(1));
+    world.refused(
+        Operation::HandOverSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "known to systemd",
+    );
+    world.systemd.reset_failed(&unit).unwrap();
+
+    // While a hand-over works on the space, its removal and its
+    // preparation are busy in protocol version 4, in which the Hub sends
+    // both; a request of an older version, which cannot be told "busy", is
+    // refused (C121 (5)).
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&answers);
+    let d = data.clone();
+    let asked = std::cell::Cell::new(false);
+    let stop = || {
+        if !d.exists() && !asked.get() {
+            asked.set(true);
+            for version in [1, PROTOCOL_VERSION] {
+                for operation in [
+                    Operation::RemoveSpace { space_id: space },
+                    Operation::PrepareSpace { space_id: space },
+                ] {
+                    let request = Request {
+                        version,
+                        id: 9,
+                        operation,
+                    };
+                    let caller = Caller {
+                        uid: Some(HUB.uid),
+                        pid: Some(1),
+                    };
+                    seen.lock()
+                        .unwrap()
+                        .push(world.helper.handle(&request, caller).outcome);
+                }
+            }
+        }
+        false
+    };
+    world.call_until(Operation::HandOverSpace { space_id: space }, &stop);
+    let answers = answers.lock().unwrap();
+    assert_eq!(answers.len(), 4);
+    for (n, outcome) in answers.iter().enumerate() {
+        let expected = if n < 2 {
+            HelperErrorCode::Refused
+        } else {
+            HelperErrorCode::Busy
+        };
+        match outcome {
+            Outcome::Error { code, message } => {
+                assert_eq!(*code, expected, "{message}");
+                assert!(message.contains("works on this space's data"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(neutral(&world, space).exists(), "the removal did nothing");
+}
+
+/// A start of a space's unit is refused while its id is a dynamic user's
+/// of systemd, or a process outside the space's own units runs as it; the
+/// refusal names the id and what holds it. A process in one of the
+/// space's own units holds nothing (C121 (2)).
+#[test]
+fn a_start_is_refused_while_the_space_s_id_is_held_elsewhere() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let uid = world.uid_of(&instance.data_dir);
+    let dynamic = world.helper.policy().dynamic_uid_dir.clone();
+    std::fs::create_dir(&dynamic).unwrap();
+    std::fs::write(dynamic.join(uid.to_string()), b"").unwrap();
+    world.refused(
+        instance.start(),
+        HelperErrorCode::Refused,
+        &format!("id {uid} of this space is held by a dynamic user"),
+    );
+    std::fs::remove_file(dynamic.join(uid.to_string())).unwrap();
+    let process = plant_process(&world, 4242, uid);
+    world.refused(
+        instance.start(),
+        HelperErrorCode::Refused,
+        &format!("process 4242 (in no unit) runs as id {uid}"),
+    );
+    in_unit(&process, "elsewhere.service");
+    world.refused(
+        instance.start(),
+        HelperErrorCode::Refused,
+        "process 4242 (unit `elsewhere.service`)",
+    );
+    assert!(world.systemd.started().is_empty(), "nothing was started");
+    // In a unit of the space's own, as systemd knows it: the start goes on.
+    let own = run_unit(&InstanceId::new());
+    known_unit(&world, &own, UnitState::Active, uid);
+    in_unit(&process, &own);
+    world.done(instance.start());
+}
+
+/// The early unit's `restore-accounts` and the serving helper write
+/// accounts one after the other: each waits for the lock file the other
+/// holds (C124(9)).
+#[test]
+fn restoring_the_accounts_waits_for_the_helper_and_the_helper_for_it() {
+    let world = World::new();
+    world.prepare_space(SpaceId::new());
+    let policy = world.helper.policy();
+    let wait = |what: &dyn Fn()| {
+        let held = openseat_helper::users::lock_accounts(
+            &policy.userdb,
+            policy.accounts_lock_wait,
+            "a test",
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(400));
+                drop(held);
+            });
+            // Only the call is timed: the scope itself waits for the
+            // thread that lets go of the lock.
+            let started = std::time::Instant::now();
+            what();
+            started.elapsed()
+        })
+    };
+    let took = wait(&|| {
+        assert_eq!(
+            openseat_helper::request::restore_accounts(policy),
+            Vec::<String>::new()
+        );
+    });
+    assert!(took >= Duration::from_millis(350), "{took:?}");
+    let took = wait(&|| {
+        world.prepare_space(SpaceId::new());
+    });
+    assert!(took >= Duration::from_millis(350), "{took:?}");
+}
+
+/// A zombie of the space's id runs nothing: it neither refuses a start nor
+/// turns a stopping unit's "busy" into a refusal, whatever its control
+/// group shows (C124(7)).
+#[test]
+fn a_zombie_of_the_space_s_id_holds_nothing() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let uid = world.uid_of(&instance.data_dir);
+    let process = plant_process(&world, 4242, uid);
+    world.refused(
+        instance.start(),
+        HelperErrorCode::Refused,
+        "process 4242 (in no unit)",
+    );
+    set_state(&process, 'Z');
+    world.done(instance.start());
+
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    let uid = world.uid_of(&data);
+    let unit = run_unit(&InstanceId::new());
+    known_unit(&world, &unit, UnitState::Active, uid);
+    world.systemd.set_active_state(&unit, "deactivating", true);
+    let zombie = plant_process(&world, 4343, uid);
+    in_unit(&zombie, "elsewhere.service");
+    world.refused(
+        Operation::HandOverSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "process 4343",
+    );
+    set_state(&zombie, 'Z');
+    world.refused(
+        Operation::HandOverSpace { space_id: space },
+        HelperErrorCode::Busy,
+        "held by the unit",
+    );
+}
+
+/// A process whose first thread ended while another thread runs is live:
+/// it holds the space's id, and the control group is the live thread's
+/// (C128(8)). Its sibling above is a real zombie, which holds nothing.
+#[test]
+fn a_process_whose_first_thread_ended_and_another_runs_holds_the_id() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let uid = world.uid_of(&instance.data_dir);
+    let process = plant_process(&world, 4444, uid);
+    set_state(&process, 'Z');
+    in_unit(&process, "old.service");
+    let thread = process.join("task/4445");
+    std::fs::create_dir_all(&thread).unwrap();
+    std::fs::create_dir_all(process.join("task/4444")).unwrap();
+    set_state(&process.join("task/4444"), 'Z');
+    std::fs::write(
+        thread.join("stat"),
+        "4445 (python) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 2 0 778 0 0\n",
+    )
+    .unwrap();
+    in_unit(&thread, "elsewhere.service");
+    world.refused(
+        instance.start(),
+        HelperErrorCode::Refused,
+        "process 4444 (unit `elsewhere.service`)",
+    );
+    // The second thread ends too: nothing of it runs.
+    std::fs::write(
+        thread.join("stat"),
+        "4445 (python) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 2 0 778 0 0\n",
+    )
+    .unwrap();
+    world.done(instance.start());
+}
+
+/// A process whose state cannot be read for a reason other than that it
+/// is gone is not skipped: the start and the hand-over refuse and name it
+/// (C128(9)). Here its first thread ended and the `stat` of its other
+/// thread cannot be read.
+#[test]
+fn a_process_whose_state_cannot_be_read_refuses() {
+    let world = World::new();
+    let unreadable = |process: &Path| {
+        set_state(process, 'Z');
+        let thread = process.join("task/9");
+        std::fs::create_dir_all(thread.join("stat")).unwrap();
+    };
+    let instance = Instance::new(&world);
+    let uid = world.uid_of(&instance.data_dir);
+    let process = plant_process(&world, 4747, uid);
+    unreadable(&process);
+    world.refused(
+        instance.start(),
+        HelperErrorCode::Refused,
+        "process 4747 (whose place cannot be read",
+    );
+
+    let space = SpaceId::new();
+    let data = world.prepare_space(space);
+    let uid = world.uid_of(&data);
+    let unit = run_unit(&InstanceId::new());
+    known_unit(&world, &unit, UnitState::Active, uid);
+    world.systemd.set_active_state(&unit, "deactivating", true);
+    let process = plant_process(&world, 4848, uid);
+    unreadable(&process);
+    world.refused(
+        Operation::HandOverSpace { space_id: space },
+        HelperErrorCode::Refused,
+        "process 4848 (whose place cannot be read",
+    );
+}
+
+/// A process whose name is not text is seen, and holds the space's id
+/// (C128(9)).
+#[test]
+fn a_process_whose_name_is_not_text_holds_the_id() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let uid = world.uid_of(&instance.data_dir);
+    let process = plant_process(&world, 4646, uid);
+    let mut status = b"Name:\t\xff\n".to_vec();
+    status.extend_from_slice(format!("Uid:\t0\t{uid}\t0\t0\nGid:\t0\t0\t0\t0\n").as_bytes());
+    std::fs::write(process.join("status"), status).unwrap();
+    std::fs::write(
+        process.join("stat"),
+        b"4646 (\xff) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 0 0\n",
+    )
+    .unwrap();
+    world.refused(
+        instance.start(),
+        HelperErrorCode::Refused,
+        "process 4646 (in no unit)",
+    );
+}
+
+/// The start paths write accounts under their lock too, and wait for it
+/// with a limit, after which the request answers busy (C128(11)).
+#[test]
+fn a_start_waits_for_the_lock_on_the_accounts_and_then_answers_busy() {
+    let world = World::with(|policy| policy.accounts_lock_wait = Duration::from_millis(300));
+    let instance = Instance::new(&world);
+    let policy = world.helper.policy();
+    let held = openseat_helper::users::lock_accounts(
+        &policy.userdb,
+        Duration::from_secs(10),
+        "a hostile test",
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    // It says that the accounts are locked, and what its holder noted.
+    world.refused(
+        instance.start(),
+        HelperErrorCode::Busy,
+        "are locked: another writer of the accounts held their lock",
+    );
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    world.refused(
+        instance.start(),
+        HelperErrorCode::Busy,
+        "its holder: a hostile test",
+    );
+    drop(held);
+    world.done(instance.start());
+}
+
+/// The lock file on the accounts is held only while accounts are written:
+/// a long step under the helper's lock, here the removal of another space
+/// that waits on its look at the processes, does not make a start answer
+/// "busy" (C130(4)). The stand-in `status` of a process is a pipe, so the
+/// removal waits there, holding the helper's lock, until the test writes.
+#[test]
+fn a_start_during_a_long_removal_of_another_space_is_not_busy() {
+    let world = World::with(|policy| policy.accounts_lock_wait = Duration::from_millis(300));
+    let (build, key, dir) = hub_build(&world, "uv.lock");
+    world.done(Operation::PrepareBuild {
+        build_id: build,
+        environment_key: key.clone(),
+    });
+    let (_proxy_dir, _proxy) = hub_proxy(&world, build);
+    let other = SpaceId::new();
+    world.prepare_space(other);
+    // Planted last: every earlier request reads the processes too.
+    let process = world.helper.policy().proc_dir.join("5151");
+    std::fs::create_dir(&process).unwrap();
+    set_state(&process, 'S');
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        process.join("status"),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_bits_truncate(0o600),
+        0,
+    )
+    .unwrap();
+    let (opened, removal_waits) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        // On a thread of its own, as the server's threads do.
+        let helper = &world.helper;
+        let removal = scope.spawn(move || {
+            let request = Request {
+                version: PROTOCOL_VERSION,
+                id: 9_999,
+                operation: Operation::RemoveSpace { space_id: other },
+            };
+            let caller = Caller {
+                uid: Some(HUB.uid),
+                pid: Some(1),
+            };
+            helper.handle(&request, caller).outcome
+        });
+        scope.spawn(|| {
+            // Opens once the removal opened it to read: it then waits
+            // in the read, under the helper's lock.
+            let mut pipe = std::fs::OpenOptions::new()
+                .write(true)
+                .open(process.join("status"))
+                .unwrap();
+            opened.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+            pipe.write_all(b"Name:\tpython\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n")
+                .unwrap();
+        });
+        removal_waits
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the removal did not read the processes");
+        let started = std::time::Instant::now();
+        let answer = world.call(start_build(&world, build, &key, &dir, "uv.lock"));
+        assert!(
+            matches!(answer, Outcome::Ok { .. }),
+            "{answer:?} after {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(removal.join().unwrap(), Outcome::Ok { .. }));
+    });
+}
+
+/// A thread of a process that runs as the space's id holds it, whatever
+/// the first thread runs as (C130(3)): the start is refused.
+#[test]
+fn a_thread_that_runs_as_the_space_s_id_holds_it() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let uid = world.uid_of(&instance.data_dir);
+    let process = plant_process(&world, 4949, 0);
+    std::fs::write(
+        process.join("status"),
+        "Name:\tserver\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t2\n",
+    )
+    .unwrap();
+    in_unit(&process, "elsewhere.service");
+    let thread = process.join("task/4950");
+    std::fs::create_dir_all(&thread).unwrap();
+    std::fs::write(
+        thread.join("status"),
+        format!("Name:\tworker\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t0\t0\t0\t0\n"),
+    )
+    .unwrap();
+    world.refused(
+        instance.start(),
+        HelperErrorCode::Refused,
+        "process 4949 (unit `elsewhere.service`)",
+    );
+    // The thread ended: nothing of the process runs as the id.
+    std::fs::remove_file(thread.join("status")).unwrap();
+    world.done(instance.start());
+}
+
+/// A space whose id systemd gave to a dynamic user before the accounts
+/// were written again is held back: nothing of it starts until the
+/// operator removes the mark (C121 (1)).
+#[test]
+fn a_collision_found_when_the_accounts_are_written_again_holds_the_space_back() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let uid = world.uid_of(&instance.data_dir);
+    let other = Instance::new(&world);
+    let dynamic = world.helper.policy().dynamic_uid_dir.clone();
+    std::fs::create_dir(&dynamic).unwrap();
+    std::fs::write(dynamic.join(uid.to_string()), b"").unwrap();
+    let problems = world.helper.restore_accounts();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains(&format!("space {}", instance.space)),
+        "{problems:?}"
+    );
+    assert!(
+        problems[0].contains("docs/troubleshooting.md"),
+        "{problems:?}"
+    );
+    // systemd lets the id go; the space stays held all the same.
+    std::fs::remove_file(dynamic.join(uid.to_string())).unwrap();
+    let held = instance.data_dir.parent().unwrap().join("held");
+    assert!(held.exists());
+    world.refused(
+        instance.start(),
+        HelperErrorCode::Refused,
+        "until an operator has acted",
+    );
+    // Another space is not held.
+    world.done(other.start());
+    std::fs::remove_file(&held).unwrap();
+    world.done(instance.start());
+}
+
+/// The accounts of the ids the helper's data holds are written again at
+/// the helper's start: they are in `/run`, and a reboot removes them (J1).
+#[test]
+fn the_accounts_of_the_helper_s_ids_are_written_again_at_its_start() {
+    let world = World::new();
+    let first = world.uid_of(&world.prepare_space(SpaceId::new()));
+    let second = world.uid_of(&world.prepare_space(SpaceId::new()));
+    let userdb = world.helper.policy().userdb.clone();
+    std::fs::remove_dir_all(&userdb).unwrap();
+    assert_eq!(world.helper.restore_accounts(), Vec::<String>::new());
+    assert!(has_account(&world, first) && has_account(&world, second));
+    // An id systemd gave to a dynamic user meanwhile is said.
+    let dynamic = world.helper.policy().dynamic_uid_dir.clone();
+    std::fs::create_dir(&dynamic).unwrap();
+    std::fs::write(dynamic.join(first.to_string()), b"").unwrap();
+    let problems = world.helper.restore_accounts();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains(&first.to_string()), "{problems:?}");
 }

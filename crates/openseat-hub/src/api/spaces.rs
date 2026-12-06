@@ -121,11 +121,23 @@ async fn job_of(app: &App, space: &model::Space) -> ApiResult<Option<openseat_de
 
 /// The space as `viewer` sees it: its owner also sees whether its state
 /// is approved (B13). Everyone who sees it sees the protections its
-/// backend was established to lack (C42).
-pub async fn space_out(app: &App, space: model::Space, viewer: UserId) -> ApiResult<Space> {
+/// backend was established to lack (C42). Only an administrator (`admin`)
+/// sees its container-side id, an internal identifier (C125(8)).
+pub async fn space_out(
+    app: &App,
+    space: model::Space,
+    viewer: UserId,
+    admin: bool,
+) -> ApiResult<Space> {
     let unprotected = app.unprotected(&space);
+    let container_uid = if admin {
+        app.store.container_uid(space.id).await?
+    } else {
+        None
+    };
     let mut out = space_fields(app, space, viewer).await?;
     out.unprotected = unprotected;
+    out.container_uid = container_uid;
     Ok(out)
 }
 
@@ -184,6 +196,7 @@ async fn space_fields(app: &App, space: model::Space, viewer: UserId) -> ApiResu
         unprotected: Vec::new(),
         state_detail,
         backend: space.backend,
+        container_uid: None,
     })
 }
 
@@ -394,7 +407,9 @@ pub async fn create(
         return Err(StoreError::NameTaken.into());
     }
     app.space_changed(&space);
-    Ok(created(&space_out(&app, space, caller.user_id()).await?))
+    Ok(created(
+        &space_out(&app, space, caller.user_id(), caller.is_admin()).await?,
+    ))
 }
 
 pub async fn get(
@@ -403,7 +418,13 @@ pub async fn get(
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Viewer, Needed::Read).await?;
-    Ok(ok(&space_out(&app, granted.space, caller.user_id()).await?))
+    Ok(ok(&space_out(
+        &app,
+        granted.space,
+        caller.user_id(),
+        caller.is_admin(),
+    )
+    .await?))
 }
 
 /// `GET /spaces/{name}/params`: the declarations of the active version.
@@ -502,7 +523,13 @@ pub async fn update(
         Some(SettingsOutcome::Change(change)) => {
             Ok(accepted(&change_out(&app, change, &space.name)))
         }
-        _ => Ok(ok(&space_out(&app, space, caller.user_id()).await?)),
+        _ => Ok(ok(&space_out(
+            &app,
+            space,
+            caller.user_id(),
+            caller.is_admin(),
+        )
+        .await?)),
     }
 }
 
@@ -512,9 +539,24 @@ pub async fn delete(
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
-    app.deployer
+    let deleted = app
+        .deployer
         .delete_space(granted.space.id, Some(caller.user_id()))
         .await?;
     app.space_changed(&granted.space);
-    Ok(no_content())
+    // Deleted; what could not be removed yet is said (C126(5)): to an
+    // administrator with why, to an owner who is not one without the Hub's
+    // paths (C131(7)).
+    let message = if caller.require_admin().is_ok() {
+        deleted.message
+    } else {
+        deleted.owner_message
+    };
+    Ok(match message {
+        Some(message) => ok(&openseat_types::api::spaces::SpaceDeleted {
+            remains: u64::try_from(deleted.waiting).unwrap_or(u64::MAX),
+            message,
+        }),
+        None => no_content(),
+    })
 }

@@ -188,8 +188,25 @@ pub fn serve_as(helper: &Helper, mut stream: UnixStream, caller: Caller, limits:
             );
         }
     };
-    let response = helper.handle(&request, caller);
+    // A move's walk stops at the next entry once the caller is gone: its
+    // time is over, and it closed the connection (C117(4)).
+    let gone = || caller_gone(&stream);
+    let response = helper.handle_until(&request, caller, &gone);
     respond(&mut stream, &response, limits);
+}
+
+/// Whether the caller closed its end of the connection: it sends nothing
+/// after its request, so the end of the stream (or an error) means it is
+/// gone. Looks without waiting and without taking anything.
+pub fn caller_gone(stream: &UnixStream) -> bool {
+    use rustix::net::RecvFlags;
+    let mut byte = [0u8; 1];
+    match rustix::net::recv(stream, &mut byte[..], RecvFlags::PEEK | RecvFlags::DONTWAIT) {
+        Ok((0, _)) => true,
+        Ok(_) => false,
+        Err(rustix::io::Errno::AGAIN) | Err(rustix::io::Errno::INTR) => false,
+        Err(_) => true,
+    }
 }
 
 /// Serves one connection, taking the caller from the socket.
@@ -242,5 +259,26 @@ pub fn serve(helper: Arc<Helper>, listener: UnixListener, limits: ServerLimits) 
         if spawned.is_err() {
             // The closure, and with it the connection, was dropped.
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Hub sends its request and waits: it is there. Once its time is
+    /// over it drops the connection, and the walk learns it is gone.
+    #[test]
+    fn a_caller_that_closed_the_connection_is_gone_and_one_that_waits_is_not() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        assert!(!caller_gone(&ours));
+        drop(theirs);
+        assert!(caller_gone(&ours));
+        // A caller that sent more than its request is still there, and
+        // nothing it sent is taken.
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs.write_all(b"x").unwrap();
+        assert!(!caller_gone(&ours));
+        assert!(!caller_gone(&ours));
     }
 }

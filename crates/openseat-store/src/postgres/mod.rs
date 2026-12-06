@@ -25,6 +25,7 @@ mod events;
 mod foreign;
 mod host_accounts;
 mod hub_socket;
+mod images;
 mod installation;
 mod integrations;
 pub mod kinds;
@@ -33,6 +34,7 @@ mod mail;
 mod migrate;
 mod providers;
 mod rebuilds;
+mod remains;
 mod report;
 mod runs;
 mod saml;
@@ -219,7 +221,7 @@ struct Inner {
     client_timeout: Duration,
     connect_timeout: Duration,
     /// What advisory keys are computed from (C36): the installation's id,
-    /// read once migration 18 has made it; the schema's name before.
+    /// read once migration 20 has made it; the schema's name before.
     installation: std::sync::OnceLock<String>,
     /// The schema, which every connection's `search_path` gives alone.
     schema: Arc<str>,
@@ -800,6 +802,8 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
         "connections_user_id_integration_id_key",
         UniqueMeans::NameTaken,
     ),
+    ("container_uids_pkey", UniqueMeans::NameTaken),
+    ("container_uids_space_id_key", UniqueMeans::NameTaken),
     ("content_sessions_pkey", UniqueMeans::NameTaken),
     ("content_sessions_value_hash_key", UniqueMeans::NameTaken),
     ("deployments_pkey", UniqueMeans::NameTaken),
@@ -821,6 +825,7 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("groups_pkey", UniqueMeans::NameTaken),
     ("groups_name_key", UniqueMeans::NameTaken),
     ("identities_pkey", UniqueMeans::NameTaken),
+    ("images_pkey", UniqueMeans::NameTaken),
     ("identities_provider_subject_key", UniqueMeans::NameTaken),
     // One row, made by its migration; nothing inserts another.
     ("installation_pkey", UniqueMeans::NameTaken),
@@ -847,6 +852,7 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ),
     ("rebuilds_pkey", UniqueMeans::NameTaken),
     ("rebuilds_running", UniqueMeans::NameTaken),
+    ("remains_pkey", UniqueMeans::NameTaken),
     ("retired_connect_keys_pkey", UniqueMeans::NameTaken),
     ("runs_pkey", UniqueMeans::NameTaken),
     ("saml_assertions_pkey", UniqueMeans::NameTaken),

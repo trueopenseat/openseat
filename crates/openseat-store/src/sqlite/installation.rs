@@ -1,5 +1,5 @@
 //! The installation's id (stage 5, C45, C48): one row, made by migration
-//! 18.
+//! 20.
 
 use super::{SqliteStore, map_error};
 use crate::repo::{StoreError, StoreResult};

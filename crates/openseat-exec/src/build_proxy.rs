@@ -58,6 +58,11 @@ pub struct ProxyReport {
     pub unreachable: Vec<String>,
 }
 
+/// The size of the build's log past which the proxy adds nothing: the
+/// build's own output is cut at 16 MiB, and the proxy's lines have one
+/// more MiB.
+pub const NOTE_CAP: u64 = 17 << 20;
+
 struct Shared {
     allowed_hosts: BTreeSet<String>,
     allowed_ports: Vec<u16>,
@@ -69,7 +74,11 @@ struct Shared {
 impl Shared {
     fn note(&self, line: &str) {
         // The log is for people; a failure to write it must not end a
-        // connection that is otherwise fine.
+        // connection that is otherwise fine. Past [`NOTE_CAP`] nothing is
+        // added: a build that asks without end does not grow it (C138(1)).
+        if std::fs::metadata(&self.log).is_ok_and(|m| m.len() >= NOTE_CAP) {
+            return;
+        }
         let _ = logs::append_line(&self.log, &format!("[proxy] {line}"));
     }
 
@@ -169,6 +178,29 @@ impl BuildProxy {
         let mut proxy = Self::serve_on(config, Listener::Unix(listener), BUILD_RELAY_PORT);
         proxy.socket_dir = Some(dir);
         Ok(proxy)
+    }
+
+    /// A proxy on a Unix socket its caller bound, in a directory its
+    /// caller made and removes (the `podman` kind's `b/<build>`, with
+    /// C91's entries, 4.3-G): the relay inside the build listens on
+    /// [`BUILD_RELAY_PORT`]. Must be called within a Tokio runtime.
+    pub fn serve_unix(
+        allowed_hosts: Vec<String>,
+        log: PathBuf,
+        listener: std::os::unix::net::UnixListener,
+    ) -> io::Result<Self> {
+        listener.set_nonblocking(true)?;
+        let listener = UnixListener::from_std(listener)?;
+        Ok(Self::serve_on(
+            BuildProxyConfig {
+                allowed_hosts,
+                allowed_ports: vec![443],
+                log,
+                connect_timeout: Duration::from_secs(30),
+            },
+            Listener::Unix(listener),
+            BUILD_RELAY_PORT,
+        ))
     }
 
     pub async fn start_with(config: BuildProxyConfig) -> io::Result<Self> {

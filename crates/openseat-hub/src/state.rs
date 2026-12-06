@@ -86,6 +86,10 @@ pub struct App {
     /// What makes the database this Hub's: the `hub` lease on PostgreSQL,
     /// renewed in the background, or the lock on the SQLite file (C44).
     pub holding: Arc<crate::database::Holding>,
+    /// Set at start when the Hub's user can change the configuration file
+    /// on a Hub whose content runs as that user
+    /// ([`crate::check::writable_config_warning`]).
+    pub config_file_warning: std::sync::OnceLock<String>,
 }
 
 impl App {
@@ -170,9 +174,23 @@ impl App {
     }
 
     /// What an operator is warned about: the configuration's warnings,
-    /// with the backends' own standing warnings first.
+    /// with the backends' own standing warnings first, then each space a
+    /// move holds (C119, C122). The rows of what deletions and moves
+    /// still have to remove are read from the store by
+    /// [`App::all_warnings`] (C126(4)).
     pub fn warnings(&self) -> Vec<String> {
-        warnings(&self.config, &self.all_capabilities())
+        let mut all = warnings(&self.config, &self.all_capabilities());
+        all.extend(self.config_file_warning.get().cloned());
+        all.extend(self.deployer.held_moves());
+        all.extend(self.deployer.uncancelled_runs());
+        all
+    }
+
+    /// [`App::warnings`], then each row of remains (C126(4)).
+    pub async fn all_warnings(&self) -> Vec<String> {
+        let mut all = self.warnings();
+        all.extend(self.deployer.remains_warnings().await);
+        all
     }
 
     /// Forgets what is cached about a space after it changed.

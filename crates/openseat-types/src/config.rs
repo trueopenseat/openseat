@@ -615,6 +615,10 @@ pub enum BackendKind {
     /// Plain processes of the Hub's own user. For testing only: content is
     /// not separated from the Hub.
     Process,
+    /// Rootless Podman, one runtime user for the host (stage 4.3). Parsed
+    /// and checked from piece 4.3-D; the kind itself is built by piece
+    /// 4.3-F, and until then such an entry is refused at start.
+    Podman,
     /// A backend whose implementation a test gives (stage 4). Only test
     /// builds have it, through the feature `test-kind`; a release refuses
     /// it as an unknown kind.
@@ -628,6 +632,7 @@ impl BackendKind {
         match self {
             BackendKind::Systemd => "systemd",
             BackendKind::Process => "process",
+            BackendKind::Podman => "podman",
             #[cfg(any(test, feature = "test-kind"))]
             BackendKind::Test => "test",
         }
@@ -643,7 +648,7 @@ impl BackendKind {
     /// one side here.
     pub const fn is_test(self) -> bool {
         match self {
-            BackendKind::Systemd | BackendKind::Process => false,
+            BackendKind::Systemd | BackendKind::Process | BackendKind::Podman => false,
             #[cfg(any(test, feature = "test-kind"))]
             BackendKind::Test => true,
         }
@@ -659,7 +664,7 @@ impl BackendKind {
     pub const fn ran_earlier_stages(self) -> bool {
         match self {
             BackendKind::Systemd => true,
-            BackendKind::Process => false,
+            BackendKind::Process | BackendKind::Podman => false,
             #[cfg(any(test, feature = "test-kind"))]
             BackendKind::Test => true,
         }
@@ -670,7 +675,7 @@ impl BackendKind {
     pub const fn uses_helper(self) -> bool {
         match self {
             BackendKind::Systemd => true,
-            BackendKind::Process => false,
+            BackendKind::Process | BackendKind::Podman => false,
             #[cfg(any(test, feature = "test-kind"))]
             BackendKind::Test => false,
         }
@@ -681,7 +686,7 @@ impl BackendKind {
     /// for it.
     pub const fn uses_host_limits(self) -> bool {
         match self {
-            BackendKind::Systemd | BackendKind::Process => true,
+            BackendKind::Systemd | BackendKind::Process | BackendKind::Podman => true,
             #[cfg(any(test, feature = "test-kind"))]
             BackendKind::Test => false,
         }
@@ -718,6 +723,120 @@ pub struct BackendConfig {
     /// The budget of a kind that counts its own capacity: memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_memory: Option<ByteSize>,
+    /// `[backends.podman]`: the settings of a `podman` entry. Without the
+    /// table such an entry takes [`PodmanConfig::default`]; any other kind
+    /// refuses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub podman: Option<PodmanConfig>,
+}
+
+impl BackendConfig {
+    /// The settings of a `podman` entry, its own or the defaults; `None`
+    /// for an entry of another kind.
+    pub fn podman_settings(&self) -> Option<PodmanConfig> {
+        (self.kind == BackendKind::Podman).then(|| self.podman.clone().unwrap_or_default())
+    }
+}
+
+/// `[backends.podman]`: how the Hub reaches the runtime of a `podman`
+/// backend, and the ids its containers run under (stage 4.3, C76, C100).
+/// The defaults are those the set-up of piece 4.3-E prints.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PodmanConfig {
+    /// The socket of Podman's API.
+    pub socket: PathBuf,
+    /// The user that runs Podman and serves the socket.
+    pub runtime_user: String,
+    /// The container-side ids of spaces, first and last, both included.
+    pub space_uids: (u32, u32),
+    /// The container-side ids of running builds, first and last.
+    pub build_uids: (u32, u32),
+    /// The time limit of one call of the API.
+    pub api_timeout: Duration,
+    /// A Podman version outside 4.9.x to run on anyway, exactly as Podman
+    /// writes it (C100). Without it such a version is refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accept_version: Option<String>,
+}
+
+impl Default for PodmanConfig {
+    fn default() -> Self {
+        Self {
+            socket: PathBuf::from(crate::podman::DEFAULT_SOCKET),
+            runtime_user: crate::podman::DEFAULT_RUNTIME_USER.to_owned(),
+            space_uids: crate::podman::DEFAULT_SPACE_UIDS,
+            build_uids: crate::podman::DEFAULT_BUILD_UIDS,
+            api_timeout: Duration::from_secs(10),
+            accept_version: None,
+        }
+    }
+}
+
+/// The most space ids a `podman` entry may have: the set-up's tmpfs of the
+/// kind's runtime tree is sized for this many spaces (C115(2)).
+pub const PODMAN_MAX_SPACE_UIDS: u32 = 50_001;
+
+/// The most build ids a `podman` entry may have: the set-up's tmpfs is
+/// sized for this many builds at once.
+pub const PODMAN_MAX_BUILD_UIDS: u32 = 1_000;
+
+/// The most containers the Hub may have under one `podman` entry: what a
+/// `list` of the runtime holds within its cap of 32 MiB when every
+/// container carries the largest labels and an image's labels of 16 KiB
+/// (C116(3)). The same number as `openseat_exec::podman::spec::
+/// MAX_LISTED_CONTAINERS`, which a test of that crate compares.
+pub const PODMAN_MAX_CONTAINERS: u32 = 936;
+
+/// Containers of a `podman` backend that no limit of the configuration
+/// counts: maintenance, probe and self-test containers (C116(3)). The
+/// maintenance containers a failed clean-up left are among them: at most
+/// `openseat_exec::podman::maint::MAX_LEFT_OVER` (8) at once (C120(2)),
+/// which a test of that crate compares. The other 24 are for maintenance
+/// under way, probes and self-tests at once.
+///
+/// Every container the kind makes counts under one term of the cap
+/// (C125(7)), and the kind keeps to this:
+/// - `limits.host_instances`: each instance's container, also an old and
+///   a new instance of a replacement, which are two instances;
+/// - `limits.concurrent_runs`: each run's container, also a document
+///   rendered at deployment, which is a run;
+/// - `builds.concurrent`: each build's container, also a resolution or a
+///   lock, which takes a build's turn;
+/// - each of these again, doubled: what a failed clean-up leaves until
+///   housekeeping removes it;
+/// - this reserve: maintenance, probes and the self-tests of images. The
+///   checks of images at start run one at a time, so that they take one
+///   of the 24 places at once, whatever the number of `[[images]]`
+///   entries ([`crate::podman::MAX_IMAGES`]).
+///
+/// A container that falls under none of these terms is a change of the
+/// cap.
+pub const PODMAN_OTHER_CONTAINERS: u32 = 32;
+
+/// One `[[images]]` entry (stage 4.3, §4 of the plan): an image a
+/// `podman` backend runs content in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageConfig {
+    /// What a space refers to: lower-case letters, digits and `-`; unique.
+    pub name: String,
+    /// How the image is found in Podman's storage: a name with a tag, or
+    /// an id.
+    pub reference: String,
+    /// The Python interpreters inside the image.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub python: Vec<Interpreter>,
+    /// The R interpreters inside the image.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub r: Vec<Interpreter>,
+    /// The tools of stage 2a inside the image, by name: the directory
+    /// that holds each tool's program.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, PathBuf>,
+    /// `repositories.r_platform` for this image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r_platform: Option<String>,
 }
 
 /// The `[safeguards]` table (stage 4).
@@ -1541,6 +1660,7 @@ fn one_systemd_backend() -> Vec<BackendConfig> {
         require: None,
         max_instances: None,
         max_memory: None,
+        podman: None,
     }]
 }
 
@@ -1738,6 +1858,9 @@ pub struct HubConfig {
     pub extensions: ExtensionsConfig,
     /// Without the table: one backend named `default` of kind `systemd`.
     pub backends: Vec<BackendConfig>,
+    /// The images of the backends that run content in images (stage 4.3).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageConfig>,
     pub safeguards: SafeguardsConfig,
     /// Without the table: SQLite in `server.data_dir`. Not written out
     /// for SQLite, which takes no key but `kind`.
@@ -1770,6 +1893,7 @@ impl Default for HubConfig {
             sources: SourcesConfig::default(),
             extensions: ExtensionsConfig::default(),
             backends: one_systemd_backend(),
+            images: Vec::new(),
             safeguards: SafeguardsConfig::default(),
             database: DatabaseConfig::default(),
         }
@@ -1814,6 +1938,11 @@ fn fail(key: &str, problem: impl fmt::Display) -> ConfigError {
 
 fn ensure(ok: bool, key: &str, problem: &str) -> Check {
     if ok { Ok(()) } else { Err(fail(key, problem)) }
+}
+
+/// A rule of another module, as a check of `key`.
+fn rule(key: &str, result: Result<(), String>) -> Check {
+    result.map_err(|problem| fail(key, problem))
 }
 
 fn absolute(key: &str, path: &Path) -> Check {
@@ -1918,6 +2047,26 @@ fn refuse_two_requirements(table: &toml::Table) -> Check {
     Ok(())
 }
 
+/// Whether `version` is numbers separated by dots, such as `3.12`.
+fn is_version_number(version: &str) -> bool {
+    version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && !version.ends_with('.')
+        && !version.contains("..")
+}
+
+/// Whether `text` is one segment of a path, such as `noble`.
+fn is_path_segment(text: &str) -> bool {
+    !text.is_empty()
+        && text != "."
+        && text != ".."
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
+/// Whether `name` is a plain system user name: lower-case letters, digits,
+/// `-` and `_`, starting with a letter, at most 32 characters.
 /// Whether `name` can name a backend, or an image of one: a label of a
 /// host name in lower case. Lower-case letters, digits and single `-`, at
 /// most 63 bytes, starting with a letter and ending with a letter or a
@@ -1996,6 +2145,8 @@ impl HubConfig {
         self.validate_email()?;
         self.validate_sources()?;
         self.validate_backends()?;
+        self.validate_images()?;
+        self.validate_podman()?;
         self.validate_safeguards()?;
         self.validate_database()
     }
@@ -2582,7 +2733,16 @@ impl HubConfig {
 
     fn validate_interpreters(&self) -> Check {
         let i = &self.interpreters;
-        if i.python.is_empty() && i.r.is_empty() {
+        // A Hub whose content runs only in images takes its interpreters
+        // from `[[images]]` (stage 4.3, §4). The backends a test gives are
+        // not counted.
+        let only_images = self
+            .backends
+            .iter()
+            .filter(|b| !b.kind.is_test())
+            .all(|b| b.kind == BackendKind::Podman)
+            && self.backends.iter().any(|b| b.kind == BackendKind::Podman);
+        if i.python.is_empty() && i.r.is_empty() && !only_images {
             return Err(fail(
                 "interpreters",
                 "at least one interpreter is required; add an [[interpreters.python]] or [[interpreters.r]] entry with `version` and `path` (`openseat-hub detect-interpreters` prints a starting list)",
@@ -3101,6 +3261,209 @@ impl HubConfig {
         )
     }
 
+    /// `[[images]]` (stage 4.3, §4): names, references, interpreters and
+    /// tools inside each image.
+    fn validate_images(&self) -> Check {
+        let most = crate::podman::MAX_IMAGES;
+        ensure(
+            self.images.len() <= most,
+            "images",
+            &format!(
+                "{} [[images]] entries are given, and at most {most} are allowed: each is resolved at every start and each new image is examined by a container of its own, one at a time",
+                self.images.len()
+            ),
+        )?;
+        let mut names: Vec<&str> = Vec::new();
+        for image in &self.images {
+            let name = image.name.as_str();
+            ensure(
+                is_backend_name(name),
+                "images",
+                &format!(
+                    "the name `{}` may only have lower-case letters, digits and single `-`, and starts with a letter and ends with a letter or a digit",
+                    name.escape_default()
+                ),
+            )?;
+            ensure(
+                !names.contains(&name),
+                "images",
+                &format!("the name `{name}` is used twice"),
+            )?;
+            names.push(name);
+            let key = format!("images[{name}]");
+            rule(
+                &format!("{key}.reference"),
+                crate::podman::check_image_reference(&image.reference),
+            )?;
+            for (field, list) in [("python", &image.python), ("r", &image.r)] {
+                let field = format!("{key}.{field}");
+                let mut versions: Vec<&str> = Vec::new();
+                for interpreter in list {
+                    let version = interpreter.version.as_str();
+                    ensure(
+                        is_version_number(version),
+                        &field,
+                        &format!(
+                            "the version `{}` must be numbers separated by dots, for example \"3.12\"",
+                            version.escape_default()
+                        ),
+                    )?;
+                    ensure(
+                        !versions.contains(&version),
+                        &field,
+                        &format!("the version `{version}` is listed twice"),
+                    )?;
+                    versions.push(version);
+                    absolute(&field, &interpreter.path)?;
+                }
+            }
+            for (tool, path) in &image.tools {
+                ensure(
+                    crate::plan::is_tool_name(tool),
+                    &format!("{key}.tools"),
+                    &format!(
+                        "the name `{}` must start with a lower-case letter and hold only lower-case letters, digits and `-`, at most 32 characters",
+                        tool.escape_default()
+                    ),
+                )?;
+                absolute(&format!("{key}.tools.{tool}"), path)?;
+            }
+            if let Some(platform) = &image.r_platform {
+                ensure(
+                    is_path_segment(platform),
+                    &format!("{key}.r_platform"),
+                    "must be one path segment, for example \"noble\"",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The `podman` entries (stage 4.3, C76, C81, C87, C100, C116(3)): at
+    /// most one, with its settings, an image, and limits whose containers
+    /// fit what the Hub can list.
+    fn validate_podman(&self) -> Check {
+        for backend in &self.backends {
+            ensure(
+                backend.podman.is_none() || backend.kind == BackendKind::Podman,
+                &format!("backends[{}].podman", backend.name),
+                &format!(
+                    "is only for a backend of kind `podman`, and this one is of kind `{}`; remove it",
+                    backend.kind
+                ),
+            )?;
+        }
+        let podman: Vec<&BackendConfig> = self
+            .backends
+            .iter()
+            .filter(|b| b.kind == BackendKind::Podman)
+            .collect();
+        // One runtime user, one socket and one set of containers per
+        // host: a second entry would see the first one's containers (C81).
+        ensure(
+            podman.len() <= 1,
+            "backends",
+            &format!(
+                "at most one backend may be of kind `podman`; {} are. Merge them into one entry",
+                podman.len()
+            ),
+        )?;
+        let Some(entry) = podman.first() else {
+            return Ok(());
+        };
+        let settings = entry.podman_settings().unwrap_or_default();
+        let key = format!("backends[{}].podman", entry.name);
+        // The set-up's own rules, by the same functions (C125(3)).
+        rule(
+            &format!("{key}.socket"),
+            crate::podman::check_socket(&settings.socket),
+        )?;
+        rule(
+            &format!("{key}.runtime_user"),
+            crate::podman::check_runtime_user(&settings.runtime_user),
+        )?;
+        rule(
+            "server",
+            crate::podman::check_apart_as_written(
+                &[
+                    self.server.data_dir.as_path(),
+                    self.server.keys_dir.as_path(),
+                    Path::new(crate::paths::DEFAULT_RUN_DIR),
+                ],
+                &settings.socket,
+            ),
+        )?;
+        ensure(
+            settings.api_timeout.as_millis() >= 1000
+                && settings.api_timeout.as_millis() <= 10 * 60 * 1000,
+            &format!("{key}.api_timeout"),
+            "must be from 1s to 10m",
+        )?;
+        if let Some(version) = &settings.accept_version {
+            rule(
+                &format!("{key}.accept_version"),
+                crate::podman::check_accept_version(version),
+            )?;
+        }
+        for (field, (first, last), most) in [
+            ("space_uids", settings.space_uids, PODMAN_MAX_SPACE_UIDS),
+            ("build_uids", settings.build_uids, PODMAN_MAX_BUILD_UIDS),
+        ] {
+            let field = format!("{key}.{field}");
+            rule(&field, crate::podman::check_uid_range(first, last))?;
+            ensure(
+                last - first < most,
+                &field,
+                &format!(
+                    "[{first}, {last}] holds {} ids, and at most {most} are allowed: the set-up sizes the kind's runtime tree (a tmpfs) for that many. Make the range smaller",
+                    u64::from(last - first) + 1
+                ),
+            )?;
+        }
+        let (spaces, builds) = (settings.space_uids, settings.build_uids);
+        ensure(
+            spaces.1 < builds.0 || builds.1 < spaces.0,
+            &key,
+            &format!(
+                "space_uids [{}, {}] and build_uids [{}, {}] overlap; a build would run under a space's id. Give them ranges apart",
+                spaces.0, spaces.1, builds.0, builds.1
+            ),
+        )?;
+        ensure(
+            builds.1 - builds.0 + 1 >= self.builds.concurrent,
+            &format!("{key}.build_uids"),
+            &format!(
+                "[{}, {}] holds {} ids, fewer than builds.concurrent ({}): each build that runs needs an id of its own",
+                builds.0,
+                builds.1,
+                builds.1 - builds.0 + 1,
+                self.builds.concurrent
+            ),
+        )?;
+        ensure(
+            !self.images.is_empty(),
+            "images",
+            &format!(
+                "the backend `{}` of kind `podman` runs content in images: add at least one [[images]] entry with `name` and `reference`",
+                entry.name
+            ),
+        )?;
+        // C116(3): every container the Hub may have under the entry must
+        // fit in one `list`.
+        let running = u64::from(self.limits.host_instances)
+            + u64::from(self.limits.concurrent_runs)
+            + u64::from(self.builds.concurrent);
+        let total = 2 * running + u64::from(PODMAN_OTHER_CONTAINERS);
+        ensure(
+            total <= u64::from(PODMAN_MAX_CONTAINERS),
+            &key,
+            &format!(
+                "the backend may have 2 × (limits.host_instances {} + limits.concurrent_runs {} + builds.concurrent {}) + {PODMAN_OTHER_CONTAINERS} = {total} containers: each instance, run and build, as many again that a failed clean-up may leave until housekeeping removes them, and {PODMAN_OTHER_CONTAINERS} for maintenance, probes and self-tests. That is more than {PODMAN_MAX_CONTAINERS}, the most the Hub can list from Podman. Lower limits.host_instances, limits.concurrent_runs or builds.concurrent",
+                self.limits.host_instances, self.limits.concurrent_runs, self.builds.concurrent
+            ),
+        )
+    }
+
     fn validate_safeguards(&self) -> Check {
         let local =
             is_loopback_host(&self.server.hub_host) && self.server.listen.ip().is_loopback();
@@ -3477,6 +3840,7 @@ static FALLBACK_BACKEND: BackendConfig = BackendConfig {
     require: None,
     max_instances: None,
     max_memory: None,
+    podman: None,
 };
 
 impl From<&HubConfig> for OperatorLimits {
@@ -4042,6 +4406,7 @@ path = "/usr/bin/python3.12"
                 require: None,
                 max_instances: None,
                 max_memory: None,
+                podman: None,
             }]
         );
         assert!(config.warnings().is_empty());
@@ -5163,9 +5528,10 @@ path = "/usr/bin/python3.12"
 
     #[test]
     fn a_backend_kind_or_key_of_a_later_stage_is_refused() {
+        // `podman` is known since stage 4.3: a kind no stage plans stands in.
         refused(
-            &backends("[[backends]]\nname = \"c\"\nkind = \"podman\"\ndefault = true\n"),
-            "podman",
+            &backends("[[backends]]\nname = \"c\"\nkind = \"kubernetes\"\ndefault = true\n"),
+            "kubernetes",
             "unknown variant",
         );
         refused(
@@ -5508,6 +5874,401 @@ path = "/usr/bin/python3.12"
         config.backends.clear();
         assert!(config.validate().unwrap_err().message.contains("backends"));
         assert_eq!(config.default_backend().kind, BackendKind::Systemd);
+    }
+
+    /// A `podman` entry beside the default `systemd` one, with an image.
+    const PODMAN: &str = r#"
+[[backends]]
+name = "default"
+kind = "systemd"
+default = true
+
+[[backends]]
+name = "containers"
+kind = "podman"
+
+[[images]]
+name = "default"
+reference = "localhost/openseat/python:2026-11"
+[[images.python]]
+version = "3.12"
+path = "/usr/bin/python3.12"
+"#;
+
+    fn podman(extra: &str) -> String {
+        format!("{MINIMAL}{PODMAN}{extra}")
+    }
+
+    /// `PODMAN` with `[backends.podman]` holding `lines`.
+    fn podman_with(lines: &str) -> String {
+        format!(
+            "{MINIMAL}{}",
+            PODMAN.replacen(
+                "kind = \"podman\"\n",
+                &format!("kind = \"podman\"\n[backends.podman]\n{lines}\n"),
+                1,
+            )
+        )
+    }
+
+    #[test]
+    fn a_podman_entry_takes_the_defaults_of_the_set_up() {
+        let config = HubConfig::parse(&podman("")).unwrap();
+        let entry = config.backend("containers").unwrap();
+        assert_eq!(entry.kind, BackendKind::Podman);
+        assert_eq!(entry.kind.as_str(), "podman");
+        assert!(!entry.kind.testing_only() && !entry.kind.is_test());
+        assert!(!entry.kind.uses_helper() && !entry.kind.ran_earlier_stages());
+        assert!(entry.kind.uses_host_limits());
+        let settings = entry.podman_settings().unwrap();
+        assert_eq!(settings, PodmanConfig::default());
+        assert_eq!(settings.socket, Path::new(crate::podman::DEFAULT_SOCKET));
+        assert_eq!(settings.runtime_user, crate::podman::DEFAULT_RUNTIME_USER);
+        assert_eq!(settings.space_uids, crate::podman::DEFAULT_SPACE_UIDS);
+        assert_eq!(settings.build_uids, crate::podman::DEFAULT_BUILD_UIDS);
+        assert_eq!(settings.api_timeout, Duration::from_secs(10));
+        assert_eq!(settings.accept_version, None);
+        assert_eq!(config.backend("default").unwrap().podman_settings(), None);
+        let image = &config.images[0];
+        assert_eq!(image.name, "default");
+        assert_eq!(image.python[0].version, "3.12");
+        // Written out and read again, it is the same.
+        let text = toml::to_string(&config).unwrap();
+        assert_eq!(HubConfig::parse(&text).unwrap(), config);
+
+        let config = HubConfig::parse(&podman_with(
+            "socket = \"/run/openseat-other/podman.sock\"\nruntime_user = \"ctr\"\n\
+             space_uids = [20000, 20100]\nbuild_uids = [1100, 1199]\napi_timeout = \"30s\"\n\
+             accept_version = \"5.4.2\"",
+        ))
+        .unwrap();
+        let settings = config
+            .backend("containers")
+            .unwrap()
+            .podman_settings()
+            .unwrap();
+        assert_eq!(settings.space_uids, (20000, 20100));
+        assert_eq!(settings.build_uids, (1100, 1199));
+        assert_eq!(settings.api_timeout, Duration::from_secs(30));
+        assert_eq!(settings.accept_version.as_deref(), Some("5.4.2"));
+    }
+
+    #[test]
+    fn the_commented_podman_entry_and_image_of_the_example_are_accepted() {
+        let start = EXAMPLE.find("#   name = \"containers\"").unwrap();
+        let (before, block) = EXAMPLE.split_at(start - "#   [[backends]]\n".len());
+        let enabled: String = block
+            .lines()
+            .map(|line| line.strip_prefix("#   ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text = format!(
+            "{before}[[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = true\n\n{enabled}\n"
+        );
+        let config = HubConfig::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        let entry = config.backend("containers").unwrap();
+        assert_eq!(entry.podman, Some(PodmanConfig::default()));
+        assert_eq!(config.images.len(), 1);
+        assert_eq!(config.images[0].r[0].version, "4.4");
+        assert_eq!(config.images[0].r_platform.as_deref(), Some("noble"));
+    }
+
+    /// The refusals the plan's test of piece 4.3-D names: a second
+    /// `podman` entry, an id range outside 1,000 to 65,535 or holding
+    /// 65,534 (C125(2)), overlapping
+    /// ranges, a `podman` entry without an image, and a build cache
+    /// strategy other than `none`.
+    #[test]
+    fn what_a_podman_entry_may_not_be_is_refused_at_start() {
+        let second = podman("\n[[backends]]\nname = \"more\"\nkind = \"podman\"\n");
+        refused(
+            &second,
+            "backends",
+            "at most one backend may be of kind `podman`; 2 are",
+        );
+        for (range, at) in [
+            ("space_uids = [0, 100]", "space_uids"),
+            ("space_uids = [999, 2000]", "space_uids"),
+            ("space_uids = [65535, 65536]", "space_uids"),
+            ("build_uids = [0, 9]", "build_uids"),
+            ("build_uids = [65535, 70000]", "build_uids"),
+        ] {
+            refused(
+                &podman_with(range),
+                &format!("backends[containers].podman.{at}"),
+                "within 1000 to 65535",
+            );
+        }
+        // `nobody`'s id in most images (C125(2)).
+        refused(
+            &podman_with("space_uids = [10000, 65534]"),
+            "backends[containers].podman.space_uids",
+            "holds 65534",
+        );
+        refused(
+            &podman_with("space_uids = [10000, 60000]\nbuild_uids = [59000, 59999]"),
+            "backends[containers].podman",
+            "overlap",
+        );
+        refused(
+            &podman_with("space_uids = [9500, 9600]"),
+            "backends[containers].podman",
+            "overlap",
+        );
+        let without_image = format!("{MINIMAL}{}", &PODMAN[..PODMAN.find("[[images]]").unwrap()]);
+        refused(
+            &without_image,
+            "images",
+            "add at least one [[images]] entry",
+        );
+        // This release has no build cache strategy but `none`: a key that
+        // names another is not a key of the file.
+        for strategy in [
+            format!("{}\n[cache]\nstrategy = \"shared\"\n", podman("")),
+            podman_with("cache_strategy = \"shared\""),
+        ] {
+            let err = error_of(&strategy);
+            assert!(err.contains("unknown field"), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_id_ranges_fit_the_set_up_and_the_builds() {
+        refused(
+            &podman_with("space_uids = [10000, 60001]"),
+            "backends[containers].podman.space_uids",
+            "holds 50002 ids, and at most 50001 are allowed",
+        );
+        HubConfig::parse(&podman_with("space_uids = [10000, 60000]")).unwrap();
+        refused(
+            &podman_with("build_uids = [9000, 10000]"),
+            "backends[containers].podman.build_uids",
+            "holds 1001 ids, and at most 1000 are allowed",
+        );
+        refused(
+            &podman_with("space_uids = [2000, 1500]"),
+            "backends[containers].podman.space_uids",
+            "the first not greater than the last",
+        );
+        // Two builds run at once by default: two ids.
+        refused(
+            &podman_with("build_uids = [9000, 9000]"),
+            "backends[containers].podman.build_uids",
+            "fewer than builds.concurrent (2)",
+        );
+        HubConfig::parse(&podman_with("build_uids = [9000, 9001]")).unwrap();
+    }
+
+    #[test]
+    fn the_containers_of_a_podman_entry_fit_one_list_of_the_runtime() {
+        // 2 × (452 + 4 + 2) + 32 = 948 is over 936; 2 × (446 + 4 + 2) +
+        // 32 = 936 is not.
+        let over = podman("").replacen(
+            "[[interpreters.python]]",
+            "[limits]\nhost_instances = 452\n\n[[interpreters.python]]",
+            1,
+        );
+        let err = error_of(&over);
+        for part in [
+            "backends[containers].podman",
+            "2 × (limits.host_instances 452 + limits.concurrent_runs 4 + builds.concurrent 2) + 32 = 948",
+            "more than 936",
+            "a failed clean-up may leave",
+        ] {
+            assert!(err.contains(part), "`{part}` in: {err}");
+        }
+        let at = over.replacen("host_instances = 452", "host_instances = 446", 1);
+        HubConfig::parse(&at).unwrap();
+        // The same limits without a `podman` entry are not refused.
+        HubConfig::parse(&with("limits", "host_instances = 452")).unwrap();
+        // The cap is the one the client of the runtime holds to.
+        assert_eq!(PODMAN_MAX_CONTAINERS, 936);
+    }
+
+    #[test]
+    fn podman_settings_are_checked_and_belong_to_a_podman_entry() {
+        let on_systemd = MINIMAL.to_owned()
+            + "\n[[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = true\n\
+               [backends.podman]\nruntime_user = \"x\"\n";
+        refused(
+            &on_systemd,
+            "backends[default].podman",
+            "only for a backend of kind `podman`",
+        );
+        for (line, key, part) in [
+            ("socket = \"run/podman.sock\"", "socket", "absolute path"),
+            ("runtime_user = \"Root User\"", "runtime_user", "user name"),
+            ("api_timeout = \"0s\"", "api_timeout", "from 1s to 10m"),
+            ("api_timeout = \"11m\"", "api_timeout", "from 1s to 10m"),
+            (
+                "accept_version = \"v5; rm\"",
+                "accept_version",
+                "a version as Podman writes it",
+            ),
+            // What the set-up refuses is refused when the file is read,
+            // by the set-up's own functions (C125(3)).
+            (
+                "runtime_user = \"root\"",
+                "runtime_user",
+                "a user of its own",
+            ),
+            (
+                "runtime_user = \"openseat\"",
+                "runtime_user",
+                "a user of its own",
+            ),
+            (
+                "runtime_user = \"nobody\"",
+                "runtime_user",
+                "a user of its own",
+            ),
+            (
+                "socket = \"/run/podman/podman.sock\"",
+                "socket",
+                "a directory of its own directly under /run",
+            ),
+            (
+                "socket = \"/run/openseat/podman.sock\"",
+                "socket",
+                "a directory of its own directly under /run",
+            ),
+            (
+                "socket = \"/run/openseat-podman/../podman.sock\"",
+                "socket",
+                "no `.` or `..`",
+            ),
+            (
+                "socket = \"/run/openseat-ctr/podman.sock\"",
+                "socket",
+                "is or holds",
+            ),
+        ] {
+            refused(
+                &podman_with(line),
+                &format!("backends[containers].podman.{key}"),
+                part,
+            );
+        }
+        // Beside `process`, which must be alone (C20).
+        let beside = MINIMAL.to_owned()
+            + "\n[[backends]]\nname = \"default\"\nkind = \"process\"\ndefault = true\n\
+               [[backends]]\nname = \"c\"\nkind = \"podman\"\n"
+            + &PODMAN[PODMAN.find("[[images]]").unwrap()..];
+        refused(&beside, "backends", "must be the only backend");
+        // A name the set-up accepts is accepted here too: one rule.
+        HubConfig::parse(&podman_with("runtime_user = \"_podman\"")).unwrap();
+        // The Hub's data inside the kind's trees, as written.
+        refused(
+            &podman("").replacen(
+                "[server]\n",
+                "[server]\ndata_dir = \"/var/lib/openseat-podman/hub\"\n",
+                1,
+            ),
+            "server",
+            "are inside one another",
+        );
+    }
+
+    #[test]
+    fn images_are_checked() {
+        let image = |lines: &str| {
+            podman("").replacen(
+                "reference = \"localhost/openseat/python:2026-11\"",
+                &format!("reference = \"localhost/openseat/python:2026-11\"\n{lines}"),
+                1,
+            )
+        };
+        let config = HubConfig::parse(&image(
+            "r_platform = \"jammy\"\ntools = { quarto = \"/opt/quarto/bin\" }",
+        ))
+        .unwrap();
+        assert_eq!(
+            config.images[0].tools.get("quarto").map(PathBuf::as_path),
+            Some(Path::new("/opt/quarto/bin"))
+        );
+        refused(
+            &image("tools = { quarto = \"bin\" }"),
+            "images[default].tools.quarto",
+            "absolute",
+        );
+        refused(
+            &image("tools = { Quarto = \"/opt/q\" }"),
+            "images[default].tools",
+            "lower-case",
+        );
+        refused(
+            &image("r_platform = \"a/b\""),
+            "images[default].r_platform",
+            "one path segment",
+        );
+        let twice = podman("\n[[images]]\nname = \"default\"\nreference = \"x:1\"\n");
+        refused(&twice, "images", "the name `default` is used twice");
+        let bad_name = podman("\n[[images]]\nname = \"Big\"\nreference = \"x:1\"\n");
+        refused(&bad_name, "images", "lower-case letters");
+        // The documented forms only, and no credentials (C125(3)).
+        for reference in [
+            "a b",
+            "localhost/openseat/python",
+            "user:secret@registry.example/team/python:1",
+            "https://registry.example/python:1",
+        ] {
+            let bad_ref = podman(&format!(
+                "\n[[images]]\nname = \"two\"\nreference = \"{reference}\"\n"
+            ));
+            refused(
+                &bad_ref,
+                "images[two].reference",
+                "forms the documentation lists",
+            );
+        }
+        // At most sixteen entries (C125(7)).
+        let many = |n: usize| {
+            podman(
+                &(1..n)
+                    .map(|i| format!("\n[[images]]\nname = \"i{i}\"\nreference = \"x:{i}\"\n"))
+                    .collect::<String>(),
+            )
+        };
+        HubConfig::parse(&many(crate::podman::MAX_IMAGES)).unwrap();
+        refused(
+            &many(crate::podman::MAX_IMAGES + 1),
+            "images",
+            "at most 16 are allowed",
+        );
+        let bad_version = podman(
+            "\n[[images]]\nname = \"two\"\nreference = \"x:1\"\n[[images.python]]\nversion = \"3.x\"\npath = \"/p\"\n",
+        );
+        refused(
+            &bad_version,
+            "images[two].python",
+            "numbers separated by dots",
+        );
+    }
+
+    #[test]
+    fn a_hub_of_podman_alone_needs_no_interpreters_of_the_host() {
+        let alone = MINIMAL.replacen(
+            "[[interpreters.python]]\nversion = \"3.12\"\npath = \"/usr/bin/python3.12\"\n",
+            "",
+            1,
+        ) + &PODMAN.replacen(
+            "[[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = true\n\n[[backends]]\nname = \"containers\"\nkind = \"podman\"\n",
+            "[[backends]]\nname = \"containers\"\nkind = \"podman\"\ndefault = true\n",
+            1,
+        );
+        let config = HubConfig::parse(&alone).unwrap_or_else(|e| panic!("{e}\n{alone}"));
+        assert!(config.interpreters.python.is_empty());
+        // Beside `systemd` the host's interpreters are still needed.
+        let beside = MINIMAL.replacen(
+            "[[interpreters.python]]\nversion = \"3.12\"\npath = \"/usr/bin/python3.12\"\n",
+            "",
+            1,
+        ) + PODMAN;
+        refused(
+            &beside,
+            "interpreters",
+            "at least one interpreter is required",
+        );
     }
 }
 

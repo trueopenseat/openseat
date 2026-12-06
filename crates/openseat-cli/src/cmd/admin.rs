@@ -769,10 +769,24 @@ fn status(ctx: &Ctx) -> Result<()> {
             }
         );
         for p in &s.backend.protections {
+            let state = if p.present {
+                "present".to_owned()
+            } else if let Some(held) = &p.held_missing {
+                // What the safeguards hold, whatever the backend declares.
+                format!("held {}", output::clean(held))
+            } else if p.pending {
+                // What a deployment that requires it reads (C109).
+                let last = p
+                    .decided_at
+                    .map(|at| format!(", last decided at {at}"))
+                    .unwrap_or_default();
+                format!("PENDING: not established yet{last}")
+            } else {
+                "missing".to_owned()
+            };
             println!(
-                "  {:<22} {}{}",
+                "  {:<22} {state}{}",
                 word(&p.name),
-                if p.present { "present" } else { "missing" },
                 if p.required { ", required" } else { "" }
             );
         }
@@ -806,6 +820,18 @@ fn status(ctx: &Ctx) -> Result<()> {
         );
         println!("content:  {}", word(&s.content_mode));
         print_status_backends(&s.backends);
+        // Held because they could not be put right (C129(1), (3)).
+        for held in &s.environments_held {
+            println!(
+                "held:     environment {} on {}, since {} ({} tries): {}: {}",
+                output::clean(&held.key),
+                output::clean(held.backend.as_deref().unwrap_or("an unknown backend")),
+                held.since,
+                held.tries,
+                held.code.as_str(),
+                output::clean(&held.message),
+            );
+        }
         for warning in &s.warnings {
             println!("warning:  {}", output::clean(warning));
         }
@@ -1137,6 +1163,7 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
                 include_owner_integrations,
                 to_backend,
                 allow_weaker,
+                image: None,
             },
             no_wait,
         ),

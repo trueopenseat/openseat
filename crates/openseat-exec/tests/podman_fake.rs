@@ -1,0 +1,5359 @@
+//! The `podman` kind (piece 4.3-F) on a fake runtime: the checks of its
+//! start (C71, C100, C106), establishment and the record (C83), instances
+//! and their status by C97, the address rules before an allowed network's
+//! start (C92), a space's removal by ownership (C132(3)) and housekeeping.
+//!
+//! The fake runtime is served by this test process, on a Unix socket in a
+//! directory named as the set-up names it, and answers as Podman 4.9.3 was
+//! recorded to (`fixtures/podman/4.9.3`), the inspect of a container made
+//! from its body (`support/assumed_inspect.rs`). It runs nothing: a probe's
+//! answer is written into the log the probe mounts, as the shim would, and
+//! a maintenance container ends with 0.
+//!
+//! The kind refuses a socket served by root (C71). The socket's peer is
+//! this process, so these tests run as a user other than root; as root,
+//! each says so and checks only that refusal. The Hub's user is another
+//! uid than the test's (`Host::hub`), so that the peer's check tells them
+//! apart; the trees are the test's own user's (`Host::as_installed` off).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use openseat_exec::backend::{Backend, ExitReason, InstanceRef, Protection, Status};
+use openseat_exec::conformance::test_spec;
+use openseat_exec::podman::api;
+use openseat_exec::podman::check::{self, Host};
+use openseat_exec::podman::kind::{
+    self, ALLOW_REFUSED, INSTANCE_LABEL, PodmanBackend, SPACE_LABEL, Settings, container_name,
+};
+use openseat_exec::podman::lifetime::Presence;
+use openseat_exec::podman::spec::{DATA_ROOT, HUB_LABEL, ROLE_LABEL, RUN_ROOT};
+use openseat_exec::set::{MemoryRecords, Records};
+use openseat_exec::{Established, LastEstablished};
+use openseat_types::config::{ImageConfig, PodmanConfig};
+use openseat_types::error::ErrorCode;
+use openseat_types::id::SpaceId;
+use openseat_types::paths::Layout;
+use openseat_types::podman::{
+    CONF_CANARY_KEY, CONF_CANARY_VALUE, DENIED_RANGES, HUB_GROUP, SETUP_VERSION, StoredUid, Trees,
+};
+use openseat_types::settings::Network;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixListener;
+
+#[path = "support/assumed_inspect.rs"]
+mod assumed_inspect;
+
+/// The pid the fake gives every instance's conmon.
+const CONMON: i64 = 4242;
+/// The pid the fake gives the conmon of a probe container.
+const PROBE_CONMON: i64 = 4343;
+/// The configured image's reference.
+const IMAGE_REF: &str = "localhost/openseat-test:1";
+
+fn me() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+fn my_gid() -> u32 {
+    rustix::process::getegid().as_raw()
+}
+
+/// Root's process is refused as the socket's peer (C71): the tests that
+/// need an accepted peer say so and stop. The line goes to the standard
+/// error itself, past the test harness's capture, so that a run as root
+/// shows each test it skipped (C137(7)); the hosted `check` job runs these
+/// tests as its unprivileged user.
+fn as_root() -> bool {
+    if me() == 0 {
+        use std::io::Write;
+        // The hosted job that says it runs the tests unprivileged must.
+        assert!(
+            std::env::var("OPENSEAT_TEST_UNPRIVILEGED").as_deref() != Ok("1"),
+            "OPENSEAT_TEST_UNPRIVILEGED=1 says these tests run as another user than root"
+        );
+        let test = std::thread::current()
+            .name()
+            .unwrap_or("a podman_fake test")
+            .to_owned();
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED as root: {test}: the fake runtime's peer is this process, and the kind \
+             refuses a socket served by root; run it as another user"
+        );
+        return true;
+    }
+    false
+}
+
+/// The cgroup of the runtime user's manager, as `systemctl show` gives it.
+fn manager_cgroup() -> String {
+    format!("/user.slice/user-{0}.slice/user@{0}.service", me())
+}
+
+/// A container's scope as the fake reports it (`State.CgroupPath`).
+fn scope_of(id: &str) -> String {
+    format!("{}/user.slice/libpod-{id}.scope", manager_cgroup())
+}
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/podman/4.9.3")
+}
+
+fn recorded(name: &str) -> Value {
+    let text = std::fs::read_to_string(fixtures().join(format!("{name}.json"))).unwrap();
+    serde_json::from_str::<Value>(&text).unwrap()["response"]["body"].clone()
+}
+
+// ---------------------------------------------------------------------
+// The fake runtime
+
+/// How the fake answers; changed while a test runs.
+#[derive(Clone, Debug)]
+struct Knobs {
+    /// The version `info` gives.
+    version: String,
+    /// Every request is read and never answered.
+    hang: bool,
+    /// `GET /images/…/json` answers 404.
+    image_missing: bool,
+    /// The allowed network's probe reaches its first target.
+    net_reaches: bool,
+    /// How the allowed network's targets fail (default `EPERM`, the
+    /// cgroup's filter at the container's own socket); `ETIMEDOUT` is what
+    /// a real Podman 4.9.3 with pasta showed.
+    net_errno: &'static str,
+    /// The probes (by mode) that end without writing an answer.
+    silent: Vec<String>,
+    /// How the memory probe ends. Whichever way, the manager's count of
+    /// kills for memory rises (but when its child survives): a kill of
+    /// another container meanwhile, which is never the probe's evidence.
+    memory: MemoryEnd,
+    /// A scope keeps a process after its container's delete with force.
+    scope_outlives: bool,
+    /// The scopes are not written where the Hub reads them (its view of
+    /// the cgroups is another).
+    scopes_hidden: bool,
+    /// An instance's workload ignores `TERM`: only a `KILL` ends it.
+    ignores_term: bool,
+    /// A maintenance `remove` of a space's data directory leaves it.
+    space_dirs_stay: bool,
+    /// A socket directory `(run_h, name, runtime, host)` that appears,
+    /// given to `host`, while a removal's `remove-owned` runs: after the
+    /// removal's first look, before its second.
+    appears_during_removal: Option<(PathBuf, String, u32, u32)>,
+    /// What every interpreter's `--version` prints in a self-test (4.3-G);
+    /// `None`: the self-test gives no answer (the shim does not run).
+    selftest_says: Option<String>,
+    /// The architecture the runtime's inspect of an image reports, in
+    /// the runtime's words (`amd64`, `arm64`): the self-test's evidence
+    /// (C138(3)). The self-test's own answer says the host's always.
+    image_arch: String,
+    /// References the runtime does not hold (404), besides `image_missing`.
+    missing_refs: Vec<String>,
+    /// Every reference resolves to the fixture's id; otherwise a reference
+    /// other than [`IMAGE_REF`] has an id of its own.
+    one_id: bool,
+    /// The build step (counted from 0) that ends with status 1.
+    build_fails_at: Option<usize>,
+    /// How many bytes each build step writes to its log, through the
+    /// socket the relay's `--log` names, as the shim would.
+    build_writes: usize,
+    /// The exit status of maintenance operations by their word.
+    maint_status: BTreeMap<String, i64>,
+    /// A probe shaped as a build reaches the outside directly.
+    outside_reaches: bool,
+    /// A probe shaped as a build does not reach the build's socket.
+    relay_unreached: bool,
+    /// The deletes of containers whose name starts so fail (500).
+    delete_fails: Option<String>,
+    /// A maintenance operation (by its word) answers only after so many
+    /// milliseconds.
+    /// The word may be followed by a text the command must hold too.
+    maint_delay: Option<(String, u64)>,
+    /// The delay holds from the n-th matching operation on (1: all).
+    maint_delay_from: usize,
+    /// A list of containers by this label value fails (500).
+    list_fails_for: Option<String>,
+    /// How a run's container ends right after its start, with what
+    /// status; `None`: it runs until it is stopped or killed (4.3-H).
+    run_exits: Option<i64>,
+    /// What a run writes to its log, through the socket its `--log`
+    /// names, as the shim would.
+    run_writes: Vec<u8>,
+    /// How long ago a run's container started, by Podman's times.
+    run_started_ago: Duration,
+    /// The tree a `pack` of a run's output archives, as maintenance
+    /// would (the fake's maintenance makes no trees of its own).
+    run_output: Option<PathBuf>,
+}
+
+/// The host's architecture in the runtime's words.
+fn runtime_arch() -> String {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+    .to_owned()
+}
+
+impl Default for Knobs {
+    fn default() -> Self {
+        Knobs {
+            version: "4.9.3".into(),
+            hang: false,
+            image_missing: false,
+            net_reaches: false,
+            net_errno: "EPERM",
+            silent: Vec::new(),
+            memory: MemoryEnd::ChildKilled,
+            scope_outlives: false,
+            scopes_hidden: false,
+            ignores_term: false,
+            space_dirs_stay: false,
+            appears_during_removal: None,
+            selftest_says: Some("Python 3.12.3".into()),
+            image_arch: runtime_arch(),
+            missing_refs: Vec::new(),
+            one_id: false,
+            build_fails_at: None,
+            build_writes: 64,
+            maint_status: BTreeMap::new(),
+            outside_reaches: false,
+            relay_unreached: false,
+            delete_fails: None,
+            maint_delay: None,
+            maint_delay_from: 1,
+            list_fails_for: None,
+            run_exits: Some(0),
+            run_writes: b"hello from the run\n".to_vec(),
+            run_started_ago: Duration::ZERO,
+            run_output: None,
+        }
+    }
+}
+
+/// How the `memory` probe ends in the fake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoryEnd {
+    /// Its child is killed at the limit and the kill is counted in the
+    /// probe's own cgroup; Podman's `OOMKilled` stays false, as a real
+    /// Podman 4.9.3 showed (4.3-F, sixth real run).
+    ChildKilled,
+    /// Its child is killed, and nothing is counted in its own cgroup.
+    ChildKilledUncounted,
+    /// Its child holds all it asked: no limit.
+    ChildSurvived,
+    /// The whole probe is killed (status 137, no answer); `true`: Podman
+    /// reports `OOMKilled`.
+    WholeKilled(bool),
+}
+
+#[derive(Clone, Debug)]
+struct Ctr {
+    id: String,
+    name: String,
+    body: Value,
+    status: String,
+    exit_code: i64,
+    oom: bool,
+    /// Podman's `StartedAt` and `FinishedAt`, once there are.
+    started_at: Option<String>,
+    finished_at: Option<String>,
+}
+
+impl Ctr {
+    fn role(&self) -> &str {
+        self.body["labels"][ROLE_LABEL].as_str().unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Default)]
+struct World {
+    made: usize,
+    alive: BTreeMap<String, Ctr>,
+    /// What was asked: `METHOD path` without the prefix.
+    calls: Vec<String>,
+    /// What was asked with its query, and when.
+    timed: Vec<(std::time::Instant, String)>,
+    /// Create bodies in order.
+    bodies: Vec<Value>,
+    /// The probes started, by their mode's name.
+    probes_started: Vec<String>,
+    /// The self-test and build containers started, by name (4.3-G).
+    builds_started: Vec<String>,
+    /// The spaces' data directories maintenance made (`data/spaces/<S>`).
+    spaces: BTreeSet<String>,
+    /// The commands of maintenance containers, as each was started.
+    maint_started: Vec<String>,
+}
+
+impl World {
+    fn find(&self, key: &str) -> Option<String> {
+        if self.alive.contains_key(key) {
+            return Some(key.to_owned());
+        }
+        self.alive
+            .values()
+            .find(|c| c.name == key)
+            .map(|c| c.id.clone())
+    }
+}
+
+struct Fake {
+    knobs: Arc<Mutex<Knobs>>,
+    world: Arc<Mutex<World>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn read_request(stream: &mut tokio::net::UnixStream) -> Option<(String, String, Vec<u8>)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let head_end = loop {
+        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at;
+        }
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next()?.split(' ');
+    let method = first.next()?.to_owned();
+    let target = first.next()?.to_owned();
+    let mut length = 0usize;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().ok()?;
+        }
+    }
+    let mut body = buf[head_end + 4..].to_vec();
+    while body.len() < length {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    Some((method, target, body))
+}
+
+async fn answer(stream: &mut tokio::net::UnixStream, status: u16, body: Vec<u8>) {
+    let head = format!(
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nLibpod-Api-Version: 4.9.3\r\n\
+         Api-Version: 1.41\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(&body).await;
+    let _ = stream.shutdown().await;
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 3 <= bytes.len()
+            && let Ok(b) = u8::from_str_radix(&text[i + 1..i + 3], 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// The label filter of a list: `key=value`.
+fn label_filter(target: &str) -> Option<(String, String)> {
+    let query = target.split_once('?')?.1;
+    let filters = query
+        .split('&')
+        .find_map(|p| p.strip_prefix("filters="))
+        .map(percent_decode)?;
+    let filters: Value = serde_json::from_str(&filters).ok()?;
+    let label = filters["label"][0].as_str()?;
+    let (k, v) = label.split_once('=')?;
+    Some((k.to_owned(), v.to_owned()))
+}
+
+/// The probe's answer as the shim would write it, and its exit status.
+fn probe_answer(body: &Value, knobs: &Knobs, limits: (u64, u64)) -> (Option<Value>, i64) {
+    let args: Vec<String> = body["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap().to_owned())
+        .collect();
+    let mode = &args[3..];
+    let refused = |errno: &str| json!({"ok": false, "errno_name": errno});
+    let answer = match mode[0].as_str() {
+        "limits" => json!({
+            "probe": "limits",
+            "open_files": {"hard": limits.0},
+            "processes": {"hard": limits.1},
+        }),
+        "userns" => json!({"probe": "userns", "results": [refused("EPERM"), refused("EPERM")]}),
+        "open" => json!({
+            "probe": "open",
+            "results": mode[1..].iter().map(|_| refused("ENOENT")).collect::<Vec<_>>(),
+        }),
+        // The image's root and the read-only binds: EROFS; the peer's
+        // directory, writable but another id's: EACCES.
+        "write" => {
+            let read_only = |path: &str| {
+                path == "/"
+                    || body["mounts"].as_array().unwrap().iter().any(|m| {
+                        m["destination"] == path
+                            && m["options"].as_array().unwrap().iter().any(|o| o == "ro")
+                    })
+            };
+            json!({
+                "probe": "write",
+                "results": mode[1..]
+                    .iter()
+                    .map(|p| refused(if read_only(p) { "EROFS" } else { "EACCES" }))
+                    .collect::<Vec<_>>(),
+            })
+        }
+        "sleep" => json!({"probe": "sleep", "pid": 1}),
+        // No label in /run/.containerenv; no socket reached.
+        "labels" => json!({
+            "probe": "labels",
+            "results": std::iter::once(refused("ENODATA"))
+                .chain(mode[1..].iter().map(|_| refused("ENOENT")))
+                .collect::<Vec<_>>(),
+        }),
+        "ids" => {
+            let user = body["user"].as_str().unwrap();
+            let uid: u64 = user.split(':').next().unwrap().parse().unwrap();
+            json!({"probe": "ids", "uid": uid})
+        }
+        "cpu" => {
+            let cpu = &body["resource_limits"]["cpu"];
+            json!({"probe": "cpu", "cpu_max": format!("{} {}", cpu["quota"], cpu["period"])})
+        }
+        "memory" => {
+            let asked: u64 = mode[1].parse().unwrap();
+            let limit = body["resource_limits"]["memory"]["limit"].as_u64().unwrap() >> 20;
+            let killed = |after: u64| {
+                json!({
+                    "probe": "memory", "asked_mib": asked, "reached_mib": limit - 4,
+                    "code": null, "signal": 9, "oom_kill_before": 0, "oom_kill_after": after,
+                })
+            };
+            match knobs.memory {
+                MemoryEnd::ChildKilled => killed(1),
+                MemoryEnd::ChildKilledUncounted => killed(0),
+                MemoryEnd::ChildSurvived => json!({
+                    "probe": "memory", "asked_mib": asked, "reached_mib": asked,
+                    "code": 0, "signal": null, "oom_kill_before": 0, "oom_kill_after": 0,
+                }),
+                MemoryEnd::WholeKilled(_) => return (None, 137),
+            }
+        }
+        "fork" => json!({"probe": "fork", "started": 1}),
+        "links" => json!({"probe": "links", "links": ["lo"]}),
+        // A probe without network (a build's shape): nothing is reached.
+        "net" if body["netns"]["nsmode"] == "none" => json!({
+            "probe": "net",
+            "results": mode[1..]
+                .iter()
+                .map(|t| if knobs.outside_reaches {
+                    json!({"target": t, "ok": true})
+                } else {
+                    json!({"target": t, "ok": false, "errno_name": "ENETUNREACH"})
+                })
+                .collect::<Vec<_>>(),
+        }),
+        // The build's socket, mounted read-only.
+        "connect" => json!({
+            "probe": "connect",
+            "results": mode[1..]
+                .iter()
+                .map(|t| if knobs.relay_unreached {
+                    json!({"target": t, "ok": false, "errno_name": "ENOENT"})
+                } else {
+                    json!({"target": t, "ok": true})
+                })
+                .collect::<Vec<_>>(),
+        }),
+        "net" => json!({
+            "probe": "net",
+            "results": mode[1..]
+                .iter()
+                .enumerate()
+                .map(|(i, t)| if knobs.net_reaches && i == 0 {
+                    json!({"target": t, "ok": true})
+                } else {
+                    // The cgroup's filter refuses every target.
+                    json!({"target": t, "ok": false, "errno_name": knobs.net_errno})
+                })
+                .collect::<Vec<_>>(),
+        }),
+        other => panic!("the fake knows no probe `{other}`"),
+    };
+    (Some(answer), 0)
+}
+
+/// A time as Podman writes it (RFC 3339, UTC).
+fn rfc3339(at: std::time::SystemTime) -> String {
+    let d = at.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let secs = d.as_secs() as i64;
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil from days (H. Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:09}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60,
+        d.subsec_nanos()
+    )
+}
+
+/// A maintenance `pack` of a run's output, as the shim would do it: the
+/// knob's tree (or an empty one) archived into the operation directory,
+/// within the limits the command gives; a refusal written beside the
+/// archive's name, and status 1.
+fn fake_pack(args: &[String], knobs: &Knobs, logs: &Path) -> i64 {
+    let data_root = logs.parent().unwrap();
+    let archive = data_root.join(args[3].strip_prefix(&format!("{DATA_ROOT}/")).unwrap());
+    let mut limits = openseat_shim::Limits {
+        max_bytes: u64::MAX,
+        max_entries: u64::MAX,
+        max_depth: openseat_shim::DEPTH_CEILING,
+    };
+    let mut rest = args[4..].iter();
+    while let (Some(flag), Some(value)) = (rest.next(), rest.next()) {
+        match flag.as_str() {
+            "--max-bytes" => limits.max_bytes = value.parse().unwrap(),
+            "--max-entries" => limits.max_entries = value.parse().unwrap(),
+            "--max-depth" => limits.max_depth = value.parse().unwrap(),
+            _ => {}
+        }
+    }
+    let empty = tempfile::tempdir().unwrap();
+    let tree = knobs
+        .run_output
+        .clone()
+        .unwrap_or(empty.path().to_path_buf());
+    let dir = std::fs::File::open(&tree).unwrap();
+    let mut out = std::fs::File::create(&archive).unwrap();
+    match openseat_shim::archive::pack(std::os::fd::AsFd::as_fd(&dir), &mut out, limits) {
+        Ok(_) => 0,
+        Err(refusal) => {
+            drop(out);
+            std::fs::remove_file(&archive).unwrap();
+            std::fs::write(
+                archive.with_file_name(openseat_shim::archive::REFUSAL),
+                refusal.to_string(),
+            )
+            .unwrap();
+            1
+        }
+    }
+}
+
+impl Fake {
+    fn start(socket: &Path, logs: PathBuf, cgroup_root: PathBuf, run_b: PathBuf) -> Fake {
+        let listener = UnixListener::bind(socket).unwrap();
+        let knobs = Arc::new(Mutex::new(Knobs::default()));
+        let world = Arc::new(Mutex::new(World::default()));
+        let (k, w) = (knobs.clone(), world.clone());
+        let inspected = recorded("inspect-initialized");
+        let ulimit = |name: &str| {
+            inspected["HostConfig"]["Ulimits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|u| u["Name"] == name)
+                .unwrap()["Hard"]
+                .as_u64()
+                .unwrap()
+        };
+        let limits = (ulimit("RLIMIT_NOFILE"), ulimit("RLIMIT_NPROC"));
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (knobs, world, inspected, logs, cgroup_root, run_b) = (
+                    k.clone(),
+                    w.clone(),
+                    inspected.clone(),
+                    logs.clone(),
+                    cgroup_root.clone(),
+                    run_b.clone(),
+                );
+                // A scope as the kernel shows it: populated or not, and
+                // removed once empty.
+                let scope_root = cgroup_root.clone();
+                let scope = move |id: &str, populated: Option<bool>, hidden: bool| {
+                    if hidden {
+                        return;
+                    }
+                    let dir = scope_root.join(scope_of(id).trim_start_matches('/'));
+                    match populated {
+                        Some(p) => {
+                            std::fs::create_dir_all(&dir).unwrap();
+                            std::fs::write(
+                                dir.join("cgroup.events"),
+                                format!("populated {}\nfrozen 0\n", u8::from(p)),
+                            )
+                            .unwrap();
+                        }
+                        None => {
+                            let _ = std::fs::remove_dir_all(&dir);
+                        }
+                    }
+                };
+                tokio::spawn(async move {
+                    let Some((method, target, body)) = read_request(&mut stream).await else {
+                        return;
+                    };
+                    let knobs_now = knobs.lock().unwrap().clone();
+                    if knobs_now.hang {
+                        tokio::time::sleep(Duration::from_secs(120)).await;
+                        return;
+                    }
+                    let path = target
+                        .split('?')
+                        .next()
+                        .unwrap()
+                        .strip_prefix(api::PREFIX)
+                        .unwrap_or_default()
+                        .to_owned();
+                    {
+                        let mut world = world.lock().unwrap();
+                        world.calls.push(format!("{method} {path}"));
+                        let asked = target.strip_prefix(api::PREFIX).unwrap_or(&target);
+                        world
+                            .timed
+                            .push((std::time::Instant::now(), format!("{method} {asked}")));
+                    }
+                    let id_of = |path: &str| {
+                        path.strip_prefix("/containers/")
+                            .and_then(|rest| rest.split('/').next())
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
+                    let not_found = (404, br#"{"message":"no such container"}"#.to_vec());
+                    let (status, out) = if path == "/_ping" {
+                        (200, b"OK".to_vec())
+                    } else if path == "/info" {
+                        let mut info = recorded("info");
+                        info["version"]["Version"] = json!(knobs_now.version);
+                        (200, serde_json::to_vec(&info).unwrap())
+                    } else if path == "/version" {
+                        (200, serde_json::to_vec(&recorded("version")).unwrap())
+                    } else if path.starts_with("/images/") {
+                        let reference = percent_decode(
+                            path.trim_start_matches("/images/")
+                                .trim_end_matches("/json"),
+                        );
+                        if knobs_now.image_missing || knobs_now.missing_refs.contains(&reference) {
+                            (404, br#"{"message":"no such image"}"#.to_vec())
+                        } else {
+                            let mut image = recorded("image-inspect");
+                            image["Architecture"] = json!(knobs_now.image_arch);
+                            let own = image["Id"].as_str().unwrap().to_owned();
+                            if !knobs_now.one_id && reference != IMAGE_REF && reference != own {
+                                use std::hash::{Hash, Hasher};
+                                let mut h = std::collections::hash_map::DefaultHasher::new();
+                                reference.hash(&mut h);
+                                image["Id"] = json!(format!("{:064x}", h.finish()));
+                            }
+                            (200, serde_json::to_vec(&image).unwrap())
+                        }
+                    } else if path == "/containers/create" {
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        let mut world = world.lock().unwrap();
+                        world.made += 1;
+                        let id = format!("{:064x}", world.made);
+                        world.bodies.push(body.clone());
+                        world.alive.insert(
+                            id.clone(),
+                            Ctr {
+                                id: id.clone(),
+                                name: body["name"].as_str().unwrap().to_owned(),
+                                body,
+                                status: "created".into(),
+                                exit_code: 0,
+                                oom: false,
+                                started_at: None,
+                                finished_at: None,
+                            },
+                        );
+                        (
+                            201,
+                            serde_json::to_vec(&json!({"Id": id, "Warnings": []})).unwrap(),
+                        )
+                    } else if path == "/containers/json"
+                        && knobs_now.list_fails_for.as_ref().is_some_and(|v| {
+                            label_filter(&target).is_some_and(|(_, value)| value == *v)
+                        })
+                    {
+                        (500, br#"{"message":"the list failed"}"#.to_vec())
+                    } else if path == "/containers/json" {
+                        let filter = label_filter(&target);
+                        let world = world.lock().unwrap();
+                        let listed: Vec<Value> = world
+                            .alive
+                            .values()
+                            .filter(|c| match &filter {
+                                Some((k, v)) => c.body["labels"][k.as_str()] == v.as_str(),
+                                None => true,
+                            })
+                            .map(|c| {
+                                json!({
+                                    "Id": c.id,
+                                    "Names": [c.name],
+                                    "Labels": c.body["labels"],
+                                    "State": c.status,
+                                    "Exited": c.status == "exited",
+                                    "ExitCode": c.exit_code,
+                                })
+                            })
+                            .collect();
+                        (200, serde_json::to_vec(&listed).unwrap())
+                    } else if method == "GET" && path.ends_with("/json") {
+                        let world = world.lock().unwrap();
+                        match world
+                            .find(&id_of(&path))
+                            .and_then(|id| world.alive.get(&id))
+                        {
+                            Some(c) => {
+                                let mut found =
+                                    assumed_inspect::assumed_inspect(&inspected, &c.body, &c.id);
+                                found["Config"]["Annotations"][CONF_CANARY_KEY] =
+                                    json!(CONF_CANARY_VALUE);
+                                let running = c.status == "running";
+                                found["State"]["Status"] = json!(c.status);
+                                found["State"]["Running"] = json!(running);
+                                found["State"]["ConmonPid"] = json!(if c.role() == "probe" {
+                                    PROBE_CONMON
+                                } else {
+                                    CONMON
+                                });
+                                found["State"]["CgroupPath"] = json!(scope_of(&c.id));
+                                found["State"]["ExitCode"] = json!(c.exit_code);
+                                found["State"]["OOMKilled"] = json!(c.oom);
+                                if let Some(at) = &c.started_at {
+                                    found["State"]["StartedAt"] = json!(at);
+                                }
+                                if let Some(at) = &c.finished_at {
+                                    found["State"]["FinishedAt"] = json!(at);
+                                }
+                                (200, serde_json::to_vec(&found).unwrap())
+                            }
+                            None => not_found,
+                        }
+                    } else if path.ends_with("/init")
+                        || path.ends_with("/start")
+                        || path.ends_with("/stop")
+                        || path.ends_with("/kill")
+                    {
+                        let (status, out, log_to, delay, ran, build_end) = {
+                            let mut world = world.lock().unwrap();
+                            match world.find(&id_of(&path)) {
+                                None => (not_found.0, not_found.1, None, 0, None, None),
+                                Some(id) => {
+                                    let c = world.alive.get(&id).unwrap().clone();
+                                    let mut started = None;
+                                    let mut built: Option<String> = None;
+                                    let mut not_running = false;
+                                    let mut maint: Option<Vec<String>> = None;
+                                    let mut log_to: Option<PathBuf> = None;
+                                    let mut run_log: Option<PathBuf> = None;
+                                    let mut run_id: Option<String> = None;
+                                    let mut build_end: Option<(String, i64)> = None;
+                                    let mut delay = 0;
+                                    let c2 = world.alive.get_mut(&id).unwrap();
+                                    if path.ends_with("/init") {
+                                        c2.status = "initialized".into();
+                                    } else if path.ends_with("/stop") || path.ends_with("/kill") {
+                                        let term = path.ends_with("/stop")
+                                            || target.ends_with("signal=15");
+                                        // libpod: a kill of a container that does not run
+                                        // is refused.
+                                        not_running =
+                                            c2.status != "running" && path.ends_with("/kill");
+                                        let ignored = term
+                                            && knobs_now.ignores_term
+                                            && c.role() == "instance";
+                                        if !ignored && !not_running {
+                                            c2.status = "exited".into();
+                                            c2.finished_at =
+                                                Some(rfc3339(std::time::SystemTime::now()));
+                                            c2.exit_code = if term { 143 } else { 137 };
+                                            scope(&id, Some(false), knobs_now.scopes_hidden);
+                                        }
+                                    } else {
+                                        match c.role() {
+                                            "probe" => {
+                                                let (answer, code) =
+                                                    probe_answer(&c.body, &knobs_now, limits);
+                                                let args = c.body["command"].as_array().unwrap();
+                                                let log_in = args[2].as_str().unwrap();
+                                                let file = log_in
+                                                    .strip_prefix(&format!("{DATA_ROOT}/logs/"))
+                                                    .unwrap();
+                                                let mode = args[3].as_str().unwrap().to_owned();
+                                                if let Some(answer) = answer
+                                                    && !knobs_now.silent.contains(&mode)
+                                                {
+                                                    std::fs::write(
+                                                        logs.join(file),
+                                                        format!("{answer}\n"),
+                                                    )
+                                                    .unwrap();
+                                                }
+                                                if mode == "sleep" {
+                                                    c2.status = "running".into();
+                                                    scope(&id, Some(true), knobs_now.scopes_hidden);
+                                                } else {
+                                                    c2.status = "exited".into();
+                                                    c2.exit_code = code;
+                                                    c2.oom = mode == "memory"
+                                                        && knobs_now.memory
+                                                            == MemoryEnd::WholeKilled(true);
+                                                }
+                                                if mode == "memory"
+                                                    && knobs_now.memory != MemoryEnd::ChildSurvived
+                                                {
+                                                    // The kernel counts a kill in the manager's
+                                                    // subtree, the probe's or another's.
+                                                    let events = cgroup_root
+                                                        .join(
+                                                            manager_cgroup()
+                                                                .trim_start_matches('/'),
+                                                        )
+                                                        .join("memory.events");
+                                                    let before = std::fs::read_to_string(&events)
+                                                        .ok()
+                                                        .and_then(|t| {
+                                                            t.lines()
+                                                                .find_map(|l| {
+                                                                    l.strip_prefix("oom_kill ")
+                                                                })
+                                                                .and_then(|v| v.parse::<u64>().ok())
+                                                        })
+                                                        .unwrap_or(0);
+                                                    std::fs::write(
+                                                        &events,
+                                                        format!("oom 1\noom_kill {}\n", before + 1),
+                                                    )
+                                                    .unwrap();
+                                                }
+                                                started = Some(mode);
+                                            }
+                                            "instance" => {
+                                                c2.status = "running".into();
+                                                scope(&id, Some(true), knobs_now.scopes_hidden);
+                                            }
+                                            // A run (4.3-H): it writes its log
+                                            // to the socket its `--log` names
+                                            // and ends as the knob says.
+                                            "run" => {
+                                                let args: Vec<&str> = c.body["command"]
+                                                    .as_array()
+                                                    .unwrap()
+                                                    .iter()
+                                                    .map(|a| a.as_str().unwrap())
+                                                    .collect();
+                                                run_log = args
+                                                    .iter()
+                                                    .position(|a| *a == "--log")
+                                                    .and_then(|at| args.get(at + 1))
+                                                    .and_then(|l| {
+                                                        l.strip_prefix(&format!("{RUN_ROOT}/h/"))
+                                                    })
+                                                    .map(|rest| {
+                                                        run_b.parent().unwrap().join("h").join(rest)
+                                                    });
+                                                c2.status = "running".into();
+                                                c2.started_at = Some(rfc3339(
+                                                    std::time::SystemTime::now()
+                                                        - knobs_now.run_started_ago,
+                                                ));
+                                                scope(&id, Some(true), knobs_now.scopes_hidden);
+                                                run_id = Some(id.clone());
+                                            }
+                                            // The self-test writes its answer
+                                            // to its `--out` (4.3-G).
+                                            "selftest" => {
+                                                let args = c.body["command"].as_array().unwrap();
+                                                let log_in = args[2].as_str().unwrap();
+                                                let file = log_in
+                                                    .strip_prefix(&format!("{DATA_ROOT}/logs/"))
+                                                    .unwrap();
+                                                if let Some(says) = &knobs_now.selftest_says {
+                                                    let mut interpreters = Vec::new();
+                                                    let mut tools = Vec::new();
+                                                    let mut it = args.iter().skip(3);
+                                                    while let (Some(flag), Some(path)) =
+                                                        (it.next(), it.next())
+                                                    {
+                                                        let ran = json!({
+                                                            "path": path, "ran": true, "status": 0,
+                                                            "output": if flag == "--tool" {
+                                                                "uv 0.8.0"
+                                                            } else {
+                                                                says.as_str()
+                                                            },
+                                                        });
+                                                        if flag == "--tool" {
+                                                            tools.push(ran);
+                                                        } else {
+                                                            interpreters.push(ran);
+                                                        }
+                                                    }
+                                                    let answer = json!({
+                                                        "os_release": {"ID": "debian", "VERSION_ID": "12"},
+                                                        "arch": std::env::consts::ARCH,
+                                                        "interpreters": interpreters,
+                                                        "tools": tools,
+                                                    });
+                                                    std::fs::write(
+                                                        logs.join(file),
+                                                        format!("{answer}\n"),
+                                                    )
+                                                    .unwrap();
+                                                }
+                                                c2.status = "exited".into();
+                                                c2.exit_code = if knobs_now.selftest_says.is_some()
+                                                {
+                                                    0
+                                                } else {
+                                                    127
+                                                };
+                                                built = Some(c.name.clone());
+                                            }
+                                            "build" => {
+                                                // `relay … --log <RUN_ROOT>/b/<name>/l`.
+                                                let args: Vec<&str> = c.body["command"]
+                                                    .as_array()
+                                                    .unwrap()
+                                                    .iter()
+                                                    .map(|a| a.as_str().unwrap())
+                                                    .collect();
+                                                log_to = args
+                                                    .iter()
+                                                    .position(|a| *a == "--log")
+                                                    .and_then(|at| args.get(at + 1))
+                                                    .and_then(|l| {
+                                                        l.strip_prefix(&format!("{RUN_ROOT}/b/"))
+                                                    })
+                                                    .map(|rest| run_b.join(rest));
+                                                let step = c
+                                                    .name
+                                                    .rsplit('-')
+                                                    .next()
+                                                    .and_then(|n| n.parse::<usize>().ok());
+                                                let code = if step.is_some()
+                                                    && step == knobs_now.build_fails_at
+                                                {
+                                                    1
+                                                } else {
+                                                    0
+                                                };
+                                                // Its output is written after
+                                                // the start answered, as a real
+                                                // container's is, and it ends
+                                                // after that.
+                                                if log_to.is_some() {
+                                                    c2.status = "running".into();
+                                                    build_end = Some((id.clone(), code));
+                                                } else {
+                                                    c2.status = "exited".into();
+                                                }
+                                                c2.exit_code = code;
+                                                built = Some(c.name.clone());
+                                            }
+                                            _ => {
+                                                c2.status = "exited".into();
+                                                c2.exit_code = 0;
+                                                maint = Some(
+                                                    c.body["command"]
+                                                        .as_array()
+                                                        .unwrap()
+                                                        .iter()
+                                                        .map(|a| a.as_str().unwrap().to_owned())
+                                                        .collect::<Vec<String>>(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    world.probes_started.extend(started);
+                                    world.builds_started.extend(built);
+                                    if let Some(args) = &maint {
+                                        world.maint_started.push(args.join(" "));
+                                    }
+                                    // Maintenance of the spaces' data
+                                    // directories, as the shim would answer.
+                                    if let Some(args) = maint {
+                                        let spaces = format!("{DATA_ROOT}/data/spaces");
+                                        let under = |a: &str| {
+                                            a.strip_prefix(&format!("{spaces}/")).map(str::to_owned)
+                                        };
+                                        let code = match (args[1].as_str(), args.get(2)) {
+                                            ("mkdir", Some(at)) => {
+                                                if let Some(name) = under(at) {
+                                                    world.spaces.insert(name);
+                                                }
+                                                0
+                                            }
+                                            ("check-dir" | "owns", Some(at)) => match under(at) {
+                                                Some(name) if !world.spaces.contains(&name) => 3,
+                                                _ => 0,
+                                            },
+                                            ("remove-owned", _) => {
+                                                if let Some((run_h, name, runtime, host)) =
+                                                    &knobs_now.appears_during_removal
+                                                {
+                                                    openseat_exec::podman::rundir::make_socket_dir(
+                                                        run_h, name, *runtime, *host,
+                                                    )
+                                                    .unwrap();
+                                                }
+                                                0
+                                            }
+                                            ("pack", Some(tree))
+                                                if tree.starts_with(&format!(
+                                                    "{DATA_ROOT}/data/runs/"
+                                                )) =>
+                                            {
+                                                fake_pack(&args, &knobs_now, &logs)
+                                            }
+                                            ("remove", Some(tree)) if *tree == spaces => {
+                                                if !knobs_now.space_dirs_stay {
+                                                    world.spaces.remove(&args[3]);
+                                                }
+                                                0
+                                            }
+                                            _ => 0,
+                                        };
+                                        let code = knobs_now
+                                            .maint_status
+                                            .get(&args[1])
+                                            .copied()
+                                            .unwrap_or(code);
+                                        world.alive.get_mut(&id).unwrap().exit_code = code;
+                                        if let Some((word, ms)) = &knobs_now.maint_delay {
+                                            let (op, holds) =
+                                                word.split_once(' ').unwrap_or((word, ""));
+                                            let matching = |c: &String| {
+                                                c.split(' ').nth(1) == Some(op) && c.contains(holds)
+                                            };
+                                            let line = args.join(" ");
+                                            let nth = world
+                                                .maint_started
+                                                .iter()
+                                                .filter(|c| matching(c))
+                                                .count();
+                                            if matching(&line) && nth >= knobs_now.maint_delay_from
+                                            {
+                                                delay = *ms;
+                                            }
+                                        }
+                                    }
+
+                                    if not_running {
+                                        (
+                                            409,
+                                            br#"{"message":"not running"}"#.to_vec(),
+                                            log_to,
+                                            delay,
+                                            None,
+                                            None,
+                                        )
+                                    } else {
+                                        (
+                                            204,
+                                            Vec::new(),
+                                            log_to,
+                                            delay,
+                                            run_log.map(|l| (l, run_id)),
+                                            build_end,
+                                        )
+                                    }
+                                }
+                            }
+                        };
+                        if delay > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                        }
+                        // The build step's output and a run's log are
+                        // written after the start answered, as a real
+                        // container writes them, so that no call waits
+                        // for them (a loaded machine wrote 17 MiB past the
+                        // call limit). The container ends after that.
+                        if log_to.is_some() || ran.is_some() {
+                            let (world, knobs_now) = (world.clone(), knobs_now.clone());
+                            tokio::spawn(async move {
+                                if let Some(log) = log_to
+                                    && let Ok(mut out) = tokio::net::UnixStream::connect(&log).await
+                                {
+                                    let line: &[u8] = b"0123456789abcdef0123456789abcdef\n";
+                                    let chunk = line.repeat(2048);
+                                    let mut left = knobs_now.build_writes;
+                                    while left > 0 {
+                                        let n = left.min(chunk.len());
+                                        if out.write_all(&chunk[chunk.len() - n..]).await.is_err() {
+                                            break;
+                                        }
+                                        left -= n;
+                                    }
+                                    let _ = out.shutdown().await;
+                                }
+                                if let Some((id, code)) = build_end {
+                                    let mut world = world.lock().unwrap();
+                                    if let Some(c) = world.alive.get_mut(&id)
+                                        && c.status == "running"
+                                    {
+                                        c.status = "exited".into();
+                                        c.exit_code = code;
+                                    }
+                                }
+                                // A run's log, then its end as the knob says.
+                                if let Some((log, run_id)) = ran {
+                                    if let Ok(mut out) = tokio::net::UnixStream::connect(&log).await
+                                    {
+                                        let _ = out.write_all(&knobs_now.run_writes).await;
+                                        let _ = out.shutdown().await;
+                                    }
+                                    if let (Some(code), Some(id)) = (knobs_now.run_exits, run_id) {
+                                        let mut world = world.lock().unwrap();
+                                        if let Some(c) = world.alive.get_mut(&id)
+                                            && c.status == "running"
+                                        {
+                                            c.status = "exited".into();
+                                            c.exit_code = code;
+                                            c.finished_at =
+                                                Some(rfc3339(std::time::SystemTime::now()));
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        (status, out)
+                    } else if path.ends_with("/wait") {
+                        // An instance's wait answers once it has exited.
+                        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                        loop {
+                            let found = {
+                                let world = world.lock().unwrap();
+                                world
+                                    .find(&id_of(&path))
+                                    .and_then(|id| world.alive.get(&id))
+                                    .map(|c| {
+                                        (
+                                            matches!(c.role(), "instance" | "run" | "build")
+                                                && c.status == "running",
+                                            c.exit_code,
+                                        )
+                                    })
+                            };
+                            match found {
+                                Some((true, _)) if std::time::Instant::now() < deadline => {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                                Some((_, code)) => break (200, code.to_string().into_bytes()),
+                                None => break not_found,
+                            }
+                        }
+                    } else if method == "DELETE" {
+                        let mut world = world.lock().unwrap();
+                        let fails = |id: &str| {
+                            knobs_now.delete_fails.as_deref().is_some_and(|prefix| {
+                                world
+                                    .alive
+                                    .get(id)
+                                    .is_some_and(|c| c.name.starts_with(prefix))
+                            })
+                        };
+                        match world.find(&id_of(&path)) {
+                            Some(id) if fails(&id) => {
+                                (500, br#"{"message":"the delete failed"}"#.to_vec())
+                            }
+                            Some(id) => {
+                                world.alive.remove(&id);
+                                // Deleted with force: its processes killed,
+                                // and its scope removed once empty.
+                                if !knobs_now.scope_outlives {
+                                    scope(&id, None, false);
+                                }
+                                (200, serde_json::to_vec(&json!([{"Id": id}])).unwrap())
+                            }
+                            None => not_found,
+                        }
+                    } else {
+                        (599, Vec::new())
+                    };
+                    answer(&mut stream, status, out).await;
+                });
+            }
+        });
+        Fake { knobs, world, task }
+    }
+
+    fn set(&self, change: impl FnOnce(&mut Knobs)) {
+        change(&mut self.knobs.lock().unwrap());
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.world.lock().unwrap().calls.clone()
+    }
+
+    /// The calls with their query, and when each came.
+    fn timed(&self) -> Vec<(std::time::Instant, String)> {
+        self.world.lock().unwrap().timed.clone()
+    }
+
+    fn bodies(&self) -> Vec<Value> {
+        self.world.lock().unwrap().bodies.clone()
+    }
+
+    fn probes_started(&self) -> Vec<String> {
+        self.world.lock().unwrap().probes_started.clone()
+    }
+
+    fn alive_names(&self) -> Vec<String> {
+        self.world
+            .lock()
+            .unwrap()
+            .alive
+            .values()
+            .map(|c| c.name.clone())
+            .collect()
+    }
+
+    /// Puts a container in the fake as another party made it.
+    fn plant(&self, name: &str, labels: Value, status: &str) -> String {
+        let mut world = self.world.lock().unwrap();
+        world.made += 1;
+        let id = format!("{:064x}", world.made);
+        world.alive.insert(
+            id.clone(),
+            Ctr {
+                id: id.clone(),
+                name: name.to_owned(),
+                body: json!({"name": name, "labels": labels}),
+                status: status.into(),
+                exit_code: 0,
+                oom: false,
+                started_at: None,
+                finished_at: None,
+            },
+        );
+        id
+    }
+
+    /// A container made from the create body `like`, with another name,
+    /// labels and `user`.
+    fn plant_as(&self, name: &str, like: &Value, labels: Value, user: &str) -> String {
+        let id = self.plant(name, labels.clone(), "running");
+        let mut body = like.clone();
+        body["name"] = json!(name);
+        body["labels"] = labels;
+        body["user"] = json!(user);
+        self.world.lock().unwrap().alive.get_mut(&id).unwrap().body = body;
+        id
+    }
+
+    /// Ends a container as Podman would report it.
+    fn end(&self, name: &str, code: i64) {
+        let mut world = self.world.lock().unwrap();
+        let id = world.find(name).unwrap();
+        let c = world.alive.get_mut(&id).unwrap();
+        c.status = "exited".into();
+        c.exit_code = code;
+    }
+
+    fn id_of(&self, name: &str) -> Option<String> {
+        self.world.lock().unwrap().find(name)
+    }
+
+    /// Removes a container as another party would.
+    fn remove(&self, name: &str) {
+        let mut world = self.world.lock().unwrap();
+        let id = world.find(name).unwrap();
+        world.alive.remove(&id);
+    }
+}
+
+// ---------------------------------------------------------------------
+// The host under a temporary directory
+
+/// The address rules `systemctl show` gives, by unit and property.
+type Props = Arc<Mutex<BTreeMap<(String, &'static str), String>>>;
+
+/// What `kill(pid, 0)` answers for a pid, where the test says; elsewhere
+/// it follows the fake `/proc`.
+type Signals = Arc<Mutex<BTreeMap<i32, Presence>>>;
+
+struct Place {
+    root: tempfile::TempDir,
+    socket_dir: PathBuf,
+    trees: Trees,
+    host: Host,
+    settings: Settings,
+    records: Arc<MemoryRecords>,
+    fake: Fake,
+    props: Props,
+    addresses: Arc<Mutex<Vec<IpAddr>>>,
+    /// The host's addresses cannot be read.
+    unreadable: Arc<std::sync::atomic::AtomicBool>,
+    bundle: PathBuf,
+    signals: Signals,
+}
+
+fn mode(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+}
+
+/// The address rules of the set-up for the runtime user `uid`, denying
+/// `host` besides the fixed ranges.
+fn rules(uid: u32, host: &str) -> BTreeMap<(String, &'static str), String> {
+    let mut deny = DENIED_RANGES.join(" ");
+    deny.push_str(&format!(" {host}"));
+    BTreeMap::from([
+        ((format!("user@{uid}.service"), "IPAddressDeny"), deny),
+        (
+            (format!("user@{uid}.service"), "Slice"),
+            format!("user-{uid}.slice"),
+        ),
+        ((format!("user-{uid}.slice"), "Slice"), "user.slice".into()),
+        (
+            (format!("user@{uid}.service"), "ControlGroup"),
+            format!("/user.slice/user-{uid}.slice/user@{uid}.service"),
+        ),
+        (
+            (
+                format!("user@{uid}.service"),
+                "ExecMainStartTimestampMonotonic",
+            ),
+            "5000000".into(),
+        ),
+        (("user.slice".into(), "Slice"), "-.slice".into()),
+        (
+            (format!("user-{uid}.slice"), "IPAddressDeny"),
+            DENIED_RANGES.join(" "),
+        ),
+    ])
+}
+
+impl Place {
+    fn new() -> Place {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        let socket_dir = r.join("openseat-podman");
+        std::fs::create_dir(&socket_dir).unwrap();
+        mode(&socket_dir, 0o750);
+        let trees = Trees::at(&r.join("d"), &r.join("r"));
+        for (dir, m) in [
+            (r.join("d"), 0o711),
+            (trees.data.clone(), 0o700),
+            (trees.transfer.clone(), 0o3730),
+            (trees.logs.clone(), 0o710),
+            (r.join("r"), 0o710),
+            (trees.run_i.clone(), 0o710),
+            (trees.run_h.clone(), 0o710),
+            (trees.run_b.clone(), 0o710),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            mode(&dir, m);
+        }
+        let etc = r.join("etc");
+        std::fs::create_dir(&etc).unwrap();
+        // Only the files' text counts: the runtime user's ids are given.
+        std::fs::write(
+            etc.join("passwd"),
+            "openseat-runtime:x:50001:50001::/nonexistent:/usr/sbin/nologin\n",
+        )
+        .unwrap();
+        std::fs::write(
+            etc.join("group"),
+            format!("{HUB_GROUP}:x:50000:openseat\nopenseat-runtime:x:50001:\n"),
+        )
+        .unwrap();
+        std::fs::write(etc.join("cron.allow"), "").unwrap();
+        std::fs::write(etc.join("at.allow"), "").unwrap();
+        std::fs::write(etc.join("podman-setup"), format!("{SETUP_VERSION}\n")).unwrap();
+        std::fs::write(etc.join("containers.conf"), "[containers]\n").unwrap();
+        std::fs::write(etc.join("mounts.conf"), "").unwrap();
+        let seccomp = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/seccomp.json");
+        std::fs::copy(seccomp, etc.join("seccomp.json")).unwrap();
+        std::fs::write(r.join("mountinfo"), "").unwrap();
+        std::fs::write(r.join("route"), "Iface\tDestination\tGateway\n").unwrap();
+        std::fs::create_dir_all(r.join("proc")).unwrap();
+        // The runtime user's slice accounts swap; its manager's cgroup
+        // counts the kills for memory.
+        let slice = r.join(format!("cgroup/user.slice/user-{}.slice", me()));
+        std::fs::create_dir_all(&slice).unwrap();
+        std::fs::write(slice.join("memory.swap.max"), "max\n").unwrap();
+        let manager = r
+            .join("cgroup")
+            .join(manager_cgroup().trim_start_matches('/'));
+        std::fs::create_dir_all(&manager).unwrap();
+        std::fs::write(manager.join("memory.events"), "oom 0\noom_kill 0\n").unwrap();
+        std::fs::write(r.join("boot_id"), "0b7c3f5e-0000-4000-8000-000000000001\n").unwrap();
+        // The live probe's conmon, the runtime user's (this test's user).
+        stat(&r.join("proc"), PROBE_CONMON, "conmon", 3);
+        std::fs::create_dir(r.join("hub-data")).unwrap();
+        let signals: Signals = Arc::new(Mutex::new(BTreeMap::new()));
+        let (answers, proc_seen) = (signals.clone(), r.join("proc"));
+        let runtime = (me(), my_gid());
+        let props: Props = Arc::new(Mutex::new(rules(runtime.0, "192.0.2.7/32")));
+        let shown = props.clone();
+        let addresses = Arc::new(Mutex::new(vec![
+            "127.0.0.1".parse().unwrap(),
+            "192.0.2.7".parse().unwrap(),
+        ]));
+        let listed = addresses.clone();
+        let unreadable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let unreadable_now = unreadable.clone();
+        let host = Host {
+            trees: trees.clone(),
+            run_root: r.join("r"),
+            hub: (me() + 1, my_gid()),
+            runtime: Some(runtime),
+            as_installed: false,
+            passwd: etc.join("passwd"),
+            group: etc.join("group"),
+            etc: etc.clone(),
+            setup_file: etc.join("podman-setup"),
+            containers_conf: etc.join("containers.conf"),
+            mounts_file: etc.join("mounts.conf"),
+            seccomp: etc.join("seccomp.json"),
+            mountinfo: r.join("mountinfo"),
+            meminfo: r.join("meminfo"),
+            proc_root: r.join("proc"),
+            cgroup_root: r.join("cgroup"),
+            boot_id: r.join("boot_id"),
+            signal: Arc::new(move |pid| {
+                if let Some(answer) = answers.lock().unwrap().get(&pid) {
+                    return *answer;
+                }
+                if proc_seen.join(pid.to_string()).exists() {
+                    Presence::There
+                } else {
+                    Presence::NoSuch
+                }
+            }),
+            selinux_enforce: r.join("selinux-enforce"),
+            route: r.join("route"),
+            show: Arc::new(move |unit, property| {
+                let found = shown
+                    .lock()
+                    .unwrap()
+                    .get(&(unit, property))
+                    .cloned()
+                    .unwrap_or_default();
+                Box::pin(async move { Ok(found) })
+            }),
+            addresses: Arc::new(move || {
+                if unreadable_now.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("the test made them unreadable".into());
+                }
+                Ok(listed.lock().unwrap().clone())
+            }),
+            // The documentation address stands for the host's own: its
+            // listener is opened on the loopback, which the fake runs
+            // nothing against.
+            listen: Arc::new(|a| {
+                let at = if a == "192.0.2.7".parse::<IpAddr>().unwrap() {
+                    "127.0.0.1".parse().unwrap()
+                } else {
+                    a
+                };
+                std::net::TcpListener::bind((at, 0))
+            }),
+        };
+        let layout = Layout::new(r.join("hub-data"), r.join("hub-run"));
+        let settings = Settings {
+            name: "pod".into(),
+            podman: PodmanConfig {
+                socket: socket_dir.join("podman.sock"),
+                api_timeout: openseat_types::units::Duration::from_secs(2),
+                ..PodmanConfig::default()
+            },
+            images: vec![ImageConfig {
+                name: "default".into(),
+                reference: IMAGE_REF.into(),
+                python: Vec::new(),
+                r: Vec::new(),
+                tools: BTreeMap::new(),
+                r_platform: None,
+            }],
+            layout,
+            bundle_limits: openseat_shim::Limits {
+                max_bytes: 1 << 20,
+                max_entries: 100,
+                max_depth: 16,
+            },
+            keys_dir: r.join("keys"),
+            observe: false,
+            builds: openseat_exec::env::BuildSettings {
+                backend: "podman".into(),
+                ..openseat_exec::env::BuildSettings::default()
+            },
+            slots: openseat_exec::env::BuildSlots::new(2),
+            build_limits: openseat_exec::podman::kind::build_limits(
+                &openseat_types::config::BuildsConfig::default(),
+            ),
+            output_limits: openseat_exec::runs::OutputLimits {
+                size: 1 << 20,
+                files: 100,
+            },
+        };
+        let bundle = r.join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        std::fs::write(bundle.join("app.py"), "print('hello')\n").unwrap();
+        let fake = Fake::start(
+            &settings.podman.socket,
+            trees.logs.clone(),
+            r.join("cgroup"),
+            trees.run_b.clone(),
+        );
+        Place {
+            root,
+            socket_dir,
+            trees,
+            host,
+            settings,
+            records: Arc::new(MemoryRecords::new()),
+            fake,
+            props,
+            addresses,
+            unreadable,
+            bundle,
+            signals,
+        }
+    }
+
+    fn backend(&self) -> PodmanBackend {
+        PodmanBackend::new(
+            self.settings.clone(),
+            self.host.clone(),
+            self.records.clone(),
+        )
+    }
+
+    /// The peer's entry in the fake `/proc`, with the start time `start`.
+    fn peer_started(&self, start: u64) {
+        stat(
+            &self.host.proc_root,
+            i64::from(std::process::id()),
+            "systemd",
+            start,
+        );
+    }
+
+    /// An instance's spec in a new space, of the configured image.
+    fn spec(&self, network: Network) -> openseat_types::spec::InstanceSpec {
+        let mut spec = test_spec(
+            vec![
+                "/usr/bin/python3".into(),
+                format!("{}/app.py", self.bundle.display()),
+            ],
+            BTreeMap::from([(
+                "APP_SECRET".to_owned(),
+                "secret-of-the-spec-0451".to_owned(),
+            )]),
+        );
+        let space = spec.space_id;
+        self.records.add_space(space);
+        spec.network = network;
+        spec.image = Some(IMAGE_REF.into());
+        spec.bundle_path = self.bundle.clone();
+        spec.workdir = self.bundle.clone();
+        spec.space_data_path = self.root.path().join("space-data");
+        spec.env_path = PathBuf::new();
+        spec
+    }
+
+    /// An instance's spec in the space `space`.
+    fn spec_in(&self, space: SpaceId, network: Network) -> openseat_types::spec::InstanceSpec {
+        let mut spec = self.spec(network);
+        spec.space_id = space;
+        self.records.add_space(space);
+        spec
+    }
+
+    fn instance_dir(&self, spec: &openseat_types::spec::InstanceSpec) -> PathBuf {
+        self.trees.run_i.join(spec.instance_id.as_str())
+    }
+}
+
+/// `/proc/<pid>/stat` with the name `comm` and the start time `start`.
+fn stat(proc_root: &Path, pid: i64, comm: &str, start: u64) {
+    let d = proc_root.join(pid.to_string());
+    std::fs::create_dir_all(&d).unwrap();
+    let mut fields = vec!["S".to_owned()];
+    fields.extend((0..18).map(|_| "0".to_owned()));
+    fields.push(start.to_string());
+    std::fs::write(
+        d.join("stat"),
+        format!("{pid} ({comm}) {}", fields.join(" ")),
+    )
+    .unwrap();
+}
+
+fn all_pending(backend: &PodmanBackend) -> bool {
+    backend
+        .capabilities()
+        .protections
+        .iter()
+        .all(|r| matches!(r.instances, Established::Pending { .. }))
+}
+
+// ---------------------------------------------------------------------
+// Establishment
+
+/// [4.3-F] Establishment on the fake: every protection's probe answers
+/// as a protected host's would, and each protection is `Tested` but
+/// `survives_hub_restart`, which is `Derived`.
+#[tokio::test]
+async fn establishment_probes_each_protection() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = place.backend();
+    let caps = backend.establish().await.unwrap();
+    for report in &caps.protections {
+        if report.protection == Protection::SurvivesHubRestart {
+            assert!(
+                matches!(report.instances, Established::Derived { .. }),
+                "{report:?}"
+            );
+        } else {
+            assert_eq!(report.instances, Established::Tested, "{report:?}");
+        }
+    }
+    assert!(caps.warning.is_none(), "{:?}", caps.warning);
+    assert_eq!(caps.kind, "podman");
+    assert!(!caps.testing_only);
+    // C134(5): the versions, and a digest of what else could change an
+    // answer.
+    let version = backend.kind_version();
+    let inputs = version
+        .strip_prefix(&format!("podman 4.9.3; setup {SETUP_VERSION}; inputs "))
+        .unwrap_or_else(|| panic!("{version}"));
+    assert!(
+        inputs.len() == 16 && inputs.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{version}"
+    );
+    let started = place.fake.probes_started();
+    for probe in [
+        "limits", "userns", "open", "labels", "write", "ids", "cpu", "memory", "fork", "links",
+        "net", "sleep", "connect",
+    ] {
+        assert!(started.iter().any(|p| p == probe), "{probe} in {started:?}");
+    }
+    // The image's root, the read-only binds and the peer's directory; and
+    // shaped as a build (C138(7)), the image's root and the peer's.
+    assert_eq!(started.iter().filter(|p| *p == "write").count(), 5);
+    // Every source of liveness saw the live probe (C134(1)).
+    let note = caps.note.clone().unwrap_or_default();
+    assert!(
+        note.contains("conmon's entry under /proc, kill(pid, 0), the container's cgroup"),
+        "{note}"
+    );
+    // Every probe container was deleted, and its directory and log too.
+    assert!(
+        !place
+            .fake
+            .alive_names()
+            .iter()
+            .any(|n| n.starts_with("openseat-probe-")),
+        "{:?}",
+        place.fake.alive_names()
+    );
+    assert!(
+        std::fs::read_dir(&place.trees.run_i)
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    // The attempts are kept for `check`, every one refused as it must be.
+    let attempts = backend.attempts().unwrap();
+    for name in [
+        "seccomp-filter",
+        "user-namespace",
+        "open-1",
+        "open-2",
+        "read-labels",
+        "inspect-labels",
+        "write-image",
+        "write-bundle",
+        "write-environment",
+        "own-id",
+        "write-other-space",
+        "cpu-quota",
+        "memory-limit",
+        "process-limit",
+        "deny-interfaces",
+        "allow-reach",
+    ] {
+        let found = attempts
+            .iter()
+            .find(|a| a.name == name)
+            .unwrap_or_else(|| panic!("no attempt {name}: {attempts:?}"));
+        assert_eq!(
+            found.outcome,
+            openseat_types::helper_protocol::ProbeOutcome::Refused,
+            "{found:?}"
+        );
+    }
+}
+
+/// [4.3-G] The builds' protections come from probes shaped as a build
+/// (C138(7)): run as an id of `build_uids`, without network, with a
+/// directory of sockets of the Hub's mounted read-only; among them a
+/// direct connection outside, which must fail while the build's socket is
+/// reached. A reached outside makes the builds' `network_policy` missing,
+/// the instances' unchanged; a socket not reached leaves it pending.
+/// Mutation caught: the builds' reports derived from the instances'
+/// (`builds_of`), or the build probes run in the instances' shape.
+#[tokio::test]
+async fn the_builds_have_probes_of_their_own() {
+    if as_root() {
+        return;
+    }
+    use openseat_types::helper_protocol::{ProbeOutcome, ProbeScope};
+    let place = Place::new();
+    let backend = place.backend();
+    let caps = backend.establish().await.unwrap();
+    for report in &caps.protections {
+        if report.protection == Protection::SurvivesHubRestart {
+            assert!(matches!(report.builds, Established::Derived { .. }));
+        } else {
+            assert_eq!(report.builds, Established::Tested, "{report:?}");
+        }
+    }
+    let attempts = backend.attempts().unwrap();
+    for name in [
+        "build-seccomp-filter",
+        "build-write-image",
+        "build-own-id",
+        "build-write-other-space",
+        "build-cpu-quota",
+        "build-memory-limit",
+        "build-process-limit",
+        "build-deny-interfaces",
+        "build-outside",
+        "build-relay",
+    ] {
+        let found = attempts
+            .iter()
+            .find(|a| a.name == name)
+            .unwrap_or_else(|| panic!("no attempt {name}: {attempts:?}"));
+        assert_eq!(found.scope, ProbeScope::Builds, "{found:?}");
+        assert_eq!(found.outcome, ProbeOutcome::Refused, "{found:?}");
+    }
+    // Their containers: the first id of `build_uids`, no network, the
+    // sockets' directory read-only; `connect` given the socket.
+    let (first, _) = place.settings.podman.build_uids;
+    let shaped: Vec<Value> = place
+        .fake
+        .bodies()
+        .into_iter()
+        .filter(|b| b["user"] == format!("{first}:{first}"))
+        .collect();
+    assert!(shaped.len() >= 10, "{}", shaped.len());
+    for body in &shaped {
+        assert_eq!(body["netns"]["nsmode"], "none");
+        let sockets = body["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| {
+                m["destination"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("{RUN_ROOT}/b/"))
+            })
+            .unwrap_or_else(|| panic!("{body}"));
+        assert!(
+            sockets["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o == "ro")
+        );
+    }
+    let connect = shaped
+        .iter()
+        .find(|b| b["command"][3] == "connect")
+        .unwrap();
+    assert!(
+        connect["command"][4].as_str().unwrap().ends_with("/p"),
+        "{connect}"
+    );
+    // The outside: the host's listener and the metadata addresses.
+    let outside = shaped.iter().find(|b| b["command"][3] == "net").unwrap();
+    assert!(outside.to_string().contains("169.254.169.254"), "{outside}");
+    // Nothing of theirs is left.
+    assert!(
+        std::fs::read_dir(&place.trees.run_b)
+            .unwrap()
+            .next()
+            .is_none()
+    );
+
+    // A build reaches the outside directly: the builds' network policy
+    // is missing, the instances' is not.
+    let place = Place::new();
+    place.fake.set(|k| k.outside_reaches = true);
+    let caps = place.backend().establish().await.unwrap();
+    let net = caps
+        .protections
+        .iter()
+        .find(|r| r.protection == Protection::NetworkPolicy)
+        .unwrap();
+    assert!(matches!(net.builds, Established::Missing { .. }), "{net:?}");
+    assert_eq!(net.instances, Established::Tested);
+
+    // The socket is not reached: pending, not tested.
+    let place = Place::new();
+    place.fake.set(|k| k.relay_unreached = true);
+    let caps = place.backend().establish().await.unwrap();
+    let net = caps
+        .protections
+        .iter()
+        .find(|r| r.protection == Protection::NetworkPolicy)
+        .unwrap();
+    assert!(matches!(net.builds, Established::Pending { .. }), "{net:?}");
+}
+
+/// [4.3-F] A Hub start with nothing changed takes the record and starts
+/// no probe container (C83); another `kind_version` probes again.
+#[tokio::test]
+async fn the_record_is_taken_when_nothing_changed() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let first = place.backend();
+    let caps = first.establish().await.unwrap();
+    let last = LastEstablished {
+        hub_version: openseat_types::VERSION.to_owned(),
+        kind_version: first.kind_version(),
+        capabilities: caps.clone(),
+    };
+    drop(first);
+    let before = place.fake.probes_started().len();
+    let second = place.backend();
+    assert!(!second.establish_needed(Some(last.clone())).await);
+    let again = second.establish().await.unwrap();
+    assert_eq!(again.protections, caps.protections);
+    assert_eq!(
+        place.fake.probes_started().len(),
+        before,
+        "no probe was started"
+    );
+    assert!(second.attempts().is_none());
+    // Another set-up version, Hub version or kind: probed again.
+    let mut other = last.clone();
+    other.kind_version = "podman 4.9.3; setup 0".into();
+    assert!(place.backend().establish_needed(Some(other)).await);
+    let mut other = last.clone();
+    other.hub_version = "0.0.0".into();
+    assert!(place.backend().establish_needed(Some(other)).await);
+    assert!(place.backend().establish_needed(None).await);
+}
+
+/// [4.3-F] A socket served by uid 0, by the Hub's uid, or in a directory
+/// open to others is `backend.runtime_refused`, and every protection
+/// stays `Pending`.
+#[tokio::test]
+async fn a_socket_served_by_root_or_the_hub_or_open_to_others_is_refused() {
+    let place = Place::new();
+    if me() == 0 {
+        // Root serves the fake: refused as root.
+        let mut host = place.host.clone();
+        host.runtime = Some((0, 0));
+        host.hub = (1, my_gid());
+        let backend = PodmanBackend::new(place.settings.clone(), host, place.records.clone());
+        let e = backend.establish().await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+        assert!(e.message.contains("root"), "{e}");
+        return;
+    }
+    // Uid 0 as C71 judges it; the fake's peer is this process.
+    assert!(check::judge_peer(0, 0, me()).unwrap_err().contains("root"));
+    // The Hub's own uid.
+    let mut host = place.host.clone();
+    host.hub = (me(), my_gid());
+    let backend = PodmanBackend::new(place.settings.clone(), host, place.records.clone());
+    let e = backend.establish().await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(e.message.contains("Hub's own user"), "{e}");
+    assert!(all_pending(&backend));
+    // A directory open to others.
+    mode(&place.socket_dir, 0o751);
+    let backend = place.backend();
+    let e = backend.establish().await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(e.message.contains("open to others"), "{e}");
+    assert!(all_pending(&backend));
+    assert!(place.fake.calls().is_empty(), "{:?}", place.fake.calls());
+    // Put right, it is established.
+    mode(&place.socket_dir, 0o750);
+    backend.establish().await.unwrap();
+}
+
+/// [4.3-F] Podman 4.8 and 5.4 are refused; 5.4.0 is accepted with
+/// `accept_version = "5.4.0"`, with a warning.
+#[tokio::test]
+async fn versions_outside_the_tested_line_need_accept_version() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    for version in ["4.8.3", "5.4.0"] {
+        place.fake.set(|k| k.version = version.into());
+        let backend = place.backend();
+        let e = backend.establish().await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+        assert!(
+            e.message.contains(version) && e.message.contains("accept_version"),
+            "{e}"
+        );
+        assert!(all_pending(&backend));
+    }
+    let mut settings = place.settings.clone();
+    settings.podman.accept_version = Some("5.4.0".into());
+    // The checks pass, with the warning. (The fake answers as 4.9.3 does,
+    // which the comparison of a container does not take from 5.4.)
+    let checked = check::run(&place.host, &settings.podman).await.unwrap();
+    assert_eq!(checked.info.version.version, "5.4.0");
+    assert!(
+        checked
+            .warnings
+            .iter()
+            .any(|w| w.contains("accept_version")),
+        "{:?}",
+        checked.warnings
+    );
+}
+
+/// [4.3-F] A tree of C89 with another mode is refused, naming it.
+#[tokio::test]
+async fn a_tree_with_another_mode_is_refused() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    mode(&place.trees.logs, 0o750);
+    let backend = place.backend();
+    let e = backend.establish().await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(
+        e.message.contains(&place.trees.logs.display().to_string()),
+        "{e}"
+    );
+    assert!(e.message.contains("710"), "{e}");
+    assert!(all_pending(&backend));
+}
+
+/// [4.3-F] A socket that does not answer gives
+/// `backend.runtime_unavailable` and `Pending` protections: no socket,
+/// and one that never answers.
+#[tokio::test]
+async fn a_socket_that_does_not_answer_leaves_every_protection_pending() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    place.fake.set(|k| k.hang = true);
+    let backend = place.backend();
+    let e = backend.establish().await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeUnavailable, "{e}");
+    assert!(all_pending(&backend));
+    // Nothing starts.
+    let e = backend.start(place.spec(Network::Deny)).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeUnavailable, "{e}");
+    std::fs::remove_file(&place.settings.podman.socket).unwrap();
+    let e = backend.establish().await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeUnavailable, "{e}");
+    assert!(all_pending(&backend));
+}
+
+/// [4.3-F] An allowed network that reached something at establishment
+/// makes `network_policy` `Missing` and is refused at each start with
+/// `allow` (C92), and the note says so.
+#[tokio::test]
+async fn an_allowed_network_that_reached_something_refuses_allow() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    place.fake.set(|k| k.net_reaches = true);
+    let backend = place.backend();
+    let caps = backend.establish().await.unwrap();
+    assert!(
+        caps.note
+            .as_deref()
+            .unwrap_or_default()
+            .contains(ALLOW_REFUSED),
+        "{:?}",
+        caps.note
+    );
+    let policy = caps
+        .protections
+        .iter()
+        .find(|r| r.protection == Protection::NetworkPolicy)
+        .unwrap();
+    assert!(
+        matches!(policy.instances, Established::Missing { .. }),
+        "{policy:?}"
+    );
+    assert!(caps.warning.is_some());
+    let e = backend.start(place.spec(Network::Allow)).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    // A denied network still starts.
+    backend.start(place.spec(Network::Deny)).await.unwrap();
+}
+
+// ---------------------------------------------------------------------
+// Instances
+
+async fn established(place: &Place) -> PodmanBackend {
+    let backend = place.backend();
+    backend.establish().await.unwrap();
+    backend
+}
+
+fn instance_body(place: &Place, name: &str) -> Value {
+    place
+        .fake
+        .bodies()
+        .into_iter()
+        .rev()
+        .find(|b| b["name"] == name)
+        .unwrap_or_else(|| panic!("no create of {name}"))
+}
+
+/// [4.3-F] The create body of an instance: its space's id, its trees at
+/// the kind's paths, the Hub's paths put right in the command and the
+/// environment, its labels, no network and no capability.
+#[tokio::test]
+async fn an_instances_container_is_made_as_planned() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let id = spec.instance_id.clone();
+    let space = spec.space_id;
+    backend.start(spec.clone()).await.unwrap();
+    let name = container_name(&id);
+    let body = instance_body(&place, &name);
+    let uid = place.records.container_uid(space).await.unwrap().unwrap();
+    assert_eq!(body["user"], format!("{uid}:{uid}"));
+    assert_eq!(body["labels"][ROLE_LABEL], "instance");
+    assert_eq!(body["labels"][SPACE_LABEL], space.to_string());
+    assert_eq!(body["labels"][INSTANCE_LABEL], id.to_string());
+    assert!(
+        body["labels"][HUB_LABEL]
+            .as_str()
+            .unwrap()
+            .starts_with("hub-")
+    );
+    assert_eq!(body["cap_add"], json!([]));
+    assert_eq!(body["netns"]["nsmode"], "none");
+    let bundle_in = format!("{DATA_ROOT}/data/bundles/{space}/{id}");
+    let command: Vec<&str> = body["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let run = format!("{RUN_ROOT}/i/{id}");
+    assert_eq!(
+        command,
+        [
+            "exec",
+            "--env",
+            &format!("{run}/env"),
+            "--log",
+            &format!("{DATA_ROOT}/logs/{name}.log"),
+            "--exit",
+            &format!("{run}/exit"),
+            "--",
+            "/usr/bin/python3",
+            &format!("{bundle_in}/app.py"),
+        ]
+    );
+    assert_eq!(body["work_dir"], bundle_in);
+    let mounts: Vec<(String, bool)> = body["mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["type"] == "bind")
+        .map(|m| {
+            let ro = m["options"].as_array().unwrap().iter().any(|o| o == "ro");
+            (m["destination"].as_str().unwrap().to_owned(), !ro)
+        })
+        .collect();
+    for (path, writable) in [
+        (run.clone(), true),
+        (bundle_in.clone(), false),
+        (format!("{DATA_ROOT}/data/spaces/{space}"), true),
+        (format!("{DATA_ROOT}/logs/{name}.log"), true),
+    ] {
+        assert!(
+            mounts.contains(&(path.clone(), writable)),
+            "{path} in {mounts:?}"
+        );
+    }
+    // The secret is in the environment file, not in the body.
+    assert!(!body.to_string().contains("secret-of-the-spec-0451"));
+    let env = std::fs::read_to_string(place.instance_dir(&spec).join("env")).unwrap_or_default();
+    assert!(env.contains("APP_SECRET"), "{env}");
+    // The log is the Hub's, reached from the Hub's own place.
+    let link = openseat_exec::logs::instance_log(&place.settings.layout, &id);
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        place.trees.logs.join(format!("{name}.log"))
+    );
+    // The fake's conmon, alive; running once its socket is there.
+    stat(&place.host.proc_root, CONMON, "conmon", 7);
+    let instance = InstanceRef::new(id.clone());
+    assert_eq!(backend.status(&instance).await.unwrap(), Status::Starting);
+    std::fs::write(place.instance_dir(&spec).join("s"), "").unwrap();
+    assert_eq!(backend.status(&instance).await.unwrap(), Status::Running);
+    let listed = backend.list().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].metadata.as_ref().unwrap().space_id, space);
+    // Stopped: the container, its runtime directory and its bundle are gone.
+    backend
+        .stop(&instance, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(place.fake.id_of(&name).is_none());
+    assert!(!place.instance_dir(&spec).exists());
+    assert!(backend.list().await.unwrap().is_empty());
+}
+
+/// [4.3-F] A container whose conmon is gone is deleted with force and is
+/// lost only once its scope is empty or gone; until then it is not
+/// decided.
+#[tokio::test]
+async fn a_container_whose_conmon_is_gone_is_lost_once_its_scope_is_empty() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let instance = InstanceRef::new(spec.instance_id.clone());
+    let name = container_name(&spec.instance_id);
+    backend.start(spec.clone()).await.unwrap();
+    stat(&place.host.proc_root, CONMON, "conmon", 7);
+    std::fs::write(place.instance_dir(&spec).join("s"), "").unwrap();
+    assert_eq!(backend.status(&instance).await.unwrap(), Status::Running);
+    let id = place.fake.id_of(&name).unwrap();
+    // The scope, where Podman reports it, still holds a process after the
+    // delete with force.
+    place.fake.set(|k| k.scope_outlives = true);
+    let events = place
+        .host
+        .cgroup_root
+        .join(scope_of(&id).trim_start_matches('/'))
+        .join("cgroup.events");
+    assert!(
+        std::fs::read_to_string(&events)
+            .unwrap()
+            .contains("populated 1")
+    );
+    // conmon gone: deleted with force, and not decided.
+    std::fs::remove_dir_all(place.host.proc_root.join(CONMON.to_string())).unwrap();
+    let e = backend.status(&instance).await.unwrap_err();
+    assert!(e.message.contains("scope is not empty"), "{e}");
+    assert!(place.fake.id_of(&name).is_none(), "deleted with force");
+    assert!(place.fake.calls().iter().any(|c| c.starts_with("DELETE")));
+    // Listed as not ready meanwhile.
+    let listed = backend.list().await.unwrap();
+    assert!(
+        listed.is_empty() || listed[0].status == Status::Starting,
+        "{listed:?}"
+    );
+    // Empty: lost.
+    std::fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
+    place.fake.set(|k| k.scope_outlives = false);
+    assert_eq!(
+        backend.status(&instance).await.unwrap(),
+        Status::Exited {
+            code: None,
+            reason: ExitReason::Lost
+        }
+    );
+    // Another start time is another process: gone too.
+    let spec = place.spec(Network::Deny);
+    let instance = InstanceRef::new(spec.instance_id.clone());
+    backend.start(spec.clone()).await.unwrap();
+    std::fs::write(place.instance_dir(&spec).join("s"), "").unwrap();
+    stat(&place.host.proc_root, CONMON, "conmon", 7);
+    assert_eq!(backend.status(&instance).await.unwrap(), Status::Running);
+    stat(&place.host.proc_root, CONMON, "conmon", 8);
+    // Deleted with force, its scope is removed: lost at once (the scope was
+    // seen at its path, and its parent is read without it).
+    assert_eq!(
+        backend.status(&instance).await.unwrap(),
+        Status::Exited {
+            code: None,
+            reason: ExitReason::Lost
+        }
+    );
+}
+
+/// [4.3-F] An API that does not answer loses nothing: the status is an
+/// error, nothing is deleted, and it is running again once Podman
+/// answers.
+#[tokio::test]
+async fn an_api_that_does_not_answer_loses_nothing() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let instance = InstanceRef::new(spec.instance_id.clone());
+    backend.start(spec.clone()).await.unwrap();
+    stat(&place.host.proc_root, CONMON, "conmon", 7);
+    std::fs::write(place.instance_dir(&spec).join("s"), "").unwrap();
+    place.fake.set(|k| k.hang = true);
+    let e = backend.status(&instance).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeUnavailable, "{e}");
+    assert!(backend.list().await.is_err());
+    place.fake.set(|k| k.hang = false);
+    assert_eq!(backend.status(&instance).await.unwrap(), Status::Running);
+    assert!(
+        place
+            .fake
+            .id_of(&container_name(&spec.instance_id))
+            .is_some()
+    );
+}
+
+/// [4.3-F] A changed start time of the socket's peer marks every instance
+/// for replacement and shows the warning; each is lost once its scope is
+/// empty or gone.
+#[tokio::test]
+async fn a_restarted_user_manager_marks_every_instance() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    place.peer_started(100);
+    let backend = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let instance = InstanceRef::new(spec.instance_id.clone());
+    backend.start(spec.clone()).await.unwrap();
+    stat(&place.host.proc_root, CONMON, "conmon", 7);
+    std::fs::write(place.instance_dir(&spec).join("s"), "").unwrap();
+    assert_eq!(backend.status(&instance).await.unwrap(), Status::Running);
+    // The same pid, another start time.
+    place.peer_started(200);
+    backend.housekeeping().await.unwrap();
+    let note = backend.capabilities().note.unwrap_or_default();
+    assert!(note.contains("manager restarted"), "{note}");
+    assert!(note.contains(kind::RECOVER), "{note}");
+    // C137(2): the mark makes the kind look again. conmon alive: kept,
+    // nothing deleted.
+    assert_eq!(backend.status(&instance).await.unwrap(), Status::Running);
+    let name = container_name(&spec.instance_id);
+    let id = place.fake.id_of(&name).unwrap();
+    assert!(
+        !place
+            .fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("DELETE") && (c.contains(&id) || c.contains(&name)))
+    );
+    // Marked again, and its conmon cannot be told: busy, nothing deleted.
+    place.peer_started(300);
+    backend.housekeeping().await.unwrap();
+    std::fs::remove_dir_all(place.host.proc_root.join(CONMON.to_string())).unwrap();
+    place
+        .signals
+        .lock()
+        .unwrap()
+        .insert(i32::try_from(CONMON).unwrap(), Presence::Unknown);
+    let e = backend.status(&instance).await.unwrap_err();
+    assert!(e.message.contains("cannot be told"), "{e}");
+    assert!(place.fake.id_of(&name).is_some());
+    // Seen gone: deleted with force; its scope is gone, so it is lost.
+    place
+        .signals
+        .lock()
+        .unwrap()
+        .insert(i32::try_from(CONMON).unwrap(), Presence::NoSuch);
+    assert_eq!(
+        backend.status(&instance).await.unwrap(),
+        Status::Exited {
+            code: None,
+            reason: ExitReason::Lost
+        }
+    );
+    assert!(place.fake.id_of(&name).is_none());
+}
+
+/// [C137(2), F2 of the second review of 4.3-F] A container the kind
+/// deleted with force is noted with its scope in the Hub's own data
+/// directory, so that a Hub restarted meanwhile does not take Podman's
+/// "not found" for a loss while the scope still holds a process. The
+/// workload's runtime directory holds no part of it: emptied, the note
+/// still decides. Mutations caught: no note (the second object then
+/// answers lost at once), or the note in the runtime directory (emptying
+/// it removes the note).
+#[tokio::test]
+async fn a_force_deleted_container_is_decided_by_its_scope_after_a_restart() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let instance = InstanceRef::new(spec.instance_id.clone());
+    let name = container_name(&spec.instance_id);
+    backend.start(spec.clone()).await.unwrap();
+    stat(&place.host.proc_root, CONMON, "conmon", 7);
+    std::fs::write(place.instance_dir(&spec).join("s"), "").unwrap();
+    assert_eq!(backend.status(&instance).await.unwrap(), Status::Running);
+    let id = place.fake.id_of(&name).unwrap();
+    place.fake.set(|k| k.scope_outlives = true);
+    std::fs::remove_dir_all(place.host.proc_root.join(CONMON.to_string())).unwrap();
+    assert!(backend.status(&instance).await.is_err());
+    assert!(place.fake.id_of(&name).is_none(), "deleted with force");
+    // The workload empties its runtime directory, as it may.
+    for entry in std::fs::read_dir(place.instance_dir(&spec)).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    // The Hub restarts: a second object, with nothing in memory.
+    let second = established(&place).await;
+    let e = second.status(&instance).await.unwrap_err();
+    assert!(e.message.contains("scope is not empty"), "{e}");
+    // The housekeeping keeps the runtime directory and the note meanwhile.
+    second.housekeeping().await.unwrap();
+    assert!(place.instance_dir(&spec).exists());
+    let notes = place
+        .settings
+        .layout
+        .data_dir()
+        .join(openseat_exec::podman::rundir::DELETED_DIR);
+    let note = notes.join(spec.instance_id.as_str());
+    assert!(note.exists());
+    // A note with a second link is not the Hub's alone: refused, never
+    // taken as none.
+    std::fs::hard_link(&note, notes.join("other")).unwrap();
+    let e = second.status(&instance).await.unwrap_err();
+    assert!(e.message.contains("cannot be read"), "{e}");
+    std::fs::remove_file(notes.join("other")).unwrap();
+    // Empty: lost.
+    let events = place
+        .host
+        .cgroup_root
+        .join(scope_of(&id).trim_start_matches('/'))
+        .join("cgroup.events");
+    std::fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
+    assert_eq!(
+        second.status(&instance).await.unwrap(),
+        Status::Exited {
+            code: None,
+            reason: ExitReason::Lost
+        }
+    );
+    // Then the housekeeping removes the runtime directory and the note.
+    second.housekeeping().await.unwrap();
+    assert!(!place.instance_dir(&spec).exists());
+    assert!(!note.exists());
+}
+
+/// [4.3-F] An address of the host missing from the rules refuses an
+/// allowed network's start, before anything is made.
+#[tokio::test]
+async fn an_address_missing_from_the_rules_refuses_an_allowed_start() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    backend.start(place.spec(Network::Allow)).await.unwrap();
+    place
+        .addresses
+        .lock()
+        .unwrap()
+        .push("198.51.100.9".parse().unwrap());
+    let creates = place.fake.bodies().len();
+    let e = backend.start(place.spec(Network::Allow)).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(e.message.contains("198.51.100.9"), "{e}");
+    assert_eq!(place.fake.bodies().len(), creates, "nothing was made");
+    // The slice without its ranges: refused too.
+    place.addresses.lock().unwrap().pop();
+    place
+        .props
+        .lock()
+        .unwrap()
+        .remove(&(format!("user-{}.slice", me()), "IPAddressDeny"));
+    let e = backend.start(place.spec(Network::Allow)).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+}
+
+/// [4.3-F] An exit record that is a link, a FIFO or another owner's file
+/// is ignored, and the status is taken from Podman.
+#[tokio::test]
+async fn an_exit_record_that_is_not_the_spaces_is_ignored() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    // A record that would claim signal 9, which Podman's 137 agrees with.
+    let record = openseat_shim::exit::ExitRecord {
+        status: None,
+        signal: Some(9),
+        oom_kills: 0,
+        deadline: false,
+        failed: None,
+    }
+    .to_text();
+    for how in ["link", "fifo", "other owner"] {
+        let spec = place.spec(Network::Deny);
+        let instance = InstanceRef::new(spec.instance_id.clone());
+        backend.start(spec.clone()).await.unwrap();
+        let dir = place.instance_dir(&spec);
+        let exit = dir.join("exit");
+        let _ = std::fs::remove_file(&exit);
+        match how {
+            "link" => {
+                let real = place
+                    .root
+                    .path()
+                    .join(format!("record-{}", spec.instance_id));
+                std::fs::write(&real, &record).unwrap();
+                std::os::unix::fs::symlink(&real, &exit).unwrap();
+            }
+            "fifo" => rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &exit,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o644),
+                0,
+            )
+            .unwrap(),
+            // The test's own file: not the space's host id.
+            _ => std::fs::write(&exit, &record).unwrap(),
+        }
+        place.fake.end(&container_name(&spec.instance_id), 137);
+        assert_eq!(
+            backend.status(&instance).await.unwrap(),
+            Status::Exited {
+                code: Some(137),
+                reason: ExitReason::Exited
+            },
+            "{how}"
+        );
+    }
+}
+
+/// [4.3-F] Housekeeping removes what a start left: a container that never
+/// started, a runtime directory and a log of no container.
+#[tokio::test]
+async fn housekeeping_removes_leftovers() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let hub = instance_body(&place, &{
+        let spec = place.spec(Network::Deny);
+        backend.start(spec.clone()).await.unwrap();
+        container_name(&spec.instance_id)
+    })["labels"][HUB_LABEL]
+        .clone();
+    let left = openseat_types::id::InstanceId::new();
+    let left_name = container_name(&left);
+    place.fake.plant(
+        &left_name,
+        json!({HUB_LABEL: hub, ROLE_LABEL: "instance", INSTANCE_LABEL: left.to_string()}),
+        "created",
+    );
+    let orphan = openseat_types::id::InstanceId::new();
+    std::fs::create_dir(place.trees.run_i.join(orphan.as_str())).unwrap();
+    let log = place
+        .trees
+        .logs
+        .join(format!("{}.log", container_name(&orphan)));
+    std::fs::write(&log, "old").unwrap();
+    // Another Hub's container is left alone.
+    place.fake.plant(
+        "openseat-other",
+        json!({HUB_LABEL: "hub-other", ROLE_LABEL: "instance"}),
+        "created",
+    );
+    backend.housekeeping().await.unwrap();
+    assert!(place.fake.id_of(&left_name).is_none());
+    assert!(place.fake.id_of("openseat-other").is_some());
+    // ... and named (C134(2)).
+    let note = backend.capabilities().note.unwrap_or_default();
+    assert!(note.contains("openseat-other"), "{note}");
+    assert!(!place.trees.run_i.join(orphan.as_str()).exists());
+    assert!(!log.exists());
+    // The running instance keeps everything.
+    assert_eq!(backend.list().await.unwrap().len(), 1);
+}
+
+/// [4.3-F] Every id of `space_uids` held: `backend.uids_exhausted`, and
+/// nothing is made.
+#[tokio::test]
+async fn a_start_past_the_last_space_id_is_uids_exhausted() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    place.settings.podman.space_uids = (2000, 2000);
+    let backend = established(&place).await;
+    backend.start(place.spec(Network::Deny)).await.unwrap();
+    let creates = place.fake.bodies().len();
+    let e = backend.start(place.spec(Network::Deny)).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendUidsExhausted, "{e}");
+    assert_eq!(place.fake.bodies().len(), creates);
+}
+
+/// [4.3-F] A start whose image Podman does not hold is
+/// `backend.image_missing`, and nothing is made.
+#[tokio::test]
+async fn a_missing_image_is_image_missing() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    place.fake.set(|k| k.image_missing = true);
+    let e = backend.start(place.spec(Network::Deny)).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendImageMissing, "{e}");
+}
+
+/// [4.3-F] C125(2): a stored id outside `space_uids` refuses the
+/// establishment.
+#[tokio::test]
+async fn a_stored_id_outside_the_range_refuses_establishment() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    place.records.set_container_uid(&StoredUid {
+        space: SpaceId::new(),
+        uid: 70_000,
+        releasing: false,
+    });
+    let backend = place.backend();
+    let e = backend.establish().await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(e.message.contains("70000"), "{e}");
+    assert!(all_pending(&backend));
+}
+
+// ---------------------------------------------------------------------
+// A space's removal (C132(3))
+
+/// [4.3-F] A space's removal finds what is its by ownership: its
+/// containers by its label (this Hub's only), the runtime and socket
+/// directories that name its host id, and its trees by the maintenance's
+/// `remove-owned`; another space's are left.
+#[tokio::test]
+async fn a_spaces_removal_finds_what_is_its_by_ownership() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let space = spec.space_id;
+    backend.start(spec.clone()).await.unwrap();
+    backend
+        .hub_socket_dir(space, &spec.instance_id)
+        .await
+        .unwrap();
+    let other = place.spec(Network::Deny);
+    backend.start(other.clone()).await.unwrap();
+    // Another installation's container of the same space is not this
+    // Hub's: never touched, and the space is not removed while it is
+    // there (C134(2)); everything of this Hub's is removed meanwhile.
+    place.fake.plant(
+        "openseat-elsewhere",
+        json!({HUB_LABEL: "hub-other", SPACE_LABEL: space.to_string(), ROLE_LABEL: "instance"}),
+        "running",
+    );
+    let e = backend.remove_space(space).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(e.message.contains("openseat-elsewhere"), "{e}");
+    assert!(
+        place
+            .fake
+            .id_of(&container_name(&spec.instance_id))
+            .is_none()
+    );
+    assert!(place.fake.id_of("openseat-elsewhere").is_some());
+    assert!(
+        place
+            .fake
+            .id_of(&container_name(&other.instance_id))
+            .is_some()
+    );
+    assert!(!place.instance_dir(&spec).exists());
+    assert!(!place.trees.run_h.join(spec.instance_id.as_str()).exists());
+    assert!(place.instance_dir(&other).exists());
+    // Gone: the removal succeeds.
+    place.fake.remove("openseat-elsewhere");
+    backend.remove_space(space).await.unwrap();
+    let uid = place.records.container_uid(space).await.unwrap().unwrap();
+    assert!(
+        place.fake.bodies().iter().any(|b| {
+            let words: Vec<&str> = b["command"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            words.contains(&"remove-owned") && words.contains(&uid.to_string().as_str())
+        }),
+        "no remove-owned of {uid}"
+    );
+    // A space that never had an id: nothing to do.
+    backend.remove_space(SpaceId::new()).await.unwrap();
+}
+
+// ---------------------------------------------------------------------
+// The first review's fixes (C134)
+
+/// [C134(1), C134(9)] The Hub's unit as packaged: `ProtectProc=invisible`
+/// hides conmon's entry under `/proc`, and signal 0 and the cgroup still
+/// see it. A Hub that starts with a live instance (the record taken)
+/// tests its sources on that instance and deletes nothing at its first
+/// status check; with signal 0 unknown too, the cgroup alone decides
+/// nothing is gone. Mutation caught: a conmon not found under `/proc`
+/// taken as gone (the instance is then deleted with force).
+#[tokio::test]
+async fn the_packaged_unit_with_a_live_instance_deletes_nothing() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    // The Hub sees no process of the runtime user's under /proc.
+    std::fs::remove_dir_all(place.host.proc_root.join(PROBE_CONMON.to_string())).unwrap();
+    place.signals.lock().unwrap().extend([
+        (PROBE_CONMON as i32, Presence::There),
+        (CONMON as i32, Presence::There),
+    ]);
+    let first = place.backend();
+    let caps = first.establish().await.unwrap();
+    let note = caps.note.clone().unwrap_or_default();
+    assert!(
+        note.contains("decided from: kill(pid, 0), the container's cgroup"),
+        "{note}"
+    );
+    let spec = place.spec(Network::Deny);
+    let instance = InstanceRef::new(spec.instance_id.clone());
+    let name = container_name(&spec.instance_id);
+    first.start(spec.clone()).await.unwrap();
+    std::fs::write(place.instance_dir(&spec).join("s"), "").unwrap();
+    assert_eq!(first.status(&instance).await.unwrap(), Status::Running);
+    let last = LastEstablished {
+        hub_version: openseat_types::VERSION.to_owned(),
+        kind_version: first.kind_version(),
+        capabilities: caps,
+    };
+    drop(first);
+    // The Hub restarts with the instance running: the record is taken.
+    let second = place.backend();
+    assert!(!second.establish_needed(Some(last.clone())).await);
+    let started = place.fake.probes_started().len();
+    let caps = second.establish().await.unwrap();
+    assert_eq!(place.fake.probes_started().len(), started);
+    assert!(
+        caps.note
+            .unwrap_or_default()
+            .contains("decided from: kill(pid, 0), the container's cgroup")
+    );
+    assert_eq!(second.status(&instance).await.unwrap(), Status::Running);
+    // Signal 0 answers nothing it can be sure of: still nothing is gone.
+    place
+        .signals
+        .lock()
+        .unwrap()
+        .insert(CONMON as i32, Presence::Unknown);
+    assert_eq!(second.status(&instance).await.unwrap(), Status::Running);
+    assert!(place.fake.id_of(&name).is_some());
+    assert!(
+        !place
+            .fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("DELETE") && c.contains(&place.fake.id_of(&name).unwrap())),
+        "{:?}",
+        place.fake.calls()
+    );
+    assert_eq!(second.list().await.unwrap().len(), 1);
+}
+
+/// [C134(1)] No source of liveness sees the live probe: the kind refuses
+/// to start and names the settings of the Hub's unit that hide them.
+/// Mutation caught: establishment that does not test the sources (it then
+/// succeeds).
+#[tokio::test]
+async fn a_hub_that_sees_no_source_of_liveness_is_refused() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    std::fs::remove_dir_all(place.host.proc_root.join(PROBE_CONMON.to_string())).unwrap();
+    place
+        .signals
+        .lock()
+        .unwrap()
+        .insert(PROBE_CONMON as i32, Presence::NoSuch);
+    place.fake.set(|k| k.scopes_hidden = true);
+    let backend = place.backend();
+    let e = backend.establish().await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    for setting in ["ProtectProc", "PrivatePIDs", "ProtectControlGroups"] {
+        assert!(e.message.contains(setting), "{setting}: {e}");
+    }
+    // The live probe was deleted.
+    assert!(
+        !place
+            .fake
+            .alive_names()
+            .iter()
+            .any(|n| n.starts_with("openseat-probe-"))
+    );
+    // One source is enough: the cgroup alone.
+    place.fake.set(|k| k.scopes_hidden = false);
+    let backend = place.backend();
+    let caps = backend.establish().await.unwrap();
+    assert!(
+        caps.note
+            .unwrap_or_default()
+            .contains("decided from: the container's cgroup"),
+    );
+}
+
+/// [C134(2), C134(9)] The installation id is kept with the Hub's data,
+/// not taken from how its path is written: the data directory spelled
+/// otherwise keeps every container the Hub's. Mutation caught: a label
+/// derived from the data directory's text (the instance is then foreign
+/// and never adopted).
+#[tokio::test]
+async fn a_changed_spelling_of_the_data_directory_keeps_every_container() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    let first = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let instance = InstanceRef::new(spec.instance_id.clone());
+    first.start(spec.clone()).await.unwrap();
+    stat(&place.host.proc_root, CONMON, "conmon", 7);
+    std::fs::write(place.instance_dir(&spec).join("s"), "").unwrap();
+    assert_eq!(first.status(&instance).await.unwrap(), Status::Running);
+    drop(first);
+    let data = place.settings.layout.data_dir().to_path_buf();
+    let id = std::fs::read_to_string(data.join(kind::INSTALLATION_FILE)).unwrap();
+    // Through a link, with a `.` and a trailing slash.
+    let link = place.root.path().join("data-link");
+    std::os::unix::fs::symlink(&data, &link).unwrap();
+    for spelled in [
+        link.join("."),
+        PathBuf::from(format!("{}/", data.display())),
+    ] {
+        place.settings.layout = Layout::new(spelled, place.root.path().join("hub-run"));
+        let backend = established(&place).await;
+        assert_eq!(backend.status(&instance).await.unwrap(), Status::Running);
+        assert_eq!(backend.list().await.unwrap().len(), 1);
+        backend.housekeeping().await.unwrap();
+        assert!(
+            place
+                .fake
+                .id_of(&container_name(&spec.instance_id))
+                .is_some()
+        );
+        let note = backend.capabilities().note.unwrap_or_default();
+        assert!(!note.contains("another installation id"), "{note}");
+    }
+    // Made once, never again.
+    assert_eq!(
+        std::fs::read_to_string(data.join(kind::INSTALLATION_FILE)).unwrap(),
+        id
+    );
+}
+
+/// [C134(2), C134(9)] A container of another installation that names a
+/// space blocks its start (before anything is made) and is named in the
+/// capabilities' note. Mutation caught: `may_start` without the look for
+/// other installations' containers.
+#[tokio::test]
+async fn a_foreign_container_blocks_the_start_of_its_space() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let space = SpaceId::new();
+    place.fake.plant(
+        "openseat-foreign",
+        json!({HUB_LABEL: "hub-00000000000000000000000000000000", SPACE_LABEL: space.to_string(), ROLE_LABEL: "instance"}),
+        "running",
+    );
+    let backend = established(&place).await;
+    let note = backend.capabilities().note.unwrap_or_default();
+    assert!(
+        note.contains(&format!("openseat-foreign (space {space})")),
+        "{note}"
+    );
+    let creates = place.fake.bodies().len();
+    let e = backend
+        .start(place.spec_in(space, Network::Deny))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(e.message.contains("openseat-foreign"), "{e}");
+    assert_eq!(place.fake.bodies().len(), creates, "nothing was made");
+    // Another space starts.
+    backend.start(place.spec(Network::Deny)).await.unwrap();
+    // Gone: the space starts.
+    place.fake.remove("openseat-foreign");
+    backend
+        .start(place.spec_in(space, Network::Deny))
+        .await
+        .unwrap();
+}
+
+/// [C134(3), C134(9)] A start of a space while its removal runs is
+/// refused; a removal waits for a start under way and removes what it
+/// made; once the removal ended the space may start again. Mutation
+/// caught: no mark at the removal's start (the start then succeeds and
+/// its container outlives the removal).
+#[tokio::test]
+async fn a_start_during_a_removal_is_refused() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let space = spec.space_id;
+    backend.start(spec.clone()).await.unwrap();
+    // The removal is under way (its maintenance runs) when the start comes.
+    let later = place.spec_in(space, Network::Deny);
+    let (removed, started) = tokio::join!(backend.remove_space(space), async {
+        tokio::task::yield_now().await;
+        backend.start(later.clone()).await
+    });
+    removed.unwrap();
+    let e = started.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(e.message.contains("being removed"), "{e}");
+    assert!(
+        place
+            .fake
+            .id_of(&container_name(&later.instance_id))
+            .is_none()
+    );
+    // The other way round: a start under way, then the removal, which
+    // waits for it to end: the start is refused at its next step (before
+    // its create or its start), or it ends first and the removal removes
+    // what it made. Either way nothing of it is left.
+    let again = place.spec_in(space, Network::Deny);
+    let (started, removed) = tokio::join!(backend.start(again.clone()), async {
+        tokio::task::yield_now().await;
+        backend.remove_space(space).await
+    });
+    removed.unwrap();
+    if let Err(e) = started {
+        assert!(e.message.contains("being removed"), "{e}");
+    }
+    assert!(
+        place
+            .fake
+            .id_of(&container_name(&again.instance_id))
+            .is_none()
+    );
+    // The removal ended: the space may come back.
+    backend
+        .start(place.spec_in(space, Network::Deny))
+        .await
+        .unwrap();
+}
+
+/// [C134(5), C134(9)] The record is taken only when nothing that could
+/// change an answer changed: each of the set-up's files, the entry, the
+/// images, the host's addresses, the user manager's start, the boot and
+/// Podman's version, changed alone, makes the Hub probe again; a record
+/// with an answer that was not `Tested` or `Derived` is never taken.
+/// Mutation caught: a key without one of these parts (that case then
+/// takes the record).
+#[tokio::test]
+async fn each_key_of_the_record_changed_alone_probes_again() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    let first = place.backend();
+    let caps = first.establish().await.unwrap();
+    let last = LastEstablished {
+        hub_version: openseat_types::VERSION.to_owned(),
+        kind_version: first.kind_version(),
+        capabilities: caps.clone(),
+    };
+    drop(first);
+    let taken = |place: &Place| {
+        let last = last.clone();
+        let backend = place.backend();
+        async move { !backend.establish_needed(Some(last)).await }
+    };
+    assert!(taken(&place).await);
+    let etc = place.root.path().join("etc");
+    for file in [
+        "podman-setup",
+        "containers.conf",
+        "mounts.conf",
+        "seccomp.json",
+    ] {
+        let path = etc.join(file);
+        let before = std::fs::read(&path).unwrap();
+        // Another text; for the set-up's file, of the same version.
+        let mut changed = before.clone();
+        changed.push(b'\n');
+        std::fs::write(&path, &changed).unwrap();
+        assert!(!taken(&place).await, "{file}");
+        std::fs::write(&path, &before).unwrap();
+        assert!(taken(&place).await, "{file} put back");
+    }
+    // The entry, and the images.
+    let settings = place.settings.clone();
+    place.settings.podman.space_uids.1 -= 1;
+    assert!(!taken(&place).await, "the entry");
+    place.settings = settings.clone();
+    place.settings.images[0]
+        .tools
+        .insert("t".into(), PathBuf::from("/usr/bin/t"));
+    assert!(!taken(&place).await, "the images");
+    place.settings = settings;
+    assert!(taken(&place).await);
+    // The host's addresses.
+    place
+        .addresses
+        .lock()
+        .unwrap()
+        .push("198.51.100.9".parse().unwrap());
+    assert!(!taken(&place).await, "the addresses");
+    place.addresses.lock().unwrap().pop();
+    // The user manager's start.
+    let key = (
+        format!("user@{}.service", me()),
+        "ExecMainStartTimestampMonotonic",
+    );
+    let started = place.props.lock().unwrap()[&key].clone();
+    place
+        .props
+        .lock()
+        .unwrap()
+        .insert(key.clone(), "5000001".into());
+    assert!(!taken(&place).await, "the manager's start");
+    place.props.lock().unwrap().insert(key, started);
+    // The boot.
+    let boot = place.root.path().join("boot_id");
+    let before = std::fs::read(&boot).unwrap();
+    std::fs::write(&boot, "0b7c3f5e-0000-4000-8000-000000000002\n").unwrap();
+    assert!(!taken(&place).await, "the boot");
+    std::fs::write(&boot, &before).unwrap();
+    // Podman's version.
+    place.fake.set(|k| k.version = "4.9.4".into());
+    assert!(!taken(&place).await, "Podman's version");
+    place.fake.set(|k| k.version = "4.9.3".into());
+    assert!(taken(&place).await, "all put back");
+    // A record that holds an answer not tested: never taken.
+    let mut pending = last.clone();
+    pending.capabilities.protections[0].instances = Established::pending("no answer");
+    assert!(place.backend().establish_needed(Some(pending)).await);
+    let mut refused = last.clone();
+    refused.capabilities.note = Some(format!("x. {ALLOW_REFUSED} until y"));
+    assert!(place.backend().establish_needed(Some(refused)).await);
+}
+
+/// [C134(6), C134(9)] A probe that gives no answer leaves its protection
+/// `Pending`, never `Tested` and never "refused as it should be": each
+/// probe of the table silent alone, and the memory probe's kill (it gives
+/// no answer when killed) not counted in its own cgroup while the
+/// manager's count rises (C137(6), F9 of the second review of 4.3-F).
+/// Mutation caught: an attempt without an answer judged `Refused` (the
+/// protection is then `Tested`), or the kill judged by the manager's count.
+#[tokio::test]
+async fn a_silent_probe_leaves_its_protection_pending() {
+    if as_root() {
+        return;
+    }
+    for (mode, protections) in [
+        ("userns", &[Protection::FsIsolation][..]),
+        ("open", &[Protection::FsIsolation]),
+        ("labels", &[Protection::FsIsolation]),
+        (
+            "write",
+            &[Protection::FsIsolation, Protection::PeerIsolation],
+        ),
+        ("ids", &[Protection::DistinctIdentity]),
+        ("cpu", &[Protection::ResourceLimits]),
+        ("fork", &[Protection::ResourceLimits]),
+        ("links", &[Protection::NetworkPolicy]),
+        ("net", &[Protection::NetworkPolicy]),
+        ("memory", &[Protection::ResourceLimits]),
+        ("uncounted", &[Protection::ResourceLimits]),
+    ] {
+        let place = Place::new();
+        if mode == "uncounted" {
+            place
+                .fake
+                .set(|k| k.memory = MemoryEnd::ChildKilledUncounted);
+        } else {
+            place.fake.set(|k| k.silent = vec![mode.to_owned()]);
+        }
+        let backend = place.backend();
+        let caps = backend.establish().await.unwrap();
+        for report in &caps.protections {
+            let silent = protections.contains(&report.protection);
+            if silent {
+                assert!(
+                    matches!(report.instances, Established::Pending { .. }),
+                    "{mode}: {report:?}"
+                );
+            } else if report.protection != Protection::SurvivesHubRestart {
+                assert_eq!(report.instances, Established::Tested, "{mode}: {report:?}");
+            }
+        }
+        // The allowed network not shown: `allow` refused.
+        if mode == "net" {
+            assert!(caps.note.unwrap_or_default().contains(ALLOW_REFUSED));
+        }
+        // And such a record is never taken.
+        let last = LastEstablished {
+            hub_version: openseat_types::VERSION.to_owned(),
+            kind_version: backend.kind_version(),
+            capabilities: Backend::capabilities(&backend),
+        };
+        assert!(place.backend().establish_needed(Some(last)).await, "{mode}");
+    }
+}
+
+/// [C137(6)] The memory probe is judged by evidence that is its own: its
+/// allocating child killed with the kill counted in the probe's own cgroup
+/// is `Tested`, even though Podman's `OOMKilled` is false (as a real
+/// Podman 4.9.3 showed); without the count it is `Pending`; a child that
+/// held all it asked is `Missing`; with no answer at all, only Podman's
+/// `OOMKilled` makes the kill one for memory. The manager's count rises in
+/// every case and decides nothing. Mutations caught: the kill judged
+/// without the probe's own count, the old judgment by `OOMKilled` alone
+/// (the first case fails), and a child that survived taken as refused.
+#[tokio::test]
+async fn the_memory_probe_is_judged_by_its_own_evidence() {
+    if as_root() {
+        return;
+    }
+    for (end, expected) in [
+        (MemoryEnd::ChildKilled, "tested"),
+        (MemoryEnd::ChildKilledUncounted, "pending"),
+        (MemoryEnd::ChildSurvived, "missing"),
+        (MemoryEnd::WholeKilled(true), "tested"),
+        (MemoryEnd::WholeKilled(false), "pending"),
+    ] {
+        let place = Place::new();
+        place.fake.set(|k| k.memory = end);
+        let caps = place.backend().establish().await.unwrap();
+        let report = caps
+            .protections
+            .iter()
+            .find(|r| r.protection == Protection::ResourceLimits)
+            .unwrap();
+        let found = match &report.instances {
+            Established::Tested => "tested",
+            Established::Pending { .. } => "pending",
+            Established::Missing { .. } => "missing",
+            other => panic!("{end:?}: {other:?}"),
+        };
+        assert_eq!(found, expected, "{end:?}: {report:?}");
+        // An answer that cannot be judged says what the probe and Podman
+        // said.
+        if let Established::Pending { reason } = &report.instances {
+            assert!(reason.contains("its answer: "), "{end:?}: {reason}");
+            assert!(reason.contains("Podman: status "), "{end:?}: {reason}");
+        }
+    }
+}
+
+/// [C134(6)] Probe containers are labelled with the Hub's id and their
+/// maker, and the housekeeping removes those whose maker is gone; a living
+/// maker's are left. Mutation caught: the housekeeping skipping probes.
+#[tokio::test]
+async fn housekeeping_removes_the_probes_of_a_maker_that_is_gone() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let probe = place
+        .fake
+        .bodies()
+        .into_iter()
+        .find(|b| b["labels"][ROLE_LABEL] == "probe")
+        .unwrap();
+    let hub = probe["labels"][HUB_LABEL].clone();
+    let maker = probe["labels"]["openseat.maker"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        maker.starts_with(&format!("{}-", std::process::id())),
+        "{maker}"
+    );
+    place.fake.plant(
+        "openseat-probe-gone",
+        json!({HUB_LABEL: hub, ROLE_LABEL: "probe", "openseat.maker": "99999999-1-0badc0de"}),
+        "exited",
+    );
+    let pid = std::process::id();
+    let start =
+        openseat_exec::podman::lifetime::read_process(Path::new("/proc"), i64::from(pid), None)
+            .unwrap()
+            .start_time;
+    place.fake.plant(
+        "openseat-probe-living",
+        json!({HUB_LABEL: hub, ROLE_LABEL: "probe", "openseat.maker": format!("{pid}-{start}-0badc0de")}),
+        "exited",
+    );
+    // One of this backend's own, held by no establishment.
+    place.fake.plant(
+        "openseat-probe-mine",
+        json!({HUB_LABEL: hub, ROLE_LABEL: "probe", "openseat.maker": maker}),
+        "exited",
+    );
+    backend.housekeeping().await.unwrap();
+    assert!(place.fake.id_of("openseat-probe-gone").is_none());
+    assert!(place.fake.id_of("openseat-probe-mine").is_none());
+    assert!(place.fake.id_of("openseat-probe-living").is_some());
+}
+
+/// [C134(6), 4.3-F on a real Podman] Through pasta a target the cgroup's
+/// filter refuses gives the container no answer (`ETIMEDOUT`), never
+/// `EPERM`; no route is not reached either. Those are judged not reached:
+/// `network_policy` is `Tested`, `allow` is not refused and the record is
+/// taken at the next start. A reset (`ECONNREFUSED`) came from somewhere:
+/// unknown. Mutation caught: only `EPERM` taken as not reached (the real
+/// host's answer leaves `network_policy` pending and every start probes
+/// again).
+#[tokio::test]
+async fn an_allowed_network_that_gets_no_answer_through_pasta_is_not_reached() {
+    if as_root() {
+        return;
+    }
+    for (errno, judged) in [
+        ("ETIMEDOUT", true),
+        ("ENETUNREACH", true),
+        ("ECONNREFUSED", false),
+    ] {
+        let place = Place::new();
+        place.fake.set(|k| k.net_errno = errno);
+        let backend = place.backend();
+        let caps = backend.establish().await.unwrap();
+        let net = caps
+            .protections
+            .iter()
+            .find(|r| r.protection == Protection::NetworkPolicy)
+            .unwrap();
+        let note = caps.note.clone().unwrap_or_default();
+        if judged {
+            assert_eq!(net.instances, Established::Tested, "{errno}: {net:?}");
+            assert!(!note.contains(ALLOW_REFUSED), "{errno}: {note}");
+            let last = LastEstablished {
+                hub_version: openseat_types::VERSION.to_owned(),
+                kind_version: backend.kind_version(),
+                capabilities: caps.clone(),
+            };
+            assert!(
+                !place.backend().establish_needed(Some(last)).await,
+                "{errno}: the record is taken"
+            );
+        } else {
+            assert!(
+                matches!(net.instances, Established::Pending { .. }),
+                "{errno}: {net:?}"
+            );
+            assert!(note.contains(ALLOW_REFUSED), "{errno}: {note}");
+        }
+    }
+}
+
+/// [4.3-F, the conformance suite] `path_in_instance` answers what the
+/// kind made: the working directory of the create body (the instance's
+/// own copy of the bundle), the runtime directory and the socket where the
+/// container has them, and a path the spec does not name unchanged.
+/// Mutation caught: an answer by another rule than the create body's.
+#[tokio::test]
+async fn the_paths_of_an_instance_are_where_its_container_has_them() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let id = spec.instance_id.clone();
+    backend.start(spec.clone()).await.unwrap();
+    let body = instance_body(&place, &container_name(&id));
+    let workdir = backend.path_in_instance(&spec, &spec.workdir);
+    assert_eq!(body["work_dir"], workdir.to_string_lossy().as_ref());
+    assert_eq!(
+        workdir,
+        Path::new(&format!("{DATA_ROOT}/data/bundles/{}/{id}", spec.space_id))
+    );
+    let layout = &place.settings.layout;
+    assert_eq!(
+        backend.path_in_instance(&spec, &layout.instance_run_dir(&id)),
+        Path::new(&format!("{RUN_ROOT}/i/{id}"))
+    );
+    let socket = backend.path_in_instance(&spec, &layout.instance_socket(&id));
+    assert!(
+        socket.starts_with(format!("{RUN_ROOT}/i/{id}")),
+        "{}",
+        socket.display()
+    );
+    assert_eq!(
+        backend.path_in_instance(&spec, Path::new("/etc/hostname")),
+        Path::new("/etc/hostname")
+    );
+}
+
+/// [4.3-F, A1 of the sixth run on a real Podman] A stop of an instance
+/// that ignores `TERM` sends `TERM` at once and `KILL` once its grace has
+/// passed, measured from the stop request: never before, and not much
+/// after, also for a grace shorter than a second. Mutation caught: the
+/// stop handed to Podman's own stop (whole seconds; no kill of the kind's
+/// at the grace), or a kill before the grace.
+#[tokio::test]
+async fn a_stop_kills_only_once_its_grace_has_passed() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    place.fake.set(|k| k.ignores_term = true);
+    for grace in [Duration::from_millis(800), Duration::from_millis(1300)] {
+        let spec = place.spec(Network::Deny);
+        let name = container_name(&spec.instance_id);
+        let instance = backend.start(spec.clone()).await.unwrap();
+        let asked = std::time::Instant::now();
+        backend.stop(&instance, grace).await.unwrap();
+        let took = asked.elapsed();
+        let timed = place.fake.timed();
+        let at = |what: &str| {
+            timed
+                .iter()
+                .find(|(_, call)| call == &format!("POST /containers/{name}/kill?signal={what}"))
+                .map(|(when, _)| when.duration_since(asked))
+        };
+        let term = at("15").expect("TERM is sent");
+        let kill = at("9").expect("KILL is sent once TERM did not end it");
+        assert!(term < grace, "TERM came after {term:?}");
+        assert!(
+            kill >= grace,
+            "KILL came after {kill:?}, before the grace {grace:?}"
+        );
+        assert!(
+            kill < grace + Duration::from_millis(500),
+            "KILL came after {kill:?}, long after the grace {grace:?}"
+        );
+        assert!(took >= grace, "the stop took {took:?}");
+        assert!(
+            !timed
+                .iter()
+                .any(|(_, call)| call.contains(&format!("{name}/stop"))),
+            "Podman's own stop is not used: {timed:?}"
+        );
+        assert!(place.fake.id_of(&name).is_none());
+    }
+    // One that ends on TERM is not killed.
+    place.fake.set(|k| k.ignores_term = false);
+    let spec = place.spec(Network::Deny);
+    let name = container_name(&spec.instance_id);
+    let instance = backend.start(spec).await.unwrap();
+    backend
+        .stop(&instance, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let timed = place.fake.timed();
+    assert!(
+        timed
+            .iter()
+            .any(|(_, c)| c == &format!("POST /containers/{name}/kill?signal=15"))
+    );
+    assert!(
+        !timed
+            .iter()
+            .any(|(_, c)| c == &format!("POST /containers/{name}/kill?signal=9"))
+    );
+}
+
+/// [4.3-F, A2 of the sixth run on a real Podman] A start with the id of
+/// an instance that runs is refused and touches nothing of it: its
+/// container is not deleted, no maintenance runs (which would remove its
+/// bundle copy), its runtime directory and environment file stay, it is
+/// still listed and its status is unchanged.
+/// Mutation caught: no check of the id before the start makes anything
+/// (the refused start's clean-up then removes the first's directories).
+#[tokio::test]
+async fn a_second_start_of_an_id_in_use_touches_nothing_of_the_first() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let id = spec.instance_id.clone();
+    let name = container_name(&id);
+    let instance = backend.start(spec.clone()).await.unwrap();
+    stat(&place.host.proc_root, CONMON, "conmon", 7);
+    std::fs::write(place.instance_dir(&spec).join("s"), "").unwrap();
+    assert_eq!(backend.status(&instance).await.unwrap(), Status::Running);
+    let other = established(&place).await;
+    let calls = place.fake.calls().len();
+    let creates = place.fake.bodies().len();
+
+    let mut again = place.spec_in(spec.space_id, Network::Deny);
+    again.instance_id = id.clone();
+    again.metadata.instance_id = id.clone();
+    let e = backend.start(again.clone()).await.unwrap_err();
+    assert!(e.message.contains("used once"), "{e}");
+    // A second object, as after a restart of the Hub, holds nothing in
+    // memory: the container and the runtime directory refuse it.
+    let e = other.start(again).await.unwrap_err();
+    assert!(e.message.contains("used once"), "{e}");
+
+    let after: Vec<String> = place.fake.calls()[calls..].to_vec();
+    assert!(
+        !after.iter().any(|c| c.starts_with("DELETE")),
+        "nothing is deleted: {after:?}"
+    );
+    // No container is made, a maintenance container (which would remove
+    // the bundle copy) included.
+    assert_eq!(place.fake.bodies().len(), creates, "nothing is made");
+    assert!(place.fake.id_of(&name).is_some());
+    assert!(place.instance_dir(&spec).join("env").exists());
+    assert!(place.instance_dir(&spec).join("s").exists());
+    assert_eq!(backend.status(&instance).await.unwrap(), Status::Running);
+    assert!(
+        backend
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .any(|l| l.instance == instance)
+    );
+}
+
+/// [C137(1), F1 of the second review of 4.3-F] The allowed network is
+/// judged not reached only with a listener of the Hub on an address of the
+/// host among its targets: with no address but the loopback, or with
+/// addresses that cannot be read, `network_policy` stays pending and
+/// `allow` is refused, though the metadata addresses time out. Mutation
+/// caught: `Refused` without a listener target, or an unreadable list
+/// taken as empty.
+#[tokio::test]
+async fn the_allowed_network_needs_a_listener_of_the_hub() {
+    if as_root() {
+        return;
+    }
+    for unreadable in [false, true] {
+        let place = Place::new();
+        place.fake.set(|k| k.net_errno = "ETIMEDOUT");
+        if unreadable {
+            place
+                .unreadable
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            place.addresses.lock().unwrap().retain(IpAddr::is_loopback);
+        }
+        let caps = place.backend().establish().await.unwrap();
+        let net = caps
+            .protections
+            .iter()
+            .find(|r| r.protection == Protection::NetworkPolicy)
+            .unwrap();
+        assert!(
+            matches!(net.instances, Established::Pending { .. }),
+            "unreadable {unreadable}: {net:?}"
+        );
+        let note = caps.note.clone().unwrap_or_default();
+        assert!(
+            note.contains(ALLOW_REFUSED),
+            "unreadable {unreadable}: {note}"
+        );
+    }
+    // With the listener: tested.
+    let place = Place::new();
+    place.fake.set(|k| k.net_errno = "ETIMEDOUT");
+    let caps = place.backend().establish().await.unwrap();
+    let net = caps
+        .protections
+        .iter()
+        .find(|r| r.protection == Protection::NetworkPolicy)
+        .unwrap();
+    assert_eq!(net.instances, Established::Tested, "{net:?}");
+}
+
+/// [C137(3), F6 of the second review of 4.3-F] A removal is whole: while
+/// it runs, preparing the space and its socket directory are refused, and
+/// its second look finds a data directory left. Mutation caught: no check
+/// of the removal in `prepare_space` (it then makes the directory again),
+/// or a second look without the data directory.
+#[tokio::test]
+async fn a_removal_refuses_what_makes_the_space_and_finds_its_data_directory() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let space = spec.space_id;
+    backend.start(spec.clone()).await.unwrap();
+    let (removed, prepared, socket_dir) = tokio::join!(
+        backend.remove_space(space),
+        async {
+            tokio::task::yield_now().await;
+            backend.prepare_space(space).await
+        },
+        async {
+            tokio::task::yield_now().await;
+            backend
+                .hub_socket_dir(space, &openseat_types::id::InstanceId::new())
+                .await
+        },
+    );
+    removed.unwrap();
+    for e in [prepared.unwrap_err(), socket_dir.unwrap_err()] {
+        assert!(e.message.contains("being removed"), "{e}");
+    }
+    // The data directory stays where maintenance removed it: the removal
+    // does not answer success.
+    let spec = place.spec(Network::Deny);
+    let space = spec.space_id;
+    backend.start(spec).await.unwrap();
+    place.fake.set(|k| k.space_dirs_stay = true);
+    let e = backend.remove_space(space).await.unwrap_err();
+    assert!(e.message.contains("data directory is still there"), "{e}");
+    place.fake.set(|k| k.space_dirs_stay = false);
+    backend.remove_space(space).await.unwrap();
+}
+
+/// [C137(5), F8 of the second review of 4.3-F] `check` before the first
+/// start makes no installation id and runs its probes under the kind's
+/// fixed label; a serving Hub never counts those foreign, and its
+/// housekeeping removes those whose maker is gone. Mutation caught: a
+/// random label per `check` (its probes are then foreign for ever), or
+/// no look at the fixed label in the housekeeping.
+#[tokio::test]
+async fn the_probes_of_a_check_before_the_first_start_are_cleaned() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    place.settings.observe = true;
+    let check = place.backend();
+    check.establish().await.unwrap();
+    let probes: Vec<Value> = place
+        .fake
+        .bodies()
+        .into_iter()
+        .filter(|b| b["labels"][ROLE_LABEL] == "probe")
+        .collect();
+    assert!(!probes.is_empty());
+    for probe in &probes {
+        assert_eq!(probe["labels"][HUB_LABEL], kind::CHECK_LABEL);
+    }
+    assert!(
+        !place
+            .settings
+            .layout
+            .data_dir()
+            .join(kind::INSTALLATION_FILE)
+            .exists(),
+        "check makes no installation id"
+    );
+    // Left by a crashed check, and one of a check that still runs.
+    place.fake.plant(
+        "openseat-probe-check-gone",
+        json!({HUB_LABEL: kind::CHECK_LABEL, ROLE_LABEL: "probe", "openseat.maker": "99999999-1-0badc0de"}),
+        "exited",
+    );
+    let pid = std::process::id();
+    let start =
+        openseat_exec::podman::lifetime::read_process(Path::new("/proc"), i64::from(pid), None)
+            .unwrap()
+            .start_time;
+    place.fake.plant(
+        "openseat-probe-check-living",
+        json!({HUB_LABEL: kind::CHECK_LABEL, ROLE_LABEL: "probe", "openseat.maker": format!("{pid}-{start}-0badc0de")}),
+        "exited",
+    );
+    place.settings.observe = false;
+    let backend = established(&place).await;
+    let note = backend.capabilities().note.unwrap_or_default();
+    assert!(!note.contains("openseat-probe-check"), "{note}");
+    backend.housekeeping().await.unwrap();
+    assert!(place.fake.id_of("openseat-probe-check-gone").is_none());
+    assert!(place.fake.id_of("openseat-probe-check-living").is_some());
+}
+
+/// [C134(3), F11 of the second review of 4.3-F] The removal's second
+/// look: a container of no space label that runs as the space's id (of
+/// another installation, never touched), and a socket directory given to
+/// the space's host id that appeared after the first look, each keep the
+/// removal from answering success. Mutation caught: a second look without
+/// `runs_as`, or without the directories.
+#[tokio::test]
+async fn the_second_look_finds_a_container_running_as_the_space_and_a_directory_left() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let space = spec.space_id;
+    backend.start(spec.clone()).await.unwrap();
+    let uid = place.records.container_uid(space).await.unwrap().unwrap();
+    let host = openseat_exec::podman::rundir::named_users(
+        &openseat_exec::podman::rundir::read_acl(
+            &place.instance_dir(&spec),
+            "system.posix_acl_access",
+        )
+        .unwrap(),
+    )
+    .unwrap()
+    .into_iter()
+    .map(|(id, _)| id)
+    .find(|id| *id != me())
+    .unwrap();
+    let like = instance_body(&place, &container_name(&spec.instance_id));
+    place.fake.plant_as(
+        "openseat-as-the-space",
+        &like,
+        json!({HUB_LABEL: "hub-other", ROLE_LABEL: "instance"}),
+        &format!("{uid}:{uid}"),
+    );
+    let e = backend.remove_space(space).await.unwrap_err();
+    assert!(e.message.contains("openseat-as-the-space"), "{e}");
+    assert!(place.fake.id_of("openseat-as-the-space").is_some());
+    place.fake.remove("openseat-as-the-space");
+    // A directory given to the space appears after the first look.
+    let late = openseat_types::id::InstanceId::new().to_string();
+    let (run_h, runtime) = (place.trees.run_h.clone(), me());
+    place.fake.set(|k| {
+        k.appears_during_removal = Some((run_h, late.clone(), runtime, host));
+    });
+    let e = backend.remove_space(space).await.unwrap_err();
+    assert!(e.message.contains("still name its host id"), "{e}");
+    place.fake.set(|k| k.appears_during_removal = None);
+    backend.remove_space(space).await.unwrap();
+}
+
+// ---------------------------------------------------------------------
+// Images and environments (4.3-G)
+
+/// The place's image with a Python 3.12 and uv, as `[[images]]` gives it.
+fn with_python_image(place: &mut Place) {
+    let image = &mut place.settings.images[0];
+    image.python = vec![openseat_types::config::Interpreter {
+        version: "3.12".into(),
+        path: "/usr/bin/python3.12".into(),
+    }];
+    image.tools = BTreeMap::from([("uv".to_owned(), PathBuf::from("/opt/uv"))]);
+}
+
+fn started_of(place: &Place) -> Vec<String> {
+    place.fake.world.lock().unwrap().builds_started.clone()
+}
+
+fn bodies_of(place: &Place, role: &str) -> Vec<Value> {
+    place
+        .fake
+        .bodies()
+        .into_iter()
+        .filter(|b| b["labels"][ROLE_LABEL] == role)
+        .collect()
+}
+
+/// [4.3-G] `images()`: the reference resolved to an id, the id examined
+/// by a self-test container (no network, the probes' id, the Hub's and
+/// the maker's labels, `shim selftest --out` with each interpreter and
+/// tool), its platform from the answer; once per id in a process.
+#[tokio::test]
+async fn an_image_is_resolved_and_self_tested_once() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let found = backend.images().await.unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let image = &found[0];
+    assert_eq!(
+        image.state,
+        openseat_types::api::images::ImageState::Usable,
+        "{image:?}"
+    );
+    assert_eq!(image.id.as_deref().map(str::len), Some(64));
+    let platform = image.platform.clone().unwrap();
+    assert_eq!(
+        (platform.os.as_str(), platform.os_version.as_str()),
+        ("debian", "12")
+    );
+    assert_eq!(platform.arch, std::env::consts::ARCH);
+    assert_eq!(image.interpreters.python.len(), 1);
+    let tests = bodies_of(&place, "selftest");
+    assert_eq!(tests.len(), 1);
+    let body = &tests[0];
+    assert_eq!(body["netns"]["nsmode"], "none");
+    assert_ne!(body["user"], "0:0");
+    assert!(
+        body["labels"][HUB_LABEL]
+            .as_str()
+            .unwrap()
+            .starts_with("hub-")
+    );
+    assert!(body["labels"]["openseat.maker"].is_string());
+    let command: Vec<&str> = body["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    assert_eq!(command[..2], ["selftest", "--out"]);
+    assert!(command.contains(&"/usr/bin/python3.12"), "{command:?}");
+    assert!(command.contains(&"/opt/uv/uv"), "{command:?}");
+    // Its directory and log are gone, and it is deleted.
+    assert!(
+        place
+            .fake
+            .alive_names()
+            .iter()
+            .all(|n| !n.contains("selftest"))
+    );
+    // Asked again: no second self-test.
+    backend.images().await.unwrap();
+    assert_eq!(bodies_of(&place, "selftest").len(), 1);
+}
+
+/// [4.3-G] An image whose interpreter reports another version, or whose
+/// self-test gives no answer, is `unusable` with the reason; one the
+/// runtime does not hold has no id, and no self-test runs for it.
+#[tokio::test]
+async fn an_image_that_fails_its_self_test_is_unusable() {
+    if as_root() {
+        return;
+    }
+    use openseat_types::api::images::ImageState;
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    place
+        .fake
+        .set(|k| k.selftest_says = Some("Python 3.11.2".into()));
+    let backend = established(&place).await;
+    let found = backend.images().await.unwrap();
+    assert_eq!(found[0].state, ImageState::Unusable);
+    assert!(
+        found[0].reason.as_deref().unwrap().contains("3.11.2"),
+        "{found:?}"
+    );
+
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    place.fake.set(|k| k.selftest_says = None);
+    let backend = established(&place).await;
+    let found = backend.images().await.unwrap();
+    assert_eq!(found[0].state, ImageState::Unusable);
+    assert!(
+        found[0].reason.as_deref().unwrap().contains("shim"),
+        "{found:?}"
+    );
+
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    place.fake.set(|k| k.image_arch = "riscv64".into());
+    let backend = established(&place).await;
+    let found = backend.images().await.unwrap();
+    assert!(
+        found[0].reason.as_deref().unwrap().contains("riscv64"),
+        "{found:?}"
+    );
+
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    place.fake.set(|k| k.image_missing = true);
+    let found = backend.images().await.unwrap();
+    assert_eq!(found[0].id, None);
+    assert_eq!(found[0].state, ImageState::Unusable);
+    assert!(bodies_of(&place, "selftest").is_empty());
+}
+
+/// The plan of the fixture's `uv.lock` in the place's image.
+async fn planned(
+    place: &Place,
+    backend: &kind::PodmanBackend,
+    space: SpaceId,
+) -> openseat_exec::backend::EnvironmentSpec {
+    use openseat_exec::backend::Environments;
+    let found = backend.images().await.unwrap().remove(0);
+    let bundle = place.root.path().join("env-bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/uv/uv.lock"),
+        bundle.join("uv.lock"),
+    )
+    .unwrap();
+    let image = openseat_exec::ImageUse {
+        backend: place.settings.name.clone(),
+        id: found.id.clone().unwrap(),
+        platform: found.platform.clone().unwrap(),
+        interpreters: found.interpreters.clone(),
+        tools: found.tools.clone(),
+        r_platform: None,
+    };
+    let plan = openseat_types::plan::EnvironmentPlan::PythonUv {
+        lockfile: "uv.lock".into(),
+        python: None,
+    };
+    backend
+        .plan_on_image(&plan, &bundle, space, &[], "b", &image)
+        .unwrap()
+}
+
+/// [4.3-G] A Python environment is built in its image: build containers
+/// of a build id (no network, the build's own id from `build_uids`, the
+/// Hub's labels, `shim relay` to the proxy's socket in `b/<build>`), the
+/// environment's tree the build's while it runs, `finish-build` after the
+/// last step, the Hub's record; a second prepare reuses it, and its
+/// removal removes the record and the tree.
+#[tokio::test]
+async fn a_python_environment_is_built_in_its_image() {
+    if as_root() {
+        return;
+    }
+    use openseat_exec::backend::Environments;
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    assert_eq!(spec.image.as_deref().map(str::len), Some(64));
+    assert_eq!(spec.interpreter.path, Path::new("/usr/bin/python3.12"));
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let heard = lines.clone();
+    let sink =
+        openseat_exec::backend::LogSink::new(move |l| heard.lock().unwrap().push(l.to_owned()));
+    let made = backend.prepare(spec.clone(), sink.clone()).await.unwrap();
+    assert!(!made.reused);
+    assert!(made.path.ends_with(&spec.key));
+    let builds = bodies_of(&place, "build");
+    assert_eq!(builds.len(), 2, "uv venv and uv sync");
+    assert_eq!(
+        started_of(&place)
+            .iter()
+            .filter(|n| n.starts_with("openseat-build-"))
+            .count(),
+        2
+    );
+    let (first, last) = place.settings.podman.build_uids;
+    for body in &builds {
+        assert_eq!(body["netns"]["nsmode"], "none");
+        assert_eq!(body["user"], format!("{first}:{first}"));
+        assert!(first <= last);
+        assert_eq!(body["labels"]["openseat.build"], spec.build_id.to_string());
+        let command: Vec<&str> = body["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        assert_eq!(command[0], "relay");
+        assert!(
+            command[2].starts_with(&format!("{RUN_ROOT}/b/")),
+            "{command:?}"
+        );
+        assert!(command.contains(&"/opt/uv/uv"), "{command:?}");
+    }
+    // `uv venv` makes the environment at its place in the kind's tree,
+    // which the build mounts writable.
+    let venv = builds[0]["command"].to_string();
+    assert!(
+        venv.contains(&format!("{DATA_ROOT}/data/envs/{}", spec.key)),
+        "{venv}"
+    );
+    // Maintenance made the trees and finished the environment.
+    let maint: Vec<String> = bodies_of(&place, "maint")
+        .iter()
+        .map(|b| b["command"].to_string())
+        .collect();
+    assert!(
+        maint.iter().any(|c| c.contains("finish-build")),
+        "{maint:?}"
+    );
+    assert!(maint.iter().any(|c| c.contains("\"unpack\"")), "{maint:?}");
+    // Everything of the build is gone, but the environment and its record.
+    let records = place.root.path().join("hub-data/podman-envs");
+    assert!(records.join(format!("{}.json", spec.key)).is_file());
+    assert!(!records.join(format!("building-{}.json", spec.key)).exists());
+    assert!(
+        std::fs::read_dir(&place.trees.run_b)
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert!(
+        place
+            .fake
+            .alive_names()
+            .iter()
+            .all(|n| !n.starts_with("openseat-build-"))
+    );
+    assert!(!lines.lock().unwrap().is_empty());
+    assert_eq!(backend.platform_changed(&spec.key), Some(false));
+    // Reused.
+    let again = backend.prepare(spec.clone(), sink).await.unwrap();
+    assert!(again.reused);
+    assert_eq!(bodies_of(&place, "build").len(), 2);
+    // Removed: the record goes, and maintenance removes the tree.
+    backend.remove(&spec.key, None).await.unwrap();
+    assert!(!records.join(format!("{}.json", spec.key)).exists());
+    assert_eq!(backend.platform_changed(&spec.key), None);
+    let removes = bodies_of(&place, "maint")
+        .iter()
+        .filter(|b| b["command"].to_string().contains(&spec.key))
+        .filter(|b| b["command"].to_string().contains("\"remove\""))
+        .count();
+    assert!(removes >= 1);
+}
+
+/// [4.3-G] A failed step: `restore.package_build_failed`, and nothing of
+/// the build is left: no record, no note, no container, its trees
+/// removed by maintenance.
+#[tokio::test]
+async fn a_failed_build_leaves_nothing() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    place.fake.set(|k| k.build_fails_at = Some(1));
+    let e = backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::RestorePackageBuildFailed, "{e}");
+    let records = place.root.path().join("hub-data/podman-envs");
+    assert!(!records.join(format!("{}.json", spec.key)).exists());
+    assert!(!records.join(format!("building-{}.json", spec.key)).exists());
+    assert!(
+        place
+            .fake
+            .alive_names()
+            .iter()
+            .all(|n| !n.starts_with("openseat-build-"))
+    );
+    assert!(
+        std::fs::read_dir(&place.trees.run_b)
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    // The next build takes the same id again.
+    place.fake.set(|k| k.build_fails_at = None);
+    backend
+        .prepare(spec, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    let (first, _) = place.settings.podman.build_uids;
+    assert!(
+        bodies_of(&place, "build")
+            .iter()
+            .all(|b| b["user"] == format!("{first}:{first}"))
+    );
+}
+
+/// [4.3-G] A `podman` backend plans on an image only; an R environment
+/// is refused with `backend.image_unusable` until the R image exists
+/// (C108); a spec without image is refused before anything is made.
+#[tokio::test]
+async fn plans_without_an_image_and_r_are_refused() {
+    if as_root() {
+        return;
+    }
+    use openseat_exec::backend::Environments;
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    let plan = openseat_types::plan::EnvironmentPlan::PythonUv {
+        lockfile: "uv.lock".into(),
+        python: None,
+    };
+    let e = backend.plan(&plan, &place.bundle, space).unwrap_err();
+    assert_eq!(
+        openseat_exec::error::Error::of(&e),
+        Some(openseat_exec::error::Error::Unsupported),
+        "{e}"
+    );
+    let image = openseat_exec::ImageUse {
+        backend: place.settings.name.clone(),
+        id: "a".repeat(64),
+        platform: openseat_exec::env::Platform {
+            os: "debian".into(),
+            os_version: "12".into(),
+            arch: std::env::consts::ARCH.into(),
+        },
+        interpreters: Default::default(),
+        tools: BTreeMap::new(),
+        r_platform: None,
+    };
+    let r = openseat_types::plan::EnvironmentPlan::RRenv {
+        lockfile: "renv.lock".into(),
+        r: None,
+    };
+    let e = backend
+        .plan_on_image(&r, &place.bundle, space, &[], "b", &image)
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendImageUnusable, "{e}");
+    let mut spec = planned(&place, &backend, space).await;
+    spec.image = None;
+    let creates = place.fake.bodies().len();
+    let e = backend
+        .prepare(spec, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        openseat_exec::error::Error::of(&e),
+        Some(openseat_exec::error::Error::Unsupported),
+        "{e}"
+    );
+    assert_eq!(place.fake.bodies().len(), creates);
+}
+
+/// The note of a build of `key`, and the record of its environment.
+fn env_files(place: &Place, key: &str) -> (PathBuf, PathBuf) {
+    let records = place.root.path().join("hub-data/podman-envs");
+    (
+        records.join(format!("building-{key}.json")),
+        records.join(format!("{key}.json")),
+    )
+}
+
+/// The maintenance `remove` operations that named `key`.
+fn removes_of(place: &Place, key: &str) -> usize {
+    bodies_of(place, "maint")
+        .iter()
+        .filter(|b| {
+            let c = b["command"].to_string();
+            c.contains(key) && c.contains("\"remove\"")
+        })
+        .count()
+}
+
+/// [4.3-G, C138(1)] A build's output reaches the Hub through a socket the
+/// Hub listens on, and is cut at 16 MiB with a line saying so; nothing of
+/// the Hub's is mounted writable into a build but the environment being
+/// made and its own scratch tree, and no log at all. Mutation caught: the
+/// log file mounted writable into the build, or the output kept past the
+/// cap.
+#[tokio::test]
+async fn a_builds_output_is_bounded_and_nothing_of_the_hubs_is_writable() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    // 17 MiB from the first step, more from the second.
+    place.fake.set(|k| k.build_writes = 17 << 20);
+    let heard = Arc::new(Mutex::new((0usize, Vec::<String>::new())));
+    let into = heard.clone();
+    let sink = openseat_exec::backend::LogSink::new(move |l| {
+        let mut heard = into.lock().unwrap();
+        heard.0 += l.len() + 1;
+        if l.contains("openseat:") {
+            heard.1.push(l.to_owned());
+        }
+    });
+    backend.prepare(spec.clone(), sink).await.unwrap();
+    let (bytes, said) = heard.lock().unwrap().clone();
+    assert!(
+        bytes <= (16 << 20) + 4096,
+        "{bytes} bytes of the build's output passed on"
+    );
+    assert!(bytes >= 16 << 20, "{bytes}");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("cut here, at 16 MiB"), "{said:?}");
+    for body in bodies_of(&place, "build") {
+        for m in body["mounts"].as_array().unwrap() {
+            let at = m["destination"].as_str().unwrap();
+            if m["type"] == "tmpfs" {
+                continue;
+            }
+            let read_only = m["options"].as_array().unwrap().iter().any(|o| o == "ro");
+            assert!(!at.starts_with(&format!("{DATA_ROOT}/logs")), "{m}");
+            if !read_only {
+                assert!(
+                    at == format!("{DATA_ROOT}/data/envs/{}", spec.key)
+                        || at.starts_with(&format!("{DATA_ROOT}/data/envs/build-")),
+                    "a writable mount {at}"
+                );
+            }
+        }
+        let command = body["command"].to_string();
+        assert!(command.contains("\"--log\""), "{command}");
+        assert!(command.contains(&format!("{RUN_ROOT}/b/")), "{command}");
+    }
+}
+
+/// [4.3-G, C138(2)] An unsure read removes nothing finished: a record of
+/// the environment that cannot be parsed, or maintenance answering other
+/// than "there" or "not there" when it is checked, is an error of the call
+/// and no `remove` of its tree is asked. Mutation caught: an unreadable
+/// record taken as "no record" (the build then removes the tree first),
+/// or any status of `check-dir` but 0 taken as "not there".
+#[tokio::test]
+async fn an_unsure_read_removes_nothing_finished() {
+    if as_root() {
+        return;
+    }
+    use openseat_exec::backend::Environments;
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    let (_, record) = env_files(&place, &spec.key);
+    let kept = std::fs::read(&record).unwrap();
+    let removes = removes_of(&place, &spec.key);
+    // A record cut short.
+    std::fs::write(&record, &kept[..kept.len() / 2]).unwrap();
+    let e = backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(e.message.contains("nothing is removed"), "{e}");
+    let e = backend.remove(&spec.key, None).await.unwrap_err();
+    assert!(e.message.contains("nothing is removed"), "{e}");
+    assert_eq!(removes_of(&place, &spec.key), removes);
+    assert!(record.is_file());
+    // Maintenance cannot say: status 1 of `check-dir`.
+    std::fs::write(&record, &kept).unwrap();
+    place.fake.set(|k| {
+        k.maint_status.insert("check-dir".into(), 1);
+    });
+    let e = backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
+    assert!(e.message.contains("nothing is removed"), "{e}");
+    assert_eq!(removes_of(&place, &spec.key), removes);
+    assert!(record.is_file());
+    // Answered plainly again: reused.
+    place.fake.set(|k| k.maint_status.clear());
+    let again = backend
+        .prepare(spec, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    assert!(again.reused);
+}
+
+/// [4.3-G, C138(9)] A removal of an environment asked of a backend that
+/// is not established is an error, never a success without looking.
+#[tokio::test]
+async fn a_removal_on_a_backend_not_established_is_an_error() {
+    if as_root() {
+        return;
+    }
+    use openseat_exec::backend::Environments;
+    let place = Place::new();
+    let backend = place.backend();
+    let e = backend.remove(&"a".repeat(64), None).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeUnavailable, "{e}");
+    assert!(place.fake.bodies().is_empty());
+}
+
+/// [4.3-G, C138(4)] The verdict on an image id is stored with its inputs:
+/// another backend object (a restart) asks no second self-test; changed
+/// inputs or an unreadable record examine it again; `check` stores
+/// nothing. Mutation caught: the verdict kept in memory only.
+#[tokio::test]
+async fn the_verdict_on_an_image_is_stored() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    backend.images().await.unwrap();
+    assert_eq!(bodies_of(&place, "selftest").len(), 1);
+    drop(backend);
+    // A restart: the record answers.
+    let backend = established(&place).await;
+    let found = backend.images().await.unwrap();
+    assert_eq!(
+        found[0].state,
+        openseat_types::api::images::ImageState::Usable
+    );
+    assert_eq!(bodies_of(&place, "selftest").len(), 1);
+    // Its inputs changed (another self-test's version): examined again.
+    let dir = place.root.path().join("hub-data/podman-images");
+    let file = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    record["inputs"] = json!("an older self-test's inputs");
+    std::fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
+    let backend = established(&place).await;
+    backend.images().await.unwrap();
+    assert_eq!(bodies_of(&place, "selftest").len(), 2);
+    // Unreadable: examined again, and written anew.
+    std::fs::write(&file, b"{").unwrap();
+    let backend = established(&place).await;
+    backend.images().await.unwrap();
+    assert_eq!(bodies_of(&place, "selftest").len(), 3);
+    let again: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(again["verdict"]["state"], "usable", "{again}");
+    // `check` (observe): examines what has no record, stores nothing.
+    std::fs::remove_file(&file).unwrap();
+    let mut observing = place.settings.clone();
+    observing.observe = true;
+    let check = PodmanBackend::new(observing, place.host.clone(), place.records.clone());
+    check.establish().await.unwrap();
+    check.images().await.unwrap();
+    assert_eq!(bodies_of(&place, "selftest").len(), 4);
+    assert!(!file.exists());
+}
+
+/// [4.3-G, C138(4)] Two entries that resolve to one id are refused,
+/// naming both. Mutation caught: the second entry taken silently.
+#[tokio::test]
+async fn two_entries_of_one_id_are_refused() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let mut other = place.settings.images[0].clone();
+    other.name = "another".into();
+    other.reference = "localhost/openseat-test:another".into();
+    place.settings.images.push(other);
+    place.fake.set(|k| k.one_id = true);
+    let backend = established(&place).await;
+    let e = backend.images().await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendImageUnusable, "{e}");
+    assert!(
+        e.message.contains("`default`") && e.message.contains("`another`"),
+        "{e}"
+    );
+    // Ids of their own: both listed.
+    place.fake.set(|k| k.one_id = false);
+    let found = backend.images().await.unwrap();
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_ne!(found[0].id, found[1].id);
+}
+
+/// [4.3-G, C138(4)] A build takes its tools from the record of the image
+/// id, as first seen, never from today's configuration; the change is
+/// said. Mutation caught: the build's `uv` read from the settings.
+#[tokio::test]
+async fn the_record_of_an_image_id_wins() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    drop(backend);
+    // The configuration now says another place for uv.
+    place.settings.images[0].tools =
+        BTreeMap::from([("uv".to_owned(), PathBuf::from("/elsewhere"))]);
+    let backend = established(&place).await;
+    let found = backend.images().await.unwrap();
+    assert_eq!(found[0].tools["uv"], PathBuf::from("/opt/uv"), "{found:?}");
+    assert!(
+        found[0].notes.iter().any(|n| n.contains("its tools")),
+        "{found:?}"
+    );
+    backend
+        .prepare(spec, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    for body in bodies_of(&place, "build") {
+        let command = body["command"].to_string();
+        assert!(command.contains("/opt/uv/uv"), "{command}");
+        assert!(!command.contains("/elsewhere"), "{command}");
+    }
+}
+
+/// [4.3-G, C138(5)] An environment whose image the runtime no longer
+/// holds is `backend.image_missing`, for a reuse too; the kind never says
+/// the platform changed, and refuses a hold for replacing. Mutation
+/// caught: a reuse that does not look at the image, or a hold dropped.
+#[tokio::test]
+async fn a_gone_image_is_said_and_a_hold_for_replacing_is_refused() {
+    if as_root() {
+        return;
+    }
+    use openseat_exec::backend::Environments;
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    place.fake.set(|k| k.image_missing = true);
+    let e = backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendImageMissing, "{e}");
+    assert_eq!(backend.platform_changed(&spec.key), Some(false));
+    place.fake.set(|k| k.image_missing = false);
+    let mut held = spec.clone();
+    held.before_replacing = Some(openseat_exec::backend::ReplaceCheck::new(|| {
+        Box::pin(async { Ok(()) })
+    }));
+    let creates = place.fake.bodies().len();
+    let e = backend
+        .prepare(held, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(e.message.contains("aside"), "{e}");
+    assert_eq!(place.fake.bodies().len(), creates);
+}
+
+/// [4.3-G, C138(8)] A build container whose delete failed keeps its id
+/// held (another build takes the next) until the housekeeping deleted it,
+/// healed the build's note and gave the id back. Mutation caught: the id
+/// given back before the containers are confirmed gone, or a housekeeping
+/// that leaves build containers of this process.
+#[tokio::test]
+async fn a_build_container_whose_delete_failed_is_deleted_by_the_housekeeping() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    let (first, _) = place.settings.podman.build_uids;
+    place
+        .fake
+        .set(|k| k.delete_fails = Some("openseat-build-".into()));
+    backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    let (note, record) = env_files(&place, &spec.key);
+    assert!(record.is_file());
+    assert!(note.is_file(), "the note stays while its containers do");
+    assert!(
+        place
+            .fake
+            .alive_names()
+            .iter()
+            .any(|n| n.starts_with("openseat-build-"))
+    );
+    // Another build meanwhile: the next id.
+    place.fake.set(|k| k.delete_fails = None);
+    let mut other = spec.clone();
+    other.key = "b".repeat(64);
+    other.build_id = openseat_types::id::BuildId::new();
+    let before = bodies_of(&place, "build").len();
+    backend
+        .prepare(other, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    let next = format!("{}:{}", first + 1, first + 1);
+    assert!(
+        bodies_of(&place, "build")[before..]
+            .iter()
+            .all(|b| b["user"] == next.as_str()),
+        "{:?}",
+        bodies_of(&place, "build")[before..]
+            .iter()
+            .map(|b| b["user"].clone())
+            .collect::<Vec<_>>()
+    );
+    backend.housekeeping().await.unwrap();
+    assert!(
+        place
+            .fake
+            .alive_names()
+            .iter()
+            .all(|n| !n.starts_with("openseat-build-")),
+        "{:?}",
+        place.fake.alive_names()
+    );
+    assert!(!note.exists());
+    assert!(record.is_file(), "the finished environment is kept");
+    // The id is free again.
+    let mut third = spec.clone();
+    third.key = "c".repeat(64);
+    third.build_id = openseat_types::id::BuildId::new();
+    let before = bodies_of(&place, "build").len();
+    backend
+        .prepare(third, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    let own = format!("{first}:{first}");
+    assert!(
+        bodies_of(&place, "build")[before..]
+            .iter()
+            .all(|b| b["user"] == own.as_str())
+    );
+}
+
+/// [4.3-G, C138(8)] After a restart, the ids of build containers a Hub
+/// before left are reserved until the housekeeping removed them; the
+/// housekeeping sweeps the directories of builds no note names.
+/// Mutation caught: a build after a restart that takes the id of a build
+/// container still there.
+#[tokio::test]
+async fn the_ids_of_builds_before_a_restart_are_reserved() {
+    if as_root() {
+        return;
+    }
+    use openseat_exec::backend::Environments;
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    let hub = bodies_of(&place, "selftest")[0]["labels"][HUB_LABEL].clone();
+    drop(backend);
+    let (first, _) = place.settings.podman.build_uids;
+    place.fake.plant(
+        "openseat-build-0123456789abcdef-0",
+        json!({
+            HUB_LABEL: hub,
+            ROLE_LABEL: "build",
+            "openseat.build": "0123456789abcdef",
+            "openseat.build-uid": first.to_string(),
+            "openseat.maker": "99999999-1-0badc0de",
+        }),
+        "running",
+    );
+    // What a build left of the Hub's own, which no note names.
+    let stray_project = place
+        .root
+        .path()
+        .join("hub-data/podman-builds/0123456789abcdee");
+    std::fs::create_dir_all(&stray_project).unwrap();
+    let stray_log = place.trees.logs.join("openseat-build-0123456789abcdee.log");
+    std::fs::write(&stray_log, "x").unwrap();
+    let backend = established(&place).await;
+    backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    let next = format!("{}:{}", first + 1, first + 1);
+    assert!(
+        bodies_of(&place, "build")
+            .iter()
+            .all(|b| b["user"] == next.as_str())
+    );
+    backend.housekeeping().await.unwrap();
+    assert!(
+        place
+            .fake
+            .id_of("openseat-build-0123456789abcdef-0")
+            .is_none()
+    );
+    assert!(!stray_project.exists());
+    assert!(!stray_log.exists());
+    // Read anew: the first id is free.
+    backend.remove(&spec.key, None).await.unwrap();
+    let before = bodies_of(&place, "build").len();
+    backend
+        .prepare(spec, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    let own = format!("{first}:{first}");
+    assert!(
+        bodies_of(&place, "build")[before..]
+            .iter()
+            .all(|b| b["user"] == own.as_str())
+    );
+}
+
+/// [4.3-G, C138(9)] A build belongs to its space: its containers carry
+/// the space's label; a build for a space whose removal began is refused;
+/// the removal's second look finds what a build of the space left.
+/// Mutation caught: a build container without the space's label, or a
+/// removal that answers success while a build's note names the space.
+#[tokio::test]
+async fn a_build_belongs_to_its_space() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = Arc::new(established(&place).await);
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    for body in bodies_of(&place, "build") {
+        assert_eq!(body["labels"][SPACE_LABEL], space.to_string(), "{body}");
+    }
+    // A note of a build of the space, as a build cut off leaves it.
+    let (note, _) = env_files(&place, &"d".repeat(64));
+    std::fs::write(
+        &note,
+        serde_json::to_vec(&json!({
+            "key": "d".repeat(64),
+            "build": "00000000000000aa",
+            "uid": place.settings.podman.build_uids.0,
+            "space": space.to_string(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let e = backend.remove_space(space).await.unwrap_err();
+    assert!(e.message.contains("openseat-build-00000000000000aa"), "{e}");
+    std::fs::remove_file(&note).unwrap();
+    // While the removal runs, a build of the space is refused (an
+    // instance of the space first, so that the removal has its id).
+    backend
+        .start(place.spec_in(space, Network::Deny))
+        .await
+        .unwrap();
+    place
+        .fake
+        .set(|k| k.maint_delay = Some(("remove-owned".into(), 400)));
+    let removing = {
+        let backend = backend.clone();
+        tokio::spawn(async move { backend.remove_space(space).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut during = spec.clone();
+    during.key = "e".repeat(64);
+    let e = backend
+        .prepare(during, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
+    assert!(e.message.contains("being removed"), "{e}");
+    let _ = removing.await.unwrap();
+}
+
+/// [4.3-G, C138(10)] Build steps are refused when the deployment is
+/// planned, with the plan's code for a project the backend cannot build;
+/// R with `backend.image_unusable`. Mutation caught: steps accepted at
+/// plan and refused only at the build.
+#[tokio::test]
+async fn build_steps_are_refused_at_plan() {
+    if as_root() {
+        return;
+    }
+    use openseat_exec::backend::Environments;
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    let found = backend.images().await.unwrap().remove(0);
+    let image = openseat_exec::ImageUse {
+        backend: place.settings.name.clone(),
+        id: found.id.clone().unwrap(),
+        platform: found.platform.clone().unwrap(),
+        interpreters: found.interpreters.clone(),
+        tools: found.tools.clone(),
+        r_platform: None,
+    };
+    let plan = openseat_types::plan::EnvironmentPlan::PythonUv {
+        lockfile: "uv.lock".into(),
+        python: None,
+    };
+    let steps = [openseat_types::plan::PlanStep {
+        command: vec!["{env}/bin/python".into(), "-c".into(), "pass".into()],
+        env: BTreeMap::new(),
+    }];
+    let e = backend
+        .plan_on_image(&plan, &place.bundle, space, &steps, "b", &image)
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
+    assert!(e.message.contains("podman"), "{e}");
+}
+
+/// [4.3-G, C138(7), C138(8)] On a fresh start the ids builds before it
+/// left are reserved before any is lent, also to the probes shaped as a
+/// build; a listing of build containers that fails leaves the
+/// establishment undecided. Mutation caught: the probe's id lent before
+/// the leftovers are read, or a failed listing taken as "none left".
+#[tokio::test]
+async fn the_probes_never_take_the_id_of_a_build_left_from_before() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let (first, _) = place.settings.podman.build_uids;
+    place.fake.plant(
+        "openseat-build-0123456789abcdef-0",
+        json!({
+            HUB_LABEL: "hub-of-before",
+            ROLE_LABEL: "build",
+            "openseat.build": "0123456789abcdef",
+            "openseat.build-uid": first.to_string(),
+            "openseat.maker": "99999999-1-0badc0de",
+        }),
+        "running",
+    );
+    place.backend().establish().await.unwrap();
+    let shaped: Vec<Value> = place
+        .fake
+        .bodies()
+        .into_iter()
+        .filter(|b| b["labels"][ROLE_LABEL] == "probe")
+        .filter(|b| {
+            b["mounts"].as_array().is_some_and(|m| {
+                m.iter().any(|m| {
+                    m["destination"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with(&format!("{RUN_ROOT}/b/"))
+                })
+            })
+        })
+        .collect();
+    assert!(!shaped.is_empty());
+    let next = format!("{}:{}", first + 1, first + 1);
+    for body in &shaped {
+        assert_eq!(body["user"], next.as_str(), "{body}");
+    }
+
+    // The leftovers cannot be listed: undecided, no probe started.
+    let place = Place::new();
+    place.fake.set(|k| k.list_fails_for = Some("build".into()));
+    let e = place.backend().establish().await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeUnavailable, "{e}");
+    assert!(place.fake.probes_started().is_empty());
+}
+
+/// Runs `prepare` of `spec` on a backend of its own, in a runtime of its
+/// own, until `inside` says the fake is in the maintenance operation the
+/// test waits for; then the runtime is shut down with every task of it,
+/// as a killed Hub's: no clean-up runs.
+async fn killed_inside(
+    place: &Place,
+    spec: openseat_exec::backend::EnvironmentSpec,
+    inside: impl Fn(&[String]) -> bool + Send + 'static,
+) {
+    let (settings, host, records) = (
+        place.settings.clone(),
+        place.host.clone(),
+        place.records.clone(),
+    );
+    let world = place.fake.world.clone();
+    tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            // Leaked, as a killed process drops nothing.
+            let backend: &'static PodmanBackend =
+                Box::leak(Box::new(PodmanBackend::new(settings, host, records)));
+            backend.establish().await.unwrap();
+            let mut build =
+                Box::pin(backend.prepare(spec, openseat_exec::backend::LogSink::discard()));
+            loop {
+                tokio::select! {
+                    ended = &mut build => panic!(
+                        "the build ended before the kill: {ended:?} {:?}",
+                        world.lock().unwrap().maint_started
+                    ),
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {
+                        if inside(&world.lock().unwrap().maint_started) {
+                            break;
+                        }
+                    }
+                }
+            }
+            std::mem::forget(build);
+        });
+        rt.shutdown_background();
+    })
+    .await
+    .unwrap();
+}
+
+/// [4.3-G, C138(8)] A build's scratch tree never outlives its note: the
+/// note is written before the scratch tree is made, and removed only once
+/// the scratch tree's removal answered. A Hub killed inside either step
+/// leaves the note, and the next Hub's housekeeping removes the scratch
+/// tree by it and then the note. So no scratch tree without a note is
+/// left by construction, which is why the housekeeping finds them by
+/// their notes. Mutation caught: the note removed before its scratch
+/// tree, or written after it was made.
+#[tokio::test]
+async fn a_scratch_tree_never_outlives_its_note() {
+    if as_root() {
+        return;
+    }
+    // Killed while the scratch tree is made, and while it is removed after
+    // the build (the second `remove` of it: the first is the clean-up
+    // before the build).
+    let scratch_removes = |started: &[String]| {
+        started
+            .iter()
+            .filter(|c| c.contains(" remove ") && c.contains(" build-"))
+            .count()
+    };
+    for (op, from, at) in [
+        (
+            "mkdir /build-",
+            1,
+            Box::new(|s: &[String]| {
+                s.iter()
+                    .any(|c| c.contains(" mkdir ") && c.contains("/build-"))
+            }) as Box<dyn Fn(&[String]) -> bool + Send>,
+        ),
+        (
+            "remove build-",
+            2,
+            Box::new(move |s: &[String]| scratch_removes(s) >= 2),
+        ),
+    ] {
+        let mut place = Place::new();
+        with_python_image(&mut place);
+        let backend = established(&place).await;
+        let space = SpaceId::new();
+        place.records.add_space(space);
+        let spec = planned(&place, &backend, space).await;
+        drop(backend);
+        place.fake.set(|k| {
+            k.maint_delay = Some((op.to_owned(), 60_000));
+            k.maint_delay_from = from;
+        });
+        killed_inside(&place, spec.clone(), at).await;
+        let (note, _) = env_files(&place, &spec.key);
+        assert!(note.is_file(), "killed inside `{op}`: the note is there");
+        let noted: Value = serde_json::from_slice(&std::fs::read(&note).unwrap()).unwrap();
+        let scratch = format!("build-{}", noted["build"].as_str().unwrap());
+        // The next Hub: its housekeeping removes the scratch tree by the
+        // note, then the note.
+        place.fake.set(|k| k.maint_delay = None);
+        let before = place.fake.world.lock().unwrap().maint_started.len();
+        let backend = established(&place).await;
+        backend.housekeeping().await.unwrap();
+        let started = place.fake.world.lock().unwrap().maint_started[before..].to_vec();
+        assert!(
+            started
+                .iter()
+                .any(|c| c.contains(" remove ") && c.contains(&scratch)),
+            "killed inside `{op}`: {started:?}"
+        );
+        assert!(!note.exists(), "killed inside `{op}`");
+    }
+}
+
+// ---------------------------------------------------------------------
+// Runs (4.3-H)
+
+/// A run's spec in a new space, of the configured image, with a working
+/// copy and an output directory named by `OUT`.
+fn run_spec(place: &Place, command: &[&str]) -> openseat_types::spec::RunSpec {
+    use openseat_types::id::{InstanceId, RunId, VersionId};
+    let layout = &place.settings.layout;
+    let (run_id, space) = (RunId::new(), SpaceId::new());
+    place.records.add_space(space);
+    let (work, output) = (layout.run_work(run_id), layout.run_output(run_id));
+    openseat_types::spec::RunSpec {
+        run_id,
+        instance_id: InstanceId::new(),
+        space_id: space,
+        version_id: VersionId::new(),
+        command: command.iter().map(|w| (*w).to_owned()).collect(),
+        env: BTreeMap::from([
+            ("OUT".to_owned(), output.to_string_lossy().into_owned()),
+            ("RUN_SECRET".to_owned(), "secret-of-the-run-0451".to_owned()),
+        ]),
+        workdir: work.clone(),
+        bundle_path: place.bundle.clone(),
+        env_path: None,
+        interpreter_path: None,
+        space_data_path: place.root.path().join("space-data"),
+        work_path: Some(work),
+        output_path: Some(output),
+        tool_paths: Vec::new(),
+        limits: openseat_types::spec::Limits {
+            cpu: 1.0,
+            memory: openseat_types::units::ByteSize::from_gib(1),
+            pids: 64,
+        },
+        network: Network::Deny,
+        loopback: false,
+        timeout: openseat_types::units::Duration::from_secs(60),
+        state: None,
+        params_file: Some("{\"n\":7}\n".to_owned()),
+        image: Some(IMAGE_REF.into()),
+    }
+}
+
+fn run_ref(spec: &openseat_types::spec::RunSpec) -> openseat_exec::backend::RunRef {
+    openseat_exec::backend::RunRef {
+        run_id: spec.run_id,
+        instance_id: spec.instance_id.clone(),
+    }
+}
+
+fn run_log_of(place: &Place, spec: &openseat_types::spec::RunSpec) -> String {
+    let path = openseat_exec::runs::run_log(&place.settings.layout, spec.run_id);
+    String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned()
+}
+
+fn note_of(place: &Place, spec: &openseat_types::spec::RunSpec) -> PathBuf {
+    place
+        .settings
+        .layout
+        .data_dir()
+        .join(kind::runs::RUNS_DIR)
+        .join(spec.run_id.to_string())
+}
+
+/// Waits a little for a status other than running.
+async fn ended_status(
+    backend: &PodmanBackend,
+    run: &openseat_exec::backend::RunRef,
+) -> openseat_types::spec::RunStatus {
+    // Up to 60 s: the fake writes a run's log after its start answered.
+    for _ in 0..3000 {
+        let status = backend.run_status(run).await.unwrap();
+        if status != openseat_types::spec::RunStatus::Running {
+            return status;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("run {run} still running");
+}
+
+fn binds(body: &Value) -> Vec<(String, bool)> {
+    body["mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["type"] == "bind")
+        .map(|m| {
+            let ro = m["options"].as_array().unwrap().iter().any(|o| o == "ro");
+            (m["destination"].as_str().unwrap().to_owned(), !ro)
+        })
+        .collect()
+}
+
+/// [4.3-H] A run's container: an instance's shape in every respect a
+/// probe covers (its id, network, capabilities and limits), its working
+/// copy and output as the space's own trees, its log through a socket in
+/// its Hub socket directory, its time limit as the shim's deadline; no
+/// maker label (it outlives the Hub). It ends by itself with 0: a success,
+/// its log kept by the Hub, its output crossed out, checked and the Hub's;
+/// the same answers asked again; removed, nothing of it is left but its
+/// log.
+#[tokio::test]
+async fn a_run_is_made_as_planned_succeeds_and_hands_over_its_output() {
+    use openseat_types::spec::{OutputTree, RunEnd, RunStatus};
+    use std::os::unix::fs::MetadataExt;
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let produced = place.root.path().join("produced");
+    std::fs::create_dir_all(produced.join("sub")).unwrap();
+    std::fs::write(produced.join("index.html"), "<p>hello</p>\n").unwrap();
+    std::fs::write(produced.join("sub/a.txt"), "data\n").unwrap();
+    place.fake.set(|k| k.run_output = Some(produced.clone()));
+    let spec = run_spec(&place, &["/bin/sh", "-c", "echo hi > \"$OUT/x\""]);
+    let run = run_ref(&spec);
+    assert_eq!(backend.run_was_started(&run).await, Some(false));
+    let started = backend.start_run(spec.clone()).await.unwrap();
+    assert_eq!(started, run);
+    let name = container_name(&spec.instance_id);
+    let body = instance_body(&place, &name);
+    let (id, space, run_id) = (&spec.instance_id, spec.space_id, spec.run_id);
+    assert_eq!(body["labels"][ROLE_LABEL], "run");
+    assert_eq!(body["labels"]["openseat.run"], run_id.to_string());
+    assert_eq!(body["labels"][SPACE_LABEL], space.to_string());
+    assert_eq!(body["labels"][INSTANCE_LABEL], id.to_string());
+    assert!(body["labels"].get("openseat.maker").is_none());
+    let (run_dir, sockets) = (format!("{RUN_ROOT}/i/{id}"), format!("{RUN_ROOT}/h/{id}"));
+    let (work, output) = (
+        format!("{DATA_ROOT}/data/runs/{run_id}/work"),
+        format!("{DATA_ROOT}/data/runs/{run_id}/output"),
+    );
+    let command: Vec<&str> = body["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        command,
+        [
+            "exec",
+            "--env",
+            &format!("{run_dir}/env"),
+            "--log",
+            &format!("{sockets}/l"),
+            "--exit",
+            &format!("{run_dir}/exit"),
+            "--deadline",
+            "60",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo hi > \"$OUT/x\"",
+        ]
+    );
+    assert_eq!(body["work_dir"], work);
+    let mounts = binds(&body);
+    for (path, writable) in [
+        (run_dir.clone(), true),
+        (sockets.clone(), false),
+        (work.clone(), true),
+        (output.clone(), true),
+        (format!("{DATA_ROOT}/data/spaces/{space}"), true),
+    ] {
+        assert!(
+            mounts.contains(&(path.clone(), writable)),
+            "{path} in {mounts:?}"
+        );
+    }
+    assert!(
+        !mounts
+            .iter()
+            .any(|(p, _)| p.starts_with(&format!("{DATA_ROOT}/logs"))),
+        "no log file is mounted: {mounts:?}"
+    );
+    // The secret and the output's path, put right, in the environment file.
+    assert!(!body.to_string().contains("secret-of-the-run-0451"));
+    let env = std::fs::read_to_string(place.trees.run_i.join(id.as_str()).join("env")).unwrap();
+    assert!(env.contains("RUN_SECRET"), "{env}");
+    assert!(env.contains(&output), "{env}");
+    // The working copy crossed in, and the Hub's copy is gone.
+    assert!(
+        place
+            .fake
+            .world
+            .lock()
+            .unwrap()
+            .maint_started
+            .iter()
+            .any(|c| c.contains("unpack") && c.contains(&work)),
+    );
+    assert!(!place.settings.layout.run_work(run_id).exists());
+    // The probes' shape: an instance of the same space is made alike.
+    let mut instance = place.spec_in(space, Network::Deny);
+    instance.command = vec!["/bin/true".into()];
+    backend.start(instance.clone()).await.unwrap();
+    let other = instance_body(&place, &container_name(&instance.instance_id));
+    for key in [
+        "user",
+        "netns",
+        "cap_add",
+        "cap_drop",
+        "resource_limits",
+        "seccomp_profile_path",
+        "no_new_privileges",
+        "userns",
+        "selinux_opts",
+        "read_only_filesystem",
+        "image",
+    ] {
+        assert_eq!(body[key], other[key], "{key}");
+    }
+    // Run's own state: ended by itself with 0.
+    assert_eq!(backend.run_was_started(&run).await, Some(true));
+    let status = ended_status(&backend, &run).await;
+    let success = RunStatus::Ended {
+        end: RunEnd::Success,
+        exit_code: Some(0),
+    };
+    assert_eq!(status, success);
+    assert!(run_log_of(&place, &spec).contains("hello from the run"));
+    let finished = backend.finish_run(&run, true).await.unwrap();
+    let hub_output = place.settings.layout.run_output(run_id);
+    assert_eq!(finished.status, success);
+    assert_eq!(
+        finished.output,
+        OutputTree::Accepted {
+            path: hub_output.clone(),
+            size: 18,
+            files: 2,
+        }
+    );
+    for (path, mode) in [
+        (hub_output.clone(), 0o700),
+        (hub_output.join("sub"), 0o500),
+        (hub_output.join("index.html"), 0o400),
+    ] {
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(meta.uid(), me(), "{}", path.display());
+        assert_eq!(meta.mode() & 0o7777, mode, "{}", path.display());
+    }
+    // The same answers again, from the note.
+    assert_eq!(backend.finish_run(&run, true).await.unwrap(), finished);
+    assert_eq!(backend.run_status(&run).await.unwrap(), success);
+    // A finished run's trees are gone; its container waits for removal.
+    let removes = |place: &Place| {
+        place
+            .fake
+            .world
+            .lock()
+            .unwrap()
+            .maint_started
+            .iter()
+            .filter(|c| c.contains(" remove ") && c.contains(&run_id.to_string()))
+            .count()
+    };
+    assert!(removes(&place) >= 1);
+    assert!(place.fake.id_of(&name).is_some());
+    backend.remove_run(&run).await.unwrap();
+    assert!(place.fake.id_of(&name).is_none());
+    assert!(!place.trees.run_i.join(id.as_str()).exists());
+    assert!(!place.trees.run_h.join(id.as_str()).exists());
+    assert!(!place.settings.layout.run_scratch(run_id).exists());
+    assert!(!note_of(&place, &spec).exists());
+    assert_eq!(backend.run_status(&run).await.unwrap(), RunStatus::Lost);
+    assert_eq!(backend.run_was_started(&run).await, Some(false));
+    backend.remove_run(&run).await.unwrap();
+    assert!(run_log_of(&place, &spec).contains("hello from the run"));
+}
+
+/// [4.3-H] A run that fails: Podman's status, and no output is handed
+/// over. One never known: lost, and stopping or removing it is fine.
+#[tokio::test]
+async fn a_failed_run_hands_over_nothing_and_an_unknown_one_is_lost() {
+    use openseat_types::spec::{OutputTree, RunEnd, RunFinished, RunStatus};
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    place.fake.set(|k| k.run_exits = Some(3));
+    let spec = run_spec(&place, &["/bin/false"]);
+    let run = run_ref(&spec);
+    backend.start_run(spec.clone()).await.unwrap();
+    let failed = RunStatus::Ended {
+        end: RunEnd::Failed,
+        exit_code: Some(3),
+    };
+    assert_eq!(ended_status(&backend, &run).await, failed);
+    assert_eq!(
+        backend.finish_run(&run, true).await.unwrap(),
+        RunFinished {
+            status: failed,
+            output: OutputTree::None
+        }
+    );
+    assert!(!place.settings.layout.run_output(spec.run_id).exists());
+    assert!(
+        !place
+            .fake
+            .world
+            .lock()
+            .unwrap()
+            .maint_started
+            .iter()
+            .any(|c| c.contains(" pack ")),
+        "a failed run's output is never crossed out"
+    );
+    backend.remove_run(&run).await.unwrap();
+    let unknown = run_ref(&run_spec(&place, &["/bin/true"]));
+    assert_eq!(backend.run_status(&unknown).await.unwrap(), RunStatus::Lost);
+    assert_eq!(backend.run_was_started(&unknown).await, Some(false));
+    backend.stop_run(&unknown, Duration::ZERO).await.unwrap();
+    backend.remove_run(&unknown).await.unwrap();
+}
+
+/// [4.3-H] A stop the Hub asks for reads as a stop (C136(3)); a run that
+/// goes is not removed; stopping twice is fine.
+#[tokio::test]
+async fn a_stopped_run_reads_as_stopped() {
+    use openseat_types::spec::{RunEnd, RunStatus};
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    place.fake.set(|k| k.run_exits = None);
+    let spec = run_spec(&place, &["/bin/sleep", "300"]);
+    let run = run_ref(&spec);
+    backend.start_run(spec.clone()).await.unwrap();
+    assert_eq!(backend.run_status(&run).await.unwrap(), RunStatus::Running);
+    assert!(backend.remove_run(&run).await.is_err());
+    backend
+        .stop_run(&run, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.run_status(&run).await.unwrap(),
+        RunStatus::Ended {
+            end: RunEnd::Stopped,
+            exit_code: Some(143)
+        }
+    );
+    backend.stop_run(&run, Duration::ZERO).await.unwrap();
+    // A status of 143 the Hub did not ask for, with no claim: a failure.
+    let other = run_spec(&place, &["/bin/sleep", "300"]);
+    let other_run = run_ref(&other);
+    backend.start_run(other.clone()).await.unwrap();
+    place.fake.end(&container_name(&other.instance_id), 143);
+    assert_eq!(
+        backend.run_status(&other_run).await.unwrap(),
+        RunStatus::Ended {
+            end: RunEnd::Failed,
+            exit_code: Some(143)
+        }
+    );
+}
+
+/// [4.3-H] A run still going long past its time limit and the shim's
+/// grace (a shim that did not keep its deadline) is ended by the Hub,
+/// and reads as ended at its limit.
+#[tokio::test]
+async fn a_run_long_past_its_limit_is_ended_by_the_hub() {
+    use openseat_types::spec::{RunEnd, RunStatus};
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    place.fake.set(|k| {
+        k.run_exits = None;
+        k.run_started_ago = Duration::from_secs(120);
+    });
+    let mut spec = run_spec(&place, &["/bin/sleep", "300"]);
+    spec.timeout = openseat_types::units::Duration::from_secs(2);
+    let run = run_ref(&spec);
+    backend.start_run(spec.clone()).await.unwrap();
+    let body = instance_body(&place, &container_name(&spec.instance_id));
+    assert!(body.to_string().contains("\"--deadline\",\"2\""), "{body}");
+    assert_eq!(backend.run_status(&run).await.unwrap(), RunStatus::Running);
+    assert!(
+        place
+            .fake
+            .timed()
+            .iter()
+            .any(|(_, c)| c.contains("/kill") && c.contains("signal=9")),
+        "{:?}",
+        place.fake.timed()
+    );
+    assert_eq!(
+        backend.run_status(&run).await.unwrap(),
+        RunStatus::Ended {
+            end: RunEnd::TimedOut,
+            exit_code: Some(137)
+        }
+    );
+    // One within its limit is never ended by the Hub.
+    place
+        .fake
+        .set(|k| k.run_started_ago = Duration::from_secs(1));
+    let spec = run_spec(&place, &["/bin/sleep", "300"]);
+    let run = run_ref(&spec);
+    let kills = place
+        .fake
+        .timed()
+        .iter()
+        .filter(|(_, c)| c.contains("/kill"))
+        .count();
+    backend.start_run(spec).await.unwrap();
+    assert_eq!(backend.run_status(&run).await.unwrap(), RunStatus::Running);
+    assert_eq!(
+        place
+            .fake
+            .timed()
+            .iter()
+            .filter(|(_, c)| c.contains("/kill"))
+            .count(),
+        kills
+    );
+}
+
+/// [4.3-H] A run outlives the Hub (C136(2)): a new backend object finds
+/// it going, listens for its log again at the same socket, and reads how
+/// it ended.
+#[tokio::test]
+async fn a_run_outlives_the_hub_and_its_log_is_taken_up_again() {
+    use openseat_types::spec::{RunEnd, RunStatus};
+    use std::io::Write;
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let first = established(&place).await;
+    place.fake.set(|k| k.run_exits = None);
+    let spec = run_spec(&place, &["/bin/sleep", "300"]);
+    let run = run_ref(&spec);
+    first.start_run(spec.clone()).await.unwrap();
+    assert_eq!(first.run_status(&run).await.unwrap(), RunStatus::Running);
+    let socket = place.trees.run_h.join(spec.instance_id.as_str()).join("l");
+    // The fake writes the run's first words after the start answered.
+    for _ in 0..3000 {
+        if run_log_of(&place, &spec).contains("hello from the run") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(std::os::unix::net::UnixStream::connect(&socket).is_err());
+    let second = established(&place).await;
+    assert_eq!(second.run_status(&run).await.unwrap(), RunStatus::Running);
+    let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    stream.write_all(b"after the restart\n").unwrap();
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let log = run_log_of(&place, &spec);
+    assert!(
+        log.contains("hello from the run") && log.contains("after the restart"),
+        "{log}"
+    );
+    place.fake.end(&container_name(&spec.instance_id), 0);
+    assert_eq!(
+        second.run_status(&run).await.unwrap(),
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0)
+        }
+    );
+}
+
+/// [4.3-H] A run's log is bounded by the Hub (C138(1)): past its cap the
+/// rest is dropped, after a line that says so.
+#[tokio::test]
+async fn a_runs_log_is_cut_at_its_cap() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let cap = kind::runs::RUN_LOG_CAP;
+    place
+        .fake
+        .set(|k| k.run_writes = vec![b'x'; usize::try_from(cap).unwrap() + (2 << 20)]);
+    let spec = run_spec(&place, &["/bin/true"]);
+    let run = run_ref(&spec);
+    backend.start_run(spec.clone()).await.unwrap();
+    ended_status(&backend, &run).await;
+    backend.finish_run(&run, false).await.unwrap();
+    let path = openseat_exec::runs::run_log(&place.settings.layout, spec.run_id);
+    let size = std::fs::metadata(&path).unwrap().len();
+    assert!(size > cap && size < cap + 4096, "{size}");
+    let bytes = std::fs::read(&path).unwrap();
+    let tail = String::from_utf8_lossy(&bytes[bytes.len() - 200..]).into_owned();
+    assert!(tail.contains("the run's log is cut here"), "{tail}");
+}
+
+/// [4.3-H] An output that holds what an output may not hold is refused
+/// and names the entry (maintenance's refusal, read beside the archive,
+/// or the Hub's check); one over its limits is too large; nothing outside
+/// the output is touched, and a refused output is removed.
+#[tokio::test]
+async fn a_hostile_output_is_refused_and_names_its_entry() {
+    use openseat_types::spec::OutputTree;
+    use std::os::unix::fs::PermissionsExt;
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let victim = place.root.path().join("victim");
+    std::fs::write(&victim, "keep me\n").unwrap();
+    type Make = Box<dyn Fn(&Path)>;
+    let cases: Vec<(&str, Make)> = vec![
+        (
+            "pipe",
+            Box::new(|o: &Path| {
+                rustix::fs::mknodat(
+                    rustix::fs::CWD,
+                    o.join("pipe"),
+                    rustix::fs::FileType::Fifo,
+                    rustix::fs::Mode::from_raw_mode(0o644),
+                    0,
+                )
+                .unwrap()
+            }),
+        ),
+        (
+            "setuid",
+            Box::new(|o: &Path| {
+                std::fs::write(o.join("setuid"), "x").unwrap();
+                std::fs::set_permissions(o.join("setuid"), std::fs::Permissions::from_mode(0o4755))
+                    .unwrap();
+            }),
+        ),
+        (
+            "twice",
+            Box::new(|o: &Path| {
+                std::fs::write(o.join("once"), "x").unwrap();
+                std::fs::hard_link(o.join("once"), o.join("twice")).unwrap();
+            }),
+        ),
+        (
+            "passwd.html",
+            Box::new({
+                let victim = victim.clone();
+                move |o: &Path| std::os::unix::fs::symlink(&victim, o.join("passwd.html")).unwrap()
+            }),
+        ),
+    ];
+    for (entry, make) in cases {
+        let produced = place.root.path().join(format!("produced-{entry}"));
+        std::fs::create_dir(&produced).unwrap();
+        std::fs::write(produced.join("index.html"), "ok\n").unwrap();
+        make(&produced);
+        place.fake.set(|k| k.run_output = Some(produced.clone()));
+        let spec = run_spec(&place, &["/bin/true"]);
+        let run = run_ref(&spec);
+        backend.start_run(spec.clone()).await.unwrap();
+        ended_status(&backend, &run).await;
+        let finished = backend.finish_run(&run, true).await.unwrap();
+        assert!(
+            matches!(&finished.output, OutputTree::Refused { reason } if reason.contains(entry)),
+            "{entry}: {finished:?}"
+        );
+        assert!(
+            !place.settings.layout.run_output(spec.run_id).exists(),
+            "{entry}"
+        );
+        backend.remove_run(&run).await.unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me\n");
+    // Over `output_size` (1 MiB here).
+    let produced = place.root.path().join("produced-large");
+    std::fs::create_dir(&produced).unwrap();
+    std::fs::write(produced.join("big.bin"), vec![0u8; 2 << 20]).unwrap();
+    place.fake.set(|k| k.run_output = Some(produced.clone()));
+    let spec = run_spec(&place, &["/bin/true"]);
+    let run = run_ref(&spec);
+    backend.start_run(spec.clone()).await.unwrap();
+    ended_status(&backend, &run).await;
+    let finished = backend.finish_run(&run, true).await.unwrap();
+    assert!(
+        matches!(finished.output, OutputTree::TooLarge { .. }),
+        "{finished:?}"
+    );
+}
+
+/// [4.3-H] A space's removal takes its runs with it (C138(9)): their
+/// containers by its label, and the Hub's notes and scratch of each; the
+/// run is lost afterwards, and another space's run is left.
+#[tokio::test]
+async fn a_spaces_removal_takes_its_runs() {
+    use openseat_types::spec::RunStatus;
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    place.fake.set(|k| k.run_exits = None);
+    let spec = run_spec(&place, &["/bin/sleep", "300"]);
+    let other = run_spec(&place, &["/bin/sleep", "300"]);
+    let (run, other_run) = (run_ref(&spec), run_ref(&other));
+    backend.start_run(spec.clone()).await.unwrap();
+    backend.start_run(other.clone()).await.unwrap();
+    backend.remove_space(spec.space_id).await.unwrap();
+    assert!(
+        place
+            .fake
+            .id_of(&container_name(&spec.instance_id))
+            .is_none()
+    );
+    assert!(!note_of(&place, &spec).exists());
+    assert!(!place.settings.layout.run_scratch(spec.run_id).exists());
+    assert_eq!(backend.run_status(&run).await.unwrap(), RunStatus::Lost);
+    assert!(note_of(&place, &other).exists());
+    assert_eq!(
+        backend.run_status(&other_run).await.unwrap(),
+        RunStatus::Running
+    );
+}

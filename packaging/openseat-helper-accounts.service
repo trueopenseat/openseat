@@ -1,0 +1,93 @@
+# Writes the account of every user id that the data of True Open Seat holds
+# (spaces, builds, environments, trees of a move), early in the boot.
+#
+# The accounts are records in /run/userdb, which a reboot empties. Until
+# they are written again, systemd may give one of these ids to a service
+# with `DynamicUser=` (the helper's default range is also systemd's range
+# for dynamic users). This unit runs before sysinit.target, so before any
+# such service can start, and does not wait for the Hub's first request.
+# An id that systemd gave out all the same is reported in the journal, and
+# nothing of the space that holds it starts until an operator has acted
+# (docs/troubleshooting.md, "A space's id is a dynamic user's").
+#
+# It needs no bus and no network: it reads the configuration, the host's
+# own accounts and the data directory, and writes /run/userdb and the
+# root-owned marks under /var/lib/openseat/spaces. It holds the same lock
+# as the helper (/run/userdb/.openseat-helper.lock) while it writes, and
+# stays active after it ran (RemainAfterExit=yes), so a later start of a
+# service does not run it again.
+#
+# It is ordered after the local file systems only, and requires no mount.
+# A data directory on a network mount therefore makes no ordering cycle:
+# such a mount comes after the network, which comes after sysinit.target,
+# which comes after this unit.
+#
+# The ids are stored as the owners of what spaces/, builds/, envs/ and
+# moving/ of the data directory hold. The conditions below run the unit
+# when one of these is not empty, and skip it, which is not a failure,
+# when all are empty: on a host where the Hub has made nothing yet, or
+# where the data directory is not mounted yet and the package's
+# tmpfiles.d made empty directories at the mount point.
+#
+# What it does not cover: a data directory that is not mounted by
+# local-fs.target (a network or `nofail` mount). Neither this unit nor
+# the helper is ordered after such a mount: the helper writes the
+# accounts again whenever it starts, which may also be before the mount,
+# so on such a host restart it once the mount is there. Nor services
+# without default dependencies that use dynamic users, which may start
+# beside it. Every start of a unit of a space checks the space's id again
+# in any case. An installation whose `server.data_dir` is not
+# /var/lib/openseat adds a drop-in that names its directories in the
+# conditions and in `ReadWritePaths=` (docs/platforms.md).
+#
+# The lock on the accounts waits at most 10 seconds for another writer;
+# the start has a time limit. `systemctl restart openseat-helper` does
+# the same as a start of this unit.
+
+[Unit]
+Description=True Open Seat: accounts of the helper's user ids
+Documentation=https://github.com/trueopenseat/openseat
+DefaultDependencies=no
+After=local-fs.target systemd-sysusers.service systemd-tmpfiles-setup.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/etc/openseat/hub.toml
+# The directories of the packaged data directory, `server.data_dir`'s
+# default, that hold the stored ids: run when any one is not empty (`|`).
+ConditionDirectoryNotEmpty=|/var/lib/openseat/spaces
+ConditionDirectoryNotEmpty=|/var/lib/openseat/builds
+ConditionDirectoryNotEmpty=|/var/lib/openseat/envs
+ConditionDirectoryNotEmpty=|/var/lib/openseat/moving
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=90
+User=root
+ExecStart=/usr/lib/openseat/openseat-helper restore-accounts --config /etc/openseat/hub.toml
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ProtectSystem=strict
+# Either may be missing on a host where the Hub has not run yet.
+ReadWritePaths=-/var/lib/openseat -/run/userdb
+ProtectHome=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=sysinit.target

@@ -14,7 +14,7 @@
 //! the unit's first program runs or systemd failed to set the unit up.
 
 use crate::unit::{Handles, Unit, render};
-use openseat_types::helper_protocol::{UnitInfo, UnitState, is_hub_unit};
+use openseat_types::helper_protocol::{UnitInfo, UnitState, is_hub_unit, is_run_unit, stop_wait};
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -45,9 +45,92 @@ pub struct UnitRecord {
     pub info: UnitInfo,
     /// The numeric user the unit runs as, when it has one.
     pub uid: Option<u32>,
+    /// The unit is stopping or stopped without a failure, and no job is
+    /// queued for it: it is on its way out of systemd's list (a stopped
+    /// unit stays loaded for a moment while something refers to it).
+    pub settling: bool,
+    /// systemd's own word for how the unit ended (`Result`: `success`,
+    /// `exit-code`, `signal`, `timeout`, `oom-kill`, ...); the first
+    /// failure is the one kept. Empty when systemd gave none.
+    pub result: String,
+    /// How the unit's last `ExecStopPost` step ended, as systemd gives it
+    /// for the step's last run: the code (1 exited, 2 killed, 3 dumped
+    /// core) and the exit status or signal. `None` when the step has not
+    /// run or has not ended.
+    pub stop_post: Option<(i32, i32)>,
+    /// systemd's own times of the unit, for whether its time limit ended
+    /// its program.
+    pub times: UnitTimes,
+}
+
+/// The times systemd keeps for a unit, in microseconds of the monotonic
+/// clock. 0 is what systemd gives for a time it does not have.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnitTimes {
+    /// When the unit last became active (`ActiveEnterTimestampMonotonic`).
+    /// systemd counts `RuntimeMaxUSec` from there.
+    pub active_enter: u64,
+    /// When the main program exited (`ExecMainExitTimestampMonotonic`).
+    pub main_exit: u64,
+    /// The unit's run-time limit (`RuntimeMaxUSec`), as the helper set it;
+    /// `u64::MAX` is none.
+    pub runtime_max: u64,
+}
+
+impl UnitTimes {
+    /// Whether the main program exited at or after the unit's run-time
+    /// limit. With systemd's word `timeout`, the limit ended it, whatever
+    /// its exit says (`run::from_record`). An error says which time
+    /// systemd did not give.
+    pub fn ended_at_limit(&self) -> std::result::Result<bool, String> {
+        if self.active_enter == 0 {
+            return Err("systemd gave no time at which the unit became active".to_owned());
+        }
+        if self.main_exit == 0 {
+            return Err("systemd gave no time at which the program exited".to_owned());
+        }
+        if self.runtime_max == 0 {
+            return Err("systemd gave no run-time limit of the unit".to_owned());
+        }
+        Ok(self.runtime_max != u64::MAX
+            && self.main_exit >= self.active_enter.saturating_add(self.runtime_max))
+    }
 }
 
 pub const SIGTERM: i32 = 15;
+
+/// What `list` asks systemd for: instances and builds.
+pub const LIST_PATTERNS: [&str; 2] = ["openseat-i-*.service", "openseat-b-*.service"];
+
+/// What `every_unit` asks systemd for: every service whose name starts as
+/// the helper names every unit it starts. A unit of a kind added later is
+/// covered without a change here; the test stand-in refuses to start a
+/// unit this does not match, so a kind named otherwise fails every test
+/// that starts it.
+pub const UNITS_PATTERN: &str = "openseat-*.service";
+
+/// Whether `name` matches a systemd unit pattern of the forms used here:
+/// text with `*` standing for any run of characters.
+pub fn matches_pattern(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(first) = parts.next() else {
+        return pattern == name;
+    };
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
+}
 
 /// What the helper needs from systemd.
 pub trait Systemd: Send + Sync {
@@ -63,8 +146,15 @@ pub trait Systemd: Send + Sync {
     fn reset_failed(&self, unit: &str) -> Result<()>;
     /// One unit, or `None` when systemd does not know it.
     fn status(&self, unit: &str) -> Result<Option<UnitRecord>>;
-    /// The Hub's units, and no other.
+    /// The Hub's instance and build units ([`LIST_PATTERNS`]), and no
+    /// other: what the Hub is answered when it asks for its units.
     fn list(&self) -> Result<Vec<UnitRecord>>;
+    /// Every unit the helper may have started ([`UNITS_PATTERN`]): of any
+    /// kind (instance, build, run, probe, network, and any kind added
+    /// later) and in any state systemd still knows it in, an exited or
+    /// failed one included, each with the user it runs as. What decides
+    /// whether a space's user is in use (C117).
+    fn every_unit(&self) -> Result<Vec<UnitRecord>>;
     /// The control group of a unit, or `None` when systemd does not know
     /// the unit.
     fn control_group(&self, unit: &str) -> Result<Option<String>>;
@@ -166,10 +256,6 @@ fn running(state: UnitState) -> bool {
     matches!(state, UnitState::Activating | UnitState::Active)
 }
 
-/// How long the unit is given to disappear once systemd was told to stop
-/// it. The unit's own stop time-out is two seconds.
-const STOP_WAIT: Duration = Duration::from_secs(15);
-
 /// Stops a unit: asks its processes to end, waits up to `grace` for them
 /// to do so, then has systemd end what is left and forgets the unit.
 /// `poll` is how often the unit is looked at while waiting.
@@ -201,7 +287,11 @@ pub fn stop_with_grace(
         Ok(()) | Err(SystemdError::NotFound(_)) => {}
         Err(e) => return Err(e),
     }
-    let deadline = Instant::now() + STOP_WAIT;
+    // The longest systemd can take to stop the unit, and a margin
+    // (`stop_wait` says what systemd does with the unit's stop time). The
+    // Hub's client allows this, the grace and the rest of the request.
+    let wait = stop_wait(unit);
+    let deadline = Instant::now() + wait;
     loop {
         match systemd.status(unit)? {
             Some(record) if running(record.info.state) => {}
@@ -209,13 +299,19 @@ pub fn stop_with_grace(
         }
         if Instant::now() >= deadline {
             return Err(SystemdError::Failed(format!(
-                "`{unit}` is still running {STOP_WAIT:?} after systemd was told to stop it"
+                "`{unit}` is still running {wait:?} after systemd was told to stop it"
             )));
         }
         std::thread::sleep(poll);
     }
-    // A unit that ended with a failure stays known until it is reset.
-    let _ = systemd.reset_failed(unit);
+    // A unit that ended with a failure stays known until it is reset. A
+    // run's unit is not reset here: systemd's record of it may be the only
+    // record of how the run ended, when its result was not written
+    // (C128(3)). `finish_run` resets it once the end is recorded, and
+    // `remove_run` in any case.
+    if !is_run_unit(unit) {
+        let _ = systemd.reset_failed(unit);
+    }
     Ok(())
 }
 
@@ -237,6 +333,20 @@ pub fn unit_state(active: &str, sub: &str, job_queued: bool) -> UnitState {
         // `active`, `reloading`, `deactivating`, and anything a later
         // systemd adds: something may still be running.
         _ => UnitState::Active,
+    }
+}
+
+/// Whether a unit in `active` state is on its way out of systemd's list:
+/// stopping, or stopped without a failure and with no job queued. A unit
+/// that is stopping always has a job, its stop job (or a restart), and
+/// the job's kind is not among the unit's properties: it counts as
+/// settling either way, as "busy" only says to ask again, and a unit
+/// that comes back is refused when it is asked again (C121 (5)).
+pub fn settling(active: &str, job_queued: bool) -> bool {
+    match active {
+        "deactivating" => true,
+        "inactive" => !job_queued,
+        _ => false,
     }
 }
 
@@ -359,10 +469,12 @@ impl Bus {
     fn record(&self, unit: &str, path: &OwnedObjectPath) -> Result<UnitRecord> {
         let general = self.properties(path, "org.freedesktop.systemd1.Unit")?;
         let service = self.properties(path, "org.freedesktop.systemd1.Service")?;
+        let active = general.text("ActiveState");
         Ok(UnitRecord {
+            settling: settling(&active, general.job_queued()),
             info: unit_info(
                 unit,
-                &general.text("ActiveState"),
+                &active,
                 &general.text("SubState"),
                 general.job_queued(),
                 &service.text("Result"),
@@ -370,6 +482,13 @@ impl Bus {
                 service.number("ExecMainStatus"),
             ),
             uid: service.text("User").parse().ok(),
+            result: service.text("Result"),
+            stop_post: service.last_exit("ExecStopPost"),
+            times: UnitTimes {
+                active_enter: general.unsigned("ActiveEnterTimestampMonotonic"),
+                main_exit: service.unsigned("ExecMainExitTimestampMonotonic"),
+                runtime_max: service.unsigned("RuntimeMaxUSec"),
+            },
         })
     }
 }
@@ -499,6 +618,35 @@ impl Props {
             _ => 0,
         }
     }
+
+    /// The code and status of the last command of an `Exec*` property,
+    /// `a(sasbttttuii)`: path, arguments, ignore failure, start and exit
+    /// times (realtime, monotonic), pid, code, status. `None` while that
+    /// command has not run (pid 0) or has not exited (code 0).
+    /// A `t` property; 0 when systemd gave none.
+    fn unsigned(&self, name: &str) -> u64 {
+        match self.0.get(name).map(|v| &**v) {
+            Some(Value::U64(n)) => *n,
+            _ => 0,
+        }
+    }
+
+    fn last_exit(&self, name: &str) -> Option<(i32, i32)> {
+        let Some(Value::Array(commands)) = self.0.get(name).map(|v| &**v) else {
+            return None;
+        };
+        let Some(Value::Structure(command)) = commands.inner().last() else {
+            return None;
+        };
+        match command.fields() {
+            [.., Value::U32(pid), Value::I32(code), Value::I32(status)]
+                if *pid != 0 && *code != 0 =>
+            {
+                Some((*code, *status))
+            }
+            _ => None,
+        }
+    }
 }
 
 fn bus_error(method: &str, error: &zbus::Error) -> SystemdError {
@@ -615,15 +763,8 @@ impl Systemd for Bus {
     }
 
     fn list(&self) -> Result<Vec<UnitRecord>> {
-        let states: Vec<&str> = Vec::new();
-        let patterns = vec!["openseat-i-*.service", "openseat-b-*.service"];
-        let reply = self.call("ListUnitsByPatterns", &(states, patterns))?;
-        let rows: Vec<Listed> = reply
-            .body()
-            .deserialize()
-            .map_err(|e| SystemdError::Failed(format!("systemd's answer cannot be read: {e}")))?;
         let mut records = Vec::new();
-        for row in rows {
+        for row in self.listed(LIST_PATTERNS.to_vec())? {
             // The pattern is systemd's; the exact form is checked here.
             if is_hub_unit(&row.0) {
                 records.push(self.record(&row.0, &row.6)?);
@@ -631,12 +772,40 @@ impl Systemd for Bus {
         }
         Ok(records)
     }
+
+    fn every_unit(&self) -> Result<Vec<UnitRecord>> {
+        let mut records = Vec::new();
+        for row in self.listed(vec![UNITS_PATTERN])? {
+            match self.record(&row.0, &row.6) {
+                Ok(record) => records.push(record),
+                // Gone between the two questions: no longer known.
+                Err(SystemdError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(records)
+    }
+}
+
+impl Bus {
+    /// The units systemd knows that match `patterns`, in every state.
+    fn listed(&self, patterns: Vec<&str>) -> Result<Vec<Listed>> {
+        let states: Vec<&str> = Vec::new();
+        let reply = self.call("ListUnitsByPatterns", &(states, patterns))?;
+        reply
+            .body()
+            .deserialize()
+            .map_err(|e| SystemdError::Failed(format!("systemd's answer cannot be read: {e}")))
+    }
 }
 
 pub mod fake {
     //! A systemd that records what it is asked and keeps units in memory.
 
-    use super::{Result, SIGTERM, Systemd, SystemdError, UnitRecord};
+    use super::{
+        LIST_PATTERNS, Result, SIGTERM, Systemd, SystemdError, UNITS_PATTERN, UnitRecord,
+        UnitTimes, matches_pattern,
+    };
     use crate::unit::{Handles, Unit, Value, render};
     use openseat_types::helper_protocol::{UnitInfo, UnitState};
     use std::collections::BTreeMap;
@@ -672,7 +841,11 @@ pub mod fake {
         fail_start_of: Option<(String, String)>,
         journals: BTreeMap<String, Vec<String>>,
         network_fails: Option<NetworkFails>,
+        on_status: Option<(String, StatusHook)>,
     }
+
+    /// What a test does when the helper next asks for a unit's status.
+    type StatusHook = Box<dyn FnOnce() + Send>;
 
     /// How the network units of a test fail, and what `pasta` says then.
     #[derive(Clone, Debug)]
@@ -713,15 +886,66 @@ pub mod fake {
 
         /// Puts a unit there, as if something had started it.
         pub fn insert(&self, info: UnitInfo, uid: Option<u32>) {
-            self.state()
-                .units
-                .insert(info.unit.clone(), UnitRecord { info, uid });
+            self.state().units.insert(
+                info.unit.clone(),
+                UnitRecord {
+                    info,
+                    uid,
+                    settling: false,
+                    result: String::new(),
+                    stop_post: None,
+                    times: UnitTimes::default(),
+                },
+            );
+        }
+
+        /// The unit as systemd shows it with `ActiveState` `active` and
+        /// whether a job is queued: its state and whether it is settling,
+        /// both read as from the real systemd (`unit_state`, `settling`).
+        /// `inactive` without a job is a unit that is stopped and still
+        /// loaded, as one something refers to is for a moment after its
+        /// stop; `deactivating` one that is stopping.
+        pub fn set_active_state(&self, unit: &str, active: &str, job_queued: bool) {
+            if let Some(record) = self.state().units.get_mut(unit) {
+                record.info.state = super::unit_state(active, "", job_queued);
+                record.settling = super::settling(active, job_queued);
+            }
         }
 
         pub fn set_state(&self, unit: &str, state: UnitState, exit_code: Option<i32>) {
             if let Some(record) = self.state().units.get_mut(unit) {
                 record.info.state = state;
                 record.info.exit_code = exit_code;
+                record.settling = false;
+            }
+        }
+
+        /// The unit ended as systemd tells it: its program by an exit
+        /// status (`main_status`) or a signal (`main_signal`), with systemd's
+        /// own `Result` word and the stop-post step's code and status.
+        pub fn set_ended(
+            &self,
+            unit: &str,
+            main_status: Option<i32>,
+            main_signal: Option<i32>,
+            result: &str,
+            stop_post: Option<(i32, i32)>,
+        ) {
+            if let Some(record) = self.state().units.get_mut(unit) {
+                record.info.state = UnitState::Failed;
+                record.info.exit_code = main_status;
+                record.info.signal = main_signal;
+                record.result = result.to_owned();
+                record.stop_post = stop_post;
+                record.settling = false;
+            }
+        }
+
+        /// systemd's times of the unit: when it became active, when its
+        /// program exited, and its run-time limit, in microseconds.
+        pub fn set_times(&self, unit: &str, times: UnitTimes) {
+            if let Some(record) = self.state().units.get_mut(unit) {
+                record.times = times;
             }
         }
 
@@ -756,6 +980,13 @@ pub mod fake {
             );
         }
 
+        /// The next time the helper asks for the status of `unit`, `hook`
+        /// runs first: what changes then happens between the helper's
+        /// earlier steps and its later ones.
+        pub fn on_next_status(&self, unit: &str, hook: impl FnOnce() + Send + 'static) {
+            self.state().on_status = Some((unit.to_owned(), Box::new(hook)));
+        }
+
         /// Every network unit (`unit::network`) started from now on fails
         /// as `fails` says.
         pub fn fail_networks(&self, fails: NetworkFails) {
@@ -765,6 +996,13 @@ pub mod fake {
 
     impl Systemd for FakeSystemd {
         fn start(&self, unit: &Unit, handles: Handles<'_>) -> Result<()> {
+            // A unit `every_unit` would not find could run as a space's
+            // user unseen by a move (C117): no test may start one.
+            assert!(
+                matches_pattern(UNITS_PATTERN, &unit.name),
+                "the unit `{}` is not matched by `UNITS_PATTERN`, so a move would not see it",
+                unit.name
+            );
             // What cannot be rendered could not be sent to a real systemd.
             render(unit, handles).map_err(SystemdError::Failed)?;
             let mut state = self.state();
@@ -844,6 +1082,10 @@ pub mod fake {
                         oom_killed: false,
                     },
                     uid,
+                    settling: false,
+                    result: if ended { "exit-code" } else { "success" }.to_owned(),
+                    stop_post: None,
+                    times: UnitTimes::default(),
                 },
             );
             Ok(())
@@ -887,16 +1129,41 @@ pub mod fake {
         }
 
         fn status(&self, unit: &str) -> Result<Option<UnitRecord>> {
+            let hook = {
+                let mut state = self.state();
+                match &state.on_status {
+                    Some((of, _)) if of == unit => state.on_status.take().map(|(_, hook)| hook),
+                    _ => None,
+                }
+            };
+            if let Some(hook) = hook {
+                hook();
+            }
             Ok(self.state().units.get(unit).cloned())
         }
 
         fn list(&self) -> Result<Vec<UnitRecord>> {
-            // As the real one: instances and builds, never network units.
+            // Exactly what the real one asks systemd for, and keeps.
             Ok(self
                 .state()
                 .units
                 .values()
-                .filter(|record| !record.info.unit.starts_with("openseat-n-"))
+                .filter(|record| {
+                    LIST_PATTERNS
+                        .iter()
+                        .any(|pattern| matches_pattern(pattern, &record.info.unit))
+                        && openseat_types::helper_protocol::is_hub_unit(&record.info.unit)
+                })
+                .cloned()
+                .collect())
+        }
+
+        fn every_unit(&self) -> Result<Vec<UnitRecord>> {
+            Ok(self
+                .state()
+                .units
+                .values()
+                .filter(|record| matches_pattern(UNITS_PATTERN, &record.info.unit))
                 .cloned()
                 .collect())
         }
@@ -943,6 +1210,198 @@ mod tests {
     use super::*;
 
     const UNIT: &str = "openseat-i-abcdefghijkl.service";
+
+    /// `ActiveState` as the real systemd names it: only a stop on its way,
+    /// or done without a failure, with no job queued, is settling.
+    #[test]
+    fn a_unit_settles_while_it_stops_or_after_it_stopped_without_a_job() {
+        assert!(settling("inactive", false));
+        assert!(settling("deactivating", false));
+        // Stopping, systemd shows the stop job.
+        assert!(settling("deactivating", true));
+        // Stopped, with a start queued: the unit comes back.
+        assert!(!settling("inactive", true));
+        for active in [
+            "active",
+            "activating",
+            "reloading",
+            "failed",
+            "maintenance",
+            "",
+        ] {
+            assert!(!settling(active, false), "{active}");
+            assert!(!settling(active, true), "{active}");
+        }
+    }
+
+    /// systemd's times are `t` properties; one it did not give reads 0.
+    #[test]
+    fn a_time_of_systemd_is_read_as_an_unsigned_number() {
+        let props = Props(HashMap::from([
+            ("RuntimeMaxUSec".to_owned(), OwnedValue::from(2_000_000u64)),
+            ("ExecMainStatus".to_owned(), OwnedValue::from(3i32)),
+        ]));
+        assert_eq!(props.unsigned("RuntimeMaxUSec"), 2_000_000);
+        assert_eq!(props.unsigned("ExecMainStatus"), 0);
+        assert_eq!(props.unsigned("ActiveEnterTimestampMonotonic"), 0);
+    }
+
+    /// The stop-post step's code and status are read from the last entry
+    /// of systemd's `ExecStopPost`, `a(sasbttttuii)`, and only once that
+    /// command ran and ended.
+    #[test]
+    fn the_stop_post_steps_end_is_read_from_its_last_command() {
+        let command = |pid: u32, code: i32, status: i32| {
+            (
+                "/usr/libexec/x".to_owned(),
+                vec!["x".to_owned()],
+                false,
+                1u64,
+                2u64,
+                3u64,
+                4u64,
+                pid,
+                code,
+                status,
+            )
+        };
+        let props = |commands: Vec<_>| {
+            Props(HashMap::from([(
+                "ExecStopPost".to_owned(),
+                OwnedValue::try_from(Value::from(commands)).unwrap(),
+            )]))
+        };
+        let read = |commands| props(commands).last_exit("ExecStopPost");
+        assert_eq!(read(vec![command(7, 1, 0), command(8, 2, 9)]), Some((2, 9)));
+        assert_eq!(read(vec![command(8, 1, 3)]), Some((1, 3)));
+        assert_eq!(read(vec![command(0, 0, 0)]), None);
+        assert_eq!(read(vec![command(8, 0, 0)]), None);
+        assert_eq!(read(vec![]), None);
+        assert_eq!(Props(HashMap::new()).last_exit("ExecStopPost"), None);
+    }
+
+    #[test]
+    fn a_pattern_matches_as_systemd_matches_it() {
+        assert!(matches_pattern(
+            "openseat-*.service",
+            "openseat-r-x.service"
+        ));
+        assert!(matches_pattern("openseat-i-*.service", UNIT));
+        assert!(!matches_pattern(
+            "openseat-i-*.service",
+            "openseat-r-x.service"
+        ));
+        assert!(!matches_pattern("openseat-*.service", "openseat-x.socket"));
+        assert!(!matches_pattern(
+            "openseat-*.service",
+            "other-openseat-x.service"
+        ));
+        assert!(matches_pattern("a*b*c", "abc"));
+        assert!(!matches_pattern("a*bc", "abc*"));
+        assert!(matches_pattern("abc", "abc"));
+        assert!(!matches_pattern("abc", "abcd"));
+    }
+
+    /// Every kind of unit the helper starts is among what `every_unit`
+    /// asks systemd for; the fake's `start` holds every other start to
+    /// the same (C117).
+    #[test]
+    fn every_kind_of_unit_is_seen_by_every_unit() {
+        use openseat_types::id::{BuildId, InstanceId};
+        use openseat_types::paths::{build_unit, instance_unit, run_unit};
+        let instance = "abcdefghijkl".parse::<InstanceId>().unwrap();
+        let main = instance_unit(&instance);
+        let names = [
+            main.clone(),
+            build_unit(BuildId::new()),
+            run_unit(&instance),
+            crate::unit::network_unit(&main).unwrap(),
+            "openseat-p-0123456789ab-first.service".to_owned(),
+        ];
+        for name in names {
+            assert!(matches_pattern(UNITS_PATTERN, &name), "{name}");
+        }
+        for name in [instance_unit(&instance), build_unit(BuildId::new())] {
+            assert!(
+                LIST_PATTERNS.iter().any(|p| matches_pattern(p, &name)),
+                "{name}"
+            );
+        }
+        // A run is not among what the Hub is listed, and is among every
+        // unit.
+        assert!(
+            !LIST_PATTERNS
+                .iter()
+                .any(|p| matches_pattern(p, &run_unit(&instance)))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "UNITS_PATTERN")]
+    fn the_fake_refuses_a_unit_every_unit_would_not_see() {
+        let fake = FakeSystemd::new();
+        let unit = crate::unit::Unit {
+            name: "other-x.service".to_owned(),
+            properties: Vec::new(),
+        };
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let _ = fake.start(
+            &unit,
+            crate::unit::Handles {
+                environment: None,
+                log: std::os::fd::AsFd::as_fd(&null),
+                null: std::os::fd::AsFd::as_fd(&null),
+            },
+        );
+    }
+
+    /// The fake lists exactly what the real one asks for: a run is known
+    /// to systemd and is not listed to the Hub; every unit has it, an
+    /// exited one too.
+    #[test]
+    fn the_fake_lists_what_the_real_one_asks_for() {
+        use openseat_types::id::InstanceId;
+        let fake = FakeSystemd::new();
+        let instance = "abcdefghijkl".parse::<InstanceId>().unwrap();
+        let run = openseat_types::paths::run_unit(&instance);
+        for (name, state) in [
+            (UNIT.to_owned(), UnitState::Exited),
+            (run.clone(), UnitState::Active),
+            ("openseat-zz-unknown.service".to_owned(), UnitState::Failed),
+        ] {
+            fake.insert(
+                UnitInfo {
+                    unit: name,
+                    state,
+                    exit_code: None,
+                    signal: None,
+                    oom_killed: false,
+                },
+                Some(61_184),
+            );
+        }
+        let listed: Vec<String> = fake
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.info.unit)
+            .collect();
+        assert_eq!(listed, vec![UNIT.to_owned()]);
+        let mut every: Vec<String> = fake
+            .every_unit()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.info.unit)
+            .collect();
+        every.sort();
+        let mut expected = vec![
+            UNIT.to_owned(),
+            run,
+            "openseat-zz-unknown.service".to_owned(),
+        ];
+        expected.sort();
+        assert_eq!(every, expected);
+    }
     const POLL: Duration = Duration::from_millis(1);
 
     fn active(fake: &FakeSystemd) {
@@ -1005,6 +1464,40 @@ mod tests {
             [Call::Stop(UNIT.into()), Call::ResetFailed(UNIT.into())]
         );
         assert!(fake.units().is_empty());
+    }
+
+    /// A run's unit that failed keeps systemd's record of how its program
+    /// ended after a stop: when its result was not written, that record
+    /// is the only one (C128(3)). The unit of an instance is forgotten.
+    #[test]
+    fn a_stop_does_not_reset_a_run_unit_that_failed() {
+        let fake = FakeSystemd::new();
+        let run = openseat_types::paths::run_unit(&openseat_types::id::InstanceId::new());
+        fake.insert(
+            UnitInfo {
+                unit: run.clone(),
+                state: UnitState::Active,
+                exit_code: None,
+                signal: None,
+                oom_killed: false,
+            },
+            Some(61200),
+        );
+        fake.set_ended(&run, Some(1), None, "exit-code", Some((2, 9)));
+        stop_with_grace(&fake, &run, Duration::from_secs(5), POLL).unwrap();
+        assert_eq!(fake.calls(), [Call::Stop(run.clone())]);
+        let kept = fake.status(&run).unwrap().unwrap();
+        assert_eq!(kept.info.exit_code, Some(1));
+    }
+
+    /// The helper waits for every stage systemd can spend a unit's stop
+    /// time on, and a margin: five for a run, whose stop has a step after
+    /// it, and four for any other unit.
+    #[test]
+    fn the_wait_for_a_stop_covers_every_stage_of_it() {
+        let run = openseat_types::paths::run_unit(&openseat_types::id::InstanceId::new());
+        assert_eq!(stop_wait(&run), Duration::from_secs(55));
+        assert_eq!(stop_wait(UNIT), Duration::from_secs(13));
     }
 
     #[test]

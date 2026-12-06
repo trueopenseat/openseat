@@ -5,8 +5,8 @@
 //! call; nothing is kept here.
 
 use openseat_exec::BoxFuture;
-use openseat_exec::set::{BackendState, Records};
-use openseat_store::repo::{BackendRepo, DeploymentRepo, RunRepo};
+use openseat_exec::set::{BackendState, Records, StoredUid};
+use openseat_store::repo::{BackendRepo, DeploymentRepo, RunRepo, SpaceRepo};
 use openseat_types::error::Result;
 use openseat_types::id::{RunId, SpaceId, VersionId};
 use std::sync::Arc;
@@ -22,7 +22,7 @@ impl<S> StoreRecords<S> {
     }
 }
 
-impl<S: BackendRepo + DeploymentRepo + RunRepo + 'static> Records for StoreRecords<S> {
+impl<S: BackendRepo + DeploymentRepo + RunRepo + SpaceRepo + 'static> Records for StoreRecords<S> {
     fn space(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async move { Ok(self.store.space_backend(space).await?) })
     }
@@ -68,5 +68,123 @@ impl<S: BackendRepo + DeploymentRepo + RunRepo + 'static> Records for StoreRecor
     /// starts on that backend.
     fn state<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<BackendState>>> {
         Box::pin(async move { Ok(self.store.backend_state(name).await?) })
+    }
+
+    /// The space's container-side id, from the store (stage 4.3, C76,
+    /// C125(1)): also a deleted space's while it is being released.
+    fn container_uid(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<u32>>> {
+        Box::pin(async move { Ok(self.store.container_uid(space).await?) })
+    }
+
+    /// The lowest free id, written in one step of the store
+    /// (`allocate_container_uid`), which keeps two allocations at once
+    /// apart on both databases.
+    fn allocate_container_uid(
+        &self,
+        space: SpaceId,
+        first: u32,
+        last: u32,
+    ) -> BoxFuture<'_, Result<Option<u32>>> {
+        Box::pin(async move {
+            Ok(self
+                .store
+                .allocate_container_uid(space, first, last)
+                .await?)
+        })
+    }
+
+    /// Every id the store holds, in use or being released.
+    fn container_uids(&self) -> BoxFuture<'_, Result<Vec<StoredUid>>> {
+        Box::pin(async move { Ok(self.store.container_uids().await?) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openseat_store::conformance::{space, user};
+    use openseat_store::model::RemainKind;
+    use openseat_store::repo::{RemainsRepo, UserRepo};
+    use openseat_store::sqlite::SqliteStore;
+    use openseat_types::error::ErrorCode;
+    use openseat_types::event::Event;
+
+    #[tokio::test]
+    async fn container_uids_are_the_store_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            SqliteStore::open(&dir.path().join("hub.db"), 1)
+                .await
+                .unwrap(),
+        );
+        let owner = user("ada");
+        store.insert_user(&owner).await.unwrap();
+        let (one, two) = (space("one", &owner), space("two", &owner));
+        store.insert_space(&one).await.unwrap();
+        store.insert_space(&two).await.unwrap();
+        let records = StoreRecords::new(store.clone());
+        assert_eq!(records.container_uid(one.id).await.unwrap(), None);
+        assert_eq!(
+            records.allocate_container_uid(one.id, 7, 8).await.unwrap(),
+            Some(7)
+        );
+        assert_eq!(
+            records.allocate_container_uid(two.id, 7, 8).await.unwrap(),
+            Some(8)
+        );
+        assert_eq!(records.container_uid(two.id).await.unwrap(), Some(8));
+        assert_eq!(store.container_uid(one.id).await.unwrap(), Some(7));
+        // A space the store does not have is the store's `not found`.
+        assert!(records.container_uid(SpaceId::new()).await.is_err());
+        // Deleted, its id is being released: read, listed, given to
+        // nobody; once the store ends its last row of data, free again
+        // (C132(1)).
+        let three = space("three", &owner);
+        store.insert_space(&three).await.unwrap();
+        let event = Event::new("space.deleted", 1).space(one.id);
+        assert!(
+            store
+                .delete_space_leaving(one.id, one.revision, &[], &event)
+                .await
+                .unwrap()
+        );
+        assert_eq!(records.container_uid(one.id).await.unwrap(), Some(7));
+        assert_eq!(
+            records.container_uids().await.unwrap(),
+            vec![
+                StoredUid {
+                    space: one.id,
+                    uid: 7,
+                    releasing: true
+                },
+                StoredUid {
+                    space: two.id,
+                    uid: 8,
+                    releasing: false
+                },
+            ]
+        );
+        assert_eq!(
+            records
+                .allocate_container_uid(three.id, 7, 8)
+                .await
+                .unwrap(),
+            None
+        );
+        let rows = store.remains_of(one.id).await.unwrap();
+        let data: Vec<_> = rows.iter().filter(|r| r.kind == RemainKind::Data).collect();
+        assert_eq!(data.len(), 1, "{rows:#?}");
+        assert!(store.delete_remain(data[0]).await.unwrap());
+        assert_eq!(
+            records.container_uid(one.id).await.unwrap_err().code,
+            ErrorCode::RequestNotFound
+        );
+        assert_eq!(
+            records
+                .allocate_container_uid(three.id, 7, 8)
+                .await
+                .unwrap(),
+            Some(7)
+        );
     }
 }

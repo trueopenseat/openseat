@@ -9,9 +9,11 @@ pub mod backends;
 pub mod concurrency;
 pub mod crud;
 pub mod host_accounts;
+pub mod images;
 pub mod integrations;
 pub mod mail;
 pub mod races;
+pub mod remains;
 pub mod runs;
 pub mod saml;
 pub mod schedules;
@@ -150,11 +152,16 @@ where
         &open().await,
     ))
     .await;
+    Box::pin(backends::queued_runs_follow_a_move(&open().await)).await;
     Box::pin(backends::a_rebuild_locks_a_space_as_a_request_does(
         &open().await,
     ))
     .await;
     Box::pin(backends::ending_a_rebuild_with_its_waiting_spaces(
+        &open().await,
+    ))
+    .await;
+    Box::pin(backends::the_next_rebuild_by_creation_time_and_id(
         &open().await,
     ))
     .await;
@@ -307,6 +314,29 @@ where
     .await;
     Box::pin(races::one_rebuild_of_many_started_at_once(&open().await)).await;
     Box::pin(races::backends_recorded_at_once(&open().await)).await;
+    Box::pin(images::container_uids_are_the_lowest_free(&open().await)).await;
+    Box::pin(images::a_deleted_space_s_id_is_held_until_it_is_released(
+        &open().await,
+    ))
+    .await;
+    Box::pin(images::container_uids_allocated_at_once_are_distinct(
+        &open().await,
+    ))
+    .await;
+    Box::pin(images::one_space_allocated_at_once_gets_one_id(
+        &open().await,
+    ))
+    .await;
+    Box::pin(images::images_are_recorded_and_counted(&open().await)).await;
+    Box::pin(images::images_gone_and_unused_are_forgotten(&open().await)).await;
+    Box::pin(remains::a_deletion_leaves_its_rows_in_one_step(
+        &open().await,
+    ))
+    .await;
+    Box::pin(remains::a_move_writes_and_ends_its_rows_with_its_phase(
+        &open().await,
+    ))
+    .await;
 }
 
 pub(crate) const T0: i64 = 1_800_000_000_000;
@@ -571,6 +601,7 @@ pub fn version(of: &Bundle) -> Version {
         settings: SpaceSettings::default(),
         params: Default::default(),
         backend: None,
+        image_id: None,
     }
 }
 
@@ -587,5 +618,6 @@ pub fn environment(key: &str) -> Environment {
         size: None,
         last_used_at: T0,
         backend: None,
+        image_id: None,
     }
 }

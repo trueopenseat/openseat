@@ -2,7 +2,6 @@
 //! lists and reaches instances, and builds environments.
 
 use crate::env::{EnvBuilder, ResolveRequest, Resolved};
-use crate::error::unsupported;
 use crate::logs::LogStream;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::helper_protocol::ProbeCheck;
@@ -503,7 +502,427 @@ pub struct EnvironmentSpec {
     /// The unpacked bundle, which the steps may read. `None` without
     /// steps: the restore itself reads the lockfile only.
     pub bundle: Option<PathBuf>,
+    /// The image id the environment is built in, on a kind with images
+    /// (stage 4.3, C81); part of the key. `None` elsewhere.
+    pub image: Option<String>,
+    /// Made under the key's lock right before a finished environment of
+    /// this key built for another platform is moved aside to be built
+    /// again in its place. An error ends the call with it, and nothing is
+    /// moved. Required for such a build: without it, the call is refused
+    /// and nothing is moved.
+    pub before_replacing: Option<ReplaceCheck>,
+    /// Made under the key's lock before anything else, by a deployment
+    /// that takes the key up (C129(2)): it records that the key is used
+    /// again, so that a removal that waits for the lock leaves it alone.
+    /// What lies at the key's place is read only after it: a removal that
+    /// came first leaves nothing, and the environment is built anew.
+    pub taking_up: Option<ReplaceCheck>,
 }
+
+/// A configured image as a kind with images found it (stage 4.3, C81):
+/// the reference resolved to an id, and what its self-test reported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundImage {
+    /// The configured name (`[[images]] name`).
+    pub name: String,
+    /// The configured reference.
+    pub reference: String,
+    /// The id the reference resolves to; `None` when the runtime has no
+    /// such image (`backend.image_missing`).
+    pub id: Option<String>,
+    /// The image's distribution and architecture, from its self-test.
+    pub platform: Option<crate::env::Platform>,
+    pub state: openseat_types::api::images::ImageState,
+    /// Why it is unusable.
+    pub reason: Option<String>,
+    /// The interpreters, tools and `r_platform` of the id: as configured
+    /// when the kind first saw the id (C81, C138(4)), which the Hub records
+    /// when it first sees the id.
+    pub interpreters: openseat_types::config::InterpretersConfig,
+    pub tools: std::collections::BTreeMap<String, PathBuf>,
+    pub r_platform: Option<String>,
+    /// The self-test could not run, so nothing is decided: the image is not
+    /// chosen now, and the Hub records nothing of it (C138(4)).
+    pub undecided: bool,
+    /// What the operator should know: the configuration now says
+    /// otherwise than the id's record (C138(4)).
+    pub notes: Vec<String>,
+}
+
+/// What a plan on an image needs of it (stage 4.3): its id, which enters
+/// the environment's key, and the interpreters and tools recorded for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageUse {
+    /// The backend whose host has the image (C125(8)): an image is a
+    /// backend's own, and a plan on it for a space on another backend is
+    /// refused.
+    pub backend: String,
+    pub id: String,
+    pub platform: crate::env::Platform,
+    pub interpreters: openseat_types::config::InterpretersConfig,
+    pub tools: std::collections::BTreeMap<String, PathBuf>,
+    pub r_platform: Option<String>,
+}
+
+/// A check that nothing uses an environment that is to be built again in
+/// its place ([`EnvironmentSpec::before_replacing`]), and the hold that
+/// keeps starts from it ([`EnvironmentHold`]). The builder takes the hold
+/// over when it moves the environment aside, and lets it go once the
+/// environment at the key's place is finished or the earlier one is back,
+/// also when that is done by a task after a cancel.
+#[derive(Clone)]
+pub struct ReplaceCheck {
+    check: Arc<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync>,
+    hold: Arc<std::sync::Mutex<Option<EnvironmentHold>>>,
+}
+
+impl ReplaceCheck {
+    pub fn new(check: impl Fn() -> BoxFuture<'static, Result<()>> + Send + Sync + 'static) -> Self {
+        Self {
+            check: Arc::new(check),
+            hold: Arc::default(),
+        }
+    }
+
+    /// The same check, carrying `hold` until the builder takes it over.
+    #[must_use]
+    pub fn holding(self, hold: EnvironmentHold) -> Self {
+        *self.hold.lock().unwrap_or_else(|e| e.into_inner()) = Some(hold);
+        self
+    }
+
+    pub async fn run(&self) -> Result<()> {
+        (self.check)().await
+    }
+
+    /// The hold: for the builder that moves the environment aside, and
+    /// for the caller to let go once the build has returned, when the
+    /// builder did not take it (a clone of the spec may outlive the call).
+    pub fn take_hold(&self) -> Option<EnvironmentHold> {
+        self.hold.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+/// Keeps every start from an environment on this node waiting while it
+/// is held ([`crate::Backends::hold_environment`]).
+pub struct EnvironmentHold {
+    guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    /// Where the hold is kept when the earlier environment cannot be put
+    /// back ([`EnvironmentHold::keep_failed`]), with the backend that
+    /// puts it right.
+    kept_by: Option<(Arc<HeldKey>, Option<String>)>,
+}
+
+impl EnvironmentHold {
+    /// A hold that nothing keeps after a failure: it goes when dropped.
+    #[cfg(test)]
+    pub(crate) fn new(guard: tokio::sync::OwnedRwLockWriteGuard<()>) -> Self {
+        Self {
+            guard,
+            kept_by: None,
+        }
+    }
+
+    /// A hold that a failure to put the earlier environment back leaves in
+    /// `held`, for the backend `backend` to put right.
+    pub(crate) fn kept_by(
+        guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+        held: Arc<HeldKey>,
+        backend: Option<String>,
+    ) -> Self {
+        Self {
+            guard,
+            kept_by: Some((held, backend)),
+        }
+    }
+
+    /// The earlier environment could not be put back (C129(1)): the hold is
+    /// kept, with no time limit, in the key's [`HeldKey`], until the key is
+    /// put right or removed. Starts and deployments of the key are refused
+    /// meanwhile, with `error`. A hold made without a place to keep it goes.
+    pub fn keep_failed(self, error: &Error) {
+        if let Some((held, backend)) = self.kept_by {
+            held.keep(self.guard, backend, error.clone());
+        }
+    }
+
+    /// Stores the hold in its [`HeldKey`] before the earlier environment
+    /// is put back, with `error` as why until the heal ends (C133(1)): a
+    /// heal that is cut off then leaves the key held. The heal's success
+    /// lets it go ([`HeldKey::release`]); its failure says why
+    /// ([`HeldKey::update`]). A hold made without a place to keep it is
+    /// handed back.
+    pub fn keep_until_healed(self, error: &Error) -> std::result::Result<Arc<HeldKey>, Self> {
+        match self.kept_by {
+            Some((held, backend)) => {
+                held.healing(self.guard, backend, error.clone());
+                Ok(held)
+            }
+            None => Err(self),
+        }
+    }
+}
+
+impl fmt::Debug for EnvironmentHold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EnvironmentHold")
+    }
+}
+
+/// The first pause before a key held after a failure is tried again, and
+/// the bound its doubling stops at (C129(1)).
+pub const HELD_FIRST_PAUSE: Duration = Duration::from_secs(1);
+pub const HELD_PAUSE_BOUND: Duration = Duration::from_secs(300);
+
+/// One environment key on this node whose earlier environment could not
+/// be put back after a cut-off or failed build in place, or whose note of
+/// a build is not understood (C129(1), (3)). Empty while the key is not
+/// held.
+pub struct HeldKey {
+    state: std::sync::Mutex<Option<Held>>,
+    first: Duration,
+    bound: Duration,
+}
+
+impl Default for HeldKey {
+    fn default() -> Self {
+        Self::with_pauses(HELD_FIRST_PAUSE, HELD_PAUSE_BOUND)
+    }
+}
+
+struct Held {
+    /// The hold itself, when a build in place had one: starts wait no
+    /// more for it, they are refused while it is here.
+    _guard: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    failure: HeldFailure,
+    next_try: std::time::Instant,
+    pause: Duration,
+}
+
+/// Why a key is held, since when and on which backend.
+#[derive(Clone, Debug)]
+pub struct HeldFailure {
+    /// The last error.
+    pub error: Error,
+    /// The first failure, in milliseconds since the epoch.
+    pub since: i64,
+    /// The backend that puts it right; `None` when it is not known.
+    pub backend: Option<String>,
+    /// How many times it failed. A heal under way is not counted until it
+    /// ends or is cut off (C137(10)).
+    pub tries: u64,
+    /// A heal of the key is under way: the key is being put back, and is
+    /// not tried again until that heal ends (C137(10)).
+    pub healing: bool,
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+impl HeldKey {
+    /// A key that, once held, is tried again after `first`, then after
+    /// pauses that double up to `bound`.
+    pub fn with_pauses(first: Duration, bound: Duration) -> Self {
+        Self {
+            state: std::sync::Mutex::new(None),
+            first,
+            bound,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Held>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Holds the key after a failure: with the hold of the build in place
+    /// when there is one. A key already held keeps its first time.
+    pub fn keep(
+        &self,
+        guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+        backend: Option<String>,
+        error: Error,
+    ) {
+        self.failed(Some(guard), backend, error);
+    }
+
+    /// Records a failure to put the key right: the first holds the key,
+    /// a later one doubles the pause before the next try, up to the bound.
+    pub fn failed(
+        &self,
+        guard: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+        backend: Option<String>,
+        error: Error,
+    ) {
+        let (first, bound) = (self.first, self.bound);
+        let mut state = self.lock();
+        match state.as_mut() {
+            Some(held) => {
+                held.pause = (held.pause * 2).min(bound);
+                held.next_try = std::time::Instant::now() + held.pause;
+                held.failure.error = error;
+                held.failure.tries += 1;
+                held.failure.healing = false;
+                if held.failure.backend.is_none() {
+                    held.failure.backend = backend;
+                }
+                if held._guard.is_none() {
+                    held._guard = guard;
+                }
+            }
+            None => {
+                *state = Some(Held {
+                    _guard: guard,
+                    failure: HeldFailure {
+                        error,
+                        since: now_millis(),
+                        backend,
+                        tries: 1,
+                        healing: false,
+                    },
+                    next_try: std::time::Instant::now() + first,
+                    pause: first,
+                });
+            }
+        }
+    }
+
+    /// Holds the key while its first heal runs, with the hold of the build
+    /// in place (C133(1), C137(10)): `being` says it is being put back. It
+    /// is not a try, and the key is not due for another until the heal
+    /// ends ([`HeldKey::release`], [`HeldKey::update`]) or is cut off
+    /// ([`HeldKey::cut`]). A key already held keeps its first time and
+    /// its tries.
+    pub fn healing(
+        &self,
+        guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+        backend: Option<String>,
+        being: Error,
+    ) {
+        let first = self.first;
+        let mut state = self.lock();
+        match state.as_mut() {
+            Some(held) => {
+                held.failure.error = being;
+                held.failure.healing = true;
+                if held.failure.backend.is_none() {
+                    held.failure.backend = backend;
+                }
+                if held._guard.is_none() {
+                    held._guard = Some(guard);
+                }
+            }
+            None => {
+                *state = Some(Held {
+                    _guard: Some(guard),
+                    failure: HeldFailure {
+                        error: being,
+                        since: now_millis(),
+                        backend,
+                        tries: 0,
+                        healing: true,
+                    },
+                    next_try: std::time::Instant::now() + first,
+                    pause: first,
+                });
+            }
+        }
+    }
+
+    /// The heal the hold was stored for failed with `error`: a try, and
+    /// the next one comes after the pause.
+    pub fn update(&self, error: Error) {
+        if let Some(held) = self.lock().as_mut() {
+            held.failure.error = error;
+            Self::ended(held);
+        }
+    }
+
+    /// The heal the hold was stored for was cut off: a try, and the reason
+    /// says so (C137(10)).
+    pub fn cut(&self) {
+        if let Some(held) = self.lock().as_mut()
+            && held.failure.healing
+        {
+            held.failure.error = Error::new(
+                held.failure.error.code,
+                "putting back the earlier environment after a build in its place was cut off",
+            );
+            Self::ended(held);
+        }
+    }
+
+    fn ended(held: &mut Held) {
+        if held.failure.healing {
+            held.failure.healing = false;
+            held.failure.tries += 1;
+            held.next_try = std::time::Instant::now() + held.pause;
+        }
+    }
+
+    /// Why the key is held; `None` when it is not.
+    pub fn failure(&self) -> Option<HeldFailure> {
+        self.lock().as_ref().map(|held| held.failure.clone())
+    }
+
+    /// Whether the key is held and its pause has passed: it is to be
+    /// tried again.
+    pub fn due(&self) -> bool {
+        self.lock()
+            .as_ref()
+            .is_some_and(|held| !held.failure.healing && std::time::Instant::now() >= held.next_try)
+    }
+
+    /// The key was put right or removed: the hold goes.
+    pub fn release(&self) {
+        self.lock().take();
+    }
+}
+
+/// The refusal of a start or a deployment of a held key (C129(1)).
+pub fn held_refusal(key: &str, failure: &HeldFailure) -> Error {
+    if failure.healing {
+        let mut error = Error::new(
+            failure.error.code,
+            format!(
+                "the environment `{key}` is being put back after a build in its place ended \
+                 ({}). Nothing starts from it until it is back; `openseat admin status` names \
+                 it",
+                failure.error.message
+            ),
+        );
+        error.detail = Some(serde_json::json!({ "environment": key }));
+        return error;
+    }
+    let mut error = Error::new(
+        failure.error.code,
+        format!(
+            "the environment `{key}` is being put right: putting back its earlier copy failed \
+             ({}), and the Hub tries again. Nothing starts from it until then; `openseat \
+             admin status` names it",
+            failure.error.message
+        ),
+    );
+    error.detail = Some(serde_json::json!({ "environment": key }));
+    error
+}
+
+impl fmt::Debug for ReplaceCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ReplaceCheck")
+    }
+}
+
+/// Two checks are equal when they are the same check.
+impl PartialEq for ReplaceCheck {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.check, &other.check)
+    }
+}
+
+impl Eq for ReplaceCheck {}
 
 /// A finished environment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -550,6 +969,18 @@ impl fmt::Debug for LogSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("LogSink")
     }
+}
+
+/// What the Hub recorded at a backend's last establishment (C83), as
+/// `establish_needed` is told it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastEstablished {
+    /// The Hub's version then.
+    pub hub_version: String,
+    /// The kind's version text then (`kind_version`).
+    pub kind_version: String,
+    /// What the backend declared then.
+    pub capabilities: Capabilities,
 }
 
 /// Where a unit's Hub socket goes, and whose connections it takes
@@ -643,6 +1074,13 @@ pub trait Backend: Send + Sync + 'static {
     /// not find out. The last two say nothing about the run: ask again.
     fn run_status(&self, run: &RunRef) -> impl Future<Output = Result<RunStatus>> + Send;
 
+    /// Whether this backend was ever asked to start the run, from its own
+    /// record of the start: `Some(true)` when the record is there,
+    /// `Some(false)` when there is none, `None` when the backend keeps no
+    /// such record or cannot read it. The Hub asks it of a run it found
+    /// gone, to say whether a Hub stopped before it asked for the start.
+    fn run_was_started(&self, run: &RunRef) -> impl Future<Output = Option<bool>> + Send;
+
     /// Ends a run that is still going: asks, then ends it by force after
     /// the grace period. A run that has ended already is left as it is.
     fn stop_run(&self, run: &RunRef, grace: Duration) -> impl Future<Output = Result<()>> + Send;
@@ -683,53 +1121,53 @@ pub trait Backend: Send + Sync + 'static {
     /// The instance ids that have a Hub socket directory.
     fn hub_socket_dirs(&self) -> impl Future<Output = Result<Vec<InstanceId>>> + Send;
 
+    // No operation has a default: each kind states its own answer, so
+    // that one that forgets an operation does not compile (C124(1)).
+
     /// Whether the space's data directory holds nothing, so that a move
-    /// needs no hand-over. Only kinds that move spaces implement it; the
-    /// others answer `Unsupported` (`error::Error::Unsupported`).
-    fn space_data_empty(&self, space: SpaceId) -> impl Future<Output = Result<bool>> + Send {
-        let _ = space;
-        async { Err(unsupported("space_data_empty")) }
-    }
+    /// needs no hand-over. Kinds that do not move spaces answer
+    /// `Unsupported` ([`crate::error::unsupported`]).
+    fn space_data_empty(&self, space: SpaceId) -> impl Future<Output = Result<bool>> + Send;
 
     /// Gives the space's data directory to the Hub's user, for another
     /// backend to take. Answers `Unsupported` unless the kind moves spaces.
-    fn hand_over_space(&self, space: SpaceId) -> impl Future<Output = Result<()>> + Send {
-        let _ = space;
-        async { Err(unsupported("hand_over_space")) }
-    }
+    fn hand_over_space(&self, space: SpaceId) -> impl Future<Output = Result<()>> + Send;
 
     /// Takes a space's data directory that another backend handed to the
     /// Hub's user, and returns it, owned as this backend needs. Answers
     /// `Unsupported` unless the kind moves spaces.
-    fn take_space(&self, space: SpaceId) -> impl Future<Output = Result<PathBuf>> + Send {
-        let _ = space;
-        async { Err(unsupported("take_space")) }
-    }
+    fn take_space(&self, space: SpaceId) -> impl Future<Output = Result<PathBuf>> + Send;
 
     /// Establishes which protections are in effect, as the kind does it,
-    /// and returns the declarations that follow. By default the
-    /// declarations need no probe.
-    fn establish(&self) -> impl Future<Output = Result<Capabilities>> + Send {
-        async { Ok(self.capabilities()) }
-    }
+    /// and returns the declarations that follow. A kind that probes
+    /// nothing returns its declarations.
+    fn establish(&self) -> impl Future<Output = Result<Capabilities>> + Send;
 
-    /// The kind's own periodic clean-up. Nothing by default.
-    fn housekeeping(&self) -> impl Future<Output = Result<()>> + Send {
-        async { Ok(()) }
-    }
+    /// The kind's own periodic clean-up. A kind without one succeeds.
+    fn housekeeping(&self) -> impl Future<Output = Result<()>> + Send;
 
     /// A version text of what the kind drives, for the record of what was
-    /// established. Empty by default.
-    fn kind_version(&self) -> String {
-        String::new()
-    }
+    /// established. Empty for a kind that drives nothing of its own.
+    fn kind_version(&self) -> String;
+
+    /// Told what the Hub recorded at the backend's last establishment,
+    /// before the Hub's first `establish` (C83): whether that
+    /// establishment must probe again. A kind that probes nothing, or that
+    /// probes at every establishment, answers `true` and keeps nothing. A
+    /// kind that answers `false` takes the recorded declarations as its
+    /// own at its next `establish` and launches no probe for them.
+    ///
+    /// It has no default (C124(1), C134(7)): every kind says its answer.
+    fn establish_needed(&self, last: Option<LastEstablished>) -> impl Future<Output = bool> + Send;
 
     /// The single attempts of the last `establish`, for `check` to list:
     /// a kind that probes its host says what it tried and how each
     /// ended. `None` for a kind that probes nothing, or before a probe.
-    fn attempts(&self) -> Option<Vec<ProbeCheck>> {
-        None
-    }
+    fn attempts(&self) -> Option<Vec<ProbeCheck>>;
+
+    /// The configured images as the kind found them (stage 4.3). Empty
+    /// for a kind without images.
+    fn images(&self) -> impl Future<Output = Result<Vec<FoundImage>>> + Send;
 }
 
 /// A boxed future, as the object-safe interface returns.
@@ -761,6 +1199,7 @@ pub trait DynBackend: Send + Sync + 'static {
     fn remove_space(&self, space: SpaceId) -> BoxFuture<'_, Result<()>>;
     fn start_run(&self, spec: RunSpec) -> BoxFuture<'_, Result<RunRef>>;
     fn run_status<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Result<RunStatus>>;
+    fn run_was_started<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Option<bool>>;
     fn stop_run<'a>(&'a self, run: &'a RunRef, grace: Duration) -> BoxFuture<'a, Result<()>>;
     fn finish_run<'a>(
         &'a self,
@@ -776,33 +1215,18 @@ pub trait DynBackend: Send + Sync + 'static {
     fn remove_hub_socket_dir<'a>(&'a self, instance: &'a InstanceId) -> BoxFuture<'a, Result<()>>;
     fn hub_socket_dirs(&self) -> BoxFuture<'_, Result<Vec<InstanceId>>>;
 
-    // The operations below have defaults, so that an implementation that
-    // wraps another, as the Hub's, compiles without them.
+    // No operation has a default: an implementation that wraps another,
+    // as the Hub's, states every one (C124(1)).
 
-    fn space_data_empty(&self, space: SpaceId) -> BoxFuture<'_, Result<bool>> {
-        let _ = space;
-        Box::pin(async { Err(unsupported("space_data_empty")) })
-    }
-    fn hand_over_space(&self, space: SpaceId) -> BoxFuture<'_, Result<()>> {
-        let _ = space;
-        Box::pin(async { Err(unsupported("hand_over_space")) })
-    }
-    fn take_space(&self, space: SpaceId) -> BoxFuture<'_, Result<PathBuf>> {
-        let _ = space;
-        Box::pin(async { Err(unsupported("take_space")) })
-    }
-    fn establish(&self) -> BoxFuture<'_, Result<Capabilities>> {
-        Box::pin(async { Ok(self.capabilities()) })
-    }
-    fn housekeeping(&self) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn kind_version(&self) -> String {
-        String::new()
-    }
-    fn attempts(&self) -> Option<Vec<ProbeCheck>> {
-        None
-    }
+    fn space_data_empty(&self, space: SpaceId) -> BoxFuture<'_, Result<bool>>;
+    fn hand_over_space(&self, space: SpaceId) -> BoxFuture<'_, Result<()>>;
+    fn take_space(&self, space: SpaceId) -> BoxFuture<'_, Result<PathBuf>>;
+    fn establish(&self) -> BoxFuture<'_, Result<Capabilities>>;
+    fn housekeeping(&self) -> BoxFuture<'_, Result<()>>;
+    fn kind_version(&self) -> String;
+    fn establish_needed(&self, last: Option<LastEstablished>) -> BoxFuture<'_, bool>;
+    fn attempts(&self) -> Option<Vec<ProbeCheck>>;
+    fn images(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>>;
 }
 
 impl<T: Backend> DynBackend for T {
@@ -858,6 +1282,9 @@ impl<T: Backend> DynBackend for T {
     fn run_status<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Result<RunStatus>> {
         Box::pin(Backend::run_status(self, run))
     }
+    fn run_was_started<'a>(&'a self, run: &'a RunRef) -> BoxFuture<'a, Option<bool>> {
+        Box::pin(Backend::run_was_started(self, run))
+    }
     fn stop_run<'a>(&'a self, run: &'a RunRef, grace: Duration) -> BoxFuture<'a, Result<()>> {
         Box::pin(Backend::stop_run(self, run, grace))
     }
@@ -902,8 +1329,14 @@ impl<T: Backend> DynBackend for T {
     fn kind_version(&self) -> String {
         Backend::kind_version(self)
     }
+    fn establish_needed(&self, last: Option<LastEstablished>) -> BoxFuture<'_, bool> {
+        Box::pin(Backend::establish_needed(self, last))
+    }
     fn attempts(&self) -> Option<Vec<ProbeCheck>> {
         Backend::attempts(self)
+    }
+    fn images(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>> {
+        Box::pin(Backend::images(self))
     }
 }
 
@@ -924,7 +1357,8 @@ pub trait Environments: Send + Sync + 'static {
 
     /// As `plan`, for a plan with extra build steps: the environment is
     /// then private to the space and to the bundle `bundle`, and its key
-    /// covers the steps. Without steps it is `plan`.
+    /// covers the steps. Without steps it is `plan`
+    /// ([`plan_then_steps`]).
     fn plan_with_steps(
         &self,
         plan: &EnvironmentPlan,
@@ -932,9 +1366,33 @@ pub trait Environments: Send + Sync + 'static {
         space: SpaceId,
         steps: &[openseat_types::plan::PlanStep],
         bundle: &str,
-    ) -> Result<EnvironmentSpec> {
-        let spec = self.plan(plan, bundle_dir, space)?;
-        Ok(crate::env::with_steps(spec, steps, bundle_dir, bundle))
+    ) -> Result<EnvironmentSpec>;
+
+    /// As `plan_with_steps`, inside an image (stage 4.3): the interpreter
+    /// is chosen among the image's, and the image's id is part of the key
+    /// (`platform.image`). A kind without images refuses it
+    /// ([`no_images`]).
+    fn plan_on_image(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+        image: &ImageUse,
+    ) -> Result<EnvironmentSpec>;
+
+    /// What the kind refuses of a plan on an image, asked when the
+    /// deployment is planned, before anything is planned on the image, so
+    /// that the refusal has the plan's phase and the cause's code
+    /// (C138(10)). Nothing, for a kind that builds whatever it plans.
+    fn refused_on_image(
+        &self,
+        plan: &EnvironmentPlan,
+        steps: &[openseat_types::plan::PlanStep],
+    ) -> Result<()> {
+        let _ = (plan, steps);
+        Ok(())
     }
 
     /// Whether the finished environment was built for another platform
@@ -942,27 +1400,66 @@ pub trait Environments: Send + Sync + 'static {
     fn platform_changed(&self, key: &str) -> Option<bool>;
 
     /// Removes an environment's files. Succeeds when there are none.
-    fn remove(&self, key: &str) -> Result<()>;
+    /// Under the lock a build of the key holds: `still_unused`, when
+    /// given, is asked first and its error ends the call with nothing
+    /// removed (C129(2)); then what a cut-off build left is put right
+    /// ([`Environments::heal`]), and nothing that is partly removed is
+    /// ever believed finished or put back.
+    fn remove(&self, key: &str, still_unused: Option<ReplaceCheck>) -> BoxFuture<'_, Result<()>>;
+
+    /// Puts right what a build of `key` that was cut off left: the
+    /// runner discards what is still the build's, and an earlier
+    /// environment set aside is put back. Succeeds when there is nothing.
+    fn heal(&self, key: &str) -> BoxFuture<'_, Result<()>>;
+
+    /// [`Environments::heal`] for every key a cut-off build left a note
+    /// or an earlier environment under: at the Hub's start. The keys that
+    /// could not be put right, each with its error.
+    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, Error)>>;
 
     /// Chooses package versions for a Python package file in the sandbox
     /// of a build (stage 3b): the resolution of a converted bundle that
-    /// came without a lockfile. Without an implementation it is refused.
-    fn resolve(&self, request: ResolveRequest, log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
-        let _ = (request, log);
-        Box::pin(async {
-            Err(Error::new(
-                ErrorCode::ConnectResolveFailed,
-                "this server cannot choose package versions",
-            ))
-        })
-    }
+    /// came without a lockfile. One that cannot refuses
+    /// ([`cannot_resolve`]).
+    fn resolve(&self, request: ResolveRequest, log: LogSink) -> BoxFuture<'_, Result<Resolved>>;
 
     /// Removes what a resolution of this id left when the Hub stopped
     /// during it. Succeeds when there is nothing.
-    fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>> {
-        let _ = id;
-        Box::pin(async { Ok(()) })
-    }
+    fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>>;
+}
+
+// Every method of `Environments` and `DynBackend` is stated by each
+// implementation: a wrapper that forgets one does not compile (C124(1)).
+// What most of them answer:
+
+/// `plan_with_steps` as the environment builder makes it: `plan`, then the
+/// steps ([`crate::env::with_steps`]).
+pub fn plan_then_steps(
+    environments: &(impl Environments + ?Sized),
+    plan: &EnvironmentPlan,
+    bundle_dir: &Path,
+    space: SpaceId,
+    steps: &[openseat_types::plan::PlanStep],
+    bundle: &str,
+) -> Result<EnvironmentSpec> {
+    let spec = environments.plan(plan, bundle_dir, space)?;
+    Ok(crate::env::with_steps(spec, steps, bundle_dir, bundle))
+}
+
+/// What a backend without images answers to `plan_on_image`.
+pub fn no_images() -> Error {
+    crate::error::unsupported_here(
+        "this backend has no images: only the `podman` kind plans an environment inside one",
+    )
+}
+
+/// What a backend that cannot choose package versions answers to
+/// `resolve`.
+pub fn cannot_resolve() -> Error {
+    Error::new(
+        ErrorCode::ConnectResolveFailed,
+        "this server cannot choose package versions",
+    )
 }
 
 impl Environments for EnvBuilder {
@@ -987,12 +1484,48 @@ impl Environments for EnvBuilder {
         EnvBuilder::plan(self, plan, bundle_dir, space)
     }
 
+    fn plan_with_steps(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+    ) -> Result<EnvironmentSpec> {
+        plan_then_steps(self, plan, bundle_dir, space, steps, bundle)
+    }
+
+    fn plan_on_image(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+        image: &ImageUse,
+    ) -> Result<EnvironmentSpec> {
+        let _ = (plan, bundle_dir, space, steps, bundle, image);
+        Err(no_images())
+    }
+
     fn platform_changed(&self, key: &str) -> Option<bool> {
         EnvBuilder::platform_changed(self, key)
     }
 
-    fn remove(&self, key: &str) -> Result<()> {
-        EnvBuilder::remove(self, key)
+    fn remove(&self, key: &str, still_unused: Option<ReplaceCheck>) -> BoxFuture<'_, Result<()>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            EnvBuilder::remove(self, &key, still_unused, &crate::env::LocalRunner).await
+        })
+    }
+
+    fn heal(&self, key: &str) -> BoxFuture<'_, Result<()>> {
+        let key = key.to_owned();
+        Box::pin(async move { EnvBuilder::heal(self, &key, &crate::env::LocalRunner).await })
+    }
+
+    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
+        Box::pin(EnvBuilder::heal_all(self, &crate::env::LocalRunner))
     }
 }
 
@@ -1010,12 +1543,57 @@ macro_rules! environments_of_backend {
                 self.env_builder().plan(plan, bundle_dir, space)
             }
 
+            fn plan_with_steps(
+                &self,
+                plan: &openseat_types::plan::EnvironmentPlan,
+                bundle_dir: &std::path::Path,
+                space: openseat_types::id::SpaceId,
+                steps: &[openseat_types::plan::PlanStep],
+                bundle: &str,
+            ) -> openseat_types::error::Result<$crate::backend::EnvironmentSpec> {
+                $crate::backend::plan_then_steps(self, plan, bundle_dir, space, steps, bundle)
+            }
+
+            fn plan_on_image(
+                &self,
+                plan: &openseat_types::plan::EnvironmentPlan,
+                bundle_dir: &std::path::Path,
+                space: openseat_types::id::SpaceId,
+                steps: &[openseat_types::plan::PlanStep],
+                bundle: &str,
+                image: &$crate::backend::ImageUse,
+            ) -> openseat_types::error::Result<$crate::backend::EnvironmentSpec> {
+                let _ = (plan, bundle_dir, space, steps, bundle, image);
+                Err($crate::backend::no_images())
+            }
+
             fn platform_changed(&self, key: &str) -> Option<bool> {
                 self.env_builder().platform_changed(key)
             }
 
-            fn remove(&self, key: &str) -> openseat_types::error::Result<()> {
-                self.env_builder().remove(key)
+            fn remove(
+                &self,
+                key: &str,
+                still_unused: Option<$crate::backend::ReplaceCheck>,
+            ) -> $crate::backend::BoxFuture<'_, openseat_types::error::Result<()>> {
+                let key = key.to_owned();
+                Box::pin(async move {
+                    <$backend>::remove_environment(self, &key, still_unused).await
+                })
+            }
+
+            fn heal(
+                &self,
+                key: &str,
+            ) -> $crate::backend::BoxFuture<'_, openseat_types::error::Result<()>> {
+                let key = key.to_owned();
+                Box::pin(async move { <$backend>::heal_environment(self, &key).await })
+            }
+
+            fn heal_all(
+                &self,
+            ) -> $crate::backend::BoxFuture<'_, Vec<(String, openseat_types::error::Error)>> {
+                Box::pin(<$backend>::heal_environments(self))
             }
 
             fn resolve(

@@ -37,7 +37,7 @@ use openseat_types::settings::{
 use openseat_types::spec::RunSpec;
 use openseat_types::spec::{OutputTree, RunEnd, RunStatus};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,6 +75,14 @@ pub(crate) struct Jobs {
     /// The last directory the last sweep tried, when that sweep stopped
     /// before the end. The next one goes on after it.
     swept_to: Mutex<Option<RunId>>,
+    /// Runs found going on a stopped backend at a start whose cancel
+    /// failed. Each pass of the scheduler cancels them again until it is
+    /// done; `admin status` names them meanwhile.
+    uncancelled: Mutex<BTreeMap<RunId, Uncancelled>>,
+    /// Runs found going at a start on a backend whose state was not known.
+    /// They are not cancelled for it (C136(4)); each pass of the scheduler
+    /// reads the state again, and `admin status` names them meanwhile.
+    unknown: Mutex<BTreeMap<RunId, Uncancelled>>,
     pub index: OutputIndex,
     /// Held from reading what a space serves to remembering it, so that
     /// of two refreshes the one that read last also writes last.
@@ -98,6 +106,8 @@ impl Jobs {
             started: AtomicBool::new(false),
             released: AtomicBool::new(false),
             swept_to: Mutex::new(None),
+            uncancelled: Mutex::new(BTreeMap::new()),
+            unknown: Mutex::new(BTreeMap::new()),
             index: OutputIndex::default(),
             refresh: tokio::sync::Mutex::new(()),
         }
@@ -113,6 +123,17 @@ pub struct JobStatus {
     pub last_run: Option<Run>,
 }
 
+/// A run going on a stopped backend that could not be cancelled yet.
+#[derive(Clone, Debug)]
+struct Uncancelled {
+    space: SpaceId,
+    backend: String,
+    /// How often the cancel was tried, and why the last try failed.
+    tries: u32,
+    error: String,
+    at: Millis,
+}
+
 /// What became of the runs a Hub found at start.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResumeReport {
@@ -126,7 +147,31 @@ pub struct ResumeReport {
     /// Runs found going on a stopped backend, which are cancelled now
     /// (among `watched`, which records how they end).
     pub stopped: Vec<RunId>,
+    /// Runs found going on a stopped backend whose cancel failed (among
+    /// `watched`). The scheduler's passes cancel them again until it is
+    /// done, and `admin status` names them meanwhile.
+    pub uncancelled: Vec<RunId>,
+    /// Runs found going on a backend whose state is not known (among
+    /// `watched`). They are not cancelled: how they end is read from the
+    /// backend, and they are cancelled only once the backend is found
+    /// stopped (C136(4)).
+    pub unknown: Vec<RunId>,
 }
+
+/// What the store records of the backend a run found going is on.
+enum OnBackend {
+    /// Open, closed, or none recorded: the run goes on.
+    Going,
+    /// Stopped: the run is cancelled (C59).
+    Stopped(String),
+    /// Not known (C129(4)): the run goes on, and nothing is decided.
+    Unknown(String),
+}
+
+/// How long the start of a Hub waits, in all, for the stops of the units
+/// of interrupted deployments, which are asked all at once (C136(5)).
+/// systemd may take 55 s to stop one unit whose processes do not end.
+const RESUME_STOP_LIMIT: Duration = Duration::from_secs(20);
 
 /// What a sweep of the runs directory did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -152,6 +197,24 @@ struct Context {
     version: Version,
     job: JobPlan,
     settings: EffectiveSettings,
+}
+
+/// Why a run's context could not be had.
+enum ContextError {
+    /// The store answered: the space or the version is not there, or what
+    /// is there makes no run. The run cannot go on.
+    Definite(Error),
+    /// The store could not be read. That says nothing about the run, which
+    /// is not ended for it (C137(8)): its context is read again later.
+    Unread(Error),
+}
+
+impl ContextError {
+    fn into_error(self) -> Error {
+        match self {
+            ContextError::Definite(error) | ContextError::Unread(error) => error,
+        }
+    }
 }
 
 /// The backend a version's runs start on. A version recorded on none has
@@ -273,13 +336,25 @@ fn cancelled_ending(ending: &Ending) -> Ending {
 }
 
 /// Whether a backend's refusal to start a run shows that no unit was
-/// made: only `run.failed`, which every backend answers for a run it
-/// cannot start before it makes anything (an empty command). Any other
+/// made: `run.failed`, which every backend answers for a run it cannot
+/// start before it makes anything (an empty command), and busy. Any other
 /// error, such as a helper that did not answer in time, may come after
 /// the unit was made, or while it is still being made.
 fn start_made_nothing(error: &Error) -> bool {
     error.code == ErrorCode::RunFailed
+        // The helper answers busy before it makes anything for the run
+        // (C136(6)).
+        || matches!(
+            openseat_exec::error::Error::of(error),
+            Some(openseat_exec::error::Error::Busy(_))
+        )
 }
+
+/// How long a start that the backend answers busy is asked again, in all.
+const BUSY_START_LIMIT: Duration = Duration::from_secs(600);
+
+/// The longest wait between two tries of a start that was answered busy.
+const BUSY_START_WAIT: Duration = Duration::from_secs(30);
 
 fn not_a_job(space: &Space) -> Error {
     if !space.has_type() {
@@ -408,7 +483,32 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     async fn context(&self, run: &Run) -> Result<Context> {
-        let space = self.space(run.space_id).await?;
+        self.read_context(run)
+            .await
+            .map_err(ContextError::into_error)
+    }
+
+    /// The run's context, or why it cannot be had: a definite answer of
+    /// the store (the space or the version is not there, or what is there
+    /// makes no run), or a read that failed and says nothing about the run
+    /// (C137(8)).
+    async fn read_context(&self, run: &Run) -> std::result::Result<Context, ContextError> {
+        let unread = |e: StoreError| ContextError::Unread(Error::from(e));
+        let space = self
+            .inner
+            .store
+            .space(run.space_id)
+            .await
+            .map_err(unread)?
+            .ok_or_else(|| {
+                ContextError::Definite(Error::new(
+                    ErrorCode::RequestNotFound,
+                    format!(
+                        "there is no space `{}`; it may have been deleted",
+                        run.space_id
+                    ),
+                ))
+            })?;
         let pending = locked(&self.inner.jobs.versions).get(&run.id).cloned();
         let version = match pending {
             Some(version) => version,
@@ -416,23 +516,26 @@ impl<S: Store + 'static> Deployer<S> {
                 .inner
                 .store
                 .version(run.version_id)
-                .await?
+                .await
+                .map_err(unread)?
                 .ok_or_else(|| {
-                    Error::new(
+                    ContextError::Definite(Error::new(
                         ErrorCode::RunLost,
                         format!(
                             "version {} is no longer kept, so the run cannot start",
                             run.version_number
                         ),
-                    )
+                    ))
                 })?,
         };
         let job = version
             .plan
             .job()
             .cloned()
-            .ok_or_else(|| not_a_job(&space))?;
-        let mut settings = self.job_settings(&space, &version, &job)?;
+            .ok_or_else(|| ContextError::Definite(not_a_job(&space)))?;
+        let mut settings = self
+            .job_settings(&space, &version, &job)
+            .map_err(ContextError::Definite)?;
         // A run that started keeps the time limit it started with (L3 of
         // the third review): a later change of `run_timeout` neither moves
         // its unit's limit nor the Hub's bound on that unit.
@@ -834,7 +937,12 @@ impl<S: Store + 'static> Deployer<S> {
                     marked.updated_at = self.now();
                     match inner.store.update_run(&marked, RunState::Running).await {
                         Ok(stored) => {
-                            if let Some(instance_id) = stored.instance_id.clone() {
+                            // A Hub that let go of its runs stops none: the
+                            // row says cancelled, and the next Hub stops the
+                            // unit at its first look (C136(2)).
+                            if let Some(instance_id) = stored.instance_id.clone()
+                                && !inner.jobs.released()
+                            {
                                 let backend = inner.backends.clone();
                                 let grace = inner.config.runs.stop_grace;
                                 let target = RunRef {
@@ -910,7 +1018,9 @@ impl<S: Store + 'static> Deployer<S> {
     /// [`Deployer::sweep_runs`].
     async fn remove_run(&self, target: &RunRef) {
         let inner = &self.inner;
-        if inner.backends.remove_run(target).await.is_ok() {
+        // A Hub that let go of its runs removes none (C136(2)): the sweep
+        // of the next Hub removes what a run that is over left.
+        if inner.jobs.released() || inner.backends.remove_run(target).await.is_ok() {
             return;
         }
         let (deployer, target) = (self.clone(), target.clone());
@@ -1018,6 +1128,7 @@ impl<S: Store + 'static> Deployer<S> {
                 if deployer.inner.jobs.released.load(Ordering::SeqCst) {
                     return;
                 }
+                deployer.cancel_again().await;
                 deployer.schedule().await;
                 tokio::select! {
                     () = deployer.inner.jobs.wake.notified() => {}
@@ -1031,6 +1142,11 @@ impl<S: Store + 'static> Deployer<S> {
     /// Stops looking after runs, as a Hub that stops does: no waiting run
     /// is started any more and no end is recorded. The runs themselves go
     /// on; the next Hub takes them up with [`Deployer::resume_runs`].
+    ///
+    /// From then on this process stops and removes no run (C136(2)): not a
+    /// run whose start is answered meanwhile, whatever the answer, not one
+    /// that is cancelled, and not one whose end it read. A Hub calls this
+    /// first when it is asked to stop, before its store closes.
     pub fn release_runs(&self) {
         self.inner.jobs.released.store(true, Ordering::SeqCst);
         self.inner.jobs.wake.notify_one();
@@ -1042,10 +1158,17 @@ impl<S: Store + 'static> Deployer<S> {
     /// is ended, because the deployment was interrupted with its Hub and
     /// nothing would make its version active.
     ///
+    /// A run going on a backend the store records as stopped is cancelled
+    /// (C59). One going on a backend whose state is not known is watched
+    /// and not cancelled: its end is not decided while the state is not
+    /// known (C136(4)), and each pass of the scheduler reads the state
+    /// again ([`Deployer::cancel_again`]).
+    ///
     /// Call it once at start, after [`Deployer::recover`].
     pub async fn resume_runs(&self) -> Result<ResumeReport> {
         let inner = &self.inner;
         let mut report = ResumeReport::default();
+        let mut of_deployments = Vec::new();
         for run in inner.store.list_unfinished_runs().await? {
             if locked(&inner.jobs.watched).contains(&run.id) {
                 continue;
@@ -1054,41 +1177,27 @@ impl<S: Store + 'static> Deployer<S> {
             let of_deployment = matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
                 && !locked(&inner.jobs.versions).contains_key(&run.id);
             if of_deployment {
-                if let Some(instance_id) = run.instance_id.clone() {
-                    let target = RunRef {
-                        run_id: run.id,
-                        instance_id,
-                    };
-                    if inner
-                        .backends
-                        .stop_run(&target, Duration::ZERO)
-                        .await
-                        .is_err()
-                    {
-                        let timeout = self
-                            .context(&run)
-                            .await
-                            .ok()
-                            .map(|context| context.settings.run_timeout.as_std());
-                        self.stray(&run, &target, timeout, false).await;
-                    }
-                    let _ = inner.backends.finish_run(&target, false).await;
-                    self.remove_run(&target).await;
-                }
-                self.record_end(
-                    run.id,
-                    Ending::failed(
-                        ErrorCode::RunCancelled,
-                        "the Hub stopped while the deployment this run belonged to was in \
-                         progress; deploy again",
-                    ),
-                )
-                .await?;
-                report.abandoned.push(run.id);
+                of_deployments.push(run);
                 continue;
             }
             match run.state {
                 RunState::Running => {
+                    // A run of a stopped backend is ended as the stop ends
+                    // it (C59), as the instances of that backend are at
+                    // adoption: its cancel may have failed at the stop, or
+                    // the Hub was down then. A state that cannot be read
+                    // fails the start, as a run list that cannot be read
+                    // does: read as "not stopped" it would let the run go
+                    // on on a stopped backend with nothing to say so.
+                    let on_backend = self.on_backend(&run).await.map_err(|e| {
+                        Error::new(
+                            e.code,
+                            format!(
+                                "whether the backend of run `{}` is stopped cannot be read: {}",
+                                run.id, e.message
+                            ),
+                        )
+                    })?;
                     let (backend, memory) = match self.context(&run).await {
                         Ok(context) => (
                             budget_of(&context.version).to_owned(),
@@ -1099,44 +1208,277 @@ impl<S: Store + 'static> Deployer<S> {
                     let reservation = inner.dispatcher.count_run(&backend, memory);
                     self.watch(run.clone(), reservation, false);
                     report.watched.push(run.id);
-                    // A run of a stopped backend is ended as the stop ends
-                    // it (C59), as the instances of that backend are at
-                    // adoption: its cancel may have failed at the stop, or
-                    // the Hub was down then.
-                    if self.on_stopped_backend(&run).await {
-                        match self.cancel_run(run.id, None).await {
-                            Ok(_) => report.stopped.push(run.id),
-                            Err(e) => tracing::warn!(
-                                run = %run.id,
-                                "a run of a stopped backend could not be cancelled: {}",
-                                e.message
-                            ),
+                    match on_backend {
+                        OnBackend::Stopped(backend) => {
+                            self.cancel_on_stopped(&run, backend, &mut report).await;
                         }
+                        OnBackend::Unknown(backend) => {
+                            tracing::warn!(
+                                run = %run.id,
+                                backend = %backend,
+                                "a run is going on a backend whose state is not known; it is \
+                                 watched, and cancelled only if the backend is found stopped"
+                            );
+                            locked(&inner.jobs.unknown).insert(
+                                run.id,
+                                Uncancelled {
+                                    space: run.space_id,
+                                    backend,
+                                    tries: 0,
+                                    error: String::new(),
+                                    at: self.now(),
+                                },
+                            );
+                            report.unknown.push(run.id);
+                        }
+                        OnBackend::Going => {}
                     }
                 }
                 _ => report.waiting += 1,
             }
         }
+        self.abandon_runs(of_deployments, &mut report).await?;
         inner.jobs.wake.notify_one();
         Ok(report)
     }
 
-    /// Whether the store records the run's backend, or for a render whose
-    /// version was never stored its space's, as stopped.
-    async fn on_stopped_backend(&self, run: &Run) -> bool {
-        let store = &self.inner.store;
-        let on = match store.run_backend(run.id).await {
-            Ok(Some(on)) => Some(on),
-            Ok(None) => store.space_backend(run.space_id).await.ok().flatten(),
-            Err(_) => None,
-        };
-        match on {
-            Some(name) => matches!(
-                self.inner.backends.state_of(&name).await,
-                Ok(BackendState::Stopped)
-            ),
-            None => false,
+    /// Ends the runs of deployments that the Hub before this one was
+    /// carrying out. Their units are stopped all at once, and the start of
+    /// this Hub waits for them [`RESUME_STOP_LIMIT`] at most in all
+    /// (C136(5)): a unit that has not stopped by then counts as a unit of
+    /// unknown state of its space, as one whose stop failed. Each end is
+    /// stored before the run's traces are removed (C128(5)); the removals
+    /// go on after the start.
+    async fn abandon_runs(&self, runs: Vec<Run>, report: &mut ResumeReport) -> Result<()> {
+        let inner = &self.inner;
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut asked = 0;
+        for run in &runs {
+            let Some(instance_id) = run.instance_id.clone() else {
+                continue;
+            };
+            let target = RunRef {
+                run_id: run.id,
+                instance_id,
+            };
+            let (backends, sent) = (inner.backends.clone(), sent.clone());
+            asked += 1;
+            tokio::spawn(async move {
+                let stopped = backends.stop_run(&target, Duration::ZERO).await.is_ok();
+                let _ = sent.send((target.run_id, stopped));
+                let _ = backends.finish_run(&target, false).await;
+            });
         }
+        drop(sent);
+        let mut stopped = HashMap::new();
+        let limit = inner.clock.sleep(RESUME_STOP_LIMIT);
+        tokio::pin!(limit);
+        while stopped.len() < asked {
+            tokio::select! {
+                answer = received.recv() => match answer {
+                    Some((id, ok)) => {
+                        stopped.insert(id, ok);
+                    }
+                    None => break,
+                },
+                () = &mut limit => {
+                    tracing::warn!(
+                        "{} of {asked} unit(s) of interrupted deployments did not stop within \
+                         {} s; they count as units of unknown state of their spaces",
+                        asked - stopped.len(),
+                        RESUME_STOP_LIMIT.as_secs()
+                    );
+                    break;
+                }
+            }
+        }
+        for run in runs {
+            let target = run.instance_id.clone().map(|instance_id| RunRef {
+                run_id: run.id,
+                instance_id,
+            });
+            if let Some(target) = &target
+                && stopped.get(&run.id) != Some(&true)
+            {
+                let timeout = self
+                    .context(&run)
+                    .await
+                    .ok()
+                    .map(|context| context.settings.run_timeout.as_std());
+                self.stray(&run, target, timeout, false).await;
+            }
+            // The end is stored before the run's traces are removed
+            // (C128(5)): a Hub stopped between the two leaves an ended
+            // run, whose traces the sweep removes.
+            self.record_end(
+                run.id,
+                Ending::failed(
+                    ErrorCode::RunCancelled,
+                    "the Hub stopped while the deployment this run belonged to was in \
+                     progress; deploy again",
+                ),
+            )
+            .await?;
+            if let Some(target) = target {
+                let deployer = self.clone();
+                tokio::spawn(async move { deployer.remove_run(&target).await });
+            }
+            report.abandoned.push(run.id);
+        }
+        Ok(())
+    }
+
+    /// Cancels a run found going on a stopped backend at the start, or
+    /// notes it to be cancelled again at each pass of the scheduler.
+    async fn cancel_on_stopped(&self, run: &Run, backend: String, report: &mut ResumeReport) {
+        match self.cancel_run(run.id, None).await {
+            Ok(_) => report.stopped.push(run.id),
+            // One run must not keep a Hub from starting: the start goes
+            // on, and the cancel is tried again at each pass of the
+            // scheduler until it is done.
+            Err(e) => {
+                tracing::warn!(
+                    run = %run.id,
+                    backend = %backend,
+                    "a run of a stopped backend could not be cancelled; it is tried again: {}",
+                    e.message
+                );
+                locked(&self.inner.jobs.uncancelled).insert(
+                    run.id,
+                    Uncancelled {
+                        space: run.space_id,
+                        backend,
+                        tries: 1,
+                        error: e.message,
+                        at: self.now(),
+                    },
+                );
+                report.uncancelled.push(run.id);
+            }
+        }
+    }
+
+    /// The state of the run's backend, or for a render whose version was
+    /// never stored its space's, as the store records it. A run with no
+    /// backend recorded is on none, and goes on. An error is the store's.
+    async fn on_backend(&self, run: &Run) -> Result<OnBackend> {
+        let store = &self.inner.store;
+        let on = match store.run_backend(run.id).await? {
+            Some(on) => Some(on),
+            None => store.space_backend(run.space_id).await?,
+        };
+        let Some(name) = on else {
+            return Ok(OnBackend::Going);
+        };
+        Ok(match self.inner.backends.state_of(&name).await? {
+            BackendState::Stopped => OnBackend::Stopped(name),
+            // Nothing starts on it (C129(4)), but what goes on there is
+            // not ended for it (C136(4)).
+            BackendState::Unknown => OnBackend::Unknown(name),
+            _ => OnBackend::Going,
+        })
+    }
+
+    /// Cancels again each run of a stopped backend whose cancel failed at
+    /// the start. A run that is over, or no longer recorded, needs none.
+    /// Reads again the state of the backend of each run that was found
+    /// going on a backend whose state was not known: a run whose backend
+    /// is now stopped is cancelled, and one whose backend is known again,
+    /// or that is over, is no longer looked at.
+    async fn cancel_again(&self) {
+        let ids: Vec<RunId> = locked(&self.inner.jobs.uncancelled)
+            .keys()
+            .copied()
+            .collect();
+        for id in ids {
+            let outcome = self.cancel_run(id, None).await;
+            let mut uncancelled = locked(&self.inner.jobs.uncancelled);
+            match outcome {
+                Err(e) if e.code != ErrorCode::RequestNotFound => {
+                    if let Some(entry) = uncancelled.get_mut(&id) {
+                        entry.tries = entry.tries.saturating_add(1);
+                        entry.error = e.message;
+                        entry.at = self.now();
+                    }
+                }
+                _ => {
+                    if uncancelled.remove(&id).is_some() {
+                        tracing::info!(run = %id, "a run of a stopped backend was cancelled");
+                    }
+                }
+            }
+        }
+        let unknown: Vec<RunId> = locked(&self.inner.jobs.unknown).keys().copied().collect();
+        for id in unknown {
+            let run = match self.inner.store.run(id).await {
+                Ok(Some(run)) if !run.state.is_terminal() => run,
+                Ok(_) => {
+                    locked(&self.inner.jobs.unknown).remove(&id);
+                    continue;
+                }
+                Err(e) => {
+                    if let Some(entry) = locked(&self.inner.jobs.unknown).get_mut(&id) {
+                        entry.error = e.to_string();
+                        entry.at = self.now();
+                    }
+                    continue;
+                }
+            };
+            match self.on_backend(&run).await {
+                Ok(OnBackend::Unknown(_)) => {}
+                Ok(OnBackend::Stopped(backend)) => {
+                    locked(&self.inner.jobs.unknown).remove(&id);
+                    let mut report = ResumeReport::default();
+                    self.cancel_on_stopped(&run, backend, &mut report).await;
+                }
+                Ok(OnBackend::Going) => {
+                    locked(&self.inner.jobs.unknown).remove(&id);
+                }
+                Err(e) => {
+                    if let Some(entry) = locked(&self.inner.jobs.unknown).get_mut(&id) {
+                        entry.error = e.message;
+                        entry.at = self.now();
+                    }
+                }
+            }
+        }
+    }
+
+    /// The runs going on a stopped backend that could not be cancelled
+    /// yet, one sentence each, for `admin status`.
+    pub fn uncancelled_runs(&self) -> Vec<String> {
+        let mut said: Vec<String> = locked(&self.inner.jobs.uncancelled)
+            .iter()
+            .map(|(id, entry)| {
+                format!(
+                    "run `{id}` of space `{}` is going on the stopped backend `{}` and could \
+                     not be cancelled yet; the Hub tries again every second (tried {} time(s), \
+                     last at {}: {})",
+                    entry.space,
+                    entry.backend,
+                    entry.tries,
+                    openseat_types::api::Timestamp::from_millis(entry.at),
+                    entry.error
+                )
+            })
+            .collect();
+        said.extend(locked(&self.inner.jobs.unknown).iter().map(|(id, entry)| {
+            let mut sentence = format!(
+                "run `{id}` of space `{}` is going on the backend `{}`, whose state is not \
+                 known; the Hub watches it, and cancels it only if the backend is found \
+                 stopped",
+                entry.space, entry.backend
+            );
+            if !entry.error.is_empty() {
+                sentence.push_str(&format!(
+                    " (the state could not be read at {}: {})",
+                    openseat_types::api::Timestamp::from_millis(entry.at),
+                    entry.error
+                ));
+            }
+            sentence
+        }));
+        said
     }
 
     /// One pass of the scheduler: starts waiting runs while the limits
@@ -1190,8 +1532,9 @@ impl<S: Store + 'static> Deployer<S> {
                 run.trigger != RunTrigger::Refresh || !deploying.contains(&run.space_id)
             });
         }
-        // A moving space starts no run but its move's own render (C57):
-        // the others wait, and those queued before the move were cancelled.
+        // A space a move holds starts no run but its move's own render
+        // (C57): the others wait, and start after the move with the version
+        // active then (C114).
         if !waiting.is_empty() {
             let moving = match self.moving_spaces().await {
                 Ok(moving) => moving,
@@ -1229,16 +1572,39 @@ impl<S: Store + 'static> Deployer<S> {
                 let mut held: HashSet<String> = HashSet::new();
                 let mut gone = false;
                 for at in 0..waiting.len() {
-                    let run = &waiting[at];
+                    let mut run = waiting[at].clone();
                     if run.space_id != space || held.contains(&run.variant) {
                         continue;
                     }
+                    // No run fails because of a move (C114, C119): one that
+                    // names a version on the backend the space left takes the
+                    // version active where the space is now.
+                    if !contexts.contains_key(&run.id)
+                        && let Some(moved) = self.after_move(&run).await
+                    {
+                        waiting[at] = moved.clone();
+                        run = moved;
+                    }
+                    let run = &run;
                     let context = match contexts.get(&run.id) {
                         Some(known) => known.clone(),
                         None => {
-                            let context = match self.context(run).await {
+                            let context = match self.read_context(run).await {
                                 Ok(context) => Some(context),
-                                Err(error) => {
+                                // A store that cannot be read says nothing
+                                // about the run (C137(8)): it waits, and its
+                                // variant behind it, for a later pass.
+                                Err(ContextError::Unread(error)) => {
+                                    tracing::warn!(
+                                        run = %run.id,
+                                        "a waiting run's space or version cannot be read; it \
+                                         waits for a later pass: {}",
+                                        error.message
+                                    );
+                                    held.insert(run.variant.clone());
+                                    continue;
+                                }
+                                Err(ContextError::Definite(error)) => {
                                     // It can never start: say why and move on.
                                     let reason = if error.code == ErrorCode::RunLost {
                                         ErrorCode::RunLost
@@ -1402,7 +1768,36 @@ impl<S: Store + 'static> Deployer<S> {
             run_id: run.id,
             instance_id,
         };
-        let context = match self.context(&run).await {
+        // A store that cannot be read says nothing about the run (C137(8)):
+        // a run taken up at the start may be going, and is neither stopped
+        // nor ended for it. It stays watched, and its space and version are
+        // read again at each poll until the store answers.
+        let mut said = false;
+        let context = loop {
+            match self.read_context(&run).await {
+                Ok(context) => break Ok(context),
+                // A store that closes as the Hub stops is no reason to end
+                // the run: the next Hub takes it up (C136(2)).
+                Err(_) if inner.jobs.released() => return,
+                Err(ContextError::Unread(error)) => {
+                    if !said {
+                        said = true;
+                        tracing::warn!(
+                            run = %run.id,
+                            "the space or the version of a run cannot be read; the run is kept \
+                             and read again at the next poll: {}",
+                            error.message
+                        );
+                    }
+                    inner.clock.sleep(inner.config.runs.poll).await;
+                    if inner.jobs.released() {
+                        return;
+                    }
+                }
+                Err(ContextError::Definite(error)) => break Err(error),
+            }
+        };
+        let context = match context {
             Ok(context) => context,
             Err(error) => {
                 if inner
@@ -1414,21 +1809,25 @@ impl<S: Store + 'static> Deployer<S> {
                     self.stray(&run, &target, None, false).await;
                 }
                 let _ = inner.backends.finish_run(&target, false).await;
-                self.remove_run(&target).await;
-                let _ = self
+                if self
                     .record_end(run.id, Ending::failed(ErrorCode::RunLost, error.message))
-                    .await;
+                    .await
+                    .is_ok()
+                {
+                    self.remove_run(&target).await;
+                }
                 return;
             }
         };
         // A run cancelled before its start is not started.
         if fresh && self.is_cancelled(run.id).await {
-            self.remove_run(&target).await;
             let ending = Ending::failed(
                 ErrorCode::RunCancelled,
                 "the run was cancelled before its unit was started",
             );
-            self.conclude(&run, &context, ending, None).await;
+            if self.conclude(&run, &context, ending, None).await {
+                self.remove_run(&target).await;
+            }
             return;
         }
         let started = if fresh {
@@ -1438,8 +1837,8 @@ impl<S: Store + 'static> Deployer<S> {
                 // On the backend of the run's version, and nowhere else.
                 Ok(spec) => match backend_of(&context.version) {
                     Err(error) => Err((error, true)),
-                    Ok(name) => match inner.backends.start_run_on(name, spec).await {
-                        Ok(_) => Ok(()),
+                    Ok(name) => match self.start_unless_busy(&run, name, spec).await {
+                        Ok(()) => Ok(()),
                         Err(error) => {
                             let made_nothing = start_made_nothing(&error);
                             Err((error, made_nothing))
@@ -1451,6 +1850,25 @@ impl<S: Store + 'static> Deployer<S> {
             Ok(())
         };
         if let Err((error, made_nothing)) = started {
+            // A Hub that let go of its runs stops, records and removes
+            // nothing, whatever the start answered (C136(2)): the run is
+            // `running` in the store, and the next Hub takes it up.
+            if inner.jobs.released() {
+                return;
+            }
+            // The run started, and was stopped because its backend was
+            // stopped meanwhile (C59): nothing of it runs. Its end is
+            // stored, and only then is it removed (C136(1), C128(5)).
+            if openseat_exec::error::started_and_stopped(&error) {
+                let ending = Ending::failed(
+                    error.code,
+                    format!("the run could not go on: {}", error.message),
+                );
+                if self.conclude(&run, &context, ending, None).await {
+                    self.remove_run(&target).await;
+                }
+                return;
+            }
             // The unit may exist though the start reported an error, as
             // when the helper made it but its answer did not arrive in
             // time, and it may appear only after a stop found nothing (M3
@@ -1475,9 +1893,6 @@ impl<S: Store + 'static> Deployer<S> {
                 )
                 .await;
             }
-            if !refused {
-                self.remove_run(&target).await;
-            }
             // What the Hub or the host got wrong is not the bundle's
             // failure. A refusal of the set keeps its own code, such as
             // `backend.stopped`: the run is not lost, it was not started.
@@ -1498,7 +1913,9 @@ impl<S: Store + 'static> Deployer<S> {
                 given_up: unknown,
                 ..Ending::failed(reason, message)
             };
-            self.conclude(&run, &context, ending, None).await;
+            if self.conclude(&run, &context, ending, None).await && !refused {
+                self.remove_run(&target).await;
+            }
             return;
         }
 
@@ -1572,6 +1989,10 @@ impl<S: Store + 'static> Deployer<S> {
                 // ends the run meanwhile.
                 Err(_) => {}
             }
+            // A Hub that let go of its runs stops none (C136(2)).
+            if inner.jobs.released() {
+                return;
+            }
             // A cancellation that arrived before the unit existed found
             // nothing to stop (M3 of the second review): the row says
             // cancelled, so the unit is stopped once it exists, here at the
@@ -1595,6 +2016,11 @@ impl<S: Store + 'static> Deployer<S> {
                 return;
             }
         };
+        // A Hub that let go of its runs records and removes nothing: the
+        // next Hub reads the same end (C136(2)).
+        if inner.jobs.released() {
+            return;
+        }
         // Nothing writes to the log any more. A run that ended by itself
         // with a log over the limit keeps its end; its log is cut too.
         cut_log(&log, limit);
@@ -1607,6 +2033,16 @@ impl<S: Store + 'static> Deployer<S> {
             }
         );
         let keep = succeeded && !cancelled && !log_over && context.job.outputs.is_some();
+        // Of a run found gone, whether its backend was ever asked to start
+        // it, from the backend's own record of the start; read before
+        // `finish_run` and `remove_run` can remove that record. The end is
+        // stored before `remove_run` is asked, so a run whose record was
+        // removed is never read here as one never asked for.
+        let asked = if status == RunStatus::Lost && !fresh {
+            inner.backends.run_was_started(&target).await.ok().flatten()
+        } else {
+            None
+        };
         let finished = inner.backends.finish_run(&target, keep).await;
         let (ending, output) = if cancelled {
             (
@@ -1643,14 +2079,92 @@ impl<S: Store + 'static> Deployer<S> {
                     ),
                     None,
                 ),
+                // A run this Hub took up is recorded `running` before its
+                // backend is asked to start it: the Hub that stopped may
+                // never have asked. The backend's own record that it was
+                // asked to start the run (the helper's, or the `process`
+                // kind's, which a restart of the host removes) says which it
+                // is, and the message says no more than it (C128(6)): asked
+                // is not started, and no record found is not proof that
+                // nothing was asked.
+                (RunStatus::Lost, _) if !fresh => {
+                    tracing::warn!(
+                        run = %run.id,
+                        instance = %target.instance_id,
+                        started_at = ?run.started_at,
+                        time_limit = ?run.time_limit,
+                        asked_to_start = ?asked,
+                        "a run this Hub took up at its start is gone and left no result"
+                    );
+                    let message = match asked {
+                        Some(false) => {
+                            "the run's unit is gone and left no result, and no record of its \
+                             start was found: the Hub may have stopped before it asked for the \
+                             run, or the host restarted. Run it again"
+                        }
+                        Some(true) => {
+                            "the backend was asked to start the run, and its unit is gone and \
+                             left no result; the host may have restarted. Run it again"
+                        }
+                        None => {
+                            "the run's unit is gone and left no result; the host may have \
+                             restarted. Run it again"
+                        }
+                    };
+                    (Ending::failed(ErrorCode::RunLost, message), None)
+                }
                 (_, finished) => {
                     let tree = finished.map(|f| f.output).unwrap_or(OutputTree::None);
                     self.ending_of(&run, &context, &status, keep, tree).await
                 }
             }
         };
-        self.remove_run(&target).await;
-        self.conclude(&run, &context, ending, output).await;
+        // The end is stored first, and only then are the run's traces
+        // removed (C128(5)). A Hub stopped between the two leaves a run
+        // that is over, whose traces the sweep removes
+        // ([`Deployer::sweep_runs`]); never a run still `running` whose
+        // traces are gone, which the next Hub could only call lost.
+        if self.conclude(&run, &context, ending, output).await {
+            self.remove_run(&target).await;
+        }
+    }
+
+    /// Asks the backend `name` to start the run, again while it answers
+    /// busy: the helper answers busy before it has made anything for the
+    /// run (the space taken by a move, its account locked by another
+    /// writer, the run taken by another request), so a busy start made
+    /// nothing and is asked again, not recorded as lost (C136(6)). Each
+    /// try comes after twice the wait of the one before, up to
+    /// [`BUSY_START_WAIT`] between tries and [`BUSY_START_LIMIT`] in all.
+    /// A run cancelled meanwhile, or a Hub that let go of its runs, stops
+    /// the tries; the last busy answer is then given.
+    async fn start_unless_busy(&self, run: &Run, name: &str, spec: RunSpec) -> Result<()> {
+        let inner = &self.inner;
+        let until = self.now().saturating_add(millis(BUSY_START_LIMIT));
+        let mut wait = inner.config.runs.poll;
+        loop {
+            match inner.backends.start_run_on(name, spec.clone()).await {
+                Ok(_) => return Ok(()),
+                Err(error)
+                    if matches!(
+                        openseat_exec::error::Error::of(&error),
+                        Some(openseat_exec::error::Error::Busy(_))
+                    ) && self.now() < until =>
+                {
+                    tracing::info!(
+                        run = %run.id,
+                        "the backend is busy; the run's start is asked again: {}",
+                        error.message
+                    );
+                    inner.clock.sleep(wait).await;
+                    if inner.jobs.released() || self.is_cancelled(run.id).await {
+                        return Err(error);
+                    }
+                    wait = wait.saturating_mul(2).min(BUSY_START_WAIT);
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Ends a run the backend keeps saying it does not know, or cannot
@@ -1663,6 +2177,10 @@ impl<S: Store + 'static> Deployer<S> {
     /// and its output is never published.
     async fn give_up(&self, run: &Run, target: &RunRef, context: &Context, why: String) {
         let inner = &self.inner;
+        // A Hub that let go of its runs stops none (C136(2)).
+        if inner.jobs.released() {
+            return;
+        }
         let stopped = inner
             .backends
             .stop_run(target, inner.config.runs.stop_grace)
@@ -1677,7 +2195,6 @@ impl<S: Store + 'static> Deployer<S> {
             .await;
         }
         let _ = inner.backends.finish_run(target, false).await;
-        self.remove_run(target).await;
         let after = match stopped {
             Ok(()) => "it was stopped",
             Err(_) => {
@@ -1692,7 +2209,9 @@ impl<S: Store + 'static> Deployer<S> {
                 format!("{why}. The run was given up and is not tried again; {after}"),
             )
         };
-        self.conclude(run, context, ending, None).await;
+        if self.conclude(run, context, ending, None).await {
+            self.remove_run(target).await;
+        }
     }
 
     /// Records that the unit of a run the Hub stops looking after may
@@ -1769,13 +2288,55 @@ impl<S: Store + 'static> Deployer<S> {
         });
     }
 
+    /// The run as it starts after a move of its space (C114, C119): a
+    /// queued run, other than a deployment's own, whose version is on
+    /// another backend than the space's record names is pointed at the
+    /// space's active version there, as every queued run of the space
+    /// that names a version elsewhere ([`BackendRepo::move_queued_runs`]),
+    /// and read again. `None` when nothing changed: the run is where its
+    /// space is, or the space has no active version on its backend.
+    ///
+    /// [`BackendRepo::move_queued_runs`]: openseat_store::repo::BackendRepo::move_queued_runs
+    async fn after_move(&self, run: &Run) -> Option<Run> {
+        if run.trigger == RunTrigger::Deploy || run.state != RunState::Queued {
+            return None;
+        }
+        let store = &self.inner.store;
+        let space = store.space(run.space_id).await.ok().flatten()?;
+        let recorded = space.backend.as_deref()?;
+        let version = store.version(run.version_id).await.ok().flatten()?;
+        if version.backend.as_deref().is_none_or(|on| on == recorded) {
+            return None;
+        }
+        let active = store
+            .version(space.active_version_id?)
+            .await
+            .ok()
+            .flatten()?;
+        if active.backend.as_deref() != Some(recorded) {
+            return None;
+        }
+        match store
+            .move_queued_runs(space.id, recorded, active.id, active.number, self.now())
+            .await
+        {
+            Ok(0) => None,
+            Ok(_) => store.run(run.id).await.ok().flatten(),
+            Err(e) => {
+                tracing::warn!(run = %run.id, "a run queued before a move could not take the active version: {e}");
+                None
+            }
+        }
+    }
+
     /// Prepares a run's start and returns what to ask the backend for.
     async fn launch(&self, run: &Run, target: &RunRef, context: &Context) -> Result<RunSpec> {
         let inner = &self.inner;
         // On its version's backend: a move's render runs on the target
         // before the space's record names it (C57). Any other run of a
-        // version built elsewhere than the space is now, such as one
-        // queued before a move, would find no data there.
+        // version built elsewhere than the space is now would find no data
+        // there; a queued run takes the version active on the space's
+        // backend when it is picked (C114, C119), so none should be left.
         let on = backend_of(&context.version)?;
         if run.trigger != RunTrigger::Deploy
             && let Some(recorded) = inner.store.space_backend(context.space.id).await?
@@ -1833,6 +2394,19 @@ impl<S: Store + 'static> Deployer<S> {
         };
         let secrets = self.open_secrets(context.space.id).await?;
         let address = self.primary_address(&context.space).await?;
+        // On a backend with images, the run's tools are those the record
+        // of its version's image lists (C138(4)).
+        let image_tools = match &context.version.image_id {
+            Some(id) => Some(
+                inner
+                    .store
+                    .image(on, id)
+                    .await?
+                    .map(|row| crate::images::tools_of(&row))
+                    .unwrap_or_default(),
+            ),
+            None => None,
+        };
         let mut spec = run_spec(
             crate::spec_builder::RunInputs {
                 address,
@@ -1857,6 +2431,8 @@ impl<S: Store + 'static> Deployer<S> {
                 secrets,
                 params,
                 variant: run.variant.clone(),
+                image: context.version.image_id.clone(),
+                image_tools,
             },
             &inner.config,
             &inner.layout,
@@ -1903,6 +2479,23 @@ impl<S: Store + 'static> Deployer<S> {
                 ),
                 None,
             ),
+            // A helper of another release answered an end this Hub does
+            // not know (C137(9)): the run is lost, and the word is named.
+            RunStatus::EndedUnknown { end, exit_code } => (
+                Ending {
+                    exit_code: *exit_code,
+                    ..Ending::failed(
+                        ErrorCode::RunLost,
+                        format!(
+                            "the backend said that the run ended with `{}`, an end this Hub \
+                             does not know; the helper and the Hub may be of different \
+                             releases. Run it again",
+                            end.chars().take(64).collect::<String>().escape_debug()
+                        ),
+                    )
+                },
+                None,
+            ),
             RunStatus::Ended { end, exit_code } => {
                 let code = *exit_code;
                 let with_code = |ending: Ending| Ending {
@@ -1939,6 +2532,20 @@ impl<S: Store + 'static> Deployer<S> {
                                 Some(code) => format!("the run exited with code {code}"),
                                 None => "the run was ended by a signal".to_owned(),
                             },
+                        )),
+                        None,
+                    ),
+                    // A stop ended the unit, and no one in this Hub asked:
+                    // a cancel or a log over the limit is decided before
+                    // this (C136(3)). It is not the program's failure. The
+                    // signal may come from a stop request or from inside
+                    // the unit itself, so the message does not say who sent
+                    // it (C137(9)).
+                    RunEnd::Stopped => (
+                        with_code(Ending::failed(
+                            ErrorCode::RunLost,
+                            "the run was stopped by a signal, and the Hub did not stop it. Run \
+                             it again",
                         )),
                         None,
                     ),
@@ -2113,6 +2720,15 @@ impl<S: Store + 'static> Deployer<S> {
             match inner.store.end_run(&last, row.state, &writes).await {
                 Ok(ended) => {
                     let stored = &ended.run;
+                    // A lost run has several causes; its message says which.
+                    if stored.state == RunState::Lost {
+                        tracing::warn!(
+                            run = %stored.id,
+                            instance = ?stored.instance_id,
+                            "a run was recorded lost: {}",
+                            stored.message.as_deref().unwrap_or_default()
+                        );
+                    }
                     self.event(
                         &format!("run.{}", stored.state.as_str()),
                         stored.space_id,
@@ -2258,14 +2874,15 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// The end of a run that this process carried: published if it may
     /// be, stored, retried if it should be, and what is beyond the
-    /// space's retention deleted.
+    /// space's retention deleted. `true` when the run is over in the store,
+    /// by this end or an earlier one: only then may its traces go.
     async fn conclude(
         &self,
         run: &Run,
         context: &Context,
         mut ending: Ending,
         output: Option<Output>,
-    ) {
+    ) -> bool {
         let mut published = false;
         if let Some(output) = &output
             && matches!(
@@ -2307,7 +2924,17 @@ impl<S: Store + 'static> Deployer<S> {
         let retries = Some(context.settings.retries);
         let stored = match self.record_end_of(run.id, ending, published, retries).await {
             Ok(Some(ended)) => ended.run,
-            _ => return,
+            // Over already, or no longer there.
+            Ok(None) => return true,
+            Err(e) => {
+                tracing::warn!(
+                    run = %run.id,
+                    "the end of a run could not be stored; its traces are kept for the next \
+                     look: {}",
+                    e.message
+                );
+                return false;
+            }
         };
         let _ = self
             .prune_job(
@@ -2317,6 +2944,7 @@ impl<S: Store + 'static> Deployer<S> {
                 self.now(),
             )
             .await;
+        true
     }
 
     /// Runs a version for a deployment or a rollback and waits for it:
@@ -2426,9 +3054,11 @@ impl<S: Store + 'static> Deployer<S> {
         Ok((ended, output))
     }
 
-    /// Ends every run of a space and forgets what it serves. For deleting
-    /// the space.
-    pub(crate) async fn end_runs_of(&self, space: SpaceId) -> Result<()> {
+    /// Ends every run of a space, and answers how many were going. For
+    /// deleting the space, after its last refusal: only the first read can
+    /// fail. What the space serves is forgotten by the deletion once the
+    /// space is gone (C131(6)).
+    pub(crate) async fn end_runs_of(&self, space: SpaceId) -> Result<usize> {
         let inner = &self.inner;
         let unfinished: Vec<Run> = inner
             .store
@@ -2440,20 +3070,12 @@ impl<S: Store + 'static> Deployer<S> {
         for run in &unfinished {
             let _ = self.cancel_run(run.id, None).await;
         }
+        // Waited for as long as the deletion's caller waits: the deletion
+        // has stopped refusing (C126(8)).
         for run in &unfinished {
-            let ended = self.wait_run(run.id);
-            if tokio::time::timeout(Duration::from_secs(60), ended)
-                .await
-                .is_err()
-            {
-                return Err(internal(format!(
-                    "run `{}` did not stop; cancel it, then delete the space again",
-                    run.id
-                )));
-            }
+            let _ = self.wait_run(run.id).await;
         }
-        inner.jobs.index.forget(space);
-        Ok(())
+        Ok(unfinished.len())
     }
 }
 
@@ -2487,7 +3109,9 @@ fn cut_log(path: &std::path::Path, limit: u64) {
 
 fn exit_code_of(status: &RunStatus) -> Option<i32> {
     match status {
-        RunStatus::Ended { exit_code, .. } => *exit_code,
+        RunStatus::Ended { exit_code, .. } | RunStatus::EndedUnknown { exit_code, .. } => {
+            *exit_code
+        }
         _ => None,
     }
 }

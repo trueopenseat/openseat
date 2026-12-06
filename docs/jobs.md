@@ -69,10 +69,10 @@ A run is one execution. It has an id, a state, and a log.
 | `queued` | It waits for its turn. |
 | `running` | Its program runs. |
 | `succeeded` | The program exited with code 0, and its output, if the type has one, was accepted. |
-| `failed` | The program exited with another code, was ended by a signal, or its output was refused. `reason` says which. |
+| `failed` | The program exited with another code, was ended by a signal that no stop explains, or its output was refused. `reason` says which. |
 | `timed_out` | It ran longer than `run_timeout` and was ended. |
 | `cancelled` | Someone cancelled it. |
-| `lost` | The Hub found neither a result nor a running program, or gave the run up because the helper could not say how it was doing. |
+| `lost` | The Hub found neither a result nor a running program, its unit was stopped by a signal the Hub did not send, or the Hub gave the run up because the helper could not say how it was doing. |
 
 A run that did not succeed has a `reason`, one of the `run.*` codes of
 [troubleshooting.md](./troubleshooting.md#runs).
@@ -308,6 +308,64 @@ written to a file that the Hub reads when it is back. The limit is the
 run: a change of `run_timeout` applies to the next run, and the Hub keeps
 using the started run's own limit, also after a restart.
 
+A run is recorded as `running` just before the Hub starts its unit. If the
+Hub stops in that moment, no unit is started, and the run ends as `lost`
+when the Hub is back.
+
+A Hub that is asked to stop first lets go of its runs. From then on it
+stops no run, records no end and removes nothing of a run, also when the
+answer to a start it asked for arrives while it stops, and also when a
+request cancels a run then: the row says cancelled, and the next Hub stops
+the unit. A run whose start was answered goes on, and its own time limit
+ends it. Once the backend has answered that a run started, the Hub never
+stops it because it could not read something from its database, such as
+the backend's state: the run goes on, and the Hub looks again.
+
+The same holds for a run that a Hub takes up at its start, for a run
+that waits, and for the instances and builds of a backend. A run taken up
+whose space or version cannot be read from the database is kept: it is
+not stopped or ended, and the Hub reads it again at each look until the
+database answers. A run that waits stays waiting. Only an answer of the
+database ends a run: its space is gone, or its version is no longer kept.
+An instance that started, and a build that ended, are not stopped or
+thrown away because the backend's state cannot be read afterwards.
+
+A helper of another release may answer a run's end with a word this Hub
+does not know. The Hub reads the answer, records the run as `lost`, and
+its message names the word. Install the helper and the Hub of one release
+together.
+
+A run's unit that is ended by a stop request, by `systemctl stop` or by
+anything else that asks systemd to stop it, ends cleanly for systemd, with
+the signal of the stop. That is not the program's failure. The Hub reads it
+as stopped. When the Hub asked for the stop, the run ends as the Hub asked:
+`cancelled` for a cancel, `failed` for a log over its limit. When nobody in
+the Hub asked, the run ends as `lost`, and its message says that it was
+stopped by a signal. The message does not say who sent the signal: a stop
+request on the host and a program in the unit that sends SIGTERM, SIGINT,
+SIGHUP or SIGPIPE to its own main process look the same to systemd. A program that catches SIGTERM and exits
+with a status of its own looks to systemd like its own exit, and is read
+as one.
+
+The result the run's unit writes when it ends and the record that systemd
+keeps of a unit give one answer. A run that the time limit ended is
+`timed_out` whichever of the two the helper reads: systemd's word for that
+end is `timeout`, and the program exited at or after the limit. A program
+that exits by itself just after the limit, before systemd's timer fires,
+keeps its own exit. An exit status from 200 to 243 is a unit that systemd
+could not set up, in both.
+
+A start that the helper answers as busy (another request holds the space,
+its account or the run) made nothing. The Hub asks again, after half a
+second and then after twice as long each time, up to 30 seconds between two
+tries and 10 minutes in all. Only then does the run end as `lost`, and
+`retries` applies.
+
+A Hub that starts and finds a run going on a backend that is `stopped`
+cancels the run. One on a backend whose state it cannot tell is watched
+and not cancelled: its end is its own. `admin status` names it, and the Hub
+cancels it only if it later finds the backend stopped.
+
 After a restart of the host there are no units and no results. A run that
 was going then ends as `lost` when the Hub is back, and its working copy
 and unfinished output are removed. The helper can do that because it wrote
@@ -377,11 +435,43 @@ logged.
 A Hub that is stopped at the moment it starts a run can leave a run that is
 recorded as `running` and has no unit. When the Hub is back, that run ends
 as `lost` (`run.lost`); with `retries` it is tried again. This was seen in
-a host test that stopped the Hub right after it asked for a run.
+a host test that stopped the Hub right after it asked for a run. The
+message says what the backend's own record says, and no more. With a
+record that the backend was asked to start the run (the helper's, or the
+`process` backend's, which it writes before it starts the program), it
+says "the backend was asked to start the run": asked, not started.
+Without one, it says that "no record of its start was found": the Hub may
+have stopped before it asked, or the host restarted. The `process`
+backend keeps its record in the runtime directory, which a restart of the
+host empties.
+
+The Hub stores a run's end before it asks the backend to remove what the
+run left. A Hub that is stopped between the two leaves a run that is over,
+with its real end; the next Hub's pass through `runs/` removes what is
+left.
+
+On the `systemd` backend a run's unit has ten seconds to stop. systemd
+uses that time once for each stage of a stop: SIGTERM to the run's
+processes and a wait; SIGKILL to what is left and a wait; the step that
+writes the run's result; and, for what is still left after that step,
+SIGTERM and SIGKILL again, each with a wait. Each stage ends as soon as
+nothing is left to wait for, so a stop takes at most 50 seconds, and
+normally far less. The helper waits that long and 5 seconds more for a
+unit to be gone; the Hub waits for the helper's answer the grace of the
+stop, that wait, and 30 seconds besides. An instance's or a build's unit
+has two seconds and no step after the stop, so at most 8 seconds.
+
+A unit that ended with a failure keeps systemd's record of how its program
+ended until the helper resets it. The helper resets a run's unit only once
+it has written the run's result, or when the run is removed: a stop does
+not reset it.
 
 The render of a deployment is different. A deployment does not survive a
 restart of the Hub, so a Hub that starts stops such a render and records it
-as cancelled.
+as cancelled. It asks for the stops of all such renders at once, and waits
+for them 20 seconds at most in all. A unit not stopped by then counts as a
+unit of its space whose state the Hub does not know, and the Hub stops it
+again from time to time.
 
 ## Published output
 

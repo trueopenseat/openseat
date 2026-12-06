@@ -13,7 +13,7 @@ use crate::util::{internal, remove_tree, tree_size};
 use crate::{Counters, Deployer, Running, locked};
 use openseat_content::SpaceInfo;
 use openseat_dispatch::{Gate, WantedSpec};
-use openseat_exec::{EnvKind, EnvironmentSpec, LogSink};
+use openseat_exec::{EnvKind, EnvironmentSpec, LogSink, ReplaceCheck};
 use openseat_store::model::{
     ChangeState, Deployment, DeploymentState, Environment, EnvironmentKind, EnvironmentState,
     Space, SpaceKind, Version,
@@ -113,7 +113,7 @@ impl Drop for GivenUpOnDrop {
     }
 }
 
-fn cancelled() -> Error {
+pub(crate) fn cancelled() -> Error {
     Error::new(
         ErrorCode::DeployCancelled,
         "the deployment was cancelled; the previous version is still active",
@@ -122,7 +122,7 @@ fn cancelled() -> Error {
 
 /// Runs one step of a deployment under its time limit, and gives it up
 /// when the deployment is cancelled.
-async fn step<T>(
+pub(crate) async fn step<T>(
     clock: &dyn openseat_dispatch::Clock,
     cancel: &watch::Receiver<bool>,
     limit: Duration,
@@ -174,6 +174,10 @@ struct Planned {
     /// The move this deployment is part of: the backend the space is on,
     /// and the target, where everything is prepared (C57).
     moving: Option<crate::moving::MoveEnds>,
+    /// The image chosen on a backend whose kind has images (stage 4.3,
+    /// §4): the environment is planned and built in it, and the version
+    /// records its id.
+    image: Option<openseat_store::model::ImageRow>,
 }
 
 impl Planned {
@@ -598,6 +602,8 @@ impl<S: Store + 'static> Deployer<S> {
                 space: space_id,
                 cancel: cancel_tx,
                 done: done_rx,
+                moving: trigger == DeploymentTrigger::Rebuild && self.is_moving(space_id),
+                error: None,
             },
         );
         drop(locking);
@@ -710,7 +716,13 @@ impl<S: Store + 'static> Deployer<S> {
             .inner
             .logs
             .result(deployment.id)
-            .and_then(|result| result.error);
+            .and_then(|result| result.error)
+            .or_else(|| {
+                // Ended a moment ago: the log's result is being written.
+                locked(&self.inner.running)
+                    .get(&deployment.id)
+                    .and_then(|running| running.error.clone())
+            });
         Some(stored.unwrap_or_else(|| {
             // No result in the log: the Hub stopped before it wrote one,
             // or the log is past its retention.
@@ -828,6 +840,11 @@ impl<S: Store + 'static> Deployer<S> {
         // the commit once more.
         if let Some(failed) = &failed {
             self.source_deployment_failed(&run.row, failed).await;
+        }
+        // The error is known before the state that makes the deployment
+        // read as ended is stored; the log has it only a moment later.
+        if let Some(running) = locked(&inner.running).get_mut(&run.row.id) {
+            running.error.clone_from(&error);
         }
         let expected = run.row.state;
         let mut last = run.row.clone();
@@ -1089,9 +1106,11 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// The rest of a move's deployment, from the stop of the space to its
-    /// activation on the target, under the space's gate. A failure after
-    /// the stop undoes the move; one while the data goes back leaves the
-    /// space held, for the task that drives rebuilds to try again.
+    /// activation on the target, under the space's gate. Then the move
+    /// ends as the store says (C114): it finishes when the space's active
+    /// version or its backend names the target, and is undone otherwise.
+    /// When that cannot be read, or the undo cannot finish, the space stays
+    /// held for the task that tries again.
     async fn drive_move(
         &self,
         run: &mut Run,
@@ -1102,20 +1121,10 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<Version> {
         let clock = self.inner.clock.as_ref();
         let timeouts = self.inner.config.timeouts;
+        let cancel = run.cancel.clone();
         let moved = async {
-            step(
-                clock,
-                &run.cancel,
-                timeouts.queue,
-                || {
-                    Error::new(
-                        ErrorCode::DeployInProgress,
-                        "the space's instances and runs did not end in time; the move is undone",
-                    )
-                },
-                self.move_out(space, run.row.id, gate, &run.log),
-            )
-            .await?;
+            self.move_out(space, run.row.id, gate, &cancel, &run.log)
+                .await?;
             let started = self.start(run, planned, restored).await?;
             self.enter(run, DeploymentState::Activating).await?;
             tokio::select! {
@@ -1126,54 +1135,58 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         .await;
-        match moved {
-            Ok(version) => {
-                self.finish_move(space.id, Some(run.row.id)).await;
-                Ok(version)
-            }
-            Err(error) => {
-                // The record still names the source unless the activation
-                // was stored; the store decides.
-                let mut row = match self.move_row(space.id).await {
-                    Some(row) => row,
-                    None => return Err(error),
-                };
-                let Some(to) = planned.moving.as_ref().map(|m| m.to.clone()) else {
-                    return Err(error);
-                };
-                if row.phase.is_none() {
-                    return Err(error);
-                }
-                let undone = format!(
-                    "the move to `{to}` failed and was undone: {}",
-                    error.message
-                );
-                if self.store_says_moved(space.id, &to).await {
-                    let _ = self.settle_move(&mut row, &to, None).await;
-                    return Err(error);
-                }
-                match self.undo_move(space.id, &undone).await {
-                    Ok(()) => run.log.hub(&format!(
-                        "the move was undone: the space is back on `{}` with its data",
-                        planned.moving.as_ref().map_or("", |m| m.from.as_str())
-                    )),
-                    Err(e) => run.log.hub(&format!(
-                        "the space's data could not be given back yet ({}); the Hub tries again",
-                        e.message
-                    )),
-                }
-                Err(error)
-            }
+        let Some(ends) = planned.moving.as_ref() else {
+            return moved;
+        };
+        let Some(mut row) = self.move_row(space.id).await else {
+            return moved;
+        };
+        // Nothing stopped: the space still serves on its source.
+        if row.phase.is_none() {
+            return moved;
         }
+        let reason = moved.as_ref().err().map(|error| {
+            format!(
+                "the move to `{}` failed and was undone: {}",
+                ends.to, error.message
+            )
+        });
+        match self
+            .settle_move_with(&mut row, &ends.to, None, reason.as_deref())
+            .await
+        {
+            Ok(Some(crate::moving::MoveEnd::Undone(_))) => run.log.hub(&format!(
+                "the move was undone: the space is back on `{}` with its data",
+                ends.from
+            )),
+            // A move that finished never leaves its deployment failed
+            // (C119): its activation was stored, and the version it made is
+            // the space's active one.
+            Ok(Some(crate::moving::MoveEnd::Moved)) if moved.is_err() => {
+                if let Some(version) = self.active_version_of(space.id).await {
+                    run.log.hub(&format!(
+                        "the activation was stored although its answer was an error ({}); the \
+                         move finished",
+                        moved.as_ref().err().map_or("", |e| e.message.as_str())
+                    ));
+                    return Ok(version);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => run.log.hub(&format!(
+                "the move could not be finished or undone yet ({}); the space stays stopped, \
+                 and the Hub tries again",
+                e.message
+            )),
+        }
+        moved
     }
 
-    /// Whether the store records the space on `to`: the move's activation
-    /// was stored.
-    async fn store_says_moved(&self, space: SpaceId, to: &str) -> bool {
-        matches!(
-            self.inner.store.space_backend(space).await,
-            Ok(Some(on)) if on == to
-        )
+    /// The space's active version, if it can be read.
+    async fn active_version_of(&self, space: SpaceId) -> Option<Version> {
+        let store = &self.inner.store;
+        let active = store.space(space).await.ok().flatten()?.active_version_id?;
+        store.version(active).await.ok().flatten()
     }
 
     /// What a publisher is told when the definition of an operator's
@@ -1204,6 +1217,43 @@ impl<S: Store + 'static> Deployer<S> {
             error.detail = None;
         }
         error
+    }
+
+    /// A project file that names the backend the space was moved away
+    /// from is told so in one line, and the name is not used: the space
+    /// deploys where it is (C114). The space left a backend when one of
+    /// its versions was built there.
+    async fn left_backend_named(
+        &self,
+        space: &Space,
+        project: &mut ProjectFile,
+        log: &DeployLog,
+    ) -> Result<()> {
+        let store = &self.inner.store;
+        let Some(asked) = project.backend.name.clone() else {
+            return Ok(());
+        };
+        let Some(recorded) = store.space_backend(space.id).await? else {
+            return Ok(());
+        };
+        if recorded == asked
+            || !store
+                .list_versions(space.id)
+                .await?
+                .iter()
+                .any(|v| v.backend.as_deref() == Some(asked.as_str()))
+        {
+            return Ok(());
+        }
+        log.hub(&format!(
+            "`[backend] name = \"{}\"` in the project file is not used: the space moved from \
+             `{}` to `{recorded}`, and deploys there. Change the project file to name \
+             `{recorded}`",
+            asked.escape_default(),
+            asked.escape_default()
+        ));
+        project.backend.name = None;
+        Ok(())
     }
 
     /// The plan phase: the project file, the space's backend, the content
@@ -1248,17 +1298,27 @@ impl<S: Store + 'static> Deployer<S> {
                 }
                 ends.to.clone()
             }
-            None => self.choose_backend(space, &project, user).await?,
+            None => {
+                self.left_backend_named(space, &mut project, log).await?;
+                self.choose_backend(space, &project, user).await?
+            }
         };
         if space.backend.is_none() {
             for line in self.backend_lines_of(&backend) {
                 log.hub(&line);
             }
         }
-        if let Some(image) = &project.backend.image {
+        // The image, on a backend whose kind has images (§4): chosen
+        // before the content type plans, which sees its platform.
+        let image = self
+            .choose_image_for(&backend, &project, bundle_dir, log)
+            .await?;
+        if image.is_none()
+            && let Some(name) = &project.backend.image
+        {
             log.hub(&format!(
                 "`[backend] image = \"{}\"` has no effect: the backend `{backend}` has no images",
-                image.escape_default()
+                name.escape_default()
             ));
         }
         // A space without a type takes the bundle's, and the kind of that
@@ -1343,7 +1403,10 @@ impl<S: Store + 'static> Deployer<S> {
             base_path: inner.config.space_address(&primary).base_path,
             params: params.clone(),
         };
-        let platform = inner.config.platform.clone();
+        let platform = match &image {
+            Some(row) => crate::images::content_platform(row),
+            None => inner.config.platform.clone(),
+        };
         let content_type = space.content_type.clone();
         let runtime = project.runtime.clone();
         let dir = bundle_dir.to_path_buf();
@@ -1484,12 +1547,8 @@ impl<S: Store + 'static> Deployer<S> {
         // A first deployment may not make its space public where the Hub
         // would refuse that through the API (C50): refused here, in the
         // plan, before anything is built or the space changes.
-        if first
-            && visibility == Visibility::Public
-            && space.visibility != Visibility::Public
-            && let Some(check) = inner.public_check.get()
-        {
-            check().map_err(|e| {
+        if first && visibility == Visibility::Public && space.visibility != Visibility::Public {
+            self.check_public().map_err(|e| {
                 Error::new(
                     e.code,
                     format!(
@@ -1516,6 +1575,15 @@ impl<S: Store + 'static> Deployer<S> {
                  `openseat access` to change who may open the space",
             );
         }
+        // What the backend's kind does not build on an image is refused
+        // here, in the plan, with the cause's code (C138(10)).
+        if image.is_some()
+            && let Some(env_plan) = plan.environment()
+        {
+            inner
+                .backends
+                .refused_on_image(&backend, env_plan, plan.build())?;
+        }
         Ok(Planned {
             project,
             plan,
@@ -1527,7 +1595,54 @@ impl<S: Store + 'static> Deployer<S> {
             params,
             backend,
             moving,
+            image,
         })
+    }
+
+    /// The image of a deployment to `backend` (§4, [`crate::images`]):
+    /// `None` when its kind has no images. Every image id the backend
+    /// reports is recorded first, so that a version refers to a row.
+    async fn choose_image_for(
+        &self,
+        backend: &str,
+        project: &ProjectFile,
+        bundle_dir: &std::path::Path,
+        log: &DeployLog,
+    ) -> Result<Option<openseat_store::model::ImageRow>> {
+        let inner = &self.inner;
+        let Some(named) = inner.backends.get(backend) else {
+            return Ok(None);
+        };
+        if named.backend.capabilities().platforms.is_empty() {
+            return Ok(None);
+        }
+        let found = named.backend.images().await?;
+        let now = self.now();
+        for image in &found {
+            if let Some(row) = crate::images::row_of(backend, image, now) {
+                inner.store.record_image(&row).await?;
+            }
+        }
+        let records = inner.store.images(backend).await?;
+        let needs = crate::images::Needs::of_bundle(bundle_dir, &project.runtime);
+        let chosen = crate::images::choose_image(
+            backend,
+            project.backend.image.as_deref(),
+            &needs,
+            &found,
+            &records,
+        )?;
+        if let Some(row) = &chosen {
+            log.hub(&format!(
+                "the image `{}` ({}) is chosen: {} {} on {}",
+                row.name,
+                &row.image_id[..row.image_id.len().min(12)],
+                row.os,
+                row.os_version,
+                row.arch
+            ));
+        }
+        Ok(chosen)
     }
 
     /// Checks the variants of `settings` for a version with `params` and
@@ -1625,6 +1740,48 @@ impl<S: Store + 'static> Deployer<S> {
         Err(StoreError::Conflict.into())
     }
 
+    /// The check a deployment runs, under the environment key's lock, when
+    /// it takes the environment `row` up (C129(2)). A row that the
+    /// clean-up marked for removal is `building` again, so that the
+    /// clean-up, which reads under the same lock whether it is still
+    /// unused, leaves it; a row it deleted meanwhile is stored again, and
+    /// the environment is built anew, since its files are gone.
+    fn taking_up(&self, row: &Environment) -> ReplaceCheck {
+        let (deployer, row) = (self.clone(), row.clone());
+        ReplaceCheck::new(move || {
+            let (deployer, row) = (deployer.clone(), row.clone());
+            Box::pin(async move {
+                let store = &deployer.inner.store;
+                match store.environment(row.id).await? {
+                    Some(current) if current.state == EnvironmentState::Deleting => {
+                        deployer
+                            .set_environment_state(row.id, EnvironmentState::Building, None)
+                            .await?;
+                    }
+                    Some(_) => {}
+                    None => {
+                        let now = deployer.now();
+                        let again = Environment {
+                            created_at: now,
+                            updated_at: now,
+                            revision: 1,
+                            state: EnvironmentState::Building,
+                            size: None,
+                            last_used_at: now,
+                            ..row
+                        };
+                        match store.insert_environment(&again).await {
+                            // Another deployment stored the key just now.
+                            Ok(()) | Err(StoreError::NameTaken) => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                }
+                Ok(())
+            })
+        })
+    }
+
     /// The lines a deployment of the space is told about its backend
     /// ([`crate::deploy_log::backend_lines`]): the backend recorded for the
     /// space, or for a space on none yet the default, where the restore
@@ -1689,6 +1846,9 @@ impl<S: Store + 'static> Deployer<S> {
             });
         };
         let environments = Arc::clone(&named.backend);
+        // The backend that builds: asked whether the environment at the
+        // key's place was built for another platform (C124(4)).
+        let building = Arc::clone(&named.backend);
         let dir = bundle_dir.to_path_buf();
         let space_id = space.id;
         // Reading the lockfile and asking the tool for its version block.
@@ -1718,8 +1878,13 @@ impl<S: Store + 'static> Deployer<S> {
                 step.command.join(" ").escape_default()
             );
         }
-        let spec = tokio::task::spawn_blocking(move || {
-            environments.plan_with_steps(&env_plan, &dir, space_id, &steps, &bundle)
+        // On a backend with images, inside the image chosen (§4).
+        let image = planned.image.as_ref().map(crate::images::use_of);
+        let spec = tokio::task::spawn_blocking(move || match &image {
+            Some(image) => {
+                environments.plan_on_image(&env_plan, &dir, space_id, &steps, &bundle, image)
+            }
+            None => environments.plan_with_steps(&env_plan, &dir, space_id, &steps, &bundle),
         })
         .await
         .map_err(|e| internal(format!("planning the environment failed: {e}")))??;
@@ -1761,6 +1926,9 @@ impl<S: Store + 'static> Deployer<S> {
                     size: None,
                     last_used_at: now,
                     backend: Some(backend.clone()),
+                    // The image the environment is built in, as its key has it
+                    // (C81): the rows of images it refers to are kept.
+                    image_id: spec.image.clone(),
                 };
                 match inner.store.insert_environment(&row).await {
                     Ok(()) => row,
@@ -1782,9 +1950,34 @@ impl<S: Store + 'static> Deployer<S> {
         }
 
         // An environment built for another platform is built again in its
-        // place, which takes it from whatever still runs from it.
-        if inner.backends.platform_changed(&spec.key).await? == Some(true) {
-            self.refuse_while_used(row.id, &spec.key).await?;
+        // place, which takes it from whatever still runs from it. Nothing
+        // starts from it on this node until the build has ended and the
+        // environment at its place is whole again (starts wait; the builder
+        // keeps the hold that long, also after a cancel), and nothing may
+        // use it: checked now, and again under the key's lock right before
+        // it is moved aside. A deployment that waited for the hold asks
+        // again: another one may have built it meanwhile.
+        // The backend that builds is asked, not the one recorded for the
+        // key, which is the same one or none.
+        let mut spec = spec;
+        // Taken up under the key's lock, right before the builder reads
+        // whether it is there and whole (C129(2)): a removal by the
+        // clean-up reads, under the same lock, whether it is still unused.
+        // One that finds it being removed, or removed, builds it anew.
+        spec.taking_up = Some(self.taking_up(&row));
+        if building.platform_changed(&spec.key) == Some(true) {
+            let hold = inner.backends.hold_environment(&backend, &spec.key).await?;
+            if building.platform_changed(&spec.key) == Some(true) {
+                self.refuse_while_used(row.id, &spec.key).await?;
+                let (deployer, environment, key) = (self.clone(), row.id, spec.key.clone());
+                spec.before_replacing = Some(
+                    ReplaceCheck::new(move || {
+                        let (deployer, key) = (deployer.clone(), key.clone());
+                        Box::pin(async move { deployer.refuse_while_used(environment, &key).await })
+                    })
+                    .holding(hold),
+                );
+            }
         }
 
         let sink = {
@@ -1801,7 +1994,31 @@ impl<S: Store + 'static> Deployer<S> {
             }
             None => inner.backends.prepare(spec.clone(), sink).await,
         };
+        // The hold, when the builder did not take it over: a copy of the
+        // spec may outlive the call.
+        if let Some(check) = spec.before_replacing.take() {
+            drop(check.take_hold());
+        }
         let took = Duration::from_millis(inner.clock.now().saturating_sub(began));
+        // The space may have been deleted while its environment was built:
+        // the deletion made the environment's row of remains from its row
+        // and may have removed the environment before this build ended.
+        // What this build made is named again, so that the housekeeping
+        // removes it (C131(1)).
+        if spec.private_space_id.is_some()
+            && inner.store.environment(row.id).await?.is_none()
+            && inner.store.space(space_id).await?.is_none()
+        {
+            self.left_by_build(space, &backend, &spec.key).await;
+            return Err(Error::new(
+                ErrorCode::RequestNotFound,
+                format!(
+                    "space `{}` was deleted while its environment was built; what the build \
+                     made is removed",
+                    space.name
+                ),
+            ));
+        }
         let environment = match built {
             Ok(environment) => environment,
             Err(error) => {
@@ -1853,6 +2070,31 @@ impl<S: Store + 'static> Deployer<S> {
             environment_id: Some(row.id),
             spec: Some(spec),
         })
+    }
+
+    /// What a build made for a space deleted meanwhile (C131(1)): a row of
+    /// remains names it, and the housekeeping removes it; when the row
+    /// cannot be written, it is removed now.
+    async fn left_by_build(&self, space: &Space, backend: &str, key: &str) {
+        let row = openseat_store::model::Remain::new(
+            space.id,
+            space.name.as_str(),
+            Some(backend),
+            openseat_store::model::RemainKind::Environment,
+            Some(key),
+            self.now(),
+        );
+        if let Err(e) = self.inner.store.insert_remain(&row).await {
+            tracing::warn!(space = %space.name, "a row of remains for the environment of a deleted space could not be written: {e}; it is removed now");
+            if let Err(e) = self
+                .inner
+                .backends
+                .remove_environment_on(Some(backend), key, None)
+                .await
+            {
+                tracing::warn!(space = %space.name, "the environment of a deleted space could not be removed: {}", e.message);
+            }
+        }
     }
 
     /// The start phase: one instance of the new version must become
@@ -1925,6 +2167,7 @@ impl<S: Store + 'static> Deployer<S> {
             },
             params: planned.params.clone(),
             backend: Some(restored.backend.clone()),
+            image_id: planned.image.as_ref().map(|row| row.image_id.clone()),
         };
         if let VersionPlan::Job(job) = &planned.plan {
             // A job starts no instance. A document is rendered now, so
@@ -2167,6 +2410,7 @@ impl<S: Store + 'static> Deployer<S> {
                 settings: started.settings.clone(),
                 params: planned.params.clone(),
                 backend: Some(restored.backend.clone()),
+                image_id: planned.image.as_ref().map(|row| row.image_id.clone()),
             })
             .await?;
         if version.number != started.number {
@@ -2175,6 +2419,23 @@ impl<S: Store + 'static> Deployer<S> {
             return Err(internal(
                 "the version's number changed while it was started; deploy again",
             ));
+        }
+
+        // The plan asked the check of `public` spaces; the protections it
+        // reads may have been found missing since (C50). Asked again here,
+        // where the visibility is applied: a refusal keeps the space's
+        // visibility and the deployment goes on.
+        let mut visibility = planned.project.access.visibility.filter(|_| first);
+        if visibility == Some(Visibility::Public)
+            && self.space(space_id).await?.visibility != Visibility::Public
+            && let Err(e) = self.check_public()
+        {
+            run.log.hub(&format!(
+                "{}: `[access] visibility = \"public\"` was not applied: {}; the space keeps its visibility",
+                project::FILE_NAME,
+                e.message
+            ));
+            visibility = None;
         }
 
         let mut switched = false;
@@ -2235,7 +2496,7 @@ impl<S: Store + 'static> Deployer<S> {
                 space.title = Some(title.clone());
             }
             // `[access]` applies only to a space that has never served.
-            if first && let Some(visibility) = planned.project.access.visibility {
+            if let Some(visibility) = visibility {
                 space.visibility = visibility;
             }
             space.updated_at = self.now();
@@ -2304,8 +2565,10 @@ impl<S: Store + 'static> Deployer<S> {
         if !switched {
             return Err(StoreError::Conflict.into());
         }
-        // A script or a document: the record follows its activation. A Hub
-        // stopped in between finishes this at its next start.
+        // A script or a document: the record follows its activation, also
+        // one found by a reread (C56(7)). A Hub stopped in between finishes
+        // this at its next start. Its failure does not fail the activation,
+        // which is stored: the move's end tries the write again (C114).
         if planned.plan.is_job()
             && let Some(ends) = &planned.moving
         {
@@ -2315,7 +2578,11 @@ impl<S: Store + 'static> Deployer<S> {
                 .await
             {
                 Ok(_) | Err(StoreError::Conflict) => {}
-                Err(e) => return Err(e.into()),
+                Err(e) => tracing::warn!(
+                    space = %space_id,
+                    "the moved space's backend could not be recorded yet: {e}; \
+                     the move's end tries again"
+                ),
             }
         }
         self.report_schedule_change(
@@ -2596,6 +2863,18 @@ impl<S: Store + 'static> Deployer<S> {
                 );
             }
         }
+        // What builds cut off by the stop left, on every backend, also
+        // under keys that are never deployed again: the earlier environment
+        // of a build in place is back before the rows below are read.
+        for (backend, failed) in inner.backends.heal_environments().await {
+            for (key, e) in failed {
+                tracing::warn!(
+                    backend = %backend,
+                    environment = %key,
+                    "what a cut-off build left could not be put right: {e}"
+                );
+            }
+        }
         for environment in inner
             .store
             .list_environments_in_state(EnvironmentState::Building)
@@ -2619,7 +2898,10 @@ impl<S: Store + 'static> Deployer<S> {
                     continue;
                 }
             }
-            let _ = inner.backends.remove_environment(&environment.key).await;
+            let _ = inner
+                .backends
+                .remove_environment(&environment.key, None)
+                .await;
             self.set_environment_state(environment.id, EnvironmentState::Failed, None)
                 .await?;
             report.environments += 1;

@@ -489,6 +489,9 @@ impl Environments for Planner {
             private_space_id: None,
             steps: Vec::new(),
             bundle: None,
+            image: None,
+            before_replacing: None,
+            taking_up: None,
         })
     }
 
@@ -496,8 +499,49 @@ impl Environments for Planner {
         Some(false)
     }
 
-    fn remove(&self, _key: &str) -> openseat_types::error::Result<()> {
-        Ok(())
+    fn plan_with_steps(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+    ) -> openseat_types::error::Result<EnvironmentSpec> {
+        openseat_exec::backend::plan_then_steps(self, plan, bundle_dir, space, steps, bundle)
+    }
+
+    fn plan_on_image(
+        &self,
+        _plan: &EnvironmentPlan,
+        _bundle_dir: &Path,
+        _space: SpaceId,
+        _steps: &[openseat_types::plan::PlanStep],
+        _bundle: &str,
+        _image: &openseat_exec::ImageUse,
+    ) -> openseat_types::error::Result<EnvironmentSpec> {
+        Err(openseat_exec::backend::no_images())
+    }
+
+    // It builds nothing, so nothing is cut off or removed.
+    fn remove(
+        &self,
+        _key: &str,
+        still_unused: Option<openseat_exec::ReplaceCheck>,
+    ) -> BoxFuture<'_, openseat_types::error::Result<()>> {
+        Box::pin(async move {
+            match still_unused {
+                Some(check) => check.run().await,
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn heal(&self, _key: &str) -> BoxFuture<'_, openseat_types::error::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, openseat_types::error::Error)>> {
+        Box::pin(async { Vec::new() })
     }
 
     fn resolve(
@@ -1230,7 +1274,7 @@ fn a_protection_found_missing_stays_so_while_probes_fail() {
     for part in [
         "backend `default`: UNPROTECTED".to_owned(),
         "lacking: distinct_identity".to_owned(),
-        format!("as decided by the probe recorded at {at}"),
+        format!("as decided by an earlier probe (distinct_identity.instances at {at}"),
         format!("protections last established by the Hub at {at}"),
     ] {
         assert!(report.contains(&part), "{part}: {report}");
@@ -1520,4 +1564,399 @@ fn the_way_out_of_the_start_refusal_works_on_a_database_without_its_keys() {
             .unwrap();
         again.stop().await;
     });
+}
+
+/// Runs `statement` on the database of the Hub in `dir`, beside it.
+async fn on_the_database(dir: &Path, statement: &str) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            dir.join("data").join("hub.db").display()
+        ))
+        .await
+        .unwrap();
+    sqlx::query(statement).execute(&pool).await.unwrap();
+    pool.close().await;
+}
+
+fn timestamp(at: i64) -> serde_json::Value {
+    serde_json::to_value(openseat_types::api::Timestamp::from_millis(at)).unwrap()
+}
+
+/// A recorded check that cannot be read, after an upgrade or a damaged
+/// row, is not read as nothing found: the backend starts with
+/// `distinct_identity` and `fs_isolation` held missing, so the safeguards
+/// apply while the helper does not answer, and `admin status` and `check`
+/// say why (N-D2).
+#[test]
+fn a_recorded_check_that_cannot_be_read_holds_the_safeguards() {
+    let dir = temp();
+    let fake = missing_and_undecided();
+    let on = On::Fake(fake.clone(), "require = [\"resource_limits\"]\n");
+    phase(async {
+        let f = start(dir.path(), &on, false, "").await.unwrap();
+        assert!(f.app.safeguards_apply());
+        f.space("s1").await;
+        f.stop().await;
+    });
+    phase(on_the_database(
+        dir.path(),
+        "UPDATE protection_checks SET result = '{\"protections\": \"of an older format\"}'",
+    ));
+    // The helper does not answer at the next start.
+    fake.set_establish_error(Some(helper_down()));
+    let config = phase(async {
+        let f = start(dir.path(), &on, false, "").await.unwrap();
+        assert!(f.app.safeguards_apply());
+        refuses_a_secret(&f).await;
+        let status = f.api("GET", "/api/v1/admin/status", None).await.json();
+        let entry = &status["backends"][0];
+        assert_eq!(entry["unprotected"], true, "{status}");
+        let fs = entry["protections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "fs_isolation")
+            .unwrap();
+        assert_eq!(fs["instances"]["state"], "missing", "{status}");
+        // `backend` shows it held, with the reason (B2).
+        let held = status["backend"]["protections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "fs_isolation")
+            .unwrap()
+            .clone();
+        assert_eq!(held["present"], false, "{status}");
+        assert!(
+            held["held_missing"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the last recorded check cannot be read"),
+            "{status}"
+        );
+        assert!(
+            fs["instances"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("the last recorded check cannot be read"),
+            "{status}"
+        );
+        let config = f.app.config.clone();
+        f.stop().await;
+        config
+    });
+    let given: Vec<(String, Arc<dyn KindBackend>)> =
+        vec![("default".to_owned(), Arc::new(fake.clone()))];
+    let (report, _) = phase(openseat_hub::check::report_with_backends(&config, given));
+    for part in [
+        "the last recorded check cannot be read",
+        "backend `default`: UNPROTECTED",
+    ] {
+        assert!(report.contains(part), "{part}: {report}");
+    }
+}
+
+/// What a probe decided is recorded before the safeguards act on it: a
+/// probe that finds present a protection recorded missing, but cannot be
+/// recorded, lifts nothing, since the next start would read the older
+/// record. Once it can be recorded, the next probe lifts it (N-D2).
+#[test]
+fn a_probe_that_cannot_be_recorded_lifts_nothing() {
+    let dir = temp();
+    let fake = missing_and_undecided();
+    let on = On::Fake(fake.clone(), "require = [\"resource_limits\"]\n");
+    phase(async {
+        let f = start(dir.path(), &on, false, "").await.unwrap();
+        assert!(f.app.safeguards_apply());
+        f.space("s1").await;
+        let recorded = f.app.store.protections("default").await.unwrap().unwrap();
+        for when in ["INSERT", "UPDATE"] {
+            on_the_database(
+                dir.path(),
+                &format!(
+                    "CREATE TRIGGER no_{when} BEFORE {when} ON protection_checks \
+                     BEGIN SELECT RAISE(ABORT, 'the disk is full'); END"
+                ),
+            )
+            .await;
+        }
+        // The next probe finds the protection present, and cannot be
+        // recorded.
+        let asked = establishes(&fake);
+        fake.set_protection(
+            Protection::DistinctIdentity,
+            Established::Tested,
+            Established::Tested,
+        );
+        f.establishes_become(&fake, asked + 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            f.app.store.protections("default").await.unwrap().unwrap(),
+            recorded
+        );
+        assert!(f.app.safeguards_apply());
+        refuses_a_secret(&f).await;
+        // `admin status` shows what the safeguards hold, not what the
+        // backend declares now (B2).
+        let status = f.api("GET", "/api/v1/admin/status", None).await.json();
+        let held = status["backend"]["protections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "distinct_identity")
+            .unwrap()
+            .clone();
+        assert_eq!(held["present"], false, "{status}");
+        assert!(
+            held["held_missing"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("all units run as one user"),
+            "{status}"
+        );
+        // Recorded again: the next probe lifts it.
+        for when in ["INSERT", "UPDATE"] {
+            on_the_database(dir.path(), &format!("DROP TRIGGER no_{when}")).await;
+        }
+        let asked = establishes(&fake);
+        f.establishes_become(&fake, asked + 1).await;
+        for _ in 0..100 {
+            if !f.app.safeguards_apply() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!f.app.safeguards_apply());
+        let now = f.app.store.protections("default").await.unwrap().unwrap();
+        assert!(now.checked_at > recorded.checked_at);
+        f.stop().await;
+    });
+}
+
+/// `admin status` shows what a deployment that requires a protection
+/// reads: one a later probe left pending is `pending`, not present, with
+/// the time of the probe that decided it, not of the later one (N-D4).
+#[test]
+fn a_protection_left_pending_is_shown_pending_with_when_it_was_decided() {
+    let dir = temp();
+    let fake = FakeBackend::new();
+    fake.set_protection(
+        Protection::ResourceLimits,
+        Established::pending("not attempted"),
+        Established::pending("not attempted"),
+    );
+    let on = On::Fake(
+        fake.clone(),
+        // `resource_limits` undecided keeps the probe going.
+        "require = [\"distinct_identity\", \"fs_isolation\", \"resource_limits\"]\n",
+    );
+    phase(async {
+        let f = start(dir.path(), &on, false, "").await.unwrap();
+        let decided = f.app.store.protections("default").await.unwrap().unwrap();
+        // The next probe answers and leaves `distinct_identity` pending.
+        let asked = establishes(&fake);
+        fake.set_protection(
+            Protection::DistinctIdentity,
+            Established::pending("not attempted"),
+            Established::pending("not attempted"),
+        );
+        f.establishes_become(&fake, asked + 1).await;
+        let mut later = decided.clone();
+        for _ in 0..100 {
+            later = f.app.store.protections("default").await.unwrap().unwrap();
+            if later.checked_at > decided.checked_at {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(later.checked_at > decided.checked_at);
+        let status = f.api("GET", "/api/v1/admin/status", None).await.json();
+        let backend = &status["backend"];
+        let distinct = backend["protections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "distinct_identity")
+            .unwrap();
+        assert_eq!(distinct["present"], false, "{status}");
+        assert_eq!(distinct["pending"], true, "{status}");
+        assert_eq!(
+            distinct["decided_at"],
+            timestamp(decided.checked_at),
+            "{status}"
+        );
+        assert_eq!(backend["ready"], false, "{status}");
+        let entry = &status["backends"][0];
+        let shown = entry["protections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "distinct_identity")
+            .unwrap();
+        assert_eq!(shown["instances"]["state"], "pending", "{status}");
+        assert!(
+            shown["instances"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("last decided present"),
+            "{status}"
+        );
+        assert_eq!(
+            shown["decided_at"],
+            timestamp(decided.checked_at),
+            "{status}"
+        );
+        assert_eq!(
+            entry["established_at"],
+            timestamp(later.checked_at),
+            "{status}"
+        );
+        f.stop().await;
+    });
+}
+
+/// `check` says when a protection held missing was decided: the time of
+/// the probe that found it missing, not of a later one that answered and
+/// left it pending (N-D4).
+#[test]
+fn check_shows_when_a_held_protection_was_decided() {
+    let dir = temp();
+    let fake = missing_and_undecided();
+    let on = On::Fake(fake.clone(), "require = [\"resource_limits\"]\n");
+    let (config, decided, later) = phase(async {
+        let f = start(dir.path(), &on, false, "").await.unwrap();
+        let decided = f.app.store.protections("default").await.unwrap().unwrap();
+        let asked = establishes(&fake);
+        fake.set_protection(
+            Protection::DistinctIdentity,
+            Established::pending("not attempted"),
+            Established::pending("not attempted"),
+        );
+        f.establishes_become(&fake, asked + 1).await;
+        let mut later = decided.clone();
+        for _ in 0..100 {
+            later = f.app.store.protections("default").await.unwrap().unwrap();
+            if later.checked_at > decided.checked_at {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(later.checked_at > decided.checked_at);
+        assert!(f.app.safeguards_apply());
+        let config = f.app.config.clone();
+        f.stop().await;
+        (config, decided, later)
+    });
+    let given: Vec<(String, Arc<dyn KindBackend>)> =
+        vec![("default".to_owned(), Arc::new(fake.clone()))];
+    let (report, _) = phase(openseat_hub::check::report_with_backends(&config, given));
+    let at = openseat_types::api::Timestamp::from_millis(decided.checked_at);
+    let then = openseat_types::api::Timestamp::from_millis(later.checked_at);
+    assert!(
+        report.contains(&format!("distinct_identity.instances at {at}")),
+        "{report}"
+    );
+    assert!(
+        !report.contains(&format!("distinct_identity.instances at {then}")),
+        "{report}"
+    );
+    assert!(
+        report.contains(&format!(
+            "protections last established by the Hub at {then}"
+        )),
+        "{report}"
+    );
+}
+
+/// On a `process` Hub, a configuration file the Hub's user can change is
+/// warned of in the start log and in `admin status`, as by `check`; not on
+/// a backend whose content does not run as the Hub's user (F9).
+#[test]
+fn a_configuration_file_the_hubs_user_can_change_is_in_admin_status() {
+    let dir = temp();
+    phase(async {
+        let f = start(dir.path(), &On::Process, false, "").await.unwrap();
+        let path = dir.path().join("hub.toml");
+        std::fs::write(&path, "").unwrap();
+        let warning = startup::note_config_file(&f.app, &path).expect("warned of");
+        assert!(
+            warning.contains("can be changed by the Hub's user"),
+            "{warning}"
+        );
+        let status = f.api("GET", "/api/v1/admin/status", None).await.json();
+        let warnings: Vec<&str> = status["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w.as_str().unwrap())
+            .collect();
+        assert!(warnings[0].starts_with(TESTING), "{status}");
+        assert!(warnings.contains(&warning.as_str()), "{status}");
+        f.stop().await;
+    });
+    let other = temp();
+    let fake = FakeBackend::new();
+    phase(async {
+        let f = start(other.path(), &On::Fake(fake, ""), false, "")
+            .await
+            .unwrap();
+        let path = other.path().join("hub.toml");
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(startup::note_config_file(&f.app, &path), None);
+        f.stop().await;
+    }); // A backend found missing `distinct_identity` gets it too (B3).
+    let third = temp();
+    let fake = missing_and_undecided();
+    phase(async {
+        let f = start(
+            third.path(),
+            &On::Fake(fake, "require = [\"resource_limits\"]\n"),
+            false,
+            "",
+        )
+        .await
+        .unwrap();
+        let path = third.path().join("hub.toml");
+        std::fs::write(&path, "").unwrap();
+        let warning = startup::note_config_file(&f.app, &path).expect("warned of");
+        assert!(
+            warning.contains("found missing `distinct_identity`"),
+            "{warning}"
+        );
+        f.stop().await;
+    });
+}
+
+/// After the host is fixed, `check`'s own probe finds present what the
+/// Hub recorded missing; it says that the running Hub keeps it missing
+/// until it is restarted (B4).
+#[test]
+fn check_says_the_running_hub_keeps_what_its_probe_finds_fixed() {
+    let dir = temp();
+    let fake = missing_and_undecided();
+    let on = On::Fake(fake.clone(), "require = [\"resource_limits\"]\n");
+    let config = phase(async {
+        let f = start(dir.path(), &on, false, "").await.unwrap();
+        assert!(f.app.safeguards_apply());
+        let config = f.app.config.clone();
+        f.stop().await;
+        config
+    });
+    fake.set_protection(
+        Protection::DistinctIdentity,
+        Established::Tested,
+        Established::Tested,
+    );
+    let given: Vec<(String, Arc<dyn KindBackend>)> =
+        vec![("default".to_owned(), Arc::new(fake.clone()))];
+    let (report, _) = phase(openseat_hub::check::report_with_backends(&config, given));
+    assert!(
+        report.contains(
+            "finds present what the Hub recorded missing (distinct_identity): the running Hub \
+             keeps it missing until it is restarted"
+        ),
+        "{report}"
+    );
 }

@@ -198,8 +198,9 @@ async fn every_route_of_the_api_is_mounted() {
     // integrations and sources, the five of schedules, the four of
     // mail, and the three of stage 3b: the secrets batch, foreign bundles
     // and interpreters, the parameters of stage 3d, the list of
-    // variants, and the five of stage 4: backends and rebuilds.
-    assert_eq!(ROUTES.len(), 90);
+    // variants, the five of stage 4: backends and rebuilds, and the
+    // image list of stage 4.3.
+    assert_eq!(ROUTES.len(), 91);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];
@@ -275,6 +276,128 @@ async fn every_route_of_the_api_is_mounted() {
     )
     .await;
     assert_eq!(wrong.status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_image_list_is_mounted_and_answers_501_until_it_is_built() {
+    // Stage 4.3: the route exists from piece 4.3-D; its handler is piece
+    // 4.3-I's. An administrator gets `501`; nobody else learns more.
+    let fixture = fixture().await;
+    let path = openseat_types::api::images::LIST.path;
+    let answer = send(
+        &fixture,
+        "GET",
+        path,
+        Some(&fixture.admin),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert!(!answer.unrouted);
+    assert_eq!(answer.status, StatusCode::NOT_IMPLEMENTED);
+    // A code of its own, not `request.not_found`: the route exists
+    // (C125(8)).
+    assert_eq!(answer.json()["code"], "request.not_built");
+    let anonymous = send(&fixture, "GET", path, None, &[], Body::empty()).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    // Authorisation comes first: a signed-in user who is not an
+    // administrator is refused, and learns nothing of the route.
+    let made = json(
+        &fixture,
+        "POST",
+        "/api/v1/users",
+        &fixture.admin,
+        serde_json::json!({"name": "carol", "role": "publisher"}),
+    )
+    .await;
+    let otp = made.json()["one_time_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let carol = token_for(&fixture.app, "carol", &otp, false).await;
+    let refused = send(&fixture, "GET", path, Some(&carol), &[], Body::empty()).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(refused.json()["code"], "auth.forbidden");
+    // A rebuild by image is refused, never ignored, until it is built.
+    let by_image = json(
+        &fixture,
+        "POST",
+        openseat_types::api::rebuilds::CREATE.path,
+        &fixture.admin,
+        serde_json::json!({"image": "default"}),
+    )
+    .await;
+    assert_eq!(
+        by_image.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        by_image.json()
+    );
+    assert!(
+        by_image.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("`image`"),
+        "{:?}",
+        by_image.json()
+    );
+}
+
+/// A space's container-side id is an internal identifier: an
+/// administrator sees it, its owner does not (C125(8)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_administrator_sees_a_space_s_container_uid() {
+    use openseat_store::repo::SpaceRepo;
+    let fixture = fixture().await;
+    let made = json(
+        &fixture,
+        "POST",
+        "/api/v1/users",
+        &fixture.admin,
+        serde_json::json!({"name": "carol", "role": "publisher"}),
+    )
+    .await;
+    let otp = made.json()["one_time_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let carol = token_for(&fixture.app, "carol", &otp, false).await;
+    let space = json(
+        &fixture,
+        "POST",
+        "/api/v1/spaces",
+        &carol,
+        serde_json::json!({"name": "carols", "type": "fastapi"}),
+    )
+    .await;
+    assert_eq!(space.status, StatusCode::CREATED, "{:?}", space.json());
+    assert!(space.json().get("container_uid").is_none());
+    let id: openseat_types::id::SpaceId = space.json()["id"].as_str().unwrap().parse().unwrap();
+    fixture
+        .app
+        .store
+        .allocate_container_uid(id, 10_000, 10_000)
+        .await
+        .unwrap();
+    let path = "/api/v1/spaces/carols";
+    let owner = send(&fixture, "GET", path, Some(&carol), &[], Body::empty()).await;
+    assert_eq!(owner.status, StatusCode::OK);
+    assert!(
+        owner.json().get("container_uid").is_none(),
+        "{:?}",
+        owner.json()
+    );
+    let admin = send(
+        &fixture,
+        "GET",
+        path,
+        Some(&fixture.admin),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(admin.status, StatusCode::OK);
+    assert_eq!(admin.json()["container_uid"], 10_000, "{:?}", admin.json());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

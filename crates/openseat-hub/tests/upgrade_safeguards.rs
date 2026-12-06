@@ -12,11 +12,38 @@ mod types_dir;
 
 include!("common/safeguards_hub.rs");
 
-/// Undoes the seventeenth migration (stage 4), after the eighteenth
-/// (stage 5): the database is as a Hub of stage 3 left it.
-const UNDO_17: [&str; 14] = [
+/// Undoes the twentieth migration (stage 5, 5.1-C2): the installation's
+/// id goes; then [`UNDO_19`].
+const UNDO_20: [&str; 2] = [
     "DROP TABLE installation",
+    "DELETE FROM schema_migrations WHERE number = 20",
+];
+
+/// Undoes the nineteenth migration (C126, C131), the index before its table;
+/// then [`UNDO_18`].
+const UNDO_19: [&str; 5] = [
+    "DROP INDEX remains_tried_at",
+    "DROP TABLE remains",
+    "ALTER TABLE rebuild_spaces DROP COLUMN from_backend",
+    "ALTER TABLE rebuild_spaces DROP COLUMN held_since",
+    "DELETE FROM schema_migrations WHERE number = 19",
+];
+
+/// Undoes the eighteenth migration (stage 4.3), the index before its
+/// column; then [`UNDO_17`].
+const UNDO_18: [&str; 7] = [
+    "DROP TABLE images",
+    "DROP INDEX environments_image_id",
+    "ALTER TABLE environments DROP COLUMN image_id",
+    "DROP INDEX versions_image_id",
+    "ALTER TABLE versions DROP COLUMN image_id",
+    "DROP TABLE container_uids",
     "DELETE FROM schema_migrations WHERE number = 18",
+];
+
+/// Undoes the seventeenth migration (stage 4): the database is as a Hub
+/// of stage 3 left it.
+const UNDO_17: [&str; 12] = [
     "DROP INDEX rebuild_spaces_space_id",
     "DROP TABLE rebuild_spaces",
     "DROP INDEX rebuilds_running",
@@ -38,7 +65,12 @@ async fn at_migration_16(database: &Path) {
         .connect()
         .await
         .unwrap();
-    for sql in UNDO_17 {
+    for sql in UNDO_20
+        .into_iter()
+        .chain(UNDO_19)
+        .chain(UNDO_18)
+        .chain(UNDO_17)
+    {
         sqlx::query(sql)
             .execute(&mut connection)
             .await
@@ -51,7 +83,7 @@ async fn at_migration_16(database: &Path) {
     assert_eq!(highest, 16);
     connection.close().await.unwrap();
     // The data directory keeps the installation id the Hub wrote: the
-    // database, taken back to before the eighteenth migration, takes it
+    // database, taken back to before the twentieth migration, takes it
     // again at the upgrade (C56(6)), as a restored backup of the previous
     // release does.
 }

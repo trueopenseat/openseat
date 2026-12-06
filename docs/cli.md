@@ -464,6 +464,34 @@ Delete a space with its versions, settings and secrets.
 | `-s`, `--space <NAME>` | The space. |
 | `-y`, `--yes` | Do not ask for the space's name to confirm. |
 
+The space's records are gone when the command answers. Its data on the
+backends, its private environments and its files with the Hub are removed
+after that, each on its own, for up to ten seconds in all. The command
+waits up to ten minutes for the answer: before the deletion removes the
+space's records, it waits for a move's step under way (up to a minute)
+and for the space's runs and deployments to end. When some things cannot
+be removed yet, the command still succeeds, and prints after `Deleted …`
+what waits. An administrator is told what waits and why:
+
+```text
+space `sales` was deleted, but 1 thing(s) of it could not be removed yet: its data on `b`: busy: … The Hub tries again in its housekeeping until they are gone; `openseat admin status` names them
+```
+
+An owner who is not an administrator is told less:
+
+```text
+space `sales` was deleted. Some of its files are still being removed: its data on the backend `b`. The Hub removes them by itself; its administrator sees the details
+```
+
+With `--json` the answer is `{"deleted": <name>}`; when things wait it
+also has `remains`, their number, and `message`. The API answers such a
+deletion `200` with `remains` and `message`, and any other `204`. The Hub removes them later; see
+[Troubleshooting](troubleshooting.md#what-a-deleted-space-or-a-move-left).
+A deletion refused by a check changes nothing. One whose last step fails
+has already ended the space's runs and cancelled its deployments; its
+answer says how many, and those stay ended. See
+[Troubleshooting](troubleshooting.md#a-space-stays-stopped-after-a-move).
+
 ### `openseat content-types list`
 
 List the installed content types with the settings each reads from
@@ -598,7 +626,7 @@ Administration. Needs the admin role and a token from `openseat login
 | `admin tokens list [--user <NAME>]` | List tokens: your own, or another user's. |
 | `admin tokens create --label <LABEL> --scope <SCOPE> [--user <NAME>] [--expires <TIME>]` | Create a token, for yourself or another user. The scope is `read`, `deploy`, `deploy:<space>`, `run`, `run:<space>` or `admin`, and may be repeated. `--expires` is a time or a duration from now. The value is printed once. A token for Posit Connect's clients is made only by its user, with `openseat tokens create --connect`. |
 | `admin tokens revoke <ID>` | Revoke a token by its id. |
-| `admin status` | The node, backend, protections, database, versions and host budget. |
+| `admin status` | The node, backend, protections, database, versions and host budget, and each environment held because it could not be put right (`held:`). |
 | `admin backends` | The backends: kind, state, how many spaces and instances, and who may deploy to each. A backend the database records and the configuration no longer has is shown as `missing`. |
 | `admin backends open\|close\|stop <NAME>` | Change a backend's state. `close`: it takes no new space, and its spaces go on; the default backend cannot be closed (`backend.is_default`). `stop`: its instances and runs under way are stopped, and its spaces are unavailable (`backend.stopped`). `open`: it takes new spaces again and its spaces start again. See [configuration.md](./configuration.md#backend-states). |
 | `admin mail test <ADDRESS>` | Send one mail to the address now, without the outbox, and print the server's answer or the error. Ends with exit code 1 when the mail was not sent. See [mail.md](./mail.md). |
@@ -682,31 +710,68 @@ kind supports it.
     space's owner in its `publishers` (`backend.not_allowed`). It is
     refused with `409` `backend.weaker` when the target lacks a protection
     the space's backend has, for instances or for builds; `--allow-weaker`
-    accepts that.
-*   The environment is built on the target while the space still serves.
-    Then the space stops. The command prints a notice before that. Its
-    instances drain, and its queued and running runs are cancelled.
-    Requests wait meanwhile, and no instance of the space starts on
-    either backend. A deployment of the space waits until the move has
-    ended.
+    accepts that. A protection that was not checked yet on the space's
+    backend counts as present there.
+*   The safeguards apply to a move. While the target is unprotected and
+    `[safeguards] allow_unprotected` is not set, a space that holds
+    secrets or integrations, or is public, does not move there: the
+    request is refused with `409` `safeguards.backend_unprotected`.
+    `--allow-weaker` does not change this.
+*   The environment is built on the target while the space still serves,
+    and its runs go on as before. Then the checks are made again, and
+    the space stops. The command prints a notice before that. Its
+    instances drain, and a run that is going is waited for. Requests
+    wait meanwhile, and no instance or run of the space starts on either
+    backend. A deployment of the space waits until the move has ended.
 *   After the instances have ended, the Hub asks whether the space's data
     directory is empty. If it is, nothing is handed over. Otherwise the
     old backend hands the data over and the new backend takes it. Then the
     new version starts on the target and becomes active. The space's
     backend changes in the same step.
 *   The command prints each phase of the move: `stopping`, `draining`,
-    `handed_over`, `taken` and `deploying`. Each phase is stored before it
-    begins.
+    `handed_over`, `taken` and `deploying`, and, when a move is undone,
+    `giving_back` and `given_back`. Each phase is stored before it begins.
 *   A move that fails is undone: the data goes back to the old backend,
     and the space starts there again. A Hub that stops during a move does
-    the same at its next start, unless the new version was already
-    active; then the move is finished. If the data cannot be given back
-    at once, the space stays stopped, and the Hub tries again. Looking at
-    the rebuild with `openseat admin rebuilds <id>` makes it try again.
+    the same after its next start, unless the new version was already
+    active; then the move is finished. The Hub holds such a space at once
+    when it starts, and does the work in the background: it does not
+    wait for it before it serves the other spaces.
+*   A step on the data that failed in a way that may have changed
+    something is asked again before the move goes back; the same request
+    finishes what the step left. Only a step refused before it changed
+    anything is passed over. If a step cannot be done at once, the space
+    stays stopped, and the Hub tries again without end: after 1, 5, 15
+    and 60 seconds, then every minute. Meanwhile the rebuild goes on with
+    its other spaces, and a later rebuild may start. The rebuild's row of
+    the space says how often the step was tried, when last, and its
+    error, and `openseat admin status` names the space. See
+    [Troubleshooting](troubleshooting.md#a-space-stays-stopped-after-a-move).
+*   Deleting the space ends the attempts and removes its data on both
+    backends. A step under way ends first; if it takes more than a
+    minute, the deletion is refused with `deploy.in_progress`, the move
+    goes on as before, and the space can be deleted again. Data that
+    cannot be removed yet is named by the deletion and by
+    `openseat admin status`, and the Hub removes it later.
+*   Data a move cannot remove on the backend it leaves (the old one when
+    it ends, the new one when it is undone) is named by
+    `openseat admin status`, and the Hub removes it later, while no move
+    or version of the space is on that backend.
+*   A backend that answers `busy` on the way forward is asked again for up
+    to five minutes, each answer noted in the rebuild's row of the space;
+    then, or on a final answer, the move is undone.
 *   A cancel of the rebuild lets the move under way end as it would have.
-*   Outputs, schedules and mail settings stay as they are. A firing during
-    the move waits. A run that was queued for the old version before the
-    move ended fails with `backend.mismatch`; ask for it again.
+    A cancel of the move's deployment undoes the move; an operation on
+    the data that has begun ends first.
+*   Outputs, schedules and mail settings stay as they are. Runs follow the
+    move: a run queued before or during the move, a firing of the
+    schedule included, starts after the move on the new backend, with the
+    version that is active there, which its record then names. No run is
+    cancelled by a move, and none fails because of one.
+*   After a move, a project file whose `[backend] name` names the old
+    backend is not refused: the deployment's log says in one line that
+    the name is not used, and the space deploys on its new backend.
+    Change the project file to name the new backend.
 *   A move is your deployment, so it approves nothing for the owner. The
     owner approves the new backend with `openseat integrations approve`
     before the owner's account is used again. After a move, a rollback to
@@ -736,8 +801,10 @@ data directory, applies database migrations, loads or creates the keys,
 loads the content types, cleans up what a stopped Hub left, and adopts the
 instances that are still running. Then it listens.
 
-On SIGINT or SIGTERM it finishes open requests and exits. It does not stop
-the instances.
+On SIGINT or SIGTERM it first lets go of the runs: from then on it stops,
+records and removes no run, and the runs go on until the next Hub takes
+them up. Then it finishes open requests and exits. It does not stop the
+instances.
 
 Only one Hub may use a data directory at a time.
 
@@ -758,6 +825,20 @@ units. Attempts that succeeded or could not be judged are listed under
 too busy for the probe or without `pasta`, are listed apart under "not
 attempted": nothing is known about them, none is counted as refused, and
 the exit status is 1, because the check is incomplete. Run it again.
+
+On a `podman` backend it runs the checks of the host and of Podman, and
+then takes the record of the last establishment when nothing changed (the
+same Hub version, Podman version, set-up version and inputs digest): no
+probe container is started. `--again` ignores the record and runs every
+probe; it stores nothing, so the record stays the one the Hub made. It reads
+the stored container-side ids from the SQLite database without making any
+file in the data directory; where it cannot (PostgreSQL, or a database
+with only one of its side files), it says that the ids were not checked.
+See [podman.md](./podman.md#the-backend-at-work).
+
+| Option | Meaning |
+| --- | --- |
+| `--again` | Probe every protection again instead of taking the record; store nothing. |
 
 Under "sign-in" it prints who may use a local password and, for each
 provider, the redirect address to register and whether the provider is
@@ -815,6 +896,10 @@ them. Without `--print` each command refuses and says so. See
     address of the host changes.
 *   `containers recover --print` prints the command that repairs Podman's
     state after the runtime user's manager restarted.
+*   `--backend <name>` names the `podman` entry of the configuration the
+    script is for. It is needed when the configuration has more than one:
+    without it the command says which entries there are and prints
+    nothing.
 
 ```bash
 openseat-hub containers setup --print --config /etc/openseat/hub.toml > podman-setup.sh

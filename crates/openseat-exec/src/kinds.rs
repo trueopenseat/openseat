@@ -7,7 +7,7 @@ use crate::env::{BuildSettings, BuildSlots};
 use crate::process::ProcessBackend;
 use crate::process::ProcessOptions;
 use crate::runs::OutputLimits;
-use crate::set::KindBackend;
+use crate::set::{KindBackend, Records};
 use crate::systemd::SystemdBackend;
 use crate::systemd::helper_client::HelperClient;
 use openseat_types::config::{BackendConfig, BackendKind, HubConfig};
@@ -46,7 +46,8 @@ pub fn layout(config: &HubConfig) -> Layout {
 fn served_by_helper(kind: BackendKind) -> bool {
     match kind {
         BackendKind::Systemd => true,
-        BackendKind::Process => false,
+        // The kind talks to Podman's socket; the helper has no part in it.
+        BackendKind::Process | BackendKind::Podman => false,
         #[cfg(feature = "test-kind")]
         BackendKind::Test => false,
     }
@@ -58,7 +59,8 @@ fn served_by_helper(kind: BackendKind) -> bool {
 pub fn runs_as_hub_user(entry: &BackendConfig) -> bool {
     match entry.kind {
         BackendKind::Process => true,
-        BackendKind::Systemd => false,
+        // Containers run under the runtime user's id mapping (C76).
+        BackendKind::Systemd | BackendKind::Podman => false,
         #[cfg(feature = "test-kind")]
         BackendKind::Test => false,
     }
@@ -69,7 +71,7 @@ pub fn runs_as_hub_user(entry: &BackendConfig) -> bool {
 /// test builds. Never in a release build.
 pub fn given_by_test(entry: &BackendConfig) -> bool {
     match entry.kind {
-        BackendKind::Systemd | BackendKind::Process => false,
+        BackendKind::Systemd | BackendKind::Process | BackendKind::Podman => false,
         #[cfg(feature = "test-kind")]
         BackendKind::Test => true,
     }
@@ -83,12 +85,19 @@ pub fn given_by_test(entry: &BackendConfig) -> bool {
 /// kind in an environment's key is set here. `slots` are the turns of
 /// builds: the Hub makes them once, from `builds.concurrent`, and passes
 /// the same to every entry, so that the limit stays one for the Hub.
+/// `records` are the Hub's records of backends; the `podman` kind keeps
+/// its spaces' container-side ids there (C76). `observe` is set by
+/// `openseat-hub check`: a kind that keeps things of its own on the host
+/// (the `podman` kind's maintenance) then checks and probes and removes
+/// nothing (C134(4)).
 pub fn make(
     config: &HubConfig,
     entry: &BackendConfig,
     layout: &Layout,
     mut builds: BuildSettings,
     slots: &BuildSlots,
+    records: Arc<dyn Records>,
+    observe: bool,
 ) -> Result<Arc<dyn KindBackend>, String> {
     let backend: Arc<dyn KindBackend> = match entry.kind {
         BackendKind::Process => {
@@ -112,6 +121,42 @@ pub fn make(
             builds,
             slots.clone(),
         )),
+        // The kind's settings, its images and the Hub's limits of a
+        // bundle; the host as installed (piece 4.3-F).
+        BackendKind::Podman => {
+            builds.backend = "podman".to_owned();
+            // F18 of the review of 4.3-F: no settings is an error, never
+            // the defaults.
+            let podman = entry.podman_settings().ok_or_else(|| {
+                format!(
+                    "the backend `{}` is of kind `podman` and its settings cannot be read",
+                    entry.name
+                )
+            })?;
+            Arc::new(crate::podman::PodmanBackend::installed(
+                crate::podman::kind::Settings {
+                    name: entry.name.clone(),
+                    podman,
+                    images: config.images.clone(),
+                    layout: layout.clone(),
+                    keys_dir: config.server.keys_dir.clone(),
+                    bundle_limits: openseat_shim::Limits {
+                        max_bytes: config.limits.bundle_size.as_bytes(),
+                        max_entries: u64::from(config.limits.bundle_files),
+                        max_depth: openseat_shim::DEPTH_CEILING,
+                    },
+                    observe,
+                    builds,
+                    slots: slots.clone(),
+                    build_limits: crate::podman::kind::build_limits(&config.builds),
+                    output_limits: crate::runs::OutputLimits {
+                        size: config.limits.output_size.as_bytes(),
+                        files: u64::from(config.limits.output_files),
+                    },
+                },
+                records,
+            ))
+        }
         // The kind that only test builds have is never built here: the
         // test gives its fake (`startup::build_with_backends`).
         #[cfg(feature = "test-kind")]
@@ -177,6 +222,10 @@ mod tests {
         Capabilities::uniform("k", &Established::Tested)
     }
 
+    fn records() -> Arc<dyn Records> {
+        Arc::new(crate::set::MemoryRecords::new())
+    }
+
     #[test]
     fn remote_tcp_and_volume_are_refused_by_name_and_the_rest_is_accepted() {
         assert!(check_declarations(&caps()).is_ok());
@@ -223,6 +272,8 @@ mod tests {
             &layout,
             BuildSettings::default(),
             &BuildSlots::new(2),
+            records(),
+            false,
         )
         .unwrap();
         let caps = process.capabilities();
@@ -234,12 +285,67 @@ mod tests {
             &layout,
             BuildSettings::default(),
             &BuildSlots::new(2),
+            records(),
+            false,
         )
         .unwrap();
         let caps = systemd.capabilities();
         assert_eq!(caps.kind, "systemd");
         assert!(!caps.testing_only);
         assert!(!systemd.kind_version().is_empty());
+        // `podman` is built since piece 4.3-F: its declarations before it
+        // is established, every protection pending.
+        let podman = make(
+            &config,
+            &entry("podman"),
+            &layout,
+            BuildSettings::default(),
+            &BuildSlots::new(2),
+            records(),
+            false,
+        )
+        .unwrap();
+        let caps = podman.capabilities();
+        assert_eq!(caps.kind, "podman");
+        assert!(!caps.testing_only);
+        assert_eq!(caps.file_work, crate::backend::FileWork::Workload);
+        assert!(
+            caps.protections
+                .iter()
+                .all(|r| matches!(r.instances, crate::backend::Established::Pending { .. }))
+        );
+    }
+
+    #[test]
+    fn what_each_kind_is_placed_as() {
+        let entry = |kind: &str| -> BackendConfig {
+            toml::from_str(&format!(
+                "name = \"here\"\nkind = \"{kind}\"\ndefault = true"
+            ))
+            .unwrap()
+        };
+        let podman = entry("podman");
+        assert!(!runs_as_hub_user(&podman));
+        assert!(!given_by_test(&podman));
+        assert!(!served_by_helper(podman.kind));
+        assert!(runs_as_hub_user(&entry("process")));
+        assert!(served_by_helper(entry("systemd").kind));
+    }
+
+    #[test]
+    fn the_cap_of_the_configuration_is_the_runtime_s_list() {
+        // C116(3): the configuration refuses a `podman` entry that can hold
+        // more containers than the kind lists from Podman at once.
+        assert_eq!(
+            usize::try_from(openseat_types::config::PODMAN_MAX_CONTAINERS).unwrap(),
+            crate::podman::spec::MAX_LISTED_CONTAINERS
+        );
+        // C120(2): the maintenance containers that may be left over are
+        // within the reserve the count gives maintenance, probes and
+        // self-tests, with room left for those under way.
+        let reserve = usize::try_from(openseat_types::config::PODMAN_OTHER_CONTAINERS).unwrap();
+        assert_eq!(crate::podman::maint::MAX_LEFT_OVER, 8);
+        assert!(crate::podman::maint::MAX_LEFT_OVER + 24 <= reserve);
     }
 
     #[test]

@@ -218,6 +218,11 @@ pub struct Space {
     /// (stage 4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_detail: Option<StateDetail>,
+    /// The space's container-side id on a `podman` backend (stage 4.3,
+    /// C76). Shown to administrators only (C125(8)); absent for a space
+    /// that has none, and for every other viewer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_uid: Option<u32>,
 }
 
 /// The detail of a space's state.
@@ -226,6 +231,9 @@ pub struct Space {
 pub enum StateDetail {
     /// `platform_changed`: the space's backend is no longer configured.
     BackendMissing,
+    /// `platform_changed`: the runtime no longer has the image id the
+    /// space's active version runs on (stage 4.3, `backend.image_missing`).
+    ImageMissing,
     /// A value this program does not know, from a newer Hub: a client
     /// reads it instead of failing. The Hub never stores or sends it.
     #[serde(other)]
@@ -339,6 +347,17 @@ impl SpaceListQuery {
             .opt("id", self.id.as_ref())
             .finish()
     }
+}
+
+/// The answer of a deletion of a space when things of it could not be
+/// removed yet (stage 4, C126(5)): the space is deleted; `remains` things
+/// of it wait, `openseat admin status` names them, and the Hub tries
+/// again in its housekeeping. A deletion that removed everything answers
+/// `204` with no body.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceDeleted {
+    pub remains: u64,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -555,6 +574,7 @@ mod tests {
             backend: None,
             unprotected: Vec::new(),
             state_detail: None,
+            container_uid: None,
         }
     }
 
@@ -575,7 +595,8 @@ mod tests {
     fn a_detail_or_protection_of_a_newer_hub_is_read() {
         let mut json = space_json();
         json["unprotected"] = json!(["fs_isolation", "gpu_isolation"]);
-        json["state_detail"] = json!("image_missing");
+        // `image_missing` is known since stage 4.3: a later detail stands in.
+        json["state_detail"] = json!("runtime_missing");
         let space: Space = serde_json::from_value(json).unwrap();
         assert_eq!(space.unprotected, [crate::config::Protection::FsIsolation]);
         assert_eq!(space.state_detail, Some(StateDetail::Unknown));

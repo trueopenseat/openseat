@@ -4,12 +4,31 @@
 //! The body is the container's whole sandbox. Every field of §3's table is
 //! set here, for every role, to the value the table gives. So is every
 //! field the runtime user's or the host's `containers.conf` could
-//! otherwise decide and that matters for the sandbox or for what content
-//! sees (the namespaces, the OCI runtime, cgroups, devices, privilege, the
-//! restart policy, `/dev/shm`, the DNS search list, added hosts).
+//! otherwise decide, that matters for the sandbox or for what content
+//! sees, and that an explicit value overrides in Podman 4.9 (C112(4),
+//! C113(2)): the namespaces, the OCI runtime, cgroups, devices,
+//! privilege, the restart policy, `/dev/shm`, the DNS search list, added
+//! hosts, the OOM score and the limits on open files and processes.
 //! [`FIELDS`] lists the fields a body holds, and a body holds exactly
 //! those. `idmappings` stays absent: the rootless user's own mapping is
 //! used, with `userns` pinned to it (`host`).
+//!
+//! Some of what `containers.conf` decides cannot be overridden by any
+//! value of the body (C113(1), (3)). In Podman 4.9:
+//!
+//! *   `sysctl` and `annotations` are merged with the file's key by key;
+//!     the body can change a key but not remove one the file adds.
+//! *   An empty `timezone` takes the file's `tz`; any other value makes
+//!     Podman rewrite the image's `/etc/localtime` from the host's zone
+//!     files, so no value means "none".
+//! *   An empty `apparmor_profile` or `selinux_opts` takes the file's
+//!     profile or labelling; the right value depends on the host. (A
+//!     rootless Podman never applies an AppArmor profile at all.)
+//! *   `devices` and `volumes` of the file are added to the body's.
+//!
+//! The set-up writes the only file Podman reads (piece 4.3-E), and
+//! [`crate::podman::drift::differences`] compares what the runtime made
+//! with the plan before the start (piece 4.3-F).
 //!
 //! [`check`] refuses a plan before any body is made:
 //!
@@ -19,7 +38,10 @@
 //!     source equals the target; the source lies in one of the kind's
 //!     trees ([`DATA_ROOT`], [`RUN_ROOT`]) at a place the table names;
 //!     read-only where the table says read-only; no target on, over or
-//!     under another mount, the shim or `/tmp`;
+//!     under another mount, the shim or `/tmp`; a category directory
+//!     ([`Category`]) only for maintenance (C116(2)). This check reads the
+//!     paths as text and opens nothing (see "The mount check is lexical"
+//!     below);
 //! *   labels under `openseat.`, with `openseat.hub`;
 //! *   total sizes ([`MAX_COMMAND_BYTES`] and the others), so that every
 //!     container the Hub may make stays small in the runtime's answers.
@@ -31,6 +53,47 @@
 //! mount, a device, a capability or an option. The only option strings
 //! made from a number are the user (`<uid>:<gid>`) and the size of `/tmp`
 //! (`size=<bytes>`).
+//!
+//! # The mount check is lexical
+//!
+//! [`place_of`] and the nesting rules read a path as text. Podman and
+//! crun follow symbolic links: on the host in a bind's source, and in the
+//! image's root along a target. So the check holds only as far as every
+//! component it admits is a directory nobody but the runtime user and
+//! root can change:
+//!
+//! *   On the host, every component of an admitted source down to the
+//!     place itself is a directory of the kind's trees (C89), made by the
+//!     set-up or by maintenance, which content cannot rename or replace.
+//!     What lies below a place (a space's data, a run's working copy, a
+//!     bundle, an environment) is content's, and no source may reach
+//!     below a place: [`Place::DataTree`] admits only
+//!     `data/bundles/<space>` and `data/runs/<run>`, whose entries are the
+//!     runtime user's. This holds only if maintenance (piece 4.3-M) makes
+//!     `bundles/<space>` and `runs/<run>` the runtime user's, with only
+//!     `work` and `output` the space's: if `runs/<run>` were the space's,
+//!     content could replace `work` with a link.
+//! *   In the container, a target equals its source, so it lies under
+//!     `/var/lib/openseat-podman` or `/run/openseat-ctr` in the image's
+//!     root. An image may hold a link there, and crun follows it within
+//!     the root: a bind can then land elsewhere inside that container,
+//!     the directory that holds the shim included. Podman orders mounts
+//!     by the depth of the target as written, so such a bind is made
+//!     after the shim's and hides it: the container would run what that
+//!     mount holds at the shim's path (content's file) in its place. Nothing
+//!     outside that container is reached, and its sandbox (namespaces,
+//!     no capability, the filter, the limits) is unchanged; what is lost
+//!     is the shim's own work. Only an image the operator configured can
+//!     hold such a link (C81: nothing is pulled). Inspect reports targets
+//!     as written, so [`crate::podman::drift`] cannot see it either; see
+//!     `docs/security-review.md`, "The `podman` mount check is lexical",
+//!     for what would close it.
+//!
+//! A container of a role for which [`masks_roots`] holds (every role,
+//! since piece 4.3-F) has each root of [`ROOTS`] covered first by a fresh,
+//! empty, read-only memory file system ([`root_mask`], C116(1)): a link
+//! the image holds below a root is then hidden before any bind beneath it
+//! is made. A link at a root's own place or at one of its parents is not.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -88,6 +151,28 @@ pub const OCI_RUNTIME: &str = "crun";
 /// `/dev/shm`'s size, in bytes, as the recorded instance had it.
 pub const SHM_BYTES: u64 = 65_536_000;
 
+/// The OOM score every container is given (`oom_score_adj`): content is
+/// ended before the runtime's own processes (its service, conmon, pasta)
+/// when the host runs out of memory. A rootless Podman raises a lower
+/// value to its own score; 500 is above the usual score of a user's
+/// services, so it is normally kept. Without a value in the body,
+/// `containers.conf`'s `oom_score_adj` applies.
+pub const OOM_SCORE_ADJ: i32 = 500;
+
+/// The limits on open files and processes every container is given:
+/// `RLIMIT_NOFILE` and `RLIMIT_NPROC`, soft and hard at the runtime
+/// service's own hard limit, which the set-up's unit decides (4.3-E).
+/// Rootless Podman 4.9 reads the value -1 (sent as this number, which Go
+/// reads into an `int64` as -1) as "the service's own hard limit"; an
+/// explicit limit replaces `containers.conf`'s `default_ulimits` of the
+/// same name. A fixed number could exceed the service's hard limit, and
+/// the start would then fail. The control group's `pids` limit stays the
+/// bound on processes.
+pub const RLIMIT_SERVICE_MAX: u64 = u64::MAX;
+
+/// The limits the body sets, by the names Podman's `r_limits` takes.
+pub const RLIMITS: [&str; 2] = ["nofile", "nproc"];
+
 /// The prefix of every label of the Hub's (C93).
 pub const LABEL_PREFIX: &str = "openseat.";
 
@@ -96,6 +181,11 @@ pub const ROLE_LABEL: &str = "openseat.role";
 
 /// The label that holds the Hub's installation id; every plan must give it.
 pub const HUB_LABEL: &str = "openseat.hub";
+
+/// The label of a maintenance or probe container that names the object
+/// that made it: the process's id and start time, and a random part
+/// (C134(4)). Another object removes it only once that process is gone.
+pub const MAKER_LABEL: &str = "openseat.maker";
 
 // ---- Total sizes ----------------------------------------------------
 //
@@ -106,42 +196,90 @@ pub const HUB_LABEL: &str = "openseat.hub";
 // take 6 bytes), so it bounds what the runtime sends back, not only what
 // the Hub sends.
 //
-// One container in `list`: its command (at most 8 KiB), its labels (at
-// most 4 KiB), the destinations of its mounts (the plan's mounts at most
-// 8 KiB for sources and targets together, and a target equals its source,
-// so at most 4 KiB; the shim and `/tmp` add 30 bytes) and the fields of
-// fixed size or bounded by the runtime (the ids, the name of at most 253
-// bytes, the image's name, the state, the times: 560 bytes in the
-// recorded answer, counted as 2 KiB). So one container is at most
-// [`MAX_LISTED_BYTES`], 18 KiB, and `list`'s own cap of 32 MiB
-// (`api::MAX_LIST_BODY`) holds [`MAX_LISTED_CONTAINERS`], 1,820 of them.
-// What the Hub may have at once is `limits.host_instances` (200 by
-// default) instances, `limits.concurrent_runs` (4) runs,
-// `builds.concurrent` (2) builds, a few maintenance, probe and self-test
-// containers, and the stopped ones housekeeping has not yet removed.
-// Nothing in the configuration bounds `host_instances` today, so the
-// configuration must keep all of those under 1,820; see the report of
-// piece 4.3-C's review round.
+// One container in `list`:
+//
+// *   its command, at most 8 KiB;
+// *   its labels: the Hub's, at most 4 KiB as keys and values, plus 130
+//     bytes of `:`, `,` and braces for 64 of them; and the image's, which
+//     Podman copies into every container made from the image, at most
+//     [`MAX_IMAGE_LABEL_BYTES`], 16 KiB, as [`labels_len`] counts them
+//     (C113(4); the image is refused when it is admitted, `api::check_image`);
+// *   the destinations of its mounts: the plan's mounts take at most 8 KiB
+//     for sources and targets together, and a target equals its source, so
+//     at most 4 KiB; the shim, `/tmp`, the two roots' masks of a
+//     maintenance container ([`ROOTS`]) and the commas add less than 200
+//     bytes;
+// *   the fields of fixed size or bounded by the runtime (the ids, the name
+//     of at most 253 bytes, the image's name, the state, the times): 560
+//     bytes in the recorded answer, counted as 2 KiB with the 200 above.
+//
+// That is 34,946 bytes, so one container is at most [`MAX_LISTED_BYTES`],
+// 35 KiB, and `list`'s own cap of 32 MiB (`api::MAX_LIST_BODY`) holds
+// [`MAX_LISTED_CONTAINERS`], 936 of them. What the Hub may have at once is
+// `limits.host_instances` (200 by default) instances,
+// `limits.concurrent_runs` (4) runs, `builds.concurrent` (2) builds, a few
+// maintenance, probe and self-test containers, and the stopped ones
+// housekeeping has not yet removed. The configuration must keep all of
+// those under 936 (C116(3), piece 4.3-D).
+//
+// One container's `inspect` holds more of the same: the command twice
+// (`Args` and `Config.Cmd`), the labels, the environment with `HOME` (the
+// working directory, at most 4,095 bytes), every mount's source and target
+// twice (`Mounts` and `HostConfig.Binds`) with up to 256 bytes of fixed
+// fields each, and the fields of fixed size (about 10 KiB recorded,
+// counted as 64 KiB). [`MAX_INSPECTED_BYTES`] bounds that, well under
+// `api::MAX_BODY`.
 
 /// The command (the shim's arguments), as a JSON array.
 pub const MAX_COMMAND_BYTES: usize = 8 * 1024;
 /// The labels, the role's included, as a JSON object.
 pub const MAX_LABEL_BYTES: usize = 4 * 1024;
-/// The environment (`PATH` and `LANG`), as a JSON object.
+/// The environment's `PATH` and `LANG`, as a JSON object; `HOME`, the
+/// working directory or `/root` ([`home_of`]), is counted with the
+/// working directory's path.
 pub const MAX_ENV_BYTES: usize = 4 * 1024;
 /// The plan's mounts: every source and target, as JSON strings.
 pub const MAX_MOUNT_BYTES: usize = 8 * 1024;
 /// The whole body, as the Hub sends it.
 pub const MAX_BODY_BYTES: usize = 32 * 1024;
+/// An image's labels, as [`labels_len`] counts them (C113(4)).
+pub const MAX_IMAGE_LABEL_BYTES: usize = 16 * 1024;
 /// One container in `list`, at most (see above).
-pub const MAX_LISTED_BYTES: usize = 18 * 1024;
+pub const MAX_LISTED_BYTES: usize = 35 * 1024;
 /// How many containers fit in `list`'s cap.
-pub const MAX_LISTED_CONTAINERS: usize = 1820;
+pub const MAX_LISTED_CONTAINERS: usize = 936;
+/// One container's `inspect`, at most (see above).
+pub const MAX_INSPECTED_BYTES: usize = 256 * 1024;
+
+/// The `:`, `,` and braces of the Hub's labels as JSON, at most.
+const LABEL_PUNCTUATION: usize = 2 + 2 * MAX_LABELS;
+/// Each mount's fixed fields in `inspect`, at most.
+const INSPECT_MOUNT_FIXED: usize = 256;
 
 const _: () = assert!(
-    MAX_COMMAND_BYTES + MAX_LABEL_BYTES + MAX_MOUNT_BYTES / 2 + 2 * 1024 <= MAX_LISTED_BYTES
+    MAX_COMMAND_BYTES
+        + MAX_LABEL_BYTES
+        + LABEL_PUNCTUATION
+        + MAX_IMAGE_LABEL_BYTES
+        + MAX_MOUNT_BYTES / 2
+        + 2 * 1024
+        <= MAX_LISTED_BYTES
 );
 const _: () = assert!(MAX_LISTED_BYTES * MAX_LISTED_CONTAINERS <= super::api::MAX_LIST_BODY);
+const _: () = assert!(MAX_LISTED_BYTES * (MAX_LISTED_CONTAINERS + 1) > super::api::MAX_LIST_BODY);
+const _: () = assert!(
+    2 * MAX_COMMAND_BYTES
+        + MAX_LABEL_BYTES
+        + LABEL_PUNCTUATION
+        + MAX_IMAGE_LABEL_BYTES
+        + MAX_ENV_BYTES
+        + MAX_PATH
+        + 2 * MAX_MOUNT_BYTES
+        + 2 * (MAX_MOUNTS + 2 + ROOTS.len()) * INSPECT_MOUNT_FIXED
+        + 64 * 1024
+        <= MAX_INSPECTED_BYTES
+);
+const _: () = assert!(MAX_INSPECTED_BYTES <= super::api::MAX_BODY);
 
 /// The fields a create body holds: every one of them, and no other.
 pub const FIELDS: &[&str] = &[
@@ -173,6 +311,8 @@ pub const FIELDS: &[&str] = &[
     "cgroups_mode",
     "devices",
     "shm_size",
+    "oom_score_adj",
+    "r_limits",
     "netns",
     "network_options",
     "dns_server",
@@ -409,6 +549,18 @@ pub fn go_json_len(value: &str) -> usize {
         .sum::<usize>()
 }
 
+/// The length of `labels` as a JSON object written by Go: braces, and for
+/// each label its key and value ([`go_json_len`]), a `:` and a `,`. Never
+/// less than what Podman writes.
+pub fn labels_len<'a>(labels: impl IntoIterator<Item = (&'a String, &'a String)>) -> usize {
+    labels.into_iter().fold(2usize, |total, (key, value)| {
+        total
+            .saturating_add(go_json_len(key))
+            .saturating_add(go_json_len(value))
+            .saturating_add(2)
+    })
+}
+
 /// A path that is absolute, UTF-8, without control characters, without
 /// an empty, `.` or `..` component and without a trailing `/` (but `/`).
 fn clean_path(path: &Path, field: &'static str) -> Result<String, PlanError> {
@@ -474,8 +626,10 @@ pub enum Place {
     HubSocketDir,
     /// `RUN_ROOT/b/<build>`: a build's proxy socket's directory.
     ProxySocketDir,
-    /// Any deeper or other path under `data/<bundles|envs|spaces|runs>/`:
-    /// a tree maintenance works on, maintenance only.
+    /// `data/bundles/<space>` (every bundle of a space) and `data/runs/<run>`
+    /// (a run's two trees): maintenance only. Nothing deeper, and nothing
+    /// under a place: below it the entries are content's, which may be
+    /// links, and this check reads paths as text.
     DataTree,
 }
 
@@ -491,10 +645,7 @@ impl Place {
             Place::RunDir => "a runtime directory",
             Place::HubSocketDir => "a Hub socket's directory",
             Place::ProxySocketDir => "a build proxy's directory",
-            Place::DataTree => {
-                "a tree under `data` other than a whole bundle, environment, \
-                                space's data or run tree"
-            }
+            Place::DataTree => "a space's bundles or a run's directory",
         }
     }
 }
@@ -502,8 +653,13 @@ impl Place {
 /// The place of a clean, absolute path in the kind's trees, or `None`
 /// when it lies at no place §3's mount table names: anywhere outside
 /// [`DATA_ROOT`] and [`RUN_ROOT`], the roots themselves, `data`,
-/// `transfer`, `logs`, `i`, `h`, `b` and the category directories under
-/// `data`.
+/// `transfer`, `logs`, `i`, `h`, `b`, the category directories under
+/// `data`, and anything below a place.
+///
+/// The path is read as text, nothing is opened (see the module's "The
+/// mount check is lexical"). Every component of a path this admits is a
+/// directory of the kind's trees that only the runtime user and root can
+/// change; a link in it would be theirs.
 pub fn place_of(path: &str) -> Option<Place> {
     let under = |root: &str| {
         path.strip_prefix(root)
@@ -516,7 +672,7 @@ pub fn place_of(path: &str) -> Option<Place> {
             ["data", "envs", _] => Some(Place::Env),
             ["data", "spaces", _] => Some(Place::SpaceData),
             ["data", "runs", _, "work" | "output"] => Some(Place::RunTree),
-            ["data", "bundles" | "envs" | "spaces" | "runs", _, ..] => Some(Place::DataTree),
+            ["data", "bundles" | "runs", _] => Some(Place::DataTree),
             ["logs", name] if name.len() > 4 && name.ends_with(".log") => Some(Place::Log),
             ["transfer", _] => Some(Place::Transfer),
             _ => None,
@@ -582,6 +738,34 @@ fn check_mounts(plan: &ContainerPlan) -> Result<(), PlanError> {
                 ));
             }
         }
+        // A category directory: maintenance only (C116(2), piece 4.3-M).
+        if place_of(&source).is_none() && category_of(&source).is_some() {
+            if role != Role::Maint {
+                return Err(refuse(
+                    "mounts",
+                    format!(
+                        "{}: a category directory is mounted in maintenance containers only",
+                        shown(&source)
+                    ),
+                ));
+            }
+            trees += 1;
+            for other in &targets {
+                if within(&target, other) || within(other, &target) {
+                    return Err(refuse(
+                        "mounts",
+                        format!(
+                            "{} and {} are one inside the other (or the same); no mount lies \
+                             inside another",
+                            shown(&target),
+                            shown(other)
+                        ),
+                    ));
+                }
+            }
+            targets.push(target);
+            continue;
+        }
         let Some(place) = place_of(&source) else {
             return Err(refuse(
                 "mounts",
@@ -637,6 +821,111 @@ fn check_mounts(plan: &ContainerPlan) -> Result<(), PlanError> {
         ));
     }
     Ok(())
+}
+
+// ---- Maintenance: category directories and the roots' masks (4.3-M) ----
+
+/// A category directory under `data` (C116(2)): the parent of the
+/// per-space, per-key or per-run directories, and `data` itself, the
+/// parent of the four. Only a maintenance container mounts one, to make
+/// or remove an entry of it; it runs the shim's own operations and no
+/// content. [`place_of`] gives `None` for each: no other role may mount
+/// one, and nothing below a category but its entries' own places.
+///
+/// Every component of a category's path is a directory of the kind's
+/// trees: `data` is made by the set-up and the four by maintenance
+/// (`podman::trees::prepare_categories`), each the runtime user's, mode
+/// 0700. Content cannot change any of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Category {
+    /// `data`: maintenance mounts it only to make the four below.
+    Data,
+    /// `data/spaces`: the spaces' data directories.
+    Spaces,
+    /// `data/bundles`: the spaces' bundles, one directory per space.
+    Bundles,
+    /// `data/envs`: the environments, one directory per key.
+    Envs,
+    /// `data/runs`: the runs' directories, one per run.
+    Runs,
+}
+
+impl Category {
+    /// The four categories under `data`.
+    pub const UNDER_DATA: [Category; 4] = [
+        Category::Spaces,
+        Category::Bundles,
+        Category::Envs,
+        Category::Runs,
+    ];
+
+    /// The name of the directory under `data`; `None` for `data` itself.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Category::Data => None,
+            Category::Spaces => Some("spaces"),
+            Category::Bundles => Some("bundles"),
+            Category::Envs => Some("envs"),
+            Category::Runs => Some("runs"),
+        }
+    }
+
+    /// Its absolute path, the same inside a container as outside.
+    pub fn path(self) -> String {
+        match self.name() {
+            None => format!("{DATA_ROOT}/data"),
+            Some(name) => format!("{DATA_ROOT}/data/{name}"),
+        }
+    }
+}
+
+/// The category directory a clean, absolute path is, if it is one.
+pub fn category_of(path: &str) -> Option<Category> {
+    [Category::Data]
+        .into_iter()
+        .chain(Category::UNDER_DATA)
+        .find(|category| category.path() == path)
+}
+
+/// The two roots of the kind's trees, each masked in a container by a
+/// fresh, empty, read-only memory file system before any bind beneath it
+/// (C116(1)).
+pub const ROOTS: [&str; 2] = [DATA_ROOT, RUN_ROOT];
+
+/// The size of a root's mask, in bytes: it holds nothing, but the mount
+/// points of the binds beneath it.
+pub const ROOT_MASK_BYTES: u64 = 65_536;
+
+/// Whether a container of `role` has the roots masked (C116(1)): every
+/// role since piece 4.3-F (piece 4.3-M masked maintenance alone). The
+/// role is kept as an argument so that the rule stays one place.
+pub fn masks_roots(role: Role) -> bool {
+    let _ = role;
+    true
+}
+
+/// The mask of one root: a memory file system mounted read-only, with
+/// nothing of the image copied into it (`notmpcopyup`: Podman copies what
+/// the image holds at a memory file system's place unless told not to,
+/// and that could be a link), so that a link the image holds at or below
+/// the root's place is hidden before a bind is made beneath it. A link
+/// the image holds at a parent of the root (`/var`, `/var/lib`, `/run`)
+/// is not hidden by it: see "The mount check is lexical" above.
+pub fn root_mask(root: &str) -> Value {
+    json!({
+        "destination": root,
+        "type": "tmpfs",
+        "source": "tmpfs",
+        "options": [
+            "ro",
+            "nosuid",
+            "nodev",
+            "noexec",
+            "notmpcopyup",
+            "mode=0755",
+            format!("size={ROOT_MASK_BYTES}"),
+        ],
+    })
 }
 
 fn check_value(value: &str, field: &'static str, max: usize) -> Result<(), PlanError> {
@@ -874,6 +1163,22 @@ fn bind(source: &str, target: &str, writable: bool) -> Value {
 /// The body of `POST /containers/create` for the plan: every field of
 /// [`FIELDS`], each with the value §3's table gives (C93), and no larger
 /// than [`MAX_BODY_BYTES`].
+/// The `HOME` every create body names (C127(6)), so that it never comes
+/// from the image's user database: `/root` for maintenance, which runs as
+/// the id 0, and the working directory for every other role.
+pub fn home_of(plan: &ContainerPlan) -> String {
+    if plan.role == Role::Maint {
+        "/root".to_owned()
+    } else {
+        plan.work_dir.to_string_lossy().into_owned()
+    }
+}
+
+/// The body's `stop_timeout`: the plan's, in whole seconds, rounded up.
+pub fn stop_timeout_secs(plan: &ContainerPlan) -> u64 {
+    plan.stop_timeout.as_secs() + u64::from(plan.stop_timeout.subsec_nanos() > 0)
+}
+
 pub fn create_body(plan: &ContainerPlan) -> Result<Value, PlanError> {
     check(plan)?;
 
@@ -882,6 +1187,7 @@ pub fn create_body(plan: &ContainerPlan) -> Result<Value, PlanError> {
     if let Some(lang) = &plan.image_env.lang {
         env.insert("LANG".into(), Value::String(lang.clone()));
     }
+    env.insert("HOME".into(), Value::String(home_of(plan)));
 
     let mut labels = Map::new();
     for (key, value) in &plan.labels {
@@ -890,6 +1196,9 @@ pub fn create_body(plan: &ContainerPlan) -> Result<Value, PlanError> {
     labels.insert(ROLE_LABEL.into(), Value::String(plan.role.as_str().into()));
 
     let mut mounts = vec![bind(SHIM_PATH, SHIM_PATH, false)];
+    if masks_roots(plan.role) {
+        mounts.extend(ROOTS.iter().map(|root| root_mask(root)));
+    }
     for mount in &plan.mounts {
         // Checked as clean UTF-8 above.
         let source = mount.source.to_str().unwrap_or_default();
@@ -919,8 +1228,7 @@ pub fn create_body(plan: &ContainerPlan) -> Result<Value, PlanError> {
     };
 
     let limits = &plan.limits;
-    let stop_timeout =
-        plan.stop_timeout.as_secs() + u64::from(plan.stop_timeout.subsec_nanos() > 0);
+    let stop_timeout = stop_timeout_secs(plan);
 
     let mut body = json!({
         "name": plan.name,
@@ -951,6 +1259,15 @@ pub fn create_body(plan: &ContainerPlan) -> Result<Value, PlanError> {
         "cgroups_mode": "enabled",
         "devices": [],
         "shm_size": SHM_BYTES,
+        "oom_score_adj": OOM_SCORE_ADJ,
+        "r_limits": RLIMITS
+            .iter()
+            .map(|name| json!({
+                "type": name,
+                "soft": RLIMIT_SERVICE_MAX,
+                "hard": RLIMIT_SERVICE_MAX,
+            }))
+            .collect::<Vec<_>>(),
     });
     // In two parts: one `json!` of every field passes the macro's
     // recursion limit.
@@ -1041,5 +1358,19 @@ mod tests {
         }
         assert_eq!(go_json_len("<"), 8);
         assert_eq!(go_json_len("ab"), 4);
+    }
+
+    #[test]
+    fn labels_len_is_never_less_than_serdes() {
+        let mut labels = BTreeMap::new();
+        assert_eq!(labels_len(&labels), 2);
+        labels.insert("a".to_owned(), "<b>".to_owned());
+        labels.insert("c\"".to_owned(), String::new());
+        let serde = serde_json::to_string(&labels).unwrap().len();
+        assert!(labels_len(&labels) >= serde);
+        // {"a":"<b>","c\"":""} as Go writes it is 30 bytes; one
+        // more is counted for a `,` after the last label.
+        assert_eq!(labels_len(&labels), 2 + (3 + 15 + 2) + (5 + 2 + 2));
+        assert_eq!(labels_len(&labels), 31);
     }
 }

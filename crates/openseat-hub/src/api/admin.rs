@@ -9,8 +9,8 @@ use openseat_exec::env::Platform;
 use openseat_exec::{Capabilities, Established};
 use openseat_store::HubStore;
 use openseat_types::api::admin::{
-    AdminStatus, BackendStatus, DatabaseStatus, HostBudget, NodeStatus, ProtectionStatus,
-    VersionsStatus,
+    AdminStatus, BackendStatus, DatabaseStatus, HeldEnvironment, HostBudget, NodeStatus,
+    ProtectionStatus, VersionsStatus,
 };
 use openseat_types::config::Protection;
 use openseat_types::plan::PLAN_VERSION;
@@ -53,21 +53,48 @@ pub async fn status_of(app: &App) -> AdminStatus {
         .find(|entry| entry.name == default)
         .cloned()
         .unwrap_or_else(|| app.config.default_backend().clone());
-    // As the safeguards read it: a protection a probe left pending shows
-    // what the last probe that decided it found.
-    let caps = app.protection_caps(&default).unwrap_or_else(|| {
+    // What the backend declares now, which is what a deployment that
+    // requires a protection reads: one a probe left pending is shown
+    // pending, not as what an earlier probe decided (C109).
+    let caps = app.capabilities(&default).unwrap_or_else(|| {
         Capabilities::uniform(&default, &Established::missing("not configured"))
     });
+    // What the safeguards hold (B2).
+    let held = app.protection_caps(&default);
     let required = app.required_protections(&default);
     let protections: Vec<ProtectionStatus> = Protection::ALL
         .into_iter()
-        .map(|name| ProtectionStatus {
-            name,
-            present: has_protection(&caps, name),
-            required: required.contains(&name),
+        .map(|name| {
+            let kept = crate::state::exec_protections(&[name]).into_iter().next();
+            let pending = kept.and_then(|p| caps.report(p)).is_some_and(|r| {
+                matches!(r.instances, Established::Pending { .. })
+                    || matches!(r.builds, Established::Pending { .. })
+            });
+            let held_missing = kept.and_then(|p| held.as_ref()?.report(p)).and_then(|r| {
+                [&r.instances, &r.builds]
+                    .into_iter()
+                    .find(|s| s.is_missing_or_partial())
+                    .map(crate::state::established_text)
+            });
+            ProtectionStatus {
+                name,
+                present: has_protection(&caps, name) && held_missing.is_none(),
+                required: required.contains(&name),
+                pending,
+                decided_at: kept
+                    .and_then(|p| {
+                        let at = |builds| app.safeguards.decided_at(&default, p, builds);
+                        at(false).max(at(true))
+                    })
+                    .map(openseat_types::api::Timestamp::from_millis),
+                held_missing,
+            }
         })
         .collect();
-    let ready = protections.iter().all(|p| p.present || !p.required);
+    // What a deployment reads: the declarations.
+    let ready = protections
+        .iter()
+        .all(|p| has_protection(&caps, p.name) || !p.required);
     // What the dispatcher runs now, and what it may use at most.
     let mut instances = 0u32;
     let mut memory = 0u64;
@@ -120,13 +147,26 @@ pub async fn status_of(app: &App) -> AdminStatus {
         },
         content_mode: app.config.content.mode,
         warnings: {
-            let mut warnings = app.warnings();
+            let mut warnings = app.all_warnings().await;
             warnings.extend(held_warnings(app).await);
             warnings
         },
         // What the store cannot say is left at nothing: the status is shown
         // also while the database is not reachable.
         backends: super::backends::status_backend_infos(app).await,
+        environments_held: app
+            .backends
+            .held_environments()
+            .into_iter()
+            .map(|(key, failure)| HeldEnvironment {
+                key,
+                backend: failure.backend,
+                code: failure.error.code,
+                message: failure.error.message,
+                since: openseat_types::api::Timestamp::from_millis(failure.since),
+                tries: failure.tries,
+            })
+            .collect(),
     }
 }
 

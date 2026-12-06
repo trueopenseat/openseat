@@ -19,6 +19,13 @@ fn entries(dir: &std::path::Path) -> Vec<String> {
     names
 }
 
+/// Waits until every guard handed to an upload's thread is dropped.
+async fn upload_threads_end(ended: &mut tokio::sync::mpsc::Receiver<()>) {
+    tokio::time::timeout(std::time::Duration::from_secs(30), ended.recv())
+        .await
+        .expect("the threads of the stopped uploads end");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_same_files_are_one_bundle_of_a_space_and_never_shared_between_spaces() {
     let hub = Hub::new().await;
@@ -127,7 +134,11 @@ async fn a_rejected_or_abandoned_upload_leaves_nothing_behind() {
     };
     let big = archive(&[("openseat.toml", "x"), ("noise.txt", &noise)]);
     assert!(big.len() > limit + (1 << 20));
-    let mut upload = bundles.begin(space.id);
+    // The thread of an upload that is stopped or dropped goes on for a
+    // while, and may make its temporary directory only then: each holds a
+    // guard, and the directory is checked once all of them have ended.
+    let (threads, mut threads_ended) = tokio::sync::mpsc::channel::<()>(1);
+    let mut upload = bundles.begin_holding(space.id, threads.clone());
     let mut sent = 0;
     let mut chunks = big.chunks(64 * 1024);
     let error = loop {
@@ -169,7 +180,7 @@ async fn a_rejected_or_abandoned_upload_leaves_nothing_behind() {
         }
         builder.into_inner().unwrap().finish().unwrap()
     };
-    let mut upload = bundles.begin(space.id);
+    let mut upload = bundles.begin_holding(space.id, threads.clone());
     let mut refused = None;
     for chunk in hostile.chunks(8 * 1024) {
         if let Err(error) = upload.write(chunk).await {
@@ -185,9 +196,10 @@ async fn a_rejected_or_abandoned_upload_leaves_nothing_behind() {
 
     // An upload the client gave up half-way.
     let whole = archive(&fastapi_files(&project, MAIN_PY));
-    let mut upload = bundles.begin(space.id);
+    let mut upload = bundles.begin_holding(space.id, threads);
     upload.write(&whole[..whole.len() / 2]).await.unwrap();
     drop(upload);
+    upload_threads_end(&mut threads_ended).await;
 
     hub.until("the temporary directories to be removed", || async {
         entries(&space_dir).is_empty()

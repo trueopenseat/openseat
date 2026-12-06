@@ -219,7 +219,20 @@
         "."
       ],
       "hostadd": [],
-      "restart_policy": "no"
+      "restart_policy": "no",
+      "oom_score_adj": 500,
+      "r_limits": [
+        {
+          "type": "nofile",
+          "soft": 18446744073709551615,
+          "hard": 18446744073709551615
+        },
+        {
+          "type": "nproc",
+          "soft": 18446744073709551615,
+          "hard": 18446744073709551615
+        }
+      ]
     }
   },
   "response": {
@@ -229,10 +242,10 @@
       "Content-Type": "application/json",
       "Libpod-Api-Version": "4.9.3",
       "Server": "Libpod/4.9.3 (linux)",
-      "X-Reference-Id": "0xc00051e0f0"
+      "X-Reference-Id": "0xc0000760f8"
     },
     "body": {
-      "Id": "d27859cc049132bb073db8df09b1c5e039d61bafcd1f845dd0d29fbe135aa1b3",
+      "Id": "15fafe6e47fdbf1b672d2e73e099596d10e6f65876865cf6e09fdc6a98c48515",
       "Warnings": []
     }
   }

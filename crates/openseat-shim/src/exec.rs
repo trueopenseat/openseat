@@ -9,10 +9,23 @@
 //!
 //! In this order, before the workload starts:
 //!
+//! 0.  The exit record's place is reserved (C115, see `exit`): a new file
+//!     of a random name with the record's full size written, held open.
+//!     If that fails there will be no record, and whatever lies at its
+//!     name is removed at the end.
 //! 1.  The log file, which the Hub made and mounted (C69, C96), is opened
-//!     with `O_WRONLY | O_APPEND | O_NOFOLLOW` and must be a regular file.
+//!     with `O_WRONLY | O_APPEND | O_NOFOLLOW` and must be a regular file;
+//!     or, where `--log` names a Unix socket (a build's or a run's,
+//!     C138(1)), the socket is connected to and the Hub writes the log.
 //!     It becomes the workload's standard output and error, and the
-//!     shim's own messages go there too.
+//!     shim's own messages go there too. A socket is not given to the
+//!     workload itself: the workload writes into a pipe, and a thread of
+//!     the shim copies what comes to the socket ([`forward`]). When the
+//!     Hub goes away (it stopped, and a new Hub takes the run up, C136(2)),
+//!     the workload writes on: what comes while nothing listens is lost
+//!     and counted, the socket's path is connected to again about once a
+//!     second, and the first line through a new connection says how many
+//!     bytes were lost.
 //! 2.  `oom_kill` of the container's cgroup is read from `memory.events`
 //!     (OOM1).
 //! 3.  The environment file is read and removed (S8-7). Its variables go
@@ -38,14 +51,14 @@
 //! first process has ended, the rest of its group is killed and, as the
 //! first process, every other process of the container; all of them are
 //! reaped. Then `oom_kill` is read again, the
-//! exit record is written (C94), and the shim exits with the workload's
+//! exit record is written into its place (C94, C115), and the shim exits with the workload's
 //! status: its exit status, or 128 plus the signal that ended it. A
 //! command that cannot be run ends the shim with 127 (not found) or 126.
 //!
 use crate::signals::{self, Group};
 use crate::sweep;
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus};
-use openseat_shim::exit::{ExitRecord, Failure};
+use openseat_shim::exit::{self, ExitRecord, Failure};
 use openseat_shim::{envfile, relay};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
@@ -192,6 +205,8 @@ fn open_dir(path: &Path) -> rustix::io::Result<OwnedFd> {
 /// error.
 struct Say {
     log: Option<File>,
+    /// The copy of a log socket's pipe, while it runs.
+    forward: Option<Forwarding>,
 }
 
 impl Say {
@@ -201,11 +216,104 @@ impl Say {
             let _ = writeln!(log, "openseat-shim: {message}");
         }
     }
+
+    /// Closes the shim's end of the log and, for a log socket, waits up
+    /// to [`FORWARD_END`] for what is in the pipe to reach the socket.
+    fn close(&mut self) {
+        self.log = None;
+        if let Some(forwarding) = self.forward.take() {
+            let _ = forwarding.done.recv_timeout(FORWARD_END);
+        }
+    }
+}
+
+/// How long the shim waits at its end for the log's copy to finish.
+pub const FORWARD_END: Duration = Duration::from_secs(10);
+
+/// How often a log socket that went away is connected to again, at most.
+pub const RECONNECT: Duration = Duration::from_secs(1);
+
+/// The thread that copies a log socket's pipe ([`forward`]); `done` says
+/// it has ended.
+struct Forwarding {
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+/// Copies what the workload writes into the pipe `from` to the log socket
+/// at `path`, through `conn` while it lasts. A write that fails drops the
+/// connection; what comes then is counted as lost, and `path` is
+/// connected to again at most once per [`RECONNECT`], when something is to
+/// be written and at the end. A new connection's first line says how
+/// many bytes were lost. Ends when every writer of the pipe has closed it.
+fn forward(from: std::io::PipeReader, conn: std::os::unix::net::UnixStream, path: PathBuf) {
+    use std::io::Read;
+    let mut from = from;
+    let mut conn = Some(conn);
+    let mut lost: u64 = 0;
+    let mut tried = std::time::Instant::now();
+    let mut buf = vec![0u8; 64 * 1024];
+    let again = |lost: &mut u64, tried: &mut std::time::Instant| {
+        *tried = std::time::Instant::now();
+        let mut stream = std::os::unix::net::UnixStream::connect(&path).ok()?;
+        let _ = stream.shutdown(std::net::Shutdown::Read);
+        let line = format!(
+            "openseat-shim: {lost} bytes of the log were lost while nothing listened\n",
+            lost = *lost
+        );
+        stream.write_all(line.as_bytes()).ok()?;
+        *lost = 0;
+        Some(stream)
+    };
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if conn.is_none() && tried.elapsed() >= RECONNECT {
+            conn = again(&mut lost, &mut tried);
+        }
+        let written = conn
+            .as_mut()
+            .is_some_and(|c| c.write_all(&buf[..n]).is_ok());
+        if !written {
+            if conn.take().is_some() {
+                tried = std::time::Instant::now();
+            }
+            lost = lost.saturating_add(n as u64);
+        }
+    }
+    if conn.is_none() && lost > 0 {
+        let _ = again(&mut lost, &mut tried);
+    }
 }
 
 /// Opens the log file the Hub made: for appending, without following a
-/// link, and only a regular file. It is never created here.
-fn open_log(path: &Path) -> Result<File, String> {
+/// link, and only a regular file. It is never created here. A Unix
+/// socket at that path (a build's, C138(1)) is connected to instead: the
+/// Hub listens on it and keeps the log itself, so that no file of the
+/// Hub's is writable in the container.
+fn open_log(path: &Path) -> Result<(File, Option<Forwarding>), String> {
+    if let Ok(meta) = rustix::fs::lstat(path)
+        && rustix::fs::FileType::from_raw_mode(meta.st_mode) == rustix::fs::FileType::Socket
+    {
+        let stream = std::os::unix::net::UnixStream::connect(path)
+            .map_err(|e| format!("cannot connect to the log socket {}: {e}", path.display()))?;
+        let _ = stream.shutdown(std::net::Shutdown::Read);
+        let (reader, writer) =
+            std::io::pipe().map_err(|e| format!("cannot make the log's pipe: {e}"))?;
+        let (tell, done) = std::sync::mpsc::channel();
+        let path = path.to_path_buf();
+        std::thread::Builder::new()
+            .name("log".to_owned())
+            .spawn(move || {
+                forward(reader, stream, path);
+                let _ = tell.send(());
+            })
+            .map_err(|e| format!("cannot copy the log to its socket: {e}"))?;
+        return Ok((File::from(OwnedFd::from(writer)), Some(Forwarding { done })));
+    }
     let flags = OFlags::WRONLY
         | OFlags::APPEND
         | OFlags::NOFOLLOW
@@ -221,7 +329,7 @@ fn open_log(path: &Path) -> Result<File, String> {
             path.display()
         ));
     }
-    Ok(File::from(fd))
+    Ok((File::from(fd), None))
 }
 
 /// `oom_kill` of this process's cgroup, from `memory.events`; `None`
@@ -320,7 +428,10 @@ fn prepare(options: &Options, say: &mut Say) -> Result<(File, Vec<(OsString, OsS
             }),
     };
     let log = match open_log(&options.log) {
-        Ok(log) => log,
+        Ok((log, forward)) => {
+            say.forward = forward;
+            log
+        }
         Err(why) => {
             say.line(&why);
             return Err(Failure::Log);
@@ -336,51 +447,102 @@ fn prepare(options: &Options, say: &mut Say) -> Result<(File, Vec<(OsString, OsS
     }
 }
 
-fn write_record(options: &Options, record: &ExitRecord, say: &mut Say) {
+/// The exit record's place, taken before the command starts (C115).
+enum Place {
+    /// No `--exit`.
+    None,
+    Reserved(exit::Reservation),
+    /// It could not be reserved: there will be no record, and whatever
+    /// lies at its name is removed at the end.
+    Unreserved {
+        at: Option<(OwnedFd, String)>,
+        why: String,
+    },
+}
+
+fn reserve(options: &Options) -> Place {
     let Some(path) = &options.exit else {
-        return;
+        return Place::None;
     };
-    let written = split(path)
-        .ok_or_else(|| "the exit record's path has no name".to_owned())
-        .and_then(|(dir, name)| {
-            let dir = open_dir(dir).map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
-            let name = name.to_str().ok_or("the exit record's name is not text")?;
-            record.write(dir.as_fd(), name).map_err(|e| e.to_string())
-        });
-    if let Err(why) = written {
-        say.line(&format!("the exit record cannot be written: {why}"));
+    let unreserved = |at, why: String| Place::Unreserved { at, why };
+    let Some((dir, name)) = split(path) else {
+        return unreserved(None, "the exit record's path has no name".to_owned());
+    };
+    let dir = match open_dir(dir) {
+        Ok(dir) => dir,
+        Err(e) => return unreserved(None, format!("cannot open {}: {e}", dir.display())),
+    };
+    let Some(name) = name.to_str() else {
+        return unreserved(None, "the exit record's name is not text".to_owned());
+    };
+    let held = match dir.try_clone() {
+        Ok(held) => held,
+        Err(e) => return unreserved(Some((dir, name.to_owned())), e.to_string()),
+    };
+    match exit::reserve(held, name) {
+        Ok(reservation) => Place::Reserved(reservation),
+        Err(e) => unreserved(Some((dir, name.to_owned())), e.to_string()),
+    }
+}
+
+/// Writes the record into its place; where that fails, or it had none,
+/// there is no record.
+fn write_record(place: Place, record: &ExitRecord, say: &mut Say) {
+    match place {
+        Place::None => {}
+        Place::Reserved(reservation) => {
+            if let Err(e) = reservation.commit(record) {
+                say.line(&format!(
+                    "the exit record cannot be written, so there is none: {e}"
+                ));
+            }
+        }
+        Place::Unreserved { at, why } => {
+            if let Some((dir, name)) = at {
+                let _ = exit::clear(dir.as_fd(), &name);
+            }
+            say.line(&format!(
+                "the exit record could not be reserved, so there is none: {why}"
+            ));
+        }
     }
 }
 
 /// Ends the mode before the command ran: the record says what failed.
-fn failed(options: &Options, say: &mut Say, failure: Failure, status: u8) -> u8 {
+fn failed(place: Place, say: &mut Say, failure: Failure, status: u8) -> u8 {
     let record = ExitRecord {
         status: Some(i32::from(status)),
         failed: Some(failure),
         ..ExitRecord::default()
     };
-    write_record(options, &record, say);
+    write_record(place, &record, say);
+    say.close();
     status
 }
 
 /// Runs the workload as given and returns the status to end with.
 pub fn run(options: &Options) -> u8 {
-    let mut say = Say { log: None };
+    let mut say = Say {
+        log: None,
+        forward: None,
+    };
     let init = sweep::is_init();
     // Orphans of the workload become this process's children, so that it
     // reaps them as the first process of a container would.
     sweep::become_reaper();
+    // The record's place is taken before anything of the command's runs.
+    let place = reserve(options);
     let oom_before = oom_kills();
     let (log, vars) = match prepare(options, &mut say) {
         Ok(prepared) => prepared,
-        Err(failure) => return failed(options, &mut say, failure, 126),
+        Err(failure) => return failed(place, &mut say, failure, 126),
     };
     rustix::process::umask(Mode::from_bits_truncate(WORKLOAD_MASK));
     if let Some((socket, port)) = &options.relay
         && let Err(e) = relay::listen(*port, socket.clone())
     {
         say.line(&format!("the relay cannot listen on 127.0.0.1:{port}: {e}"));
-        return failed(options, &mut say, Failure::Relay, 126);
+        return failed(place, &mut say, Failure::Relay, 126);
     }
     let Some((program, rest)) = options.command.split_first() else {
         return 2;
@@ -396,7 +558,7 @@ pub fn run(options: &Options) -> u8 {
     command.envs(vars);
     let (Ok(out), Ok(err)) = (log.try_clone(), log.try_clone()) else {
         say.line("cannot give the log file to the command");
-        return failed(options, &mut say, Failure::Start, 126);
+        return failed(place, &mut say, Failure::Start, 126);
     };
     command
         .stdin(Stdio::null())
@@ -408,13 +570,13 @@ pub fn run(options: &Options) -> u8 {
         Ok(child) => child,
         Err(e) => {
             say.line(&format!("cannot run `{}`: {e}", program.to_string_lossy()));
-            return failed(options, &mut say, Failure::Start, 126);
+            return failed(place, &mut say, Failure::Start, 126);
         }
     };
     let Some(leader) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
         say.line("the command has no process id");
         sweep::end_all();
-        return failed(options, &mut say, Failure::Start, 126);
+        return failed(place, &mut say, Failure::Start, 126);
     };
     let group = Arc::new(Group::default());
     group.set(leader.as_raw_nonzero().get());
@@ -481,7 +643,8 @@ pub fn run(options: &Options) -> u8 {
     if !init && !sweep::descendants().is_empty() {
         say.line("a process of the command could not be ended");
     }
-    write_record(options, &record, &mut say);
+    write_record(place, &record, &mut say);
+    say.close();
     status
 }
 

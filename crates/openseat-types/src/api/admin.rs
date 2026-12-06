@@ -28,6 +28,23 @@ pub struct ProtectionStatus {
     pub present: bool,
     /// Whether the configuration requires it.
     pub required: bool,
+    /// Whether the backend declares it not established yet: a deployment
+    /// that requires it is refused as pending, whatever was decided
+    /// before. `present` is then false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
+    /// When the state shown, or the last decided state behind a pending
+    /// one, was decided: the later of its times for instances and for
+    /// builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<super::Timestamp>,
+    /// Why the safeguards hold it missing or partial, for instances or
+    /// for builds, as they read it: also while the backend declares it
+    /// pending or present again and no probe that found so was recorded,
+    /// or when the last recorded check cannot be read. `present` is then
+    /// false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_missing: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +100,27 @@ pub struct AdminStatus {
     /// Every backend (stage 4). `backend` above is the default one.
     #[serde(default)]
     pub backends: Vec<super::backends::BackendInfo>,
+    /// The environments held because they could not be put right: no
+    /// start or deployment uses them until the Hub puts them right
+    /// (C129(1), (3)).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environments_held: Vec<HeldEnvironment>,
+}
+
+/// An environment key held because it could not be put right.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldEnvironment {
+    /// The key: the name of its directory under `envs`.
+    pub key: String,
+    /// The backend that puts it right; `null` when it is not known.
+    pub backend: Option<String>,
+    /// The last error.
+    pub code: crate::error::ErrorCode,
+    pub message: String,
+    /// The first failure.
+    pub since: super::Timestamp,
+    /// How many times putting it right failed.
+    pub tries: u64,
 }
 
 #[cfg(test)]
@@ -107,11 +145,17 @@ mod tests {
                         name: Protection::FsIsolation,
                         present: true,
                         required: true,
+                        pending: false,
+                        decided_at: None,
+                        held_missing: None,
                     },
                     ProtectionStatus {
                         name: Protection::NetworkPolicy,
                         present: false,
                         required: false,
+                        pending: true,
+                        decided_at: None,
+                        held_missing: Some("one user".into()),
                     },
                 ],
                 ready: true,
@@ -138,6 +182,7 @@ mod tests {
             content_mode: ContentMode::Subdomain,
             warnings: vec!["isolation.require does not list network_policy".into()],
             backends: Vec::new(),
+            environments_held: Vec::new(),
         };
         round_trip(
             &status,
@@ -147,7 +192,8 @@ mod tests {
                     "name": "default", "kind": "systemd",
                     "protections": [
                         {"name": "fs_isolation", "present": true, "required": true},
-                        {"name": "network_policy", "present": false, "required": false}
+                        {"name": "network_policy", "present": false, "required": false,
+                         "pending": true, "held_missing": "one user"}
                     ],
                     "ready": true
                 },
@@ -160,6 +206,21 @@ mod tests {
                 "warnings": ["isolation.require does not list network_policy"],
                 "backends": []
             }),
+        );
+        let held = HeldEnvironment {
+            key: "ab".repeat(32),
+            backend: Some("default".into()),
+            code: crate::error::ErrorCode::RestoreBuildNoteUnknown,
+            message: "the note is not understood".into(),
+            since: super::super::Timestamp::from_millis(1_700_000_000_000),
+            tries: 3,
+        };
+        round_trip(
+            &held,
+            json!({"key": "ab".repeat(32), "backend": "default",
+                "code": "restore.build_note_unknown",
+                "message": "the note is not understood",
+                "since": "2023-11-14T22:13:20.000Z", "tries": 3}),
         );
         assert_eq!(STATUS.path, "/api/v1/admin/status");
     }

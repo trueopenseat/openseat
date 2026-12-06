@@ -391,11 +391,56 @@ fn id_of(run: &Value) -> String {
     run["id"].as_str().unwrap().to_owned()
 }
 
+/// Waits until the run is in `state`. A run that ends in another state
+/// fails the test at once, with the run as the Hub reports it.
 fn wait_state(hub: &Hub, id: &str, state: &str) -> Value {
     hub.wait_for(&format!("run {id} to be {state}"), LONG, || {
         let run = run_of(hub, id);
-        (run["state"] == state).then_some(run)
+        let now = run["state"].as_str().unwrap_or_default();
+        assert!(
+            now == state || matches!(now, "queued" | "running"),
+            "run {id} ended `{now}`, not `{state}`: {run}\nHub log:\n{}",
+            hub.log()
+        );
+        (now == state).then_some(run)
     })
+}
+
+/// Waits until the run's log holds `text`: the run's own program has
+/// started. A run is recorded `running` before its unit is started.
+fn wait_log(hub: &Hub, id: &str, text: &str) {
+    hub.wait_for(&format!("run {id} to write {text:?}"), LONG, || {
+        let log = admin(hub, None, &["runs", "log", id]);
+        if !log.stdout.contains(text) {
+            // It must still be going.
+            assert_going(hub, id);
+            return None;
+        }
+        Some(())
+    });
+}
+
+fn assert_going(hub: &Hub, id: &str) {
+    let run = run_of(hub, id);
+    let now = run["state"].as_str().unwrap_or_default();
+    assert!(
+        matches!(now, "queued" | "running"),
+        "run {id} ended `{now}` before it wrote what was waited for: {run}"
+    );
+}
+
+/// Waits until the run is over and checks that it ended in `state`. If
+/// not, the run as the Hub reports it (its message says why it ended so)
+/// and the Hub's log are printed.
+fn ended_as(hub: &Hub, id: &str, state: &str) -> Value {
+    let run = wait_over(hub, id);
+    assert_eq!(
+        run["state"],
+        state,
+        "run {id}: {run}\nHub log:\n{}",
+        hub.log()
+    );
+    run
 }
 
 /// Waits until the run is over, whatever its end.
@@ -405,6 +450,41 @@ fn wait_over(hub: &Hub, id: &str) -> Value {
         let state = run["state"].as_str().unwrap().to_owned();
         (!matches!(state.as_str(), "queued" | "running")).then_some(run)
     })
+}
+
+/// For a failure's report: the record of each run the `process` backend
+/// started (its process and when its time is up), whether it has a
+/// result, whether that process is still there, and which scripts run.
+fn left_of_runs(hub: &Hub) -> String {
+    let mut text = String::new();
+    let mut found = Vec::new();
+    files_named(hub.dir.path(), "run.json", &mut found);
+    for path in found {
+        let record = std::fs::read_to_string(&path).unwrap_or_default();
+        let result = path.with_file_name("result.json");
+        let result = std::fs::read_to_string(&result).unwrap_or_else(|_| "none".into());
+        let pid = serde_json::from_str::<Value>(&record)
+            .ok()
+            .and_then(|record| record["pid"].as_i64());
+        let process = pid.map_or_else(
+            || "no process id".to_owned(),
+            |pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .unwrap_or_else(|_| "gone".into())
+            },
+        );
+        text.push_str(&format!(
+            "{}: {record}; result: {result}; process: {process}\n",
+            path.display()
+        ));
+    }
+    let scripts = Command::new("pgrep")
+        .args(["-a", "-f", "main.sh"])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    text.push_str(&format!("scripts running: {scripts}"));
+    text
 }
 
 /// Every file below `dir` whose name holds `part`.
@@ -547,6 +627,17 @@ fn a_script_that_exits_3_makes_the_command_exit_3() {
     assert!(!waited.stdout.contains("before the end"));
 }
 
+/// The message of a run that its time limit ended names the limit and
+/// the setting.
+fn assert_timed_out_message(run: &Value, limit: &str) {
+    let message = run["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains(&format!("took longer than {limit}"))
+            && message.contains("`[job] run_timeout`"),
+        "{run}"
+    );
+}
+
 #[test]
 fn a_run_longer_than_its_time_limit_is_ended_also_when_the_hub_is_stopped_during_it() {
     let mut hub = started(Hub::new());
@@ -561,6 +652,7 @@ fn a_run_longer_than_its_time_limit_is_ended_also_when_the_hub_is_stopped_during
     let ended = wait_state(&hub, &id_of(&run), "timed_out");
     assert_eq!(ended["reason"], "run.timed_out");
     assert!(ended["exit_code"].is_null(), "{ended}");
+    assert_timed_out_message(&ended, "3s");
 
     // The Hub is away while the limit passes. This run has a longer
     // limit: the test must see it running and stop the Hub before the
@@ -575,14 +667,26 @@ fn a_run_longer_than_its_time_limit_is_ended_also_when_the_hub_is_stopped_during
     );
     let space = away;
     let run = request_run(&hub, space);
-    wait_state(&hub, &id_of(&run), "running");
+    // The script itself runs. A run is recorded `running` before its
+    // unit is started: a Hub stopped in between never started it, and
+    // the next Hub records it lost (see the deployer's test
+    // `a_run_whose_start_a_stopped_hub_cut_off_is_recorded_as_lost`).
+    wait_log(&hub, &id_of(&run), "started");
     hub.stop();
     // The run began before the Hub stopped, so its limit has passed
     // when this time is over.
     std::thread::sleep(Duration::from_secs(22));
+    // What the run left while no Hub ran. It is printed only when the
+    // test fails, and says whether the run's program was still there for
+    // the next Hub to find.
+    eprintln!("before the Hub starts again:\n{}", left_of_runs(&hub));
     hub.start();
     let ended = wait_state(&hub, &id_of(&run), "timed_out");
     assert_eq!(ended["reason"], "run.timed_out");
+    // Its own limit ended it, not a stop of the Hub that went away: a
+    // stopping Hub stops no run (C136(2)), and a stop is never read as the
+    // program's failure (C136(3)).
+    assert_timed_out_message(&ended, "20s");
     // The script's process is gone.
     if common::mechanism_only("the run is a process that names the test's directory") {
         return;
@@ -626,7 +730,7 @@ fn skip_refuses_a_second_request_and_queue_runs_it_later_with_the_version_it_ask
         by_cli.all()
     );
     std::fs::write(&skip_gate, "").unwrap();
-    assert_eq!(wait_over(&hub, &id_of(&first))["state"], "succeeded");
+    ended_as(&hub, &id_of(&first), "succeeded");
 
     // --- queue ---
     let dir = bash_space(
@@ -649,7 +753,7 @@ fn skip_refuses_a_second_request_and_queue_runs_it_later_with_the_version_it_ask
     deploy(&hub, &dir);
     assert_eq!(run_of(&hub, &id_of(&second))["state"], "queued");
     std::fs::write(&gate, "").unwrap();
-    assert_eq!(wait_over(&hub, &id_of(&first))["state"], "succeeded");
+    ended_as(&hub, &id_of(&first), "succeeded");
     let second = wait_over(&hub, &id_of(&second));
     assert_eq!(second["state"], "succeeded");
     assert_eq!(second["version"], 1, "{second}");
@@ -698,7 +802,7 @@ fn with_one_run_at_a_time_two_spaces_with_waiting_runs_take_turns() {
     }
     std::fs::write(&gate, "").unwrap();
     for id in &waiting {
-        assert_eq!(wait_over(&hub, id)["state"], "succeeded");
+        ended_as(&hub, id, "succeeded");
     }
     let order = std::fs::read_to_string(&order).unwrap();
     let started: Vec<&str> = order.lines().collect();
@@ -729,8 +833,8 @@ fn a_failed_run_is_tried_once_more_and_a_timed_out_run_is_not() {
     );
     let slow = request_run(&hub, "slow-retried");
     let first = request_run(&hub, "retried");
-    assert_eq!(wait_over(&hub, &id_of(&first))["state"], "failed");
-    assert_eq!(wait_over(&hub, &id_of(&slow))["state"], "timed_out");
+    ended_as(&hub, &id_of(&first), "failed");
+    ended_as(&hub, &id_of(&slow), "timed_out");
 
     // The second attempt comes after the first wait of 30 seconds.
     let all = hub.wait_for("the retry", Duration::from_secs(90), || {

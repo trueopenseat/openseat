@@ -279,7 +279,7 @@ the space's first deployment only.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `name` | text | the default backend | A backend of the Hub's `[[backends]]`. `openseat admin backends` lists them. |
-| `image` | text | none | An image of the backend. It has no effect on a backend without images; the deployment log says so. |
+| `image` | text | the first image that fits | An image of the backend, by its `[[images]]` name. It has no effect on a backend without images; the deployment log says so. |
 
 The first deployment records the backend; it stays the space's backend.
 A later deployment that names another backend fails with `409`
@@ -288,6 +288,17 @@ space's backend, to deploy again. A first deployment fails with `400`
 `backend.unknown` when the name is not configured, `409` `backend.closed`
 when the backend takes no new space, and `403` `backend.not_allowed` when
 its `publishers` do not admit you. The space is deployed nowhere else.
+
+On a backend with images (the `podman` kind), every deployment chooses
+an image. With `image`, it is that one. Without it, it is the first
+usable image, in the order of the Hub's `[[images]]`, with an interpreter
+for your lockfile's Python (or R) version; `[runtime] python` wins over
+the lockfile. The deployment fails in its plan phase with `400`
+`backend.image_unknown` when no image has the name, `409`
+`backend.image_unusable` when the image failed its self-test, `503`
+`backend.image_missing` when the image is not on the host, and
+`restore.interpreter_unavailable` when no image has the interpreter. The
+version shows the image's name and id.
 
 If the space follows a branch and someone moves it to another backend,
 a project file that still names the old backend fails each push with

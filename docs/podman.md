@@ -5,10 +5,17 @@ runs as a user of its own, `openseat-runtime`, not as root and not as the
 Hub's user. This page says how to prepare a host for it, how to undo that,
 and what to do when something goes wrong.
 
-**Status.** The host set-up exists. The backend that uses it does not yet:
-a `[[backends]]` entry of kind `podman` is still refused, and the Hub
-starts no container. Until then the set-up uses the defaults below and
-nothing in `hub.toml` changes them.
+**Status.** The host set-up exists, and `hub.toml` can describe the
+backend: a `[[backends]]` entry of kind `podman` with its
+`[backends.podman]` table and `[[images]]` (see
+[configuration.md](./configuration.md#backendspodman)). The set-up takes
+the socket, the runtime user and `accept_version` from the entry, and the
+defaults below without one. Since piece 4.3-F the backend itself exists:
+it checks the host, establishes its protections and runs instances (see
+"The backend at work" below). Since piece 4.3-G a deployment chooses one
+of its images and builds Python environments in it (see "Images" and
+"Environments" below). Since piece 4.3-H it runs runs (jobs) too (see
+"Runs" below). R environments are refused on this backend for now.
 
 An installation without a `podman` backend does not need any of this.
 The package is the same with or without it: the set-up is a separate,
@@ -50,8 +57,8 @@ in the research runs, written down as a script.
     user's manager. The hosted runners had all of them (planned: the
     Hub's refusal of a warning is part of a later piece).
 *   Podman 4.9.x. Any other version is refused, unless the configuration
-    names that exact version with `accept_version`, which a later piece
-    adds. Debian 13 (Podman 5.4) is not supported yet: it could not be
+    names that exact version with `accept_version` in
+    `[backends.podman]`. Debian 13 (Podman 5.4) is not supported yet: it could not be
     tried. Hosts of the RHEL family are not promised.
 *   **SELinux enforcing is refused.** It was not tried. The bind mounts of
     the kind's directories would need SELinux labels, and the design does
@@ -91,20 +98,57 @@ the way to repair a step.
 | Step | What it does | What it is for | Rests on |
 | --- | --- | --- | --- |
 | Before | Checks systemd, control groups version 2, SELinux, the Podman version, `newuidmap`, and that the package is installed | Refuses a host it cannot make work | C68, C100 |
-| 1 | Makes the group `openseat-runtime` and the system user `openseat-runtime` in it, with the home `/var/lib/openseat-runtime` (0700) and no login shell. Refuses a user that is in the Hub's group `openseat`, has another home or another primary group | A user of its own for Podman. In the Hub's group it could read the Hub's files | Tried (U1) |
+| 1 | Makes the group `openseat-runtime` and the system user `openseat-runtime` in it, with the home `/var/lib/openseat-runtime` (0700) and no login shell. Refuses a user that has another home, another primary group, a login shell or any group besides its own; a group with other members or that is another user's primary group; and a home that exists while the user does not (an old user's files: remove or move them first) | A user of its own for Podman. In the Hub's group it could read the Hub's files | Tried (U1) |
+| 11 | Refuses a crontab or a waiting at job of the runtime user (in `/var/spool/cron/crontabs`, `/var/spool/cron`, `/var/spool/cron/atjobs` or `/var/spool/at`), naming it, and the user named in `cron.allow` or `at.allow`. Then, for cron and for at, adds the runtime user to the deny file where that file already exists (one line, under a comment of the set-up's; no other line changes), and makes a deny file only where its absence lets every user in (see "Cron and at" below) | A cron or at job would run outside the user's manager and slice, so without the address rules. A deny file is never made where its absence refuses everyone but root: that would let other users in | C115(5). Planned; the research script tries it (N6-cron, N6-at, N6-jobs-refused) |
 | 2 | Gives that user 65,536 subordinate user and group ids, with `usermod --add-subuids --add-subgids` | Each space and each build gets a host id of its own inside that range | Tried (U1, I1) |
 | 3 | `loginctl enable-linger openseat-runtime`, then checks that the user's manager runs with the controllers `cpu`, `memory` and `pids`, and swap accounting | The user gets a manager, and so a control group with limits, without logging in | Tried (U2) |
-| 4 | A drop-in `/etc/systemd/system/user@<uid>.service.d/openseat.conf` with `Delegate=cpu memory pids` | Limits on memory, CPU and processes | Tried (U2, C-E9) |
-| 5 | A drop-in `user@<uid>.service.d/openseat-network.conf`: `IPAddressDeny=` the link-local ranges of both families and every address of this host but loopback; `IPAddressAllow=169.254.1.1/32`. Then `systemctl daemon-reload` | A container with network access reaches no address of this host and no cloud metadata service, as on the `systemd` backend | Tried for IPv4 (N6) |
-| 6 | A drop-in for the user's own `podman.socket`: the socket at `/run/openseat-podman/podman.sock`, mode 0666, no group. Written as that user, in its home | The Hub's user connects to Podman's API | Tried (A7, A8) |
-| 7 | `/etc/tmpfiles.d/openseat-podman.conf` with the kind's directories (below), then `systemd-tmpfiles --create` of that file | The directories exist at every boot, with owners and modes that keep everyone else out | Tried (Z1, F8, A9) |
+| 4 | A drop-in `/etc/systemd/system/user@<uid>.service.d/openseat.conf` with `RequiresMountsFor=/run/openseat-ctr` and `Delegate=cpu memory pids` | Limits on memory, CPU and processes. The runtime user's manager, and so Podman and every container, does not start while the runtime root is not mounted | Tried (U2, C-E9); the mount's requirement is planned |
+| 5 | A drop-in `user@<uid>.service.d/openseat-network.conf`, and the same rules in `/etc/systemd/system/user-<uid>.slice.d/openseat-network.conf`: `IPAddressDeny=` the link-local ranges of both families, the known metadata addresses outside them (below), and every address of this host but loopback; `IPAddressAllow=169.254.1.1/32`. Then `systemctl daemon-reload`, a check that every entry is in force on both units, and a check of the `IPAddressAllow=` lists of the manager's unit, its template's drop-ins and every slice above it up to `-.slice`: one that holds a denied address, or a range that contains one, is refused, naming the unit and the entry | A container with network access reaches no address of this host and no known cloud metadata service, as on the `systemd` backend. The slice also covers the user's processes outside its manager (a session, `su`). An allow list on a slice above overrides the deny lists below it (systemd.resource-control(5)) | Tried for IPv4 on the manager (N6); the slice and the allow lists are planned (N6-session, N6-allow-refused) |
+| 12 | A tmpfs of its own at `/run/openseat-ctr`: the unit `/etc/systemd/system/run-openseat\x2dctr.mount`, enabled (at every boot) and started. Size 512 MiB, 1,048,576 inodes, `nosuid,nodev,noexec`, mode 0710; where the kernel's tmpfs takes user quotas, also 96 MiB and 196,608 inodes per user. Without quotas it says so (a WARNING). Before any step installs anything, the script refuses a drop-in of the mount unit, a runtime root that is mounted otherwise than it would mount it (the unit file, and the options as the kernel shows them), and a directory there that is no mount point and holds anything but the empty `i`, `h` and `b`. After the start it reads the mount again and prints the options as mounted | What containers write at run time cannot fill the host's `/run` | C115(2). Planned; the research script tries it (RQ) |
+| 6 | A drop-in for the user's own `podman.socket`: the socket at `/run/openseat-podman/podman.sock`, mode 0666, no group. Written as that user, in its home | The Hub's user connects to Podman's API. Its directory is the runtime user's and the group `openseat`'s, mode 0750: **every member of the group `openseat` can use Podman's API**, and so start containers as the runtime user. Add no one to that group | Tried (A7, A8) |
+| 7 | Checks the socket's directory: its name starts with `openseat-` and it lies directly under `/run`, and it does not exist yet or is the one this set-up made (named by the set-up's `tmpfiles.d` file). Then writes `/etc/tmpfiles.d/openseat-podman.conf` with the kind's directories (below), and runs `systemd-tmpfiles --create` of that file | The directories exist at every boot, with owners and modes that keep everyone else out. tmpfiles would hand any directory it names to the runtime user, so it may name no one else's | Tried (Z1, F8, A9); the check is C115(3) |
 | 8 | Clears `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` from the user manager's environment when they belong to another user, and names the file that set them | On the runners `/etc/environment` set them, and Podman's service then failed | Tried (U0) |
-| 9 | Writes `/etc/openseat/podman-containers.conf` (root's, 0644) with `base_hosts_file = "none"` and the one value of Ubuntu's own file (`default_sysctls`), and a drop-in for the runtime user's `podman.service` with `Environment=CONTAINERS_CONF=/etc/openseat/podman-containers.conf`. Then checks the file's owner and mode, the service's environment, and that nothing sets `CONTAINERS_CONF_OVERRIDE` or an environment file. An API service that already runs without the file is stopped (the socket starts it again; no container stops) | Podman's API reads this file and no other `containers.conf`, so no other file can add limits, annotations, volumes or devices to a container, or switch a protection off. Nothing of the host's `/etc/hosts` is copied into containers | C113. Planned; the research script tries it (CF) but has not been run since |
+| 9 | Writes `/etc/openseat/podman-containers.conf` (root's, 0644) with `base_hosts_file = "none"`, the one value of Ubuntu's own file (`default_sysctls`), `http_proxy = false`, `hooks_dir = []` and the annotation `io.openseat.containers-conf` (the set-up's version), and an empty `/etc/openseat/podman-mounts.conf` (root's, 0644). A drop-in for the runtime user's `podman.service` sets `Environment=CONTAINERS_CONF=/etc/openseat/podman-containers.conf` and replaces `ExecStart` with `/usr/bin/podman --log-level=info --default-mounts-file=/etc/openseat/podman-mounts.conf system service`. Then checks the files' owners and modes, that the mounts file is empty, the service's environment (only `CONTAINERS_CONF` and Ubuntu's `LOGGING`), its command, that it has no environment file, and that the manager's environment has no `CONTAINERS_` variable. An API service that runs with another file, another command or another `CONTAINERS_` environment, or that ran before the file changed, is stopped (the socket starts it again; no container stops) | Podman's API reads this file and no other `containers.conf`, so no other file can add limits, annotations, volumes or devices to a container, or switch a protection off. Nothing of the host's `/etc/hosts` is copied into containers | C113. Planned; the research script tries it (CF) but has not been run since |
 | 10 | Writes the set-up's version to `/etc/openseat/podman-setup` | The Hub tests the protections again when the set-up changes | Planned |
 
-The steps run in the order 1, 2, 4, 5, 7, 3, 8, 9, 6, 10: the drop-ins must
-be in place before the manager starts, and the socket's directory before
-the socket.
+The steps run in the order 1, 11, 2, 4, 5, 12, 7, 3, 8, 9, 6, 10: the
+drop-ins must be in place before the manager starts, the runtime root's
+tmpfs before the directories in it, and the socket's directory before the
+socket.
+
+**The order at boot.** The mount unit has no default dependencies and is
+ordered `Before=local-fs.target systemd-tmpfiles-setup.service`; it is
+wanted by `local-fs.target`. `systemd-tmpfiles-setup.service`, which
+applies `/etc/tmpfiles.d/openseat-podman.conf` at boot, runs after
+`local-fs.target`. So when the mount succeeds, the directories `i`, `h`
+and `b` are made on the tmpfs.
+
+When the mount fails at boot, boot goes on (the unit is only wanted), and
+tmpfiles makes `/run/openseat-ctr` with `i`, `h` and `b` on the host's
+`/run`. The runtime user's manager then does not start: its drop-in has
+`RequiresMountsFor=/run/openseat-ctr`, so neither Podman nor any container
+uses the plain directory. The Hub's start check (planned, 4.3-F) reads
+the mount too and refuses a runtime root that is not a tmpfs of its own.
+The likeliest cause is a kernel without tmpfs user quotas, for example
+an older kernel picked at boot: the set-up decides once whether to write
+the quota options, from the kernel it ran on. Run the set-up again on the
+kernel you boot, after removing the plain directories (`rmdir
+/run/openseat-ctr/i /run/openseat-ctr/h /run/openseat-ctr/b`); the set-up
+refuses to mount over a directory that holds anything else.
+`openseat-hub containers check-run-root` prints what the Hub reads of the
+mount.
+
+**A runtime root that is already mounted.** The set-up never remounts it.
+When it is mounted otherwise than the set-up would mount it (an older
+set-up, a kernel that now takes or no longer takes quotas, a `mount -o
+remount` done by hand), the script stops before it changes anything,
+names the options as the kernel shows them, and says what to do: stop
+the Hub, then `systemctl stop 'run-openseat\x2dctr.mount'` (which stops
+every container that uses it), and run the set-up again. It compares
+the unit file with the one it writes and the live mount's flags, limits,
+mode and user quotas with the ones it wants. A drop-in of the mount unit
+(`run-openseat\x2dctr.mount.d/`) is refused, mounted or not: it could
+change what the unit mounts.
 
 **The subordinate range.** The range starts at 1,000,000, or 1,000,000
 plus a multiple of 65,536: the lowest such start where it overlaps no
@@ -115,6 +159,64 @@ user already has a range, the script keeps it if it is one range of
 other range is refused; remove it with `usermod --del-subuids
 --del-subgids` and run the script again.
 
+**The metadata addresses** denied besides the link-local ranges
+(`169.254.0.0/16`, `fe80::/10`), each from its provider's documentation
+as read on 2026-12-05:
+
+| Address | Whose | Source |
+| --- | --- | --- |
+| `fd00:ec2::254` | AWS EC2, the instance metadata service over IPv6 | AWS EC2 user guide, "Instance metadata service" (IPv6 endpoint) |
+| `fd00:ec2::23` | AWS EKS, the Pod Identity Agent, which hands out credentials (its IPv4 address, `169.254.170.23`, is link-local) | Amazon EKS user guide, "Set up the Amazon EKS Pod Identity Agent" |
+| `fd00:a9fe:a9fe::1` | Akamai (Linode), the Metadata service, with a token endpoint and user data (its other IPv6 address, `fe80::a9fe:a9fe`, is link-local) | Akamai TechDocs, "Use the Metadata service API" |
+| `fd20:ce::254` | Google Compute Engine, the metadata server on IPv6-only instances | Google Cloud, "About VM metadata" |
+| `fd00:c1::a9fe:a9fe` | Oracle Cloud, the instance metadata service on IPv6-only VNICs | Oracle Cloud Infrastructure, "Getting Instance Metadata" |
+| `100.100.100.200` | Alibaba Cloud ECS, the metadata service | Alibaba Cloud ECS, "Instance metadata" |
+| `168.63.129.16` | Azure, the WireServer (VM agent, health probes and Azure's DNS) | Microsoft Learn, "What is IP address 168.63.129.16?" |
+| `fd00:42::42` (**not denied**) | Scaleway, the instance metadata service | Seen in a third party's documentation only (cloud-init's Scaleway datasource); no Scaleway page could be read that names it. Its service answers only clients on a privileged source port. Add it yourself on Scaleway (below) |
+
+This is a list of the endpoints known on that date, not a guarantee: a
+provider can add one, and a provider not listed may have its own. Check
+yours, and add an address the list lacks to a drop-in of your own with
+`IPAddressDeny=` on `user-<uid>.slice`. Addresses the list could not
+confirm from a provider's documentation are left out.
+
+On Azure, `168.63.129.16` is also the DNS server. Containers reach DNS
+through pasta, which forwards to the host's resolver. On Ubuntu that is
+systemd-resolved at `127.0.0.53`, and DNS works. On a host whose
+`/etc/resolv.conf` names `168.63.129.16` itself (a host without
+systemd-resolved, such as the RHEL family on Azure), every process of the
+runtime user loses name resolution: containers have no DNS, and Podman's
+own API service cannot resolve a registry either, so image pulls fail.
+Point the host at a local resolver. The host's own services (the VM
+agent, DHCP, the resolver) are not the runtime user's and are not
+touched.
+
+**Allow lists.** systemd lets an `IPAddressAllow=` entry on a slice
+override the `IPAddressDeny=` entries of every unit below it. An allow
+list on the manager's own unit opens nothing while the same rules are
+on its slice, whose own filter still denies; the set-up refuses it
+anyway, which is stricter than needed. The set-up and the address-rules
+script read the `IPAddressAllow=` lists of
+`user@<uid>.service`, of `user-<uid>.slice`, `user.slice` and `-.slice`
+(with the template's drop-ins, as systemd shows them), and refuse to
+finish while one of them allows a denied address. A list that cannot be
+read (its check fails) is refused too. The set-up's own
+`169.254.1.1/32` (pasta's DNS address inside the container's namespace) is
+the one exception. Planned (4.3-F): the Hub reads the same lists before
+it starts a container with network access.
+
+**Loopback is open to the runtime user.** The rules do not deny
+`127.0.0.0/8` or `::1` (the design's decision, C92), and this round does
+not change it. Containers do not reach the host's loopback: pasta runs
+with `--no-map-gw` and forwards no port. But a process of the runtime
+user itself, which is where an escape from a container lands, reaches
+every listener on the host's loopback. On such a host, a service that
+listens on loopback without authentication (a Redis, a memcached, a
+PostgreSQL with `trust` for local TCP, a cloud agent, the Hub's API if it
+listens there) is open to whoever escapes a container. Put such a service
+behind a password, a Unix socket with a mode that keeps `openseat-runtime`
+out, or a host other than this one.
+
 **The directories.** The set-up's own `tmpfiles.d` file makes these. None
 of them is a path of the package.
 
@@ -123,9 +225,9 @@ of them is a path of the package.
 | `/run/openseat-podman` | `openseat-runtime:openseat` | 0750 |
 | `/var/lib/openseat-podman` | `root:root` | 0711 |
 | `/var/lib/openseat-podman/data` | `openseat-runtime:openseat-runtime` | 0700 |
-| `/var/lib/openseat-podman/transfer` | `openseat:openseat-runtime` | 2730 |
+| `/var/lib/openseat-podman/transfer` | `openseat:openseat-runtime` | 3730 |
 | `/var/lib/openseat-podman/logs` | `openseat:openseat-runtime` | 0710 |
-| `/run/openseat-ctr` and its `i`, `h`, `b` | `openseat:openseat-runtime` | 0710 |
+| `/run/openseat-ctr` (its own tmpfs, step 12) and its `i`, `h`, `b` | `openseat:openseat-runtime` | 0710 |
 
 The Hub's own directories (`/var/lib/openseat`, `/run/openseat`,
 `/etc/openseat` and the rest) are not opened to the runtime user in any
@@ -141,11 +243,84 @@ set Podman ignores the system's files under `/usr/share/containers` and
 edit that file, and do not set `CONTAINERS_CONF` or
 `CONTAINERS_CONF_OVERRIDE` anywhere for `openseat-runtime`: what that
 file sets applies to every container the Hub starts, beside what the Hub
-sets. Running the set-up again puts the file back as it prints it. Other
-files of Podman are still read: `mounts.conf`, `storage.conf` and
-`registries.conf`. Do not add to them for `openseat-runtime` either. A
+sets. Running the set-up again puts the file back as it prints it. The system's
+`mounts.conf` is not read either: the service is started with
+`--default-mounts-file` naming the empty file of the set-up. No OCI hook
+runs (`hooks_dir = []`), and no proxy variable of the host is passed into
+a container (`http_proxy = false`). Every container made through the API
+carries the annotation `io.openseat.containers-conf` with the set-up's
+version; one without it was not made under this file. Still read:
+`storage.conf` and `registries.conf` (the system's and the runtime
+user's), and `policy.json`. Do not add to them for `openseat-runtime`. A
 later piece compares each container with what the Hub asked for and
 refuses it if something was added.
+
+Whom this guards against: configuration of the host, of the operator or
+left by accident (a package's hook, a proxy set for the whole host, a
+line in `/etc/containers`). It does not guard against the runtime user
+itself, once compromised: that user can start its own Podman with any
+configuration, and the files of its home are its own. Against that, the
+Hub's checks of each container (planned, 4.3-F) and the bounds of the
+kernel (the user's ids, its control group, the address rules) hold.
+
+**What the annotation proves.** The annotation `io.openseat.containers-conf`
+shows that the set-up's file was read when the container was made. It
+does not show that no other file was read: `CONTAINERS_CONF_OVERRIDE`, set
+for example through the runtime user's `environment.d` after the set-up
+ran, can add keys such as `hooks_dir` and leave the annotation in place.
+The set-up checks the manager's environment once; nothing checks it at
+every start. The guard that holds is the Hub's own comparison of each
+container with what it asked for (planned, 4.3-F, C113(3)); added hooks
+and mounts that `inspect` does not show stay unproven.
+
+**Cron and at.** Whether a user may use cron or at when neither the allow
+nor the deny file exists depends on the implementation:
+
+| Implementation | Neither file exists | What the set-up does then |
+| --- | --- | --- |
+| Debian's and Ubuntu's `cron` | every user may use crontab | makes `/etc/cron.deny` with the runtime user alone, and records that it made it |
+| `at` (Debian's, Ubuntu's, Rocky's) | root alone may use at | nothing |
+| cronie (the RHEL family) | depends on how it was built | nothing; a WARNING says what to check |
+| not installed, or a package the script does not know | unknown | nothing; a WARNING says what to check |
+
+Where the deny file exists, the runtime user is added to it, whatever
+the implementation. Where an allow file exists, the user must not be in
+it, and nothing is added. The set-up records the files it made in
+`/etc/openseat/podman-setup.state`.
+
+A crontab or an at job that already waits for the runtime user runs
+whatever the deny files say afterwards. The set-up refuses one and names
+it: remove it (`crontab -r -u openseat-runtime`, `atrm`) and run the
+set-up again.
+
+**`/transfer` is sticky (3730).** The runtime user may create entries
+there, but may neither remove nor rename the Hub's, and cannot list it.
+
+## The runtime root's limits
+
+`/run/openseat-ctr` holds per container a few small files (the
+environment file, the socket's directory, the hosts and resolver files
+Podman reads). Its limits are derived from the largest counts of the
+kind's configuration (piece 4.3-D): 50,001 space instances and 1,000
+builds at once, at most 8 KiB each, are 399 MiB, plus up to 64 env files
+of 1 MiB being written at once: 463 MiB, rounded up to **512 MiB**. Nine
+inodes per container are 459,009, rounded up to **1,048,576**. Pages of a
+tmpfs are charged to the control group of the writer.
+
+Where the kernel's tmpfs takes user quotas (Linux 6.6 and later; the
+set-up tries a small mount instead of reading the version), every user
+is held to **96 MiB and 196,608 inodes** there. The Hub's user owns the
+three directories of every container and its own files there: 153,067
+inodes at the largest counts, plus a quarter for what the counts do not
+see, rounded up to 196,608. One space's ids can then use less than a
+fifth of the blocks and 19% of the inodes. Without user quotas, or with
+other limits than these, the Hub's check (`openseat-hub containers
+check-run-root`, and at start in 4.3-F) says so. Without user quotas the set-up prints a
+WARNING. Then only the total bound holds: one space can fill the runtime
+root, and other spaces' instances and builds then fail to start until
+it is emptied. The host's own `/run` is not touched either way. Nothing
+can be forged by filling it: every file there that the Hub reads is made
+by the Hub in a directory of its own (C115(1)).
 
 ## The system-call filter
 
@@ -161,7 +336,24 @@ pipeline still worked (UNS3). Tried on both architectures.
 `scripts/seccomp.sh` makes the file from the Ubuntu 24.04 package
 `golang-github-containers-common` 0.57.4+ds1-2ubuntu0.2, pinned by its
 SHA-256, which is where Podman 4.9.3 on Ubuntu takes its filter from. CI
-checks that the file in the package is what the script makes.
+checks that the file in the package is what the script makes, and the
+file's own SHA-256 is pinned in `scripts/verify-release.sh`, which
+`build-release.sh` and `verify-release.sh` compare with what they
+package. The filter holds rules for **x86_64 and aarch64 only**: the
+packaged Podman supports others, but they were not tried, and
+`seccomp.sh --check` refuses a file that names another architecture.
+
+What the pin proves: that the packaged file is byte for byte
+`packaging/seccomp.json` of the tree the release was built from, and, in
+CI, that this file is what the script makes from the pinned Ubuntu
+package. It proves nothing about a tree that never passed CI: the pin
+lives in the same tree, and the script's write mode rewrites both. So
+`seccomp.sh --check` and `verify-release.sh` also check what the filter
+means, without the download: the default action is `SCMP_ACT_ERRNO`; the
+architectures are exactly x86_64 and aarch64; `unshare` has exactly one
+rule, `EPERM`; `clone3` exactly one, `ENOSYS`; and `clone` exactly the one
+rule that allows it with `CLONE_NEWUSER` clear. `verify-release.sh` says
+when it skips this check (no `dpkg-deb` or no `jq`).
 
 ## When the host's addresses change
 
@@ -176,14 +368,441 @@ bash podman-rules.sh
 ```
 
 It applies at once to new connections; nothing restarts (tried: N6-b).
-Planned: before it starts a container with network access, the Hub
-compares the host's addresses with the rules, and refuses the start while
-one is missing, naming the address and this command. Containers that run
-keep running.
+Before it starts a container with network access, the Hub reads the
+rules in force (`systemctl show`, no privilege needed) and compares them
+with the host's addresses and the metadata addresses; it refuses the
+start while one is missing, or while an allow list on the way opens what
+the rules deny, naming the address or the entry and this command
+(`backend.runtime_refused`). Containers that run keep running.
 
 The rules for IPv6 addresses were not tried: the runners had no IPv6
-route. On a host with IPv6, the Hub's own test of the network decides
-(planned).
+route. On a host with IPv6, the establishment's probe of the allowed
+network decides: it tries each address of the host, IPv6 ones included.
+
+**A limit: addresses that change by themselves.** IPv6 temporary
+addresses (privacy extensions) rotate, often daily, and an address from
+a provider's DHCP may change. The rules hold the addresses at the time
+they were printed, so a new address is reachable from containers until
+the rules are printed and run again. The Hub cannot change the host's
+rules itself. The Hub compares the rules in force with the host's
+addresses before each start of a container with network access. On a
+host with rotating addresses, switch temporary addresses
+off for this purpose (`net.ipv6.conf.*.use_tempaddr = 0`) or expect such
+refusals.
+
+**What the rules cover.** They are on the runtime user's manager and on
+its slice: everything it starts, and its sessions. Its cron and at jobs
+are refused (step 11). A system unit that root starts as that user
+(`systemd-run --uid`, a unit file with `User=`) lies in `system.slice`,
+outside both, and is not covered by them: only root can make one.
+
+The units the scripts themselves start as the runtime user (the undo's
+Podman calls, the set-up's writes in that user's home, and the recovery
+command below) carry rules of their own: `IPAddressDeny=any`, since
+none of them needs an address, and `RuntimeMaxSec=600`, since that
+user can hold Podman's lock and would otherwise make root's script wait
+for ever. Such a process can still read and write what the runtime user
+can: its home with Podman's storage and its configuration, its runtime
+directory `/run/user/<uid>` with its bus, the kind's trees as that user,
+and what the host lets every user read. It can reach Unix sockets that
+user may open. It reaches no address, loopback included.
+
+## The backend at work
+
+What the backend does on a host with the set-up (piece 4.3-F). Planned:
+none of it has run on a real host yet. The tests run it against a fake
+Podman (`crates/openseat-exec/tests/podman_fake.rs`); the checks that
+need a real one are in `scripts/podman-tests.sh`.
+
+**At the Hub's start and in `openseat-hub check`**, in this order. Any
+refusal is `backend.runtime_refused`, and a socket that does not answer
+`backend.runtime_unavailable`; either way every protection stays
+`Pending` and the backend starts nothing.
+
+1.  The socket's directory (named `openseat-…`, the runtime user's and the
+    Hub's group, nothing for others, no access-control list), the socket
+    and the user that serves it: the runtime user, never root and never
+    the Hub's own user.
+2.  The runtime root, the kind's trees and their modes, the set-up's
+    files and version, the runtime user's groups.
+3.  Podman's answers: rootless, cgroup v2 with the systemd manager, the
+    `cpu`, `memory` and `pids` controllers, an id mapping that covers 1 to
+    65,536, no enforcing SELinux, and Podman 4.9.x (another version only
+    when `accept_version` names it exactly, with a warning).
+4.  The seccomp filter; the stored container-side ids against
+    `space_uids` and `build_uids`.
+5.  The protections, each tried from inside a probe container: no user
+    namespace and the Hub's filter, the Hub's paths not there, the image
+    read-only, the container's own id, another space's runtime directory
+    closed, the CPU quota, memory and process limits, only `lo` without a
+    network. With an allowed network the probe tries a listener the Hub
+    opens on the host (its addresses and loopback, through the container's
+    loopback and the gateway) and the metadata addresses: if anything is
+    reached, `allow` is refused on this backend until the address rules
+    are in force, and the note says so. Each target must answer: a host
+    address or a metadata address counts as not reached when the
+    connection is refused by the filter (`EPERM`, `EACCES`), gets no
+    answer (`ETIMEDOUT`) or has no route. Through pasta the filter refuses
+    pasta's own connection, and the container sees no answer at all, never
+    `EPERM` (Podman 4.9.3, both architectures). A reset
+    (`ECONNREFUSED`) or a failure without an error number is not judged:
+    the protection stays pending and `allow` refused. Without a listener
+    of the Hub (the host's addresses cannot be read, or none can be
+    bound) nothing is judged either: the metadata addresses alone do not
+    show that the host is closed. The memory probe's first process
+    allocates nothing: a child takes the memory and reports each MiB it
+    holds, and the probe counts as limited when that child was killed
+    after it held at least half the limit and the `oom_kill` count of the
+    probe's own cgroup rose meanwhile. Podman 4.9.3 did not set
+    `OOMKilled` for a probe killed at its limit; it is taken only when the
+    whole probe was killed (exit 137, no answer). Any other end leaves the
+    protection pending, and its reason carries the probe's answer and
+    Podman's state of the probe.
+    The fs probes and the conformance suite's placed paths show that
+    another space's files are not mounted in a container, not that the
+    kernel would refuse them; the refusal is shown only by the probe
+    that tries to write into another space's runtime directory.
+
+**The record.** At a Hub start the backend compares the record of its
+last establishment with the host. Its key is
+`podman <version>; setup <version>; inputs <digest>`, where the digest
+covers what could change an answer: the set-up's record, Podman's
+configuration and mounts file, the seccomp filter, the entry's
+configuration and images, the host's addresses, the start of the
+runtime user's manager and the boot. An answer that was not tested is
+never taken from the record: it is tried again at every start. The same Hub version and the same key take the
+record's protections, and no probe container is started (one is made,
+inspected and deleted to read the service's limits). Any part of the
+key changed alone probes again. `openseat-hub check` takes the record
+too; `openseat-hub check --again` probes again and stores nothing, so
+the Hub's next start still compares with the record it made itself.
+
+**Sources of liveness.** The backend decides that an instance's
+processes are gone from three sources: `/proc` (the conmon process and
+its start time), a signal 0 to that process, and the instance's cgroup
+scope below the runtime user's manager. Each source is tried before it
+is used: against a probe that sleeps, or a running instance. A source
+that does not see the probe is not used. With no source left the kind is
+refused, and the note names the unit settings that hide them
+(`ProtectProc=`, `PrivatePIDs=`, `ProtectControlGroups=`). The packaged
+unit keeps `ProtectProc=invisible`: the signal and the cgroup scope
+still see. It also gives the Hub write access to the kind's two roots
+(`ReadWritePaths=-/run/openseat-ctr -/var/lib/openseat-podman`, each
+ignored where the set-up was not run); `openseat-hub check` says when
+either is not writable. A container is deleted by force only when the cgroup source
+is in use.
+
+**The installation's label.** The first start makes the file
+`podman-installation-id` in the Hub's data directory, written whole (a
+temporary file linked to its place, so two starts at once read the same
+id); the containers of
+this Hub carry the label `hub-<id>` from it. A change of the data
+directory's spelling keeps every container. A container with the
+`openseat.` labels but another installation's label is foreign: the
+note names it, its space is not started, and its space's removal fails
+until it is removed by hand.
+
+**Probe containers** carry a label naming the process that made them
+(its id, its start time and a random part). The probes of
+`openseat-hub check` before the first start carry the fixed
+installation label `hub-check`, never one of their own, and the Hub's
+housekeeping removes those whose maker is gone. The reserve of probe
+containers is counted per process, so a `check` beside a running Hub
+can have up to twice that many at once. A service started later
+without the set-up's flags is not seen until the record's key changes:
+the drift check reads files, not the running service's options. Housekeeping removes the
+probes of a maker that is gone, and the probe directories and logs that
+are older than 15 minutes and not held by a running probe.
+
+**Instances.** Each instance is one container, `openseat-<instance id>`,
+labelled with the Hub's label and the instance's metadata, run as its
+space's own container-side id. Its bundle is copied into the kind's
+`data` tree for this instance alone, read-only, and removed when it
+stops. The Hub's paths in the command, the environment and the working
+directory are put in the container's paths. A start with an id that
+a running instance or a container of this Hub already holds is refused
+before anything is made, and touches nothing of that instance. A stop
+sends TERM, waits for the rest of the grace period counted from the
+request, then sends KILL; the container is deleted after it ended.
+The secrets go in the
+environment file of its runtime directory, which the shim reads and
+removes; they are not in the container's configuration.
+
+**Gone only on evidence.** An instance is gone when Podman says it
+exited or does not know it. When its conmon process is gone, the Hub
+deletes the container and counts the instance lost only once its scope
+has no process left; until then it is "not decided", and nothing replaces
+it. Before such a delete a note of its scope goes into
+`podman-deleted/<instance id>` in the Hub's data directory, which no
+container mounts, so that a Hub started later still waits for that
+scope instead of taking the missing container as gone; the housekeeping
+removes the note with the runtime directory once the scope is empty. An
+access list or a note that cannot be read is "not decided" too. An API
+that does not answer loses nothing. When the runtime user's
+manager restarted (the socket is served by another process than before),
+the backend looks at every instance again in the same way, and the note
+says so with the command below: one whose conmon still runs is kept,
+one that cannot be told is "not decided".
+
+**A space's removal** finds what is the space's by ownership: its
+containers by its label (this Hub's only), the runtime and socket
+directories that give its host id an entry, and its files in the kind's
+trees by their owner. While it runs, a start of that space is refused
+("being removed"); the mark ends with the removal. A foreign container
+of the space fails the removal, and the space is kept. The space's runs
+go with it: their log servers stop, and the Hub's notes and scratch of
+them are removed; while a note still names the space, the removal's
+second look refuses.
+
+## Images
+
+An image is where an app's environment is built and where the app runs.
+The operator builds or loads each image as the runtime user and lists it
+in `[[images]]`. The Hub never pulls an image: one that is not in the
+runtime user's storage is `backend.image_missing`.
+
+**The image contract.** An image the Hub can use:
+
+*   runs the Hub's shim, which is mounted into every container: a glibc
+    or musl system with `/bin/sh` is enough, and the image's own entry
+    point and command are not used;
+*   is built for the host's architecture and for Linux, as the runtime's
+    inspect of the image says (`Architecture`, `Os`);
+*   has each interpreter `[[images]]` lists for it, at the path given,
+    reporting that version to `--version`;
+*   has each tool it lists, as a program named after the tool in the
+    directory given; a Python environment needs the tool `uv`;
+*   carries no label that begins with `openseat.`, and labels of at most
+    16 KiB.
+
+A small example, built as the runtime user. What it copies is pinned by
+digest, so that a rebuild gives the same image:
+
+```text
+FROM docker.io/library/python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+COPY --from=ghcr.io/astral-sh/uv:0.8.0@sha256:5778d479c0fd7995fedd44614570f38a9d849256851f2786c451c220d7bd8ccd /uv /opt/uv/uv
+```
+
+```toml
+[[images]]
+name = "python"
+reference = "localhost/openseat-python:1"
+python = [{ version = "3.12", path = "/usr/local/bin/python3.12" }]
+tools = { uv = "/opt/uv" }
+```
+
+**The self-test.** When the backend first sees an image id, it starts a
+container of the role `selftest` from it: no network, the probes' id, its
+own runtime directory and log. The shim inside runs
+`<interpreter> --version` and `<tool>/<name> --version` and writes what
+it found to the log (at most 256 KiB are read): the image's `os-release`
+and each answer. The image is `unusable` when the runtime's inspect of
+the id names another architecture or system than the host's (what a
+program inside the image says of itself is not evidence), the shim gave
+no answer, an interpreter is missing or reports another version, or a
+tool does not run. Its platform (the `ID` and `VERSION_ID` of its
+`os-release`, each cut to 64 printable characters, and the architecture)
+is what its environments are built for.
+
+**The record of an image id.** The verdict is stored with what it was
+judged on, one file per id in `<data dir>/podman-images/<id>.json`: the
+`[[images]]` entry as it was when the id was first seen, the inputs of the
+judgement (that entry, the host's architecture and the self-test's
+version), and the verdict. An id is examined once per verdict: again only
+when its inputs changed, at `openseat-hub check --again`, or when the
+file cannot be read. A self-test the runtime refused or that failed for a
+reason of the Hub's own decides nothing and is not stored; the next look
+tries again. Builds and starts take the interpreters, the tools and the
+paths from this record, never from today's configuration: an entry that
+now says otherwise for an id already recorded is said at the start and in
+`check`, and the record is kept; to use the new values, build an image
+with them (it has a new id) and rebuild the spaces onto it. Two entries
+that resolve to one id are refused, naming both.
+
+The Hub records each image id it finds in the store, at its start and
+before each deployment to the backend: its name, its platform, and the
+interpreters and tools of the record. (Piece 4.3-I adds `admin images`; it
+keeps this: images are recorded at the start and at deployments, not on a
+schedule of their own.)
+
+**`check`** resolves every listed image, self-tests those not examined
+under its own label, prints each with its verdict and what its entry now
+says otherwise, and stores nothing. An image a deployment cannot use is a
+problem of the check.
+
+**The choice.** A deployment to the backend takes the image the project
+file names (`[backend] image`, see [project-file.md](./project-file.md)).
+Without one, it takes the first usable image, in the order of
+`[[images]]`, with a Python (or R) interpreter that matches what the
+bundle's lockfile asks for, or `[runtime] python`. The errors:
+
+| Error | When |
+| --- | --- |
+| `backend.image_unknown` | No `[[images]]` entry has the name the project file gives. |
+| `backend.image_unusable` | The image failed its self-test; the message says why. |
+| `backend.image_missing` | The image is not in the runtime user's storage, also when an environment or an instance built on it is used again. |
+| `restore.interpreter_unavailable` | No usable image has a matching interpreter; a lockfile that names its language without a version needs an image with that language. |
+| `backend.image_unusable` | An R bundle (no R image has been tried on this kind yet), at plan. |
+| `plan.tool_unavailable` | The content type runs build steps of its own, which this kind does not run yet, at plan. |
+
+The version records the image's id, and its instances run in that image.
+
+## Environments
+
+An environment is built in its image, in place, in
+`<runtime root>/data/envs/<key>`. The image's id is part of the key, so
+another image is another environment.
+
+1.  The Hub writes the build's project (the lockfile, the project file of
+    a `uv.lock` and the launch scripts) into
+    `<data dir>/podman-builds/<build>`. Maintenance copies it into a
+    scratch tree `data/envs/build-<build>` and makes `data/envs/<key>`.
+    Both belong to the build's own container id: the lowest id of
+    `build_uids` that no build holds.
+2.  The build's proxy listens on a socket in `<runtime root>/b/<name>`
+    that only the build's id may use. A build container has no network.
+    `shim relay` inside listens on `127.0.0.1:3128` and passes each
+    connection to that socket, so the proxy and its `allowed_hosts` are
+    the build's only way out. The build's output goes to a second socket
+    there (`l`), which the Hub reads into the build's log
+    (`<data dir>/logs/openseat-build-<build>.log`, never mounted) and
+    passes on line by line; past 16 MiB it is cut, with a line saying so.
+    The only writable mounts of a build are the environment being made and
+    its scratch tree; each step's variables come in a file of the scratch
+    tree, which the shim reads and removes.
+3.  Each step (`uv venv`, then `uv sync` or `uv pip sync`, then the launch
+    scripts copied in by the image's Python) runs in a container of its
+    own. Each container is checked against its plan before it starts,
+    and deleted after it ends. All steps together have `builds.timeout`.
+    A build container has `builds.memory` and `builds.cpu`.
+4.  Maintenance's `finish-build` checks the tree and makes it the runtime
+    user's and read-only. Then the Hub writes its record in
+    `<data dir>/podman-envs/<key>.json`.
+
+A failed build removes everything it made. A build the Hub's stop cut
+off leaves a note (`<data dir>/podman-envs/building-<key>.json`); the
+next build or removal of the key, the housekeeping, or the Hub's next
+start removes what it made. A build's id and slot are let go last, once
+its containers are confirmed gone and what it made is removed; until
+then another build takes the next id. After a restart, the ids that
+notes and build containers still name are reserved until the
+housekeeping has removed them; they are read before any id is lent,
+also to the establishment's probes shaped as a build, and when they
+cannot be read the establishment is undecided. The housekeeping also
+deletes again a build container whose delete failed, and sweeps the
+projects, socket directories and logs of builds that no note names. A
+build's scratch tree is made after its note is written and the note is
+removed after the scratch tree, so each scratch tree has a note to find
+it by. Instances mount the
+environment read-only.
+
+A record of an environment that cannot be read, or an answer of
+maintenance other than "there" or "not there" when a finished tree is
+checked, is an error that removes nothing. A finished environment is
+removed only by the removal the Hub asks for, which holds the key's lock
+to its end; asked of a backend that is not established, that removal is
+an error. Build containers carry their space's label: a build of a space
+whose removal began is refused, and a removal fails while a build's note
+names its space.
+
+**The builds' own probes.** The builds' protections are established by
+probes shaped as a build: run as an id of `build_uids` that no build
+holds, without network, with a directory of sockets of the Hub's mounted
+read-only. Besides the instances' attempts (but the read-only binds, as a
+build writes its environment), `build-outside` tries a direct connection
+to the host's listeners and the metadata addresses, which must fail
+(`ENETUNREACH`, `EHOSTUNREACH`, `EPERM`, `EACCES` or `ETIMEDOUT`), and
+`build-relay` connects to the build's socket, which must be reached. A
+protection whose build probe did not run, or could not decide, is pending
+for builds; a Hub start then probes again.
+
+Only the cache strategy `none` exists: each build has a cache of its own.
+Not yet on this backend, each refused when the deployment is planned: R
+environments (`backend.image_unusable`), the build steps of a content
+type (`plan.tool_unavailable`); and resolutions of a bundle without a
+lockfile. A hold for replacing an environment is refused: nothing is
+moved aside on this kind, and the kind never answers that an
+environment's platform changed (the image's id is in the key).
+
+## Runs
+
+A run (a job) is one container, `openseat-<instance id>`, like an
+instance's. It carries the Hub's label, its space, its instance id, its
+version and its run id (`openseat.run`). It runs as the space's own
+container-side id, in the image its version records, with that image's
+tools, and with the same shape as an instance: the same limits, network
+rules, no capabilities, the same `/tmp` and runtime directory. So the
+instances' probes cover runs too, and runs have no protection of their
+own.
+
+1.  **The note.** Before anything is made, the Hub writes a note of the
+    run in `<data dir>/podman-runs/<run>/`, which no container mounts:
+    the run's space, instance id and time limit. The note is the record
+    that the run was started, and it names the run for its space's
+    removal. It is removed last.
+2.  **The working copy.** The Hub makes the copy of the bundle and the
+    parameters' values in its own scratch, and maintenance copies it into
+    `<runtime root>/data/runs/<run>/work`, owned by the space's id. A run
+    without a working copy gets its own read-only copy of the bundle, as
+    an instance does. Its output directory, `data/runs/<run>/output`, is
+    the space's and starts empty.
+3.  **The log.** The Hub listens on a socket, `l` in the run's socket
+    directory (mounted read-only), and appends what comes to the run's
+    log file. No file of the Hub's is writable in the container. Past
+    65 MiB the log is cut, with a line saying so; this is above the
+    runner's limit of 64 MiB, so the runner sees the log go over its
+    limit and stops the run first.
+4.  **The time limit.** The shim ends the workload at the run's limit
+    (TERM, then KILL after 5 seconds). If the Hub still finds the run
+    going 30 seconds after that, it kills the run itself and notes that
+    it did.
+5.  **The end** is decided from Podman's state of the run's container:
+    its exit status, whether Podman saw a kill for memory, and its start
+    and end times. The Hub adds what it knows itself: kills for memory in
+    the run's scope, and its notes of a stop or of its own kill at the
+    limit. The shim's exit record is only a claim of the space; it counts
+    only where Podman's status agrees with it. A run that was killed
+    because of memory is `oom_killed`; one ended at its limit, after
+    running at least that long, is `timed_out`; one the Hub stopped is
+    `stopped`; status 0 is a success. The end is written into the note
+    before it is answered, and the same answer is given from then on. A
+    run Podman does not know is lost.
+6.  **The output** of a run that succeeded and is to be kept is packed by
+    maintenance into an archive, unpacked by the Hub into the run's
+    output directory, owned by the Hub, and checked again there by the
+    Hub's own rules. An output with a link leading out, a pipe, a
+    set-user-id file or a hard link is refused, naming the entry, and
+    nothing outside it is touched. An output over `limits.output_size` or
+    `limits.output_files` is refused as too large.
+7.  **Removal** deletes the container, stops the log server, and removes
+    the runtime and socket directories, the run's trees and copy, the
+    Hub's scratch, and then the note. The log stays, for the runner's own
+    retention.
+
+**A run outlives the Hub.** The run does not depend on the Hub's
+process. When the Hub stops, the shim keeps the workload running, and
+keeps reading its output. While nothing listens on the log socket, that
+output is lost; the shim counts the bytes and tries to connect again at
+most once a second, when the workload writes. The Hub that starts next
+listens again at its first look at the run. On its next connection the
+shim first writes a line: `openseat-shim: N bytes of the log were lost
+while nothing listened`. So the loss window is from the Hub's stop until
+the first write of the workload at least one second after the new Hub
+listens. If the workload ends while nothing listens, the shim tries once
+more before it exits. A run that is still going when the new Hub looks
+is judged as before (its limit included); one that ended meanwhile reads
+its end from Podman.
+
+**The cost of the copies (K-15).** The working copy exists twice for a
+moment: in the Hub's scratch and in the kind's tree, and the Hub's
+scratch copy is removed once it has crossed. A kept output exists up to
+three times for a while: in the kind's tree, as an archive in an
+operation directory, and in the Hub's output directory. The archive is
+removed as soon as it is unpacked, and the run's tree when the run is
+removed. Each copy takes time as well as disk. The output's limits
+(`limits.output_size` and `limits.output_files`) bound the copy, and
+each crossing may take at most 10 minutes. Leave room on the disk for
+about twice the largest output you allow.
 
 ## When Podman refuses to work after a restart
 
@@ -200,12 +819,24 @@ openseat-hub containers recover --print
 It prints one line:
 
 ```text
-systemd-run --quiet --wait --pipe --uid=openseat-runtime -p Environment=XDG_RUNTIME_DIR=/run/user/<uid> -p Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus -p WorkingDirectory=/ /usr/bin/podman system migrate </dev/null
+systemd-run --quiet --wait --pipe --collect --uid=openseat-runtime -p IPAddressDeny=any -p RuntimeMaxSec=600 -p Environment=XDG_RUNTIME_DIR=/run/user/<uid> -p Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus -p Environment=CONTAINERS_CONF=/etc/openseat/podman-containers.conf -p WorkingDirectory=/ /usr/bin/podman --default-mounts-file=/etc/openseat/podman-mounts.conf system migrate </dev/null 2>&1 | tr -cd '[:print:]\n'
 ```
 
-It runs Podman as the runtime user, as a service of the system, with no
-terminal of root's. Whatever that user's configuration says can act only
-as that user. Tried (R3-recover).
+It runs Podman as the runtime user, as a service of the system, with the
+same configuration file and mounts file as the API service, so that it
+sees the same store. Whatever that user's configuration says can act only
+as that user, reaches no address, and ends after ten minutes (see "What
+the rules cover"); `--collect` leaves no failed unit behind. Its
+standard input is `/dev/null` and its output goes through a pipe: with
+`--pipe`, systemd hands the service the caller's descriptors 0, 1 and 2.
+A descriptor of root's terminal in a process of the runtime user would
+let that user read what root types, write to the terminal directly, and
+change its settings. (Typing into root's shell with `TIOCSTI` is not
+the danger: the service has no controlling terminal, and the kernel
+refuses that without `CAP_SYS_ADMIN`.) Through the pipe it holds none;
+`tr` drops control characters, so its output cannot drive root's
+terminal either. The exit status shown is `tr`'s; read Podman's output.
+Tried (R3-recover), with an earlier form of this line.
 
 ## The undo
 
@@ -214,12 +845,25 @@ openseat-hub containers setup --print --undo > podman-undo.sh
 bash podman-undo.sh
 ```
 
-It removes the Hub's containers (those with the label `openseat.hub`),
-stops Podman's API service, turns lingering off, and removes the two
-directory trees, the socket's directory, the `tmpfiles.d` file, the two
-drop-ins, the two drop-ins in the runtime user's home that the set-up
-wrote, `/etc/openseat/podman-containers.conf` and
-`/etc/openseat/podman-setup`. Everything under
+It removes the Hub's containers (those with the label `openseat.hub`;
+Podman is run with the API service's configuration file and mounts file,
+so that it sees the same store), stops Podman's API service, turns lingering off, stops the runtime
+user's manager and waits until it has no process (and so for the
+manager of every other user id whose drop-ins of the set-up's it finds,
+also when the user is gone: `userdel -f` leaves a lingering manager and
+its containers running), then removes the
+drop-ins in its home that the set-up wrote and the socket's link, its own
+lines in `/etc/cron.deny` and `/etc/at.deny` (and no other line; the file
+itself only when the set-up made it, as its state file records, and
+nothing else is left in it), stops,
+disables and removes the runtime root's mount unit, then the two
+directory trees, the socket's directory (the one the set-up's
+`tmpfiles.d` file names, and only when it is the runtime user's), the
+`tmpfiles.d` file, the set-up's drop-ins for `user@<uid>.service` and
+`user-<uid>.slice` (found by the set-up's mark on their first line, for
+every numeric id, so also when the user is already gone),
+`/etc/openseat/podman-containers.conf`, `/etc/openseat/podman-mounts.conf`,
+`/etc/openseat/podman-setup` and `/etc/openseat/podman-setup.state`. Everything under
 `/var/lib/openseat-podman` is removed with it, the spaces' data included.
 
 It leaves the user `openseat-runtime`, its group, its home (with Podman's
@@ -231,10 +875,13 @@ userdel --remove openseat-runtime
 groupdel openseat-runtime   # if it is left
 ```
 
+Remove the home with the user (`--remove`): a set-up run later refuses
+to make the user again over an old home.
+
 Then check `/etc/subuid` and `/etc/subgid`.
 
 The Hub's own directories are not touched. Links the Hub made from its log
-directory into `/var/lib/openseat-podman/logs` (planned) are left behind,
+directory into `/var/lib/openseat-podman/logs` are left behind,
 pointing nowhere.
 
 In the research runs the undo, done by hand, left every path of the
@@ -242,12 +889,41 @@ package as it was before the set-up (ZU1).
 
 ## What was not tried
 
+*   Images and environments (piece 4.3-G) on a real Podman: the
+    self-test, a build with `uv` through the relay and the proxy,
+    `finish-build` on a real environment, and an instance that runs in
+    it. They were tried against the fake Podman only.
+    `tests/research/podman-43f.sh` holds the real checks (`IMG-*` and
+    `ENV-*` lines).
+
+*   Runs (piece 4.3-H) on a real Podman: a run's end as Podman reports
+    it (its exit status, its times and its word on a kill for memory),
+    the log socket across a Hub restart, a log over its cap, and the
+    output's crossing. They were tried against the fake Podman only.
+    `tests/research/podman-43f.sh` holds the real checks (section `RUNS`,
+    `RUN-*` lines).
+
+*   The backend of piece 4.3-F on any host with Podman: everything in
+    "The backend at work" was tried only against a fake Podman, the
+    sources of liveness and the cgroup paths Podman reports included.
+    `scripts/podman-tests.sh` (and `tests/research/podman-43f.sh`) holds
+    the checks that need a real one; neither has run yet.
 *   This script, as printed, on any host. The research script runs it
-    (section Z, twice, and ZU), but has not yet been run since.
+    (section Z, twice, and ZU), but has not yet been run since. Until
+    the CI job `podman` of piece 4.3-F exists, the set-up runs only in
+    the research job, not in `scripts/host-tests.sh`.
 *   Step 9 (C113): that a container made through the API takes nothing
-    from the runtime user's own `containers.conf`, and whether Podman's
-    `info` names the file. The research script's section CF tries both
+    from the runtime user's own `containers.conf`, the system's
+    `containers.conf` and `mounts.conf`, a hook or a proxy, and that it
+    carries the annotation. The research script's section CF tries these
     but has not been run.
+*   Steps 11 and 12, the slice's rules, the refusal of allow lists, the
+    refusal of waiting cron and at jobs, and the tmpfs's limits and user
+    quotas (sections N6 and RQ of the research script).
+*   cronie, and any cron or at but Debian's and Ubuntu's.
+*   A boot where the runtime root's mount fails.
+*   The metadata addresses but AWS's and the link-local ones: no runner
+    of another provider.
 *   A real reboot of a host with the backend.
 *   IPv6 address rules; a firewall; a real local network.
 *   SELinux; Debian 13 and Podman 5; hosts of the RHEL family.

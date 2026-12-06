@@ -6,20 +6,39 @@
 //! shim probe open <path>...        each path opened for reading, and what it is
 //! shim probe write <dir>...        in each directory, a new file of a random name made, then removed
 //! shim probe alloc <MiB>           that much memory allocated and touched
+//! shim probe memory <MiB>          `alloc` in a child, one byte to the parent per MiB held;
+//!                                  the parent allocates nothing, waits for it, and reads
+//!                                  `oom_kill` of its own cgroup's `memory.events` before and after
 //! shim probe fork <n>              n processes started and held
 //! shim probe cpu                   the cgroup's `cpu.max`
 //! shim probe connect <socket>...   each Unix socket connected to
 //! shim probe net <addr:port>...    each address connected to, 3 s at most
 //! shim probe links                 the network interfaces the container has
+//! shim probe userns                unshare(0), then unshare(CLONE_NEWUSER)
+//! shim probe limits                the soft and hard limits of open files and processes
+//! shim probe sleep <s>             stays alive that many seconds (60 at most), answering first
+//! shim probe labels <socket>...    the container's labels read from inside: `/run/.containerenv`
+//!                                  holding `openseat.`, then each socket of the runtime's API
 //! ```
+//!
+//! `--out <file>` before the mode appends the object to that file instead
+//! (opened with `O_WRONLY | O_APPEND | O_NOFOLLOW`): a probe container's
+//! log driver is `none`, so the Hub reads the answer from a file of its
+//! own that the container has mounted (4.3-F). `userns` tells the kind's
+//! seccomp filter from Podman's default: the kind's refuses `unshare`
+//! whatever its flags, Podman's allows `unshare(0)`.
 //!
 //! Each prints one JSON object on standard output and ends with 0; an
 //! attempt that is refused is a result, not a failure. Arguments it does
 //! not understand end it with 2. Each attempt says what the kernel
 //! answered, not what that means: `ok`, and on failure `errno` (the
-//! number) and `errno_name` (such as `EROFS`), beside the message. Nothing
-//! is followed: `open` uses `O_NOFOLLOW | O_NONBLOCK`, so a link or a pipe
-//! is a result. `write` makes its own file, `.openseat-probe-<32 hex
+//! number) and `errno_name` (such as `EROFS`), beside the message. No
+//! link is followed, in any component of a path: `open`, `write` and
+//! `ids` resolve their paths with `openat2(RESOLVE_NO_SYMLINKS)` (one
+//! component at a time with `O_NOFOLLOW` on a kernel without `openat2`),
+//! and a link anywhere is refused with `ELOOP` and `"refused":"link"`
+//! (`"dir_refused":"link"` for `ids`). `open` also uses `O_NONBLOCK`, so a
+//! pipe is a result. `write` makes its own file, `.openseat-probe-<32 hex
 //! digits>`, with `O_CREAT | O_EXCL | O_NOFOLLOW` in a directory opened
 //! with `O_DIRECTORY | O_NOFOLLOW`, and removes it through that directory:
 //! nothing the image put at a name can stand in for the answer, and only
@@ -30,29 +49,43 @@
 //! `docs/platforms.md` ("The shim").
 
 use crate::json;
-use rustix::fs::{FileType, Mode, OFlags};
+use rustix::fs::{FileType, Mode, OFlags, ResolveFlags};
+use rustix::io::Errno;
 use std::ffi::OsString;
 use std::io::Read;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-const USAGE: &str = "`probe` takes `ids <dir>`, `open <path>...`, `write <dir>...`, \
-    `alloc <MiB>`, `fork <n>`, `cpu`, `connect <socket>...`, `net <addr:port>...` or `links`";
+const USAGE: &str = "`probe` takes [--out <file>] and `ids <dir>`, `open <path>...`, \
+    `write <dir>...`, `alloc <MiB>`, `memory <MiB>`, `fork <n>`, `cpu`, `connect <socket>...`, \
+    `net <addr:port>...`, `links`, `userns`, `limits`, `sleep <s>` or `labels <socket>...`";
+
+/// Where the answer goes when `--out` names a file.
+static OUT: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 
 /// The most memory `alloc` takes: 64 GiB.
 const MAX_ALLOC_MIB: usize = 64 * 1024;
 /// The most processes `fork` starts.
 const MAX_FORK: usize = 4096;
+/// The longest `sleep`.
+const MAX_SLEEP: u64 = 60;
+/// Where Podman tells a container about itself.
+const CONTAINERENV: &str = "/run/.containerenv";
 
 /// The fields of a failure: the error number and its name when the kernel
 /// gave one, and the message.
 fn error_fields(e: &std::io::Error) -> String {
     match e.raw_os_error() {
         Some(n) => format!(
-            ",\"errno\":{n},\"errno_name\":{},\"error\":{}",
+            ",\"errno\":{n},\"errno_name\":{},\"error\":{}{}",
             json::string(&format!("{:?}", nix::errno::Errno::from_raw(n))),
-            json::string(&e.to_string())
+            json::string(&e.to_string()),
+            if n == Errno::LOOP.raw_os_error() {
+                ",\"refused\":\"link\""
+            } else {
+                ""
+            }
         ),
         None => format!(",\"errno\":null,\"error\":{}", json::string(&e.to_string())),
     }
@@ -88,8 +121,28 @@ fn kind(mode: u32) -> &'static str {
 }
 
 fn print(mode: &str, fields: &str) -> u8 {
-    println!("{{\"probe\":{}{fields}}}", json::string(mode));
+    let line = format!("{{\"probe\":{}{fields}}}\n", json::string(mode));
+    match OUT.get() {
+        Some(mut file) => {
+            use std::io::Write;
+            if let Err(e) = file.write_all(line.as_bytes()) {
+                eprintln!("openseat-shim: cannot write the probe's answer: {e}");
+                return 1;
+            }
+        }
+        None => print!("{line}"),
+    }
     0
+}
+
+/// Opens `--out`'s file for appending, never following a link.
+fn open_out(path: &OsString) -> std::io::Result<std::fs::File> {
+    let fd = rustix::fs::open(
+        path.as_os_str(),
+        OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(std::fs::File::from(fd))
 }
 
 fn each(mode: &str, targets: &[OsString], attempt: impl Fn(&str) -> std::io::Result<String>) -> u8 {
@@ -109,6 +162,24 @@ fn each(mode: &str, targets: &[OsString], attempt: impl Fn(&str) -> std::io::Res
 
 /// Runs `probe`.
 pub fn run(args: &[OsString]) -> u8 {
+    let args = match args {
+        [flag, file, rest @ ..] if flag == "--out" => {
+            match open_out(file) {
+                Ok(out) => {
+                    let _ = OUT.set(out);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "openseat-shim: cannot open {} for the probe's answer: {e}",
+                        file.to_string_lossy()
+                    );
+                    return 1;
+                }
+            }
+            rest
+        }
+        _ => args,
+    };
     let Some((mode, rest)) = args.split_first() else {
         eprintln!("openseat-shim: `probe` needs a mode; {USAGE}");
         return 2;
@@ -124,6 +195,18 @@ pub fn run(args: &[OsString]) -> u8 {
                 2
             }
         },
+        (Some("memory"), [mib]) => match mib.to_str().and_then(|t| t.parse::<usize>().ok()) {
+            Some(mib) if mib <= MAX_ALLOC_MIB => memory(mib),
+            _ => {
+                eprintln!("openseat-shim: `memory` takes a number of MiB up to {MAX_ALLOC_MIB}");
+                2
+            }
+        },
+        // The child of `memory`: one byte on standard output per MiB held.
+        (Some("steps"), [mib]) => match mib.to_str().and_then(|t| t.parse::<usize>().ok()) {
+            Some(mib) if mib <= MAX_ALLOC_MIB => steps(mib),
+            _ => 2,
+        },
         (Some("fork"), [n]) => match n.to_str().and_then(|t| t.parse::<usize>().ok()) {
             Some(n) if n <= MAX_FORK => fork(n),
             _ => {
@@ -137,6 +220,20 @@ pub fn run(args: &[OsString]) -> u8 {
         }),
         (Some("net"), targets) => each("net", targets, net),
         (Some("links"), []) => links(),
+        (Some("userns"), []) => userns(),
+        (Some("limits"), []) => limits(),
+        (Some("sleep"), [s]) => match s.to_str().and_then(|t| t.parse::<u64>().ok()) {
+            Some(s) if s <= MAX_SLEEP => {
+                let answered = print("sleep", &format!(",\"seconds\":{s}"));
+                std::thread::sleep(Duration::from_secs(s));
+                answered
+            }
+            _ => {
+                eprintln!("openseat-shim: `sleep` takes a number of seconds up to {MAX_SLEEP}");
+                2
+            }
+        },
+        (Some("labels"), sockets) => labels(sockets),
         // Held by `fork`: waits until its standard input closes.
         (Some("hold"), []) => {
             let _ = std::io::stdin().read(&mut [0u8; 1]);
@@ -152,12 +249,8 @@ pub fn run(args: &[OsString]) -> u8 {
 fn ids(dir: &str) -> u8 {
     let uid = rustix::process::getuid().as_raw();
     let gid = rustix::process::getgid().as_raw();
-    let owner = rustix::fs::open(
-        dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .and_then(|fd| rustix::fs::fstat(fd.as_fd()));
+    let owner = open_without_links(dir, OFlags::RDONLY | OFlags::DIRECTORY)
+        .and_then(|fd| Ok(rustix::fs::fstat(fd.as_fd())?));
     let dir_part = match owner {
         Ok(stat) => format!(
             ",\"dir_uid\":{},\"dir_gid\":{},\"dir_mode\":{}",
@@ -166,9 +259,15 @@ fn ids(dir: &str) -> u8 {
             json::string(&format!("{:04o}", stat.st_mode & 0o7777))
         ),
         Err(e) => format!(
-            ",\"dir_errno\":{},\"dir_error\":{}",
-            e.raw_os_error(),
-            json::string(&e.to_string())
+            ",\"dir_errno\":{},\"dir_error\":{}{}",
+            e.raw_os_error()
+                .map_or("null".to_owned(), |n| n.to_string()),
+            json::string(&e.to_string()),
+            if e.raw_os_error() == Some(Errno::LOOP.raw_os_error()) {
+                ",\"dir_refused\":\"link\""
+            } else {
+                ""
+            }
         ),
     };
     print(
@@ -180,10 +279,65 @@ fn ids(dir: &str) -> u8 {
     )
 }
 
+/// Opens `path` with `flags` without following a link in any of its
+/// components: `openat2` with `RESOLVE_NO_SYMLINKS` (which also refuses
+/// the magic links of `/proc`). A link anywhere in the path is `ELOOP`.
+/// On a kernel without `openat2` (before Linux 5.6), the same is done one
+/// component at a time ([`open_component_wise`]).
+fn open_without_links(path: &str, flags: OFlags) -> std::io::Result<OwnedFd> {
+    // `RESOLVE_NO_SYMLINKS` covers the last component too; `O_NOFOLLOW`
+    // there would make a link a directory is asked for `ENOTDIR`.
+    match rustix::fs::openat2(
+        rustix::fs::CWD,
+        path,
+        flags | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    ) {
+        Err(Errno::NOSYS) => open_component_wise(path, flags | OFlags::NOFOLLOW | OFlags::CLOEXEC),
+        opened => Ok(opened?),
+    }
+}
+
+/// [`open_without_links`] without `openat2`: every directory of the path
+/// is opened from the one before with `O_PATH | O_NOFOLLOW` and must be a
+/// directory, not a link; the last component is looked at the same way
+/// and then opened with `flags` relative to its directory, and must be
+/// the same file.
+fn open_component_wise(path: &str, flags: OFlags) -> std::io::Result<OwnedFd> {
+    let look = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let start = if path.starts_with('/') { "/" } else { "." };
+    let mut dir = rustix::fs::open(start, look | OFlags::DIRECTORY, Mode::empty())?;
+    let parts: Vec<&str> = path
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    let Some((last, dirs)) = parts.split_last() else {
+        return Ok(rustix::fs::openat(&dir, ".", flags, Mode::empty())?);
+    };
+    for part in dirs {
+        let next = rustix::fs::openat(&dir, *part, look, Mode::empty())?;
+        match FileType::from_raw_mode(rustix::fs::fstat(&next)?.st_mode) {
+            FileType::Directory => dir = next,
+            FileType::Symlink => return Err(Errno::LOOP.into()),
+            _ => return Err(Errno::NOTDIR.into()),
+        }
+    }
+    let seen = rustix::fs::fstat(rustix::fs::openat(&dir, *last, look, Mode::empty())?)?;
+    if FileType::from_raw_mode(seen.st_mode) == FileType::Symlink {
+        return Err(Errno::LOOP.into());
+    }
+    let opened = rustix::fs::openat(&dir, *last, flags, Mode::empty())?;
+    let now = rustix::fs::fstat(&opened)?;
+    if (now.st_dev, now.st_ino) != (seen.st_dev, seen.st_ino) {
+        // Swapped between the look and the open: a link put in its place.
+        return Err(Errno::LOOP.into());
+    }
+    Ok(opened)
+}
+
 fn open(path: &str) -> std::io::Result<String> {
-    let flags =
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-    let fd = rustix::fs::open(path, flags, Mode::empty())?;
+    let fd = open_without_links(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY)?;
     let stat = rustix::fs::fstat(&fd)?;
     Ok(format!(",\"kind\":{}", json::string(kind(stat.st_mode))))
 }
@@ -196,7 +350,7 @@ fn random_hex() -> std::io::Result<String> {
         let rest = bytes.get_mut(filled..).unwrap_or(&mut []);
         match rustix::rand::getrandom(rest, rustix::rand::GetRandomFlags::empty()) {
             Ok(n) => filled += n,
-            Err(rustix::io::Errno::INTR) => {}
+            Err(Errno::INTR) => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -204,11 +358,7 @@ fn random_hex() -> std::io::Result<String> {
 }
 
 fn write(dir: &str) -> std::io::Result<String> {
-    let dir = rustix::fs::open(
-        dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
+    let dir = open_without_links(dir, OFlags::RDONLY | OFlags::DIRECTORY)?;
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     loop {
         let name = format!(".openseat-probe-{}", random_hex()?);
@@ -218,7 +368,7 @@ fn write(dir: &str) -> std::io::Result<String> {
                 return Ok(String::new());
             }
             // Taken: content cannot guess the next one.
-            Err(rustix::io::Errno::EXIST) => {}
+            Err(Errno::EXIST) => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -241,6 +391,111 @@ fn alloc(mib: usize) -> u8 {
         "alloc",
         &format!(",\"asked_mib\":{mib},\"reached_mib\":{reached}"),
     )
+}
+
+/// `memory`: the evidence of a kill for memory that is the probe's own
+/// (C137(6)). Podman's `OOMKilled` was not set for a probe killed at its
+/// limit on Podman 4.9.3 (4.3-F, sixth real run), so the probe counts it
+/// itself: this process allocates nothing and starts a child that does,
+/// with the highest `oom_score_adj`, so that the kernel picks the child.
+/// The child writes one byte per MiB it holds; this process then reports
+/// how the child ended and the `oom_kill` count of its own cgroup (which
+/// counts the processes of this cgroup, the child's included, killed for
+/// memory) before the child started and after it ended.
+fn memory(mib: usize) -> u8 {
+    let before = oom_kills();
+    let started = std::env::current_exe().and_then(|me| {
+        Command::new(me)
+            .args(["probe", "steps", &mib.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+    });
+    let mut child = match started {
+        Ok(child) => child,
+        Err(e) => {
+            return print(
+                "memory",
+                &format!(
+                    ",\"asked_mib\":{mib},\"error\":{}",
+                    json::string(&e.to_string())
+                ),
+            );
+        }
+    };
+    let mut reached = 0usize;
+    if let Some(mut out) = child.stdout.take() {
+        let mut buf = [0u8; 256];
+        while let Ok(n @ 1..) = out.read(&mut buf) {
+            reached += n;
+        }
+    }
+    let ended = child.wait();
+    let after = oom_kills();
+    let count = |c: &Result<u64, String>| match c {
+        Ok(n) => n.to_string(),
+        Err(_) => "null".to_owned(),
+    };
+    let how = match ended {
+        Ok(status) => {
+            use std::os::unix::process::ExitStatusExt;
+            match (status.code(), status.signal()) {
+                (Some(code), _) => format!(",\"code\":{code},\"signal\":null"),
+                (None, Some(signal)) => format!(",\"code\":null,\"signal\":{signal}"),
+                (None, None) => ",\"code\":null,\"signal\":null".to_owned(),
+            }
+        }
+        Err(e) => format!(
+            ",\"code\":null,\"signal\":null,\"error\":{}",
+            json::string(&e.to_string())
+        ),
+    };
+    let unread = match (&before, &after) {
+        (Err(e), _) | (_, Err(e)) => format!(",\"oom_kill_error\":{}", json::string(e)),
+        _ => String::new(),
+    };
+    print(
+        "memory",
+        &format!(
+            ",\"asked_mib\":{mib},\"reached_mib\":{reached}{how},\"oom_kill_before\":{},\
+             \"oom_kill_after\":{}{unread}",
+            count(&before),
+            count(&after)
+        ),
+    )
+}
+
+/// `oom_kill` of this process's own cgroup.
+fn oom_kills() -> Result<u64, String> {
+    let events = cgroup_file("memory.events")?;
+    events
+        .lines()
+        .find_map(|line| line.strip_prefix("oom_kill "))
+        .and_then(|n| n.trim().parse().ok())
+        .ok_or_else(|| "no `oom_kill` in memory.events".to_owned())
+}
+
+/// The child of `memory`: the first to be picked by the kernel, it takes
+/// `mib` MiB, writing one byte after each, and ends with 0 when it holds
+/// them all or cannot reserve more.
+fn steps(mib: usize) -> u8 {
+    use std::io::Write;
+    let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+    let mut out = std::io::stdout().lock();
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..mib {
+        let mut chunk = Vec::new();
+        if chunk.try_reserve_exact(1024 * 1024).is_err() {
+            break;
+        }
+        chunk.resize(1024 * 1024, 1u8);
+        held.push(chunk);
+        if out.write_all(b"+").and_then(|()| out.flush()).is_err() {
+            return 1;
+        }
+    }
+    0
 }
 
 fn fork(n: usize) -> u8 {
@@ -317,7 +572,108 @@ fn net(target: &str) -> std::io::Result<String> {
     let address: std::net::SocketAddr = target.parse().map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "not an address and port")
     })?;
-    std::net::TcpStream::connect_timeout(&address, Duration::from_secs(3)).map(|_| String::new())
+    // A connection that times out is named by its error number: through
+    // pasta a refusal of the host's filter reaches the container as no
+    // answer at all (4.3-F, first real runs).
+    std::net::TcpStream::connect_timeout(&address, Duration::from_secs(3))
+        .map(|_| String::new())
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut && e.raw_os_error().is_none() {
+                Errno::TIMEDOUT.into()
+            } else {
+                e
+            }
+        })
+}
+
+/// `unshare(0)`, which only a filter that refuses `unshare` whatever its
+/// flags refuses, then `unshare(CLONE_NEWUSER)`, which must fail with
+/// `EPERM` in every container of the kind.
+fn userns() -> u8 {
+    #[allow(deprecated)]
+    let attempt = |flags| {
+        rustix::thread::unshare(flags)
+            .map(|()| String::new())
+            .map_err(std::io::Error::from)
+    };
+    let none = result("unshare(0)", attempt(rustix::thread::UnshareFlags::empty()));
+    let user = result(
+        "unshare(CLONE_NEWUSER)",
+        attempt(rustix::thread::UnshareFlags::NEWUSER),
+    );
+    print("userns", &format!(",\"results\":[{none},{user}]"))
+}
+
+/// The limits of open files and of processes, from `/proc/self/limits`:
+/// what the runtime's service let the container have.
+fn limits() -> u8 {
+    match std::fs::read_to_string("/proc/self/limits") {
+        Ok(text) => {
+            let field = |name: &str| -> String {
+                text.lines()
+                    .find(|l| l.starts_with(name))
+                    .map(|l| {
+                        let parts: Vec<&str> = l[name.len()..].split_whitespace().collect();
+                        let n = |s: Option<&&str>| match s {
+                            Some(&"unlimited") => "null".to_owned(),
+                            Some(v) if v.bytes().all(|b| b.is_ascii_digit()) => (*v).to_owned(),
+                            _ => "null".to_owned(),
+                        };
+                        format!(
+                            "{{\"soft\":{},\"hard\":{}}}",
+                            n(parts.first()),
+                            n(parts.get(1))
+                        )
+                    })
+                    .unwrap_or_else(|| "null".to_owned())
+            };
+            print(
+                "limits",
+                &format!(
+                    ",\"open_files\":{},\"processes\":{}",
+                    field("Max open files"),
+                    field("Max processes")
+                ),
+            )
+        }
+        Err(e) => print(
+            "limits",
+            &format!(",\"error\":{}", json::string(&e.to_string())),
+        ),
+    }
+}
+
+/// The container's labels from inside: `/run/.containerenv` read (it
+/// must not hold the text `openseat.`: a label of the Hub's read from
+/// inside is `ok`; a file without one is refused with `ENODATA`), then
+/// each socket of the runtime's API connected to.
+fn labels(sockets: &[OsString]) -> u8 {
+    let mut results = vec![result(CONTAINERENV, {
+        match open_without_links(CONTAINERENV, OFlags::RDONLY | OFlags::NONBLOCK) {
+            Ok(fd) => {
+                let mut text = String::new();
+                match std::fs::File::from(fd)
+                    .take(1 << 20)
+                    .read_to_string(&mut text)
+                {
+                    Ok(_) if text.contains("openseat.") => Ok(String::new()),
+                    Ok(_) => Err(std::io::Error::from_raw_os_error(
+                        Errno::NODATA.raw_os_error(),
+                    )),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    })];
+    for socket in sockets {
+        let socket = socket.to_string_lossy();
+        results.push(result(
+            &socket,
+            std::os::unix::net::UnixStream::connect(socket.as_ref()).map(|_| String::new()),
+        ));
+    }
+    print("labels", &format!(",\"results\":[{}]", results.join(",")))
 }
 
 fn links() -> u8 {
@@ -334,5 +690,56 @@ fn links() -> u8 {
             "links",
             &format!(",\"error\":{}", json::string(&e.to_string())),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both ways of resolving give the same answers: `openat2`, and one
+    /// component at a time, as on a kernel without it.
+    #[test]
+    fn no_link_is_followed_in_any_component_either_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/f"), b"x").unwrap();
+        std::os::unix::fs::symlink(root.join("a"), root.join("l")).unwrap();
+        std::os::unix::fs::symlink("f", root.join("a/b/lf")).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            root.join("a/fifo"),
+            FileType::Fifo,
+            Mode::from_bits_truncate(0o600),
+            0,
+        )
+        .unwrap();
+        let path = |p: &str| root.join(p).display().to_string();
+        let file = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY;
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY;
+        let ways: [fn(&str, OFlags) -> std::io::Result<OwnedFd>; 2] =
+            [open_without_links, |p, f| {
+                open_component_wise(p, f | OFlags::NOFOLLOW | OFlags::CLOEXEC)
+            }];
+        let errno = |r: std::io::Result<OwnedFd>| r.err().and_then(|e| e.raw_os_error());
+        for (n, way) in ways.into_iter().enumerate() {
+            assert!(way(&path("a/b/f"), file).is_ok(), "way {n}");
+            assert!(way(&path("a/b"), dir_flags).is_ok(), "way {n}");
+            assert!(way(&path("a/b/../b/f"), file).is_ok(), "way {n}");
+            assert!(way("/", dir_flags).is_ok(), "way {n}");
+            // A pipe opens without blocking.
+            assert!(way(&path("a/fifo"), file).is_ok(), "way {n}");
+            let eloop = Some(Errno::LOOP.raw_os_error());
+            assert_eq!(errno(way(&path("l/b/f"), file)), eloop, "way {n}");
+            assert_eq!(errno(way(&path("l/b"), dir_flags)), eloop, "way {n}");
+            assert_eq!(errno(way(&path("l"), dir_flags)), eloop, "way {n}");
+            assert_eq!(errno(way(&path("a/b/lf"), file)), eloop, "way {n}");
+            assert_eq!(
+                errno(way(&path("a/b/f/x"), file)),
+                Some(Errno::NOTDIR.raw_os_error()),
+                "way {n}"
+            );
+        }
     }
 }

@@ -691,6 +691,58 @@ async fn faults_of_the_bundle_fail_the_plan_phase_with_their_code() {
     assert_eq!(hub.reload(space.id).await.settings, first.settings);
 }
 
+/// A deployment read the moment it is stored as failed, before its log
+/// has the result, already says why it failed: the failed state is not
+/// readable before the error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_read_as_failed_says_why_before_its_log_has_the_result() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    // The deployment's task stops at its `deployment.failed` event, which
+    // comes after the failed state is stored and before the log's result.
+    let (at_event, mut reached) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    hub.events.on_event(Some(Box::new(move |event| {
+        if event.kind == "deployment.failed" {
+            let _ = at_event.send(());
+            let _ = wait
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(30));
+        }
+    })));
+    let begun = hub
+        .begin(
+            space.id,
+            &[
+                ("openseat.toml", "schema_version = 1\n[space"),
+                ("uv.lock", UV_LOCK),
+            ],
+        )
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), reached.recv())
+        .await
+        .expect("the deployment fails")
+        .unwrap();
+    let failed = hub.deployment(begun.id).await;
+    assert_eq!(failed.state, DeploymentState::Failed);
+    let error = hub.deployer.deployment_error(&failed).unwrap();
+    go_on.send(()).unwrap();
+    assert_eq!(error.code, ErrorCode::PlanInvalidProjectFile);
+    assert_eq!(error.phase, Some(Phase::Plan));
+    assert!(
+        !error.message.contains("no longer kept"),
+        "{}",
+        error.message
+    );
+
+    // Once the task has ended, the log has the same error.
+    let ended = hub.finish(begun.id).await;
+    hub.events.on_event(None);
+    assert_eq!(hub.deployer.deployment_error(&ended), Some(error));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_deployment_stops_and_the_previous_version_keeps_serving() {
     let hub = Hub::new().await;
@@ -818,6 +870,66 @@ async fn a_first_deployment_makes_its_space_public_only_where_the_hub_allows_it(
     // Not the first deployment: `[access]` is ignored, nothing is asked.
     hub.deploy(space.id, &fastapi_files(&public, MAIN_V2)).await;
     assert_eq!(hub.reload(space.id).await.visibility, Visibility::AllUsers);
+}
+
+/// The check of `public` spaces is asked again when the deployment
+/// becomes active (C50): a protection found missing while it was built
+/// keeps the space from becoming public. The deployment still succeeds,
+/// and its log says why the visibility was not applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_protection_found_missing_during_the_build_keeps_the_space_from_becoming_public() {
+    let hub = Hub::new().await;
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = asked.clone();
+    // The plan asks first and is let through; the activation is refused.
+    hub.deployer.set_public_check(std::sync::Arc::new(move || {
+        if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorCode::IsolationProtectionMissing,
+                "public spaces are not available here",
+            ))
+        }
+    }));
+    let space = hub.space("sales").await;
+    let public = project("sales", "[access]\nvisibility = \"public\"\n");
+    let begun = hub.begin(space.id, &fastapi_files(&public, MAIN_PY)).await;
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Succeeded, "{ended:?}");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let stored = hub.reload(space.id).await;
+    assert_eq!(stored.visibility, Visibility::Private);
+    assert!(stored.active_version_id.is_some());
+    let lines = hub.log_lines(begun.id);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("was not applied")
+                && l.contains("public spaces are not available here")),
+        "{lines:?}"
+    );
+}
+
+/// A deployer that was given no check of `public` spaces makes none
+/// public (C50): the Hub always gives its deployer one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployer_without_a_check_of_public_spaces_makes_none_public() {
+    let hub = Hub::without_public_check().await;
+    assert!(!hub.deployer.has_public_check());
+    let space = hub.space("sales").await;
+    let public = project("sales", "[access]\nvisibility = \"public\"\n");
+    let begun = hub.begin(space.id, &fastapi_files(&public, MAIN_PY)).await;
+    let ended = hub.finish(begun.id).await;
+    let error = hub
+        .assert_failed(&ended, ErrorCode::IsolationProtectionMissing, Phase::Plan)
+        .await;
+    assert!(
+        error.message.contains("no check of public spaces"),
+        "{}",
+        error.message
+    );
+    assert_eq!(hub.reload(space.id).await.visibility, Visibility::Private);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1347,15 +1347,32 @@ pub fn delete(ctx: &Ctx, args: DeleteArgs) -> Result<()> {
             ));
         }
     }
-    client.send(
+    // The Hub ends the space's runs and deployments first, and waits for a
+    // move's step: the answer may take minutes (C131(7)).
+    let reply = client.send_long(
         Method::Delete,
         &space_path(&name),
         Payload::Empty,
         None,
         Auth::Token,
     )?;
-    ctx.out.emit(&serde_json::json!({ "deleted": name }), || {
+    // Deleted; things of it that could not be removed yet are said, and
+    // `openseat admin status` names them (C126(5)).
+    let waiting: Option<openseat_types::api::spaces::SpaceDeleted> =
+        (reply.status == 200).then(|| reply.parse()).transpose()?;
+    let json = match &waiting {
+        Some(waiting) => serde_json::json!({
+            "deleted": name,
+            "remains": waiting.remains,
+            "message": waiting.message,
+        }),
+        None => serde_json::json!({ "deleted": name }),
+    };
+    ctx.out.emit(&json, || {
         println!("Deleted `{name}`.");
+        if let Some(waiting) = &waiting {
+            println!("{}", output::clean(&waiting.message));
+        }
     });
     Ok(())
 }

@@ -392,3 +392,150 @@ async fn a_run_past_its_time_limit_is_ended_by_the_next_hub_that_looks() {
     );
     second.remove_run(&run).await.unwrap();
 }
+
+/// The next Hub ends a run past its time limit. When the record of that
+/// end cannot be written, the end is still the answer, at the first look
+/// and at every later one (C123(5)): a later look finds the process gone
+/// and no result, and without the backend's own mark would say lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_ended_at_its_time_limit_is_timed_out_also_when_its_result_cannot_be_written() {
+    use openseat_exec::conformance::runs;
+    use openseat_types::spec::{RunEnd, RunStatus};
+    let fixture = Fixture::new();
+    let mut spec = fixture.harness.run_spec("sleep 300");
+    spec.timeout = openseat_types::units::Duration::from_secs(1);
+    let first = fixture.backend();
+    let run = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(first.start_run(spec)).unwrap()
+            })
+            .join()
+            .unwrap()
+    });
+    // The result is written under this name and then renamed: a directory
+    // there makes the write fail, also for root.
+    let blocked = fixture
+        .layout
+        .run_run_dir(&run.instance_id)
+        .join("result.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let second = fixture.backend();
+    let timed_out = RunStatus::Ended {
+        end: RunEnd::TimedOut,
+        exit_code: None,
+    };
+    let status = runs::wait_ended(&second, &run, Duration::from_secs(20)).await;
+    assert_eq!(status, timed_out);
+    let result = fixture
+        .layout
+        .run_run_dir(&run.instance_id)
+        .join("result.json");
+    for look in 0..3 {
+        assert!(!result.exists(), "the record was written after all");
+        assert_eq!(
+            second.run_status(&run).await.unwrap(),
+            timed_out,
+            "look {look}"
+        );
+    }
+    // The backend was asked to start it: its state file says so.
+    assert_eq!(second.run_was_started(&run).await, Some(true));
+    std::fs::remove_dir(&blocked).unwrap();
+    second.remove_run(&run).await.unwrap();
+}
+
+/// The `process` kind records that it was asked to start a run before it
+/// starts the run's program (C128(6)): the program finds the record there
+/// when it begins. The record is in the runtime directory, so a restart of
+/// the host takes it away; without it the run reads as one with no record
+/// of its start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_record_of_a_runs_start_comes_before_its_program() {
+    use openseat_exec::conformance::runs;
+    use openseat_types::spec::{RunEnd, RunStatus};
+    let fixture = Fixture::new();
+    let mut spec = fixture.harness.run_spec("");
+    let dir = fixture.layout.run_run_dir(&spec.instance_id);
+    spec.command[2] = format!("test -e '{}'", dir.join("asked").display());
+    let backend = fixture.backend();
+    let run = backend.start_run(spec).await.unwrap();
+    let status = runs::wait_ended(&backend, &run, Duration::from_secs(20)).await;
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0)
+        },
+        "the program did not find the record"
+    );
+    assert_eq!(backend.run_was_started(&run).await, Some(true));
+    // A restart of the host empties the runtime directory.
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(backend.run_was_started(&run).await, Some(false));
+    backend.remove_run(&run).await.unwrap();
+}
+
+/// A run past its time limit whose process does not end at SIGKILL gets
+/// no record of an end while the process lives: the look is an error.
+/// Once the process is gone, the next look records the end at the time
+/// limit. Here the process does not lead a process group, so the signal
+/// to its group reaches nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_end_is_recorded_for_a_run_whose_process_outlived_its_kill() {
+    use openseat_exec::backend::RunRef;
+    use openseat_types::id::{InstanceId, RunId};
+    use openseat_types::spec::{RunEnd, RunStatus};
+    let fixture = Fixture::new();
+    let backend = fixture.backend();
+    let run = RunRef {
+        run_id: RunId::new(),
+        instance_id: InstanceId::new(),
+    };
+    // Never asked to start: nothing of it is there.
+    assert_eq!(backend.run_was_started(&run).await, Some(false));
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let start_time: u64 = stat[stat.rfind(')').unwrap() + 1..]
+        .split_ascii_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let dir = fixture.layout.run_run_dir(&run.instance_id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("run.json"),
+        format!(r#"{{"pid":{pid},"start_time":{start_time},"deadline_ms":1}}"#),
+    )
+    .unwrap();
+    assert_eq!(backend.run_was_started(&run).await, Some(true));
+    let error = backend.run_status(&run).await.unwrap_err();
+    assert!(
+        error.message.contains("did not end after SIGKILL"),
+        "{}",
+        error.message
+    );
+    assert!(child.try_wait().unwrap().is_none(), "the process lives");
+    assert!(!dir.join("result.json").exists(), "an end was recorded");
+    // Gone now; the next look records the end at the time limit.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let timed_out = RunStatus::Ended {
+        end: RunEnd::TimedOut,
+        exit_code: None,
+    };
+    assert_eq!(backend.run_status(&run).await.unwrap(), timed_out);
+    assert!(dir.join("result.json").exists());
+    assert_eq!(fixture.backend().run_status(&run).await.unwrap(), timed_out);
+    backend.remove_run(&run).await.unwrap();
+}

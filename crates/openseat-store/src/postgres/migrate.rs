@@ -21,7 +21,15 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (
         18,
-        include_str!("../../migrations/postgres/0018_installation.sql"),
+        include_str!("../../migrations/postgres/0018_podman.sql"),
+    ),
+    (
+        19,
+        include_str!("../../migrations/postgres/0019_remains.sql"),
+    ),
+    (
+        20,
+        include_str!("../../migrations/postgres/0020_installation.sql"),
     ),
 ];
 
@@ -62,7 +70,7 @@ const LOCK_HOLDER: &str = "SELECT pid FROM pg_locks
     LIMIT 1";
 
 /// The migration that makes the installation's id (C45).
-pub(crate) const INSTALLATION_MIGRATION: i64 = 18;
+pub(crate) const INSTALLATION_MIGRATION: i64 = 20;
 
 /// Gives the installation the id its data directory holds, in the
 /// transaction of [`INSTALLATION_MIGRATION`] (C56).
@@ -207,7 +215,7 @@ pub(crate) async fn refuse_newer(conn: &mut PgConnection) -> StoreResult<()> {
 /// Whether the table of the installation's id exists.
 const HAS_INSTALLATION: &str = "SELECT to_regclass('installation') IS NOT NULL";
 
-/// The installation's id, once migration 18 has made it.
+/// The installation's id, once migration 20 has made it.
 pub(crate) async fn installation_id(conn: &mut PgConnection) -> StoreResult<Option<String>> {
     let has: bool = sqlx::query_scalar(HAS_INSTALLATION)
         .fetch_one(&mut *conn)
@@ -263,13 +271,19 @@ mod tests {
         assert!(MIGRATIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
         assert_eq!(next(&[]).unwrap().map(|(n, _)| n), Some(BASELINE));
         // Each migration after the baseline follows the one before it
-        // (5.1-C2 added the eighteenth), and none follows the last.
+        // (5.1-C2 added the twentieth), and none follows the last.
         let mut applied = vec![BASELINE];
         while let Some((n, _)) = next(&applied).unwrap() {
             assert_eq!(n, applied.last().unwrap() + 1);
             applied.push(n);
         }
         assert_eq!(applied.last(), Some(&SCHEMA_VERSION));
+        // A schema at the baseline takes each later migration, in order.
+        let all: Vec<i64> = MIGRATIONS.iter().map(|(n, _)| *n).collect();
+        for (at, n) in all.iter().enumerate().skip(1) {
+            assert_eq!(next(&all[..at]).unwrap().map(|(n, _)| n), Some(*n));
+        }
+        assert_eq!(next(&all).unwrap().map(|(n, _)| n), None);
     }
 
     #[test]

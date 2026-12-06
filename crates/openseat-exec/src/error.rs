@@ -35,6 +35,19 @@ pub enum Error {
     Unassigned(String),
     /// The space is recorded on another backend than the one chosen.
     Mismatch { recorded: String, chosen: String },
+    /// The kind's part on the host is working on the same thing for
+    /// another request (the helper's `busy`, C117(4)): asking again later
+    /// can succeed. What is named is what is busy.
+    Busy(String),
+    /// An operation of a move refused by a rule of the kind before this
+    /// call changed anything (the helper's `refused`): asking again gives
+    /// the same answer until something changes on the host. What is named
+    /// is what was refused.
+    Refused(String),
+    /// An operation of a move found nothing to work on, and changed
+    /// nothing (the helper's `not_found`). What is named is what was
+    /// looked for.
+    NotFound(String),
 }
 
 /// The internal part. Never serialised to a client.
@@ -56,14 +69,18 @@ impl Error {
             Error::Missing(_) => ErrorCode::BackendMissing,
             Error::Unassigned(_) => ErrorCode::InstanceLost,
             Error::Mismatch { .. } => ErrorCode::BackendMismatch,
+            Error::Busy(_) => ErrorCode::DeployInProgress,
+            // As every refusal of the helper was before they were told
+            // apart: what a client sees does not change.
+            Error::Refused(_) | Error::NotFound(_) => ErrorCode::InstanceLost,
         }
     }
 
     /// Whether asking again may give another answer: a stopped backend can
-    /// be opened, and a missing entry put back. Nothing else changes by
-    /// itself.
+    /// be opened, a missing entry put back, and what is busy becomes free.
+    /// Nothing else changes by itself.
     pub const fn retryable(&self) -> bool {
-        matches!(self, Error::Stopped(_) | Error::Missing(_))
+        matches!(self, Error::Stopped(_) | Error::Missing(_) | Error::Busy(_))
     }
 
     /// The error that `error` carries, if it is one of these.
@@ -79,6 +96,9 @@ impl Error {
                 recorded: name,
                 chosen: detail.chosen.unwrap_or_default(),
             }),
+            "busy" => Some(Error::Busy(name)),
+            "refused" => Some(Error::Refused(name)),
+            "not_found" => Some(Error::NotFound(name)),
             _ => None,
         }
     }
@@ -93,7 +113,11 @@ impl Error {
             Error::Mismatch { recorded, chosen } => {
                 Some(serde_json::json!({ "backend": recorded, "chosen": chosen }))
             }
-            Error::Unsupported | Error::Unassigned(_) => None,
+            Error::Unsupported
+            | Error::Unassigned(_)
+            | Error::Busy(_)
+            | Error::Refused(_)
+            | Error::NotFound(_) => None,
         }
     }
 
@@ -114,6 +138,9 @@ impl Error {
             Error::Mismatch { recorded, chosen } => {
                 ("mismatch", Some(recorded.clone()), Some(chosen.clone()))
             }
+            Error::Busy(what) => ("busy", Some(what.clone()), None),
+            Error::Refused(what) => ("refused", Some(what.clone()), None),
+            Error::NotFound(what) => ("not_found", Some(what.clone()), None),
         };
         Detail {
             backend_error: kind.to_owned(),
@@ -141,6 +168,12 @@ impl fmt::Display for Error {
                 f,
                 "the space is on the backend `{recorded}`, not on `{chosen}`"
             ),
+            Error::Busy(what) => write!(
+                f,
+                "{what} is being worked on by another request; ask again when it is done"
+            ),
+            Error::Refused(what) => write!(f, "{what} was refused, and nothing was changed"),
+            Error::NotFound(what) => write!(f, "{what} was not found, and nothing was changed"),
         }
     }
 }
@@ -185,6 +218,64 @@ pub fn refused_before_start(error: &CodedError) -> bool {
     )
 }
 
+/// The mark of a run that started and was then stopped by the set of
+/// backends, because the store said its backend was stopped (C59): it is
+/// not a refusal before the start, so its caller stores the run's end and
+/// only then removes it (C136(1), C128(5)).
+const STARTED_STOPPED: &str = "started_stopped";
+
+/// Marks `error` as the answer of a run that started and was stopped.
+pub(crate) fn mark_started_stopped(mut error: CodedError, backend: &str) -> CodedError {
+    error.internal = serde_json::to_value(Detail {
+        backend_error: STARTED_STOPPED.to_owned(),
+        backend: Some(backend.to_owned()),
+        chosen: None,
+    })
+    .ok();
+    error
+}
+
+/// Whether `error` is the answer of a run that started, found its backend
+/// stopped, and was stopped: nothing of it runs, and nothing of it was
+/// removed.
+pub fn started_and_stopped(error: &CodedError) -> bool {
+    let Some(internal) = error.internal.clone() else {
+        return false;
+    };
+    serde_json::from_value::<Detail>(internal)
+        .is_ok_and(|detail| detail.backend_error == STARTED_STOPPED)
+}
+
+/// The error of an operation that this backend cannot do as it is set up,
+/// with the reason and what to change: a kind whose part on the host is of
+/// an earlier release, for one (the `systemd` kind with an older
+/// `openseat-helper` does not move spaces). It counts as an operation the
+/// kind does not implement.
+pub fn unsupported_here(message: impl Into<String>) -> CodedError {
+    Error::Unsupported.coded(message.into())
+}
+
+/// The error of an operation that found what it works on busy with
+/// another request (`what`), with the kind's own words: asking again
+/// later can succeed ([`Error::retryable`]).
+pub fn busy(what: impl Into<String>, message: impl Into<String>) -> CodedError {
+    Error::Busy(what.into()).coded(message.into())
+}
+
+/// The error of an operation of a move that a rule of the kind refused
+/// before this call changed anything (`what` names what was refused), with
+/// the kind's own words. A kind answers it only when nothing was changed:
+/// the frame of a move then goes on past it (C119).
+pub fn refused(what: impl Into<String>, message: impl Into<String>) -> CodedError {
+    Error::Refused(what.into()).coded(message.into())
+}
+
+/// The error of an operation of a move that found nothing to work on and
+/// changed nothing (`what` names what was looked for).
+pub fn not_found(what: impl Into<String>, message: impl Into<String>) -> CodedError {
+    Error::NotFound(what.into()).coded(message.into())
+}
+
 /// The error of an operation the kind does not implement.
 pub fn unsupported(operation: &str) -> CodedError {
     Error::Unsupported.coded(format!(
@@ -207,15 +298,44 @@ mod tests {
                 recorded: "a".into(),
                 chosen: "b".into(),
             },
+            Error::Busy("the space `s`".into()),
+            Error::Refused("the space's data".into()),
+            Error::NotFound("the space's data".into()),
         ] {
             let coded = CodedError::from(error.clone());
             assert_eq!(coded.code, error.code());
             assert_eq!(Error::of(&coded), Some(error));
         }
+        // A refusal by a rule and a thing not found changed nothing, and
+        // are final; a client sees the code it saw before (C119).
+        for (coded, read) in [
+            (
+                refused("the space's data", "a unit of the space's user runs"),
+                Error::Refused("the space's data".into()),
+            ),
+            (
+                not_found("the space's data", "nothing to hand over"),
+                Error::NotFound("the space's data".into()),
+            ),
+        ] {
+            assert_eq!(Error::of(&coded), Some(read.clone()));
+            assert!(!read.retryable());
+            assert_eq!(coded.code, ErrorCode::InstanceLost);
+            assert!(coded.detail.is_none());
+            assert!(!refused_before_start(&coded));
+        }
+        // Busy is asked again; a refusal by a rule is final (C117(4)).
+        let busy = busy("the space `s`", "another request moves it");
+        assert_eq!(Error::of(&busy), Some(Error::Busy("the space `s`".into())));
+        assert!(Error::of(&busy).unwrap().retryable());
+        assert_eq!(busy.code, ErrorCode::DeployInProgress);
         assert_eq!(
             Error::of(&unsupported("take_space")),
             Some(Error::Unsupported)
         );
+        let here = unsupported_here("upgrade openseat-helper");
+        assert_eq!(Error::of(&here), Some(Error::Unsupported));
+        assert_eq!(here.message, "upgrade openseat-helper");
         // Only a stopped or missing backend may answer otherwise later. A
         // run recorded on no backend does not carry the code the runner
         // asks again for without end.

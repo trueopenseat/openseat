@@ -210,6 +210,17 @@ impl RunRepo for SqliteStore {
         fetch_list(sqlx::query(&sql), &self.readers, run_from).await
     }
 
+    async fn list_unfinished_runs_of(&self, space: SpaceId) -> StoreResult<Vec<Run>> {
+        let sql =
+            format!("SELECT * FROM runs WHERE space_id = ?1 AND NOT ({RUN_OVER}) ORDER BY id");
+        fetch_list(
+            sqlx::query(&sql).bind(space.to_string()),
+            &self.readers,
+            run_from,
+        )
+        .await
+    }
+
     async fn update_run(&self, run: &Run, expected: RunState) -> StoreResult<Run> {
         let changed = execute(update_query(run, expected), &self.writer).await?;
         if changed == 0 {
@@ -487,12 +498,12 @@ impl RunRepo for SqliteStore {
         let cancelled =
             super::variants::cancel_other_refresh(&mut tx, space, space.updated_at).await?;
         let refresh = super::variants::insert_refresh(&mut tx, refresh).await?;
-        let backend = super::spaces::stored_backend(&mut tx, space.id).await?;
+        let kept = super::spaces::kept_columns(&mut tx, space.id).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(Activated {
             space: Space {
                 revision: space.revision + 1,
-                backend,
+                backend: kept.backend,
                 ..space.clone()
             },
             refresh,

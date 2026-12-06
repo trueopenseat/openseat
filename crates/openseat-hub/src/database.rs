@@ -678,7 +678,7 @@ mod tests {
             .unwrap();
         for undo in [
             "DROP TABLE installation",
-            "DELETE FROM schema_migrations WHERE number = 18",
+            "DELETE FROM schema_migrations WHERE number = 20",
         ] {
             sqlx::query(undo).execute(&pool).await.unwrap();
         }

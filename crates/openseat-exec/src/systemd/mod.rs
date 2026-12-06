@@ -53,6 +53,58 @@ pub const UNVERIFIED: &str = "The systemd backend was verified on Ubuntu 24.04 w
      distributions, a reading of \
      the helper and the build proxy by a second person, and a 24-hour run.";
 
+/// The sources of `passwd` and `group` the helper's `getent` sees: files,
+/// systemd's records, and modules that ask a local daemon over a Unix
+/// socket (sssd) or read a local file.
+const SEEN_SOURCES: [&str; 8] = [
+    "files",
+    "systemd",
+    "sss",
+    "compat",
+    "db",
+    "altfiles",
+    "mymachines",
+    "myhostname",
+];
+
+/// The sources that `/etc/nsswitch.conf`
+/// names for `passwd` or `group` and that the helper may not see. The
+/// helper asks the name service, through `getent`, whether an id it is
+/// about to give a space has an account it did not make (C121(4)); its unit
+/// can reach no other host (`IPAddressDeny=any`), so a module that asks a
+/// directory over the network itself (`ldap`, `nis`, ...)
+/// answers "not found" there, and an account it holds is not seen.
+pub fn name_service_warning(nsswitch_conf: &str) -> Option<String> {
+    let mut unseen = Vec::new();
+    for line in nsswitch_conf.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        let Some((database, sources)) = line.split_once(':') else {
+            continue;
+        };
+        let database = database.trim();
+        if database != "passwd" && database != "group" {
+            continue;
+        }
+        for source in sources.split_whitespace() {
+            // `[NOTFOUND=return]` and the like are actions, not sources.
+            if source.starts_with('[') || SEEN_SOURCES.contains(&source) {
+                continue;
+            }
+            unseen.push(format!("`{source}` for `{database}`"));
+        }
+    }
+    if unseen.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "/etc/nsswitch.conf names {}: the helper's unit cannot reach another host, so the \
+         helper does not see accounts that such a source holds, and may give a space the id \
+         of one of them. Serve those accounts through a local daemon (sssd), or choose an \
+         `isolation.uid_range` that none of them uses (see docs/platforms.md)",
+        unseen.join(", ")
+    ))
+}
+
 /// The standing warning, from what the probe established on this host.
 /// `None` when every protection was established by test here: then the
 /// backend is not called unfit, and only `UNVERIFIED` is said.
@@ -121,6 +173,9 @@ pub struct SystemdBackend {
     socket_owners: std::sync::Mutex<std::collections::HashMap<InstanceId, u32>>,
     /// The attempts of the last probe that answered.
     attempts: RwLock<Option<Vec<ProbeCheck>>>,
+    /// What the helper cannot see of the host's name service, read from
+    /// `/etc/nsswitch.conf` once (C121(4)).
+    name_service: Option<String>,
 }
 
 impl SystemdBackend {
@@ -154,6 +209,9 @@ impl SystemdBackend {
             owner_policy: OwnerPolicy::Strict,
             socket_owners: std::sync::Mutex::default(),
             attempts: RwLock::new(None),
+            name_service: std::fs::read_to_string("/etc/nsswitch.conf")
+                .ok()
+                .and_then(|text| name_service_warning(&text)),
         }
     }
 
@@ -188,7 +246,8 @@ impl SystemdBackend {
     }
 
     /// Chooses package versions for a package file in a resolution unit
-    /// of the helper (protocol version 3, stage 3b).
+    /// of the helper (protocol version 3, stage 3b). An operation keeps
+    /// the protocol version that added it (C99).
     pub async fn resolve(
         &self,
         request: &crate::env::ResolveRequest,
@@ -208,32 +267,7 @@ impl SystemdBackend {
     /// `finish_build`, scratch directories made before `prepare_build`).
     /// Succeeds when there is nothing.
     pub async fn discard_resolution(&self, id: openseat_types::id::BuildId) -> Result<()> {
-        let unit = build_unit(id);
-        // A stop can arrive before the helper has started the unit, which
-        // then runs and makes the removal refuse: stop and remove again, a
-        // few times, before giving up until the next start of the Hub.
-        let mut removed = Ok(());
-        for attempt in 0..4 {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            let _ = self.client.stop(&unit, Duration::ZERO).await;
-            removed = match self
-                .client
-                .perform(Operation::RemoveBuild {
-                    build_id: id,
-                    environment_key: crate::env::resolve_key(id),
-                })
-                .await
-            {
-                Ok(()) => Ok(()),
-                Err(e) if e.is_not_found() => Ok(()),
-                Err(e) => Err(Error::from(e)),
-            };
-            if removed.is_ok() {
-                break;
-            }
-        }
+        let removed = discard_build(&self.client, id, crate::env::resolve_key(id)).await;
         let owned = self.builder.discard_resolution(id);
         removed.and(owned)
     }
@@ -401,7 +435,12 @@ impl Backend for SystemdBackend {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         caps.warning = standing_warning(&caps.protections);
-        caps.note = Some(UNVERIFIED.to_owned());
+        // Said wherever the note is: at start, by `check` and in the
+        // status of the backends.
+        caps.note = Some(match &self.name_service {
+            Some(unseen) => format!("{UNVERIFIED} {unseen}"),
+            None => UNVERIFIED.to_owned(),
+        });
         caps.location = Location::Node;
         caps.listen_modes = vec![ListenMode::Unix];
         caps.storage = Storage::Path;
@@ -417,6 +456,21 @@ impl Backend for SystemdBackend {
     async fn establish(&self) -> Result<Capabilities> {
         SystemdBackend::establish(self).await?;
         Ok(Backend::capabilities(self))
+    }
+
+    /// Nothing of its own: the helper cleans up after its units.
+    async fn housekeeping(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// No images.
+    async fn images(&self) -> Result<Vec<crate::backend::FoundImage>> {
+        Ok(Vec::new())
+    }
+
+    /// The helper probes at every establishment: no record is taken.
+    async fn establish_needed(&self, _last: Option<crate::LastEstablished>) -> bool {
+        true
     }
 
     fn attempts(&self) -> Option<Vec<ProbeCheck>> {
@@ -607,14 +661,43 @@ impl Backend for SystemdBackend {
     }
 
     async fn remove_space(&self, space: SpaceId) -> Result<()> {
-        match self
-            .client
-            .perform(Operation::RemoveSpace { space_id: space })
-            .await
-        {
+        match self.client.remove_space(space).await {
             Err(e) if !e.is_not_found() => Err(e.into()),
             _ => Ok(()),
         }
+    }
+
+    /// Through the helper (protocol 4, C78): whether `spaces/<id>/data`
+    /// has no entry. Refused while a unit of the space runs.
+    async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {
+        self.client
+            .space_data_empty(space)
+            .await
+            .map_err(|e| move_error("space_data_empty", e))
+    }
+
+    /// Through the helper: the space's data becomes the neutral form
+    /// `moving/<id>`, the Hub's user's.
+    async fn hand_over_space(&self, space: SpaceId) -> Result<()> {
+        let path = self
+            .client
+            .move_space(Operation::HandOverSpace { space_id: space })
+            .await
+            .map_err(|e| move_error("hand_over_space", e))?;
+        self.expect_path("hand_over_space", &path, &self.layout.moving(space))
+    }
+
+    /// Through the helper: the neutral form becomes the space's data
+    /// directory, the space's user's.
+    async fn take_space(&self, space: SpaceId) -> Result<PathBuf> {
+        let path = self
+            .client
+            .move_space(Operation::TakeSpace { space_id: space })
+            .await
+            .map_err(|e| move_error("take_space", e))?;
+        let data = self.layout.space_data(space);
+        self.expect_path("take_space", &path, &data)?;
+        Ok(data)
     }
 
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
@@ -699,6 +782,10 @@ impl Backend for SystemdBackend {
             .collect())
     }
 
+    async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
+        runs::helper_was_asked_to_start(&self.layout, run.run_id, &run.instance_id)
+    }
+
     async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
         match self.client.run_status(run.run_id, &run.instance_id).await {
             Ok(status) => Ok(status),
@@ -753,6 +840,43 @@ impl Backend for SystemdBackend {
     }
 }
 
+/// Stops the build unit of `id` and has the helper remove what is still
+/// the unit's: its scratch directory and the unfinished tree at `key`'s
+/// place. A tree the helper already handed to the Hub is left to the Hub.
+/// Succeeds when there is nothing.
+async fn discard_build(
+    client: &HelperClient,
+    id: openseat_types::id::BuildId,
+    key: String,
+) -> Result<()> {
+    let unit = build_unit(id);
+    // A stop can arrive before the helper has started the unit, which
+    // then runs and makes the removal refuse: stop and remove again, a
+    // few times, before giving up until the next call.
+    let mut removed = Ok(());
+    for attempt in 0..4 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let _ = client.stop(&unit, Duration::ZERO).await;
+        removed = match client
+            .perform(Operation::RemoveBuild {
+                build_id: id,
+                environment_key: key.clone(),
+            })
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(e) if e.is_not_found() => Ok(()),
+            Err(e) => Err(Error::from(e)),
+        };
+        if removed.is_ok() {
+            break;
+        }
+    }
+    removed
+}
+
 /// Runs a build in a build unit. The helper makes the unit's commands
 /// itself from the procedure's name; the commands in the job are what the
 /// `process` backend runs and are not sent.
@@ -766,6 +890,18 @@ impl BuildRunner for HelperRunner {
     /// the build's runtime directory, which the helper shows to the unit.
     fn proxy_socket(&self, build: openseat_types::id::BuildId) -> Option<PathBuf> {
         Some(self.layout.build_proxy_socket(build))
+    }
+
+    /// A build unit writes as a user of its own: only the helper can
+    /// remove what it left. Its unit is stopped first.
+    fn discard(
+        &self,
+        key: &str,
+        build: openseat_types::id::BuildId,
+    ) -> crate::backend::BoxFuture<'static, Result<()>> {
+        let client = Arc::clone(&self.client);
+        let key = key.to_owned();
+        Box::pin(async move { discard_build(&client, build, key).await })
     }
 
     /// A resolution unit: `prepare_build` makes the scratch and output
@@ -1043,6 +1179,28 @@ impl SystemdBackend {
         Ok(meta.uid())
     }
 
+    /// The helper answered with the path the layout names, or the two
+    /// disagree about the data directory.
+    fn expect_path(
+        &self,
+        operation: &str,
+        path: &std::path::Path,
+        expected: &std::path::Path,
+    ) -> Result<()> {
+        if path == expected {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorCode::InstanceLost,
+            format!(
+                "openseat-helper answered `{operation}` with `{}`, not `{}`; the Hub and the \
+                 helper disagree about the data directory",
+                path.display(),
+                expected.display()
+            ),
+        ))
+    }
+
     fn cached_owners(
         &self,
     ) -> std::sync::MutexGuard<'_, std::collections::HashMap<InstanceId, u32>> {
@@ -1074,6 +1232,39 @@ impl SystemdBackend {
     }
 }
 
+/// The error of an operation of a move. A helper of an earlier release,
+/// which does not speak protocol 4, makes the kind one that does not move
+/// spaces, with what the operator changes: the Hub then refuses a move to
+/// or from this backend as it does for any kind that does not move.
+fn move_error(operation: &str, error: HelperError) -> Error {
+    if error.is_unsupported_version() {
+        crate::error::unsupported_here(format!(
+            "this backend cannot `{operation}`: openseat-helper is of an earlier release that \
+             does not move spaces ({error}). Upgrade openseat-helper to the Hub's release"
+        ))
+    } else if error.is_busy() {
+        // Asked again by the frame of a move; a refusal by a rule is not.
+        crate::error::busy("the space's data", format!("`{operation}`: {error}"))
+    } else {
+        // The helper answers `refused`, `invalid` and `not_found` only
+        // before the request changed anything (C117, C119): the frame of a
+        // move goes on past them. Everything else, a walk stopped part-way
+        // (`failed`) or a helper that did not answer, may have changed
+        // something, and the same request is asked again.
+        match &error {
+            HelperError::Refused {
+                code: protocol::HelperErrorCode::Refused | protocol::HelperErrorCode::Invalid,
+                ..
+            } => crate::error::refused(format!("`{operation}`"), error.to_string()),
+            HelperError::Refused {
+                code: protocol::HelperErrorCode::NotFound,
+                ..
+            } => crate::error::not_found(format!("`{operation}`"), error.to_string()),
+            _ => error.into(),
+        }
+    }
+}
+
 fn allow_owner_to_write(dir: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::symlink_metadata(dir)?;
@@ -1089,6 +1280,38 @@ fn explain_lost_build(err: HelperError) -> Error {
         ErrorCode::DeployInterrupted,
         format!("the build's unit could not be followed: {err}. Deploy again"),
     )
+}
+
+impl SystemdBackend {
+    fn build_runner(&self) -> HelperRunner {
+        HelperRunner {
+            client: Arc::clone(&self.client),
+            layout: self.layout.clone(),
+        }
+    }
+
+    /// [`crate::env::EnvBuilder::heal`] with the helper's runner: what a
+    /// build unit left is removed by the helper.
+    pub async fn heal_environment(&self, key: &str) -> Result<()> {
+        self.builder.heal(key, &self.build_runner()).await
+    }
+
+    /// [`crate::env::EnvBuilder::remove`] with this kind's runner, which
+    /// puts right first what a build that was cut off left.
+    pub async fn remove_environment(
+        &self,
+        key: &str,
+        still_unused: Option<crate::backend::ReplaceCheck>,
+    ) -> Result<()> {
+        self.builder
+            .remove(key, still_unused, &self.build_runner())
+            .await
+    }
+
+    /// [`crate::env::EnvBuilder::heal_all`] with the helper's runner.
+    pub async fn heal_environments(&self) -> Vec<(String, openseat_types::error::Error)> {
+        self.builder.heal_all(&self.build_runner()).await
+    }
 }
 
 crate::backend::environments_of_backend!(SystemdBackend);
@@ -1192,10 +1415,20 @@ mod tests {
                     },
                     None => not_found,
                 },
-                Operation::PrepareSpace { space_id } => Outcome::Ok {
+                Operation::PrepareSpace { space_id } | Operation::TakeSpace { space_id } => {
+                    Outcome::Ok {
+                        reply: Reply::Path {
+                            path: data.space_data(*space_id),
+                        },
+                    }
+                }
+                Operation::HandOverSpace { space_id } => Outcome::Ok {
                     reply: Reply::Path {
-                        path: data.space_data(*space_id),
+                        path: data.moving(*space_id),
                     },
+                },
+                Operation::SpaceDataEmpty { .. } => Outcome::Ok {
+                    reply: Reply::Empty { empty: true },
                 },
                 Operation::Probe {} => Outcome::Ok {
                     reply: Reply::Probes {
@@ -1575,19 +1808,257 @@ mod tests {
         assert_eq!(caps.capacity, Capacity::Host);
         assert!(!caps.testing_only);
         assert!(crate::kinds::check_declarations(&caps).is_ok());
-        assert_eq!(Backend::kind_version(&backend), "helper protocol 3");
+        assert_eq!(Backend::kind_version(&backend), "helper protocol 4");
     }
 
     #[tokio::test]
-    async fn the_systemd_kind_moves_no_space() {
+    async fn the_systemd_kind_moves_a_space_through_the_helper_in_protocol_four() {
+        let f = fixture(UnitState::Exited);
+        let space = SpaceId::new();
+        let moves =
+            crate::conformance::lifecycle::moves_a_space_or_refuses(&f.backend, space).await;
+        assert!(moves, "the systemd kind implements the three operations");
+        let requests = f.helper.requests.lock().unwrap().clone();
+        let moving: Vec<(&str, u32)> = requests
+            .iter()
+            .filter(|r| r.operation.is_move())
+            .map(|r| (r.operation.name(), r.version))
+            .collect();
+        assert_eq!(
+            moving,
+            [
+                ("space_data_empty", 4),
+                ("space_data_empty", 4),
+                ("hand_over_space", 4),
+                ("take_space", 4),
+                ("space_data_empty", 4),
+            ]
+        );
+        // `prepare_space` and `remove_space` go in version 4 too, where
+        // the helper can say "busy" (C121 (5)); every other operation still
+        // names the version that has it.
+        for request in requests.iter().filter(|r| !r.operation.is_move()) {
+            let expected = match request.operation {
+                Operation::PrepareSpace { .. } | Operation::RemoveSpace { .. } => 4,
+                _ => 2,
+            };
+            assert_eq!(request.version, expected, "{}", request.operation.name());
+        }
+    }
+
+    #[tokio::test]
+    async fn with_an_older_helper_the_systemd_kind_moves_no_space_and_says_to_upgrade_it() {
+        let dir = tempfile::Builder::new()
+            .prefix("oss")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        // A helper of protocol 3 cannot read an operation of version 4: it
+        // answers that the message is invalid, in its own version.
+        let helper = FakeHelper::speaking(
+            Arc::new(|request: &Request| {
+                if request.version > 3 {
+                    Outcome::Error {
+                        code: HelperErrorCode::Invalid,
+                        message: "the frame is not a valid message".into(),
+                    }
+                } else {
+                    Outcome::Ok { reply: Reply::Done }
+                }
+            }),
+            3,
+        );
         let backend = SystemdBackend::new(
-            Layout::new("/nonexistent/data", "/nonexistent/run"),
-            HelperClient::new("/nonexistent/helper.sock"),
+            layout,
+            HelperClient::new(&helper.socket),
             BuildSettings::default(),
         );
-        let moves =
-            crate::conformance::lifecycle::moves_a_space_or_refuses(&backend, SpaceId::new()).await;
-        assert!(!moves, "no real kind moves a space before Step 0");
+        let space = SpaceId::new();
+        let moves = crate::conformance::lifecycle::moves_a_space_or_refuses(&backend, space).await;
+        assert!(!moves, "an older helper does not move spaces");
+        let err = Backend::hand_over_space(&backend, space).await.unwrap_err();
+        assert_eq!(
+            crate::error::Error::of(&err),
+            Some(crate::error::Error::Unsupported)
+        );
+        assert!(
+            err.message.contains("Upgrade openseat-helper"),
+            "{}",
+            err.message
+        );
+        // A helper that says so with its own code is read the same way.
+        let says = FakeHelper::start(Arc::new(|_: &Request| Outcome::Error {
+            code: HelperErrorCode::UnsupportedVersion,
+            message: "the helper speaks 1 to 3".into(),
+        }));
+        let backend = SystemdBackend::new(
+            Layout::new(dir.path().join("d2"), dir.path().join("r2")),
+            HelperClient::new(&says.socket),
+            BuildSettings::default(),
+        );
+        let err = Backend::space_data_empty(&backend, space)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::error::Error::of(&err),
+            Some(crate::error::Error::Unsupported)
+        );
+        assert!(err.message.contains("Upgrade openseat-helper"));
+    }
+
+    #[tokio::test]
+    async fn a_move_answered_with_another_path_or_refused_is_an_error_not_a_move() {
+        let dir = tempfile::Builder::new()
+            .prefix("oss")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let helper = FakeHelper::start(Arc::new(|request: &Request| match request.operation {
+            Operation::HandOverSpace { .. } | Operation::TakeSpace { .. } => Outcome::Ok {
+                reply: Reply::Path {
+                    path: "/var/lib/openseat/hub.db".into(),
+                },
+            },
+            _ => Outcome::Error {
+                code: HelperErrorCode::Refused,
+                message: "a unit of this space is running".into(),
+            },
+        }));
+        let backend = SystemdBackend::new(
+            layout,
+            HelperClient::new(&helper.socket),
+            BuildSettings::default(),
+        );
+        let space = SpaceId::new();
+        for err in [
+            Backend::hand_over_space(&backend, space).await.unwrap_err(),
+            Backend::take_space(&backend, space).await.unwrap_err(),
+        ] {
+            assert_eq!(err.code, ErrorCode::InstanceLost);
+            assert!(err.message.contains("disagree"), "{}", err.message);
+        }
+        let err = Backend::space_data_empty(&backend, space)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InstanceLost);
+        assert!(err.message.contains("is running"), "{}", err.message);
+        // A refusal by a rule changed nothing (C119).
+        assert_eq!(
+            crate::error::Error::of(&err),
+            Some(crate::error::Error::Refused("`space_data_empty`".into()))
+        );
+    }
+
+    /// Busy is asked again by the frame of a move; a refusal by a rule is
+    /// final (C117(4)).
+    #[tokio::test]
+    async fn a_busy_space_is_told_apart_from_a_refusal_by_a_rule() {
+        let dir = tempfile::Builder::new()
+            .prefix("oss")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let busy = FakeHelper::start(Arc::new(|_: &Request| Outcome::Error {
+            code: HelperErrorCode::Busy,
+            message: "another request is moving this space's data".into(),
+        }));
+        let backend = SystemdBackend::new(
+            Layout::new(dir.path().join("data"), dir.path().join("run")),
+            HelperClient::new(&busy.socket),
+            BuildSettings::default(),
+        );
+        let space = SpaceId::new();
+        for err in [
+            Backend::space_data_empty(&backend, space)
+                .await
+                .unwrap_err(),
+            Backend::hand_over_space(&backend, space).await.unwrap_err(),
+            Backend::take_space(&backend, space).await.unwrap_err(),
+            // Asked while a move works on the space: busy too (J10).
+            Backend::prepare_space(&backend, space).await.unwrap_err(),
+            Backend::remove_space(&backend, space).await.unwrap_err(),
+        ] {
+            let read = crate::error::Error::of(&err);
+            assert!(
+                matches!(read, Some(crate::error::Error::Busy(_))),
+                "{read:?}"
+            );
+            assert!(read.unwrap().retryable());
+            assert_eq!(err.code, ErrorCode::DeployInProgress);
+            assert!(err.message.contains("another request"), "{}", err.message);
+        }
+        let refused = FakeHelper::start(Arc::new(|_: &Request| Outcome::Error {
+            code: HelperErrorCode::Refused,
+            message: "a unit of this space's user is known to systemd".into(),
+        }));
+        let backend = SystemdBackend::new(
+            Layout::new(dir.path().join("d2"), dir.path().join("r2")),
+            HelperClient::new(&refused.socket),
+            BuildSettings::default(),
+        );
+        let err = Backend::hand_over_space(&backend, space).await.unwrap_err();
+        assert_eq!(
+            crate::error::Error::of(&err),
+            Some(crate::error::Error::Refused("`hand_over_space`".into()))
+        );
+        assert!(!crate::error::Error::of(&err).unwrap().retryable());
+        assert_ne!(err.code, ErrorCode::DeployInProgress);
+    }
+
+    /// What a move's frame reads of each answer of the helper (C119):
+    /// `not_found`, `refused` and `invalid` changed nothing; `failed`, a
+    /// walk stopped part-way, and a helper that cannot be reached may have
+    /// changed something, and carry no mark.
+    #[tokio::test]
+    async fn the_answers_of_a_move_say_whether_nothing_was_changed() {
+        use crate::error::Error as Marked;
+        let dir = tempfile::Builder::new()
+            .prefix("oss")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let space = SpaceId::new();
+        for (at, code, read) in [
+            (
+                "n",
+                HelperErrorCode::NotFound,
+                Some(Marked::NotFound("`take_space`".into())),
+            ),
+            (
+                "r",
+                HelperErrorCode::Refused,
+                Some(Marked::Refused("`take_space`".into())),
+            ),
+            (
+                "i",
+                HelperErrorCode::Invalid,
+                Some(Marked::Refused("`take_space`".into())),
+            ),
+            ("f", HelperErrorCode::Failed, None),
+        ] {
+            let helper = FakeHelper::start(Arc::new(move |_: &Request| Outcome::Error {
+                code,
+                message: "the helper's words".into(),
+            }));
+            let backend = SystemdBackend::new(
+                Layout::new(dir.path().join(at).join("d"), dir.path().join(at).join("r")),
+                HelperClient::new(&helper.socket),
+                BuildSettings::default(),
+            );
+            let err = Backend::take_space(&backend, space).await.unwrap_err();
+            assert_eq!(crate::error::Error::of(&err), read, "{code:?}");
+            assert!(
+                err.message.contains("the helper's words"),
+                "{}",
+                err.message
+            );
+        }
+        // Nobody answers at all.
+        let backend = SystemdBackend::new(
+            Layout::new(dir.path().join("u/d"), dir.path().join("u/r")),
+            HelperClient::new(dir.path().join("no-socket")),
+            BuildSettings::default(),
+        );
+        let err = Backend::hand_over_space(&backend, space).await.unwrap_err();
+        assert_eq!(crate::error::Error::of(&err), None);
     }
 
     #[tokio::test]
@@ -1723,6 +2194,22 @@ mod tests {
 
         // A report that lacks a protection is not "everything".
         assert!(standing_warning(&[]).is_some());
+    }
+
+    #[test]
+    fn a_name_service_the_helper_cannot_reach_is_warned_about() {
+        let local = "passwd: files systemd sss # ldap, once it is set up\n\
+                     group: compat [NOTFOUND=return] systemd\n\
+                     hosts: files dns ldap\n# passwd: ldap\n";
+        assert_eq!(name_service_warning(local), None);
+        let remote = "passwd: files ldap systemd\ngroup: files nis\nshadow: files ldap\n";
+        let warning = name_service_warning(remote).unwrap();
+        assert!(
+            warning.contains("`ldap` for `passwd`, `nis` for `group`"),
+            "{warning}"
+        );
+        assert!(!warning.contains("shadow"), "{warning}");
+        assert!(warning.contains("uid_range"), "{warning}");
     }
 
     #[tokio::test]
@@ -1941,6 +2428,17 @@ mod tests {
         );
         f.backend.remove_space(space).await.unwrap();
         assert_eq!(f.helper.operations(), ["prepare_space", "remove_space"]);
+        // Both in protocol version 4, where the helper can say "busy"
+        // (C121 (5)).
+        let versions: Vec<u32> = f
+            .helper
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.version)
+            .collect();
+        assert_eq!(versions, [4, 4]);
     }
 
     fn job(layout: &Layout) -> BuildJob {
@@ -2092,6 +2590,35 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    /// A build whose caller gave up (a backend stop drops it) leaves its
+    /// unit running; `discard` stops that unit and has the helper remove
+    /// what it wrote, before the Hub puts an earlier environment back.
+    #[tokio::test]
+    async fn a_cancelled_build_is_stopped_and_discarded_through_the_helper() {
+        let f = fixture(UnitState::Active);
+        let runner = HelperRunner {
+            client: Arc::new(HelperClient::new(&f.helper.socket)),
+            layout: f.layout.clone(),
+        };
+        let job = job(&f.layout);
+        let cut = tokio::time::timeout(Duration::from_millis(300), runner.run(&job)).await;
+        assert!(cut.is_err(), "the build was still running");
+        assert!(
+            f.units
+                .lock()
+                .unwrap()
+                .contains_key(&build_unit(job.build_id)),
+            "nothing stopped it"
+        );
+        runner
+            .discard(&job.environment_key, job.build_id)
+            .await
+            .unwrap();
+        let operations = f.helper.operations();
+        assert_eq!(operations[operations.len() - 2..], ["stop", "remove_build"]);
+        assert!(f.units.lock().unwrap().is_empty(), "the unit was stopped");
     }
 
     #[tokio::test]

@@ -54,6 +54,11 @@ pub struct InstanceSpec {
     pub limits: Limits,
     pub network: Network,
     pub metadata: InstanceMetadata,
+    /// The image id the instance runs in, on a backend with images (stage
+    /// 4.3, C81). Left out of the serialised spec when there is none, so
+    /// that a spec without one is written as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 /// Everything a backend needs to start one run of a job. Placeholders are
@@ -101,6 +106,10 @@ pub struct RunSpec {
     /// before the run starts. `None`: no file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params_file: Option<String>,
+    /// The image id the run runs in, on a backend with images (stage 4.3,
+    /// C81). Left out when there is none, as for an instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 /// How a run's process ended.
@@ -109,15 +118,31 @@ pub struct RunSpec {
 pub enum RunEnd {
     /// It exited with code 0.
     Success,
-    /// It exited with another code, or was ended by a signal.
+    /// It exited with another code, or was ended by a signal that no
+    /// stop request explains.
     Failed,
     TimedOut,
     OomKilled,
+    /// A stop ended it: its service manager recorded a clean end with the
+    /// signal that ended it (C136(3)). The signal may come from a stop
+    /// request or from inside the unit (C137(9)). It says nothing about the
+    /// program; who asked for the stop decides what the run's end is.
+    Stopped,
 }
 
 /// What a backend knows about a run. The four answers of S2A-15.
+///
+/// An end whose word this release does not know is read as
+/// [`RunStatus::EndedUnknown`] with the word as it came, never as an
+/// answer that cannot be read (C137(9)): a Hub meeting it records the run
+/// lost and names the word.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "state",
+    rename_all = "snake_case",
+    deny_unknown_fields,
+    from = "ReadRunStatus"
+)]
 pub enum RunStatus {
     /// No result yet, and the run's unit is there.
     Running,
@@ -127,11 +152,61 @@ pub enum RunStatus {
         #[serde(default)]
         exit_code: Option<i32>,
     },
+    /// The result was recorded with an end this release does not know:
+    /// `end` is the word as it came. Written as `ended`.
+    #[serde(rename = "ended")]
+    EndedUnknown {
+        end: String,
+        #[serde(default)]
+        exit_code: Option<i32>,
+    },
     /// The unit failed before the run's program was started.
     SetupFailed { message: String },
     /// Neither a result nor a unit: the run was lost, for example to a
     /// restart of the host.
     Lost,
+}
+
+/// [`RunStatus`] as it is read: an end is any word.
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum ReadRunStatus {
+    Running,
+    Ended {
+        end: ReadRunEnd,
+        #[serde(default)]
+        exit_code: Option<i32>,
+    },
+    SetupFailed {
+        message: String,
+    },
+    Lost,
+}
+
+/// An end as it is read: one this release knows, or any other word.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReadRunEnd {
+    Known(RunEnd),
+    Other(String),
+}
+
+impl From<ReadRunStatus> for RunStatus {
+    fn from(read: ReadRunStatus) -> Self {
+        match read {
+            ReadRunStatus::Running => RunStatus::Running,
+            ReadRunStatus::Ended {
+                end: ReadRunEnd::Known(end),
+                exit_code,
+            } => RunStatus::Ended { end, exit_code },
+            ReadRunStatus::Ended {
+                end: ReadRunEnd::Other(end),
+                exit_code,
+            } => RunStatus::EndedUnknown { end, exit_code },
+            ReadRunStatus::SetupFailed { message } => RunStatus::SetupFailed { message },
+            ReadRunStatus::Lost => RunStatus::Lost,
+        }
+    }
 }
 
 /// What became of a run's output directory when the run was finished.
@@ -182,6 +257,12 @@ pub struct SpecHashInput<'a> {
     /// Variables the Hub provides that are the same for every instance of
     /// the space, such as `OPENSEAT_URL`.
     pub provided_env: &'a BTreeMap<String, String>,
+    /// The image id the instance runs in (stage 4.3, C125(4)), the same as
+    /// the spec's `image`. Left out of the hashed JSON when there is none,
+    /// so that the hash of a spec without an image is what it was before
+    /// images.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<&'a str>,
 }
 
 /// The spec hash: SHA-256, as lower-case hexadecimal, over the canonical
@@ -235,6 +316,43 @@ fn write_canonical(value: &serde_json::Value, out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An end this release does not know is read with its word, and
+    /// written back the same; a known end is read as itself (C137(9)).
+    #[test]
+    fn an_end_of_a_later_release_is_read_with_its_word() {
+        let read: RunStatus =
+            serde_json::from_str(r#"{"state":"ended","end":"frozen","exit_code":4}"#)
+                .expect("an unknown end is read");
+        assert_eq!(
+            read,
+            RunStatus::EndedUnknown {
+                end: "frozen".to_owned(),
+                exit_code: Some(4)
+            }
+        );
+        let written = serde_json::to_string(&read).expect("written");
+        assert_eq!(written, r#"{"state":"ended","end":"frozen","exit_code":4}"#);
+        let known: RunStatus =
+            serde_json::from_str(r#"{"state":"ended","end":"stopped"}"#).expect("read");
+        assert_eq!(
+            known,
+            RunStatus::Ended {
+                end: RunEnd::Stopped,
+                exit_code: None
+            }
+        );
+        let finished: RunFinished = serde_json::from_str(
+            r#"{"status":{"state":"ended","end":"frozen"},"output":{"output":"none"}}"#,
+        )
+        .expect("a finish with an unknown end is read");
+        assert!(matches!(finished.status, RunStatus::EndedUnknown { .. }));
+        // What is not an end at all is still refused.
+        assert!(serde_json::from_str::<RunStatus>(r#"{"state":"ended","end":3}"#).is_err());
+        assert!(
+            serde_json::from_str::<RunStatus>(r#"{"state":"ended","end":"x","more":1}"#).is_err()
+        );
+    }
     use crate::plan::*;
     use crate::settings::SpaceSettings;
     use crate::units::Duration;
@@ -275,6 +393,7 @@ mod tests {
         provided: BTreeMap<String, String>,
         secrets_revision: u64,
         environment_key: String,
+        image: Option<String>,
     }
 
     type Change = Box<dyn Fn(&mut Parts)>;
@@ -293,6 +412,7 @@ mod tests {
                 provided: BTreeMap::new(),
                 secrets_revision: 0,
                 environment_key: "k1".into(),
+                image: None,
             }
         }
 
@@ -308,6 +428,7 @@ mod tests {
                 environment_key: &self.environment_key,
                 interpreter_path: "/usr/bin/python3.13",
                 provided_env: &self.provided,
+                image: self.image.as_deref(),
             })
         }
     }
@@ -325,6 +446,52 @@ mod tests {
         );
     }
 
+    /// Hashes of specs without an image, computed before the image became
+    /// part of the hash (C125(4)): an upgrade replaces no instance of a
+    /// kind without images.
+    #[test]
+    fn a_spec_without_an_image_hashes_as_before() {
+        let mut other = Parts::new();
+        other.command = Some(vec!["python".into(), "app.py".into()]);
+        other.env.insert("A".into(), "1".into());
+        other
+            .provided
+            .insert("OPENSEAT_URL".into(), "https://a.example".into());
+        other.secrets_revision = 7;
+        other.environment_key = "e".repeat(64);
+        for (parts, pinned) in [
+            (
+                Parts::new(),
+                "6fccdf7322f2a580c9ce947045ea21533657dbfc8e82a512578311c0176e6d1d",
+            ),
+            (
+                other,
+                "fd041c888ed0ccdd08b8a81816bcf9194daba38bd84f8be7e43b1fa674747f5a",
+            ),
+        ] {
+            assert_eq!(parts.hash(), pinned);
+        }
+    }
+
+    /// The image is part of the hash (C125(4)): an instance whose version
+    /// moves to another image is replaced, also when the environment key
+    /// did not change. Two images give two hashes, and an image differs
+    /// from none, also an empty id.
+    #[test]
+    fn the_image_is_part_of_the_hash() {
+        let none = Parts::new().hash();
+        let on = |image: &str| {
+            let mut parts = Parts::new();
+            parts.image = Some(image.to_owned());
+            parts.hash()
+        };
+        let a = on(&"aa".repeat(32));
+        assert_ne!(a, none);
+        assert_ne!(a, on(&"bb".repeat(32)));
+        assert_ne!(on(""), none);
+        assert_eq!(a, on(&"aa".repeat(32)));
+    }
+
     #[test]
     fn each_covered_part_changes_the_hash() {
         let base = Parts::new().hash();
@@ -337,6 +504,7 @@ mod tests {
             Box::new(|p| p.limits.memory = ByteSize::from_gib(4)),
             Box::new(|p| p.secrets_revision = 1),
             Box::new(|p| p.environment_key = "k2".into()),
+            Box::new(|p| p.image = Some("aa".repeat(32))),
             Box::new(|p| {
                 p.provided
                     .insert("OPENSEAT_URL".into(), "https://a.example".into());
@@ -347,6 +515,105 @@ mod tests {
             change(&mut parts);
             assert_ne!(parts.hash(), base, "case {n}");
         }
+    }
+
+    fn recorded_instance() -> InstanceSpec {
+        let instance: InstanceId = "abcdefgh2345".parse().unwrap();
+        let space: SpaceId = "0193a5b0-0000-7000-8000-0000000000a1".parse().unwrap();
+        let version: VersionId = "0193a5b0-0000-7000-8000-0000000000b2".parse().unwrap();
+        InstanceSpec {
+            instance_id: instance.clone(),
+            space_id: space,
+            version_id: version,
+            command: vec!["/data/envs/k/bin/python".into(), "app.py".into()],
+            env: BTreeMap::from([("PORT_SOCKET".into(), "/run/s".into())]),
+            workdir: "/data/bundles/s/b".into(),
+            bundle_path: "/data/bundles/s/b".into(),
+            env_path: "/data/envs/k".into(),
+            interpreter_path: "/usr/bin/python3.12".into(),
+            space_data_path: "/data/spaces/s/data".into(),
+            limits: Limits {
+                cpu: 1.0,
+                memory: ByteSize::from_gib(2),
+                pids: 256,
+            },
+            network: Network::Deny,
+            metadata: InstanceMetadata {
+                instance_id: instance,
+                space_id: space,
+                version_id: version,
+                spec_hash: "ab".repeat(32),
+                started_at: 1_800_000_000_000,
+                user_id: None,
+            },
+            image: None,
+        }
+    }
+
+    fn recorded_run() -> RunSpec {
+        let instance = recorded_instance();
+        RunSpec {
+            run_id: "0193a5b0-0000-7000-8000-0000000000c3".parse().unwrap(),
+            instance_id: instance.instance_id,
+            space_id: instance.space_id,
+            version_id: instance.version_id,
+            command: vec!["quarto".into(), "render".into()],
+            env: BTreeMap::new(),
+            workdir: "/data/runs/r/work".into(),
+            bundle_path: "/data/bundles/s/b".into(),
+            env_path: None,
+            interpreter_path: None,
+            space_data_path: "/data/spaces/s/data".into(),
+            work_path: Some("/data/runs/r/work".into()),
+            output_path: Some("/data/runs/r/output".into()),
+            tool_paths: vec!["/opt/quarto/bin".into()],
+            limits: instance.limits,
+            network: Network::Allow,
+            loopback: true,
+            timeout: Duration::from_secs(600),
+            state: Some("cd".repeat(32)),
+            params_file: Some("{\"n\":1}".into()),
+            image: None,
+        }
+    }
+
+    /// The specs of an instance and of a run as stage 3d wrote them
+    /// (piece 4.3-D): a spec without an image is written as before, byte
+    /// for byte, so that what a backend stored with an instance reads the
+    /// same.
+    #[test]
+    fn a_spec_without_an_image_serialises_as_before() {
+        assert_eq!(
+            serde_json::to_string(&recorded_instance()).unwrap(),
+            r#"{"instance_id":"abcdefgh2345","space_id":"0193a5b0-0000-7000-8000-0000000000a1","version_id":"0193a5b0-0000-7000-8000-0000000000b2","command":["/data/envs/k/bin/python","app.py"],"env":{"PORT_SOCKET":"/run/s"},"workdir":"/data/bundles/s/b","bundle_path":"/data/bundles/s/b","env_path":"/data/envs/k","interpreter_path":"/usr/bin/python3.12","space_data_path":"/data/spaces/s/data","limits":{"cpu":1.0,"memory":"2GiB","pids":256},"network":"deny","metadata":{"instance_id":"abcdefgh2345","space_id":"0193a5b0-0000-7000-8000-0000000000a1","version_id":"0193a5b0-0000-7000-8000-0000000000b2","spec_hash":"abababababababababababababababababababababababababababababababab","started_at":1800000000000}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&recorded_run()).unwrap(),
+            r#"{"run_id":"0193a5b0-0000-7000-8000-0000000000c3","instance_id":"abcdefgh2345","space_id":"0193a5b0-0000-7000-8000-0000000000a1","version_id":"0193a5b0-0000-7000-8000-0000000000b2","command":["quarto","render"],"env":{},"workdir":"/data/runs/r/work","bundle_path":"/data/bundles/s/b","env_path":null,"interpreter_path":null,"space_data_path":"/data/spaces/s/data","work_path":"/data/runs/r/work","output_path":"/data/runs/r/output","tool_paths":["/opt/quarto/bin"],"limits":{"cpu":1.0,"memory":"2GiB","pids":256},"network":"allow","loopback":true,"timeout":"10m","state":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","params_file":"{\"n\":1}"}"#
+        );
+    }
+
+    #[test]
+    fn a_spec_with_an_image_names_it_and_reads_back() {
+        let spec = InstanceSpec {
+            image: Some("sha256:0123".into()),
+            ..recorded_instance()
+        };
+        let text = serde_json::to_string(&spec).unwrap();
+        assert!(text.ends_with(",\"image\":\"sha256:0123\"}"), "{text}");
+        assert_eq!(serde_json::from_str::<InstanceSpec>(&text).unwrap(), spec);
+        let run = RunSpec {
+            image: Some("sha256:0123".into()),
+            ..recorded_run()
+        };
+        let text = serde_json::to_string(&run).unwrap();
+        assert_eq!(serde_json::from_str::<RunSpec>(&text).unwrap(), run);
+        // What stage 3d wrote reads back without one.
+        let old = serde_json::to_string(&recorded_instance()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<InstanceSpec>(&old).unwrap().image,
+            None
+        );
     }
 
     #[test]

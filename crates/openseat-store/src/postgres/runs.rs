@@ -214,6 +214,18 @@ impl RunRepo for PgStore {
         .await
     }
 
+    async fn list_unfinished_runs_of(&self, space: SpaceId) -> StoreResult<Vec<Run>> {
+        self.fetch_list(
+            sql(
+                "SELECT * FROM runs WHERE space_id = $1 AND state IN ('queued', 'running') \
+                 ORDER BY id",
+            )
+            .bind(space.to_string()),
+            run_from,
+        )
+        .await
+    }
+
     async fn update_run(&self, run: &Run, expected: RunState) -> StoreResult<Run> {
         with_retry!(self, "update_run", |tx| {
             match tx.optional(update_query(run, expected), run_from).await? {
@@ -581,11 +593,11 @@ impl PgStore {
             let cancelled =
                 super::variants::cancel_other_refresh(tx, space, space.updated_at).await?;
             let refresh = super::variants::insert_refresh(tx, refresh).await?;
-            let backend = super::spaces::stored_backend(tx, space.id).await?;
+            let kept = super::spaces::kept_columns(tx, space.id).await?;
             Ok(End::Commit(Activated {
                 space: Space {
                     revision: space.revision + 1,
-                    backend,
+                    backend: kept.backend,
                     ..space.clone()
                 },
                 refresh,

@@ -104,6 +104,18 @@ impl Layout {
             .join("data")
     }
 
+    /// The neutral form of a space's data while it moves between
+    /// backends (C78): a tree of the Hub's user. `moving` itself is the
+    /// Hub's, mode 0700 (`packaging/openseat.tmpfiles`).
+    pub fn moving(&self, space: SpaceId) -> PathBuf {
+        self.moving_dir().join(space.to_string())
+    }
+
+    /// Where the neutral forms of moving spaces are.
+    pub fn moving_dir(&self) -> PathBuf {
+        self.data_dir.join("moving")
+    }
+
     pub fn instance_logs(&self) -> PathBuf {
         self.data_dir.join("logs/instances")
     }
@@ -303,6 +315,10 @@ mod tests {
         assert_eq!(
             l.space_data(space),
             PathBuf::from(format!("/var/lib/openseat/spaces/{space}/data"))
+        );
+        assert_eq!(
+            l.moving(space),
+            PathBuf::from(format!("/var/lib/openseat/moving/{space}"))
         );
         assert_eq!(
             l.environment("ab12"),

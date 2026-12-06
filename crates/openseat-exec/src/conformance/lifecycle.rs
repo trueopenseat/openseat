@@ -19,10 +19,13 @@ pub async fn run_all<B: Backend>(backend: &B, harness: &Harness) {
     stops_within_the_grace_period(backend, harness).await;
     kills_after_the_grace_period(backend, harness).await;
     reports_an_exit_at_start(backend, harness).await;
+    keeps_the_whole_log_after_an_exit(backend, harness).await;
     refuses_a_command_that_cannot_run(backend, harness).await;
     lists_instances_with_their_metadata(backend, harness).await;
     fails_for_an_instance_it_does_not_hold(backend).await;
-    moves_a_space_or_refuses(backend, SpaceId::new()).await;
+    if moves_a_space_or_refuses(backend, SpaceId::new()).await {
+        moves_data_unchanged(backend, harness).await;
+    }
     never_connects_through_a_link(backend, harness).await;
 }
 
@@ -72,11 +75,27 @@ pub async fn starts_and_serves<B: Backend>(backend: &B, harness: &Harness) {
         .await
         .expect("a response");
     assert_eq!(status, 404);
-    // The working directory is the one the spec names.
+    // The working directory is the one the spec names, where the kind
+    // places it for the instance (the Hub's own path, or the kind's copy),
+    // and it holds the bundle: a file of the bundle is read there.
     let (_, cwd) = http_get(backend, &instance, "/cwd")
         .await
         .expect("a response");
-    assert_eq!(cwd, harness.bundle().to_string_lossy());
+    let workdir = harness
+        .working_directory(&id)
+        .expect("the harness made the spec");
+    assert_eq!(cwd, workdir.to_string_lossy());
+    let (status, body) = http_get(backend, &instance, "/read?path=test_server.py")
+        .await
+        .expect("a response");
+    assert_eq!(
+        status, 200,
+        "the bundle's file at the working directory: {body}"
+    );
+    assert!(
+        body.contains("A tiny HTTP server"),
+        "the working directory holds the bundle: {body}"
+    );
 
     backend
         .stop(&instance, Duration::from_secs(5))
@@ -103,12 +122,12 @@ pub async fn gives_only_the_specs_environment<B: Backend>(backend: &B, harness: 
     assert_eq!(env.get("SECOND").map(String::as_str), Some("two words"));
     // Everything the Hub's own process has, by name, must be absent unless
     // the spec set it. A backend may add variables of its own making.
-    for (name, _) in std::env::vars() {
+    for (name, hub) in std::env::vars() {
         if name != "CONFORMANCE_MARK" && name != "SECOND" {
-            assert!(
-                !env.contains_key(&name) || is_harmless(&name),
-                "the instance inherited `{name}` from the Hub"
-            );
+            let inherited = env.get(&name).is_some_and(|value| {
+                !is_harmless(&name) && !harness.set_by_the_runtime(&name, value, &hub)
+            });
+            assert!(!inherited, "the instance inherited `{name}` from the Hub");
         }
     }
     backend
@@ -192,8 +211,10 @@ pub async fn stops_within_the_grace_period<B: Backend>(backend: &B, harness: &Ha
         .expect("start");
     wait_ready(backend, &instance, READY).await;
     let litter = harness
-        .layout()
-        .instance_run_dir(&instance.instance_id)
+        .instance_path(
+            &instance.instance_id,
+            &harness.layout().instance_run_dir(&instance.instance_id),
+        )
         .join("litter");
     assert!(
         litter.is_dir(),
@@ -229,10 +250,19 @@ pub async fn kills_after_the_grace_period<B: Backend>(backend: &B, harness: &Har
     let started = Instant::now();
     backend.stop(&instance, grace).await.expect("stop");
     let took = started.elapsed();
-    assert!(
-        took >= grace,
-        "it was ended after {took:?}, before the grace period"
-    );
+    if took < grace {
+        // How it ended tells a kill before the grace from a workload that
+        // ended by itself: its log, and the status the backend reports.
+        let status = backend.status(&instance).await;
+        let lines: Vec<String> = match backend.logs(&instance, 0, false).await {
+            Ok(stream) => stream.collect().await.into_iter().map(|l| l.text).collect(),
+            Err(e) => vec![format!("no log: {e}")],
+        };
+        panic!(
+            "it was ended after {took:?}, before the grace period {grace:?}; status {status:?}; \
+             its log: {lines:?}"
+        );
+    }
     assert!(took < grace + Duration::from_secs(10), "it took {took:?}");
     assert_gone(backend, harness, &instance).await;
     let lines = backend
@@ -255,7 +285,10 @@ async fn assert_gone<B: Backend>(backend: &B, harness: &Harness, instance: &Inst
     );
     // Nothing is left behind: not the runtime directory, and so nothing
     // the instance wrote into it.
-    let run_dir = harness.layout().instance_run_dir(&instance.instance_id);
+    let run_dir = harness.instance_path(
+        &instance.instance_id,
+        &harness.layout().instance_run_dir(&instance.instance_id),
+    );
     assert!(
         !run_dir.exists(),
         "stopping left the runtime directory {} behind",
@@ -297,6 +330,44 @@ pub async fn reports_an_exit_at_start<B: Backend>(backend: &B, harness: &Harness
         lines.iter().any(|l| l.text == "exiting at start as asked"),
         "{lines:?}"
     );
+    backend
+        .stop(&instance, Duration::from_secs(1))
+        .await
+        .expect("stop");
+    assert_gone(backend, harness, &instance).await;
+}
+
+/// A workload that writes many lines and ends: once it is `exited`, its
+/// log holds every line, in order (F19).
+pub async fn keeps_the_whole_log_after_an_exit<B: Backend>(backend: &B, harness: &Harness) {
+    let instance = backend
+        .start(harness.spec(&["--lines", "500", "--exit", "3"]))
+        .await
+        .expect("start");
+    let status = wait_status(backend, &instance, READY, Status::is_exited).await;
+    assert_eq!(
+        status,
+        Status::Exited {
+            code: Some(3),
+            reason: ExitReason::Exited
+        }
+    );
+    let lines = backend
+        .logs(&instance, 0, false)
+        .await
+        .expect("logs")
+        .collect()
+        .await;
+    let numbered: Vec<&str> = lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .filter(|t| t.starts_with("line "))
+        .collect();
+    let wanted: Vec<String> = (0..500)
+        .map(|n| format!("line {n} of the output before the exit"))
+        .collect();
+    assert_eq!(numbered, wanted, "the log after the exit is not complete");
+    assert!(lines.iter().any(|l| l.text == "exiting at start as asked"));
     backend
         .stop(&instance, Duration::from_secs(1))
         .await
@@ -476,6 +547,117 @@ pub async fn moves_a_space_or_refuses<B: Backend>(backend: &B, space: SpaceId) -
     );
     backend.remove_space(space).await.expect("remove_space");
     true
+}
+
+/// The round trip of a move with data in it (C78): what the Hub's user
+/// writes into the neutral form, with modes 0600 and 0755, a link leading
+/// out of the tree, an empty directory and a nested file, is taken as the
+/// space's data, handed over again and found unchanged, every entry the
+/// Hub's user's again and the link's target untouched. For a kind that
+/// moves spaces.
+pub async fn moves_data_unchanged<B: Backend>(backend: &B, harness: &Harness) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let space = SpaceId::new();
+    let data = backend.prepare_space(space).await.expect("prepare_space");
+    backend
+        .hand_over_space(space)
+        .await
+        .expect("hand_over_space of an empty space");
+    let moving = harness.layout().moving(space);
+    assert!(moving.is_dir(), "the neutral form is at `moving/<space>`");
+    let write = |name: &str, content: &[u8], mode: u32| {
+        let path = moving.join(name);
+        std::fs::write(&path, content).expect("the neutral form is the Hub's");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    write("private", b"only the owner reads this", 0o600);
+    write("tool", b"#!/bin/sh\n", 0o755);
+    std::fs::create_dir(moving.join("empty")).unwrap();
+    std::fs::create_dir_all(moving.join("a/b")).unwrap();
+    std::fs::write(moving.join("a/b/deep"), b"deep").unwrap();
+    // A link leading out: given as a link, its target never touched.
+    let outside = std::path::Path::new("/etc/passwd");
+    let outside_before = std::fs::metadata(outside).expect("/etc/passwd");
+    std::os::unix::fs::symlink(outside, moving.join("out")).unwrap();
+    let before = tree_shape(&moving);
+
+    let taken = backend.take_space(space).await.expect("take_space");
+    assert_eq!(taken, data, "the data is taken into the space's directory");
+    assert!(!moving.exists(), "the neutral form is gone once taken");
+    assert!(
+        !backend
+            .space_data_empty(space)
+            .await
+            .expect("space_data_empty"),
+        "the taken data is the space's"
+    );
+    backend
+        .hand_over_space(space)
+        .await
+        .expect("hand_over_space with data");
+    assert_eq!(tree_shape(&moving), before, "the data came back unchanged");
+    let hub = crate::hub_dir::own_uid();
+    for entry in tree_paths(&moving) {
+        let meta = std::fs::symlink_metadata(&entry).unwrap();
+        assert_eq!(meta.uid(), hub, "`{}` is the Hub's again", entry.display());
+    }
+    let outside_after = std::fs::metadata(outside).unwrap();
+    assert_eq!(
+        (
+            outside_after.uid(),
+            outside_after.gid(),
+            outside_after.mode()
+        ),
+        (
+            outside_before.uid(),
+            outside_before.gid(),
+            outside_before.mode()
+        ),
+        "the link's target is untouched"
+    );
+    backend.take_space(space).await.expect("take_space again");
+    backend.remove_space(space).await.expect("remove_space");
+}
+
+/// Every path of a tree, the top first; links are not followed.
+fn tree_paths(top: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = vec![top.to_path_buf()];
+    let meta = std::fs::symlink_metadata(top).unwrap();
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(top).unwrap() {
+            out.extend(tree_paths(&entry.unwrap().path()));
+        }
+    }
+    out
+}
+
+/// What a tree holds, by relative path: mode, and a file's content or a
+/// link's target.
+fn tree_shape(top: &std::path::Path) -> Vec<(std::path::PathBuf, u32, Vec<u8>)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out: Vec<_> = tree_paths(top)
+        .into_iter()
+        .map(|path| {
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let what = if meta.file_type().is_symlink() {
+                std::fs::read_link(&path)
+                    .unwrap()
+                    .into_os_string()
+                    .into_encoded_bytes()
+            } else if meta.is_file() {
+                std::fs::read(&path).unwrap()
+            } else {
+                Vec::new()
+            };
+            (
+                path.strip_prefix(top).unwrap().to_path_buf(),
+                meta.mode(),
+                what,
+            )
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// The content replaces its socket with a link to a socket the test

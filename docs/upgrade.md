@@ -280,6 +280,9 @@ What happens, and what the test checks:
     versions and environments, and each approval of a space's owner, to
     the default backend, which is named `default` when there is no
     `[[backends]]` table. The event `backend.assigned` records it once.
+    An environment stored later with no backend is given the default at
+    the next start; the Hub's log says how many, and an event
+    `backend.assigned` with `environments` records it.
     Nothing else changes until a second backend is configured: unit
     names, paths, plans and environment keys stay as they were, and the
     instances and runs that are running go on. The assignment, its
@@ -294,6 +297,23 @@ What happens, and what the test checks:
     (`a_database_of_stage_3d_takes_backends_and_changes_nothing_until_assigned`).
     The way back is the backup taken before the upgrade: a Hub of an
     earlier release refuses a schema with the seventeenth migration.
+    The nineteenth migration, `0019_remains.sql`, adds the table
+    `remains` (what a deletion or a move still has to remove: a space's
+    data on a backend, a private environment, the Hub's own files of a
+    deleted space, with the logs of its deployments and runs) and the
+    columns `rebuild_spaces.held_since` (since when a move holds its
+    space) and `rebuild_spaces.from_backend` (the backend a move leaves).
+    It only adds a table and two empty columns, and changes no row.
+    The way back is the backup taken before the upgrade: a Hub of an
+    earlier release refuses a schema with the nineteenth migration.
+    The twentieth migration, `0020_installation.sql` (stage 5), adds
+    the table `installation` with one row: the installation's id. An
+    upgraded database takes the id the data directory keeps in
+    `installation_id`, which the first start writes when there is none,
+    so a backup restored later still matches its data directory. It
+    changes no other row. The way back is the backup taken before the
+    upgrade: a Hub of an earlier release refuses a schema with the
+    twentieth migration.
 *   **The configuration (stage 4).** A configuration that stage 3d
     accepted is refused in two cases. Run `openseat-hub check` with the
     new program before the upgrade: it names the key and what to change.
@@ -383,7 +403,25 @@ What happens, and what the test checks:
     so a Hub that is not yet restarted keeps working while the helper is
     replaced; such a request cannot name a Hub socket directory. The new
     Hub refuses an old helper, which is why the package restarts the helper
-    first.
+    first. From stage 4 the helper speaks protocol 4, which adds the three
+    operations of a move (`space_data_empty`, `hand_over_space`,
+    `take_space`); every older operation is still sent and answered in the
+    version that has it, so a Hub and a helper one release apart still
+    work, and a Hub with an older helper only does not move spaces (its
+    message says to upgrade `openseat-helper`). The package also adds
+    `/var/lib/openseat/moving` (`openseat:openseat`, 0700), where a space's
+    data waits while it moves between backends.
+*   **`hidepid` (stage 4, C124(12)).** From stage 4 the helper reads every
+    process of the host before it starts a unit of a space, as it already
+    did before a move, a new space or build, and a removal. On a host whose
+    `/proc` is mounted with `hidepid=` and `gid=<group>`, it cannot, and
+    after the upgrade every start of a space is refused (the message says
+    so) until the set-up's step is applied: before the upgrade, run
+    `sudo systemctl edit openseat-helper.service` and add
+    `[Service]` and `SupplementaryGroups=<group>`, the group of `gid=`.
+    With `hidepid=` and no `gid=`, nothing changes: the helper runs with
+    group 0, which may see every process. See
+    [platforms.md](platforms.md#differences-found-and-what-the-helper-does).
 *   **The Hub socket.** Instances that ran before the upgrade were started
     without a Hub socket directory, and get none while they run: they have
     no `OPENSEAT_HUB_SOCKET`. Redeploy a space, or restart its instances, to
@@ -453,9 +491,18 @@ openseat admin rebuild --all
 The spaces are taken one after another; each is a deployment of its
 active version by the administrator, with the trigger `rebuild`. A space
 whose build fails keeps what it had and is listed as `failed`; the cause
-is in its deployment's log. An environment built again in its place is
+is in its deployment's log. The deployment a rebuild names for a space is
+found by the order of the ids the Hub gives, which follow the clock: after
+a restart of the Hub with its clock set back, it can name the deployment
+of a neighbouring rebuild; this only labels the history and decides
+nothing. An environment built again in its place is
 kept beside it until the new one is finished, and put back if the build
-fails or is cancelled. A space that follows a branch goes on
+fails, is cancelled, or is cut off by a stop of the Hub. Meanwhile no
+instance or run starts from it on this server: such starts wait for the
+build. If the earlier environment cannot be put back, the environment is
+held until it is: starts and deployments of it are refused, the Hub tries
+again without an end, and `openseat admin status` names it (see
+[troubleshooting.md](./troubleshooting.md#restorebuild_note_unknown)). A space that follows a branch goes on
 following it. A space with an integration attached as `owner` is skipped
 unless `--include-owner-integrations` is given, since its owner must
 approve it again afterwards. See `openseat admin rebuild` in

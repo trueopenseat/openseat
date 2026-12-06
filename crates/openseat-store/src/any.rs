@@ -16,7 +16,7 @@ use crate::model::{
     ScheduleRow, SealedTokens, Secret, SecretChange, Session, Source, Space, SpaceHub, SpaceMail,
     StrayUnit, Token, User, Version,
 };
-use crate::model::{Activated, GoneVariant, PurgedVariant};
+use crate::model::{Activated, GoneVariant, ImageRow, PurgedVariant, Remain, StoredUid};
 use crate::model::{
     AtStart, BackendRow, BackendsAtStart, KindClash, ProtectionCheck, RebuildRow, RebuildSpaceRow,
 };
@@ -357,6 +357,9 @@ forward! {
         fn update_space(space: &Space) -> StoreResult<Space>;
         fn delete_space(id: SpaceId, revision: i64) -> StoreResult<()>;
         fn delete_space_cascade(id: SpaceId, revision: i64) -> StoreResult<()>;
+        fn container_uid(space: SpaceId) -> StoreResult<Option<u32>>;
+        fn allocate_container_uid(space: SpaceId, first: u32, last: u32) -> StoreResult<Option<u32>>;
+        fn container_uids() -> StoreResult<Vec<StoredUid>>;
     }
     AddressRepo {
         fn addresses_of_space(space: SpaceId) -> StoreResult<Vec<Address>>;
@@ -423,6 +426,7 @@ forward! {
         fn run(id: RunId) -> StoreResult<Option<Run>>;
         fn list_runs(space: SpaceId, before: Option<RunId>, limit: u32) -> StoreResult<Vec<Run>>;
         fn list_unfinished_runs() -> StoreResult<Vec<Run>>;
+        fn list_unfinished_runs_of(space: SpaceId) -> StoreResult<Vec<Run>>;
         fn update_run(run: &Run, expected: RunState) -> StoreResult<Run>;
         fn prune_runs(space: SpaceId, keep: u32, now: Millis) -> StoreResult<Vec<RunId>>;
         fn set_deployment_run(deployment: DeploymentId, run: RunId) -> StoreResult<()>;
@@ -549,6 +553,7 @@ forward! {
         fn record_space_backend(space: SpaceId, name: &str) -> StoreResult<String>;
         fn set_space_backend(space: SpaceId, from: &str, to: &str) -> StoreResult<()>;
         fn update_space_moved(space: &Space, from: &str, to: &str) -> StoreResult<Space>;
+        fn move_queued_runs(space: SpaceId, to: &str, version: VersionId, number: i64, now: Millis) -> StoreResult<u64>;
         fn spaces_on(name: &str) -> StoreResult<Vec<SpaceId>>;
         fn space_counts() -> StoreResult<BTreeMap<String, u64>>;
         fn record_protections(check: &ProtectionCheck) -> StoreResult<()>;
@@ -562,5 +567,22 @@ forward! {
         fn finish_rebuild(id: RebuildId, state: RebuildState, now: Millis) -> StoreResult<RebuildRow>;
         fn end_rebuild(id: RebuildId, state: RebuildState, waiting: RebuildSpaceState, reason: &str, now: Millis) -> StoreResult<(RebuildRow, Vec<RebuildSpaceRow>)>;
         fn unsettled_rebuilds() -> StoreResult<Vec<(RebuildRow, Vec<RebuildSpaceRow>)>>;
+        fn next_rebuild(rebuild: &RebuildRow) -> StoreResult<Option<RebuildRow>>;
+    }
+    ImageRepo {
+        fn record_image(image: &ImageRow) -> StoreResult<()>;
+        fn images(backend: &str) -> StoreResult<Vec<ImageRow>>;
+        fn image(backend: &str, image_id: &str) -> StoreResult<Option<ImageRow>>;
+        fn image_use(image_id: &str) -> StoreResult<(u64, u64)>;
+        fn forget_images(backend: &str, on_host: &[String]) -> StoreResult<u64>;
+    }
+    RemainsRepo {
+        fn delete_space_leaving(id: SpaceId, revision: i64, remains: &[Remain], event: &Event) -> StoreResult<bool>;
+        fn insert_remain(remain: &Remain) -> StoreResult<bool>;
+        fn list_remains(limit: u32) -> StoreResult<Vec<Remain>>;
+        fn remains_of(space: SpaceId) -> StoreResult<Vec<Remain>>;
+        fn note_remain_try(remain: &Remain, at: Millis, error: &str) -> StoreResult<()>;
+        fn delete_remain(remain: &Remain) -> StoreResult<bool>;
+        fn update_rebuild_space_remains(row: &RebuildSpaceRow, now: Millis, written: &[Remain], ended: &[Remain]) -> StoreResult<()>;
     }
 }

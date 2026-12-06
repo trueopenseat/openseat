@@ -48,7 +48,7 @@
 //! *   Temporary files: private, memory-backed, size-limited (E11).
 
 use crate::files::Owner;
-use openseat_types::helper_protocol::Procedure;
+use openseat_types::helper_protocol::{Procedure, RUN_STOP_TIME, UNIT_STOP_TIME};
 use openseat_types::id::{BuildId, InstanceId};
 use openseat_types::paths::{build_unit, instance_unit, run_unit};
 use openseat_types::settings::Network;
@@ -971,6 +971,18 @@ fn sandbox(
                 names: vec!["@system-service".to_owned()],
             },
         ),
+        // Without the kernel's keyrings (`@system-service` has them): the
+        // keyring of a user id is the kernel's, shared by every process of
+        // the id, and outlives a space's units, so content must not reach
+        // it (J3). The second assignment takes these names out of the
+        // first one's list, as `~@keyring` in a unit file does.
+        prop(
+            "SystemCallFilter",
+            Value::Filter {
+                allow: false,
+                names: vec!["@keyring".to_owned()],
+            },
+        ),
         prop(
             "SystemCallArchitectures",
             Value::List(vec!["native".into()]),
@@ -988,7 +1000,7 @@ fn sandbox(
         // Ending: the whole control group, by force after a short wait.
         prop("KillMode", s("control-group")),
         prop("SendSIGKILL", Bool(true)),
-        prop("TimeoutStopUSec", U64(2_000_000)),
+        prop("TimeoutStopUSec", U64(UNIT_STOP_TIME_USEC)),
         prop("OOMPolicy", s("kill")),
         // The unit stays known after its program ended, so that the exit
         // code and an out-of-memory kill can be read. `stop` releases it.
@@ -1129,6 +1141,21 @@ pub struct RunParams<'a> {
     pub timeout: std::time::Duration,
 }
 
+/// The stop time of a run's unit, in microseconds
+/// ([`openseat_types::helper_protocol::RUN_STOP_TIME`]). systemd uses it
+/// once for each stage of a stop, the `ExecStopPost` step that writes the
+/// run's result among them ([`openseat_types::helper_protocol::stop_wait`]
+/// lists them). With the two seconds of an instance a slow host could end
+/// that step before it wrote the result.
+pub const RUN_STOP_TIME_USEC: u64 = micros(RUN_STOP_TIME);
+
+/// The stop time of every other unit, in microseconds.
+const UNIT_STOP_TIME_USEC: u64 = micros(UNIT_STOP_TIME);
+
+const fn micros(time: Duration) -> u64 {
+    time.as_secs() * 1_000_000 + time.subsec_micros() as u64
+}
+
 /// The unit of a run: the sandbox of an instance, with what experiment
 /// E13 of stage 2a found a run needs.
 ///
@@ -1138,6 +1165,8 @@ pub struct RunParams<'a> {
 ///     it however the unit ended: exit, signal, time limit, out of memory.
 /// *   `RuntimeMaxUSec`: the time limit holds while neither the Hub nor
 ///     the helper is running.
+/// *   `TimeoutStopUSec`: ten seconds, not the two of an instance (see
+///     [`RUN_STOP_TIME_USEC`]).
 pub fn run(host: &Host, p: &RunParams<'_>) -> Unit {
     let mut roots: Vec<PathBuf> = p
         .interpreter
@@ -1231,9 +1260,10 @@ pub fn run(host: &Host, p: &RunParams<'_>) -> Unit {
             tmp_size(p.limits.memory.as_bytes()),
         )
         .into_iter()
-        .filter(|property| property.name != "RemainAfterExit"),
+        .filter(|property| !["RemainAfterExit", "TimeoutStopUSec"].contains(&property.name)),
     );
     properties.push(prop("RemainAfterExit", Value::Bool(false)));
+    properties.push(prop("TimeoutStopUSec", Value::U64(RUN_STOP_TIME_USEC)));
     properties.extend(limits(
         p.limits.cpu,
         p.limits.memory.as_bytes(),
@@ -1988,6 +2018,7 @@ mod tests {
                 "LockPersonality",
                 "KeyringMode",
                 "SystemCallFilter",
+                "SystemCallFilter",
                 "SystemCallArchitectures",
                 "SystemCallErrorNumber",
                 "StandardOutputFileDescriptor",
@@ -2048,12 +2079,50 @@ mod tests {
             Some(&Value::Str("/var/lib/openseat/bundles/s/b/app".into()))
         );
         assert_eq!(
-            unit.get("SystemCallFilter"),
-            Some(&Value::Filter {
-                allow: true,
-                names: vec!["@system-service".into()]
-            })
+            filters(&unit),
+            [
+                &Value::Filter {
+                    allow: true,
+                    names: vec!["@system-service".into()]
+                },
+                &Value::Filter {
+                    allow: false,
+                    names: vec!["@keyring".into()]
+                }
+            ]
         );
+    }
+
+    /// The `SystemCallFilter` assignments of a unit, in order.
+    fn filters(unit: &Unit) -> Vec<&Value> {
+        unit.properties
+            .iter()
+            .filter(|p| p.name == "SystemCallFilter")
+            .map(|p| &p.value)
+            .collect()
+    }
+
+    /// Content of every kind (instances, runs, builds and probes) is
+    /// denied the kernel's keyrings, with the errno of the other denials
+    /// (J3).
+    #[test]
+    fn no_content_unit_reaches_the_kernel_keyrings() {
+        let fixture = Fixture::new();
+        let deny = Value::Filter {
+            allow: false,
+            names: vec!["@keyring".into()],
+        };
+        let units = [
+            fixture.unit(Network::Deny, "/opt/python/3.13.1/bin/python3"),
+            run_unit_of(Network::Allow, false),
+            build(&host(), &build_params(Procedure::PythonUvLock, None)).unwrap(),
+            probe_unit(ProbeProfile::Instance(Network::Deny), None),
+            probe_unit(ProbeProfile::Build, None),
+        ];
+        for unit in units {
+            assert!(filters(&unit).contains(&&deny), "{}", unit.name);
+            assert_eq!(unit.get("SystemCallErrorNumber"), Some(&Value::I32(1)));
+        }
     }
 
     #[test]
@@ -2238,6 +2307,37 @@ mod tests {
             Some(Value::Filter { allow: true, names }) => names.clone(),
             other => panic!("RestrictAddressFamilies: {other:?}"),
         }
+    }
+
+    /// A run's unit has ten seconds of stop time, set once: for each stage
+    /// of a stop, the step that writes its result among them. An instance
+    /// keeps its two. The helper's wait for a stop counts with these
+    /// times: every stage of a stop at its unit's stop time, and a margin.
+    #[test]
+    fn a_run_has_ten_seconds_to_stop_and_an_instance_keeps_two() {
+        let unit = run_unit_of(Network::Deny, false);
+        let stop: Vec<&Value> = unit
+            .properties
+            .iter()
+            .filter(|p| p.name == "TimeoutStopUSec")
+            .map(|p| &p.value)
+            .collect();
+        assert_eq!(stop, [&Value::U64(10_000_000)]);
+        let instance = Fixture::new().unit(Network::Deny, "/usr/bin/python3.12");
+        assert_eq!(
+            instance.get("TimeoutStopUSec"),
+            Some(&Value::U64(2_000_000))
+        );
+        use openseat_types::helper_protocol::{STOP_WAIT_MARGIN, stop_wait};
+        let seconds = Duration::from_micros;
+        assert_eq!(
+            stop_wait(&unit.name),
+            seconds(10_000_000) * 5 + STOP_WAIT_MARGIN
+        );
+        assert_eq!(
+            stop_wait(&instance.name),
+            seconds(2_000_000) * 4 + STOP_WAIT_MARGIN
+        );
     }
 
     /// A run whose content type asks for a loopback interface (Quarto

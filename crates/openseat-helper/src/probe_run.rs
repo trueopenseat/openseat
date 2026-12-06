@@ -9,7 +9,6 @@ use crate::files::{self, Owner};
 use crate::probe::{self, Printed, Reached, Role};
 use crate::request::{Caller, Done, Helper, Refusal};
 use crate::unit::{self, Handles, ProbeParams, ProbeProfile};
-use crate::users;
 use openseat_types::config::Protection;
 use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome, ProbeScope, Reply, UnitState};
 use openseat_types::settings::Network;
@@ -541,7 +540,7 @@ impl Helper {
     }
 
     fn probe_setup(&self) -> Done<Run> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let name = run_name()?;
         let data = self.data_root()?;
         // Root's, so that the Hub's user cannot swap what is inside.
@@ -631,7 +630,8 @@ impl Helper {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
-        let _guard = self.lock();
+        // A clean-up has no answer to give "busy" in: it goes ahead.
+        let _guard = self.mutex();
         let _ = files::remove_tree(&run.probes, OsStr::new(&run.name));
         for role in Role::ALL {
             let _ = files::remove_tree(
@@ -640,7 +640,7 @@ impl Helper {
             );
         }
         for user in &run.users {
-            users::remove_account(&self.policy.userdb, user.uid);
+            self.remove_account_even_if_busy(user.uid);
         }
     }
 

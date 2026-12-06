@@ -16,19 +16,30 @@ test-kind = ["openseat-types/test-kind"]
 
 [dependencies]
 openseat-types.workspace = true
+# The shim's library (piece 4.3-M): the archive and the tree rules on the
+# Hub's side of the `podman` kind's transfer directory (C90), the exit
+# record's reading (C94).
+openseat-shim.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-rustix.workspace = true
+# `rand`: an operation directory's name is random (getrandom, C90).
+# `net`: the peer of the runtime's socket (`SO_PEERCRED`, 4.3-F).
+rustix = { workspace = true, features = ["rand", "net"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process"] }
 toml.workspace = true
+# The log an operator reads: an environment that could not be put back
+# (C129(1)).
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 rustix.workspace = true
+# The paused clock: a lost create's time limit passes without the wait.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

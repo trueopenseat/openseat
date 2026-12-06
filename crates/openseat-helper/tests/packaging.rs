@@ -281,6 +281,8 @@ fn the_directories_have_the_owners_and_modes_of_the_specification() {
         "/var/lib/openseat/envs",
         "/var/lib/openseat/builds",
         "/var/lib/openseat/spaces",
+        // The neutral form of a moving space (C78): the Hub's alone.
+        "/var/lib/openseat/moving",
         "/var/lib/openseat/logs/instances",
         "/var/lib/openseat/logs/builds",
         "/var/lib/openseat/logs/deployments",
@@ -314,4 +316,120 @@ fn the_notes_say_what_was_run_where_and_what_was_not_verified() {
     // A blanket statement that nothing may run behind it is gone: the
     // statement is the probe's, per host.
     assert!(!readme.contains("Do\nnot put publishers' code behind it"));
+}
+
+#[test]
+fn the_accounts_are_written_early_in_the_boot_before_any_dynamic_user_can_start() {
+    // C121 (1): before sysinit.target, so before any service of the boot,
+    // and without the default dependencies, which would order it after
+    // sysinit.target.
+    let unit = packaged("openseat-helper-accounts.service");
+    assert_eq!(values(&unit, "DefaultDependencies"), ["no"]);
+    assert_eq!(values(&unit, "Type"), ["oneshot"]);
+    // Known after it ran: a later transaction that pulls sysinit.target
+    // does not start it again beside the helper (C124(9)).
+    assert_eq!(values(&unit, "RemainAfterExit"), ["yes"]);
+    // It requires no mount and is ordered after the local file systems
+    // only, so that a data directory on a network mount, which comes
+    // after the network and so after sysinit.target, makes no ordering
+    // cycle (C128(10)).
+    let default_data = openseat_types::config::HubConfig::parse(&packaged("hub.toml.example"))
+        .unwrap()
+        .server
+        .data_dir;
+    // It runs when a directory that holds stored ids is not empty, not
+    // on the data directory, which the package's tmpfiles.d fills with
+    // empty directories (C130(5)).
+    let data = default_data.to_str().unwrap();
+    assert_eq!(
+        values(&unit, "ConditionDirectoryNotEmpty"),
+        ["spaces", "builds", "envs", "moving"].map(|dir| format!("|{data}/{dir}"))
+    );
+    let tmpfiles = packaged("openseat.tmpfiles");
+    for dir in ["spaces", "builds", "envs", "moving"] {
+        assert!(
+            tmpfiles.contains(&format!("{data}/{dir} ")),
+            "{dir} is not made by tmpfiles.d"
+        );
+    }
+    // It claims no ordering it does not have.
+    assert!(!unit.contains("after the data directory's mount"));
+    for pulls in [
+        "RequiresMountsFor",
+        "WantsMountsFor",
+        "Requires",
+        "Wants",
+        "BindsTo",
+        "Requisite",
+    ] {
+        assert!(values(&unit, pulls).is_empty(), "{pulls}");
+    }
+    assert_eq!(values(&unit, "User"), ["root"]);
+    let before = values(&unit, "Before").join(" ");
+    for needed in ["sysinit.target", "shutdown.target"] {
+        assert!(before.split_whitespace().any(|u| u == needed), "{before}");
+    }
+    let after = values(&unit, "After").join(" ");
+    let mut after: Vec<&str> = after.split_whitespace().collect();
+    after.sort_unstable();
+    assert_eq!(
+        after,
+        [
+            "local-fs.target",
+            "systemd-sysusers.service",
+            "systemd-tmpfiles-setup.service"
+        ]
+    );
+    // The start has a time limit; the lock is waited for 10 seconds.
+    let limit: u64 = values(&unit, "TimeoutStartSec")
+        .first()
+        .and_then(|v| v.parse().ok())
+        .expect("TimeoutStartSec= in seconds");
+    assert!((30..=300).contains(&limit), "{limit}");
+    assert_eq!(values(&unit, "WantedBy"), ["sysinit.target"]);
+    assert_eq!(
+        values(&unit, "ExecStart"),
+        ["/usr/lib/openseat/openseat-helper restore-accounts --config /etc/openseat/hub.toml"]
+    );
+    // The package installs it and enables it, and removing it disables it.
+    let release = std::fs::read_to_string(root().join("scripts/build-release.sh")).unwrap();
+    assert!(release.contains(
+        "put 0644 packaging/openseat-helper-accounts.service usr/lib/systemd/system/openseat-helper-accounts.service"
+    ));
+    assert!(
+        packaged("deb/postinst")
+            .lines()
+            .any(|l| l.trim().starts_with("systemctl enable")
+                && l.contains("openseat-helper-accounts.service"))
+    );
+    assert!(
+        packaged("deb/prerm")
+            .lines()
+            .any(|l| l.trim().starts_with("systemctl disable")
+                && l.contains("openseat-helper-accounts.service"))
+    );
+}
+
+/// C134(1): the Hub's unit as packaged lets it write the podman kind's two
+/// roots and keeps a source of liveness the kind can read (the control
+/// group tree, readable under `ProtectControlGroups=yes`; signal 0, which
+/// no setting of the unit hides).
+#[test]
+fn the_hub_unit_gives_the_podman_kind_its_roots_and_a_source_of_liveness() {
+    let hub = packaged("openseat-hub.service");
+    let writable = values(&hub, "ReadWritePaths").join(" ");
+    for root in [
+        openseat_types::podman::RUN_ROOT,
+        openseat_types::podman::DATA_ROOT,
+    ] {
+        let optional = format!("-{root}");
+        assert!(
+            writable.split_whitespace().any(|p| p == optional),
+            "{root} is not writable for the Hub: {writable}"
+        );
+    }
+    // A private PID namespace would hide every process and make signal 0
+    // answer "no such process" for each; the kind would refuse to start.
+    assert!(values(&hub, "PrivatePIDs").iter().all(|v| *v != "yes"));
+    assert_ne!(values(&hub, "ProtectControlGroups"), ["private"]);
 }

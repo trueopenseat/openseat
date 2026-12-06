@@ -106,6 +106,7 @@ fn version_from(row: &SqliteRow) -> StoreResult<Version> {
         settings: json(row, "settings")?,
         params: json(row, "params")?,
         backend: get(row, "backend")?,
+        image_id: get(row, "image_id")?,
     })
 }
 
@@ -452,10 +453,10 @@ impl DeploymentRepo for SqliteStore {
         let number: Option<i64> = sqlx::query_scalar(
             "INSERT INTO versions (id, created_at, space_id, bundle_id, number, plan,
                 plan_version, definition_version, environment_id, interpreter_version,
-                interpreter_path, settings, params, backend)
+                interpreter_path, settings, params, backend, image_id)
              SELECT ?1, ?2, ?3, ?4,
                 COALESCE((SELECT MAX(number) FROM versions WHERE space_id = ?3), 0) + 1,
-                ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
+                ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
              WHERE true
              ON CONFLICT (id) DO NOTHING
              RETURNING number",
@@ -473,6 +474,7 @@ impl DeploymentRepo for SqliteStore {
         .bind(serde_json::to_string(&version.settings).expect("settings serialise to JSON"))
         .bind(serde_json::to_string(&version.params).expect("declarations serialise to JSON"))
         .bind(&version.backend)
+        .bind(&version.image_id)
         .fetch_optional(&self.writer)
         .await
         .map_err(map_error)?;

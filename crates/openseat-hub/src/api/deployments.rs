@@ -46,12 +46,16 @@ pub async fn deployment_out(
 ) -> ApiResult<Deployment> {
     let state = state_out(deployment.state);
     let error = app.deployer.deployment_error(&deployment);
-    let version = match deployment.version_id {
-        Some(id) => app
-            .store
-            .version(id)
-            .await?
-            .and_then(|v| u32::try_from(v.number).ok()),
+    let stored = match deployment.version_id {
+        Some(id) => app.store.version(id).await?,
+        None => None,
+    };
+    let version = stored.as_ref().and_then(|v| u32::try_from(v.number).ok());
+    let image = match &stored {
+        Some(v) => {
+            crate::api::versions::image_ref(app, v.backend.as_deref(), v.image_id.as_deref())
+                .await?
+        }
         None => None,
     };
     let warnings = warnings_of(app, &deployment).await?;
@@ -77,6 +81,7 @@ pub async fn deployment_out(
         created_at: Timestamp::from_millis(deployment.created_at),
         finished_at: deployment.finished_at.map(Timestamp::from_millis),
         warnings,
+        image,
     })
 }
 

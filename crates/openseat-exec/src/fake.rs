@@ -5,7 +5,7 @@ use crate::backend::unknown_instance;
 use crate::backend::{
     Backend, BoxFuture, Capabilities, Capacity, Check, EnvironmentRef, EnvironmentSpec,
     Environments, Established, ExitReason, HubSocketPlace, InstanceRef, ListedInstance, LogSink,
-    Output, ProbeResult, Protection, RunRef, Status,
+    Output, ProbeResult, Protection, ReplaceCheck, RunRef, Status,
 };
 use crate::env::{ResolveRequest, Resolved};
 use crate::error::unsupported;
@@ -16,7 +16,7 @@ use openseat_types::plan::EnvironmentPlan;
 use openseat_types::spec::{
     InstanceMetadata, InstanceSpec, OutputTree, RunEnd, RunFinished, RunSpec, RunStatus,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -218,6 +218,11 @@ impl FakeInstance {
     }
 }
 
+/// What [`FakeBackend::prepare_with`] runs instead of the fake's answer.
+pub type PrepareWith = Arc<
+    dyn Fn(EnvironmentSpec, LogSink) -> BoxFuture<'static, Result<EnvironmentRef>> + Send + Sync,
+>;
+
 struct Inner {
     capabilities: Capabilities,
     /// Set: `establish` fails with it, leaving every protection pending.
@@ -241,6 +246,18 @@ struct Inner {
     queued_runs: VecDeque<RunBehaviour>,
     runs: BTreeMap<RunId, FakeRun>,
     removed_runs: Vec<RunId>,
+    /// `Environments::heal` with its key, and `heal_all` as `None`, in
+    /// order, interleaved with the removals of environments as
+    /// `Some("removed <key>")`.
+    healed: Vec<Option<String>>,
+    /// The keys whose putting right fails, and with what: at a `heal` of
+    /// the key and in `heal_all`.
+    failing_heals: HashMap<String, Error>,
+    /// The operations a test can find no other trace of, by name, in
+    /// order: `images` and `plan_on_image`.
+    asked: Vec<&'static str>,
+    /// What `images` answers (4.3-G).
+    images: Vec<crate::backend::FoundImage>,
     failing_removals: u32,
     /// Runs whose removal fails every time.
     stuck_removals: std::collections::HashSet<RunId>,
@@ -248,8 +265,13 @@ struct Inner {
     stuck_stops: std::collections::HashSet<RunId>,
     /// `start_run` waits while this is set, as a slow start of a unit does.
     held_starts: bool,
+    /// `stop_run` waits, once it is recorded, while this is set.
+    held_stops: bool,
     /// `prepare` waits while this is set, as a long build does.
     held_prepares: bool,
+    /// What `prepare` does instead of its own answer, when set: for a test
+    /// that builds through a real builder.
+    prepare_with: Option<PrepareWith>,
     /// `finish_run` waits, once it is recorded, while this is set.
     held_finishes: bool,
     /// What `run_status` answers instead of a status, while set.
@@ -276,13 +298,40 @@ struct Inner {
     /// The neutral form of handed-over spaces: what the Hub's user holds
     /// (C78). Shared with the fakes that a test lets move spaces between
     /// them, as backends of one Hub share its data directory.
-    moving: Arc<Mutex<BTreeMap<SpaceId, Files>>>,
+    moving: Arc<Mutex<Neutral>>,
+    /// The spaces whose next hand-over is cut off part-way, once.
+    cut: std::collections::BTreeSet<SpaceId>,
+    /// Hand-overs refused at their last check, after the walk (C119).
+    refused_at_the_end: std::collections::BTreeSet<SpaceId>,
+    /// The spaces whose next take is cut off after its rename, once.
+    cut_takes: std::collections::BTreeSet<SpaceId>,
+    /// The spaces taken part-way here: the tree is the space's data
+    /// directory, its top the space's user's, and the mark `taking` is
+    /// there (C121), until a take finishes or a hand-over gives it back.
+    taking: std::collections::BTreeSet<SpaceId>,
+    /// How many more calls of an operation of a move answer `busy`, by
+    /// operation and space: as the helper while a unit of the space's user
+    /// stopped a moment ago is still known to systemd (C117).
+    busy: BTreeMap<(&'static str, SpaceId), u32>,
+    /// What removing a space's directory fails with, while set.
+    remove_space_error: Option<Error>,
     /// What plans environments, when a test gave one.
     environments: Option<Arc<dyn Environments>>,
 }
 
 /// The files of a data directory: name and text.
 pub type Files = BTreeMap<String, String>;
+
+/// The neutral form of the spaces handed over, as the helper keeps it in
+/// `moving/<id>`.
+#[derive(Default)]
+struct Neutral {
+    files: BTreeMap<SpaceId, Files>,
+    /// The spaces whose hand-over was cut off part-way: the tree is in
+    /// the neutral place, but its top is not the Hub's user's yet, so no
+    /// backend takes it until a hand-over finishes it.
+    half: std::collections::BTreeSet<SpaceId>,
+}
 
 /// A temporary directory that is removed when dropped.
 struct HubRoot(PathBuf);
@@ -342,10 +391,16 @@ impl FakeBackend {
                 queued_runs: VecDeque::new(),
                 runs: BTreeMap::new(),
                 removed_runs: Vec::new(),
+                healed: Vec::new(),
+                failing_heals: HashMap::new(),
+                prepare_with: None,
+                asked: Vec::new(),
+                images: Vec::new(),
                 failing_removals: 0,
                 stuck_removals: std::collections::HashSet::new(),
                 stuck_stops: std::collections::HashSet::new(),
                 held_starts: false,
+                held_stops: false,
                 held_prepares: false,
                 held_finishes: false,
                 failing_status: None,
@@ -358,7 +413,13 @@ impl FakeBackend {
                 paused: std::collections::BTreeSet::new(),
                 waiting_in: std::collections::BTreeSet::new(),
                 space_files: BTreeMap::new(),
-                moving: Arc::new(Mutex::new(BTreeMap::new())),
+                moving: Arc::new(Mutex::new(Neutral::default())),
+                cut: std::collections::BTreeSet::new(),
+                refused_at_the_end: std::collections::BTreeSet::new(),
+                cut_takes: std::collections::BTreeSet::new(),
+                taking: std::collections::BTreeSet::new(),
+                busy: BTreeMap::new(),
+                remove_space_error: None,
                 environments: None,
                 establish_error: None,
                 flip: None,
@@ -486,7 +547,73 @@ impl FakeBackend {
         self.moving_area()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .files
             .contains_key(&space)
+    }
+
+    /// Whether the space's hand-over was cut off part-way and not
+    /// finished yet.
+    pub fn half_handed_over(&self, space: SpaceId) -> bool {
+        self.moving_area()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .half
+            .contains(&space)
+    }
+
+    /// Cuts the next hand-over of the space off part-way, as a helper's
+    /// walk stopped by its time limit or a restart: the tree goes to the
+    /// neutral place, its top stays the space's user's, and the call fails
+    /// with an error that says nothing about what changed. A second
+    /// hand-over finishes it; a take refuses it until then. A call cut off
+    /// waits at `hand_over_space_cut` while that is paused.
+    pub fn cut_hand_over(&self, space: SpaceId) {
+        self.lock().cut.insert(space);
+    }
+
+    /// The next hand-over of the space is refused at its last check, after
+    /// its walk, as the helper's check that nothing of the user runs, made
+    /// again before the account goes: a refusal after a change. A first
+    /// hand-over (one not cut off) leaves the tree in the neutral place with
+    /// its top still the space's user's and answers as the helper answers
+    /// a refusal after its own rename: `failed`, an error of no known class
+    /// (C121(6)); one that finds such a tree leaves it so and is refused. A
+    /// later hand-over finishes it; a take refuses it until then.
+    pub fn refuse_hand_over_at_the_end(&self, space: SpaceId) {
+        self.lock().refused_at_the_end.insert(space);
+    }
+
+    /// Cuts the next take of the space here off after its rename, as a
+    /// helper whose walk was stopped (C121): the tree is the space's data
+    /// directory, its top still the space's user's, the mark `taking` is
+    /// there, and the call fails with an error that says nothing about
+    /// what changed. A second take finishes it; a hand-over gives it back
+    /// to the Hub's user. A call cut off waits at `take_space_cut` while
+    /// that is paused.
+    pub fn cut_take(&self, space: SpaceId) {
+        self.lock().cut_takes.insert(space);
+    }
+
+    /// Whether a take of the space here was cut off and not finished or
+    /// given back yet.
+    pub fn half_taken(&self, space: SpaceId) -> bool {
+        self.lock().taking.contains(&space)
+    }
+
+    /// Makes the next `times` calls of one operation of a move
+    /// (`space_data_empty`, `hand_over_space` or `take_space`), or of
+    /// `prepare_space` or `remove_space`, for `space`
+    /// answer `busy` before they change anything, as the helper does while
+    /// systemd still knows a unit of the space's user that was stopped a
+    /// moment ago.
+    pub fn busy_times(&self, operation: &'static str, space: SpaceId, times: u32) {
+        self.lock().busy.insert((operation, space), times);
+    }
+
+    /// Makes removing a space's directory here fail with this error, as a
+    /// helper that does not answer, until cleared with `None`.
+    pub fn set_remove_space_error(&self, error: Option<Error>) {
+        self.lock().remove_space_error = error;
     }
 
     /// What the Hub's user holds of a handed-over space.
@@ -494,6 +621,7 @@ impl FakeBackend {
         self.moving_area()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .files
             .get(&space)
             .cloned()
     }
@@ -505,12 +633,20 @@ impl FakeBackend {
         other.lock().moving = area;
     }
 
-    fn moving_area(&self) -> Arc<Mutex<BTreeMap<SpaceId, Files>>> {
+    fn moving_area(&self) -> Arc<Mutex<Neutral>> {
         Arc::clone(&self.lock().moving)
     }
 
     /// What plans, checks and resolves environments for this fake, such
     /// as an `EnvBuilder`. Without one, planning fails.
+    /// Declares images, as a kind with images does (4.3-G): `images`
+    /// answers them and the capabilities name them as platforms.
+    pub fn set_images(&self, images: Vec<crate::backend::FoundImage>) {
+        let mut inner = self.lock();
+        inner.capabilities.platforms = images.iter().map(|i| i.name.clone()).collect();
+        inner.images = images;
+    }
+
     pub fn set_environments(&self, environments: Arc<dyn Environments>) {
         self.lock().environments = Some(environments);
     }
@@ -522,7 +658,8 @@ impl FakeBackend {
     /// Makes one operation of a move (`space_data_empty`,
     /// `hand_over_space` or `take_space`) of `space` wait before it does
     /// anything, until let go with `false`: for a test that stops a Hub
-    /// at that moment.
+    /// at that moment. `take_space_done` and `prepare_space_done` wait
+    /// after a take or a `prepare_space` has done its work.
     pub fn pause_move_operation(&self, operation: &'static str, space: SpaceId, paused: bool) {
         let mut inner = self.lock();
         if paused {
@@ -535,6 +672,53 @@ impl FakeBackend {
     /// Whether a call of `operation` for `space` waits now, paused.
     pub fn waits_in(&self, operation: &'static str, space: SpaceId) -> bool {
         self.lock().waiting_in.contains(&(operation, space))
+    }
+
+    /// What [`Backend::take_space`] does once it may go ahead.
+    fn take_space_now(&self, space: SpaceId) -> Result<PathBuf> {
+        let area = self.moving_area();
+        let mut moving = area.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock();
+        let here = inner.spaces.contains(&space);
+        let empty_here = inner.space_files.get(&space).is_none_or(BTreeMap::is_empty);
+        match (moving.files.contains_key(&space), here) {
+            // As the helper: a top that is not the Hub's user's yet.
+            (true, _) if moving.half.contains(&space) => Err(crate::error::refused(
+                "`take_space`",
+                "the neutral form of the space does not belong to the Hub's user; it was not \
+                 handed over",
+            )),
+            (true, _) if !empty_here => Err(crate::error::refused(
+                "`take_space`",
+                "the space's data directory here is not empty",
+            )),
+            (true, _) => {
+                let files = moving.files.remove(&space).unwrap_or_default();
+                if !inner.spaces.contains(&space) {
+                    inner.spaces.push(space);
+                }
+                inner.space_files.insert(space, files);
+                // Cut off after the rename: the tree is here, not finished.
+                if inner.cut_takes.remove(&space) {
+                    inner.taking.insert(space);
+                    return Err(Error::new(
+                        ErrorCode::InstanceLost,
+                        "the connection to the helper was lost while it took the space's data",
+                    ));
+                }
+                Ok(fake_space_data(space))
+            }
+            // Taken before, or cut off after the rename: finished, or
+            // confirmed.
+            (false, true) => {
+                inner.taking.remove(&space);
+                Ok(fake_space_data(space))
+            }
+            (false, false) => Err(crate::error::not_found(
+                "`take_space`",
+                "nothing of the space is handed over to take",
+            )),
+        }
     }
 
     async fn pause_point(&self, operation: &'static str, space: SpaceId) {
@@ -574,6 +758,16 @@ impl FakeBackend {
         {
             return Some(error);
         }
+        if let Some(space) = space
+            && let Some(left) = inner.busy.get_mut(&(operation, space))
+            && *left > 0
+        {
+            *left -= 1;
+            return Some(crate::error::busy(
+                "the space's data",
+                format!("`{operation}`: a unit of the space's user is still stopping"),
+            ));
+        }
         let runs =
             space.is_some_and(|space| {
                 inner.instances.values().any(|i| {
@@ -583,9 +777,10 @@ impl FakeBackend {
                     .values()
                     .any(|r| r.spec.space_id == space && r.status == RunStatus::Running)
             });
+        // As the helper: a refusal by a rule, before anything changed.
         runs.then(|| {
-            Error::new(
-                ErrorCode::DeployInProgress,
+            crate::error::refused(
+                format!("`{operation}`"),
                 format!("`{operation}` is refused while a unit of the space runs"),
             )
         })
@@ -738,6 +933,29 @@ impl FakeBackend {
         self.lock().held_starts = hold;
     }
 
+    /// Putting the key right fails with `error` from now on, at a `heal`
+    /// of it and in `heal_all`, as when the earlier environment cannot be
+    /// put back; `None` ends it.
+    pub fn fail_heals_of(&self, key: &str, error: Option<Error>) {
+        let mut inner = self.lock();
+        match error {
+            Some(error) => inner.failing_heals.insert(key.to_owned(), error),
+            None => inner.failing_heals.remove(key),
+        };
+    }
+
+    /// Holds every `stop_run` once it is recorded in [`FakeBackend::calls`],
+    /// until released: a unit whose processes take long to end.
+    pub fn hold_run_stops(&self, hold: bool) {
+        self.lock().held_stops = hold;
+    }
+
+    /// Every `prepare` from now on is `with`'s, for example a real
+    /// builder's with a runner of the test's; `None` ends it.
+    pub fn prepare_with(&self, with: Option<PrepareWith>) {
+        self.lock().prepare_with = with;
+    }
+
     /// Holds every `prepare` before it does anything, until released: a
     /// build under way.
     pub fn hold_prepares(&self, hold: bool) {
@@ -787,6 +1005,18 @@ impl FakeBackend {
         }
     }
 
+    /// Ends a running run with the status given, as a backend of another
+    /// release may answer it. `false` if it is not running.
+    pub fn end_run_as(&self, run: RunId, status: RunStatus) -> bool {
+        match self.lock().runs.get_mut(&run) {
+            Some(held) if held.status == RunStatus::Running => {
+                held.status = status;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Makes a run vanish as a restart of the host does: no result and
     /// no unit.
     pub fn lose_run(&self, run: RunId) -> bool {
@@ -818,6 +1048,19 @@ impl FakeBackend {
     /// The runs that were removed, in order.
     pub fn removed_runs(&self) -> Vec<RunId> {
         self.lock().removed_runs.clone()
+    }
+
+    /// What was put right of cut-off builds, in order: `Some(key)` for
+    /// `Environments::heal`, `None` for `heal_all`, and
+    /// `Some("removed <key>")` for each removal of an environment.
+    pub fn healed(&self) -> Vec<Option<String>> {
+        self.lock().healed.clone()
+    }
+
+    /// The calls of `images` and `plan_on_image`, by name, in order: for a
+    /// test that a wrapper forwards them.
+    pub fn asked(&self) -> Vec<&'static str> {
+        self.lock().asked.clone()
     }
 }
 
@@ -855,14 +1098,54 @@ impl Backend for FakeBackend {
         while self.lock().held_prepares {
             tokio::task::yield_now().await;
         }
+        let with = self.lock().prepare_with.clone();
+        if let Some(with) = with {
+            self.lock().calls.push(Call::Prepare {
+                key: spec.key.clone(),
+            });
+            return with(spec, log).await;
+        }
+        // As the environment builder does, under the key's lock, before it
+        // reads whether the environment is there and whole.
+        if let Some(check) = &spec.taking_up {
+            check.run().await?;
+        }
+        // As the environment builder does, right before a finished
+        // environment built for another platform is built in its place.
+        if let Some(check) = &spec.before_replacing
+            && self
+                .environments()
+                .and_then(|environments| environments.platform_changed(&spec.key))
+                == Some(true)
+        {
+            check.run().await?;
+        }
         let mut inner = self.lock();
         inner.calls.push(Call::Prepare {
             key: spec.key.clone(),
         });
         let reused = inner.prepared.iter().any(|p| p.key == spec.key);
-        inner.prepared.push(spec.clone());
+        // Without the checks, which hold their caller's state (a
+        // deployer and its store) that a test's next Hub must not find
+        // still held.
+        inner.prepared.push(EnvironmentSpec {
+            taking_up: None,
+            before_replacing: None,
+            ..spec.clone()
+        });
         if let Some(error) = inner.prepare_error.clone() {
             log.line(&format!("fake build failed: {error}"));
+            // As the builder does when the earlier environment cannot be
+            // put back after a build in its place failed: the hold is
+            // kept (C129(1)).
+            if let (Some(heal), Some(hold)) = (
+                inner.failing_heals.get(&spec.key).cloned(),
+                spec.before_replacing
+                    .as_ref()
+                    .and_then(ReplaceCheck::take_hold),
+            ) {
+                hold.keep_failed(&heal);
+            }
             return Err(error);
         }
         log.line("fake build finished");
@@ -1065,11 +1348,32 @@ impl Backend for FakeBackend {
     }
 
     async fn prepare_space(&self, space: SpaceId) -> Result<PathBuf> {
-        let mut inner = self.lock();
-        inner.calls.push(Call::PrepareSpace { space });
-        if !inner.spaces.contains(&space) {
-            inner.spaces.push(space);
+        {
+            let mut inner = self.lock();
+            inner.calls.push(Call::PrepareSpace { space });
+            // As the helper while a unit of the space's user is still
+            // known (C121(5)).
+            if let Some(left) = inner.busy.get_mut(&("prepare_space", space))
+                && *left > 0
+            {
+                *left -= 1;
+                return Err(crate::error::busy(
+                    "the space's data",
+                    "`prepare_space`: a unit of the space's user is still stopping",
+                ));
+            }
+            // As the helper (C121): not while a take is not finished.
+            if inner.taking.contains(&space) {
+                return Err(crate::error::refused(
+                    "`prepare_space`",
+                    "a move of this space is not finished",
+                ));
+            }
+            if !inner.spaces.contains(&space) {
+                inner.spaces.push(space);
+            }
         }
+        self.pause_point("prepare_space_done", space).await;
         Ok(fake_space_data(space))
     }
 
@@ -1078,6 +1382,19 @@ impl Backend for FakeBackend {
     async fn remove_space(&self, space: SpaceId) -> Result<()> {
         let mut inner = self.lock();
         inner.calls.push(Call::RemoveSpace { space });
+        if let Some(error) = inner.remove_space_error.clone() {
+            return Err(error);
+        }
+        if let Some(left) = inner.busy.get_mut(&("remove_space", space))
+            && *left > 0
+        {
+            *left -= 1;
+            return Err(crate::error::busy(
+                "the space's data",
+                "`remove_space`: a unit of the space's user is still stopping",
+            ));
+        }
+        inner.taking.remove(&space);
         inner.spaces.retain(|s| *s != space);
         inner.space_files.remove(&space);
         Ok(())
@@ -1145,9 +1462,16 @@ impl Backend for FakeBackend {
             .map_or(RunStatus::Lost, |held| held.status.clone()))
     }
 
+    async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
+        Some(self.lock().runs.contains_key(&run.run_id))
+    }
+
     async fn stop_run(&self, run: &RunRef, _grace: Duration) -> Result<()> {
+        self.lock().calls.push(Call::StopRun { run: run.run_id });
+        while self.lock().held_stops {
+            tokio::task::yield_now().await;
+        }
         let mut inner = self.lock();
-        inner.calls.push(Call::StopRun { run: run.run_id });
         if inner.stuck_stops.contains(&run.run_id) {
             return Err(Error::new(
                 ErrorCode::InstanceLost,
@@ -1157,9 +1481,10 @@ impl Backend for FakeBackend {
         if let Some(held) = inner.runs.get_mut(&run.run_id)
             && held.status == RunStatus::Running
         {
-            // What a stopped unit reports: no exit code of its own.
+            // What a unit ended by a stop request reports: stopped, with
+            // no exit code of its own (C136(3)).
             held.status = RunStatus::Ended {
-                end: RunEnd::Failed,
+                end: RunEnd::Stopped,
                 exit_code: None,
             };
         }
@@ -1272,6 +1597,20 @@ impl Backend for FakeBackend {
         if let Some(error) = self.move_refusal(Call::SpaceDataEmpty { space }, "space_data_empty") {
             return Err(error);
         }
+        // As the helper: a space whose move is not finished is not read
+        // as empty.
+        let neutral = self
+            .moving_area()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .files
+            .contains_key(&space);
+        if neutral || self.half_taken(space) {
+            return Err(crate::error::refused(
+                "`space_data_empty`",
+                "a move of this space is not finished",
+            ));
+        }
         Ok(self
             .lock()
             .space_files
@@ -1288,27 +1627,71 @@ impl Backend for FakeBackend {
         if let Some(error) = self.move_refusal(Call::HandOverSpace { space }, "hand_over_space") {
             return Err(error);
         }
-        let area = self.moving_area();
-        let mut moving = area.lock().unwrap_or_else(|e| e.into_inner());
-        let mut inner = self.lock();
-        let here = inner.spaces.contains(&space);
-        match (here, moving.contains_key(&space)) {
-            (true, false) => {
-                let files = inner.space_files.remove(&space).unwrap_or_default();
-                inner.spaces.retain(|s| *s != space);
-                moving.insert(space, files);
-                Ok(())
+        let cut = {
+            let area = self.moving_area();
+            let mut moving = area.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock();
+            let here = inner.spaces.contains(&space);
+            match (here, moving.files.contains_key(&space)) {
+                (true, false) => {
+                    let files = inner.space_files.remove(&space).unwrap_or_default();
+                    inner.spaces.retain(|s| *s != space);
+                    // A half-taken space is given back whole.
+                    inner.taking.remove(&space);
+                    moving.files.insert(space, files);
+                    // Cut off part-way: the walk did not reach the top.
+                    if inner.cut.remove(&space) {
+                        moving.half.insert(space);
+                        true
+                    } else if inner.refused_at_the_end.remove(&space) {
+                        // Refused after the walk: the top is still the
+                        // user's. The tree was renamed by this call, so
+                        // the helper answers `failed`, not refused
+                        // (C121(6)): an error of no known class.
+                        moving.half.insert(space);
+                        return Err(Error::new(
+                            ErrorCode::InstanceLost,
+                            "the space's data was already renamed by this hand-over, which \
+                             stopped: a process of the space's user runs. Asked again once that \
+                             is resolved, the hand-over finishes",
+                        ));
+                    } else {
+                        false
+                    }
+                }
+                // Handed over before, or cut off: finished, or confirmed.
+                (false, true) => {
+                    if moving.half.contains(&space) && inner.refused_at_the_end.remove(&space) {
+                        return Err(crate::error::refused(
+                            "`hand_over_space`",
+                            "a process of the space's user runs",
+                        ));
+                    }
+                    moving.half.remove(&space);
+                    false
+                }
+                (true, true) => {
+                    return Err(crate::error::refused(
+                        "`hand_over_space`",
+                        "the space has a data directory here and is handed over already",
+                    ));
+                }
+                (false, false) => {
+                    return Err(crate::error::not_found(
+                        "`hand_over_space`",
+                        "the space has no data directory here to hand over",
+                    ));
+                }
             }
-            (false, true) => Ok(()),
-            (true, true) => Err(Error::new(
-                ErrorCode::ConflictNameTaken,
-                "the space has a data directory here and is handed over already",
-            )),
-            (false, false) => Err(Error::new(
+        };
+        if cut {
+            self.pause_point("hand_over_space_cut", space).await;
+            return Err(Error::new(
                 ErrorCode::InstanceLost,
-                "the space has no data directory here to hand over",
-            )),
+                "the connection to the helper was lost while it handed the space's data over",
+            ));
         }
+        Ok(())
     }
 
     /// The neutral form becomes the space's data directory here, which
@@ -1319,30 +1702,13 @@ impl Backend for FakeBackend {
         if let Some(error) = self.move_refusal(Call::TakeSpace { space }, "take_space") {
             return Err(error);
         }
-        let area = self.moving_area();
-        let mut moving = area.lock().unwrap_or_else(|e| e.into_inner());
-        let mut inner = self.lock();
-        let here = inner.spaces.contains(&space);
-        let empty_here = inner.space_files.get(&space).is_none_or(BTreeMap::is_empty);
-        match (moving.contains_key(&space), here) {
-            (true, _) if !empty_here => Err(Error::new(
-                ErrorCode::ConflictNameTaken,
-                "the space's data directory here is not empty",
-            )),
-            (true, _) => {
-                let files = moving.remove(&space).unwrap_or_default();
-                if !inner.spaces.contains(&space) {
-                    inner.spaces.push(space);
-                }
-                inner.space_files.insert(space, files);
-                Ok(fake_space_data(space))
-            }
-            (false, true) => Ok(fake_space_data(space)),
-            (false, false) => Err(Error::new(
-                ErrorCode::InstanceLost,
-                "nothing of the space is handed over to take",
-            )),
+        let taken = self.take_space_now(space);
+        if taken.is_ok() {
+            self.pause_point("take_space_done", space).await;
+        } else if self.half_taken(space) {
+            self.pause_point("take_space_cut", space).await;
         }
+        taken
     }
 
     async fn establish(&self) -> Result<Capabilities> {
@@ -1370,6 +1736,23 @@ impl Backend for FakeBackend {
     fn kind_version(&self) -> String {
         "fake".to_owned()
     }
+
+    /// It probes nothing: nothing is kept.
+    async fn establish_needed(&self, _last: Option<crate::LastEstablished>) -> bool {
+        true
+    }
+
+    /// It probes nothing.
+    fn attempts(&self) -> Option<Vec<openseat_types::helper_protocol::ProbeCheck>> {
+        None
+    }
+
+    /// What [`FakeBackend::set_images`] declared; none by default.
+    async fn images(&self) -> Result<Vec<crate::backend::FoundImage>> {
+        let mut inner = self.lock();
+        inner.asked.push("images");
+        Ok(inner.images.clone())
+    }
 }
 
 fn fake_space_data(space: SpaceId) -> PathBuf {
@@ -1394,18 +1777,56 @@ impl Environments for FakeBackend {
         }
     }
 
+    fn plan_with_steps(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+    ) -> Result<EnvironmentSpec> {
+        crate::backend::plan_then_steps(self, plan, bundle_dir, space, steps, bundle)
+    }
+
+    fn plan_on_image(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+        image: &crate::backend::ImageUse,
+    ) -> Result<EnvironmentSpec> {
+        self.lock().asked.push("plan_on_image");
+        match self.environments() {
+            Some(environments) => {
+                environments.plan_on_image(plan, bundle_dir, space, steps, bundle, image)
+            }
+            None => Err(crate::backend::no_images()),
+        }
+    }
+
     fn platform_changed(&self, key: &str) -> Option<bool> {
         self.environments()?.platform_changed(key)
     }
 
-    fn remove(&self, key: &str) -> Result<()> {
-        self.lock().calls.push(Call::RemoveEnvironment {
+    fn remove(&self, key: &str, still_unused: Option<ReplaceCheck>) -> BoxFuture<'_, Result<()>> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::RemoveEnvironment {
             key: key.to_owned(),
         });
-        match self.environments() {
-            Some(environments) => environments.remove(key),
-            None => Ok(()),
-        }
+        inner.healed.push(Some(format!("removed {key}")));
+        drop(inner);
+        let (environments, key) = (self.environments(), key.to_owned());
+        Box::pin(async move {
+            match environments {
+                Some(environments) => environments.remove(&key, still_unused).await,
+                None => match still_unused {
+                    Some(check) => check.run().await,
+                    None => Ok(()),
+                },
+            }
+        })
     }
 
     fn resolve(&self, request: ResolveRequest, log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
@@ -1428,6 +1849,47 @@ impl Environments for FakeBackend {
                 Some(environments) => environments.discard_resolution(id).await,
                 None => Ok(()),
             }
+        })
+    }
+
+    fn heal(&self, key: &str) -> BoxFuture<'_, Result<()>> {
+        let failing = {
+            let mut inner = self.lock();
+            inner.healed.push(Some(key.to_owned()));
+            inner.failing_heals.get(key).cloned()
+        };
+        let (environments, key) = (self.environments(), key.to_owned());
+        Box::pin(async move {
+            if let Some(e) = failing {
+                return Err(e);
+            }
+            match environments {
+                Some(environments) => environments.heal(&key).await,
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
+        let failing: Vec<(String, Error)> = {
+            let mut inner = self.lock();
+            inner.healed.push(None);
+            let mut failing: Vec<_> = inner
+                .failing_heals
+                .iter()
+                .map(|(key, e)| (key.clone(), e.clone()))
+                .collect();
+            failing.sort_by(|a, b| a.0.cmp(&b.0));
+            failing
+        };
+        let environments = self.environments();
+        Box::pin(async move {
+            let mut all = match environments {
+                Some(environments) => environments.heal_all().await,
+                None => Vec::new(),
+            };
+            all.extend(failing);
+            all
         })
     }
 }
@@ -1595,6 +2057,8 @@ mod tests {
         let env = EnvironmentSpec {
             steps: Vec::new(),
             bundle: None,
+            before_replacing: None,
+            taking_up: None,
             key: "ab".repeat(32),
             kind: EnvKind::PythonUvLock,
             lockfile: "/b/uv.lock".into(),
@@ -1605,6 +2069,7 @@ mod tests {
             build_id: BuildId::new(),
             space_id: SpaceId::new(),
             private_space_id: None,
+            image: None,
         };
         let (sink, lines) = LogSink::collect();
         let first = Backend::prepare(&fake, env.clone(), sink).await.unwrap();
@@ -1727,8 +2192,8 @@ mod tests {
         assert_eq!(fake.calls(), [Call::Establish, Call::Housekeeping]);
     }
 
-    #[test]
-    fn the_fake_plans_environments_only_with_what_it_was_given() {
+    #[tokio::test]
+    async fn the_fake_plans_environments_only_with_what_it_was_given() {
         let fake = FakeBackend::new();
         let plan = EnvironmentPlan::PythonUv {
             lockfile: "uv.lock".into(),
@@ -1737,7 +2202,7 @@ mod tests {
         let err = Environments::plan(&fake, &plan, Path::new("/b"), SpaceId::new()).unwrap_err();
         assert_eq!(err.code, ErrorCode::PlanToolUnavailable);
         assert_eq!(Environments::platform_changed(&fake, "k"), None);
-        Environments::remove(&fake, "k").unwrap();
+        Environments::remove(&fake, "k", None).await.unwrap();
         assert_eq!(fake.calls(), [Call::RemoveEnvironment { key: "k".into() }]);
     }
 
@@ -1783,6 +2248,7 @@ mod tests {
                 timeout: openseat_types::units::Duration::from_secs(60),
                 state: None,
                 params_file: None,
+                image: None,
             }
         };
         // The default: success with an index page.

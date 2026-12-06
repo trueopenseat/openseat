@@ -360,6 +360,16 @@ request breaks HTTP's rules. With status 421 it means the `Host` of the
 request is neither the Hub's host name nor a space's: use the Hub's own host
 name in `--server`. The message names what is wrong.
 
+The same code refuses an operation that a backend cannot do. A message
+that says "openseat-helper is of an earlier release that does not move
+spaces" and "Upgrade openseat-helper" comes from a `systemd` backend whose
+helper speaks protocol 3 or older: it answers every operation it had, but
+not the three operations of a move. Fault: operator. Install the
+`openseat-helper` of the Hub's release (the same package; see
+[upgrade.md](./upgrade.md)) and restart `openseat-helper.service`. Until
+then a space is not moved to or from that backend, and nothing else
+changes.
+
 ### `request.not_found`
 
 HTTP 404. Fault: caller.
@@ -367,6 +377,16 @@ HTTP 404. Fault: caller.
 The space, version, deployment, user, group or token does not exist, or you
 may not see it. Check the name. `openseat status --all` lists the spaces you
 may see.
+
+### `request.not_built`
+
+HTTP 501. Fault: hub.
+
+The route exists in this API but its handler belongs to a later part of
+the stage and is not built in this release (`GET /api/v1/admin/images`
+until the image list is built). Only an administrator gets this answer;
+anyone else gets `auth.forbidden` first. Nothing is wrong with the
+request or the Hub: upgrade when the route is needed.
 
 ### `conflict.revision`
 
@@ -519,7 +539,19 @@ must be built again in its place, but instances or runs on this node still
 use it. Such an environment's record was changed while the Hub ran: a Hub
 that starts does not start spaces whose environment was built for another
 platform. The message names the spaces. Restart the Hub, or cancel their
-runs under way (`openseat runs cancel`), then deploy again.
+runs under way (`openseat runs cancel`), then deploy again. It is checked
+again right before the build: an instance that a request starts meanwhile
+waits for the build, and has the deployment refused the same way.
+
+### `deploy.unchecked_replace`
+
+HTTP none. Fault: hub.
+
+An environment built for another platform was to be built again in its
+place, but the Hub had not first checked that nothing uses it. Nothing was
+moved and nothing was activated; the version that was active is still
+active. This is a fault in the Hub, not in the bundle. Deploy again; if it
+happens again, report it with the Hub's log.
 
 ## The plan phase
 
@@ -609,6 +641,11 @@ does not list. The operator installs the tool and names it in a
 `[[tools.installed]]` table of `hub.toml`, then restarts the Hub.
 `openseat-hub check` lists the tools it found. See [Jobs](jobs.md).
 
+On a `podman` backend this code also refuses, when the deployment is
+planned, a content type that runs build steps of its own: the backend does
+not run them in this release. Deploy that content on a backend of another
+kind. See [Podman](podman.md).
+
 ### `plan.mode_unsupported`
 
 HTTP none. Fault: operator.
@@ -685,6 +722,56 @@ HTTP none. Fault: operator.
 The build took longer than `builds.timeout`. Deploy again: what was
 downloaded may be cached. If it repeats, the operator raises
 `builds.timeout`, or `builds.cpu` and `builds.memory`.
+
+### `restore.build_note_unknown`
+
+HTTP none. Fault: operator.
+
+The Hub writes a note, `envs/.building-<key>` in the data directory,
+before it builds an environment, and removes it when the build is
+finished or put right. The note holds the build's id. This note is empty
+or does not hold an id the Hub understands, so the Hub does not know which
+build wrote the tree at `envs/<key>`. It leaves the tree, the note and any
+earlier environment (`envs/.replaced-<key>`) as they are, and discards
+nothing.
+
+Until this is cleared, the environment is held: no instance or run starts
+from it, and each deployment that needs it is refused with this code.
+`openseat admin status` names the key, the error and since when, on a line
+that starts with `held:`. The Hub's log has the same error.
+
+To clear it, as root on the Hub's host, with `<data>` the data directory
+(`server.data_dir`, by default `/var/lib/openseat`) and `<key>` the key:
+
+1.  Make sure no build of the key runs. On the `systemd` kind,
+    `systemctl list-units 'openseat-b-*'` lists the build units; stop one
+    that still runs with `systemctl stop`.
+2.  On the `systemd` kind only, the tree at `<data>/envs/<key>` may belong
+    to the build's own user, which the Hub cannot remove. Note its owner
+    (`stat -c %u <data>/envs/<key>`). If there is a directory under
+    `<data>/builds/` with the same owner, remove it too. Then remove the
+    build's account, the four files
+    `/run/userdb/openseat-u<uid>.user`, `openseat-u<uid>.group`,
+    `<uid>.user` and `<uid>.group`, with `<uid>` the owner.
+3.  Remove `<data>/envs/<key>`, `<data>/envs/.building-<key>` and,
+    if it is there, `<data>/envs/.building-<key>.new`. On the `process`
+    kind, these are all you remove.
+4.  Leave `<data>/envs/.replaced-<key>` if it is there: the Hub puts it
+    back at the key's place at its next try, which is within a few
+    minutes, at the next start or deployment of the key, or at the Hub's
+    next start.
+
+The hold then goes, and `openseat admin status` no longer names the key.
+Deploy again if a deployment was refused.
+
+The same hold, with the code of the error it met, is kept when the Hub
+could not put back the earlier environment after a build in its place
+failed or was cancelled, for example because the helper did not answer.
+Starts and deployments of the key are refused with a message that says
+the environment "is being put right". The Hub tries again at each start
+or deployment of the key and in its housekeeping, with pauses that grow
+from one second to five minutes, without an end. Fix what the error names
+(often: the helper is not running); the next try puts it right.
 
 ## Instances
 
@@ -779,8 +866,10 @@ some have run.
 
 HTTP none. Fault: bundle.
 
-The program exited with a code other than 0 or was ended by a signal. The
-run's log shows what it printed. A run with `retries` set is tried again.
+The program exited with a code other than 0 or was ended by a signal that
+no stop request explains. The run's log shows what it printed. A run with
+`retries` set is tried again. A unit that a stop request ended is not
+`failed`: see `run.lost`.
 
 ### `run.oom_killed`
 
@@ -826,8 +915,51 @@ Someone cancelled the run, or the deployment it belonged to.
 HTTP none. Fault: hub.
 
 The Hub found neither a result nor a unit for the run. This happens when the
-host restarts while a run is going. A run with `retries` set is tried again;
-otherwise start it again with `openseat run <space>`.
+host restarts while a run is going: the message then says that the backend
+was asked to start the run and that its unit is gone. It also happens when
+the Hub stops just after it recorded a run as `running` and before it
+asked for the run to be started: the next Hub finds nothing of the run,
+and the message says that no record of its start was found. The `process`
+backend's record is gone after a restart of the host too, so there the
+message cannot tell the two apart. A run with `retries` set is tried
+again; otherwise start it again with `openseat run <space>`.
+
+The message "the run was stopped by a signal, and the Hub did not stop
+it" means that the run's unit was ended by a terminating signal that
+nobody in the Hub asked for: a stop request such as
+`systemctl stop openseat-r-…` on the host, or a signal that the program or
+another process in its own unit sent to its main process. systemd records
+both the same way, so the message does not say which. systemd counts the
+stop's signal as a clean end; the Hub does not read it as the program's
+failure. A stop the Hub asked for keeps its own end: a cancel is
+`run.cancelled`.
+
+The message "the backend said that the run ended with `…`, an end this
+Hub does not know" means that the helper answered with an end of another
+release. Install the helper and the Hub of one release together, and run
+it again.
+
+On the `systemd` backend a run whose unit failed before it wrote its result
+is not `lost`. First, an end that systemd made for the run's time limit
+makes the run `timed_out`, whatever its exit status or signal: systemd's
+own word for the end (`Result`) is `timeout`, and its times show an exit at
+or after the limit. A program may catch the limit's SIGTERM and exit with a
+status of its own. This is the answer the step that writes the result gives
+too, so a run has one end whether or not that step ran. Otherwise, when
+systemd recorded an exit status of the run's program, the run is `failed`
+with that status, and when a signal ended the program it is `failed`
+without one; an exit status of 0 is `succeeded`. A program that exits by
+itself just after the limit, before systemd's timer fires, keeps that
+exit. A status systemd gives for one of its own set-up steps
+(200 to 243), or none at all, ends the run with the message "the run's
+sandbox could not be set up", also when the step that writes the result
+saw that status. The helper writes each of these answers as
+the run's result, the set-up step included, so that it holds after the
+unit is gone. When it cannot write it, its log says so, and it keeps the
+unit, so that the next look reads systemd's record again and gives the
+same answer. The helper's log has what systemd
+said of the unit: its state, its own result word (`Result`), the exit
+status or signal, and how the step that writes the result ended.
 
 The same code ends a run that the Hub gave up: the helper answered 30 times
 in a row that it knows no run under the run's ids, or still could not say
@@ -941,6 +1073,30 @@ A Hub that uses the testing-only `process` backend gives this code, with
 status 503, when a space is made `public`. That backend does not isolate
 content, so the Hub does not show its spaces to the world. Use `private` or
 `all_users`.
+
+The same refusal comes from any backend that is unprotected while
+`[safeguards] allow_unprotected` is not set: a `systemd` backend whose
+probe found `distinct_identity` missing or partial, or `fs_isolation`
+missing, for instances or for builds, and one whose last recorded check
+cannot be read (those two protections are then held missing until a
+probe decides them). A protection a later probe left `PENDING` keeps what
+the last probe that decided it found. It applies to every way a space
+becomes `public`:
+
+*   `openseat access visibility public` (`PUT /access`), and creating a space
+    as `public`;
+*   the first deployment of a space whose `openseat.toml` has `[access]
+    visibility = "public"`. That deployment is refused in its plan phase.
+    If the backend is found unprotected while the deployment is being
+    built, the deployment still succeeds but the space keeps its
+    visibility, and the deployment's log says ``[access] visibility =
+    "public"` was not applied``.
+
+A `systemd` backend that is not decided yet (`PENDING`, the helper not
+answering) does not refuse `public` by itself; a protection that
+`isolation.require` lists still refuses deployments as above. What the
+backend lacks and what to do is under
+[`safeguards.backend_unprotected`](#safeguardsbackend_unprotected).
 
 ### `storage.no_space`
 
@@ -1695,7 +1851,9 @@ the Hub stores. There are two cases.
   partial, or `fs_isolation` missing, for instances or for builds. Run
   `openseat-hub check`: it says which protection is missing and why. Fix the host (see
   [`[isolation]`](configuration.md#isolation)), then restart the Hub so
-  that it probes again.
+  that it probes again. `check` records nothing: once its own probe
+  finds present what the Hub recorded missing, it says that the running
+  Hub keeps it missing until it is restarted.
 
 While that lasts the Hub stores no secret, creates no integration,
 stores no connection and releases no external token. Deleting them
@@ -1763,11 +1921,23 @@ not get to a protection's attempts changes nothing the safeguards read,
 and is not recorded. At start each backend begins from its last recorded
 check, so a Hub restarted while the helper is down keeps withholding
 what it withheld before; a protection is pending only where no probe
-ever decided it. `openseat-hub check` then says `as decided by the probe
-recorded at <time>`, and `openseat admin status` shows the protection
-as it was decided, with that time as `established at`. A database from
-stage 3d holds no recorded check, so the upgrade starts with nothing
-decided.
+ever decided it. What a probe decided is recorded before the Hub acts on
+it: a probe that finds a protection present again lifts nothing until
+it is recorded, and when the database cannot record it the Hub logs an
+error and keeps withholding. A recorded check that cannot be read (a
+damaged row, an older format) holds `distinct_identity` and
+`fs_isolation` missing until a probe decides them, and says so in the
+log, in `check` and in `admin status` ("the last recorded check cannot
+be read"). `openseat-hub check` says `as decided by an earlier probe
+(<protection> at <time>)`, the time of the probe that decided it, not
+of a later one. In `openseat admin status`, a protection the backend
+declares pending now is shown `PENDING`, with when it was last decided,
+never as present: a deployment that requires it is refused as pending.
+A protection the safeguards hold missing or partial is shown `held`
+with its reason, also while the backend declares it present again and
+no probe that found so was recorded. `established at` is the time of the last probe that answered. A
+database from stage 3d holds no recorded check, so the upgrade starts
+with nothing decided.
 
 **What was stored before.** Secrets, integrations and connections the
 Hub held before a backend was found unprotected are not deleted, and
@@ -1809,7 +1979,261 @@ running goes on when the Hub starts again. A rebuild that runs but does
 not move on is taken up again by this answer and by
 `openseat admin rebuilds <id>`.
 
+### `backend.image_unknown`
+
+HTTP 400. Fault: bundle.
+
+The project file names an image in `[backend] image = "<name>"` that the
+configuration of the space's backend has no `[[images]]` entry for. Use
+one of the names `openseat admin images` lists, or leave the key out and
+let the Hub choose the first usable image whose interpreters match the
+lockfile. Raised once the `podman` kind deploys (stage 4.3).
+
+### `backend.image_unusable`
+
+HTTP 409. Fault: operator.
+
+The image a deployment chose is recorded as unusable: the Hub's
+self-test container could not run in it, an interpreter the
+configuration names is missing or reports another version, the
+runtime's inspect gives it another architecture or system than the
+host's, or its configuration carries a label under the prefix
+`openseat.`. `openseat-hub check` shows the reason. The verdict is stored
+with the image id and the `[[images]]` entry as it was when the id was
+first seen: fix the image and build it again (a new id, examined when the
+Hub next starts or deploys), and list it in `[[images]]`. A changed entry
+for an id already recorded does not change its record; `check` says so.
+`openseat-hub check --again` examines every id again but stores nothing.
+Two entries that resolve to one id are refused with this code, naming
+both. An R environment on a `podman` backend is refused with this code
+too in this release, when the deployment is planned: no R image has been
+tried with the backend yet. Deploy R content on a backend of another
+kind.
+
+### `backend.image_missing`
+
+HTTP 503. Fault: operator.
+
+The runtime does not have the image a deployment chose, or no longer
+has an image id that a version needs: it was never loaded as the runtime
+user, or someone removed it (`podman rmi`, `podman image prune -a`). The Hub never pulls
+and never removes images. A build or a start that needs the id is
+refused with this code, also for an environment that was built before.
+Load the image again with the same id (`podman load` keeps the id), or
+deploy again so that a current image is chosen.
+
+### `backend.runtime_unavailable`
+
+HTTP 503. Fault: operator.
+
+The Podman socket of a `podman` backend does not answer. Running
+instances are not affected; new starts wait and are tried again.
+Check that the runtime user's `podman.socket` is active and that its
+socket is at the configured `socket` path. While it does not answer at
+the Hub's start, every protection of the backend stays `Pending` and
+nothing starts on it; an instance whose state cannot be read is never
+counted lost for that alone. If the runtime user's manager
+restarted, Podman's state may need repair: run the commands that
+`openseat-hub containers recover --print` prints, as root.
+
+### `backend.runtime_refused`
+
+HTTP none. Fault: operator.
+
+The Hub checked the runtime of a `podman` backend at start or in
+`openseat-hub check` and refused it; the backend starts nothing. The
+message names the fact: the socket directory or socket has the wrong
+owner or mode, the socket is served by another uid, Podman is older than
+4.9.0 or not a tested version (set `accept_version` in
+`[backends.podman]` to accept exactly that version), the runtime is not
+rootless, the host is not on cgroup v2 with the systemd cgroup manager,
+a controller is missing, SELinux is enforcing, a tree of the set-up has
+the wrong owner or mode, a stored container-side id lies outside
+`space_uids` or inside `build_uids`, a host address is missing from
+the network rules, or the Hub sees no source of liveness. For the last,
+the message names `ProtectProc=`, `PrivatePIDs=` and
+`ProtectControlGroups=`: a drop-in that sets them stricter than the
+packaged unit hides `/proc`, the signal and the cgroup scope alike;
+remove it, or give the unit back the packaged settings. `openseat-hub containers setup --print` prints what the
+set-up should be.
+
+At the start of an instance with an allowed network, the same code
+refuses the start when the address rules in force miss an address of the
+host or a metadata address, when an allow list on the way opens what
+they deny, or when the last establishment's probe reached something
+(the backend's note says "`allow` is refused on this backend"). Print
+and run the rules again (`openseat-hub containers setup --print
+--network-rules`), then run `openseat-hub check --again`. It also refuses
+a container that Podman made other than asked (the message names each
+difference); the container is deleted before it starts.
+
+The same code refuses the start of a space that has a foreign
+container: one with the `openseat.` labels of another installation (the
+backend's note names it). It is not this Hub's, so the Hub never
+deletes it, and the space's removal fails while it is there. Check whose
+it is; then remove it as the runtime user (`podman rm -f <name>`).
+
+### `backend.uids_exhausted`
+
+HTTP 409. Fault: operator.
+
+Every container-side id of the `podman` backend's `space_uids` range is
+held, or every id of `build_uids` by a running build.
+
+A space's id is held while the space exists and, after it is deleted,
+until everything owned by the id has been removed from the host (the id
+is then "being released"). Deleting spaces frees their ids only once
+their removal has finished: the id goes when the last row of remains for
+the space's data ends, and `openseat admin status` names each row that
+still waits, with why. A row on a backend that is no longer configured
+keeps its id until that backend is configured again; renaming or leaving
+out a backend's entry never frees an id.
+
+To make room, widen the range in `[backends.podman]` and restart the
+Hub: `space_uids` for spaces, `build_uids` for builds, or lower `[builds]
+concurrent`. A range lies within 1,000 to 65,535 without 65,534, holds at
+most 50,001 space ids or 1,000 build ids, and the two ranges must not
+overlap. The set-up need not be run again: it gives the runtime user
+65,536 subordinate ids, which hold every range the configuration
+accepts. Never narrow `space_uids` below an id a space holds: the Hub
+then refuses to start and names the space.
+
 ## Problems without a code
+
+### A space stays stopped after a move
+
+A move stops the space, has its data handed from the old backend to the
+new one, and starts it there. When a step of the move or of its undo
+fails, the space stays stopped, and the Hub tries the step again without
+end: after 1, 5, 15 and 60 seconds, then every minute. It does so also
+after a restart of the Hub. Nothing else waits for it: other spaces
+start, and later rebuilds run.
+
+`openseat admin status` names each such space from the moment the move
+stops it, with the backends and since when the space is stopped; once a
+step failed, also how often it was tried, when last, and its error.
+`openseat admin rebuilds <id>` shows the space's row of the move: its
+state stays `deploying`, its `phase` says where the move is, and its
+reason says how often and when the step was tried last, with the error.
+
+| Phase | Where the data is | What the Hub tries again |
+|---|---|---|
+| `stopping`, `draining` | On the old backend. | The space starts there again. |
+| `handed_over` | Being handed over: on the old backend, or with the Hub's user. | The hand-over, to its end, then the old backend takes the data back. |
+| `taken` | With the Hub's user, or taken by the new backend. | The take, to its end, then the new backend hands the data back. |
+| `deploying`, `giving_back` | On the new backend. | The new backend hands the data back to the Hub's user. |
+| `given_back` | With the Hub's user. | The old backend takes it. |
+
+On the way forward, a backend that answers `busy` (a unit of the space's
+user is still stopping) is asked again after 1, 5, 15 and 60 seconds,
+then every minute, and the move goes on when it answers. Each such answer
+is noted in the rebuild's row of the space, and `openseat admin status`
+shows it. A backend that still answers `busy` after five minutes, or a
+final answer, undoes the move.
+
+A step is repeated when its error does not show that nothing was
+changed: a helper that did not answer, a walk of the data stopped
+part-way, or `busy`. The same request finishes what the step left. A step
+is not repeated when its error shows that nothing was changed: a refusal
+by a rule, nothing found, or a stopped backend. The move then goes on with
+its next step.
+
+What to do depends on the error:
+
+- `backend.stopped`: the old backend was stopped, and it takes no data
+  back while it is stopped. Open it with
+  `openseat admin backends open <name>`; the next try ends the move.
+- `busy`, or a unit or process of the space's user that still runs:
+  this ends by itself.
+- An error of `openseat-helper` on that host: run `openseat-hub check`
+  there, and read the helper's log. The data is safe, with the Hub's user
+  or on one of the two backends. It is never on both.
+
+Deleting the space ends the tries and removes its data on both backends
+and with the Hub's user. If a step is under way, the deletion waits for
+it up to a minute. If the step does not end in that time, the deletion
+is refused with `deploy.in_progress`; the move goes on as before, and the
+space can be deleted again. A deletion that is refused by a check
+changes nothing: the move's deployment is stopped only once the deletion
+holds the move, and only after every check and every read the deletion
+needs has answered.
+
+A deletion ends the space's runs and cancels its deployments before it
+deletes the space's records. When that last step fails (the database
+did not answer, for example), the space is not deleted, and the answer
+says how many runs it had already ended and how many deployments it had
+already cancelled:
+
+```text
+space `sales` was not deleted: …. Before the deletion failed, it had ended 1 run(s) of the space and cancelled 1 deployment(s) of it; these stay ended. Nothing else of the space changed. Delete the space again
+```
+
+Those runs and deployments stay ended. The space still serves its last
+output, and its versions, settings and secrets are as they were. Run the
+deletion again once the database answers. When the answer of that step
+was lost, the deletion reads again whether the space is still there, and
+goes on as for a step that went through when it is gone.
+
+### What a deleted space or a move left
+
+A deletion first removes the space's records and, in the same step, writes
+a row for each thing of the space that is still to be removed: its data on
+each backend it was on (both backends of a move), each of its private
+environments (made from the environments the step deletes, so that one
+built while the deletion waited is named too), and its files with the Hub
+(held archives, outputs, bundles, and the logs of its deployments and
+runs). Only then is each thing removed, each on its own, and its row
+deleted once it is gone. A thing that cannot be removed does not keep the
+others. The deletion tries these removals for ten seconds in all, a
+backend that answers `busy` included; what is not gone by then waits for
+the housekeeping. A deployment that was building the space's environment
+when the space was deleted removes what it built, or leaves a row for it.
+
+The deletion then answers that the space was deleted. An administrator is
+told how many things wait, what each is and why, with the paths on the
+Hub. An owner who is not an administrator is told only that some files
+are still being removed, and which kind:
+
+```text
+space `sales` was deleted. Some of its files are still being removed: its data on the backend `b`. The Hub removes them by itself; its administrator sees the details
+```
+
+A move writes the rows for both of its backends in the same store write
+that records its first phase, and names its old backend in its own row,
+so that a restart of the Hub knows both. When the move ends, the row for
+the new backend goes, and the data the move left on the old one is
+removed; when that removal fails, its row stays. When the move is undone,
+the row for the old backend goes, and what the move put on the new one is
+removed. A directory the move found on the new backend that is not empty
+before the hand-over is not the space's data: it is not removed with the
+undo, and its row names it until the housekeeping removes it. A move
+stays held, and is tried again, while the end of its rows cannot be
+stored. Data a row names is removed only while nothing names that backend
+for the space: no move towards it, no version on it.
+
+A move towards a backend that has a row of the space first removes what
+is there, and ends the row. While that fails, the move does not go on:
+the space stays where it is, the rebuild's row of the space says why, and
+the row of remains notes the try.
+
+The Hub tries each row again in its housekeeping (at most 20 rows a pass)
+and once at its start, until the thing is gone. Each look at a row is
+noted as a try, also when the row only waits, and the rows looked at
+longest ago come first, so rows that wait do not keep the others from
+being tried. A row whose backend is no longer configured is kept, and
+named with that reason, until the backend is configured again.
+`openseat admin status` names each row (at most 200, and says when there
+are more) with the time since it waits, how often it was tried, when
+last, and its error:
+
+```text
+remains of space `sales`: its data on `b`, since 2026-05-04T10:12:00Z; tried 3 time(s), last at 2026-05-04T11:00:00Z: busy: a unit of the space's user is still stopping. The Hub tries again in its housekeeping until it is gone
+```
+
+What to do depends on the error, as for a move: open a stopped backend,
+check `openseat-helper` on that host with `openseat-hub check`, or wait
+for `busy` to end. A second deletion of the space answers `404`: the space
+is gone, and only the rows are left.
 
 ### A variant's address is not found
 
@@ -1863,6 +2287,46 @@ of `hub.toml` or the file that is wrong and says what to change. Run
     stopped.
 *   A message about `layout_version`: the data directory was written by a
     newer release. See [upgrade.md](./upgrade.md).
+
+### A space's id is a dynamic user's
+
+On the `systemd` kind, starting an instance, a run or a build of a space
+fails with a message that names the space's user id and what holds it. The
+helper's log (`journalctl -u openseat-helper -u openseat-helper-accounts`)
+says the same.
+
+The helper gives each space a user id of its own and writes its account
+to `/run/userdb`. A reboot empties `/run`; the unit
+`openseat-helper-accounts.service` writes the accounts again early in the
+boot. If systemd gave one of those ids to a service with `DynamicUser=`
+before that (the unit disabled, or a service that starts before
+`sysinit.target`), or a process that is not one of the space's own runs as
+the id, the helper starts nothing of the space as that id: the other
+program could read and change the space's files, and the space its.
+
+1.  Find what holds the id: `getent passwd <id>` names the account, and
+    `ls /run/systemd/dynamic-uid/` lists the ids systemd gave out. For a
+    process, the message names it: `ps -o pid,user,unit -p <pid>`.
+2.  Make sure the helper's accounts are there, and are written again at
+    the next boot: `systemctl enable openseat-helper-accounts.service`,
+    then `systemctl restart openseat-helper.service`, which writes them
+    under its lock. Start `openseat-helper-accounts.service` by hand only
+    while the helper is stopped: both take one lock on the accounts, and
+    a request of the helper that waits for it longer than 10 seconds is
+    answered "busy", with what the holder noted it was doing.
+3.  Restart the service that holds the id (`systemctl restart <unit>`).
+    systemd then gives it another id: it sees the helper's account now.
+    Stop a process that is not a service's.
+4.  When the message says "until an operator has acted", the collision was
+    found while the accounts were written again, and the helper marked the
+    space. Once the id is free (step 1 shows nothing but the helper's
+    account `openseat-u<id>`), remove the mark:
+    `rm /var/lib/openseat/spaces/<space id>/held`. The space's id is in the
+    message.
+5.  Start the space again.
+
+Choosing a `uid_range` outside systemd's for a new installation keeps this
+from happening; see `uid_range` in [configuration.md](./configuration.md).
 
 ### An instance with network access does not start, or reaches nothing
 

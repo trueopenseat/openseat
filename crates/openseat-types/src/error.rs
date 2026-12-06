@@ -207,6 +207,19 @@ codes! {
     SafeguardsBackendUnprotected => "safeguards.backend_unprotected", Some(409), Operator;
     // Stage 4, rebuilding.
     RebuildInProgress => "rebuild.in_progress", Some(409), Caller;
+    // Stage 4, builds in place (C124(4)).
+    DeployUncheckedReplace => "deploy.unchecked_replace", None, Hub;
+    // Stage 4, builds in place (C129(3)).
+    RestoreBuildNoteUnknown => "restore.build_note_unknown", None, Operator;
+    // Stage 4.3, the `podman` kind and its images.
+    BackendImageUnknown => "backend.image_unknown", Some(400), Bundle;
+    BackendImageUnusable => "backend.image_unusable", Some(409), Operator;
+    BackendImageMissing => "backend.image_missing", Some(503), Operator;
+    BackendRuntimeUnavailable => "backend.runtime_unavailable", Some(503), Operator;
+    BackendRuntimeRefused => "backend.runtime_refused", None, Operator;
+    BackendUidsExhausted => "backend.uids_exhausted", Some(409), Operator;
+    // A route of this API that a later piece builds (C125(8)).
+    RequestNotBuilt => "request.not_built", Some(501), Hub;
 }
 
 /// A text that is not one of the known codes.
@@ -295,7 +308,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 131);
+        assert_eq!(seen.len(), 140);
     }
 
     #[test]
@@ -359,6 +372,21 @@ mod tests {
         }
         assert_eq!(SafeguardsBackendUnprotected.http_status(), Some(409));
         assert_eq!(SafeguardsBackendUnprotected.fault(), Fault::Operator);
+        // Stage 4.3 (C85, C102).
+        assert_eq!(BackendImageUnknown.http_status(), Some(400));
+        assert_eq!(BackendImageUnknown.fault(), Fault::Bundle);
+        for (code, status) in [
+            (BackendImageUnusable, Some(409)),
+            (BackendImageMissing, Some(503)),
+            (BackendRuntimeUnavailable, Some(503)),
+            (BackendRuntimeRefused, None),
+            (BackendUidsExhausted, Some(409)),
+        ] {
+            assert_eq!(code.http_status(), status, "{code}");
+            assert_eq!(code.fault(), Fault::Operator, "{code}");
+        }
+        assert_eq!(RequestNotBuilt.http_status(), Some(501));
+        assert_eq!(RequestNotBuilt.fault(), Fault::Hub);
     }
 
     #[test]

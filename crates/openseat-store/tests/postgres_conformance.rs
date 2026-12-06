@@ -420,10 +420,14 @@ cases! {
     backends_deleting_what_a_rebuild_names => conformance::backends::deleting_what_a_rebuild_names,
     backends_a_move_activates_and_changes_the_backend_at_once =>
         conformance::backends::a_move_activates_and_changes_the_backend_at_once,
+    backends_queued_runs_follow_a_move =>
+        conformance::backends::queued_runs_follow_a_move,
     backends_a_rebuild_locks_a_space_as_a_request_does =>
         conformance::backends::a_rebuild_locks_a_space_as_a_request_does,
     backends_ending_a_rebuild_with_its_waiting_spaces =>
         conformance::backends::ending_a_rebuild_with_its_waiting_spaces,
+    backends_the_next_rebuild_by_creation_time_and_id =>
+        conformance::backends::the_next_rebuild_by_creation_time_and_id,
     crud_user_numbers_token_forms_and_sign_in_times =>
         conformance::crud::user_numbers_token_forms_and_sign_in_times,
     host_accounts_several_counts_in_one_step =>
@@ -519,6 +523,21 @@ cases! {
     races_one_rebuild_of_many_started_at_once =>
         conformance::races::one_rebuild_of_many_started_at_once,
     races_backends_recorded_at_once => conformance::races::backends_recorded_at_once,
+    images_container_uids_are_the_lowest_free =>
+        conformance::images::container_uids_are_the_lowest_free,
+    images_a_deleted_space_s_id_is_held_until_it_is_released =>
+        conformance::images::a_deleted_space_s_id_is_held_until_it_is_released,
+    images_container_uids_allocated_at_once_are_distinct =>
+        conformance::images::container_uids_allocated_at_once_are_distinct,
+    images_one_space_allocated_at_once_gets_one_id =>
+        conformance::images::one_space_allocated_at_once_gets_one_id,
+    images_images_are_recorded_and_counted => conformance::images::images_are_recorded_and_counted,
+    images_images_gone_and_unused_are_forgotten =>
+        conformance::images::images_gone_and_unused_are_forgotten,
+    remains_a_deletion_leaves_its_rows_in_one_step =>
+        conformance::remains::a_deletion_leaves_its_rows_in_one_step,
+    remains_a_move_writes_and_ends_its_rows_with_its_phase =>
+        conformance::remains::a_move_writes_and_ends_its_rows_with_its_phase,
 }
 
 /// A trigger that refuses to delete the record of a gone variant of the
@@ -734,6 +753,134 @@ fn the_baseline_is_at_sqlite_s_newest_migration() {
     assert_eq!(PgStore::SCHEMA_VERSION, SqliteStore::schema_version());
 }
 
+/// The statements of a migration's file: comments out, spaces collapsed.
+fn statements(text: &str) -> Vec<String> {
+    let code: String = text
+        .lines()
+        .map(|line| line.split("--").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    code.split(';')
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(|s| s.replace("( ", "(").replace(" )", ")"))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// A SQLite statement as the Postgres twins write it (C102): `STRICT`
+/// out, integers `bigint`, texts `text COLLATE "C"`.
+fn translated(sqlite: &str) -> String {
+    sqlite
+        .replace(") STRICT", ")")
+        .split(' ')
+        .map(|word| {
+            let (head, tail) = word
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .map_or((word, ""), |at| word.split_at(at));
+            match head {
+                "INTEGER" => format!("bigint{tail}"),
+                "TEXT" => format!("text COLLATE \"C\"{tail}"),
+                _ => word.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn migration_19_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0019_remains.sql"));
+    let postgres = statements(include_str!("../migrations/postgres/0019_remains.sql"));
+    assert_eq!(sqlite.len(), 4, "{sqlite:#?}");
+    assert!(sqlite[2].ends_with(") STRICT"));
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
+}
+
+#[test]
+fn migration_18_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0018_podman.sql"));
+    let postgres = statements(include_str!("../migrations/postgres/0018_podman.sql"));
+    assert_eq!(sqlite.len(), 6, "{sqlite:#?}");
+    assert!(sqlite.last().unwrap().ends_with(") STRICT"));
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
+}
+
+/// Undoes migrations 20, 19 and 18 on Postgres, as `UNDO_20`, `UNDO_19`
+/// and `UNDO_18` of the SQLite tests do there: what the baseline at 17
+/// had is left.
+const UNDO_18: &str = "DROP TABLE installation;
+    DELETE FROM schema_migrations WHERE number = 20;
+    DROP INDEX remains_tried_at;
+    DROP TABLE remains;
+    ALTER TABLE rebuild_spaces DROP COLUMN from_backend;
+    ALTER TABLE rebuild_spaces DROP COLUMN held_since;
+    DELETE FROM schema_migrations WHERE number = 19;
+    DROP TABLE images;
+    DROP INDEX environments_image_id;
+    ALTER TABLE environments DROP COLUMN image_id;
+    DROP INDEX versions_image_id;
+    ALTER TABLE versions DROP COLUMN image_id;
+    DROP TABLE container_uids;
+    DELETE FROM schema_migrations WHERE number = 18";
+
+/// A database at 17 with rows in it takes migration 18 (review L9): its
+/// rows are kept, the new columns are empty, and ids are given from the
+/// new table.
+#[tokio::test]
+async fn a_populated_database_at_17_takes_migration_18() {
+    use openseat_store::repo::SpaceRepo;
+    let Some(case) = case().await else { return };
+    let owner = user("owner");
+    let space = conformance::space("kept", &owner);
+    {
+        let store = case.open().await;
+        store.insert_user(&owner).await.unwrap();
+        store.insert_space(&space).await.unwrap();
+        store
+            .insert_environment(&environment(&"e".repeat(64)))
+            .await
+            .unwrap();
+        store.close().await;
+    }
+    let mut conn = case.admin().await;
+    sqlx::raw_sql(UNDO_18).execute(&mut conn).await.unwrap();
+    let at: i64 = sqlx::query_scalar("SELECT max(number) FROM schema_migrations")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(at, 17);
+    let store = case.open().await;
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT number FROM schema_migrations ORDER BY number")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(applied, [17, 18, 19, 20]);
+    assert_eq!(
+        store.space(space.id).await.unwrap().unwrap().name,
+        space.name
+    );
+    let kept = store
+        .environment_by_key(&"e".repeat(64))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.image_id, None);
+    assert_eq!(store.container_uid(space.id).await.unwrap(), None);
+    assert_eq!(
+        store
+            .allocate_container_uid(space.id, 10_000, 10_001)
+            .await
+            .unwrap(),
+        Some(10_000)
+    );
+    assert_eq!(store.container_uids().await.unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn the_baseline_is_sqlite_s_schema() {
     let Some(store) = fresh().await else { return };
@@ -868,7 +1015,7 @@ async fn two_stores_opened_at_once_migrate_once() {
             .await
             .unwrap();
     // The baseline, 17, and each migration after it, once (5.1-C2 added
-    // the eighteenth).
+    // the twentieth).
     assert_eq!(applied, (17..=PgStore::SCHEMA_VERSION).collect::<Vec<_>>());
 }
 
@@ -1345,11 +1492,20 @@ const WRITE_METHODS: &[&str] = &[
     "record_space_backend",
     "set_space_backend",
     "update_space_moved",
+    "move_queued_runs",
     "record_protections",
     "insert_rebuild",
     "update_rebuild_space",
     "finish_rebuild",
     "end_rebuild",
+    "allocate_container_uid",
+    "record_image",
+    "forget_images",
+    "delete_space_leaving",
+    "insert_remain",
+    "note_remain_try",
+    "delete_remain",
+    "update_rebuild_space_remains",
 ];
 
 const POLICY: AttemptPolicy = AttemptPolicy {
@@ -2671,7 +2827,7 @@ async fn a_renewal_during_a_migration_lets_it_commit() {
         .execute(&mut admin)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM schema_migrations WHERE number = 18")
+    sqlx::query("DELETE FROM schema_migrations WHERE number = 20")
         .execute(&mut admin)
         .await
         .unwrap();
@@ -2720,7 +2876,7 @@ async fn a_schema_upgraded_takes_the_installation_s_id_it_is_given() {
         .execute(&mut admin)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM schema_migrations WHERE number = 18")
+    sqlx::query("DELETE FROM schema_migrations WHERE number = 20")
         .execute(&mut admin)
         .await
         .unwrap();
@@ -3139,6 +3295,7 @@ fn environment(key: &str) -> Environment {
         size: None,
         last_used_at: NOW,
         backend: None,
+        image_id: None,
     }
 }
 

@@ -18,7 +18,7 @@ use openseat_exec::{
 use openseat_hub::state::App;
 use openseat_hub::{listener, startup};
 use openseat_store::model::{Environment, EnvironmentKind, EnvironmentState, Space};
-use openseat_store::repo::{BackendRepo, EnvironmentRepo, SpaceRepo, UserRepo};
+use openseat_store::repo::{BackendRepo, EnvironmentRepo, EventRepo, SpaceRepo, UserRepo};
 use openseat_types::api::runs::RunState;
 use openseat_types::config::HubConfig;
 use openseat_types::error::{ErrorCode, Result};
@@ -62,6 +62,9 @@ impl Environments for Planner {
             private_space_id: None,
             steps: Vec::new(),
             bundle: None,
+            image: None,
+            before_replacing: None,
+            taking_up: None,
         })
     }
 
@@ -69,8 +72,49 @@ impl Environments for Planner {
         Some(false)
     }
 
-    fn remove(&self, _key: &str) -> Result<()> {
-        Ok(())
+    fn plan_with_steps(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+    ) -> openseat_types::error::Result<EnvironmentSpec> {
+        openseat_exec::backend::plan_then_steps(self, plan, bundle_dir, space, steps, bundle)
+    }
+
+    fn plan_on_image(
+        &self,
+        _plan: &EnvironmentPlan,
+        _bundle_dir: &Path,
+        _space: SpaceId,
+        _steps: &[openseat_types::plan::PlanStep],
+        _bundle: &str,
+        _image: &openseat_exec::ImageUse,
+    ) -> openseat_types::error::Result<EnvironmentSpec> {
+        Err(openseat_exec::backend::no_images())
+    }
+
+    // It builds nothing, so nothing is cut off or removed.
+    fn remove(
+        &self,
+        _key: &str,
+        still_unused: Option<openseat_exec::ReplaceCheck>,
+    ) -> BoxFuture<'_, openseat_types::error::Result<()>> {
+        Box::pin(async move {
+            match still_unused {
+                Some(check) => check.run().await,
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn heal(&self, _key: &str) -> BoxFuture<'_, openseat_types::error::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn heal_all(&self) -> BoxFuture<'_, Vec<(String, openseat_types::error::Error)>> {
+        Box::pin(async { Vec::new() })
     }
 
     fn resolve(&self, _request: ResolveRequest, _log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
@@ -441,6 +485,7 @@ fn retention_removes_an_environment_on_its_own_backend_only() {
         size: None,
         last_used_at: 0,
         backend: backend.map(str::to_owned),
+        image_id: None,
     };
     let on_a = unused("a", Some("a"));
     let on_b = unused("b", Some("b"));
@@ -479,6 +524,69 @@ fn retention_removes_an_environment_on_its_own_backend_only() {
         let kept = hub.app.store.environment(on_none.id).await.unwrap();
         assert_eq!(kept.map(|e| e.key), Some(on_none.key.clone()));
     });
+    hub.stop();
+}
+
+/// [4.0-C] C124(4): an environment that has no backend recorded after
+/// the first start (a row of before the upgrade that was stored late) is
+/// given the default at the next start, so that what is asked of its
+/// backend is answered, and a build in place of it is checked.
+#[test]
+fn an_environment_with_no_backend_is_given_the_default_at_start() {
+    let dir = temp();
+    let fakes = Fakes::new();
+    let hub = Hub::start(dir.path(), &fakes, true, "");
+    let lost = Environment {
+        id: EnvironmentId::new(),
+        created_at: 0,
+        updated_at: 0,
+        revision: 1,
+        key: "d".repeat(64),
+        kind: EnvironmentKind::PythonUv,
+        private_space_id: None,
+        state: EnvironmentState::Ready,
+        size: None,
+        last_used_at: hub.app.now(),
+        backend: None,
+        image_id: None,
+    };
+    hub.on(hub.app.store.insert_environment(&lost)).unwrap();
+    assert_eq!(
+        hub.on(hub.app.store.environment_backend(&lost.key))
+            .unwrap(),
+        None
+    );
+    hub.stop();
+
+    let hub = Hub::start(dir.path(), &fakes, true, "");
+    assert_eq!(
+        hub.on(hub.app.store.environment_backend(&lost.key))
+            .unwrap(),
+        Some("a".to_owned())
+    );
+    // C129(4): not silently; the event says how many, and to which.
+    let given: Vec<serde_json::Value> = hub
+        .on(hub.app.store.list_events(None, None, 500))
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "backend.assigned" && e.detail.get("environments").is_some())
+        .map(|e| e.detail)
+        .collect();
+    assert_eq!(
+        given,
+        [serde_json::json!({"backend": "a", "environments": 1})]
+    );
+    hub.stop();
+
+    // Given once: the next start finds none without one.
+    let hub = Hub::start(dir.path(), &fakes, true, "");
+    let given = hub
+        .on(hub.app.store.list_events(None, None, 500))
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "backend.assigned" && e.detail.get("environments").is_some())
+        .count();
+    assert_eq!(given, 1);
     hub.stop();
 }
 
@@ -1272,5 +1380,93 @@ fn a_space_moves_to_another_backend_through_the_api() {
     assert_eq!(moved.detail["from"], "a");
     assert_eq!(moved.detail["to"], "b");
     assert_eq!(moved.detail["handed_over"], true);
+    hub.stop();
+}
+
+/// C114(6): the safeguards apply to a move as to a start. A space that
+/// holds a secret, or is public, does not move onto a backend found
+/// unprotected, whatever `allow_weaker` says; once it holds neither, it
+/// moves there with `allow_weaker`.
+#[test]
+fn a_space_with_a_secret_or_public_does_not_move_onto_an_unprotected_backend() {
+    let dir = temp();
+    let fakes = Fakes::new();
+    fakes.a.share_moving_with(&fakes.b);
+    let hub = Hub::start(dir.path(), &fakes, true, "");
+    let token = hub.token();
+    let space = hub.space("sales", "fastapi", None);
+    hub.deploy(space.id, &service(&project("sales", "fastapi"), UV_LOCK))
+        .unwrap();
+    let secret = "/api/v1/spaces/sales/secrets/API_KEY";
+    let set = hub.api(
+        &token,
+        "PUT",
+        secret,
+        Some(serde_json::json!({ "value": "a value" })),
+    );
+    assert!(set.status < 300, "{} {}", set.status, set.body);
+    // A secret is stored by its change, after the answer.
+    let change_over = |answer: &Answer| {
+        let path = format!("/api/v1/changes/{}", answer.body["id"].as_str().unwrap());
+        hub.until("the secret's change to end", |hub| {
+            let shown = hub.api(&token, "GET", &path, None);
+            matches!(
+                shown.body["state"].as_str(),
+                Some("succeeded" | "failed" | "cancelled")
+            )
+        });
+    };
+    change_over(&set);
+    fakes.b.set_protection(
+        Protection::DistinctIdentity,
+        Established::missing("not on b"),
+        Established::missing("not on b"),
+    );
+    let body = serde_json::json!({
+        "spaces": ["sales"],
+        "to_backend": "b",
+        "allow_weaker": true,
+    });
+    let refused = hub.api(&token, "POST", "/api/v1/admin/rebuilds", Some(body.clone()));
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(
+        refused.code.as_deref(),
+        Some("safeguards.backend_unprotected")
+    );
+    assert!(
+        refused.body["message"].as_str().unwrap().contains("secret"),
+        "{}",
+        refused.body
+    );
+    assert_eq!(hub.page(space.id), None, "nothing stopped");
+
+    // Public, with no secret: refused too.
+    let deleted = hub.api(&token, "DELETE", secret, None);
+    assert!(deleted.status < 300, "{} {}", deleted.status, deleted.body);
+    change_over(&deleted);
+    let mut public = hub.on(hub.app.store.space(space.id)).unwrap().unwrap();
+    public.visibility = openseat_types::project::Visibility::Public;
+    hub.on(hub.app.store.update_space(&public)).unwrap();
+    let refused = hub.api(&token, "POST", "/api/v1/admin/rebuilds", Some(body.clone()));
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(
+        refused.code.as_deref(),
+        Some("safeguards.backend_unprotected")
+    );
+
+    // Neither: it moves.
+    let mut private = hub.on(hub.app.store.space(space.id)).unwrap().unwrap();
+    private.visibility = openseat_types::project::Visibility::Private;
+    hub.on(hub.app.store.update_space(&private)).unwrap();
+    let started = hub.api(&token, "POST", "/api/v1/admin/rebuilds", Some(body));
+    assert_eq!(started.status, 202, "{}", started.body);
+    let id: openseat_types::id::RebuildId = started.body["id"].as_str().unwrap().parse().unwrap();
+    let path = openseat_types::api::rebuilds::rebuild_path(&id);
+    let mut done = serde_json::Value::Null;
+    hub.until("the move to end", |hub| {
+        done = hub.api(&token, "GET", &path, None).body;
+        done["state"] == "finished" && done["spaces"][0]["state"] != "deploying"
+    });
+    assert_eq!(done["spaces"][0]["state"], "succeeded", "{done}");
     hub.stop();
 }

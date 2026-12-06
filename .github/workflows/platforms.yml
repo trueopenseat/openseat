@@ -21,6 +21,23 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+  # The `podman` kind with a real Podman (piece 4.3-F): the set-up as the
+  # Hub prints it, the conformance suite on the kind and the checks of
+  # tests/research/podman-43f.sh, on a normally booted Ubuntu 24.04 on
+  # both architectures. Not required yet (4.3-L makes it so).
+  podman:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: The podman kind's tests
+        run: sudo --preserve-env=PATH scripts/podman-tests.sh
+
   # The host tests on a normally booted Ubuntu 24.04 on aarch64: the helper
   # and the systemd backend with every controller, and the Python types.
   aarch64:
@@ -52,6 +69,11 @@ jobs:
       - name: Helper logs
         if: failure()
         run: sudo sh -c 'tail -n 200 target/host-tests/run-*/*.log' || true
+      - name: Helper records that say something
+        if: failure()
+        # Refusals, failures, and runs whose unit left no result, with
+        # what systemd said of the unit: the tail above may not reach them.
+        run: sudo sh -c 'grep -h -v "\"message\":\"\"" target/host-tests/run-*/helper.log | tail -n 300' || true
       - name: Journal of openseat-pam
         if: failure()
         run: sudo journalctl --no-pager -o cat -u 'openseat-test-pam@*' | tail -n 200 || true

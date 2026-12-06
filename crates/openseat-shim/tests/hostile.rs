@@ -998,3 +998,421 @@ fn an_archive_is_unpacked_only_into_an_empty_directory() {
     assert!(!into.join("d/x").exists());
     scene.untouched();
 }
+
+// ------------------------------------------- attacks of the second review
+
+/// S6: a sparse file of 512 MiB that takes no room is not written out as
+/// 512 MiB of zeros; a small hole is.
+#[test]
+fn a_sparse_file_is_not_written_out_as_zeros() {
+    let scene = Scene::new();
+    std::fs::write(scene.tree.join("small"), b"x").unwrap();
+    let small = std::fs::OpenOptions::new()
+        .write(true)
+        .open(scene.tree.join("small"))
+        .unwrap();
+    small.set_len(1024 * 1024).unwrap();
+    let (packed, _) = scene.pack();
+    assert!(packed.is_ok(), "{packed:?}");
+
+    let big = std::fs::File::create(scene.tree.join("big")).unwrap();
+    big.set_len(512 << 20).unwrap();
+    assert!(
+        big.metadata().unwrap().blocks() < 64,
+        "the file system made it whole"
+    );
+    let started = std::time::Instant::now();
+    let (packed, bytes) = scene.pack();
+    let refusal = packed.unwrap_err();
+    assert_eq!(refusal.entry, "big", "{refusal}");
+    assert!(refusal.reason.contains("sparse"), "{refusal}");
+    assert!(
+        bytes.len() < 4 * 1024 * 1024,
+        "{} bytes written",
+        bytes.len()
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    scene.untouched();
+}
+
+/// S7: an archive that comes back to a directory it has left would write
+/// into it after it was given its owner and mode.
+#[test]
+fn an_archive_that_comes_back_to_a_directory_it_left_is_refused() {
+    let scene = Scene::new();
+    let bytes = archive_of(&[
+        (b"a/", b'5', 0o755, b"", b""),
+        (b"a/x", b'0', 0o644, b"x", b""),
+        (b"b/", b'5', 0o755, b"", b""),
+        (b"a/y", b'0', 0o644, b"y", b""),
+    ]);
+    scene.unpack_refused(&bytes, "a/y", "has left already");
+    assert!(!scene.root.join("into/a/y").exists());
+}
+
+/// S7: a second name of a link, outside the tree, is not changed by
+/// giving the tree away: the link is refused.
+#[test]
+fn a_link_with_a_second_name_is_refused() {
+    let scene = Scene::new();
+    std::os::unix::fs::symlink("canary", scene.tree.join("l")).unwrap();
+    std::fs::hard_link(scene.tree.join("l"), scene.outside.join("l2")).unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(scene.outside.join("l2"))
+            .unwrap()
+            .nlink(),
+        2
+    );
+    let scene = Scene {
+        before: snapshot(&scene.outside),
+        ..scene
+    };
+    scene.refused("l", "hard link");
+    let other = if is_root() {
+        65534
+    } else {
+        rustix::process::getuid().as_raw()
+    };
+    let given = walk::give_to(scene.tree_fd().as_fd(), other, other).unwrap_err();
+    assert!(given.to_string().contains("`l`"), "{given}");
+    let finished = walk::make_read_only(scene.tree_fd().as_fd()).unwrap_err();
+    assert!(finished.to_string().contains("`l`"), "{finished}");
+    scene.untouched();
+}
+
+/// The owner of every entry beneath `dir`, the top left out.
+fn owners_beneath(dir: &Path) -> BTreeMap<PathBuf, (u32, u32)> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        for entry in std::fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                stack.push(path.clone());
+            }
+            out.insert(
+                path.strip_prefix(dir).unwrap().to_path_buf(),
+                (meta.uid(), meta.gid()),
+            );
+        }
+    }
+    out
+}
+
+/// A move of a space (C117): a file whose every name lies in the tree and
+/// a socket are given with [`walk::Allow::MOVE`], and still refused by the
+/// rules alone; a walk stopped on its caller's word is finished by the
+/// same walk repeated.
+#[test]
+fn a_move_gives_inner_hard_links_and_sockets_and_stops_when_asked() {
+    if skip_unless_root("giving a tree to another user") {
+        return;
+    }
+    let giver = walk::Ids {
+        uid: 61_190,
+        gid: 61_190,
+    };
+    let taker = walk::Ids {
+        uid: 61_191,
+        gid: 61_191,
+    };
+    let scene = Scene::new();
+    std::fs::write(scene.tree.join("a"), b"a").unwrap();
+    std::fs::create_dir(scene.tree.join("d")).unwrap();
+    std::fs::hard_link(scene.tree.join("a"), scene.tree.join("d/b")).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(scene.tree.join("s")).unwrap();
+    for path in owners_beneath(&scene.tree).keys() {
+        std::os::unix::fs::lchown(scene.tree.join(path), Some(giver.uid), Some(giver.gid)).unwrap();
+    }
+    let never = || false;
+    let give = |change: bool, allow: walk::Allow, stop: &dyn Fn() -> bool| {
+        walk::give_between(
+            scene.tree_fd().as_fd(),
+            Some(giver),
+            taker,
+            change,
+            allow,
+            stop,
+        )
+    };
+
+    // The rules alone refuse both.
+    let Err(walk::GiveError::Refused(refusal)) = give(false, walk::Allow::NONE, &never) else {
+        panic!("the rules alone accepted a hard link and a socket");
+    };
+    assert!(
+        refusal.reason.contains("hard link") || refusal.reason.contains("socket"),
+        "{refusal}"
+    );
+
+    // Stopped part way, the tree stays as the walk left it, and the walk
+    // repeated finishes it.
+    let asked = std::cell::Cell::new(0);
+    let late = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 7
+    };
+    assert_eq!(
+        give(true, walk::Allow::MOVE, &late),
+        Err(walk::GiveError::Stopped)
+    );
+    assert!(
+        owners_beneath(&scene.tree)
+            .values()
+            .any(|owner| *owner == (giver.uid, giver.gid)),
+        "a stopped walk gave everything"
+    );
+    give(true, walk::Allow::MOVE, &never).unwrap();
+    for (path, owner) in owners_beneath(&scene.tree) {
+        assert_eq!(owner, (taker.uid, taker.gid), "{}", path.display());
+    }
+
+    // A name outside the tree stops the walk, before anything changes.
+    std::fs::hard_link(scene.outside.join("canary"), scene.tree.join("h")).unwrap();
+    std::os::unix::fs::lchown(scene.tree.join("h"), Some(taker.uid), Some(taker.gid)).unwrap();
+    let scene = Scene {
+        before: snapshot(&scene.outside),
+        ..scene
+    };
+    for change in [false, true] {
+        let Err(walk::GiveError::Refused(refusal)) = walk::give_between(
+            scene.tree_fd().as_fd(),
+            Some(taker),
+            giver,
+            change,
+            walk::Allow::MOVE,
+            &never,
+        ) else {
+            panic!("a hard link to a file outside the tree was given");
+        };
+        assert_eq!(refusal.entry, "h", "{refusal}");
+        assert!(refusal.reason.contains("outside the tree"), "{refusal}");
+        for (path, owner) in owners_beneath(&scene.tree) {
+            assert_eq!(owner, (taker.uid, taker.gid), "{}", path.display());
+        }
+    }
+    scene.untouched();
+}
+
+/// A link or a socket with a second name is refused by a move's walk too,
+/// whether the name is inside the tree or outside, and when the second
+/// name is made after the walk saw the entry (C118(3), J4).
+#[test]
+fn a_link_or_a_socket_with_a_second_name_is_refused_by_a_move() {
+    if skip_unless_root("giving a tree to another user") {
+        return;
+    }
+    let giver = walk::Ids {
+        uid: 61_192,
+        gid: 61_192,
+    };
+    let taker = walk::Ids {
+        uid: 61_193,
+        gid: 61_193,
+    };
+    let never = || false;
+    for kind in ["link", "socket"] {
+        let make = |path: &Path| {
+            if kind == "link" {
+                std::os::unix::fs::symlink("canary", path).unwrap();
+            } else {
+                drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+            }
+            std::os::unix::fs::lchown(path, Some(giver.uid), Some(giver.gid)).unwrap();
+        };
+        // A second name inside the tree, and one outside.
+        for second in ["inside", "outside"] {
+            let scene = Scene::new();
+            make(&scene.tree.join("e"));
+            let other = if second == "inside" {
+                scene.tree.join("e2")
+            } else {
+                scene.outside.join("e2")
+            };
+            std::fs::hard_link(scene.tree.join("e"), &other).unwrap();
+            // The canary's snapshot reads files, and a socket is none.
+            let watched = !(kind == "socket" && second == "outside");
+            let scene = Scene {
+                before: if watched {
+                    snapshot(&scene.outside)
+                } else {
+                    BTreeMap::new()
+                },
+                ..scene
+            };
+            for change in [false, true] {
+                let result = walk::give_between(
+                    scene.tree_fd().as_fd(),
+                    Some(giver),
+                    taker,
+                    change,
+                    walk::Allow::MOVE,
+                    &never,
+                );
+                let Err(walk::GiveError::Refused(refusal)) = result else {
+                    panic!("a {kind} with a second name {second} was given: {result:?}");
+                };
+                assert!(refusal.reason.contains("hard link"), "{refusal}");
+            }
+            assert_eq!(
+                std::fs::symlink_metadata(&other).unwrap().uid(),
+                giver.uid,
+                "{kind} {second}"
+            );
+            if watched {
+                scene.untouched();
+            }
+        }
+        // The second name is made after the walk looked at the entry and
+        // before it gives it: the walk's own question before each entry
+        // is the moment.
+        let scene = Scene::new();
+        make(&scene.tree.join("e"));
+        let (entry, other) = (scene.tree.join("e"), scene.outside.join("late"));
+        let asked = std::cell::Cell::new(0);
+        let late = || {
+            asked.set(asked.get() + 1);
+            // The second question is the change pass's, for `e`.
+            if asked.get() == 2 {
+                std::fs::hard_link(&entry, &other).unwrap();
+            }
+            false
+        };
+        let result = walk::give_between(
+            scene.tree_fd().as_fd(),
+            Some(giver),
+            taker,
+            true,
+            walk::Allow::MOVE,
+            &late,
+        );
+        let Err(walk::GiveError::Refused(refusal)) = result else {
+            panic!("a {kind} given a second name during the walk was given: {result:?}");
+        };
+        assert!(refusal.reason.contains("hard link"), "{refusal}");
+        assert_eq!(
+            std::fs::symlink_metadata(&other).unwrap().uid(),
+            giver.uid,
+            "{kind}"
+        );
+    }
+}
+
+/// The count of names keeps 32 bytes for each file with several names, up
+/// to a bound; a tree just over it is refused before anything changes
+/// (J6).
+#[test]
+fn a_tree_with_more_hard_linked_files_than_the_bound_is_refused() {
+    if skip_unless_root("giving a tree to another user") {
+        return;
+    }
+    let giver = walk::Ids {
+        uid: 61_194,
+        gid: 61_194,
+    };
+    let taker = walk::Ids {
+        uid: 61_195,
+        gid: 61_195,
+    };
+    let bound = walk::Allow {
+        max_linked_files: 3,
+        ..walk::Allow::MOVE
+    };
+    let never = || false;
+    let scene = Scene::new();
+    for n in 0..3 {
+        let one = scene.tree.join(format!("f{n}"));
+        std::fs::write(&one, b"x").unwrap();
+        std::fs::hard_link(&one, scene.tree.join(format!("g{n}"))).unwrap();
+    }
+    for path in owners_beneath(&scene.tree).keys() {
+        std::os::unix::fs::lchown(scene.tree.join(path), Some(giver.uid), Some(giver.gid)).unwrap();
+    }
+    // At the bound: taken.
+    walk::give_between(
+        scene.tree_fd().as_fd(),
+        Some(giver),
+        giver,
+        false,
+        bound,
+        &never,
+    )
+    .unwrap();
+    // One more: refused, and nothing changed.
+    std::fs::write(scene.tree.join("f3"), b"x").unwrap();
+    std::fs::hard_link(scene.tree.join("f3"), scene.tree.join("g3")).unwrap();
+    std::os::unix::fs::lchown(scene.tree.join("f3"), Some(giver.uid), Some(giver.gid)).unwrap();
+    let result = walk::give_between(
+        scene.tree_fd().as_fd(),
+        Some(giver),
+        taker,
+        true,
+        bound,
+        &never,
+    );
+    let Err(walk::GiveError::Refused(refusal)) = result else {
+        panic!("a tree over the bound was given: {result:?}");
+    };
+    assert!(refusal.reason.contains("than the 3"), "{refusal}");
+    assert!(refusal.reason.contains("copies"), "{refusal}");
+    for (path, owner) in owners_beneath(&scene.tree) {
+        assert_eq!(owner, (giver.uid, giver.gid), "{}", path.display());
+    }
+}
+
+/// [C122(6); review N5] A removal's bound counts passes per directory, the
+/// directories it enters and its time, for that removal alone: a tree of
+/// many directories, each with few names, is removed within a bound of
+/// few passes; the count of directories, when it is reached, gives up with
+/// `TimedOut`, and what is left can be removed later.
+#[test]
+fn a_removal_bound_counts_passes_per_directory_and_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    for n in 0..600 {
+        std::fs::create_dir_all(tree.join(format!("d{n}/e"))).unwrap();
+        std::fs::write(tree.join(format!("d{n}/e/f")), b"x").unwrap();
+    }
+    let parent = || {
+        rustix::fs::open(
+            dir.path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap()
+    };
+    // 1201 directories: the tree, 600 `d`, 600 `e`. Two passes over each
+    // are enough; a global count of 1,024 passes was not (review N5).
+    let short = walk::remove_within(
+        parent().as_fd(),
+        OsStr::new("tree"),
+        walk::Bound::within(4, 1200, Duration::from_secs(60)),
+    )
+    .unwrap_err();
+    assert_eq!(short.kind(), std::io::ErrorKind::TimedOut, "{short}");
+    assert!(short.to_string().contains("(directories)"), "{short}");
+    assert!(tree.exists(), "given up, not removed");
+    walk::remove_within(
+        parent().as_fd(),
+        OsStr::new("tree"),
+        walk::Bound::within(4, 1201, Duration::from_secs(60)),
+    )
+    .unwrap();
+    assert!(!tree.exists());
+    // Time, for the removal alone.
+    std::fs::create_dir_all(tree.join("a")).unwrap();
+    let late = walk::empty_dir_within(
+        rustix::fs::open(
+            &tree,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap()
+        .as_fd(),
+        walk::Bound::within(4, 100, Duration::ZERO),
+    )
+    .unwrap_err();
+    assert_eq!(late.kind(), std::io::ErrorKind::TimedOut, "{late}");
+    assert!(late.to_string().contains("(time)"), "{late}");
+}

@@ -30,8 +30,8 @@
 
 use crate::backend::{
     BoxFuture, Capabilities, Capacity, Check, DynBackend, EnvironmentRef, EnvironmentSpec,
-    Environments, HubSocketPlace, InstanceRef, ListedInstance, LogSink, ProbeResult, Protection,
-    RunRef, Status, unknown_instance,
+    Environments, FoundImage, HubSocketPlace, ImageUse, InstanceRef, ListedInstance, LogSink,
+    ProbeResult, Protection, ReplaceCheck, RunRef, Status, unknown_instance,
 };
 use crate::env::{ResolveRequest, Resolved};
 use crate::error::Error as BackendError;
@@ -52,6 +52,8 @@ const FORGOTTEN: usize = 4096;
 
 /// A backend's state as the store records it: the API's own type.
 pub use openseat_types::api::backends::BackendState;
+/// A container-side id as the records hold it.
+pub use openseat_types::podman::StoredUid;
 
 /// What the store records about backends. Implemented over the store by
 /// the deployer; [`MemoryRecords`] keeps it in memory for tests.
@@ -71,6 +73,52 @@ pub trait Records: Send + Sync + 'static {
     fn environment<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<String>>>;
     /// A backend's state. `None`: not recorded, which is taken as open.
     fn state<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<BackendState>>>;
+
+    /// The space's container-side id (stage 4.3, C76, C125(1)), if it has
+    /// one: while the space exists, and after its deletion while the id is
+    /// being released. A request-not-found error when the space does not
+    /// exist and holds no id being released. Unsupported unless the
+    /// records keep ids.
+    fn container_uid(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<u32>>> {
+        let _ = space;
+        Box::pin(async {
+            Err(crate::error::unsupported_here(
+                "these records keep no container-side ids",
+            ))
+        })
+    }
+
+    /// The space's container-side id: its own if it has one, else the
+    /// lowest from `first` to `last` that is neither in use nor being
+    /// released, recorded for it in one step, so that two spaces at once
+    /// get two ids. `None` when every id of the range is held. Errors as
+    /// the store's: request-not-found for a space that does not exist,
+    /// request-invalid when `first` is greater than `last`, and a refusal
+    /// naming the space when its own id lies outside the range (C125(2)).
+    /// Unsupported unless the records keep ids.
+    fn allocate_container_uid(
+        &self,
+        space: SpaceId,
+        first: u32,
+        last: u32,
+    ) -> BoxFuture<'_, Result<Option<u32>>> {
+        let _ = (space, first, last);
+        Box::pin(async {
+            Err(crate::error::unsupported_here(
+                "these records keep no container-side ids",
+            ))
+        })
+    }
+
+    /// Every id held, in use or being released, by id: for the kind's
+    /// check at start (C125(2)). Unsupported unless the records keep ids.
+    fn container_uids(&self) -> BoxFuture<'_, Result<Vec<StoredUid>>> {
+        Box::pin(async {
+            Err(crate::error::unsupported_here(
+                "these records keep no container-side ids",
+            ))
+        })
+    }
 }
 
 /// A backend of a kind: the interface and the environments it plans.
@@ -179,6 +227,20 @@ pub struct Backends {
     /// One per backend: how many times it was stopped on this node. A
     /// build under way watches it, and ends as refused when it changes.
     stops: HashMap<String, tokio::sync::watch::Sender<u64>>,
+    /// One per environment key that has been built again in its place on
+    /// this node: held for writing while it is, and for reading by every
+    /// start of an instance or a run from that environment; and held with
+    /// no time limit while it could not be put right (C129(1)).
+    environments: Mutex<HashMap<String, Arc<KeyGate>>>,
+    /// The pauses before a held key is tried again: the first, and the
+    /// bound of their doubling.
+    held_pauses: (Duration, Duration),
+}
+
+/// One environment key on this node.
+struct KeyGate {
+    lock: Arc<tokio::sync::RwLock<()>>,
+    held: Arc<crate::backend::HeldKey>,
 }
 
 impl fmt::Debug for Backends {
@@ -222,7 +284,202 @@ impl Backends {
             node: Mutex::new(Node::default()),
             gates,
             stops,
+            environments: Mutex::new(HashMap::new()),
+            held_pauses: (
+                crate::backend::HELD_FIRST_PAUSE,
+                crate::backend::HELD_PAUSE_BOUND,
+            ),
         })
+    }
+
+    /// The same set, whose held keys are tried again after `first`, then
+    /// after pauses that double up to `bound`: for tests.
+    #[must_use]
+    pub fn with_held_pauses(mut self, first: Duration, bound: Duration) -> Self {
+        self.held_pauses = (first, bound);
+        self
+    }
+
+    fn gate_of(&self, key: &str) -> Arc<KeyGate> {
+        let mut gates = self.environments.lock().unwrap_or_else(|e| e.into_inner());
+        let (first, bound) = self.held_pauses;
+        Arc::clone(gates.entry(key.to_owned()).or_insert_with(|| {
+            Arc::new(KeyGate {
+                lock: Arc::default(),
+                held: Arc::new(crate::backend::HeldKey::with_pauses(first, bound)),
+            })
+        }))
+    }
+
+    /// Keeps every start of an instance or a run from the environment
+    /// `key` on this node waiting until the guard is dropped: the
+    /// environment is built again in its place, on the backend `name`.
+    /// Starts under way end first, so that a check made once this returns
+    /// sees them. When the earlier environment cannot be put back, the
+    /// builder keeps the hold for the key ([`HeldKey`]). A key held so is
+    /// refused here, after one more try to put it right when its pause
+    /// has passed.
+    ///
+    /// [`HeldKey`]: crate::backend::HeldKey
+    pub async fn hold_environment(
+        &self,
+        name: &str,
+        key: &str,
+    ) -> Result<crate::backend::EnvironmentHold> {
+        let gate = self.gate_of(key);
+        loop {
+            self.check_held(Some(name), key).await?;
+            // A key held meanwhile is refused, not waited for.
+            match tokio::time::timeout(
+                Duration::from_millis(500),
+                Arc::clone(&gate.lock).write_owned(),
+            )
+            .await
+            {
+                Ok(guard) => {
+                    return Ok(crate::backend::EnvironmentHold::kept_by(
+                        guard,
+                        Arc::clone(&gate.held),
+                        Some(name.to_owned()),
+                    ));
+                }
+                Err(_) => continue,
+            }
+        }
+    }
+
+    /// Waits while the environment at `env_path` is held
+    /// ([`Backends::hold_environment`]), then keeps it from being held
+    /// until the start has ended. A key held because it could not be put
+    /// right refuses the start (C129(1)), after one more try when its
+    /// pause has passed.
+    async fn using_environment(
+        &self,
+        name: &str,
+        env_path: Option<&Path>,
+    ) -> Result<Option<tokio::sync::OwnedRwLockReadGuard<()>>> {
+        let Some(key) = env_path
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+        else {
+            return Ok(None);
+        };
+        let gate = self.gate_of(key);
+        loop {
+            self.check_held(Some(name), key).await?;
+            match tokio::time::timeout(
+                Duration::from_millis(500),
+                Arc::clone(&gate.lock).read_owned(),
+            )
+            .await
+            {
+                Ok(guard) => return Ok(Some(guard)),
+                Err(_) => continue,
+            }
+        }
+    }
+
+    /// `Ok` when the key is not held. A held key whose pause has passed is
+    /// tried again on the backend that puts it right (or `name`); the hold
+    /// goes when that succeeds. Otherwise the refusal, with why.
+    async fn check_held(&self, name: Option<&str>, key: &str) -> Result<()> {
+        let gate = self.gate_of(key);
+        let Some(failure) = gate.held.failure() else {
+            return Ok(());
+        };
+        if gate.held.due() {
+            let backend = failure.backend.as_deref().or(name);
+            if let Some(backend) = backend.and_then(|b| self.get(b)) {
+                match backend.backend.heal(key).await {
+                    Ok(()) => {
+                        self.put_right(key, &backend.name);
+                        return Ok(());
+                    }
+                    Err(e) => self.failed_again(&gate, key, &backend.name, e),
+                }
+            }
+        }
+        let failure = gate.held.failure().unwrap_or(failure);
+        Err(crate::backend::held_refusal(key, &failure))
+    }
+
+    fn put_right(&self, key: &str, backend: &str) {
+        let gate = self.gate_of(key);
+        if gate.held.failure().is_some() {
+            gate.held.release();
+            tracing::warn!(
+                environment = %key,
+                backend = %backend,
+                "the environment was put right; it is no longer held"
+            );
+        }
+    }
+
+    fn failed_again(&self, gate: &KeyGate, key: &str, backend: &str, e: Error) {
+        tracing::error!(
+            environment = %key,
+            backend = %backend,
+            code = %e.code,
+            "the environment could not be put right, again: {}; it stays held, and is tried \
+             again later",
+            e.message
+        );
+        gate.held.failed(None, Some(backend.to_owned()), e);
+    }
+
+    /// Holds a key that could not be put right (C129(1), (3)): at start,
+    /// or when a deployment met a note it does not understand. The failure
+    /// is logged for the operator.
+    fn hold_failed(&self, key: &str, backend: &str, e: Error) {
+        let gate = self.gate_of(key);
+        tracing::error!(
+            environment = %key,
+            backend = %backend,
+            code = %e.code,
+            "the environment could not be put right: {}; nothing starts from it until it is, \
+             and the Hub tries again at each use of it and in its housekeeping",
+            e.message
+        );
+        let guard = Arc::clone(&gate.lock).try_write_owned().ok();
+        gate.held.failed(guard, Some(backend.to_owned()), e);
+    }
+
+    /// The keys held because they could not be put right, each with why
+    /// and since when: for `admin status`.
+    pub fn held_environments(&self) -> Vec<(String, crate::backend::HeldFailure)> {
+        let gates = self.environments.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held: Vec<_> = gates
+            .iter()
+            .filter_map(|(key, gate)| Some((key.clone(), gate.held.failure()?)))
+            .collect();
+        held.sort_by(|a, b| a.0.cmp(&b.0));
+        held
+    }
+
+    /// Tries again every held key whose pause has passed: from the
+    /// housekeeping, without an end (C129(1)). The keys put right.
+    pub async fn heal_held(&self) -> Vec<String> {
+        let mut healed = Vec::new();
+        for (key, failure) in self.held_environments() {
+            let gate = self.gate_of(&key);
+            if !gate.held.due() {
+                continue;
+            }
+            let Some(name) = failure.backend.as_deref() else {
+                continue;
+            };
+            let Some(named) = self.get(name) else {
+                continue;
+            };
+            match named.backend.heal(&key).await {
+                Ok(()) => {
+                    self.put_right(&key, name);
+                    healed.push(key);
+                }
+                Err(e) => self.failed_again(&gate, &key, name, e),
+            }
+        }
+        healed
     }
 
     pub fn get(&self, name: &str) -> Option<&Named> {
@@ -365,7 +622,20 @@ impl Backends {
         }
         match self.check_starting(named).await {
             Ok(()) => Build::Done(built),
-            Err(e) => Build::StoppedAfter(built, e),
+            // The store says the backend was stopped meanwhile, or its
+            // entry is missing: what was built is not recorded as ready.
+            Err(e) if BackendError::of(&e).is_some() => Build::StoppedAfter(built, e),
+            // The state could not be read. That says nothing of the
+            // backend, and what was built stands (C137(8)).
+            Err(e) => {
+                tracing::warn!(
+                    backend = %named.name,
+                    "the backend's state could not be read after a build ended; what was built \
+                     stands: {}",
+                    e.message
+                );
+                Build::Done(built)
+            }
         }
     }
 
@@ -548,8 +818,16 @@ impl Backends {
     }
 
     async fn start_with(&self, named: &Named, spec: InstanceSpec) -> Result<InstanceRef> {
-        let _starting = self.starting(named).await;
+        // Before the backend's gate, which a change of its state waits for.
         let id = spec.instance_id.clone();
+        let _environment = match self
+            .using_environment(&named.name, Some(&spec.env_path))
+            .await
+        {
+            Ok(environment) => environment,
+            Err(e) => return Err(self.refused(&id, e)),
+        };
+        let _starting = self.starting(named).await;
         if let Err(e) = self.check_starting(named).await {
             return Err(self.refused(&id, e));
         }
@@ -568,18 +846,33 @@ impl Backends {
                 return Err(e);
             }
         };
-        if let Err(e) = self.check_starting(named).await {
-            return match named.backend.stop(&started, Duration::ZERO).await {
-                // Stopped and forgotten: nothing is left of it.
-                Ok(()) => {
-                    self.node().forget(&id);
-                    Err(e)
-                }
-                // It may still run: the answer is not a refusal made before
-                // the start, so the caller stops it again, here, until it
-                // is gone.
-                Err(stop) => Err(started_then_refused(&e, &stop)),
-            };
+        match self.check_starting(named).await {
+            Ok(()) => {}
+            // The state could not be read. The backend answered that the
+            // instance started, and a store that cannot be read is no
+            // reason to stop it or forget it (C137(8)): it goes on.
+            Err(e) if BackendError::of(&e).is_none() => {
+                tracing::warn!(
+                    instance = %id,
+                    backend = %named.name,
+                    "the backend's state could not be read after the instance started; it goes \
+                     on: {}",
+                    e.message
+                );
+            }
+            Err(e) => {
+                return match named.backend.stop(&started, Duration::ZERO).await {
+                    // Stopped and forgotten: nothing is left of it.
+                    Ok(()) => {
+                        self.node().forget(&id);
+                        Err(e)
+                    }
+                    // It may still run: the answer is not a refusal made before
+                    // the start, so the caller stops it again, here, until it
+                    // is gone.
+                    Err(stop) => Err(started_then_refused(&e, &stop)),
+                };
+            }
         }
         Ok(started)
     }
@@ -599,8 +892,12 @@ impl Backends {
     }
 
     /// Starts a run on its version's backend. Refused on a stopped backend
-    /// and while a required protection is not present. As `start`, a
-    /// backend stopped meanwhile has the run stopped and answers `Stopped`.
+    /// and while a required protection is not present. A backend the store
+    /// says was stopped meanwhile has the run stopped, not removed, and the
+    /// answer is `Stopped` marked as a run that started
+    /// ([`crate::error::started_and_stopped`]): its caller stores the end,
+    /// then removes it. A state that cannot be read once the run started
+    /// stops nothing: the run is answered as started (C136(1)).
     pub async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
         let named = self.of_version(spec.version_id).await?;
         self.start_run_with(named, spec).await
@@ -616,6 +913,9 @@ impl Backends {
     }
 
     async fn start_run_with(&self, named: &Named, spec: RunSpec) -> Result<RunRef> {
+        let _environment = self
+            .using_environment(&named.name, spec.env_path.as_deref())
+            .await?;
         let _starting = self.starting(named).await;
         self.check_starting(named).await?;
         require(named)?;
@@ -628,26 +928,41 @@ impl Backends {
                 return Err(e);
             }
         };
-        if let Err(e) = self.check_starting(named).await {
-            let stopped = match named.backend.stop_run(&started, Duration::ZERO).await {
-                Ok(()) => named.backend.remove_run(&started).await,
-                Err(stop) => Err(stop),
-            };
-            return match stopped {
-                // Stopped and removed: nothing is left of it.
-                Ok(()) => {
-                    let mut node = self.node();
-                    node.forget(&id);
-                    node.dirs.remove(&id);
-                    Err(e)
+        match self.check_starting(named).await {
+            Ok(()) => Ok(started),
+            // The store says the backend was stopped meanwhile (or its
+            // entry is missing): the run is stopped, as the stop of a
+            // backend stops its runs (C59). Nothing is removed: the caller
+            // stores the run's end first, and only then removes it
+            // (C136(1), C128(5)). This node still knows where it is.
+            Err(e) if BackendError::of(&e).is_some() => {
+                match named.backend.stop_run(&started, Duration::ZERO).await {
+                    Ok(()) => {
+                        let mut stopped = e;
+                        stopped.message =
+                            format!("{} The run had started, and was stopped.", stopped.message);
+                        Err(crate::error::mark_started_stopped(stopped, &named.name))
+                    }
+                    // It may still run: the caller stops it again as a run
+                    // whose start is not known to have failed.
+                    Err(stop) => Err(started_then_refused(&e, &stop)),
                 }
-                // It may still run, and this node still knows where: the
-                // caller stops and removes it as a run whose start is not
-                // known to have failed.
-                Err(stop) => Err(started_then_refused(&e, &stop)),
-            };
+            }
+            // The state could not be read. The backend answered that the
+            // run started, and a store that cannot be read, as while the
+            // Hub stops, is no reason to end it: it goes on, and the Hub
+            // decides again when it can read (C136(1)).
+            Err(e) => {
+                tracing::warn!(
+                    run = %started.run_id,
+                    backend = %named.name,
+                    "the backend's state could not be read after the run started; the run goes \
+                     on: {}",
+                    e.message
+                );
+                Ok(started)
+            }
         }
-        Ok(started)
     }
 
     /// Builds an environment on the backend of the space it is for.
@@ -658,16 +973,36 @@ impl Backends {
     /// ready. An environment that existed before (`reused`) is not removed.
     pub async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
         let named = self.of_space(spec.space_id).await?;
+        self.prepare_with(named, spec, log).await
+    }
+
+    async fn prepare_with(
+        &self,
+        named: &Named,
+        spec: EnvironmentSpec,
+        log: LogSink,
+    ) -> Result<EnvironmentRef> {
+        // A key held because it could not be put right is refused, after
+        // one more try when its pause has passed (C129(1)).
+        self.check_held(Some(&named.name), &spec.key).await?;
+        let key = spec.key.clone();
         match self
             .build(named, || require(named), named.backend.prepare(spec, log))
             .await
         {
             Build::Done(environment) => Ok(environment),
-            Build::Refused(e) | Build::Cancelled(e) => Err(e),
+            Build::Refused(e) | Build::Cancelled(e) => {
+                // A note no build owns stays until an operator clears it:
+                // the key is held and named in `admin status` (C129(3)).
+                if e.code == ErrorCode::RestoreBuildNoteUnknown {
+                    self.hold_failed(&key, &named.name, e.clone());
+                }
+                Err(e)
+            }
             Build::StoppedAfter(environment, mut e) => {
                 if !environment.reused
                     && let Err(removed) = self
-                        .remove_environment_on(Some(&named.name), &environment.key)
+                        .remove_environment_on(Some(&named.name), &environment.key, None)
                         .await
                 {
                     e.message = format!(
@@ -687,7 +1022,8 @@ impl Backends {
 
     /// As [`Backends::prepare`], on the backend `name`: the environment of
     /// a move's deployment is built on its target, which the space's
-    /// record does not name until the move's activation (C57).
+    /// record does not name until the move's activation (C57). It is a
+    /// build like any other: a stop of the target cancels it (C114).
     pub async fn prepare_on(
         &self,
         name: &str,
@@ -695,10 +1031,7 @@ impl Backends {
         log: LogSink,
     ) -> Result<EnvironmentRef> {
         let named = self.named(name)?;
-        let _starting = self.starting(named).await;
-        self.check_starting(named).await?;
-        require(named)?;
-        named.backend.prepare(spec, log).await
+        self.prepare_with(named, spec, log).await
     }
 
     /// As [`Backends::prepare_space`], on the backend `name`: a move's
@@ -742,13 +1075,37 @@ impl Backends {
     /// Has the backend `name` take the space's handed-over data: a move's
     /// target, or its source when data is given back. Refused on a stopped
     /// backend, which is believed compromised: the data then stays with the
-    /// Hub's user until the backend is opened again. The move's frame
-    /// (4.1-E) and the kinds that move (4.3) may still reshape this.
+    /// Hub's user until the backend is opened again.
+    ///
+    /// The gate is held only to check the state: a take copies a whole
+    /// tree, and no state change waits for it (C114). The state is read
+    /// again after the take; a backend stopped meanwhile hands the data
+    /// back to the Hub's user, and the take answers `Stopped`: as before
+    /// the take, nothing is changed. When the data cannot be handed back,
+    /// the answer is the hand-over's error, which does not say that
+    /// nothing was changed (C119).
     pub async fn take_space(&self, name: &str, space: SpaceId) -> Result<PathBuf> {
         let named = self.named(name)?;
-        let _starting = self.starting(named).await;
-        self.check_starting(named).await?;
-        named.backend.take_space(space).await
+        {
+            let _starting = self.starting(named).await;
+            self.check_starting(named).await?;
+        }
+        let taken = named.backend.take_space(space).await?;
+        if let Err(stopped) = self.check_starting(named).await
+            && BackendError::of(&stopped).is_some()
+        {
+            return Err(match named.backend.hand_over_space(space).await {
+                Ok(()) => stopped,
+                Err(e) => Error::new(
+                    ErrorCode::InstanceLost,
+                    format!(
+                        "{}; the data it took could not be handed back: {}",
+                        stopped.message, e.message
+                    ),
+                ),
+            });
+        }
+        Ok(taken)
     }
 
     /// Makes the directory of a unit's Hub socket on the backend the unit
@@ -892,6 +1249,13 @@ impl Backends {
         self.of_run(run).await?.backend.stop_run(run, grace).await
     }
 
+    /// Whether the run's backend was asked to start it (see
+    /// [`crate::backend::Backend::run_was_started`]). Refused as the other
+    /// operations of a run are when no backend is known for it.
+    pub async fn run_was_started(&self, run: &RunRef) -> Result<Option<bool>> {
+        Ok(self.of_run(run).await?.backend.run_was_started(run).await)
+    }
+
     pub async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
         self.of_run(run)
             .await?
@@ -1019,6 +1383,59 @@ impl Backends {
             .plan_with_steps(plan, bundle_dir, space, steps, bundle)
     }
 
+    /// Plans an environment inside an image on the space's backend (stage
+    /// 4.3). Only a kind with images plans one. The image must be that
+    /// backend's (C125(8)): one of another backend is refused as a
+    /// mismatch, and no backend is asked.
+    pub async fn plan_on_image(
+        &self,
+        space: SpaceId,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        steps: &[PlanStep],
+        bundle: &str,
+        image: &ImageUse,
+    ) -> Result<EnvironmentSpec> {
+        let named = self.of_space(space).await?;
+        if image.backend != named.name {
+            return Err(BackendError::Mismatch {
+                recorded: named.name.clone(),
+                chosen: image.backend.clone(),
+            }
+            .into());
+        }
+        named
+            .backend
+            .plan_on_image(plan, bundle_dir, space, steps, bundle, image)
+    }
+
+    /// What the backend `name` refuses of a plan on an image, asked when
+    /// a deployment is planned (C138(10)): by the backend the plan chose,
+    /// as the space may not be recorded on one yet.
+    pub fn refused_on_image(
+        &self,
+        name: &str,
+        plan: &EnvironmentPlan,
+        steps: &[PlanStep],
+    ) -> Result<()> {
+        self.named(name)?.backend.refused_on_image(plan, steps)
+    }
+
+    /// The images each configured backend found (stage 4.3): one entry
+    /// per backend, empty for a kind without images.
+    pub async fn images(&self) -> Vec<(String, Result<Vec<FoundImage>>)> {
+        let mut all = Vec::new();
+        for named in &self.named {
+            let found = named
+                .backend
+                .images()
+                .await
+                .map_err(|e| of_backend(named, e));
+            all.push((named.name.clone(), found));
+        }
+        all
+    }
+
     /// Whether the environment was built for another platform, asked of
     /// the backend recorded for it. `None` when none is recorded or there
     /// is no finished environment.
@@ -1068,30 +1485,64 @@ impl Backends {
             .await
     }
 
-    /// Removes an environment on the backend recorded for it, off the
-    /// runtime's threads. An environment with none recorded is removed
+    /// Removes an environment on the backend recorded for it. An environment with none recorded is removed
     /// nowhere.
-    pub async fn remove_environment(&self, key: &str) -> Result<()> {
+    pub async fn remove_environment(
+        &self,
+        key: &str,
+        still_unused: Option<ReplaceCheck>,
+    ) -> Result<()> {
         let name = self.records.environment(key).await?;
-        self.remove_environment_on(name.as_deref(), key).await
+        self.remove_environment_on(name.as_deref(), key, still_unused)
+            .await
     }
 
     /// Removes an environment on the backend `name`, read before its
-    /// record went. `None` removes nothing.
-    pub async fn remove_environment_on(&self, name: Option<&str>, key: &str) -> Result<()> {
+    /// record went. `None` removes nothing. What a build that was cut off
+    /// left there is put right first, by its runner, which alone can
+    /// remove what is still a build's.
+    pub async fn remove_environment_on(
+        &self,
+        name: Option<&str>,
+        key: &str,
+        still_unused: Option<ReplaceCheck>,
+    ) -> Result<()> {
         let Some(name) = name else {
             return Ok(());
         };
         let backend = Arc::clone(&self.named(name)?.backend);
-        let key = key.to_owned();
-        tokio::task::spawn_blocking(move || backend.remove(&key))
-            .await
-            .map_err(|e| {
-                Error::new(
-                    ErrorCode::DeployInterrupted,
-                    format!("removing an environment ended early: {e}"),
-                )
-            })?
+        if let Err(e) = backend.heal(key).await {
+            // A note no build owns stays until an operator clears it: the
+            // key is held and named in `admin status` (C129(3)).
+            if e.code == ErrorCode::RestoreBuildNoteUnknown {
+                self.hold_failed(key, name, e.clone());
+            }
+            return Err(e);
+        }
+        // Under the key's lock, which puts right again what a build cut
+        // off meanwhile left, and reads there whether the key is still
+        // unused (C129(2)).
+        backend.remove(key, still_unused).await?;
+        // A key that was held is held no longer once it is gone.
+        self.put_right(key, name);
+        Ok(())
+    }
+
+    /// Puts right, on every backend, what builds that were cut off left
+    /// ([`Environments::heal_all`]): at start, before anything is
+    /// deployed. Each backend with the keys it could not put right.
+    pub async fn heal_environments(&self) -> Vec<(String, Vec<(String, Error)>)> {
+        let mut all = Vec::new();
+        for named in &self.named {
+            let failed = named.backend.heal_all().await;
+            // Held as a failure at use is (C129(1)): a restart leads to
+            // the same held state, not to a key that is believed.
+            for (key, e) in &failed {
+                self.hold_failed(key, &named.name, e.clone());
+            }
+            all.push((named.name.clone(), failed));
+        }
+        all
     }
 
     /// Has every backend establish its protections.
@@ -1174,7 +1625,10 @@ fn started_then_refused(refusal: &Error, stop: &Error) -> Error {
 }
 
 /// [`Records`] in memory, for tests. A run's backend is its version's, as
-/// in the store.
+/// in the store. Container-side ids answer as the store's do: a space
+/// exists once [`MemoryRecords::add_space`] or
+/// [`MemoryRecords::set_space`] named it, and until
+/// [`MemoryRecords::delete_space`], which moves its id to being released.
 #[derive(Debug, Default)]
 pub struct MemoryRecords {
     inner: Mutex<MemoryInner>,
@@ -1187,6 +1641,10 @@ struct MemoryInner {
     runs: HashMap<RunId, VersionId>,
     environments: HashMap<String, String>,
     states: HashMap<String, BackendState>,
+    /// Spaces that exist, with or without a backend.
+    existing: std::collections::HashSet<SpaceId>,
+    /// Each space's id and whether it is being released.
+    container_uids: HashMap<SpaceId, (u32, bool)>,
 }
 
 impl MemoryRecords {
@@ -1200,7 +1658,34 @@ impl MemoryRecords {
 
     /// Records a space's backend, replacing what was there, as a move does.
     pub fn set_space(&self, space: SpaceId, name: &str) {
-        self.lock().spaces.insert(space, name.to_owned());
+        let mut inner = self.lock();
+        inner.existing.insert(space);
+        inner.spaces.insert(space, name.to_owned());
+    }
+
+    /// Records that a space exists, with no backend yet.
+    pub fn add_space(&self, space: SpaceId) {
+        self.lock().existing.insert(space);
+    }
+
+    /// Records an id as the store holds it: for a space that exists, or
+    /// being released for one whose row is gone (`check` copies the
+    /// store's ids this way, C125(5)).
+    pub fn set_container_uid(&self, stored: &StoredUid) {
+        self.lock()
+            .container_uids
+            .insert(stored.space, (stored.uid, stored.releasing));
+    }
+
+    /// Deletes a space as the store does: its backend goes, and its id,
+    /// if any, is being released until [`MemoryRecords::end_last_data_row`].
+    pub fn delete_space(&self, space: SpaceId) {
+        let mut inner = self.lock();
+        inner.existing.remove(&space);
+        inner.spaces.remove(&space);
+        if let Some((_, releasing)) = inner.container_uids.get_mut(&space) {
+            *releasing = true;
+        }
     }
 
     pub fn set_version(&self, version: VersionId, name: &str) {
@@ -1263,4 +1748,97 @@ impl Records for MemoryRecords {
         let found = self.lock().states.get(name).copied();
         Box::pin(async move { Ok(found) })
     }
+
+    fn container_uid(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<u32>>> {
+        let inner = self.lock();
+        let found = match inner.container_uids.get(&space) {
+            Some((uid, _)) => Ok(Some(*uid)),
+            None if inner.existing.contains(&space) => Ok(None),
+            None => Err(no_such_space(space)),
+        };
+        Box::pin(async move { found })
+    }
+
+    fn allocate_container_uid(
+        &self,
+        space: SpaceId,
+        first: u32,
+        last: u32,
+    ) -> BoxFuture<'_, Result<Option<u32>>> {
+        let given = self.allocate(space, first, last);
+        Box::pin(async move { given })
+    }
+
+    fn container_uids(&self) -> BoxFuture<'_, Result<Vec<StoredUid>>> {
+        let mut held: Vec<StoredUid> = self
+            .lock()
+            .container_uids
+            .iter()
+            .map(|(space, (uid, releasing))| StoredUid {
+                space: *space,
+                uid: *uid,
+                releasing: *releasing,
+            })
+            .collect();
+        held.sort_by_key(|stored| stored.uid);
+        Box::pin(async move { Ok(held) })
+    }
+}
+
+impl MemoryRecords {
+    /// What the store does when the last row of remains for a deleted
+    /// space's data ends (C132(1)): an id being released is released and
+    /// may be given again. Nothing for a space that exists, or one whose id
+    /// is in use.
+    pub fn end_last_data_row(&self, space: SpaceId) {
+        let mut inner = self.lock();
+        if !inner.existing.contains(&space)
+            && matches!(inner.container_uids.get(&space), Some((_, true)))
+        {
+            inner.container_uids.remove(&space);
+        }
+    }
+
+    fn allocate(&self, space: SpaceId, first: u32, last: u32) -> Result<Option<u32>> {
+        if first > last {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                "the first id of the range is greater than its last",
+            ));
+        }
+        let mut inner = self.lock();
+        if !inner.existing.contains(&space) {
+            return Err(no_such_space(space));
+        }
+        if let Some((uid, _)) = inner.container_uids.get(&space) {
+            let uid = *uid;
+            return if (first..=last).contains(&uid) {
+                Ok(Some(uid))
+            } else {
+                Err(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    format!(
+                        "the space {space} holds the container-side id {uid}, outside the range \
+                         [{first}, {last}] asked for: a space keeps its id while anything owned \
+                         by it is left"
+                    ),
+                ))
+            };
+        }
+        let held: std::collections::HashSet<u32> =
+            inner.container_uids.values().map(|(uid, _)| *uid).collect();
+        let free = (first..=last).find(|uid| !held.contains(uid));
+        if let Some(uid) = free {
+            inner.container_uids.insert(space, (uid, false));
+        }
+        Ok(free)
+    }
+}
+
+/// The store's answer for a space it does not have.
+fn no_such_space(space: SpaceId) -> Error {
+    Error::new(
+        ErrorCode::RequestNotFound,
+        format!("no space {space} is recorded"),
+    )
 }

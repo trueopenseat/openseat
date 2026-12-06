@@ -5,7 +5,7 @@
 
 use openseat_exec::backend::{
     Backend, BoxFuture, EnvKind, EnvironmentSpec, Established, InstanceRef, Interpreter, LogSink,
-    Protection, RunRef,
+    Protection, ReplaceCheck, RunRef,
 };
 use openseat_exec::conformance::{ready_check, test_spec};
 use openseat_exec::env::ResolveRequest;
@@ -15,7 +15,7 @@ use openseat_exec::set::{BackendState, Backends, Budget, MemoryRecords, Named, R
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId, VersionId};
 use openseat_types::plan::EnvironmentPlan;
-use openseat_types::spec::{InstanceSpec, RunSpec};
+use openseat_types::spec::{InstanceSpec, RunEnd, RunSpec, RunStatus};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -107,6 +107,7 @@ fn run_spec(space: SpaceId, version: VersionId) -> RunSpec {
         timeout: openseat_types::units::Duration::from_secs(60),
         state: None,
         params_file: None,
+        image: None,
     }
 }
 
@@ -124,6 +125,9 @@ fn env_spec(space: SpaceId) -> EnvironmentSpec {
         private_space_id: None,
         steps: Vec::new(),
         bundle: None,
+        image: None,
+        before_replacing: None,
+        taking_up: None,
     }
 }
 
@@ -344,9 +348,9 @@ async fn what_is_recorded_nowhere_is_removed_nowhere_and_a_missing_backend_refus
         refusal(set.remove_space(gone).await),
         BackendError::Missing("gone".into())
     );
-    set.remove_environment("no-record").await.unwrap();
+    set.remove_environment("no-record", None).await.unwrap();
     two.records.set_environment("on-b", "b");
-    set.remove_environment("on-b").await.unwrap();
+    set.remove_environment("on-b", None).await.unwrap();
     assert!(two.a.calls().is_empty());
     assert_eq!(
         two.b.calls(),
@@ -357,6 +361,34 @@ async fn what_is_recorded_nowhere_is_removed_nowhere_and_a_missing_backend_refus
     two.records.set_space(gone, "b");
     set.remove_space(gone).await.unwrap();
     assert_eq!(two.b.calls()[1], Call::RemoveSpace { space: gone });
+}
+
+/// What a cut-off build left under a key is put right before the key is
+/// removed, on the backend recorded for it (C121(7)): only its runner can
+/// remove what is still a build's. At start, every backend puts right
+/// what cut-off builds left under any key.
+#[tokio::test]
+async fn cut_off_builds_are_put_right_before_a_removal_and_at_start() {
+    let two = Two::new();
+    let set = two.set();
+    two.records.set_environment("on-b", "b");
+    set.remove_environment("on-b", None).await.unwrap();
+    assert!(two.a.healed().is_empty());
+    assert_eq!(
+        two.b.healed(),
+        [Some("on-b".to_owned()), Some("removed on-b".to_owned())]
+    );
+
+    let healed = set.heal_environments().await;
+    assert_eq!(
+        healed
+            .iter()
+            .map(|(name, failed)| (name.as_str(), failed.len()))
+            .collect::<Vec<_>>(),
+        [("a", 0), ("b", 0)]
+    );
+    assert_eq!(two.a.healed(), [None]);
+    assert_eq!(two.b.healed().last(), Some(&None));
 }
 
 #[tokio::test]
@@ -600,6 +632,25 @@ fn uv_plan() -> EnvironmentPlan {
     }
 }
 
+fn image_use() -> openseat_exec::ImageUse {
+    image_of("a")
+}
+
+fn image_of(backend: &str) -> openseat_exec::ImageUse {
+    openseat_exec::ImageUse {
+        backend: backend.into(),
+        id: "ab".repeat(32),
+        platform: openseat_exec::env::Platform {
+            os: "ubuntu".into(),
+            os_version: "24.04".into(),
+            arch: "x86_64".into(),
+        },
+        interpreters: Default::default(),
+        tools: Default::default(),
+        r_platform: None,
+    }
+}
+
 /// What an operation of the interface answered through the set.
 #[derive(Debug, PartialEq)]
 enum Answer {
@@ -657,18 +708,37 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
                 .collect(),
         ),
         // Each entry comes with a configured backend's name.
-        "list" | "hub_socket_dirs" => {
+        "list" | "hub_socket_dirs" | "images" => {
             let found: Vec<String> = if op == "list" {
                 let listed = set.list().await;
                 listed.into_iter().map(|(n, _)| n).collect()
+            } else if op == "images" {
+                let found = set.images().await;
+                found.into_iter().map(|(n, _)| n).collect()
             } else {
                 let dirs = set.hub_socket_dirs().await;
                 dirs.into_iter().map(|(n, _)| n).collect()
             };
             names(found)
         }
+        // Asked of each named backend by the Hub's start (C83).
+        "establish_needed" => {
+            let mut asked = Vec::new();
+            for n in set.names() {
+                let _ = set.get(n).unwrap().backend.establish_needed(None).await;
+                asked.push((*n).to_owned());
+            }
+            names(asked)
+        }
         "establish" => names(
             set.establish_all()
+                .await
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect(),
+        ),
+        "heal_all" => names(
+            set.heal_environments()
                 .await
                 .into_iter()
                 .map(|(n, _)| n)
@@ -686,6 +756,7 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         "start_run" => answer(set.start_run(run_start).await),
         // By the run's version.
         "run_status" => answer(set.run_status(&run).await),
+        "run_was_started" => answer(set.run_was_started(&run).await),
         "stop_run" => answer(set.stop_run(&run, grace()).await),
         "finish_run" => answer(set.finish_run(&run, false).await),
         "remove_run" => answer(set.remove_run(&run).await),
@@ -697,6 +768,7 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         // By the backend a move names.
         "hand_over_space" => answer(set.hand_over_space(route.named, route.space).await),
         "take_space" => answer(set.take_space(route.named, route.space).await),
+        "refused_on_image" => answer(set.refused_on_image(route.named, &uv_plan(), &[])),
         // By the version, as the unit it is for.
         "hub_socket_dir" => answer(
             set.hub_socket_dir(route.version, route.space, &instance.instance_id)
@@ -716,12 +788,25 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         },
         // `Environments`: checking and removal by the environment's
         // record; the rest by the space's backend.
-        "remove" => answer(set.remove_environment(route.key).await),
+        "remove" => answer(set.remove_environment(route.key, None).await),
+        // Put right as the first step of a removal, by the record.
+        "heal" => answer(set.remove_environment(route.key, None).await),
         "platform_changed" => answer(set.platform_changed(route.key).await),
         "plan" => answer(set.plan(route.space, &uv_plan(), Path::new("/b")).await),
         "plan_with_steps" => answer(
             set.plan_with_steps(route.space, &uv_plan(), Path::new("/b"), &[], "bundle")
                 .await,
+        ),
+        "plan_on_image" => answer(
+            set.plan_on_image(
+                route.space,
+                &uv_plan(),
+                Path::new("/b"),
+                &[],
+                "bundle",
+                &image_use(),
+            )
+            .await,
         ),
         "resolve" => answer(
             set.resolve(route.space, resolve_request(), LogSink::discard())
@@ -748,8 +833,12 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         "attempts",
         "list",
         "hub_socket_dirs",
+        "images",
         "establish",
+        // Asked of each backend at the Hub's start, before `establish`.
+        "establish_needed",
         "housekeeping",
+        "heal_all",
     ];
     let by_instance = [
         "stop",
@@ -824,11 +913,11 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         match op {
             // What is recorded nowhere is removed nowhere, and was built
             // for no platform.
-            "remove_space" | "remove" | "platform_changed" => {
+            "remove_space" | "remove" | "heal" | "platform_changed" => {
                 assert_eq!(got, Answer::Nothing, "{op}")
             }
             // A move names its backend, not a record.
-            "hand_over_space" | "take_space" => assert_eq!(
+            "hand_over_space" | "take_space" | "refused_on_image" => assert_eq!(
                 got,
                 Answer::Refused(BackendError::Missing("gone".into())),
                 "{op}"
@@ -1074,14 +1163,186 @@ async fn a_backend_stopped_while_a_start_is_under_way_has_it_stopped_at_once() {
             fake.push_run_behaviour(RunBehaviour::Hangs);
             let spec = run_spec(space, version);
             inner.set_run(spec.run_id, version);
-            assert_eq!(refusal(set.start_run(spec.clone()).await), stopped);
+            // A run that started is stopped, and answered as one that
+            // started: its caller stores the end before anything removes
+            // it (C136(1), C128(5)).
+            let err = set.start_run(spec.clone()).await.unwrap_err();
+            assert_eq!(err.code, Error::from(stopped).code, "{err}");
+            assert!(openseat_exec::error::started_and_stopped(&err), "{err}");
+            assert!(!openseat_exec::error::refused_before_start(&err), "{err}");
             assert!(fake.running_runs().is_empty(), "{:?}", fake.calls());
+            assert!(
+                fake.removed_runs().is_empty(),
+                "nothing is removed before the end is stored: {:?}",
+                fake.calls()
+            );
         } else {
             let spec = instance_spec(space, version);
             assert_eq!(refusal(set.start(spec).await), stopped);
             assert_eq!(fake.instance_count(), 0, "{:?}", fake.calls());
         }
     }
+}
+
+/// Records whose backend state cannot be read from the second look on:
+/// a store that fails, or closes as the Hub stops, right after a start.
+struct UnreadableAfterStart {
+    inner: Arc<MemoryRecords>,
+    looks: std::sync::atomic::AtomicUsize,
+}
+
+impl Records for UnreadableAfterStart {
+    fn space(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<String>, Error>> {
+        self.inner.space(space)
+    }
+    fn record_space<'a>(
+        &'a self,
+        space: SpaceId,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<String, Error>> {
+        self.inner.record_space(space, name)
+    }
+    fn version(&self, version: VersionId) -> BoxFuture<'_, Result<Option<String>, Error>> {
+        self.inner.version(version)
+    }
+    fn run(&self, run: RunId) -> BoxFuture<'_, Result<Option<String>, Error>> {
+        self.inner.run(run)
+    }
+    fn environment<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<String>, Error>> {
+        self.inner.environment(key)
+    }
+    fn state<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<BackendState>, Error>> {
+        let look = self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if look > 0 {
+            return Box::pin(async {
+                Err(Error::new(
+                    ErrorCode::StorageDatabaseUnavailable,
+                    "the test's store is closed",
+                ))
+            });
+        }
+        self.inner.state(name)
+    }
+}
+
+/// A store error right after a run started does not stop or remove the
+/// run: it goes on, and ends by itself with its own result (C136(1)).
+#[tokio::test]
+async fn a_run_that_started_goes_on_when_the_state_cannot_be_read_after_its_start() {
+    let fake = FakeBackend::new();
+    let inner = Arc::new(MemoryRecords::new());
+    let space = SpaceId::new();
+    let version = VersionId::new();
+    inner.set_space(space, "b");
+    inner.set_version(version, "b");
+    let set = Backends::new(
+        vec![Named {
+            name: "b".into(),
+            required: Vec::new(),
+            backend: Arc::new(fake.clone()),
+        }],
+        "b",
+        Arc::new(UnreadableAfterStart {
+            inner: inner.clone(),
+            looks: Default::default(),
+        }),
+    )
+    .unwrap();
+    fake.push_run_behaviour(RunBehaviour::Hangs);
+    let spec = run_spec(space, version);
+    inner.set_run(spec.run_id, version);
+    let run = set.start_run(spec.clone()).await.expect("the run started");
+    assert_eq!(fake.running_runs(), vec![spec.run_id], "{:?}", fake.calls());
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::StopRun { .. } | Call::RemoveRun { .. })),
+        "{:?}",
+        fake.calls()
+    );
+    // It ends by itself, and its own result is read through the set.
+    assert!(fake.end_run(spec.run_id, RunEnd::Failed, Some(3)));
+    assert_eq!(
+        set.run_status(&run).await.unwrap(),
+        RunStatus::Ended {
+            end: RunEnd::Failed,
+            exit_code: Some(3)
+        }
+    );
+}
+
+/// A set on one fake backend `b`, whose state can be read once and then
+/// no more, with a space and a version recorded there.
+fn unreadable_after_one_look() -> (FakeBackend, Backends, SpaceId, VersionId) {
+    let fake = FakeBackend::new();
+    let inner = Arc::new(MemoryRecords::new());
+    let space = SpaceId::new();
+    let version = VersionId::new();
+    inner.set_space(space, "b");
+    inner.set_version(version, "b");
+    let set = Backends::new(
+        vec![Named {
+            name: "b".into(),
+            required: Vec::new(),
+            backend: Arc::new(fake.clone()),
+        }],
+        "b",
+        Arc::new(UnreadableAfterStart {
+            inner,
+            looks: Default::default(),
+        }),
+    )
+    .unwrap();
+    (fake, set, space, version)
+}
+
+/// An instance the backend reported started is not stopped or forgotten
+/// because the state cannot be read after its start (C137(8)): the start
+/// answers it, and a stop later still reaches it.
+#[tokio::test]
+async fn an_instance_that_started_goes_on_when_the_state_cannot_be_read_after_its_start() {
+    let (fake, set, space, version) = unreadable_after_one_look();
+    let spec = instance_spec(space, version);
+    let started = set.start(spec.clone()).await.expect("the instance started");
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Stop { .. })),
+        "{:?}",
+        fake.calls()
+    );
+    // Not forgotten: this node still knows where it is.
+    set.stop(&started, Duration::ZERO).await.unwrap();
+    assert!(
+        fake.calls().iter().any(
+            |call| matches!(call, Call::Stop { instance, .. } if *instance == spec.instance_id)
+        ),
+        "{:?}",
+        fake.calls()
+    );
+}
+
+/// A build that ended is not treated as stopped after it because the
+/// state cannot be read once it ended (C137(8)): what it built stands and
+/// is not removed.
+#[tokio::test]
+async fn a_build_that_ended_stands_when_the_state_cannot_be_read_after_it() {
+    let (fake, set, space, _) = unreadable_after_one_look();
+    let built = set
+        .prepare(env_spec(space), LogSink::discard())
+        .await
+        .expect("the build stands");
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::RemoveEnvironment { .. })),
+        "{:?}",
+        fake.calls()
+    );
+    assert_eq!(built.key, env_spec(space).key);
 }
 
 /// Open point of 4.1-A: a backend stopped between the check of its state
@@ -1284,11 +1545,13 @@ async fn a_start_refused_by_the_set_leaves_nothing_to_stop() {
 }
 
 /// [4.1-B] A run that started just before its backend was found stopped is
-/// stopped and removed at once, and the start answers the refusal. When it
-/// cannot be stopped, the answer is not a refusal made before the start:
-/// the caller must stop it, and this node still knows where it runs.
+/// stopped at once, and not removed: the start answers `Stopped` marked as
+/// a run that started, never as a refusal made before the start, so that
+/// its caller stores the run's end and only then removes it (C136(1),
+/// C128(5)). When it cannot be stopped, the answer is not marked either:
+/// the caller must stop it. Either way this node still knows where it is.
 #[tokio::test]
-async fn a_run_found_stopped_after_its_start_is_removed_or_left_to_the_caller() {
+async fn a_run_found_stopped_after_its_start_is_stopped_and_left_to_the_caller() {
     for stoppable in [true, false] {
         let fake = FakeBackend::new();
         let inner = Arc::new(MemoryRecords::new());
@@ -1318,13 +1581,20 @@ async fn a_run_found_stopped_after_its_start_is_removed_or_left_to_the_caller() 
         }
         let error = set.start_run(spec.clone()).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::BackendStopped);
+        assert!(
+            !openseat_exec::error::refused_before_start(&error),
+            "{error}"
+        );
         if stoppable {
-            assert!(openseat_exec::error::refused_before_start(&error));
+            assert!(openseat_exec::error::started_and_stopped(&error), "{error}");
             assert!(fake.running_runs().is_empty());
+            assert!(!fake.removed_runs().contains(&spec.run_id));
+            // The caller removes it once it has stored the end.
+            set.remove_run(&run_ref(&spec)).await.unwrap();
             assert!(fake.removed_runs().contains(&spec.run_id));
         } else {
             assert!(
-                !openseat_exec::error::refused_before_start(&error),
+                !openseat_exec::error::started_and_stopped(&error),
                 "{error}"
             );
             assert_eq!(fake.running_runs(), [spec.run_id]);
@@ -1422,6 +1692,76 @@ async fn a_stop_of_a_backend_cancels_the_build_under_way_and_does_not_wait_for_i
         ),
         BackendError::Stopped("b".into())
     );
+}
+
+/// C114(5): the environment of a move's deployment, built on its target
+/// by name, is a build like any other: a stop of the target does not wait
+/// for it and cancels it.
+#[tokio::test]
+async fn a_stop_of_a_moves_target_cancels_its_build_and_does_not_wait_for_it() {
+    let two = Two::new();
+    let set = Arc::new(two.set());
+    let (space, _) = two.space_on("a");
+    two.b.hold_prepares(true);
+    let build = {
+        let set = Arc::clone(&set);
+        tokio::spawn(async move {
+            set.prepare_on("b", env_spec(space), LogSink::discard())
+                .await
+        })
+    };
+    building(&two.b).await;
+    let took = change(&set, &two.records, "b", BackendState::Stopped).await;
+    assert!(took < Duration::from_secs(1), "the stop took {took:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(1), build)
+        .await
+        .expect("the build ends at the stop")
+        .unwrap();
+    assert_eq!(refusal(ended), BackendError::Stopped("b".into()));
+    two.b.hold_prepares(false);
+    assert!(
+        !two.b
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Prepare { .. })),
+        "{:?}",
+        two.b.calls()
+    );
+}
+
+/// C114(5): a take of a space's data holds no gate that a state change
+/// waits for. A target stopped while it takes has the data handed back to
+/// the Hub's user, and the take answers `Stopped`.
+#[tokio::test]
+async fn a_take_holds_no_gate_and_a_target_stopped_meanwhile_hands_the_data_back() {
+    let two = Two::new();
+    two.a.share_moving_with(&two.b);
+    let set = Arc::new(two.set());
+    let (space, _) = two.space_on("a");
+    two.a.write_space_file(space, "notes.txt", "kept");
+    set.hand_over_space("a", space).await.unwrap();
+    two.b.pause_move_operation("take_space_done", space, true);
+    let take = {
+        let set = Arc::clone(&set);
+        tokio::spawn(async move { set.take_space("b", space).await })
+    };
+    for _ in 0..200 {
+        if two.b.waits_in("take_space_done", space) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(two.b.waits_in("take_space_done", space));
+    let took = change(&set, &two.records, "b", BackendState::Stopped).await;
+    assert!(took < Duration::from_secs(1), "the stop took {took:?}");
+    two.b.pause_move_operation("take_space_done", space, false);
+    let taken = tokio::time::timeout(Duration::from_secs(1), take)
+        .await
+        .expect("the take ends")
+        .unwrap();
+    assert_eq!(refusal(taken), BackendError::Stopped("b".into()));
+    assert_eq!(two.b.space_files(space), None);
+    assert_eq!(two.a.handed_over_files(space).unwrap()["notes.txt"], "kept");
 }
 
 /// [4.1-B] C3: a build does not hold the backend's gate while it builds. A
@@ -1655,4 +1995,531 @@ async fn a_move_reaches_its_target_by_name_while_the_record_names_the_source() {
         !two.a.calls().contains(&Call::SpaceDataEmpty { space }),
         "the probe asks about no real space"
     );
+}
+
+/// An image is its backend's: a plan on it for a space on another backend
+/// is refused before any backend is asked (C125(8)).
+#[tokio::test]
+async fn a_plan_on_an_image_of_another_backend_is_refused() {
+    let two = Two::new();
+    let set = two.set();
+    let (space, _) = two.space_on("a");
+    let plan = |image| {
+        let set = &set;
+        async move {
+            set.plan_on_image(space, &uv_plan(), Path::new("/b"), &[], "bundle", &image)
+                .await
+        }
+    };
+    assert_eq!(
+        refusal(plan(image_of("b")).await),
+        BackendError::Mismatch {
+            recorded: "a".into(),
+            chosen: "b".into()
+        }
+    );
+    // On its own backend the plan reaches the kind, which here has no
+    // images.
+    let own = plan(image_of("a")).await.unwrap_err();
+    assert_ne!(own.code, ErrorCode::BackendMismatch, "{own}");
+    assert_eq!(refusal::<()>(Err(own)), BackendError::Unsupported);
+}
+
+/// The ids in memory answer as the store's do (C125(1), (2), (5)).
+#[tokio::test]
+async fn memory_records_keep_container_uids_as_the_store_does() {
+    let records = MemoryRecords::new();
+    let (one, two, three) = (SpaceId::new(), SpaceId::new(), SpaceId::new());
+    // A space that does not exist: not found, for a read and an allocation.
+    let unknown = records.container_uid(one).await.unwrap_err();
+    assert_eq!(unknown.code, ErrorCode::RequestNotFound);
+    let unknown = records
+        .allocate_container_uid(one, 10, 11)
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code, ErrorCode::RequestNotFound);
+    records.add_space(one);
+    records.set_space(two, "a");
+    records.add_space(three);
+    assert_eq!(records.container_uid(one).await.unwrap(), None);
+    // A range the wrong way round is invalid.
+    let invalid = records
+        .allocate_container_uid(one, 11, 10)
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code, ErrorCode::RequestInvalid);
+    assert_eq!(
+        records.allocate_container_uid(one, 10, 11).await.unwrap(),
+        Some(10)
+    );
+    assert_eq!(
+        records.allocate_container_uid(two, 10, 11).await.unwrap(),
+        Some(11)
+    );
+    assert_eq!(
+        records.allocate_container_uid(three, 10, 11).await.unwrap(),
+        None
+    );
+    // The own id again; outside the range asked for it is refused, naming
+    // the space.
+    assert_eq!(
+        records.allocate_container_uid(one, 10, 11).await.unwrap(),
+        Some(10)
+    );
+    let outside = records
+        .allocate_container_uid(one, 20, 30)
+        .await
+        .unwrap_err();
+    assert_eq!(outside.code, ErrorCode::BackendRuntimeRefused);
+    assert!(outside.message.contains(&one.to_string()), "{outside}");
+    // A space that exists keeps its id.
+    records.end_last_data_row(one);
+    assert_eq!(records.container_uid(one).await.unwrap(), Some(10));
+    // Deleted, its id is being released: still read, given to nobody.
+    records.delete_space(one);
+    assert_eq!(records.container_uid(one).await.unwrap(), Some(10));
+    assert_eq!(
+        records.allocate_container_uid(three, 10, 11).await.unwrap(),
+        None
+    );
+    let held = records.container_uids().await.unwrap();
+    assert_eq!(
+        held,
+        vec![
+            openseat_exec::set::StoredUid {
+                space: one,
+                uid: 10,
+                releasing: true
+            },
+            openseat_exec::set::StoredUid {
+                space: two,
+                uid: 11,
+                releasing: false
+            },
+        ]
+    );
+    // Released, it is free again, and the deleted space is unknown.
+    records.end_last_data_row(one);
+    records.end_last_data_row(one);
+    assert_eq!(
+        records.container_uid(one).await.unwrap_err().code,
+        ErrorCode::RequestNotFound
+    );
+    assert_eq!(
+        records.allocate_container_uid(three, 10, 11).await.unwrap(),
+        Some(10)
+    );
+}
+
+/// Allocations of one space at once give it one id, and of several
+/// spaces at once distinct ids.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn memory_records_allocated_at_once_agree() {
+    let records = Arc::new(MemoryRecords::new());
+    let space = SpaceId::new();
+    records.add_space(space);
+    let others: Vec<SpaceId> = (0..8).map(|_| SpaceId::new()).collect();
+    for other in &others {
+        records.add_space(*other);
+    }
+    let mut tasks = Vec::new();
+    for _ in 0..16 {
+        let records = records.clone();
+        tasks.push(tokio::spawn(async move {
+            records.allocate_container_uid(space, 100, 199).await
+        }));
+    }
+    for other in others.clone() {
+        let records = records.clone();
+        tasks.push(tokio::spawn(async move {
+            records.allocate_container_uid(other, 100, 199).await
+        }));
+    }
+    let mut given = Vec::new();
+    for task in tasks {
+        given.push(task.await.unwrap().unwrap().unwrap());
+    }
+    let own = records.container_uid(space).await.unwrap().unwrap();
+    assert!(given[..16].iter().all(|uid| *uid == own), "{given:?}");
+    let mut all: Vec<u32> = given[16..].to_vec();
+    all.push(own);
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), others.len() + 1, "{given:?}");
+}
+
+/// The error a heal fails with while the earlier environment cannot be
+/// put back.
+fn heal_failure() -> Error {
+    Error::new(
+        ErrorCode::RestorePackageBuildFailed,
+        "the discard of the build was not answered",
+    )
+}
+
+/// A start of an instance from the environment `key`.
+fn instance_from(space: SpaceId, version: VersionId, key: &str) -> InstanceSpec {
+    let mut spec = instance_spec(space, version);
+    spec.env_path = Path::new("/fake/envs").join(key);
+    spec
+}
+
+/// The refusal of a start or a deployment of the held key `key`.
+fn held<T: std::fmt::Debug>(result: Result<T, Error>, key: &str) {
+    let e = result.unwrap_err();
+    assert_eq!(e.code, ErrorCode::RestorePackageBuildFailed, "{e}");
+    assert!(e.message.contains("is being put right"), "{e}");
+    assert!(e.message.contains("was not answered"), "{e}");
+    assert_eq!(
+        e.detail.as_ref().and_then(|d| d["environment"].as_str()),
+        Some(key)
+    );
+}
+
+/// C129(1), (5): when a build in place failed and the earlier environment
+/// cannot be put back, the key is held with no time limit: starts and
+/// deployments of it are refused, with why, for longer than any earlier
+/// bound (about seven seconds), through tries that fail again, and
+/// `held_environments` names it with its error and since when. Once it
+/// can be put right, the next pass of the housekeeping does, and the key
+/// is used again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_heal_that_keeps_failing_holds_the_key_until_a_pass_puts_it_right() {
+    let two = Two::new();
+    let set = two
+        .set()
+        .with_held_pauses(Duration::from_millis(100), Duration::from_millis(400));
+    let (space, version) = two.space_on("a");
+    let key = "cd".repeat(32);
+    two.a.fail_heals_of(&key, Some(heal_failure()));
+    two.a.set_prepare_error(Some(Error::new(
+        ErrorCode::RestorePackageBuildFailed,
+        "the build failed",
+    )));
+    let hold = set.hold_environment("a", &key).await.unwrap();
+    let mut spec = env_spec(space);
+    spec.key = key.clone();
+    spec.before_replacing = Some(ReplaceCheck::new(|| Box::pin(async { Ok(()) })).holding(hold));
+    assert_eq!(
+        set.prepare(spec, LogSink::discard())
+            .await
+            .unwrap_err()
+            .message,
+        "the build failed"
+    );
+    two.a.set_prepare_error(None);
+
+    let listed = set.held_environments();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, key);
+    assert_eq!(listed[0].1.backend.as_deref(), Some("a"));
+    assert_eq!(listed[0].1.error.code, ErrorCode::RestorePackageBuildFailed);
+    let since = listed[0].1.since;
+    assert!(since > 0);
+
+    let began = std::time::Instant::now();
+    while began.elapsed() < Duration::from_secs(8) {
+        held(set.start(instance_from(space, version, &key)).await, &key);
+        let mut spec = env_spec(space);
+        spec.key = key.clone();
+        held(set.prepare(spec, LogSink::discard()).await, &key);
+        held(set.hold_environment("a", &key).await, &key);
+        assert!(set.heal_held().await.is_empty());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let listed = set.held_environments();
+    assert_eq!(listed[0].1.since, since, "since its first failure");
+    assert!(listed[0].1.tries > 2, "tried again: {}", listed[0].1.tries);
+
+    two.a.fail_heals_of(&key, None);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(set.heal_held().await, std::slice::from_ref(&key));
+    assert!(set.held_environments().is_empty());
+    set.start(instance_from(space, version, &key))
+        .await
+        .unwrap();
+    drop(set.hold_environment("a", &key).await.unwrap());
+}
+
+/// C129(1): the failures of the heal at start hold their keys as a
+/// failure at use does, so that a restart leads to the same held state
+/// and not to a key that is believed. A use of the key once it can be put
+/// right tries again and goes on.
+#[tokio::test]
+async fn a_key_that_could_not_be_put_right_at_start_is_held_and_healed_at_use() {
+    let two = Two::new();
+    let set = two
+        .set()
+        .with_held_pauses(Duration::from_millis(50), Duration::from_millis(50));
+    let (space, version) = two.space_on("a");
+    let key = "ef".repeat(32);
+    two.a.fail_heals_of(&key, Some(heal_failure()));
+    let failed = set.heal_environments().await;
+    assert_eq!(failed[0].1.len(), 1);
+    assert_eq!(set.held_environments().len(), 1);
+    held(set.start(instance_from(space, version, &key)).await, &key);
+
+    two.a.fail_heals_of(&key, None);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    set.start(instance_from(space, version, &key))
+        .await
+        .unwrap();
+    assert!(set.held_environments().is_empty());
+}
+
+/// C129(3): a note no build owns holds its key, named with its own code,
+/// until an operator clears it; a removal of the key lets the hold go.
+#[tokio::test]
+async fn a_note_that_is_not_understood_holds_the_key_with_its_own_code() {
+    let two = Two::new();
+    let set = two.set();
+    let (space, _) = two.space_on("a");
+    let key = "01".repeat(32);
+    two.a.set_prepare_error(Some(Error::new(
+        ErrorCode::RestoreBuildNoteUnknown,
+        "the note is not understood",
+    )));
+    let mut spec = env_spec(space);
+    spec.key = key.clone();
+    let e = set
+        .prepare(spec.clone(), LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::RestoreBuildNoteUnknown);
+    let listed = set.held_environments();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].1.error.code, ErrorCode::RestoreBuildNoteUnknown);
+    two.a.set_prepare_error(None);
+    two.a.fail_heals_of(&key, Some(e));
+    let e = set
+        .prepare(spec.clone(), LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::RestoreBuildNoteUnknown);
+    assert!(e.message.contains("is being put right"), "{e}");
+
+    // The operator cleared it; the removal of the key ends the hold.
+    two.a.fail_heals_of(&key, None);
+    two.records.set_environment(&key, "a");
+    set.remove_environment(&key, None).await.unwrap();
+    assert!(set.held_environments().is_empty());
+    set.prepare(spec, LogSink::discard()).await.unwrap();
+}
+
+/// C137(10): a key held while its first heal runs is "being put back":
+/// a start of it is refused at once with that reason and does not wait
+/// for the heal; the housekeeping's pass does not try it, and the heal's
+/// beginning is not a try. Once the heal ends without success, it is one
+/// try, and the key is due again after the pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_whose_heal_is_under_way_is_refused_at_once_and_passed_by() {
+    let two = Two::new();
+    let set = two
+        .set()
+        .with_held_pauses(Duration::from_millis(100), Duration::from_millis(400));
+    let (space, version) = two.space_on("a");
+    let key = "a5".repeat(32);
+    let hold = set.hold_environment("a", &key).await.unwrap();
+    // What the builder does when its first heal begins.
+    let kept = hold
+        .keep_until_healed(&Error::new(
+            ErrorCode::DeployInterrupted,
+            "the earlier environment is being put back after a build in its place ended",
+        ))
+        .unwrap();
+    // Longer than the first pause: before, the key was due by now.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let began = std::time::Instant::now();
+    let e = set
+        .start(instance_from(space, version, &key))
+        .await
+        .unwrap_err();
+    assert!(
+        began.elapsed() < Duration::from_millis(250),
+        "refused at once"
+    );
+    assert!(e.message.contains("being put back"), "{e}");
+    assert!(!e.message.contains("cut off"), "{e}");
+    assert!(set.heal_held().await.is_empty());
+    assert!(
+        !two.a.healed().contains(&Some(key.clone())),
+        "the heal under way is not tried again: {:?}",
+        two.a.healed()
+    );
+    let listed = set.held_environments();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, key);
+    assert_eq!(listed[0].1.tries, 0, "its beginning is not a try");
+    assert!(listed[0].1.healing);
+
+    // The heal failed: one try, due again after the pause.
+    kept.update(heal_failure());
+    let listed = set.held_environments();
+    assert_eq!(listed[0].1.tries, 1);
+    assert!(!listed[0].1.healing);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(set.heal_held().await, std::slice::from_ref(&key));
+}
+
+/// A runner whose build fails at once and whose discard of the build
+/// never ends: the first heal after a failed build in place is under way
+/// until its caller is dropped.
+struct DiscardNeverEnds {
+    layout: openseat_types::paths::Layout,
+}
+
+impl openseat_exec::env::BuildRunner for DiscardNeverEnds {
+    async fn run(
+        &self,
+        job: &openseat_exec::env::BuildJob,
+    ) -> Result<openseat_exec::env::BuildOutcome, Error> {
+        let env = self.layout.environment(&job.environment_key);
+        std::fs::create_dir_all(env.join("lib")).unwrap();
+        Ok(openseat_exec::env::BuildOutcome::Failed {
+            step: 0,
+            code: Some(1),
+        })
+    }
+
+    fn discard(&self, key: &str, build: BuildId) -> BoxFuture<'static, Result<(), Error>> {
+        let _ = (key, build);
+        Box::pin(std::future::pending())
+    }
+}
+
+/// A set whose backend `a` builds through a real builder in `dir` with
+/// [`DiscardNeverEnds`], and the key of an environment there built for
+/// another platform.
+fn building_in_place(two: &Two, dir: &Path) -> (Backends, String) {
+    use openseat_exec::env::{BuildSettings, EnvBuilder, EnvRecord, Platform, RECORD_FILE};
+    let layout = openseat_types::paths::Layout::new(dir.join("data"), dir.join("run"));
+    let here = Platform {
+        os: "ubuntu".into(),
+        os_version: "24.04".into(),
+        arch: "x86_64".into(),
+    };
+    let key = "c7".repeat(32);
+    let env = layout.environment(&key);
+    std::fs::create_dir_all(env.join("lib")).unwrap();
+    std::fs::write(env.join("lib/earlier"), "earlier").unwrap();
+    let record = EnvRecord {
+        key: key.clone(),
+        kind: EnvKind::PythonUvLock,
+        platform: Platform {
+            os_version: "22.04".into(),
+            ..here.clone()
+        },
+        interpreter: Interpreter {
+            version: "3.13".into(),
+            path: "/usr/bin/python3".into(),
+        },
+        private_space_id: None,
+        built_at: 0,
+    };
+    std::fs::write(env.join(RECORD_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
+    let builder = Arc::new(EnvBuilder::with_platform(
+        layout.clone(),
+        BuildSettings::default(),
+        here,
+    ));
+    let runner = Arc::new(DiscardNeverEnds { layout });
+    two.a.prepare_with(Some(Arc::new(move |spec, log| {
+        let (builder, runner) = (Arc::clone(&builder), Arc::clone(&runner));
+        Box::pin(async move { builder.prepare(spec, log, &*runner).await })
+    })));
+    (two.set(), key)
+}
+
+/// The spec of a build in place of `key`, holding starts of it.
+async fn in_place(set: &Backends, space: SpaceId, key: &str) -> EnvironmentSpec {
+    let hold = set.hold_environment("a", key).await.unwrap();
+    EnvironmentSpec {
+        key: key.to_owned(),
+        lockfile: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/uv/uv.lock"),
+        before_replacing: Some(ReplaceCheck::new(|| Box::pin(async { Ok(()) })).holding(hold)),
+        ..env_spec(space)
+    }
+}
+
+/// Waits until the first heal of `key` is under way.
+async fn healing(set: &Backends, key: &str) {
+    for _ in 0..400 {
+        if set
+            .held_environments()
+            .iter()
+            .any(|(k, f)| k == key && f.healing)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the heal never began: {:?}", set.held_environments());
+}
+
+/// What a key whose first heal was cut off looks like: held, named in
+/// `held_environments` (what `admin status` shows) as cut off, one try,
+/// and every start of it refused.
+async fn cut_off_and_held(set: &Backends, two: &Two, key: &str) {
+    let listed = set.held_environments();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].0, key);
+    let failure = &listed[0].1;
+    assert!(!failure.healing);
+    assert_eq!(failure.tries, 1);
+    assert!(failure.error.message.contains("cut off"), "{failure:?}");
+    let (space, version) = two.space_on("a");
+    let e = set
+        .start(instance_from(space, version, key))
+        .await
+        .unwrap_err();
+    assert!(e.message.contains("cut off"), "{e}");
+}
+
+/// C133(1), C137(10): a stop of the backend cancels a build in place
+/// during its first heal (`Build::Cancelled` in the set): the key stays
+/// held, named as cut off, and its starts are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_of_the_backend_during_the_first_heal_leaves_the_key_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = Two::new();
+    let (set, key) = building_in_place(&two, dir.path());
+    let set = Arc::new(set);
+    let (space, _) = two.space_on("a");
+    let spec = in_place(&set, space, &key).await;
+    let build = {
+        let set = Arc::clone(&set);
+        tokio::spawn(async move { set.prepare(spec, LogSink::discard()).await })
+    };
+    healing(&set, &key).await;
+    change(&set, &two.records, "a", BackendState::Stopped).await;
+    let ended = tokio::time::timeout(Duration::from_secs(2), build)
+        .await
+        .expect("the build ends at the stop")
+        .unwrap();
+    assert_eq!(refusal(ended), BackendError::Stopped("a".into()));
+    two.records.set_state("a", BackendState::Open);
+    cut_off_and_held(&set, &two, &key).await;
+}
+
+/// C133(1), C137(10): a deletion of the space, a cancel or a time limit
+/// ends the deployment's task, which drops the build during its first
+/// heal: the key stays held, named as cut off, and its starts are
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_ended_during_the_first_heal_leaves_the_key_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = Two::new();
+    let (set, key) = building_in_place(&two, dir.path());
+    let set = Arc::new(set);
+    let (space, _) = two.space_on("a");
+    let spec = in_place(&set, space, &key).await;
+    let build = {
+        let set = Arc::clone(&set);
+        tokio::spawn(async move { set.prepare(spec, LogSink::discard()).await })
+    };
+    healing(&set, &key).await;
+    build.abort();
+    assert!(build.await.unwrap_err().is_cancelled());
+    cut_off_and_held(&set, &two, &key).await;
 }

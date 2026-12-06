@@ -257,6 +257,12 @@ impl Caller {
         self.p.user.id
     }
 
+    /// Whether the caller is an administrator whose credential has the
+    /// `admin` scope: what [`Caller::require_admin`] lets through.
+    pub fn is_admin(&self) -> bool {
+        self.require_admin().is_ok()
+    }
+
     /// Only an administrator whose credential has the `admin` scope.
     pub fn require_admin(&self) -> ApiResult<()> {
         if rules::may_administer(&self.p.subject()) && self.p.allows(Needed::Admin, None) {
@@ -639,6 +645,22 @@ async fn unrouted() -> Response {
     response
 }
 
+/// The answer of a route of stage 4.3 whose handler is not built yet
+/// (`GET /api/v1/admin/images`, built in piece 4.3-I): `501`, to an
+/// administrator only.
+async fn not_built(caller: Caller) -> ApiResult<Response> {
+    caller.require_admin()?;
+    Ok(error_response(
+        Error::new(
+            ErrorCode::RequestNotBuilt,
+            "This route belongs to a later part of stage 4.3 and is not built in this release \
+             yet.",
+        )
+        .into(),
+        Some(StatusCode::NOT_IMPLEMENTED),
+    ))
+}
+
 /// The API and the pages of the Hub host.
 pub fn router(app: Arc<App>) -> Router {
     use types::{
@@ -757,6 +779,7 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&types::rebuilds::CREATE, rebuilds::create)
         .mount(&types::rebuilds::GET, rebuilds::get)
         .mount(&types::rebuilds::CANCEL, rebuilds::cancel)
+        .mount(&types::images::LIST, not_built)
         .mount(&t_mail::GET, mail::get)
         .mount(&t_mail::PUT, mail::put)
         .mount(&t_mail::ME, mail::me)

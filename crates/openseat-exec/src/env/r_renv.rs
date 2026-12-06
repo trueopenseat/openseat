@@ -165,6 +165,8 @@ mod tests {
         EnvironmentSpec {
             steps: Vec::new(),
             bundle: None,
+            before_replacing: None,
+            taking_up: None,
             key: "a".repeat(64),
             kind: EnvKind::RRenv,
             lockfile: "/bundle/renv.lock".into(),
@@ -175,6 +177,7 @@ mod tests {
             build_id: BuildId::new(),
             space_id: SpaceId::new(),
             private_space_id: None,
+            image: None,
         }
     }
 

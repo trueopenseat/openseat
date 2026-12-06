@@ -5,11 +5,12 @@
 //! ```text
 //! shim exec --env <dir>/env --log <file> [--deadline <secs>] [--exit <dir>/exit] -- <command...>
 //! shim relay --socket <proxy socket> --port 3128 --log <file> [--exit ...] -- <build command...>
-//! shim maint empty <tree> | mkdir <path> <uid> <gid> <mode> | remove <parent> <name>
+//! shim maint empty <tree> | clear <tree> [<uid>] | mkdir <path> <uid> <gid> <mode> | check-dir <path> <uid> <gid> <mode>
+//!          | owns <path> <uid> <gid> [<name> <uid> <gid>]... | remove <parent> <name>
 //!          | finish-build <tree> | pack <tree> <archive> | unpack <archive> <tree> <uid> <gid>
-//! shim probe ids <dir> | open <path>... | write <path>... | alloc <MiB> | fork <n> | cpu
-//!          | connect <socket>... | net <addr:port>... | links
-//! shim selftest [--interpreter <path>...] [--tool <path>...]
+//! shim probe [--out <file>] ids <dir> | open <path>... | write <path>... | alloc <MiB> | fork <n> | cpu
+//!          | connect <socket>... | net <addr:port>... | links | userns | limits
+//! shim selftest [--out <file>] [--interpreter <path>...] [--tool <path>...]
 //! ```
 //!
 //! Each mode is described in its module. Status 2 means the command line

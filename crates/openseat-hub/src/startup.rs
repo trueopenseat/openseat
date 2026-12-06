@@ -4,7 +4,7 @@
 
 use crate::listener::{self, Server};
 use crate::state::{
-    App, BackendConnector, ServableDomains, StoreResolver, established_text, now_ms, warnings,
+    App, BackendConnector, ServableDomains, StoreResolver, established_text, now_ms,
 };
 use crate::{api, config, shutdown};
 use openseat_auth::Auth;
@@ -13,7 +13,7 @@ use openseat_dispatch::{Clock, DispatchOptions, Dispatcher, SystemClock, WantedS
 use openseat_exec::env::BuildSlots;
 use openseat_exec::kinds;
 use openseat_exec::logs::instance_log;
-use openseat_exec::set::{Backends, KindBackend, Named};
+use openseat_exec::set::{Backends, KindBackend, Named, Records};
 use openseat_exec::{Capabilities, Capacity};
 use openseat_proxy::{ProxyConfig, ProxyService};
 use openseat_secrets::Keys;
@@ -38,6 +38,10 @@ use tokio::sync::watch;
 
 /// How often the clean-up runs.
 const HOUSEKEEPING: Duration = Duration::from_secs(60 * 60);
+/// How often the housekeeping looks at the environment keys held because
+/// they could not be put right; each is tried again only once its own
+/// pause, which grows to a bound, has passed (C129(1)).
+const HELD_PASS: Duration = Duration::from_secs(15);
 /// How long to wait before adoption is tried again after it failed.
 const ADOPT_RETRY: Duration = Duration::from_secs(10);
 /// How often the instances are looked at for log files to export.
@@ -514,6 +518,18 @@ async fn establish_at_start(backends: &Backends, observer: &Arc<crate::safeguard
     // probe that fails now keeps a protection found missing before.
     for name in backends.names() {
         observer.start_from_record(name).await;
+        // C83: a kind compares what was recorded and may take it, so that
+        // its next establishment runs no probe for it.
+        if let Some(named) = backends.get(name) {
+            let last = observer.last_established(name).await;
+            if !named.backend.establish_needed(last).await {
+                tracing::info!(
+                    backend = %name,
+                    "the protections recorded for this Hub and runtime are taken; no probe runs \
+                     for them (`openseat-hub check --again` probes each again)"
+                );
+            }
+        }
     }
     for (name, result) in backends.establish_all().await {
         let Some(named) = backends.get(&name) else {
@@ -581,16 +597,64 @@ async fn establish_at_start(backends: &Backends, observer: &Arc<crate::safeguard
     }
 }
 
+/// Records the images each backend found once established (stage 4.3,
+/// piece 4.3-G): every image id with its platform, and the interpreters
+/// and tools configured for it when it is first seen. A backend that
+/// cannot answer now is said in the log; a deployment to it records them
+/// again before it chooses one.
+async fn record_images(backends: &Backends, store: &HubStore) {
+    use openseat_store::repo::ImageRepo;
+    for (name, found) in backends.images().await {
+        let found = match found {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(backend = %name, "its images could not be examined: {e}");
+                continue;
+            }
+        };
+        for image in &found {
+            if image.id.is_some()
+                && let Some(reason) = &image.reason
+            {
+                tracing::warn!(
+                    backend = %name,
+                    image = %image.name,
+                    "the image cannot be used: {reason}"
+                );
+            }
+            let Some(row) = openseat_deploy::images::row_of(&name, image, now_ms()) else {
+                tracing::warn!(
+                    backend = %name,
+                    image = %image.name,
+                    "the image is not in the runtime user's storage: {}",
+                    image.reason.as_deref().unwrap_or("no id")
+                );
+                continue;
+            };
+            if let Err(e) = store.record_image(&row).await {
+                tracing::warn!(backend = %name, "an image could not be recorded: {e}");
+            }
+        }
+    }
+}
+
 /// A configured backend with what was made for it.
 pub(crate) type Made = (BackendConfig, Arc<dyn KindBackend>);
 
 /// Every backend of the configuration, made by the kinds' factory, or
 /// given by a test for an entry of the `test` kind. The declarations of
-/// each are checked, a given one's too.
+/// each are checked, a given one's too. `records` are the records of
+/// backends the kinds keep what is theirs in (the `podman` kind's
+/// container-side ids).
+///
+/// `observe` is set by `openseat-hub check`: kinds then check and probe,
+/// and remove nothing (C134(4)).
 pub(crate) fn make_backends(
     config: &HubConfig,
     layout: &Layout,
     given: Vec<(String, Arc<dyn KindBackend>)>,
+    records: Arc<dyn Records>,
+    observe: bool,
 ) -> Result<Vec<Made>, String> {
     let builds = config::build_settings(config);
     // One limit of concurrent builds for the whole Hub.
@@ -607,7 +671,15 @@ pub(crate) fn make_backends(
                     entry.name
                 ));
             }
-            None => kinds::make(config, entry, layout, builds.clone(), &slots)?,
+            None => kinds::make(
+                config,
+                entry,
+                layout,
+                builds.clone(),
+                &slots,
+                Arc::clone(&records),
+                observe,
+            )?,
         };
         kinds::check_declarations(&backend.capabilities())
             .map_err(|why| format!("the backend `{}`: {why}", entry.name))?;
@@ -794,7 +866,10 @@ async fn build_app(
         config::registry(&config)
             .map_err(|e| format!("the content types cannot be loaded: {}", e.message))?,
     );
-    let made = make_backends(&config, &layout, given)?;
+    // The records of backends, over the store: the set reads them, and
+    // the kinds keep what is theirs there.
+    let records: Arc<dyn Records> = Arc::new(StoreRecords::new(Arc::new(store.clone())));
+    let made = make_backends(&config, &layout, given, Arc::clone(&records), false)?;
     let budgets = own_budgets(&made)?;
     // C50: a backend unprotected by its declarations, before anything is
     // established, refuses a start over what it should not hold.
@@ -849,7 +924,7 @@ async fn build_app(
     let backends = Arc::new(Backends::new(
         named,
         &config.default_backend().name,
-        Arc::new(StoreRecords::new(Arc::new(store.clone()))),
+        records,
     )?);
     let events = EventWriter::start(store.clone());
     let sink: Arc<dyn EventSink> = Arc::new(events.clone());
@@ -861,6 +936,7 @@ async fn build_app(
         &config,
     ));
     establish_at_start(&backends, &observer).await;
+    record_images(&backends, &store).await;
     let signer: Arc<dyn Signer> = Arc::new(keys.signer());
     let mut options = DispatchOptions::from_config(&config.dispatch, &config.limits);
     options.budgets = budgets;
@@ -1007,6 +1083,7 @@ async fn build_app(
         checker,
         safeguards: observer.decided(),
         holding,
+        config_file_warning: std::sync::OnceLock::new(),
     });
     app.hub_sockets.attach(&app);
     crate::follow::set_up(&app);
@@ -1059,6 +1136,11 @@ pub fn server(app: &Arc<App>) -> Arc<Server> {
 /// Puts right what a Hub that stopped half-way left, and takes the
 /// instances that kept running back into service.
 pub async fn recover(app: &App) -> Result<(), String> {
+    // No deployment starts before the deployer asks the Hub about
+    // `public` spaces (C50).
+    if !app.deployer.has_public_check() {
+        return Err("the deployer has no check of public spaces".into());
+    }
     let report = app
         .deployer
         .recover()
@@ -1091,6 +1173,7 @@ pub async fn recover(app: &App) -> Result<(), String> {
             abandoned = runs.abandoned.len(),
             waiting = runs.waiting,
             stopped = runs.stopped.len(),
+            unknown = runs.unknown.len(),
             "runs of the last Hub were taken up"
         );
     }
@@ -1317,6 +1400,13 @@ async fn sweep_runs(app: &App) {
     }
 }
 
+/// Tries again the environment keys held because they could not be put
+/// right, each once its pause has passed, without an end (C129(1)). The
+/// set of backends logs each key put right and each failure.
+pub async fn heal_held(app: &App) {
+    let _healed = app.backends.heal_held().await;
+}
+
 pub async fn housekeeping(app: &App) {
     let report = app.deployer.run_once(now_ms()).await;
     tracing::info!(?report, "clean-up done");
@@ -1335,6 +1425,7 @@ pub async fn housekeeping(app: &App) {
         tracing::warn!("removing expired sessions failed: {}", e.message);
     }
     app.integrations.sweep(now_ms()).await;
+    heal_held(app).await;
     // Each kind's own clean-up: the `process` kind rotates its
     // instances' logs.
     for (name, done) in app.backends.housekeeping_all().await {
@@ -1450,8 +1541,32 @@ async fn watch_per_user_access(app: Arc<App>) {
 
 /// Says at start what an operator must know: the standing warning of a
 /// testing-only backend first, then each missing protection by name.
+/// Keeps the warning about a configuration file at `path` that the Hub's
+/// user can change, for the start log and `admin status`, and returns it.
+pub fn note_config_file(app: &App, path: &Path) -> Option<String> {
+    // The backends found missing `distinct_identity`, as the safeguards
+    // read them.
+    let identity_missing: Vec<String> = app
+        .backends
+        .names()
+        .into_iter()
+        .filter(|name| {
+            app.protection_caps(name).is_some_and(|caps| {
+                caps.report(openseat_exec::Protection::DistinctIdentity)
+                    .is_some_and(|r| {
+                        r.instances.is_missing_or_partial() || r.builds.is_missing_or_partial()
+                    })
+            })
+        })
+        .map(str::to_owned)
+        .collect();
+    let warning = crate::check::writable_config_warning(&app.config, path, &identity_missing)?;
+    let _ = app.config_file_warning.set(warning.clone());
+    Some(warning)
+}
+
 fn announce(app: &App) {
-    for warning in warnings(&app.config, &app.all_capabilities()) {
+    for warning in app.warnings() {
         tracing::warn!("{warning}");
     }
     for name in app.backends.names() {
@@ -1524,6 +1639,7 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("telemetry cannot be set up: {e:?}"))?;
     let app = build(config, Some(telemetry.metrics().clone())).await?;
     let tls = listener::tls_config(&app.config, &app.certificates)?;
+    note_config_file(&app, config_path);
     announce(&app);
     // A lease that another Hub takes while this one recovers stops the
     // start (C56).
@@ -1544,9 +1660,13 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(HOUSEKEEPING);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut held = tokio::time::interval(HELD_PASS);
+            held.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tick.tick().await;
-                housekeeping(&app).await;
+                tokio::select! {
+                    _ = tick.tick() => housekeeping(&app).await,
+                    _ = held.tick() => heal_held(&app).await,
+                }
             }
         })
     };
@@ -1594,6 +1714,11 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
         }
     };
     tracing::info!("{signal} received: finishing open requests; instances keep running");
+    // The runs are let go of first, before anything else stops and long
+    // before the store closes: from now on this Hub stops, records and
+    // removes no run, whatever a start under way answers. The runs go on
+    // under the service manager, and the next Hub takes them up (C136(2)).
+    app.deployer.release_runs();
     let _ = stop.send(true);
     let _ = serving.await;
     cleaner.abort();

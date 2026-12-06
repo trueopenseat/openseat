@@ -4,6 +4,7 @@ use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::deployments::DeploymentTrigger;
 use openseat_types::api::hub_socket::AttachedAs;
+pub use openseat_types::api::images::ImageState;
 use openseat_types::api::integrations::{ConnectionState, Endpoints, IntegrationKind, Template};
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::{RunState, RunTrigger};
@@ -16,6 +17,7 @@ use openseat_types::id::{
 };
 use openseat_types::params::ParamDecls;
 use openseat_types::plan::VersionPlan;
+pub use openseat_types::podman::StoredUid;
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
 use openseat_types::{ErrorCode, Fault};
@@ -809,6 +811,9 @@ pub struct Version {
     /// The backend it was made on (stage 4). `None` for a version from
     /// before migration 17 until the Hub assigns it.
     pub backend: Option<String>,
+    /// The image id it runs on (stage 4.3, C81). `None` on a backend
+    /// without images.
+    pub image_id: Option<String>,
 }
 
 /// A restored environment.
@@ -828,6 +833,9 @@ pub struct Environment {
     pub last_used_at: Millis,
     /// The backend it was built on (stage 4).
     pub backend: Option<String>,
+    /// The image id it was built in (stage 4.3, C81). Its row in `images`
+    /// is kept while this refers to it (C125(6)).
+    pub image_id: Option<String>,
 }
 
 /// One run of a job-kind space.
@@ -1314,8 +1322,13 @@ pub struct BackendsAtStart<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AtStart {
     /// The backends are recorded. `assigned` is how many spaces of before
-    /// the upgrade went to the default, when an assignment was made.
-    Recorded { assigned: Option<u64> },
+    /// the upgrade went to the default, when an assignment was made;
+    /// `environments`, how many environments that still had no backend
+    /// were given the default (C129(4)).
+    Recorded {
+        assigned: Option<u64>,
+        environments: u64,
+    },
     /// The default backend is recorded as `closed`.
     DefaultClosed,
     /// A configured name is recorded with another kind.
@@ -1336,6 +1349,66 @@ pub struct ProtectionCheck {
     pub kind_version: String,
     /// The declarations, as JSON.
     pub result: String,
+}
+
+/// What the Hub found in one image id (stage 4.3, C81): the row of
+/// The state of an image as the store keeps it (C125(6)): what its
+/// self-test found. A state that is not known, which a client may read
+/// from a newer Hub, has no value here and so is never stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoredImageState {
+    Usable,
+    Unusable,
+}
+
+impl StoredImageState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            StoredImageState::Usable => "usable",
+            StoredImageState::Unusable => "unusable",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<StoredImageState> {
+        [StoredImageState::Usable, StoredImageState::Unusable]
+            .into_iter()
+            .find(|s| s.as_str() == text)
+    }
+}
+
+impl From<StoredImageState> for ImageState {
+    fn from(state: StoredImageState) -> ImageState {
+        match state {
+            StoredImageState::Usable => ImageState::Usable,
+            StoredImageState::Unusable => ImageState::Unusable,
+        }
+    }
+}
+
+/// `images`: one row per backend and image id (C125(6)). The first record
+/// of an id on a backend is kept: a later record of it changes only
+/// `checked_at`, `state` and `reason`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageRow {
+    /// The backend it was found on; with the id, the row's key.
+    pub backend: String,
+    pub image_id: String,
+    /// The configured name the id was first seen under.
+    pub name: String,
+    pub first_seen_at: Millis,
+    pub checked_at: Millis,
+    /// The platform of its environments, from the image's self-test.
+    pub os: String,
+    pub os_version: String,
+    pub arch: String,
+    /// JSON: the interpreters as configured when the id was first seen.
+    pub interpreters: String,
+    /// JSON: the tools as configured when the id was first seen.
+    pub tools: String,
+    pub r_platform: Option<String>,
+    pub state: StoredImageState,
+    /// Why it is `unusable`.
+    pub reason: Option<String>,
 }
 
 /// A rebuild of spaces (stage 4).
@@ -1371,8 +1444,149 @@ pub struct RebuildSpaceRow {
     /// Not a reference: the deployment may be deleted with its space.
     pub deployment_id: Option<DeploymentId>,
     pub reason: Option<String>,
+    /// Since when a move holds the space: set by the caller with the
+    /// move's first phase and kept while it has one (C126(10)).
+    pub held_since: Option<Millis>,
+    /// The backend a move leaves: set by the caller with the move's first
+    /// phase, so that a move a stopped Hub left knows its source
+    /// (C131(2)).
+    pub from_backend: Option<String>,
+}
+
+text_enum! {
+    /// What a row of remains names (C126): a space's data on a backend, a
+    /// private environment on its backend, or the Hub's own files of a
+    /// deleted space (its logs, held archives, outputs and bundles).
+    RemainKind { Data => "data", Environment => "environment", Files => "files" }
+}
+
+/// One thing a deletion or a move still has to remove (C126): a row of
+/// remains. It is not a row of a rebuild, and no end of a move writes it.
+/// A row is named by its space, backend, kind and key together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Remain {
+    /// Not a reference: the row outlives the space.
+    pub space_id: SpaceId,
+    /// The space's name when the row was written.
+    pub space_name: String,
+    /// `None` for the Hub's own files.
+    pub backend: Option<String>,
+    pub kind: RemainKind,
+    /// The environment's key; `None` for the others.
+    pub key: Option<String>,
+    /// When the row was written.
+    pub since: Millis,
+    /// How often its removal was tried and failed.
+    pub tries: i64,
+    pub tried_at: Option<Millis>,
+    pub last_error: Option<String>,
+    /// The logs of a deleted space's deployments and runs, for its `files`
+    /// row: written by the store in the step that deletes the space, from
+    /// the rows it deletes (C131(9)). Empty for every other row.
+    pub logs: RemainLogs,
+}
+
+/// The logs a `files` row of remains names, by the ids of the deployments
+/// and runs that wrote them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemainLogs {
+    pub deployments: Vec<DeploymentId>,
+    pub runs: Vec<RunId>,
+}
+
+impl RemainLogs {
+    /// As stored: empty when there are none, else a JSON object.
+    pub fn to_text(&self) -> String {
+        if self.deployments.is_empty() && self.runs.is_empty() {
+            return String::new();
+        }
+        let ids = |ids: Vec<String>| serde_json::Value::from(ids);
+        serde_json::json!({
+            "deployments": ids(self.deployments.iter().map(ToString::to_string).collect()),
+            "runs": ids(self.runs.iter().map(ToString::to_string).collect()),
+        })
+        .to_string()
+    }
+
+    /// From the stored text; what cannot be read is left out.
+    pub fn from_text(text: &str) -> RemainLogs {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+            return RemainLogs::default();
+        };
+        let ids = |name: &str| -> Vec<String> {
+            value[name]
+                .as_array()
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(|id| id.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        RemainLogs {
+            deployments: ids("deployments")
+                .iter()
+                .filter_map(|id| id.parse().ok())
+                .collect(),
+            runs: ids("runs")
+                .iter()
+                .filter_map(|id| id.parse().ok())
+                .collect(),
+        }
+    }
+}
+
+impl Remain {
+    /// A row not tried yet.
+    pub fn new(
+        space_id: SpaceId,
+        space_name: &str,
+        backend: Option<&str>,
+        kind: RemainKind,
+        key: Option<&str>,
+        since: Millis,
+    ) -> Remain {
+        Remain {
+            space_id,
+            space_name: space_name.to_owned(),
+            backend: backend.map(str::to_owned),
+            kind,
+            key: key.map(str::to_owned),
+            since,
+            tries: 0,
+            tried_at: None,
+            last_error: None,
+            logs: RemainLogs::default(),
+        }
+    }
+
+    /// Whether `other` names the same thing.
+    pub fn same(&self, other: &Remain) -> bool {
+        self.space_id == other.space_id
+            && self.backend == other.backend
+            && self.kind == other.kind
+            && self.key == other.key
+    }
 }
 
 /// The reason a running rebuild gives a space deleted before its turn
 /// came or while it was deployed.
 pub const REBUILD_SPACE_DELETED: &str = "the space was deleted";
+
+/// What `check` reads of the backends' records from a database it does
+/// not open as the Hub does (C125(5)): read-only, nothing migrated.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackendFacts {
+    /// Every space, with the backend recorded for it.
+    pub spaces: Vec<(SpaceId, Option<String>)>,
+    /// Each backend's recorded state.
+    pub states: Vec<(String, BackendState)>,
+    /// Every container-side id held, in use or being released, by id.
+    pub container_uids: Vec<StoredUid>,
+    /// Whether the database has the table of container-side ids: one an
+    /// older release left has none until the Hub migrates it.
+    pub has_container_uids: bool,
+    /// Why nothing was read, when the database could not be opened
+    /// without leaving a file beside it (C132(4)).
+    pub unread: Option<String>,
+}

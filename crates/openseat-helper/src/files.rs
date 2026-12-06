@@ -883,6 +883,116 @@ pub fn share_hub_socket_dir(
     set_mode(dir, name, 0o750)
 }
 
+/// The owner as the shim's walk names it.
+fn ids(owner: Owner) -> openseat_shim::walk::Ids {
+    openseat_shim::walk::Ids {
+        uid: owner.uid,
+        gid: owner.gid,
+    }
+}
+
+/// Gives every entry beneath the open directory `tree` that belongs to
+/// `from` to `to`, and accepts one that is `to`'s already, for a move of a
+/// space (C78). The top is not changed; see [`give_top`]. Returns how many
+/// entries the tree holds beneath its top.
+///
+/// This is the shim's walk (`openseat_shim::walk::give_between`), the one
+/// set of tree rules for both kinds, with what a move allows beyond them
+/// (`Allow::MOVE`, C117(5)): `lchown` through a descriptor of each entry
+/// that `fstat` checked, links kept as links and never followed, POSIX
+/// ACLs removed, a file with several hard links given when every one of
+/// its names lies in the tree, a socket given like any other entry; a
+/// pipe or device, a set-user-id or set-group-id bit, a hard link with a
+/// name outside the tree, a mount point, a name with a control character,
+/// an extended attribute of the `user` or `trusted` namespace and an
+/// entry of any other owner stop it. With `change` false nothing is
+/// changed: the tree is only checked. `stop` is asked before each entry;
+/// when it says true the walk ends there, and the same walk repeated
+/// finishes it.
+pub fn give_space_tree(
+    tree: impl AsFd,
+    from: Option<Owner>,
+    to: Owner,
+    change: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<u64> {
+    use openseat_shim::walk::{Allow, GiveError};
+    openseat_shim::walk::give_between(
+        tree.as_fd(),
+        from.map(ids),
+        ids(to),
+        change,
+        Allow::MOVE,
+        stop,
+    )
+    .map(|summary| summary.entries)
+    .map_err(|error| match error {
+        GiveError::Refused(refusal) => FileError::Refused(refusal.to_string()),
+        GiveError::Stopped => FileError::Failed(
+            "the walk stopped because the Hub's call ended; the same request asked again \
+             finishes it"
+                .to_owned(),
+        ),
+    })
+}
+
+/// Gives the open directory `top` to `to` if it belongs to `from`, accepts
+/// it if it is `to`'s already, and refuses it otherwise.
+pub fn give_top(top: impl AsFd, from: Option<Owner>, to: Owner) -> Result<()> {
+    openseat_shim::walk::give_one(top.as_fd(), from.map(ids), ids(to))
+        .map_err(|e| FileError::Refused(e.to_string()))
+}
+
+/// Whether the open directory holds no entry.
+pub fn is_empty(dir: impl AsFd) -> Result<bool> {
+    openseat_shim::walk::is_empty(dir.as_fd())
+        .map_err(|e| FileError::Failed(format!("cannot read a directory: {e}")))
+}
+
+/// Renames `name` in `from` to `to_name` in `to`, both open directories,
+/// and never replaces what is there.
+pub fn rename_new(from: impl AsFd, name: &OsStr, to: impl AsFd, to_name: &OsStr) -> Result<()> {
+    if !is_single_name(name) || !is_single_name(to_name) {
+        return Err(refused(name, "is not a single name"));
+    }
+    rustix::fs::renameat_with(from, name, to, to_name, rustix::fs::RenameFlags::NOREPLACE).map_err(
+        |e| match e {
+            Errno::EXIST | Errno::NOTEMPTY => refused(to_name, "exists already"),
+            e => failed("move", name, e),
+        },
+    )
+}
+
+/// Removes the file `name` in `dir` if the helper (root) owns it; a
+/// missing one is not an error.
+pub fn remove_own_file(dir: impl AsFd, name: &OsStr) -> Result<()> {
+    let dir = dir.as_fd();
+    match stat_at(dir, name)? {
+        None => Ok(()),
+        Some(stat)
+            if stat.st_uid != 0
+                || FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile =>
+        {
+            Err(refused(name, "is not a file of the helper"))
+        }
+        Some(_) => match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(failed("remove", name, e)),
+        },
+    }
+}
+
+/// Removes the empty directory `name` in `parent`.
+pub fn remove_empty_dir(parent: impl AsFd, name: &OsStr) -> Result<()> {
+    if !is_single_name(name) {
+        return Err(refused(name, "is not a single name"));
+    }
+    rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR).map_err(|e| match e {
+        Errno::NOTEMPTY | Errno::EXIST => refused(name, "is not empty"),
+        e => failed("remove the directory", name, e),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -30,7 +30,14 @@ enum Command {
     /// Run the server.
     Serve(ConfigArg),
     /// Validate the configuration and test the host, without starting.
-    Check(ConfigArg),
+    Check {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// Probe every protection again, also where the Hub's record of
+        /// the last probe holds for this Hub and runtime.
+        #[arg(long)]
+        again: bool,
+    },
     /// Create the first administrator and print its one-time password.
     InitAdmin {
         #[command(flatten)]
@@ -111,6 +118,10 @@ enum ContainersCommand {
         /// Only the address rules, for this host's addresses of the moment.
         #[arg(long)]
         network_rules: bool,
+        /// The `podman` entry to set up, by name: needed when the
+        /// configuration has more than one.
+        #[arg(long, value_name = "NAME")]
+        backend: Option<String>,
     },
     /// The command that repairs Podman's state after the runtime user's
     /// manager restarted, for root to run.
@@ -120,7 +131,15 @@ enum ContainersCommand {
         /// Print the command. Required: the Hub does not run it.
         #[arg(long)]
         print: bool,
+        /// The `podman` entry, by name: needed when the configuration has
+        /// more than one.
+        #[arg(long, value_name = "NAME")]
+        backend: Option<String>,
     },
+    /// Whether the runtime root is the set-up's bounded tmpfs, as the Hub
+    /// will check it (C115(2)). For the research run.
+    #[command(hide = true)]
+    CheckRunRoot,
 }
 
 /// Reads the configuration of a command that opens the database, and
@@ -160,7 +179,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             load_to_open(&config)?;
             startup::serve(&config.config).await?;
         }
-        Command::Check(config) => {
+        Command::Check { config, again } => {
             // A configuration that cannot be read is `check`'s to report.
             if let Ok(loaded) = config::load(&config.config)
                 && let Err(problem) = environment::before_opening(&loaded)
@@ -168,7 +187,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 print!("database: REFUSED\n  {problem}\n");
                 return Ok(ExitCode::FAILURE);
             }
-            let (text, ok) = check::run(&config.config).await;
+            let (text, ok) = check::run_again(&config.config, again).await;
             print!("{text}");
             if !ok {
                 return Ok(ExitCode::FAILURE);
@@ -207,6 +226,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                     print,
                     undo,
                     network_rules,
+                    backend,
                 },
         } => {
             if !print {
@@ -219,16 +239,30 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             } else {
                 containers::Script::Setup
             };
-            print!("{}", containers::print_setup(&config.config, script)?);
+            print!(
+                "{}",
+                containers::print_setup(&config.config, script, backend.as_deref())?
+            );
         }
         Command::Containers {
-            command: ContainersCommand::Recover { config, print },
+            command:
+                ContainersCommand::Recover {
+                    config,
+                    print,
+                    backend,
+                },
         } => {
             if !print {
                 return Err(containers::RECOVER_NOT_RUN.to_owned());
             }
-            print!("{}", containers::print_recover(&config.config)?);
+            print!(
+                "{}",
+                containers::print_recover(&config.config, backend.as_deref())?
+            );
         }
+        Command::Containers {
+            command: ContainersCommand::CheckRunRoot,
+        } => print!("{}", containers::check_run_root_now()?),
         // Handled in `main`, before any thread is started.
         Command::EvalDefinition { probe } => return Ok(openseat_hub::eval_child::run(probe)),
     }

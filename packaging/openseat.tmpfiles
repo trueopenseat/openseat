@@ -14,6 +14,10 @@ d     /var/lib/openseat/bundles          0700 openseat openseat -
 d     /var/lib/openseat/envs             0700 openseat openseat -
 d     /var/lib/openseat/builds           0700 openseat openseat -
 d     /var/lib/openseat/spaces           0700 openseat openseat -
+# The neutral form of a space while it moves between backends: a tree of
+# the Hub's user at moving/<space> (stage 4, C78). The helper renames a
+# space's data here and back.
+d     /var/lib/openseat/moving           0700 openseat openseat -
 d     /var/lib/openseat/logs             0700 openseat openseat -
 d     /var/lib/openseat/logs/instances   0700 openseat openseat -
 d     /var/lib/openseat/logs/builds      0700 openseat openseat -

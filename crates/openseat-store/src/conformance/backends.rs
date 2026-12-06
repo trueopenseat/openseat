@@ -41,6 +41,8 @@ pub fn rebuild_space(of: &RebuildRow, space: &Space, position: i64) -> RebuildSp
         phase: None,
         deployment_id: None,
         reason: None,
+        held_since: None,
+        from_backend: None,
     }
 }
 
@@ -861,6 +863,16 @@ pub async fn a_move_activates_and_changes_the_backend_at_once<S: Store>(store: &
         store.update_space_moved(&active, "c", "b").await,
         Err(StoreError::Conflict)
     );
+    // From another backend and with an old revision: the backend is
+    // checked first, and nothing changes.
+    let both = Space {
+        revision: stored.revision - 1,
+        ..active.clone()
+    };
+    assert_eq!(
+        store.update_space_moved(&both, "c", "b").await,
+        Err(StoreError::Conflict)
+    );
     // With an old revision: the backend does not change either.
     let old = Space {
         revision: stored.revision - 1,
@@ -971,4 +983,103 @@ pub async fn the_facts_of_the_safeguards(store: &crate::HubStore) -> crate::sqli
         }
     );
     facts
+}
+
+/// The queued runs of a moved space take the version active on its
+/// target (C114); a run of a deployment's render, a run that is not
+/// queued, one of a version on the target and another space's run keep
+/// their own.
+pub async fn queued_runs_follow_a_move<S: Store>(store: &S) {
+    use super::runs::{job_plan, run};
+    use openseat_types::api::runs::{RunState, RunTrigger};
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let mut versions = Vec::new();
+    for name in ["sales", "other"] {
+        let space = space(name, &ada);
+        store.insert_space(&space).await.unwrap();
+        store.record_space_backend(space.id, "a").await.unwrap();
+        let files = bundle(&space, &format!("sha256:{name}"));
+        store.insert_bundle(&files).await.unwrap();
+        for (number, on) in [(1, "a"), (2, "b")] {
+            let mut v = version(&files);
+            v.number = number;
+            v.plan = job_plan();
+            v.backend = Some(on.to_owned());
+            versions.push(store.insert_version(&v).await.unwrap());
+        }
+    }
+    let (old, new, others) = (&versions[0], &versions[1], &versions[2]);
+    let queued = run(old, &ada);
+    let render = crate::model::Run {
+        trigger: RunTrigger::Deploy,
+        ..run(old, &ada)
+    };
+    let going = crate::model::Run {
+        state: RunState::Running,
+        ..run(old, &ada)
+    };
+    let on_target = run(new, &ada);
+    let elsewhere = run(others, &ada);
+    for r in [&queued, &render, &going, &on_target, &elsewhere] {
+        store.insert_run(r).await.unwrap();
+    }
+
+    let at = T0 + 5;
+    assert_eq!(
+        store
+            .move_queued_runs(old.space_id, "b", new.id, new.number, at)
+            .await
+            .unwrap(),
+        1
+    );
+    let moved = store.run(queued.id).await.unwrap().unwrap();
+    assert_eq!(moved.version_id, new.id);
+    assert_eq!(moved.version_number, new.number);
+    assert_eq!(moved.revision, queued.revision + 1);
+    assert_eq!(moved.updated_at, at);
+    assert_eq!(moved.state, RunState::Queued);
+    for kept in [&render, &going, &on_target, &elsewhere] {
+        let read = store.run(kept.id).await.unwrap().unwrap();
+        assert_eq!(read.version_id, kept.version_id, "{kept:?}");
+        assert_eq!(read.revision, kept.revision, "{kept:?}");
+    }
+    // Repeated, it changes nothing more.
+    assert_eq!(
+        store
+            .move_queued_runs(old.space_id, "b", new.id, new.number, at)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+/// The rebuild made next after another: by creation time, then by id.
+pub async fn the_next_rebuild_by_creation_time_and_id<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let ended = |created_at| {
+        let mut row = rebuild(&ada);
+        row.state = RebuildState::Finished;
+        row.created_at = created_at;
+        row.updated_at = created_at;
+        row
+    };
+    let (mut first, mut same_time, later) = (ended(T0), ended(T0), ended(T0 + 5));
+    if same_time.id < first.id {
+        std::mem::swap(&mut first.id, &mut same_time.id);
+    }
+    // Stored out of order.
+    for row in [&later, &same_time, &first] {
+        assert!(store.insert_rebuild(row, &[]).await.unwrap());
+    }
+    assert_eq!(
+        store.next_rebuild(&first).await.unwrap(),
+        Some(same_time.clone())
+    );
+    assert_eq!(
+        store.next_rebuild(&same_time).await.unwrap(),
+        Some(later.clone())
+    );
+    assert_eq!(store.next_rebuild(&later).await.unwrap(), None);
 }

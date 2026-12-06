@@ -1,0 +1,1759 @@
+//! Environments on the `podman` kind (piece 4.3-G, C8, C87, C138).
+//!
+//! An environment is built in place, in `data/envs/<key>`, inside the
+//! image its key names, by build containers of the role `build`:
+//!
+//! 1.  Refused at once: a hold for replacing (nothing is ever moved aside
+//!     on this kind, C138(5)), R (C108), a content type's own build steps,
+//!     a space whose removal began (C138(9)).
+//! 2.  Under the key's lock, kept by a [`Lease`] that every blocking
+//!     removal shares, so that a removal whose caller went away still
+//!     ends with the lock held (C133(2), C138(8)): `taking_up` first
+//!     (C129(2)); then what a build of the key that was cut off left is
+//!     put right (its note).
+//! 3.  The image id must be in the runtime's storage: a gone image is
+//!     `backend.image_missing`, for a reuse too (C138(5)).
+//! 4.  A finished environment is reused when the Hub's record of it is
+//!     there and maintenance finds its tree finished (the runtime user's,
+//!     0555). Only "not there" forgets the record and builds again; a
+//!     record that cannot be read, or any other answer, is an error that
+//!     removes nothing (C138(2)).
+//! 5.  The build takes a turn from the Hub's build slots and its own
+//!     container id: the lowest of `build_uids` that no build of this
+//!     process holds and that no build before a restart may still use
+//!     (the ids of notes and of build containers, reserved until the
+//!     housekeeping removed them). A note (`building-<key>.json` in the
+//!     Hub's `<data dir>/podman-envs`, written to the disk) names the
+//!     build, its id and its space.
+//! 6.  The Hub writes the build's project (the lockfile, the project file
+//!     of a `uv.lock`, the launch scripts, and the environment file of each
+//!     step) into a directory of its own, and maintenance unpacks it into
+//!     the scratch tree `data/envs/build-<id>`, given to the build's id.
+//!     Maintenance makes `data/envs/<key>` the build's, 0755.
+//! 7.  The build's directory `<RUN_ROOT>/b/<name>`, mounted read-only,
+//!     holds two sockets the Hub listens on (C91's entries: the runtime
+//!     user and the build's host id may pass): `p`, the proxy (`shim relay`
+//!     listens on `127.0.0.1:3128` and carries each connection to it, C8),
+//!     and `l`, the build's log: the shim connects to it and the Hub
+//!     writes what comes into the build's log file, cut at
+//!     [`BUILD_LOG_CAP`] with a line saying so, and passes the lines on
+//!     to the caller as they come; it never reads the log whole (C138(1)).
+//!     The scratch tree and the environment are the only places the build
+//!     may write; no file of the Hub's is mounted writable.
+//! 8.  One build container per step, labelled with the build, its id and
+//!     its space, each compared with its plan before it starts, waited for
+//!     within what is left of `builds.timeout`, and deleted.
+//! 9.  Maintenance's `finish-build` checks the tree (the walk's limits)
+//!     and makes it the runtime user's and read-only (C87). Then the Hub
+//!     writes its record (to the disk).
+//!
+//! A failure, or a caller that went away, discards what the build made
+//! (its containers, confirmed gone; the environment's tree, the scratch
+//! tree, the build's directories), by a task that keeps the key's lock and
+//! the build's slot to its end; the build's id is given back only when all
+//! of it is gone, and its note only then removed (C138(8)). What could not
+//! be removed stays named by the note, for the heal and the housekeeping.
+//!
+//! Only the cache strategy `none` exists, so every build has a cache of
+//! its own in its scratch tree.
+
+use super::{Live, PodmanBackend, lock, translate};
+use crate::backend::{EnvKind, EnvironmentRef, EnvironmentSpec, LogSink, ReplaceCheck, io_error};
+use crate::build_proxy::BuildProxy;
+use crate::env::{self, BuildInputs, BuildJob, EnvRecord, lock_hosts, python_uv};
+use crate::podman::api::ApiError;
+use crate::podman::maint::{self, MaintError, MaintOp, RUNTIME_ID, Tree};
+use crate::podman::spec::{
+    Category, ContainerPlan, DATA_ROOT, HUB_LABEL, MAKER_LABEL, Mount, Net, ROLE_LABEL, RUN_ROOT,
+    Role,
+};
+use crate::podman::{drift, ids, images, rundir};
+use openseat_shim::exit::ExitRecord;
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::SpaceId;
+use openseat_types::paths::BUILD_RELAY_PORT;
+use openseat_types::podman::Trees;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The label of a build container that holds its build's id.
+pub const BUILD_LABEL: &str = "openseat.build";
+/// The label of a build container that holds its container id.
+pub const BUILD_UID_LABEL: &str = "openseat.build-uid";
+/// What the names of a build's container, socket directory and log begin
+/// with.
+pub const BUILD_PREFIX: &str = "openseat-build-";
+/// What the scratch tree of a build is named after, in `data/envs`.
+pub const SCRATCH_PREFIX: &str = "build-";
+/// The Hub's directory of its records and notes of environments on this
+/// kind, in its data directory: never mounted in a container.
+pub const RECORDS_DIR: &str = "podman-envs";
+/// The Hub's directory of the projects of builds under way, in its data
+/// directory.
+pub const PROJECTS_DIR: &str = "podman-builds";
+/// The name of the proxy's socket in the build's directory.
+pub const PROXY_SOCKET: &str = "p";
+/// The name of the log's socket in the build's directory.
+pub const LOG_SOCKET: &str = "l";
+/// The most of a build's own output the Hub keeps and passes on (C138(1)).
+pub const BUILD_LOG_CAP: u64 = 16 << 20;
+/// The longest line passed on; a longer one is passed on in pieces.
+const LOG_LINE: usize = 8192;
+/// The most connections to the log's socket served at once.
+const LOG_CONNECTIONS: usize = 8;
+/// How long `finish-build`, the crossing of a project and each removal
+/// may take.
+pub const TREE_LIMIT: Duration = Duration::from_secs(600);
+/// What a build container waits after its stop signal.
+const BUILD_STOP: Duration = Duration::from_secs(10);
+
+/// What the Hub keeps of an environment of this kind: the record every
+/// kind keeps, and the image it was built in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PodmanRecord {
+    #[serde(flatten)]
+    pub record: EnvRecord,
+    pub image: String,
+}
+
+/// The note of a build under way.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildNote {
+    pub key: String,
+    /// The build's id, in its names.
+    pub build: String,
+    /// Its container id.
+    pub uid: u32,
+    /// The space the build is for (C138(9)).
+    #[serde(default)]
+    pub space: Option<SpaceId>,
+}
+
+impl BuildNote {
+    /// The name of the build's socket directory and log; its containers'
+    /// names add the step's number.
+    pub fn name(&self) -> String {
+        format!("{BUILD_PREFIX}{}", self.build)
+    }
+
+    /// The scratch tree's name in `data/envs`.
+    pub fn scratch(&self) -> String {
+        format!("{SCRATCH_PREFIX}{}", self.build)
+    }
+}
+
+/// An id of `build_uids` the probes hold; given back when dropped.
+pub struct UidLoan {
+    builds: Arc<Builds>,
+    pub uid: u32,
+}
+
+impl Drop for UidLoan {
+    fn drop(&mut self) {
+        self.builds.give_back(self.uid);
+    }
+}
+
+/// The builds of one entry of the kind.
+#[derive(Debug, Default)]
+pub struct Builds {
+    /// One build or removal of a key at a time. Entries are kept.
+    keys: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The container ids builds of this process hold, until their
+    /// containers are confirmed gone and their clean-up ended.
+    uids: Mutex<BTreeSet<u32>>,
+    /// The ids builds before this process may still use (named by a note
+    /// or by a build container), reserved until the housekeeping removed
+    /// what they name; `None` until read.
+    left: Mutex<Option<BTreeSet<u32>>>,
+    /// The build containers of this process that are made and whose
+    /// delete was not seen to go through, by name: housekeeping leaves
+    /// them.
+    pub running: Mutex<BTreeSet<String>>,
+}
+
+impl Builds {
+    fn key_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        lock(&self.keys).entry(key.to_owned()).or_default().clone()
+    }
+
+    /// Whether a build or removal of `key` holds its lock now.
+    fn key_busy(&self, key: &str) -> bool {
+        self.key_lock(key).try_lock().is_err()
+    }
+
+    /// The lowest id of `range` no build holds and none may still use.
+    pub fn take_uid(&self, (first, last): (u32, u32)) -> Option<u32> {
+        let left = lock(&self.left).clone().unwrap_or_default();
+        let mut held = lock(&self.uids);
+        let uid = (first..=last).find(|u| !held.contains(u) && !left.contains(u))?;
+        held.insert(uid);
+        Some(uid)
+    }
+
+    /// An id for the probes shaped as a build (C138(7)): held until the
+    /// loan is dropped, as a build's.
+    pub fn lend_uid(self: &Arc<Self>, range: (u32, u32)) -> Option<UidLoan> {
+        let uid = self.take_uid(range)?;
+        Some(UidLoan {
+            builds: self.clone(),
+            uid,
+        })
+    }
+
+    /// Lets `uid` go: only once what its build made is gone.
+    pub fn give_back(&self, uid: u32) {
+        lock(&self.uids).remove(&uid);
+        if let Some(left) = lock(&self.left).as_mut() {
+            left.remove(&uid);
+        }
+    }
+
+    /// The ids builds before this process may still use.
+    pub fn set_left(&self, left: BTreeSet<u32>) {
+        *lock(&self.left) = Some(left);
+    }
+
+    fn left_known(&self) -> bool {
+        lock(&self.left).is_some()
+    }
+
+    /// The ids held now, by builds of this process or reserved.
+    pub fn held(&self) -> BTreeSet<u32> {
+        let mut all = lock(&self.uids).clone();
+        all.extend(lock(&self.left).clone().unwrap_or_default());
+        all
+    }
+}
+
+/// The key's lock, shared by the call that took it and each blocking
+/// removal it starts: the lock goes when the last of them ends, so that a
+/// removal whose caller went away still keeps it (C133(2), as 4.0-C's).
+#[derive(Clone)]
+pub struct Lease {
+    _held: Arc<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Lease {
+    async fn take(lock: Arc<tokio::sync::Mutex<()>>) -> Lease {
+        Lease {
+            _held: Arc::new(lock.lock_owned().await),
+        }
+    }
+}
+
+/// Runs `work` in a task of its own that keeps `lease` to its end; the
+/// caller waits for it. A caller that goes away leaves it running.
+async fn held<T: Send + 'static>(
+    lease: &Lease,
+    work: impl Future<Output = T> + Send + 'static,
+) -> std::result::Result<T, String> {
+    let lease = lease.clone();
+    tokio::spawn(async move {
+        let out = work.await;
+        drop(lease);
+        out
+    })
+    .await
+    .map_err(|e| format!("the task ended before its work: {e}"))
+}
+
+/// Whether `key` is an environment key: 64 lower-case hexadecimal digits.
+pub fn is_key(key: &str) -> bool {
+    key.len() == 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The container's path of the environment `key`.
+pub fn env_in(key: &str) -> String {
+    format!("{DATA_ROOT}/data/envs/{key}")
+}
+
+/// R is refused on this kind until the R image of the tests exists (C108).
+pub fn r_refused() -> Error {
+    Error::new(
+        ErrorCode::BackendImageUnusable,
+        "R environments are not built on a `podman` backend in this release: no R image has \
+         been tried with it yet. Deploy R content on a backend of another kind",
+    )
+}
+
+/// A content type's own build steps do not run on this kind (C138(10)).
+pub fn steps_refused() -> Error {
+    Error::new(
+        ErrorCode::PlanToolUnavailable,
+        "this content type runs build steps of its own, and a `podman` backend does not run \
+         them in this release. Deploy this content on a backend of another kind",
+    )
+}
+
+/// What a `podman` backend refuses when a deployment is planned on an
+/// image (C138(10)): R (`backend.image_unusable`) and build steps
+/// (`plan.tool_unavailable`). Also the rule of a fake kind with images in
+/// the deployer's tests.
+pub fn plan_refused(
+    plan: &openseat_types::plan::EnvironmentPlan,
+    steps: &[openseat_types::plan::PlanStep],
+) -> Result<()> {
+    if matches!(plan, openseat_types::plan::EnvironmentPlan::RRenv { .. }) {
+        return Err(r_refused());
+    }
+    if !steps.is_empty() {
+        return Err(steps_refused());
+    }
+    Ok(())
+}
+
+/// A hold for replacing is refused: nothing is moved aside on this kind
+/// (C138(5)).
+pub fn replacing_refused() -> Error {
+    Error::new(
+        ErrorCode::BackendRuntimeRefused,
+        "a `podman` backend never moves an environment aside to build it again in its place: \
+         the image's id is in the key, so a new platform is a new key",
+    )
+}
+
+fn now_secs(left: Duration) -> u64 {
+    left.as_secs().max(1)
+}
+
+/// Writes `bytes` to `path` whole and to the disk: a new file beside it,
+/// synced, renamed, and the directory synced (C138(2)).
+pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("new");
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn not_found_ok(r: std::io::Result<()>) -> std::io::Result<()> {
+    match r {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// Reads a small JSON file: `None` when it is not there; an error when it
+/// is there and cannot be read or parsed.
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let mut text = String::new();
+    file.take(1 << 20).read_to_string(&mut text)?;
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Error of a record or note that is there and cannot be used: nothing is
+/// removed for it (C138(2)).
+fn unreadable(what: &str, path: &Path, e: &std::io::Error) -> Error {
+    Error::new(
+        ErrorCode::BackendRuntimeRefused,
+        format!(
+            "{what} {} cannot be read ({e}); nothing is removed for it. Look at the file; \
+             removing it lets the Hub build the environment again",
+            path.display()
+        ),
+    )
+}
+
+/// What a discard needs, without the backend: owned, so that a task of
+/// its own runs it to its end.
+#[derive(Clone)]
+struct Cleanup {
+    live: Arc<Live>,
+    trees: Trees,
+    projects: PathBuf,
+    records: PathBuf,
+    builds: Arc<Builds>,
+}
+
+impl Cleanup {
+    /// Removes what the build of `note` made, its containers first and
+    /// confirmed gone; the environment's tree too unless `keep_env` (it is
+    /// finished). Only when all of it is gone are its note removed and its
+    /// id given back (C138(8)).
+    async fn discard(&self, note: &BuildNote, keep_env: bool) -> std::result::Result<(), String> {
+        let live = &self.live;
+        let listed = live
+            .client
+            .list(BUILD_LABEL, &note.build)
+            .await
+            .map_err(|e| format!("the build's containers cannot be listed: {e}"))?;
+        let mut first: Option<String> = None;
+        for c in listed
+            .iter()
+            .filter(|c| c.labels.get(HUB_LABEL) == Some(&live.hub_label))
+        {
+            let _ = live.client.kill(&c.id, 9).await;
+            match live.client.delete(&c.id).await {
+                Ok(()) | Err(ApiError::Status { code: 404, .. }) => {}
+                Err(e) => {
+                    first.get_or_insert(format!("a build container was not deleted: {e}"));
+                }
+            }
+        }
+        // Confirmed gone: listed again (C134(1)).
+        let again = live
+            .client
+            .list(BUILD_LABEL, &note.build)
+            .await
+            .map_err(|e| format!("the build's containers cannot be listed: {e}"))?;
+        if again
+            .iter()
+            .any(|c| c.labels.get(HUB_LABEL) == Some(&live.hub_label))
+        {
+            first.get_or_insert("a container of the build is still there".to_owned());
+        }
+        if let Some(why) = first {
+            return Err(why);
+        }
+        let mut entries = vec![note.scratch()];
+        if !keep_env {
+            entries.insert(0, note.key.clone());
+        }
+        for entry in entries {
+            live.maint
+                .run_ok(
+                    &MaintOp::Remove { name: entry },
+                    &Tree::Category(Category::Envs),
+                    None,
+                    TREE_LIMIT,
+                )
+                .await
+                .map_err(|e| format!("a tree of the build was not removed: {e}"))?;
+        }
+        let (trees, name, project) = (
+            self.trees.clone(),
+            note.name(),
+            self.projects.join(&note.build),
+        );
+        maint::blocking(move || -> std::io::Result<()> {
+            rundir::remove(&trees.run_b, &name)?;
+            // What a build of an earlier release made there.
+            rundir::remove(&trees.run_i, &name)?;
+            not_found_ok(std::fs::remove_file(trees.logs.join(format!("{name}.log"))))?;
+            match std::fs::remove_dir_all(&project) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("a directory of the build was not removed: {e}"))?;
+        let note_path = self.records.join(format!("building-{}.json", note.key));
+        not_found_ok(std::fs::remove_file(&note_path))
+            .and_then(|()| std::fs::File::open(&self.records)?.sync_all())
+            .map_err(|e| format!("the note of the build was not removed: {e}"))?;
+        self.builds.give_back(note.uid);
+        Ok(())
+    }
+}
+
+/// Discards a build whose caller went away, in a task that keeps the key's
+/// lock and the build's slot to its end.
+struct Discard {
+    cleanup: Option<Cleanup>,
+    note: BuildNote,
+    lease: Lease,
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Discard {
+    /// The build ended on its own path: nothing to do when dropped.
+    fn disarm(&mut self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.cleanup = None;
+        self.slot.take()
+    }
+}
+
+impl Drop for Discard {
+    fn drop(&mut self) {
+        let Some(cleanup) = self.cleanup.take() else {
+            return;
+        };
+        let (note, lease, slot) = (self.note.clone(), self.lease.clone(), self.slot.take());
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            if let Err(why) = cleanup.discard(&note, false).await {
+                tracing::warn!(
+                    key = %note.key,
+                    "what a build that was cut off made is left for its heal: {why}"
+                );
+            }
+            drop(slot);
+            drop(lease);
+        });
+    }
+}
+
+/// The build's log: what comes through its socket is written into the
+/// Hub's log file and passed on as lines, up to [`BUILD_LOG_CAP`] bytes
+/// of the build's own (C138(1)).
+struct LogServer {
+    accept: tokio::task::JoinHandle<()>,
+    connections: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+struct LogState {
+    file: std::fs::File,
+    kept: u64,
+    cut: bool,
+    sink: LogSink,
+}
+
+impl LogState {
+    /// Keeps what fits under the cap, says once that the rest is cut.
+    fn take(&mut self, bytes: &[u8], pending: &mut Vec<u8>) {
+        use std::io::Write;
+        if self.cut {
+            return;
+        }
+        let room = usize::try_from(BUILD_LOG_CAP.saturating_sub(self.kept)).unwrap_or(usize::MAX);
+        let kept = &bytes[..bytes.len().min(room)];
+        let _ = self.file.write_all(kept);
+        self.kept += kept.len() as u64;
+        pending.extend_from_slice(kept);
+        while let Some(at) = pending.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = pending.drain(..=at).collect();
+            self.sink
+                .line(String::from_utf8_lossy(&line[..line.len() - 1]).trim_end_matches('\r'));
+        }
+        while pending.len() >= LOG_LINE {
+            let piece: Vec<u8> = pending.drain(..LOG_LINE).collect();
+            self.sink.line(&String::from_utf8_lossy(&piece));
+        }
+        if kept.len() < bytes.len() {
+            self.cut = true;
+            if !pending.is_empty() {
+                self.sink.line(&String::from_utf8_lossy(pending));
+                pending.clear();
+            }
+            let said = format!(
+                "\nopenseat: the build's log is cut here, at {} MiB; the rest of it is not kept\n",
+                BUILD_LOG_CAP >> 20
+            );
+            let _ = self.file.write_all(said.as_bytes());
+            self.sink.line(said.trim());
+        }
+    }
+}
+
+impl LogServer {
+    fn start(
+        listener: std::os::unix::net::UnixListener,
+        file: std::fs::File,
+        sink: LogSink,
+    ) -> std::io::Result<LogServer> {
+        use tokio::io::AsyncReadExt;
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::UnixListener::from_std(listener)?;
+        let state = Arc::new(Mutex::new(LogState {
+            file,
+            kept: 0,
+            cut: false,
+            sink,
+        }));
+        let connections: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
+        let held = connections.clone();
+        let accept = tokio::spawn(async move {
+            let room = Arc::new(tokio::sync::Semaphore::new(LOG_CONNECTIONS));
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                // More than the steps open: closed at once.
+                let Ok(permit) = room.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let state = state.clone();
+                let task = tokio::spawn(async move {
+                    let _permit = permit;
+                    let mut pending = Vec::new();
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            // Past the cap the rest is read and dropped, so
+                            // that the writer is never held up.
+                            Ok(n) => lock(&state).take(&buf[..n], &mut pending),
+                        }
+                    }
+                    let state = lock(&state);
+                    if !pending.is_empty() && !state.cut {
+                        state.sink.line(&String::from_utf8_lossy(&pending));
+                    }
+                });
+                lock(&held).push(task);
+            }
+        });
+        Ok(LogServer {
+            accept,
+            connections,
+        })
+    }
+
+    /// Stops accepting; what is still connected is read to its end for at
+    /// most a few seconds (the containers are gone by now).
+    async fn stop(self) {
+        self.accept.abort();
+        let tasks = std::mem::take(&mut *lock(&self.connections));
+        for task in tasks {
+            let abort = task.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .is_err()
+            {
+                abort.abort();
+            }
+        }
+    }
+}
+
+impl PodmanBackend {
+    fn records_dir(&self) -> PathBuf {
+        self.settings.layout.data_dir().join(RECORDS_DIR)
+    }
+
+    fn record_path(&self, key: &str) -> PathBuf {
+        self.records_dir().join(format!("{key}.json"))
+    }
+
+    fn note_path(&self, key: &str) -> PathBuf {
+        self.records_dir().join(format!("building-{key}.json"))
+    }
+
+    fn projects_dir(&self) -> PathBuf {
+        self.settings.layout.data_dir().join(PROJECTS_DIR)
+    }
+
+    fn cleanup(&self, live: &Arc<Live>) -> Cleanup {
+        Cleanup {
+            live: live.clone(),
+            trees: self.host.trees.clone(),
+            projects: self.projects_dir(),
+            records: self.records_dir(),
+            builds: self.builds.clone(),
+        }
+    }
+
+    /// The Hub's record of the finished environment `key`: `None` when
+    /// there is none; an error when it is there and cannot be read, or is
+    /// not the key's (C138(2)).
+    pub fn env_record(&self, key: &str) -> Result<Option<PodmanRecord>> {
+        if !is_key(key) {
+            return Ok(None);
+        }
+        let path = self.record_path(key);
+        match read_json::<PodmanRecord>(&path) {
+            Ok(Some(r)) if r.record.key == key => Ok(Some(r)),
+            Ok(Some(_)) => Err(unreadable(
+                "the record of an environment",
+                &path,
+                &std::io::Error::other("it names another key"),
+            )),
+            Ok(None) => Ok(None),
+            Err(e) => Err(unreadable("the record of an environment", &path, &e)),
+        }
+    }
+
+    /// The note of a build of `key` under way or cut off.
+    fn note(&self, key: &str) -> Result<Option<BuildNote>> {
+        let path = self.note_path(key);
+        match read_json::<BuildNote>(&path) {
+            Ok(Some(n)) if n.key == key && maint::is_name(&n.build) => Ok(Some(n)),
+            Ok(Some(_)) => Err(unreadable(
+                "the note of a build",
+                &path,
+                &std::io::Error::other("it names another key or build"),
+            )),
+            Ok(None) => Ok(None),
+            Err(e) => Err(unreadable("the note of a build", &path, &e)),
+        }
+    }
+
+    fn write_note(&self, note: &BuildNote) -> Result<()> {
+        let dir = self.records_dir();
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| {
+                write_whole(
+                    &self.note_path(&note.key),
+                    &serde_json::to_vec(note).unwrap_or_default(),
+                )
+            })
+            .map_err(|e| io_error("cannot write the note of the build", &e))
+    }
+
+    fn forget(&self, path: &Path, what: &str) -> Result<()> {
+        not_found_ok(std::fs::remove_file(path))
+            .and_then(|()| std::fs::File::open(self.records_dir())?.sync_all())
+            .map_err(|e| io_error(what, &e))
+    }
+
+    /// The keys a build left a note of; an unreadable directory is an
+    /// error (C138(8)).
+    fn noted_keys(&self) -> Result<Vec<String>> {
+        Ok(crate::hub_dir::list(&self.records_dir())
+            .map_err(|e| io_error("cannot list the notes of builds", &e))?
+            .into_iter()
+            .filter_map(|f| {
+                f.strip_prefix("building-")
+                    .and_then(|r| r.strip_suffix(".json"))
+                    .map(str::to_owned)
+            })
+            .filter(|k| is_key(k))
+            .collect())
+    }
+
+    /// Every note, read; an unreadable one is an error.
+    fn notes(&self) -> Result<Vec<BuildNote>> {
+        let mut out = Vec::new();
+        for key in self.noted_keys()? {
+            if let Some(note) = self.note(&key)? {
+                out.push(note);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Removes `name` in `data/envs` by maintenance, in a task that keeps
+    /// the key's lock to its end.
+    async fn remove_env_entry(&self, lease: &Lease, live: &Arc<Live>, name: &str) -> Result<()> {
+        let (live2, name2) = (live.clone(), name.to_owned());
+        held(lease, async move {
+            live2
+                .maint
+                .run_ok(
+                    &MaintOp::Remove { name: name2 },
+                    &Tree::Category(Category::Envs),
+                    None,
+                    TREE_LIMIT,
+                )
+                .await
+        })
+        .await
+        .map_err(|why| Error::new(ErrorCode::BackendRuntimeRefused, why))?
+        .map_err(|e| self.maint_error("an environment's tree", e))
+    }
+
+    /// One maintenance operation of a build, in a task that keeps the key's
+    /// lock to its end: a caller that goes away never cuts one short.
+    async fn maint_held(
+        &self,
+        lease: &Lease,
+        live: &Arc<Live>,
+        op: MaintOp,
+        tree: Tree,
+        limit: Duration,
+    ) -> std::result::Result<ExitRecord, MaintError> {
+        let live = live.clone();
+        held(lease, async move {
+            live.maint.run(&op, &tree, None, limit).await
+        })
+        .await
+        .map_err(MaintError::Plan)?
+    }
+
+    async fn maint_held_ok(
+        &self,
+        lease: &Lease,
+        live: &Arc<Live>,
+        op: MaintOp,
+        tree: Tree,
+        limit: Duration,
+    ) -> std::result::Result<(), MaintError> {
+        let word = op.word();
+        let path = tree.path();
+        let ended = self.maint_held(lease, live, op, tree, limit).await?;
+        match ended.status {
+            Some(0) => Ok(()),
+            status => Err(MaintError::Failed {
+                op: word,
+                tree: path,
+                status: status.unwrap_or(-1),
+            }),
+        }
+    }
+
+    /// Puts right what a cut-off build of `key` left. Under the key's
+    /// lock. A finished environment (its record there) is kept; one that
+    /// cannot be read is an error that removes nothing (C138(2)).
+    async fn heal_locked(&self, key: &str, lease: &Lease) -> Result<()> {
+        let Some(note) = self.note(key)? else {
+            return Ok(());
+        };
+        let live = self.live()?;
+        let finished = self.env_record(key)?.is_some();
+        let cleanup = self.cleanup(&live);
+        held(lease, async move { cleanup.discard(&note, finished).await })
+            .await
+            .and_then(|r| r)
+            .map_err(|why| {
+                Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    format!("what a build of the environment left could not be removed: {why}"),
+                )
+            })
+    }
+
+    pub(super) async fn heal_key(&self, key: &str) -> Result<()> {
+        if !is_key(key) {
+            return Ok(());
+        }
+        let lease = Lease::take(self.builds.key_lock(key)).await;
+        self.heal_locked(key, &lease).await
+    }
+
+    pub(super) async fn heal_every(&self) -> Vec<(String, Error)> {
+        let keys = match self.noted_keys() {
+            Ok(keys) => keys,
+            Err(e) => return vec![(String::new(), e)],
+        };
+        let mut failed = Vec::new();
+        for key in keys {
+            if let Err(e) = self.heal_key(&key).await {
+                failed.push((key, e));
+            }
+        }
+        failed
+    }
+
+    /// The removal of an environment the Hub asks for (C133): unused, under
+    /// the key's lock kept to the end. Asked of a backend that is not
+    /// established, it is an error, never a success without looking
+    /// (C138(9)).
+    pub(super) async fn remove_env(
+        &self,
+        key: &str,
+        still_unused: Option<ReplaceCheck>,
+    ) -> Result<()> {
+        let live = self.live()?;
+        if !is_key(key) {
+            return Ok(());
+        }
+        let lease = Lease::take(self.builds.key_lock(key)).await;
+        if let Some(check) = &still_unused {
+            check.run().await?;
+        }
+        self.heal_locked(key, &lease).await?;
+        // The record first, once it was read: a tree partly removed is
+        // never believed.
+        if self.env_record(key)?.is_some() {
+            self.forget(
+                &self.record_path(key),
+                "cannot remove an environment's record",
+            )?;
+        }
+        self.remove_env_entry(&lease, &live, key).await
+    }
+
+    /// The record of the image `id` (C138(4)): looked at again through the
+    /// configured images when there is none.
+    async fn image_record_of(&self, id: &str) -> Result<images::ImageRecord> {
+        let dir = self.settings.layout.data_dir().join(images::IMAGES_DIR);
+        let read = |dir: &Path| {
+            images::read_record(dir, id)
+                .map_err(|why| Error::new(ErrorCode::BackendRuntimeRefused, why))
+        };
+        if let Some(record) = read(&dir)? {
+            return Ok(record);
+        }
+        crate::backend::Backend::images(self).await?;
+        read(&dir)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::BackendImageMissing,
+                format!(
+                    "the image `{id}` has no record on the backend `{}`: no `[[images]]` entry \
+                     refers to it now, and it was never examined. Deploy again so that an image \
+                     is chosen anew",
+                    self.settings.name
+                ),
+            )
+        })
+    }
+
+    /// Reserves, once per process, the ids builds before it may still use
+    /// (C138(8)): those of notes and of build containers. Before any id is
+    /// lent, also to the probes (C138(7)): a listing that fails is an
+    /// error, never "nothing left".
+    pub(super) async fn reserve_left(&self, client: &crate::podman::api::Client) -> Result<()> {
+        if self.builds.left_known() {
+            return Ok(());
+        }
+        let left = self.left_uids(client).await?;
+        self.builds.set_left(left);
+        Ok(())
+    }
+
+    /// The ids notes and build containers name.
+    async fn left_uids(&self, client: &crate::podman::api::Client) -> Result<BTreeSet<u32>> {
+        let mut left: BTreeSet<u32> = self.notes()?.iter().map(|n| n.uid).collect();
+        let listed = client
+            .list(ROLE_LABEL, "build")
+            .await
+            .map_err(|e| self.api_error("the build containers cannot be listed", &e))?;
+        left.extend(
+            listed
+                .iter()
+                .filter_map(|c| c.labels.get(BUILD_UID_LABEL)?.parse::<u32>().ok()),
+        );
+        Ok(left)
+    }
+
+    pub(super) async fn prepare_env(
+        &self,
+        spec: EnvironmentSpec,
+        sink: LogSink,
+    ) -> Result<EnvironmentRef> {
+        let image = spec.image.clone().ok_or_else(|| {
+            crate::error::unsupported_here(
+                "an environment on a `podman` backend is built inside an image, and its plan \
+                 names none",
+            )
+        })?;
+        if spec.before_replacing.is_some() {
+            return Err(replacing_refused());
+        }
+        if spec.kind == EnvKind::RRenv {
+            return Err(r_refused());
+        }
+        if !spec.steps.is_empty() {
+            return Err(steps_refused());
+        }
+        if !is_key(&spec.key) {
+            return Err(Error::new(
+                ErrorCode::BackendRuntimeRefused,
+                "an environment key is 64 hexadecimal digits",
+            ));
+        }
+        let live = self.live()?;
+        self.not_removing(spec.space_id)?;
+        let key = spec.key.clone();
+        let lease = Lease::take(self.builds.key_lock(&key)).await;
+        if let Some(taking_up) = &spec.taking_up {
+            taking_up.run().await?;
+        }
+        self.heal_locked(&key, &lease).await?;
+        // The image id: gone is said, for a reuse too (C138(5)).
+        let found = live
+            .client
+            .image_inspect(&image)
+            .await
+            .map_err(|e| match e {
+                ApiError::Status { code: 404, .. } => Error::new(
+                    ErrorCode::BackendImageMissing,
+                    format!(
+                        "the image {image} of this environment is not in the runtime user's \
+                         storage any more; nothing is pulled. Load it again as the runtime user \
+                         (`podman load` keeps the id), or rebuild the space onto a current image"
+                    ),
+                ),
+                e => self.api_error("cannot inspect the environment's image", &e),
+            })?;
+        let path = self.settings.layout.environment(&key);
+        if self.env_record(&key)?.is_some() {
+            let finished = self
+                .maint_held(
+                    &lease,
+                    &live,
+                    MaintOp::HasDir {
+                        name: key.clone(),
+                        uid: RUNTIME_ID,
+                        gid: RUNTIME_ID,
+                        mode: 0o555,
+                    },
+                    Tree::Category(Category::Envs),
+                    crate::podman::trees::SHORT_LIMIT,
+                )
+                .await
+                .map_err(|e| self.maint_error("an environment's tree", e))?;
+            match finished.status {
+                Some(maint::status::AS_ASKED) => {
+                    return Ok(EnvironmentRef {
+                        key,
+                        path,
+                        reused: true,
+                    });
+                }
+                // Not there: the record is forgotten and the environment
+                // built again.
+                Some(maint::status::NOTHING) => {
+                    self.forget(
+                        &self.record_path(&key),
+                        "cannot remove an environment's record",
+                    )?;
+                }
+                // Anything else removes nothing (C138(2)).
+                status => {
+                    return Err(Error::new(
+                        ErrorCode::BackendRuntimeRefused,
+                        format!(
+                            "the finished environment {key} could not be checked (maintenance \
+                             answered {}); nothing is removed. Look at `data/envs/{key}` on the \
+                             backend's host",
+                            status.map_or("no status".to_owned(), |s| format!("status {s}"))
+                        ),
+                    ));
+                }
+            }
+        }
+        let record = self.image_record_of(&image).await?;
+        let platform = record.verdict.result().map_err(|why| {
+            Error::new(
+                ErrorCode::BackendImageUnusable,
+                format!("the image `{}` cannot be used: {why}", record.entry.name),
+            )
+        })?;
+        self.reserve_left(&live.client).await?;
+        let slot = self
+            .settings
+            .slots
+            .0
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    "the build slots are closed",
+                )
+            })?;
+        let uid = self
+            .builds
+            .take_uid(self.settings.podman.build_uids)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::BackendUidsExhausted,
+                    format!(
+                        "every id of `build_uids` of the backend `{}` is held by a build, or by \
+                         what a build before a restart left until the housekeeping removed it; \
+                         wait for one to end, or widen the range",
+                        self.settings.name
+                    ),
+                )
+            })?;
+        let note = BuildNote {
+            key: key.clone(),
+            build: spec.build_id.to_string(),
+            uid,
+            space: Some(spec.space_id),
+        };
+        if let Err(e) = self.write_note(&note) {
+            self.builds.give_back(uid);
+            return Err(e);
+        }
+        // A caller that goes away leaves the discard to a task that keeps
+        // the key's lock and the slot to its end.
+        let mut guard = Discard {
+            cleanup: Some(self.cleanup(&live)),
+            note: note.clone(),
+            lease: lease.clone(),
+            slot: Some(slot),
+        };
+        let built = self
+            .build_in(&live, &lease, &spec, &record, &found, &note, &sink)
+            .await;
+        let outcome = match built {
+            Ok(()) => {
+                let record = PodmanRecord {
+                    record: EnvRecord {
+                        key: key.clone(),
+                        kind: spec.kind,
+                        platform,
+                        interpreter: spec.interpreter.clone(),
+                        private_space_id: spec.private_space_id,
+                        built_at: env::now_millis(),
+                    },
+                    image: image.clone(),
+                };
+                std::fs::create_dir_all(self.records_dir())
+                    .and_then(|()| {
+                        write_whole(
+                            &self.record_path(&key),
+                            &serde_json::to_vec(&record).unwrap_or_default(),
+                        )
+                    })
+                    .map_err(|e| io_error("cannot write the environment's record", &e))
+            }
+            Err(e) => Err(e),
+        };
+        let slot = guard.disarm();
+        let finished = outcome.is_ok();
+        let cleanup = self.cleanup(&live);
+        let note2 = note.clone();
+        // What the build no longer needs (finished), or all it made; the
+        // slot and the id go only after it (C138(8)).
+        let cleaned = held(&lease, async move {
+            let done = cleanup.discard(&note2, finished).await;
+            drop(slot);
+            done
+        })
+        .await
+        .and_then(|r| r);
+        if let Err(why) = &cleaned {
+            tracing::warn!(
+                backend = %self.settings.name,
+                key = %key,
+                "what the build made is left for its heal and the housekeeping: {why}"
+            );
+        }
+        outcome?;
+        Ok(EnvironmentRef {
+            key,
+            path,
+            reused: false,
+        })
+    }
+
+    /// The build itself, steps 6 to 9 of the module's list.
+    #[allow(clippy::too_many_arguments)]
+    async fn build_in(
+        &self,
+        live: &Arc<Live>,
+        lease: &Lease,
+        spec: &EnvironmentSpec,
+        image: &images::ImageRecord,
+        found: &crate::podman::api::ImageInspect,
+        note: &BuildNote,
+        sink: &LogSink,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let timeout = self.settings.builds.timeout;
+        let text = env::read_lockfile(&spec.lockfile)?;
+        let info = lock_hosts::read(spec.kind, &text)?;
+        info.check(&self.settings.builds.allowed_hosts)?;
+        let mut settings = self.settings.builds.clone();
+        // The tool of the id's record, never today's configuration
+        // (C138(4)).
+        settings.uv = image
+            .entry
+            .tools
+            .get("uv")
+            .map(|dir| dir.join("uv"))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::BackendImageUnusable,
+                    format!(
+                        "the image `{}` has no tool `uv`, which builds its Python environments",
+                        image.entry.name
+                    ),
+                )
+            })?;
+        let host_uid =
+            ids::host_id(&live.info.host.id_mappings.uidmap, note.uid).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    format!(
+                        "the build's id {} is outside the runtime user's mapping",
+                        note.uid
+                    ),
+                )
+            })?;
+        // The project, written by the Hub into its own directory.
+        let project = self.projects_dir().join(&note.build);
+        let _ = std::fs::remove_dir_all(&project);
+        for dir in ["cache", "home", "tmp", "project", "scripts"] {
+            std::fs::create_dir_all(project.join(dir))
+                .map_err(|e| io_error("cannot make the build's project directory", &e))?;
+        }
+        let scratch_in = format!("{DATA_ROOT}/data/envs/{}", note.scratch());
+        let env_in = env_in(&spec.key);
+        let name = note.name();
+        let log = self.host.trees.logs.join(format!("{name}.log"));
+        let sockets_in = format!("{RUN_ROOT}/b/{name}");
+        let inputs = BuildInputs {
+            spec,
+            info: &info,
+            lockfile_text: &text,
+            env_dir: Path::new(&env_in),
+            build_dir: &project,
+            log: &log,
+            proxy_port: BUILD_RELAY_PORT,
+            settings: &settings,
+        };
+        let job: BuildJob = python_uv::job(&inputs)?;
+        let scripts = &settings.python_scripts;
+        for (file, body) in scripts {
+            let plain = !file.is_empty()
+                && file != "."
+                && file != ".."
+                && !file.contains(['/', '\\', '\0']);
+            if !plain {
+                return Err(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    format!("`{file}` is not a file name"),
+                ));
+            }
+            std::fs::write(project.join("scripts").join(file), body)
+                .map_err(|e| io_error("cannot write the launch scripts", &e))?;
+        }
+        let pairs = vec![(project.to_string_lossy().into_owned(), scratch_in.clone())];
+        let mut steps: Vec<Vec<String>> = job
+            .steps
+            .iter()
+            .map(|step| {
+                std::iter::once(step.program.to_string_lossy().into_owned())
+                    .chain(step.args.iter().map(|a| translate(&pairs, a)))
+                    .collect()
+            })
+            .collect();
+        if !scripts.is_empty() {
+            steps.push(vec![
+                spec.interpreter.path.to_string_lossy().into_owned(),
+                "-I".to_owned(),
+                "-c".to_owned(),
+                "import shutil, sys; shutil.copytree(sys.argv[1], sys.argv[2])".to_owned(),
+                format!("{scratch_in}/scripts"),
+                format!("{env_in}/{}", env::SCRIPT_DIR),
+            ]);
+        }
+        let step_env: BTreeMap<String, String> = job
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), translate(&pairs, v)))
+            .collect();
+        // The environment file of each step, in the scratch tree: the shim
+        // reads and removes it, and no directory of the Hub's is writable
+        // in the build (C138(1)).
+        {
+            let dir = rustix::fs::open(
+                &project,
+                rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(|e| io_error("cannot open the build's project directory", &e.into()))?;
+            for number in 0..steps.len() {
+                openseat_shim::envfile::write(
+                    dir.as_fd(),
+                    &format!("env-{number}"),
+                    &step_env,
+                    0o600,
+                )
+                .map_err(|e| io_error("cannot write the build's environment file", &e))?;
+            }
+        }
+        let work_dir = translate(&pairs, &job.workdir.to_string_lossy());
+
+        // The trees: what an earlier build that left no record made goes,
+        // the scratch tree is the build's with the project in it, the
+        // environment's is the build's and empty.
+        self.remove_env_entry(lease, live, &spec.key).await?;
+        self.remove_env_entry(lease, live, &note.scratch()).await?;
+        let envs = Tree::Category(Category::Envs);
+        for (entry, mode) in [(note.scratch(), 0o700), (spec.key.clone(), 0o755)] {
+            self.maint_held_ok(
+                lease,
+                live,
+                MaintOp::Mkdir {
+                    name: entry,
+                    uid: note.uid,
+                    gid: note.uid,
+                    mode,
+                },
+                envs.clone(),
+                crate::podman::trees::SHORT_LIMIT,
+            )
+            .await
+            .map_err(|e| self.maint_error("the build's trees", e))?;
+            if mode == 0o700 {
+                let (live2, project2, tree, owner, limits) = (
+                    live.clone(),
+                    project.clone(),
+                    Tree::Env(note.scratch()),
+                    (note.uid, note.uid),
+                    self.settings.bundle_limits,
+                );
+                held(lease, async move {
+                    live2
+                        .maint
+                        .cross_in(&project2, &tree, owner, limits, TREE_LIMIT)
+                        .await
+                })
+                .await
+                .map_err(|why| Error::new(ErrorCode::BackendRuntimeRefused, why))?
+                .map_err(|e| self.maint_error("the build's project", e))?;
+            }
+        }
+        // The build's directory with its two sockets, and the log.
+        let (run_b, runtime_uid) = (self.host.trees.run_b.clone(), live.runtime.0);
+        let (made_name, made_log) = (name.clone(), log.clone());
+        type Sockets = (
+            std::os::unix::net::UnixListener,
+            std::os::unix::net::UnixListener,
+            std::fs::File,
+        );
+        let (proxy_listener, log_listener, log_file) =
+            maint::blocking(move || -> std::io::Result<Sockets> {
+                use std::os::unix::fs::OpenOptionsExt;
+                let _ = std::fs::remove_file(&made_log);
+                let file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .create_new(true)
+                    .mode(0o640)
+                    .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                    .open(&made_log)?;
+                let _ = rundir::remove(&run_b, &made_name);
+                rundir::make_socket_dir(&run_b, &made_name, runtime_uid, host_uid)?;
+                let dir = run_b.join(&made_name);
+                let proxy = std::os::unix::net::UnixListener::bind(dir.join(PROXY_SOCKET))?;
+                rundir::open_socket_to(&dir, PROXY_SOCKET, host_uid)?;
+                let log = std::os::unix::net::UnixListener::bind(dir.join(LOG_SOCKET))?;
+                rundir::open_socket_to(&dir, LOG_SOCKET, host_uid)?;
+                Ok((proxy, log, file))
+            })
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+            .map_err(|e| self.owner_io_error("cannot make the build's directories", &e))?;
+        let proxy =
+            BuildProxy::serve_unix(settings.allowed_hosts.clone(), log.clone(), proxy_listener)
+                .map_err(|e| io_error("cannot start the build's proxy", &e))?;
+        let log_server = LogServer::start(log_listener, log_file, sink.clone())
+            .map_err(|e| io_error("cannot serve the build's log", &e))?;
+        sink.line(&format!(
+            "building environment {} ({}) with {} {} in the image `{}`",
+            spec.key,
+            spec.kind.as_str(),
+            spec.interpreter.path.display(),
+            spec.interpreter.version,
+            image.entry.name
+        ));
+        let image_env = super::image_env(&found.config.env);
+        let memory = self.settings.build_limits.memory_bytes;
+        let mut outcome = Ok(());
+        for (number, command) in steps.iter().enumerate() {
+            let Some(left) = timeout.checked_sub(started.elapsed()) else {
+                outcome = Err(timed_out(timeout));
+                break;
+            };
+            if let Err(e) = self.not_removing(spec.space_id) {
+                outcome = Err(e);
+                break;
+            }
+            let mut shim_args: Vec<String> = [
+                "relay".to_owned(),
+                "--socket".to_owned(),
+                format!("{sockets_in}/{PROXY_SOCKET}"),
+                "--port".to_owned(),
+                BUILD_RELAY_PORT.to_string(),
+                "--log".to_owned(),
+                format!("{sockets_in}/{LOG_SOCKET}"),
+                "--env".to_owned(),
+                format!("{scratch_in}/env-{number}"),
+                "--deadline".to_owned(),
+                now_secs(left).to_string(),
+                "--".to_owned(),
+            ]
+            .to_vec();
+            shim_args.extend(command.iter().cloned());
+            let same = |path: String, writable: bool| Mount {
+                source: path.clone().into(),
+                target: path.into(),
+                writable,
+            };
+            let plan = ContainerPlan {
+                role: Role::Build,
+                name: format!("{name}-{number}"),
+                image_id: found.id.clone(),
+                user: (note.uid, note.uid),
+                work_dir: PathBuf::from(&work_dir),
+                image_env: image_env.clone(),
+                // Writable: the environment being made and the build's
+                // own scratch tree, nothing else (C138(1)).
+                mounts: vec![
+                    same(env_in.clone(), true),
+                    same(scratch_in.clone(), true),
+                    same(sockets_in.clone(), false),
+                ],
+                tmp_bytes: super::tmp_bytes(memory),
+                limits: self.settings.build_limits,
+                network: Net::None,
+                labels: BTreeMap::from([
+                    (HUB_LABEL.to_owned(), live.hub_label.clone()),
+                    (MAKER_LABEL.to_owned(), self.maker.clone()),
+                    (BUILD_LABEL.to_owned(), note.build.clone()),
+                    (BUILD_UID_LABEL.to_owned(), note.uid.to_string()),
+                    (super::SPACE_LABEL.to_owned(), spec.space_id.to_string()),
+                ]),
+                shim_args,
+                stop_timeout: BUILD_STOP,
+                capabilities: Vec::new(),
+            };
+            match self.run_step(live, &plan, left).await {
+                Ok(0) => {}
+                Ok(code) if code == 137 && started.elapsed() >= timeout => {
+                    outcome = Err(timed_out(timeout));
+                    break;
+                }
+                Ok(code) => {
+                    let tail = env::log_tail(&log, 4096);
+                    outcome = Err(env::classify_failure(
+                        number,
+                        Some(code),
+                        &tail,
+                        &proxy.report(),
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    outcome = Err(e);
+                    break;
+                }
+            }
+        }
+        let _ = proxy.stop().await;
+        log_server.stop().await;
+        outcome?;
+        self.maint_held_ok(
+            lease,
+            live,
+            MaintOp::FinishBuild,
+            Tree::Env(spec.key.clone()),
+            TREE_LIMIT,
+        )
+        .await
+        .map_err(|e| {
+            let e = self.maint_error("the environment's tree", e);
+            Error::new(
+                ErrorCode::RestorePackageBuildFailed,
+                format!(
+                    "the environment could not be finished; it breaks the rules of a finished \
+                     tree or could not be made read-only: {}",
+                    e.message
+                ),
+            )
+        })
+    }
+
+    /// One build container: made, compared with its plan, started,
+    /// waited for within `left`, and deleted. Its exit status. A container
+    /// whose delete did not go through is left to the housekeeping, which
+    /// tries again (C138(8)).
+    async fn run_step(&self, live: &Live, plan: &ContainerPlan, left: Duration) -> Result<i32> {
+        lock(&self.builds.running).insert(plan.name.clone());
+        let created = match live.client.create(plan).await {
+            Ok(created) => created,
+            Err(e) => {
+                if matches!(e, ApiError::LeftOver { .. }) {
+                    let _ = live.client.delete(&plan.name).await;
+                }
+                lock(&self.builds.running).remove(&plan.name);
+                return Err(self.api_error("the build's container was not made", &e));
+            }
+        };
+        let outcome = async {
+            live.client
+                .init(&created.id)
+                .await
+                .map_err(|e| self.api_error("the build's container was not initialised", &e))?;
+            let found = live
+                .client
+                .inspect(&created.id)
+                .await
+                .map_err(|e| self.api_error("the build's container cannot be inspected", &e))?;
+            let differences =
+                drift::differences(&found, &live.info, plan, &live.service, live.setup);
+            if !differences.is_empty() {
+                let shown: Vec<String> = differences.iter().map(ToString::to_string).collect();
+                tracing::warn!(
+                    backend = %self.settings.name,
+                    "the runtime made the build's container other than asked: {}",
+                    shown.join("; ")
+                );
+                return Err(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    "the runtime made the build's container other than asked, and it was \
+                     deleted before it started (the Hub's log has the values)",
+                ));
+            }
+            live.client
+                .start(&created.id)
+                .await
+                .map_err(|e| self.api_error("the build's container was not started", &e))?;
+            // The shim ends the command at its deadline; the wait allows
+            // for its grace and the container's end.
+            let limit = left + Duration::from_secs(30);
+            match live.client.wait(&created.id, limit).await {
+                Ok(code) => Ok(code),
+                Err(ApiError::Timeout { .. }) => {
+                    let _ = live.client.kill(&created.id, 9).await;
+                    Err(timed_out(self.settings.builds.timeout))
+                }
+                Err(e) => Err(self.api_error("the build's container", &e)),
+            }
+        }
+        .await;
+        let deleted = live.client.delete(&created.id).await;
+        // Never held past this call: one whose delete failed is the
+        // housekeeping's to delete (C138(8)).
+        lock(&self.builds.running).remove(&plan.name);
+        match deleted {
+            Ok(()) | Err(ApiError::Status { code: 404, .. }) => {}
+            Err(e) => tracing::warn!(
+                backend = %self.settings.name,
+                "the build container {} was not deleted; the housekeeping tries again: {e}",
+                plan.name
+            ),
+        }
+        outcome
+    }
+
+    /// `platform_changed` on this kind: never true (C138(5)). The image's
+    /// id is in the key, so a new platform is a new key; a gone image is
+    /// `backend.image_missing` at the next build or start.
+    pub(super) fn env_platform_changed(&self, key: &str) -> Option<bool> {
+        match self.env_record(key) {
+            Ok(Some(_)) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Whether housekeeping leaves the build container `name`.
+    pub(super) fn build_held(&self, name: &str) -> bool {
+        lock(&self.builds.running).contains(name)
+    }
+
+    /// What of the space `space` builds still hold (C138(9)): the notes
+    /// that name it (a build under way or what one left: its scratch
+    /// tree, its containers). An unreadable note is an error.
+    pub(super) fn builds_of_space(&self, space: SpaceId) -> Result<Vec<String>> {
+        Ok(self
+            .notes()?
+            .into_iter()
+            .filter(|n| n.space == Some(space))
+            .map(|n| n.name())
+            .collect())
+    }
+
+    /// The housekeeping of builds (C138(8)): build containers this object
+    /// holds no more, or whose maker is gone, deleted (again, where a
+    /// delete failed); the notes of builds no call holds healed (their
+    /// scratch trees with them); the Hub's directories of builds that no
+    /// note names removed; the ids builds before a restart may still use
+    /// read anew. The first error of the pass is its answer; an unreadable
+    /// note or listing is one, never "nothing to do".
+    pub(super) async fn builds_housekeeping(&self, live: &Live) -> Option<Error> {
+        let mut first: Option<Error> = None;
+        let listed = match live.client.list(ROLE_LABEL, "build").await {
+            Ok(listed) => listed,
+            Err(e) => return Some(self.api_error("the build containers cannot be listed", &e)),
+        };
+        for container in listed
+            .iter()
+            .filter(|c| c.labels.get(HUB_LABEL) == Some(&live.hub_label))
+        {
+            let name = super::shown_name(container);
+            let maker = container.labels.get(MAKER_LABEL).map(String::as_str);
+            let mine = maker == Some(self.maker.as_str());
+            let gone = !mine
+                && maint::maker_gone(
+                    maker,
+                    Path::new("/proc"),
+                    &crate::podman::lifetime::kill_zero(),
+                );
+            if (mine && !self.build_held(&name)) || gone {
+                let _ = live.client.kill(&container.id, 9).await;
+                match live.client.delete(&container.id).await {
+                    Ok(()) | Err(ApiError::Status { code: 404, .. }) => {}
+                    Err(e) => {
+                        first.get_or_insert(self.api_error("a build's container", &e));
+                    }
+                }
+            }
+        }
+        // Notes of builds no call holds: healed now.
+        match self.noted_keys() {
+            Ok(keys) => {
+                for key in keys {
+                    if self.builds.key_busy(&key) {
+                        continue;
+                    }
+                    if let Err(e) = self.heal_key(&key).await {
+                        first.get_or_insert(e);
+                    }
+                }
+            }
+            Err(e) => {
+                first.get_or_insert(e);
+            }
+        }
+        // The Hub's own directories of builds no note names and no call
+        // holds: projects, socket directories, logs.
+        match self.notes() {
+            Ok(notes) => {
+                let named: BTreeSet<String> = notes.iter().map(|n| n.build.clone()).collect();
+                let busy: BTreeSet<String> = lock(&self.builds.keys)
+                    .iter()
+                    .filter(|(_, l)| l.try_lock().is_err())
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let held_builds: BTreeSet<String> = notes
+                    .iter()
+                    .filter(|n| busy.contains(&n.key))
+                    .map(|n| n.build.clone())
+                    .collect();
+                let (projects, trees) = (self.projects_dir(), self.host.trees.clone());
+                let swept = maint::blocking(move || -> std::io::Result<()> {
+                    for build in crate::hub_dir::list(&projects)? {
+                        if !named.contains(&build) && !held_builds.contains(&build) {
+                            crate::hub_dir::remove(&projects, &build)?;
+                        }
+                    }
+                    for dir in crate::hub_dir::list(&trees.run_b)? {
+                        let Some(build) = dir.strip_prefix(BUILD_PREFIX) else {
+                            continue;
+                        };
+                        if !named.contains(build) {
+                            rundir::remove(&trees.run_b, &dir)?;
+                        }
+                    }
+                    for file in crate::hub_dir::list(&trees.logs)? {
+                        let Some(build) = file
+                            .strip_prefix(BUILD_PREFIX)
+                            .and_then(|f| f.strip_suffix(".log"))
+                        else {
+                            continue;
+                        };
+                        if !named.contains(build) {
+                            not_found_ok(std::fs::remove_file(trees.logs.join(&file)))?;
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
+                match swept {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        first.get_or_insert(io_error("cannot sweep the builds' directories", &e));
+                    }
+                    Err(e) => {
+                        first.get_or_insert(self.maint_error("the builds' directories", e));
+                    }
+                }
+            }
+            Err(e) => {
+                first.get_or_insert(e);
+            }
+        }
+        // What a write cut short left beside the records.
+        if let Ok(files) = crate::hub_dir::list(&self.records_dir()) {
+            for file in files.iter().filter(|f| f.ends_with(".new")) {
+                let _ = std::fs::remove_file(self.records_dir().join(file));
+            }
+        }
+        // The ids builds before this process may still use, read anew.
+        match self.left_uids(&live.client).await {
+            Ok(left) => {
+                let mine = lock(&self.builds.uids).clone();
+                self.builds
+                    .set_left(left.difference(&mine).copied().collect());
+            }
+            Err(e) => {
+                first.get_or_insert(e);
+            }
+        }
+        first
+    }
+}
+
+fn timed_out(timeout: Duration) -> Error {
+    Error::new(
+        ErrorCode::RestoreTimeout,
+        format!(
+            "the build did not finish within {} seconds. Raise the build time limit, or look at \
+             the build log for what it was doing",
+            timeout.as_secs()
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_builds_id_is_the_lowest_free_one() {
+        let builds = Builds::default();
+        assert_eq!(builds.take_uid((10, 12)), Some(10));
+        assert_eq!(builds.take_uid((10, 12)), Some(11));
+        builds.give_back(10);
+        assert_eq!(builds.take_uid((10, 12)), Some(10));
+        assert_eq!(builds.take_uid((10, 12)), Some(12));
+        assert_eq!(builds.take_uid((10, 12)), None);
+    }
+
+    /// [C138(8)] The ids builds before a restart may still use are not
+    /// taken until they are let go.
+    #[test]
+    fn the_ids_a_build_before_a_restart_left_are_reserved() {
+        let builds = Builds::default();
+        builds.set_left(BTreeSet::from([10, 11]));
+        assert_eq!(builds.take_uid((10, 12)), Some(12));
+        assert_eq!(builds.take_uid((10, 12)), None);
+        builds.give_back(11);
+        assert_eq!(builds.take_uid((10, 12)), Some(11));
+    }
+
+    #[test]
+    fn keys_are_64_hexadecimal_digits() {
+        assert!(is_key(&"ab".repeat(32)));
+        assert!(!is_key(&"AB".repeat(32)));
+        assert!(!is_key("ab"));
+    }
+
+    /// [C138(1)] The build's log is kept and passed on up to the cap, then
+    /// cut with one line saying so; nothing past the cap is kept.
+    #[test]
+    fn the_log_is_cut_at_its_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let (sink, lines) = LogSink::collect();
+        let mut state = LogState {
+            file: std::fs::File::create(&path).unwrap(),
+            kept: 0,
+            cut: false,
+            sink,
+        };
+        let mut pending = Vec::new();
+        state.take(b"first\nsec", &mut pending);
+        state.take(b"ond\n", &mut pending);
+        let chunk = vec![b'x'; 1 << 20];
+        for _ in 0..20 {
+            state.take(&chunk, &mut pending);
+        }
+        state.take(b"never kept\n", &mut pending);
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(size <= BUILD_LOG_CAP + 200, "{size}");
+        let text = std::fs::read(&path).unwrap();
+        assert!(String::from_utf8_lossy(&text).contains("the build's log is cut here"));
+        assert!(!String::from_utf8_lossy(&text).contains("never kept"));
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines[..2], ["first", "second"]);
+        assert!(lines.last().unwrap().contains("cut here"));
+        assert!(lines.iter().all(|l| l.len() <= LOG_LINE));
+    }
+}

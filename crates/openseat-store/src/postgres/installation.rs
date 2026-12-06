@@ -1,5 +1,5 @@
 //! The installation's id (stage 5, C45, C48): one row, made by migration
-//! 18. Advisory keys are computed from it (C36).
+//! 20. Advisory keys are computed from it (C36).
 
 use super::{PgStore, get, migrate, sql};
 use crate::model::InstallationPeek;

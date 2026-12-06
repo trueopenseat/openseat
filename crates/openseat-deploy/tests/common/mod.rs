@@ -16,7 +16,7 @@ use openseat_dispatch::{
 };
 use openseat_exec::env::{BuildSettings, EnvBuilder, Platform};
 use openseat_exec::fake::{Call, FakeBackend};
-use openseat_exec::set::{Backends, Named};
+use openseat_exec::set::{BackendState, Backends, Named, Records, StoredUid};
 use openseat_exec::{
     Backend, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Environments, InstanceRef,
     Interpreter, ListedInstance, LogSink, LogStream, ProbeResult, Protection, RunRef, Status,
@@ -31,7 +31,7 @@ use openseat_store::testing_postgres::StoreAt;
 use openseat_types::api::deployments::DeploymentLogEvent;
 use openseat_types::error::{ErrorCode, Result};
 use openseat_types::event::{Event, EventSink};
-use openseat_types::id::{BundleId, DeploymentId, InstanceId, SpaceId, UserId, VersionId};
+use openseat_types::id::{BundleId, DeploymentId, InstanceId, RunId, SpaceId, UserId, VersionId};
 use openseat_types::paths::Layout;
 use openseat_types::settings::{OperatorLimits, ServerDefaults};
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
@@ -126,6 +126,17 @@ pub struct Scripted {
     envs: Arc<Mutex<Option<Arc<EnvBuilder>>>>,
     /// The protections the backend's entry requires.
     required: Arc<Mutex<Vec<Protection>>>,
+    /// The runs whose status a Hub has asked for.
+    looked_at: Arc<Mutex<std::collections::HashSet<RunId>>>,
+    /// The runs whose start a Hub has asked for, held or not.
+    starts_asked: Arc<Mutex<std::collections::HashSet<RunId>>>,
+    /// Backend states the set of backends is told instead of the store's:
+    /// one the store never gives, such as a state that is not known.
+    said_states: Arc<Mutex<BTreeMap<String, BackendState>>>,
+    /// While set, a removal of a run never returns and removes nothing:
+    /// the Hub that asked for it stops there.
+    hold_removals: Arc<std::sync::atomic::AtomicBool>,
+    removals_held: Arc<AtomicUsize>,
 }
 
 impl Scripted {
@@ -137,7 +148,46 @@ impl Scripted {
             start_output: Arc::new(Mutex::new(Vec::new())),
             envs: Arc::new(Mutex::new(None)),
             required: Arc::new(Mutex::new(Vec::new())),
+            looked_at: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            starts_asked: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            said_states: Arc::new(Mutex::new(BTreeMap::new())),
+            hold_removals: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            removals_held: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// While held, every removal of a run asked from now on stops the Hub
+    /// that asked for it there: it never returns, and removes nothing.
+    pub fn hold_removals(&self, hold: bool) {
+        self.hold_removals.store(hold, Ordering::SeqCst);
+    }
+
+    /// How many removals of runs were held.
+    pub fn removals_held(&self) -> usize {
+        self.removals_held.load(Ordering::SeqCst)
+    }
+
+    /// Whether a Hub has asked how the run is doing: a Hub that started
+    /// it does so only once its start is over, the second look at the
+    /// backend's state after the start included.
+    pub fn looked_at(&self, run: RunId) -> bool {
+        self.looked_at.lock().unwrap().contains(&run)
+    }
+
+    /// The state the set of backends reads for the backend `name` from
+    /// now on, whatever the store says; `None` gives the store's again.
+    pub fn say_state(&self, name: &str, state: Option<BackendState>) {
+        let mut said = self.said_states.lock().unwrap();
+        match state {
+            Some(state) => said.insert(name.to_owned(), state),
+            None => said.remove(name),
+        };
+    }
+
+    /// Whether a Hub has asked the backend to start the run: with the
+    /// fake's starts held, the start is then under way inside the backend.
+    pub fn start_asked(&self, run: RunId) -> bool {
+        self.starts_asked.lock().unwrap().contains(&run)
     }
 
     /// The protections the backend requires from the next Hub process
@@ -179,6 +229,18 @@ impl Backend for Scripted {
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let mut held = self.hold_prepare.subscribe();
         let _ = held.wait_for(|held| !*held).await;
+        // As the environment builder does, under the key's lock, right
+        // before an environment built for another platform is moved aside:
+        // the check runs, and without one nothing is built in its place.
+        if Environments::platform_changed(&*self.envs(), &spec.key) == Some(true) {
+            let Some(check) = &spec.before_replacing else {
+                return Err(openseat_types::error::Error::new(
+                    openseat_types::error::ErrorCode::DeployUncheckedReplace,
+                    "built in place without a check",
+                ));
+            };
+            check.run().await?;
+        }
         Backend::prepare(&self.fake, spec, log).await
     }
     async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
@@ -227,10 +289,15 @@ impl Backend for Scripted {
         Backend::take_space(&self.fake, space).await
     }
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
+        self.starts_asked.lock().unwrap().insert(spec.run_id);
         Backend::start_run(&self.fake, spec).await
     }
     async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
+        self.looked_at.lock().unwrap().insert(run.run_id);
         Backend::run_status(&self.fake, run).await
+    }
+    async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
+        Backend::run_was_started(&self.fake, run).await
     }
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
         Backend::stop_run(&self.fake, run, grace).await
@@ -239,6 +306,10 @@ impl Backend for Scripted {
         Backend::finish_run(&self.fake, run, keep_output).await
     }
     async fn remove_run(&self, run: &RunRef) -> Result<()> {
+        if self.hold_removals.load(Ordering::SeqCst) {
+            self.removals_held.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
         Backend::remove_run(&self.fake, run).await
     }
     async fn hub_socket_dir(
@@ -253,6 +324,25 @@ impl Backend for Scripted {
     }
     async fn hub_socket_dirs(&self) -> Result<Vec<openseat_types::id::InstanceId>> {
         Backend::hub_socket_dirs(&self.fake).await
+    }
+    // It probes nothing and has no images.
+    async fn establish(&self) -> Result<Capabilities> {
+        Ok(Backend::capabilities(self))
+    }
+    async fn housekeeping(&self) -> Result<()> {
+        Ok(())
+    }
+    fn kind_version(&self) -> String {
+        String::new()
+    }
+    async fn establish_needed(&self, _last: Option<openseat_exec::LastEstablished>) -> bool {
+        true
+    }
+    fn attempts(&self) -> Option<Vec<openseat_types::helper_protocol::ProbeCheck>> {
+        None
+    }
+    async fn images(&self) -> Result<Vec<openseat_exec::FoundImage>> {
+        Backend::images(&self.fake).await
     }
 }
 
@@ -277,11 +367,48 @@ impl Environments for Scripted {
     ) -> Result<EnvironmentSpec> {
         Environments::plan_with_steps(&*self.envs(), plan, bundle_dir, space, steps, bundle)
     }
+    fn plan_on_image(
+        &self,
+        plan: &openseat_types::plan::EnvironmentPlan,
+        bundle_dir: &std::path::Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+        image: &openseat_exec::ImageUse,
+    ) -> Result<EnvironmentSpec> {
+        // As a kind with images plans (4.3-G): the image's interpreters,
+        // platform and uv; R and build steps refused as the `podman` kind
+        // refuses them (C138(10)), the only kind with images.
+        openseat_exec::podman::kind::build::plan_refused(plan, steps)?;
+        let envs = self.envs();
+        openseat_exec::env::plan_on_image(
+            envs.layout(),
+            envs.settings(),
+            plan,
+            bundle_dir,
+            space,
+            steps,
+            bundle,
+            image,
+        )
+    }
+    fn refused_on_image(
+        &self,
+        plan: &openseat_types::plan::EnvironmentPlan,
+        steps: &[openseat_types::plan::PlanStep],
+    ) -> Result<()> {
+        openseat_exec::podman::kind::build::plan_refused(plan, steps)
+    }
     fn platform_changed(&self, key: &str) -> Option<bool> {
         Environments::platform_changed(&*self.envs(), key)
     }
-    fn remove(&self, key: &str) -> Result<()> {
-        Environments::remove(&*self.envs(), key)
+    fn remove(
+        &self,
+        key: &str,
+        still_unused: Option<openseat_exec::ReplaceCheck>,
+    ) -> openseat_exec::backend::BoxFuture<'_, Result<()>> {
+        let (envs, key) = (self.envs(), key.to_owned());
+        Box::pin(async move { Environments::remove(&*envs, &key, still_unused).await })
     }
     fn resolve(
         &self,
@@ -298,24 +425,47 @@ impl Environments for Scripted {
         let envs = self.envs();
         Box::pin(async move { Environments::discard_resolution(&*envs, id).await })
     }
+    fn heal(&self, key: &str) -> openseat_exec::backend::BoxFuture<'_, Result<()>> {
+        let (envs, key) = (self.envs(), key.to_owned());
+        Box::pin(async move { Environments::heal(&*envs, &key).await })
+    }
+    fn heal_all(
+        &self,
+    ) -> openseat_exec::backend::BoxFuture<'_, Vec<(String, openseat_types::error::Error)>> {
+        let envs = self.envs();
+        Box::pin(async move { Environments::heal_all(&*envs).await })
+    }
 }
 
 /// The name of the one backend of these tests.
 pub const DEFAULT: &str = "default";
 
+/// What a test does as an event is recorded, in the task that records it.
+pub type OnEvent = Box<dyn Fn(&Event) + Send + Sync>;
+
 /// Keeps every event.
 #[derive(Default)]
 pub struct EventLog {
     events: Mutex<Vec<Event>>,
+    on_event: Mutex<Option<OnEvent>>,
 }
 
 impl EventSink for EventLog {
     fn record(&self, event: Event) {
+        if let Some(on_event) = &*self.on_event.lock().unwrap() {
+            on_event(&event);
+        }
         self.events.lock().unwrap().push(event);
     }
 }
 
 impl EventLog {
+    /// Calls `on_event` with each event as it is recorded, before it is
+    /// kept.
+    pub fn on_event(&self, on_event: Option<OnEvent>) {
+        *self.on_event.lock().unwrap() = on_event;
+    }
+
     pub fn all(&self) -> Vec<Event> {
         self.events.lock().unwrap().clone()
     }
@@ -413,6 +563,9 @@ pub struct Host {
     pub registry: Arc<Registry>,
     /// The dispatcher's options, such as the host's budget.
     pub dispatch: DispatchOptions,
+    /// Whether the deployer is given a check of `public` spaces that
+    /// lets every one through, as a deployer without a Hub is (C50).
+    pub allow_public: bool,
 }
 
 /// One Hub process as far as deploying goes.
@@ -426,6 +579,8 @@ pub struct Hub {
     pub events: Arc<EventLog>,
     pub dispatcher: Dispatcher,
     pub envs: Arc<EnvBuilder>,
+    /// The set of backends the deployer goes through.
+    pub backends: Arc<Backends>,
     pub deployer: Deployer<TestStore>,
     /// The content types the deployer plans with.
     pub registry: Arc<Registry>,
@@ -466,6 +621,30 @@ impl Hub {
             vec![("b", b.clone())],
         );
         // As a Hub's start records its backends.
+        hub.store
+            .sync_backends(
+                &[("a".into(), "test".into()), ("b".into(), "test".into())],
+                hub.now(),
+            )
+            .await
+            .unwrap();
+        (hub, b)
+    }
+
+    /// [`Hub::with_backends_a_and_b`] whose deployer was given no check
+    /// of `public` spaces and of unprotected backends.
+    pub async fn with_backends_a_and_b_unchecked() -> (Self, Scripted) {
+        let mut host = Self::host(Registry::builtin().unwrap()).await;
+        host.allow_public = false;
+        let b = Scripted::new(FakeBackend::new());
+        let hub = Self::on_set(
+            host,
+            config(),
+            build_settings(),
+            platform(),
+            "a",
+            vec![("b", b.clone())],
+        );
         hub.store
             .sync_backends(
                 &[("a".into(), "test".into()), ("b".into(), "test".into())],
@@ -529,6 +708,7 @@ impl Hub {
             user: user.id,
             registry: Arc::new(registry),
             dispatch: DispatchOptions::default(),
+            allow_public: true,
         }
     }
 
@@ -538,6 +718,13 @@ impl Hub {
         let mut host = Self::host(Registry::builtin().unwrap()).await;
         host.dispatch = dispatch;
         Self::on(host, config)
+    }
+
+    /// A Hub whose deployer was given no check of `public` spaces.
+    pub async fn without_public_check() -> Self {
+        let mut host = Self::host(Registry::builtin().unwrap()).await;
+        host.allow_public = false;
+        Self::on(host, config())
     }
 
     /// A Hub process on a host: the first one, or one started after
@@ -611,7 +798,10 @@ impl Hub {
             Backends::new(
                 set,
                 default,
-                Arc::new(StoreRecords::new(host.store.clone())),
+                Arc::new(SaidRecords {
+                    store: StoreRecords::new(host.store.clone()),
+                    said: host.backend.said_states.clone(),
+                }),
             )
             .unwrap(),
         );
@@ -626,7 +816,7 @@ impl Hub {
         let registry = host.registry.clone();
         let deployer = Deployer::new(Parts {
             store: host.store.clone(),
-            backends,
+            backends: backends.clone(),
             dispatcher: dispatcher.clone(),
             registry: host.registry.clone(),
             sealer: host.keys.sealer(),
@@ -636,6 +826,12 @@ impl Hub {
             layout: host.layout.clone(),
             config,
         });
+        // A deployer without a Hub lets every space be public, and every
+        // space move, explicitly.
+        if host.allow_public {
+            deployer.set_public_check(openseat_deploy::allow_public());
+            deployer.set_unprotected_check(openseat_deploy::allow_unprotected_moves());
+        }
         Self {
             layout: host.layout.clone(),
             store: host.store.clone(),
@@ -647,6 +843,7 @@ impl Hub {
             events,
             dispatcher,
             envs,
+            backends,
             deployer,
             registry,
         }
@@ -994,5 +1191,60 @@ impl Hub {
         assert_eq!(event.reason, Some(code));
         assert_eq!(event.detail["deployment"], ended.id.to_string());
         error
+    }
+}
+
+/// The store's records, with the states a test says in their place.
+struct SaidRecords {
+    store: StoreRecords<TestStore>,
+    said: Arc<Mutex<BTreeMap<String, BackendState>>>,
+}
+
+impl Records for SaidRecords {
+    fn space(&self, space: SpaceId) -> openseat_exec::BoxFuture<'_, Result<Option<String>>> {
+        self.store.space(space)
+    }
+    fn record_space<'a>(
+        &'a self,
+        space: SpaceId,
+        name: &'a str,
+    ) -> openseat_exec::BoxFuture<'a, Result<String>> {
+        self.store.record_space(space, name)
+    }
+    fn version(&self, version: VersionId) -> openseat_exec::BoxFuture<'_, Result<Option<String>>> {
+        self.store.version(version)
+    }
+    fn run(&self, run: RunId) -> openseat_exec::BoxFuture<'_, Result<Option<String>>> {
+        self.store.run(run)
+    }
+    fn environment<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> openseat_exec::BoxFuture<'a, Result<Option<String>>> {
+        self.store.environment(key)
+    }
+    fn state<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> openseat_exec::BoxFuture<'a, Result<Option<BackendState>>> {
+        let said = self.said.lock().unwrap().get(name).copied();
+        match said {
+            Some(state) => Box::pin(async move { Ok(Some(state)) }),
+            None => self.store.state(name),
+        }
+    }
+    fn container_uid(&self, space: SpaceId) -> openseat_exec::BoxFuture<'_, Result<Option<u32>>> {
+        self.store.container_uid(space)
+    }
+    fn allocate_container_uid(
+        &self,
+        space: SpaceId,
+        first: u32,
+        last: u32,
+    ) -> openseat_exec::BoxFuture<'_, Result<Option<u32>>> {
+        self.store.allocate_container_uid(space, first, last)
+    }
+    fn container_uids(&self) -> openseat_exec::BoxFuture<'_, Result<Vec<StoredUid>>> {
+        self.store.container_uids()
     }
 }

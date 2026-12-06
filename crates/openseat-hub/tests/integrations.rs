@@ -997,6 +997,7 @@ async fn with_a_version(f: &Fixture, space: model::Space) -> model::Space {
                 "region": { "type": "string", "default": "EMEA" }
             }))
             .unwrap(),
+            image_id: None,
         })
         .await
         .unwrap();

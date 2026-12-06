@@ -4,7 +4,7 @@
 //! These tests need uv on the `PATH`, Python at `/usr/local/bin/python3`
 //! and a network that reaches `pypi.org` and `files.pythonhosted.org`.
 
-use openseat_exec::backend::{Backend, EnvKind, Interpreter, LogSink};
+use openseat_exec::backend::{Backend, EnvKind, Interpreter, LogSink, ReplaceCheck};
 use openseat_exec::conformance::{Harness, http_get, wait_ready};
 use openseat_exec::env::{BuildSettings, RECORD_FILE};
 use openseat_exec::process::{ProcessBackend, TESTING_ONLY_WARNING};
@@ -55,6 +55,36 @@ fn settings() -> BuildSettings {
         }
     }
     settings
+}
+
+/// A `uv` that, but for `--version`, says it is inside (a file `inside`
+/// in `gate`) and waits until the file `release` is there (at most 120 s,
+/// then fails), before it runs the real one.
+fn gated_uv(gate: &Path) -> PathBuf {
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .unwrap();
+    let script = gate.join("uv");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             case \"$1\" in --version|-V) exec {uv} \"$@\";; esac\n\
+             : > {gate}/inside\n\
+             n=0\n\
+             while [ ! -e {gate}/release ]; do\n\
+               n=$((n + 1)); [ $n -gt 2400 ] && exit 1\n\
+               {sleep} 0.05\n\
+             done\n\
+             exec {uv} \"$@\"\n",
+            uv = find_uv().display(),
+            gate = gate.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
 }
 
 struct Fixture {
@@ -273,10 +303,12 @@ async fn an_environment_is_built_from_uv_lock_reused_and_imported_by_an_instance
         restarted.env_builder().platform_changed(&spec.key),
         Some(true)
     );
-    let respec = restarted
+    let mut respec = restarted
         .env_builder()
         .plan(&uv_plan(), &fixture.bundle, space)
         .unwrap();
+    // Nothing uses it here.
+    respec.before_replacing = Some(ReplaceCheck::new(|| Box::pin(async { Ok(()) })));
     let rebuilt = restarted.prepare(respec, LogSink::discard()).await.unwrap();
     assert!(!rebuilt.reused);
     assert_eq!(rebuilt.path, built.path);
@@ -307,7 +339,7 @@ async fn an_environment_is_built_from_uv_lock_reused_and_imported_by_an_instance
         .await
         .unwrap();
 
-    backend.env_builder().remove(&spec.key).unwrap();
+    backend.remove_environment(&spec.key, None).await.unwrap();
     assert!(!built.path.exists());
 }
 
@@ -670,11 +702,15 @@ async fn a_build_in_place_that_fails_or_is_cancelled_leaves_the_earlier_environm
     let mut hasty = settings();
     hasty.timeout = Duration::from_millis(1);
     let failing = fixture.backend(hasty.clone());
+    // A build in place goes ahead only with a check of what uses the
+    // environment; nothing does here.
     let again = || {
-        backend
+        let mut spec = backend
             .env_builder()
             .plan(&uv_plan(), &fixture.bundle, SpaceId::new())
-            .unwrap()
+            .unwrap();
+        spec.before_replacing = Some(ReplaceCheck::new(|| Box::pin(async { Ok(()) })));
+        spec
     };
     let err = failing
         .prepare(again(), LogSink::discard())
@@ -688,14 +724,31 @@ async fn a_build_in_place_that_fails_or_is_cancelled_leaves_the_earlier_environm
     );
     as_before(&failing);
 
-    // A build that is cancelled, as a backend that stops drops it.
-    let cancelled = fixture.backend(settings());
-    let cut = tokio::time::timeout(
-        Duration::from_millis(300),
-        cancelled.prepare(again(), LogSink::discard()),
-    )
-    .await;
-    assert!(cut.is_err(), "the build was still running");
+    // A build that is cancelled, as a backend that stops drops it: its uv
+    // waits at a gate the test holds, and the build is dropped once the
+    // test knows it is inside (never by racing a clock).
+    let gate = tempfile::tempdir().unwrap();
+    let gated = gated_uv(gate.path());
+    let mut held = settings();
+    held.uv = gated;
+    let cancelled = fixture.backend(held);
+    {
+        let build = cancelled.prepare(again(), LogSink::discard());
+        tokio::pin!(build);
+        let inside = gate.path().join("inside");
+        loop {
+            tokio::select! {
+                ended = &mut build => panic!("the build ended at the gate: {ended:?}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {
+                    if inside.exists() {
+                        break;
+                    }
+                }
+            }
+        }
+        // Dropped here, inside the gated step.
+    }
+    std::fs::write(gate.path().join("release"), "").unwrap();
     as_before(&cancelled);
 
     // A crash after the earlier environment was moved aside and before the

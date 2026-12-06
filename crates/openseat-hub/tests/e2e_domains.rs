@@ -1274,12 +1274,15 @@ fn check_warns_when_a_listed_suffix_is_also_the_suffix_of_the_hub_host() {
 /// viewers' tokens stop.
 #[test]
 fn in_host_mode_an_integration_for_viewers_needs_a_custom_domain_whenever_it_is_used() {
+    // The hosts of the template are listed so that making the integration
+    // does not depend on what this machine's resolver answers for them:
+    // nothing here calls them.
     let hub = started(Hub::with_config(|dir, port| {
         behind_proxy(
             dir,
             port,
             &format!("mode = \"host\"\nhost = \"{CONTENT_HOST}\""),
-        )
+        ) + "\n[integrations]\nallow_private_hosts = [\"api.github.com\", \"github.com\"]\n"
     }));
     let admin = hub.token("admin");
     let made = hub.api(

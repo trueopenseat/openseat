@@ -13,6 +13,14 @@ use openseat_types::id::{RunId, SpaceId, UserId, VersionId};
 use sqlx::postgres::PgRow;
 use std::collections::BTreeMap;
 
+/// The queued runs of a space that wait for a version not on the move's
+/// target take the version active there (C114).
+pub const MOVE_QUEUED_RUNS: &str = "UPDATE runs SET version_id = $1, version_number = $2, \
+     updated_at = $3, revision = revision + 1 \
+     WHERE space_id = $4 AND state = 'queued' AND trigger <> 'deploy' \
+       AND version_id IN (SELECT id FROM versions \
+           WHERE space_id = $4 AND (backend IS NULL OR backend <> $5))";
+
 /// The first statement of `sync_backends` for each backend: the key
 /// decides (kind R); a backend recorded already is left as it is.
 pub(crate) const ADD_BACKEND: &str = "INSERT INTO backends (name, kind, state, created_at,
@@ -230,7 +238,38 @@ impl BackendRepo for PgStore {
             if let Some(clash) = clashes.into_iter().next() {
                 return Ok(End::Rollback(AtStart::Clash(clash)));
             }
-            Ok(End::Commit(AtStart::Recorded { assigned }))
+            // An environment that has no backend still is given the
+            // default at every start, so that what is asked of its backend
+            // is never left unanswered (C124(4)), and the event says so
+            // (C129(4)).
+            let environments = tx
+                .execute(
+                    sql("UPDATE environments SET backend = $1 WHERE backend IS NULL")
+                        .bind(start.default),
+                )
+                .await?;
+            if environments > 0 {
+                let event = Event::new("backend.assigned", start.now).detail(serde_json::json!({
+                    "backend": start.default,
+                    "environments": environments,
+                }));
+                tx.execute(
+                    sql(
+                        "INSERT INTO events (id, created_at, space_id, actor_id, kind, reason,
+                            detail, source_addr)
+                         VALUES ($1, $2, NULL, NULL, $3, NULL, $4, NULL)",
+                    )
+                    .bind(event.id.to_string())
+                    .bind(event.created_at)
+                    .bind(event.kind.clone())
+                    .bind(event.detail.to_string()),
+                )
+                .await?;
+            }
+            Ok(End::Commit(AtStart::Recorded {
+                assigned,
+                environments,
+            }))
         })
     }
 
@@ -479,6 +518,33 @@ impl BackendRepo for PgStore {
             // A refusal of the update rolls back the backend's change too.
             let stored = super::spaces::update_space_in(tx, space).await?;
             Ok(End::Commit(stored))
+        })
+    }
+
+    async fn move_queued_runs(
+        &self,
+        space: SpaceId,
+        to: &str,
+        version: VersionId,
+        number: i64,
+        now: Millis,
+    ) -> StoreResult<u64> {
+        let (space, version) = (space.to_string(), version.to_string());
+        with_retry!(self, "move_queued_runs", |tx| {
+            // One statement whose condition is on the rows it changes: a
+            // run that left `queued` meanwhile is not changed. A version's
+            // backend is written once, with the version.
+            let changed = tx
+                .execute(
+                    sql(MOVE_QUEUED_RUNS)
+                        .bind(&version)
+                        .bind(number)
+                        .bind(now)
+                        .bind(&space)
+                        .bind(to),
+                )
+                .await?;
+            Ok(End::Commit(changed))
         })
     }
 

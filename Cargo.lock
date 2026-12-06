@@ -2733,6 +2733,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "openseat-shim",
  "openseat-types",
  "rustix",
  "serde",
@@ -2741,6 +2742,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tracing",
 ]
 
 [[package]]

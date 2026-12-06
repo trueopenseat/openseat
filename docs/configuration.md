@@ -202,7 +202,7 @@ What the Hub does in this mode:
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `uid_range` | two integers | `[61184, 65519]` | The first and the last user id the helper may give to spaces and builds. The first must be lower than the last and at least 1000. The range must not include 65534, 65535 or 4294967295. |
+| `uid_range` | two integers | `[61184, 65519]` | The first and the last user id the helper may give to spaces and builds. The first must be lower than the last and at least 1000. The range must not include 65534, 65535 or 4294967295. The default is also systemd's range for `DynamicUser=` services: the helper never chooses an id that systemd gave out, that has an account it did not make, or that a process holds, and writes its accounts early in the boot so that systemd sees them. For a new installation, choose a range outside systemd's and outside every account, for example `[200000, 299999]`, so that no dynamic user can ever be given a space's id; why, and what the helper does not see (a name service that asks a server itself), is in [platforms.md](platforms.md#differences-found-and-what-the-helper-does). An existing installation keeps its range. |
 | `require` | list of protections | all six | The protections the backend must report. If one is missing, the Hub starts, serves its API, and refuses every deployment with `isolation.protection_missing`. No name may appear twice. |
 
 The six protections are `fs_isolation`, `distinct_identity`,
@@ -685,11 +685,12 @@ of kind `systemd`.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `name` | text | none, required | Lower-case letters, digits and single `-`, starting with a letter and ending with a letter or a digit, at most 63 characters, unique. |
-| `kind` | `"systemd"` or `"process"` | none, required | See below. At most one entry may be of kind `systemd`. |
+| `kind` | `"systemd"`, `"podman"` or `"process"` | none, required | See below. At most one entry may be of kind `systemd`, and at most one of kind `podman`. |
 | `default` | true or false | `false` | The backend of a space that names none. Exactly one entry must have `default = true`, also when there is only one entry. |
 | `require` | list of protections | `[isolation] require` for `systemd`, none otherwise | The protections this backend must report, in place of `[isolation] require`. A `systemd` entry may not have it when `[isolation] require` is written too: keep one of the two. In effect from this release. |
 | `publishers` | list of group names | empty: everyone who may deploy | The Hub groups whose members may deploy to it. The default backend takes none. A deployment by anyone else, also a later deployment, a rollback or a followed deployment, fails with `403` `backend.not_allowed`. For a deployment by a rebuild, the space's owner is checked. |
-| `max_instances`, `max_memory` | integer, size | unset | The capacity of a kind that counts its own. Refused for `systemd` and `process`, which count in `[limits]`; `max_instances` is at least 1 and `max_memory` more than 0. |
+| `max_instances`, `max_memory` | integer, size | unset | The capacity of a kind that counts its own. Refused for `systemd`, `podman` and `process`, which count in `[limits]`; `max_instances` is at least 1 and `max_memory` more than 0. |
+| `podman` | table | the defaults below | Only on an entry of kind `podman`. See [`[backends.podman]`](#backendspodman). |
 
 ```toml
 [[backends]]
@@ -710,6 +711,95 @@ Kinds:
     runtime directory is `<data_dir>/run`, not `/run/openseat`. A space on
     it cannot be made `public`. The Hub warns at every start, in
     `openseat-hub check`, and in every deployment log.
+*   `podman`: each instance runs in a rootless Podman container, in an
+    image the operator configures in `[[images]]`. This release reads and
+    checks the configuration of the kind, and `openseat-hub containers
+    setup --print` takes its socket and runtime user from it; a Hub with a
+    `podman` entry does not start yet, as the kind itself comes in a later
+    release of stage 4.3.
+
+### `[backends.podman]`
+
+How the Hub reaches the runtime of the `podman` backend, and the
+container-side ids its containers run under. Every key is optional.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `socket` | absolute path | `"/run/openseat-podman/podman.sock"` | The socket of Podman's API. The set-up gives its directory, directly under `/run` and named `openseat-…`, to the runtime user. A plain path: no `.` or `..`, no other directory of the system or of the Hub, so rootful Podman's `/run/podman/podman.sock` is refused. |
+| `runtime_user` | user name | `"openseat-runtime"` | The user that runs Podman and serves the socket: lower-case letters, digits, `-` and `_`, starting with a letter or `_`, at most 32 characters. Not `root`, not the Hub's own user `openseat` and not `nobody`. |
+| `space_uids` | two integers | `[10000, 60000]` | The container-side ids of spaces, first and last, both included. Each space gets the lowest free one the first time anything is prepared for it, and keeps it. When the space is deleted its id is being released: it is given to no other space until everything the id owns has been removed from the host, and only then is it free again. |
+| `build_uids` | two integers | `[9000, 9999]` | The container-side ids of running builds, first and last. |
+| `api_timeout` | duration | `"10s"` | The time limit of one call of Podman's API: from 1 second to 10 minutes. |
+| `accept_version` | text | unset | A Podman version outside 4.9.x to run on anyway, exactly as `podman version` writes it. |
+
+Both ranges must lie within 1,000 to 65,535, must not hold 65,534
+(`nobody` in most images; images give the ids below 1,000 to their own
+system users), and must not overlap. The configuration applies the
+set-up's own rules when the file is read, by the same functions: the
+`socket` and `runtime_user` above, an accepted version as Podman writes
+it, and the Hub's directories (`server.data_dir`, `server.keys_dir` and
+its run directory) apart from the kind's (`/var/lib/openseat-podman`,
+`/run/openseat-ctr`, the socket's directory and the runtime user's home
+`/var/lib/openseat-runtime`). A range may be widened at any time, and the set-up need not
+be run again for it. It may not be changed so that an id the store holds
+falls outside `space_uids` or inside `build_uids`, also an id being
+released: the Hub then refuses to start the backend and names each space,
+and `openseat-hub check` says the same where it can read the data
+directory's database. The set-up
+sizes the kind's runtime directories for at most 50,001 space ids and
+1,000 build ids, so a larger range is refused. The build range must hold
+at least `[builds] concurrent` ids.
+
+The containers of the entry must fit in one list of Podman's answer, which
+the Hub reads whole: at most 936 containers. The Hub counts
+
+    2 × (limits.host_instances + limits.concurrent_runs + builds.concurrent) + 32
+
+each instance, run and build once, as many again for what a failed
+clean-up may leave until housekeeping removes it, and 32 for the kind's
+maintenance, probe and self-test containers. Every container the kind
+makes counts under one of these terms: the old and the new instance of a
+replacement are two instances (`limits.host_instances`), a document
+rendered at deployment is a run (`limits.concurrent_runs`), and a
+resolution or a lock takes a build's turn (`builds.concurrent`). Of those 32, at most 8 are
+maintenance containers that could not be removed: while 8 are left, no
+new maintenance starts until housekeeping removes them. The other 24 are
+for maintenance under way, probes and self-tests at once; the checks of
+images at a start run one at a time, so that they take one of these
+places whatever the number of `[[images]]`. With the defaults that is
+2 × (200 + 4 + 2) + 32 = 444. A configuration whose count is above 936 is
+refused at start, with each term in the message; lower
+`limits.host_instances` first.
+
+## `[[images]]`
+
+The images that content of the `podman` backend runs in. A Hub with a
+`podman` entry needs at least one, and may have at most 16: at each start
+the kind resolves every reference and examines each new image id, and
+sixteen keep that walk and the administrators' list of images short. The Hub never pulls or removes an
+image: load or pull it yourself, as the runtime user.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `name` | text | none, required | How a project file names it: lower-case letters, digits and single `-`, at most 63 characters, unique. |
+| `reference` | text | none, required | How Podman finds it, in one of three forms: a name with a tag (`localhost/openseat-base:1`, `registry.example.com:5000/team/python:3.12`), a name with a digest (`…@sha256:` and 64 hexadecimal digits), or an image id (64 hexadecimal digits, with or without `sha256:`). A name is an optional registry (a host name with a `.` or a port, or `localhost`) and lower-case path components; a name without a tag, a URL, and a user name or password in the reference are refused. |
+| `python`, `r` | lists of `{ version, path }` | empty | The interpreters inside the image, as in `[[interpreters.python]]`. A path is absolute. |
+| `tools` | table of paths | empty | The tools inside the image, by name: the directory that holds each tool's program, an absolute path. |
+| `r_platform` | text | unset | `repositories.r_platform` for this image. |
+
+```toml
+[[backends]]
+name = "containers"
+kind = "podman"
+
+[[images]]
+name = "default"
+reference = "localhost/openseat-base:1"
+python = [{ version = "3.12", path = "/usr/bin/python3.12" }]
+```
+
+A Hub whose only backend of a real kind is `podman` needs no
+`[[interpreters.python]]` or `[[interpreters.r]]` of its own host.
 
 ### Which backend a space is on
 
@@ -741,6 +831,12 @@ change is recorded as the event `backend.state_changed`.
 | `open` | Yes | Run, and deploy as usual. |
 | `closed` | No: a first deployment fails with `backend.closed` | Go on: instances serve, runs run, redeployments, rollbacks and rebuilds work. |
 | `stopped` | No | Its instances, runs and builds under way are stopped; a build is not waited for. Its spaces answer `503` `backend.stopped` on the Hub's error page, and deployments, runs and rebuilds of them fail with `backend.stopped`. `open` starts them again. |
+
+A Hub that starts while a backend is `stopped` cancels the runs it finds
+still going on it. When the database refuses to record such a cancel, the
+Hub starts all the same, tries the cancel again about once a second until
+it is recorded, and lists the run under `warnings` in `openseat admin
+status` meanwhile, with how often it tried and why the last try failed.
 
 The default backend cannot be closed (`409` `backend.is_default`): move
 `default = true` to another entry first. It can be stopped. A new space
@@ -825,11 +921,25 @@ whatever socket it is given.
 | `allow_unprotected` | true or false | `false` | For a test on this machine only. A Hub with an unprotected backend (see [`safeguards.backend_unprotected`](troubleshooting.md#safeguardsbackend_unprotected)) withholds external tokens and refuses to store secrets, integrations and connections; this key lifts that, so that every publisher gets every external token. It is accepted only with a loopback `server.listen` and `server.hub_host = "localhost"` or another loopback name. It also lifts the refusal to start over stored secrets, integrations and connections and over credential files. Every start logs a warning while it is set. |
 
 On a Hub with a `process` backend, content runs as the Hub's user. The
-configuration file and its directory must then not be writable by that
-user: content could set `allow_unprotected` for the next start. Make
-them root's, writable by root alone; `openseat-hub check` warns when the
-Hub's user (the owner of `server.data_dir`) can change or replace the
-file. The container image's configuration is root's already.
+configuration file and every directory above it must then not be
+writable by that user: content could set `allow_unprotected` for the
+next start. Make them root's, writable by root alone. `openseat-hub
+check`, the start log and the warnings of `openseat admin status` warn
+when the Hub's user (the owner of `server.data_dir`, with its primary and
+supplementary groups) can change the file, or replace it, a symbolic
+link on the way to it, or a directory on the way from the root. The
+same warning is given when a backend is found missing
+`distinct_identity`. The container image's configuration is root's
+already.
+
+What the warning reads is the owner, group and mode of each file and
+directory; POSIX ACLs are not read, so a write right given by an ACL is
+not seen. Run by root, `check` reads the Hub's user's groups from
+`/etc/passwd` and `/etc/group`: groups from NSS (LDAP, sssd), from the
+unit (`SupplementaryGroups=`) or of a `DynamicUser=` are not seen, and
+`check` says so when the user is not in those files. The start log uses
+the running Hub's own groups. A file or directory that cannot be read
+is named in the warning, not taken as not writable.
 
 A backend is *unprotected* when its probe or its declarations establish,
 for instances or for builds, `distinct_identity` missing or partial, or

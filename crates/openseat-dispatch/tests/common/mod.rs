@@ -99,6 +99,9 @@ impl Backend for Scripted {
     ) -> Result<openseat_types::spec::RunStatus> {
         Backend::run_status(&self.fake, run).await
     }
+    async fn run_was_started(&self, run: &openseat_exec::RunRef) -> Option<bool> {
+        Backend::run_was_started(&self.fake, run).await
+    }
     async fn stop_run(&self, run: &openseat_exec::RunRef, grace: Duration) -> Result<()> {
         Backend::stop_run(&self.fake, run, grace).await
     }
@@ -125,6 +128,37 @@ impl Backend for Scripted {
     async fn hub_socket_dirs(&self) -> Result<Vec<openseat_types::id::InstanceId>> {
         Backend::hub_socket_dirs(&self.fake).await
     }
+    // It moves no spaces, probes nothing and has no images.
+    async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {
+        let _ = space;
+        Err(openseat_exec::error::unsupported("space_data_empty"))
+    }
+    async fn hand_over_space(&self, space: SpaceId) -> Result<()> {
+        let _ = space;
+        Err(openseat_exec::error::unsupported("hand_over_space"))
+    }
+    async fn take_space(&self, space: SpaceId) -> Result<PathBuf> {
+        let _ = space;
+        Err(openseat_exec::error::unsupported("take_space"))
+    }
+    async fn establish(&self) -> Result<Capabilities> {
+        Ok(Backend::capabilities(self))
+    }
+    async fn housekeeping(&self) -> Result<()> {
+        Ok(())
+    }
+    fn kind_version(&self) -> String {
+        String::new()
+    }
+    async fn establish_needed(&self, _last: Option<openseat_exec::LastEstablished>) -> bool {
+        true
+    }
+    fn attempts(&self) -> Option<Vec<openseat_types::helper_protocol::ProbeCheck>> {
+        None
+    }
+    async fn images(&self) -> Result<Vec<openseat_exec::FoundImage>> {
+        Ok(Vec::new())
+    }
 }
 
 impl Environments for Scripted {
@@ -139,8 +173,57 @@ impl Environments for Scripted {
     fn platform_changed(&self, key: &str) -> Option<bool> {
         Environments::platform_changed(&self.fake, key)
     }
-    fn remove(&self, key: &str) -> Result<()> {
-        Environments::remove(&self.fake, key)
+    fn plan_with_steps(
+        &self,
+        plan: &openseat_types::plan::EnvironmentPlan,
+        bundle_dir: &std::path::Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+    ) -> Result<EnvironmentSpec> {
+        openseat_exec::backend::plan_then_steps(self, plan, bundle_dir, space, steps, bundle)
+    }
+    fn plan_on_image(
+        &self,
+        plan: &openseat_types::plan::EnvironmentPlan,
+        bundle_dir: &std::path::Path,
+        space: SpaceId,
+        steps: &[openseat_types::plan::PlanStep],
+        bundle: &str,
+        image: &openseat_exec::ImageUse,
+    ) -> Result<EnvironmentSpec> {
+        let _ = (plan, bundle_dir, space, steps, bundle, image);
+        Err(openseat_exec::backend::no_images())
+    }
+    fn remove(
+        &self,
+        key: &str,
+        still_unused: Option<openseat_exec::ReplaceCheck>,
+    ) -> openseat_exec::BoxFuture<'_, Result<()>> {
+        Environments::remove(&self.fake, key, still_unused)
+    }
+    // Nothing it builds is cut off, and it chooses no versions.
+    fn heal(&self, key: &str) -> openseat_exec::BoxFuture<'_, Result<()>> {
+        let _ = key;
+        Box::pin(async { Ok(()) })
+    }
+    fn heal_all(&self) -> openseat_exec::BoxFuture<'_, Vec<(String, Error)>> {
+        Box::pin(async { Vec::new() })
+    }
+    fn resolve(
+        &self,
+        request: openseat_exec::env::ResolveRequest,
+        log: LogSink,
+    ) -> openseat_exec::BoxFuture<'_, Result<openseat_exec::env::Resolved>> {
+        let _ = (request, log);
+        Box::pin(async { Err(openseat_exec::backend::cannot_resolve()) })
+    }
+    fn discard_resolution(
+        &self,
+        id: openseat_types::id::BuildId,
+    ) -> openseat_exec::BoxFuture<'_, Result<()>> {
+        let _ = id;
+        Box::pin(async { Ok(()) })
     }
 }
 

@@ -11,7 +11,9 @@
 //! base 256.
 //!
 //! Both sides apply the tree rules of [`crate::walk`]: `pack` walks the
-//! tree by them; `unpack` refuses, naming the entry, a name that is
+//! tree by them, and refuses a tree whose sparse files hold more than
+//! [`MAX_HOLES`] bytes of holes together (the archive has no sparse
+//! entries, so a hole is written out as zeros); `unpack` refuses, naming the entry, a name that is
 //! absolute, holds `..`, `.`, an empty part, a NUL or a control
 //! character, an entry beneath a link or a file, a name already made, an
 //! entry of another kind, a set-id bit, and more levels, entries or bytes
@@ -31,6 +33,15 @@
 
 pub use crate::{Limits, Refusal, Summary};
 
+/// The file a refused `maint pack` writes beside the archive's name, in
+/// the operation directory: the refusal, one line of at most
+/// [`REFUSAL_MAX`] characters, for the Hub (a maintenance container has no
+/// log).
+pub const REFUSAL: &str = "refusal";
+
+/// The most characters of a refusal written to [`REFUSAL`].
+pub const REFUSAL_MAX: usize = 1024;
+
 use crate::names;
 use crate::walk::{self, Kind};
 use rustix::fs::{FileType, Gid, Mode, OFlags, Timespec, Timestamps, Uid};
@@ -43,6 +54,10 @@ const BLOCK: usize = 512;
 pub const MAX_NAME: usize = 255;
 /// The longest target of a link a header holds.
 pub const MAX_LINK: usize = 100;
+/// The most bytes of holes, in all the sparse files of a tree together,
+/// that `pack` writes out as zeros: past it the tree is refused, so that
+/// an archive is never much larger than what the tree really occupies.
+pub const MAX_HOLES: u64 = 64 * 1024 * 1024;
 /// The largest modification time an 11-digit octal field holds.
 const MAX_TIME: i64 = 0o777_7777_7777;
 
@@ -133,6 +148,7 @@ pub fn pack(
     limits: Limits,
 ) -> Result<Summary, Refusal> {
     let zeros = [0u8; BLOCK];
+    let mut holes = 0u64;
     let summary = walk::visit(tree, limits, &mut |entry| {
         let shown = entry.shown();
         let mut name = Vec::new();
@@ -159,6 +175,8 @@ pub fn pack(
                 let h = header(&name, b'5', mode, 0, mtime, &[]).ok_or_else(too_long)?;
                 write_all(out, &h, &shown)
             }
+            // Never given by a walk with the archive's rules.
+            Kind::Socket => Err(entry.refuse("is a socket, a pipe or a device")),
             Kind::Link => {
                 let target = rustix::fs::readlinkat(entry.parent, entry.name, Vec::new())
                     .map_err(|e| entry.refuse(format!("cannot be read: {e}")))?;
@@ -177,6 +195,17 @@ pub fn pack(
             Kind::File => {
                 let file = walk::open_file(entry)?;
                 let size = walk::size_of(entry.stat);
+                let allowed = MAX_HOLES.saturating_sub(holes);
+                match holes_in(file.as_fd(), entry.stat, size, allowed) {
+                    Ok(Some(found)) => holes = holes.saturating_add(found),
+                    Ok(None) => {
+                        return Err(entry.refuse(format!(
+                            "is a sparse file: the tree's holes come to more than the \
+                             {MAX_HOLES} bytes an archive writes out"
+                        )));
+                    }
+                    Err(e) => return Err(entry.refuse(format!("cannot be read: {e}"))),
+                }
                 let h = header(&name, b'0', mode, size, mtime, &[]).ok_or_else(too_long)?;
                 write_all(out, &h, &shown)?;
                 let mut source = std::fs::File::from(file).take(size);
@@ -194,6 +223,48 @@ pub fn pack(
     out.flush()
         .map_err(|e| Refusal::new("", format!("the archive cannot be written: {e}")))?;
     Ok(summary)
+}
+
+/// The bytes of holes in the open file of `size` bytes, found with
+/// `SEEK_DATA` and `SEEK_HOLE`; `None` once they are more than `allowed`.
+/// A file with as many blocks as bytes has none and is not looked at
+/// further; a file system that cannot tell says the whole file is data.
+/// Leaves the file at its start.
+fn holes_in(
+    file: BorrowedFd<'_>,
+    stat: &rustix::fs::Stat,
+    size: u64,
+    allowed: u64,
+) -> io::Result<Option<u64>> {
+    let blocks = u64::try_from(stat.st_blocks)
+        .unwrap_or(0)
+        .saturating_mul(512);
+    if blocks >= size {
+        return Ok(Some(0));
+    }
+    let mut at = 0u64;
+    let mut holes = 0u64;
+    while at < size {
+        let data = match rustix::fs::seek(file, rustix::fs::SeekFrom::Data(at)) {
+            Ok(data) => data.min(size),
+            // No data after `at`: the rest is a hole.
+            Err(Errno::NXIO) => size,
+            Err(e) => return Err(e.into()),
+        };
+        holes = holes.saturating_add(data - at);
+        if holes > allowed {
+            return Ok(None);
+        }
+        if data >= size {
+            break;
+        }
+        at = rustix::fs::seek(file, rustix::fs::SeekFrom::Hole(data))?.min(size);
+        if at <= data {
+            break;
+        }
+    }
+    rustix::fs::seek(file, rustix::fs::SeekFrom::Start(0))?;
+    Ok(Some(holes))
 }
 
 /// A number of a header: octal digits after optional spaces, ended by a
@@ -449,25 +520,23 @@ pub fn unpack_as(
                 close(open, owner, |why| Refusal::new(name.clone(), why))?;
             }
         }
-        for part in dirs.iter().skip(common) {
+        // Every directory an entry lies in is one the archive made and
+        // has not left: the target was empty, and a directory the archive
+        // has left already has its owner and mode, so nothing more is
+        // written into it.
+        if let Some(part) = dirs.get(common) {
             let parent = stack.last().map_or(into, |open| open.fd.as_fd());
-            let fd =
-                rustix::fs::openat(parent, *part, walk::DIR_FLAGS, Mode::empty()).map_err(|e| {
-                    match e {
-                        Errno::NOENT => refuse(
-                            "lies in a directory the archive has not made before it".to_owned(),
-                        ),
-                        Errno::LOOP | Errno::NOTDIR => {
-                            refuse("lies beneath a link or a file".to_owned())
-                        }
-                        e => refuse(format!("cannot be reached: {e}")),
+            return Err(
+                match rustix::fs::statat(parent, *part, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) if walk::file_type(&stat) == FileType::Directory => {
+                        refuse("lies in a directory the archive has left already".to_owned())
                     }
-                })?;
-            stack.push(Open {
-                name: part.to_vec(),
-                fd,
-                mode: None,
-            });
+                    Ok(_) => refuse("lies beneath a link or a file".to_owned()),
+                    Err(_) => {
+                        refuse("lies in a directory the archive has not made before it".to_owned())
+                    }
+                },
+            );
         }
         let parent = stack.last().map_or(into, |open| open.fd.as_fd());
         let made = |e: Errno| match e {
@@ -490,6 +559,8 @@ pub fn unpack_as(
                 });
                 summary.directories += 1;
             }
+            // An archive's header never names a socket.
+            Kind::Socket => return Err(refuse("is a socket, a pipe or a device".to_owned())),
             Kind::Link => {
                 if h.link.is_empty() {
                     return Err(refuse("is a link to nothing".to_owned()));

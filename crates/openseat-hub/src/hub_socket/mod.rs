@@ -316,12 +316,30 @@ impl HubSockets {
         state: Option<String>,
     ) -> io::Result<PathBuf> {
         let socket = place.dir.join(HUB_SOCKET_NAME);
+        // A directory whose access list names the space's user (the
+        // `podman` kind's): the socket gets the mode a new one gets at the
+        // instance's start, 0600 and `u:<space>:rw`, also when the Hub
+        // binds it again for a running instance (C91, C134(7)). A list
+        // that cannot be read fails the bind: the socket is never left
+        // open to all (C137(2)).
+        let given = gives_to(&place.dir, place.peer_uid, |dir| {
+            openseat_exec::podman::rundir::read_acl(dir, "system.posix_acl_access")
+        })?;
         clear_stale(&socket)?;
         let listener = UnixListener::bind(&socket)?;
-        // The directory decides who can connect; the helper gives it to
-        // the space's group. The socket itself is open, because the Hub
-        // (with its umask of 0077) cannot give a file to another group.
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))?;
+        if given {
+            openseat_exec::podman::rundir::open_socket_to(
+                &place.dir,
+                HUB_SOCKET_NAME,
+                place.peer_uid,
+            )?;
+        } else {
+            // The directory decides who can connect; the helper gives it
+            // to the space's group. The socket itself is open, because the
+            // Hub (with its umask of 0077) cannot give a file to another
+            // group.
+            std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))?;
+        }
         let context = Arc::new(UnitContext {
             instance: instance.clone(),
             space,
@@ -411,6 +429,29 @@ impl HubSockets {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the directory's access list, as `read` gives it, has an entry
+/// for the user `uid`. No list (or a file system without lists) is no
+/// entry; any other error, or a list that is not one, is an error: not
+/// seen is not "not given" (C137(2)).
+fn gives_to(dir: &Path, uid: u32, read: impl Fn(&Path) -> io::Result<Vec<u8>>) -> io::Result<bool> {
+    use openseat_exec::podman::rundir;
+    let list = match read(dir) {
+        Ok(list) => list,
+        Err(e)
+            if [rustix::io::Errno::NODATA, rustix::io::Errno::OPNOTSUPP]
+                .iter()
+                .any(|n| e.raw_os_error() == Some(n.raw_os_error())) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    let users = rundir::named_users(&list).ok_or_else(|| {
+        io::Error::other("the directory's access-control list cannot be read as one")
+    })?;
+    Ok(users.iter().any(|(id, _)| *id == uid))
 }
 
 /// Removes a socket or a file left where the socket goes, without
@@ -735,6 +776,66 @@ mod tests {
         assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
         sockets.release(&unit);
         assert!(!sockets.is_bound(&unit));
+    }
+
+    /// [C91, C134(7), F14] A directory whose access list names the
+    /// space's user (the `podman` kind's): the socket, bound again as at
+    /// an adoption, gets 0600 and `u:<space>:rw`, as a new one gets at the
+    /// instance's start. Mutation caught: the bind leaving 0666.
+    #[tokio::test]
+    async fn a_socket_in_a_directory_given_to_the_space_is_the_spaces_alone() {
+        use openseat_exec::podman::rundir;
+        let dir = tempfile::tempdir().unwrap();
+        let me = rustix::process::geteuid().as_raw();
+        let space = me.wrapping_add(7);
+        rustix::fs::setxattr(
+            dir.path(),
+            "system.posix_acl_access",
+            &rundir::acl(7, &[(space, 1)]),
+            rustix::fs::XattrFlags::empty(),
+        )
+        .unwrap();
+        let sockets = Arc::new(HubSockets::new());
+        let unit = InstanceId::new();
+        let place = HubSocketPlace {
+            dir: dir.path().to_owned(),
+            peer_uid: space,
+        };
+        for _ in 0..2 {
+            let socket = sockets
+                .bind(&place, &unit, SpaceId::new(), VersionId::new(), None)
+                .unwrap();
+            let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
+            // The group class shows the access list's mask.
+            assert_eq!(mode & 0o707, 0o600, "{mode:o}");
+            let list = rundir::read_acl(&socket, "system.posix_acl_access").unwrap();
+            assert_eq!(rundir::named_users(&list).unwrap(), [(space, 6)]);
+        }
+        sockets.release(&unit);
+    }
+
+    /// [C137(2), F5 of the second review of 4.3-F] An access list that
+    /// cannot be read fails the bind, and nothing is left open to all; no
+    /// list at all is a directory not given to anyone. Mutation caught:
+    /// an error read as "not given" (the socket is then 0666).
+    #[tokio::test]
+    async fn an_access_list_that_cannot_be_read_fails_the_bind() {
+        let dir = tempfile::tempdir().unwrap();
+        let errno = |n: rustix::io::Errno| {
+            move |_: &Path| -> io::Result<Vec<u8>> {
+                Err(io::Error::from_raw_os_error(n.raw_os_error()))
+            }
+        };
+        assert!(!gives_to(dir.path(), 7, errno(rustix::io::Errno::NODATA)).unwrap());
+        assert!(!gives_to(dir.path(), 7, errno(rustix::io::Errno::OPNOTSUPP)).unwrap());
+        for n in [
+            rustix::io::Errno::ACCESS,
+            rustix::io::Errno::IO,
+            rustix::io::Errno::NOMEM,
+        ] {
+            assert!(gives_to(dir.path(), 7, errno(n)).is_err(), "{n:?}");
+        }
+        assert!(gives_to(dir.path(), 7, |_| Ok(vec![9])).is_err());
     }
 
     #[tokio::test]

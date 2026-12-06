@@ -20,7 +20,8 @@
   "unsetenvall": true,
   "env": {
     "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    "LANG": "C.UTF-8"
+    "LANG": "C.UTF-8",
+    "HOME": "/var/lib/openseat-podman/data/bundles/7c9e6679-7425-40de-944b-e07fc1f90ae7/9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
   },
   "env_host": false,
   "httpproxy": false,
@@ -78,6 +79,34 @@
         "nosuid",
         "nodev"
       ]
+    },
+    {
+      "destination": "/var/lib/openseat-podman",
+      "options": [
+        "ro",
+        "nosuid",
+        "nodev",
+        "noexec",
+        "notmpcopyup",
+        "mode=0755",
+        "size=65536"
+      ],
+      "source": "tmpfs",
+      "type": "tmpfs"
+    },
+    {
+      "destination": "/run/openseat-ctr",
+      "options": [
+        "ro",
+        "nosuid",
+        "nodev",
+        "noexec",
+        "notmpcopyup",
+        "mode=0755",
+        "size=65536"
+      ],
+      "source": "tmpfs",
+      "type": "tmpfs"
     },
     {
       "destination": "/var/lib/openseat-podman/data/bundles/7c9e6679-7425-40de-944b-e07fc1f90ae7/9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
@@ -192,5 +221,18 @@
     "."
   ],
   "hostadd": [],
-  "restart_policy": "no"
+  "restart_policy": "no",
+  "oom_score_adj": 500,
+  "r_limits": [
+    {
+      "type": "nofile",
+      "soft": 18446744073709551615,
+      "hard": 18446744073709551615
+    },
+    {
+      "type": "nproc",
+      "soft": 18446744073709551615,
+      "hard": 18446744073709551615
+    }
+  ]
 }

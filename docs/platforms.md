@@ -197,6 +197,94 @@ Not tried: aarch64, Podman, Kubernetes, a host directory as the volume.
     and the file of the `rockylinux:9` image lists it. The
     helper now warns at its start when the file does not list it, instead
     of leaving it to the first unit to fail with status 217.
+    The helper writes the account when it chooses an id. The records are
+    in `/run`, which a reboot empties: the package's unit
+    `openseat-helper-accounts.service` writes them again early in the
+    boot, before `sysinit.target`, so before any service with
+    `DynamicUser=` and the default dependencies can start; the helper
+    writes them again when it starts, too. Every writer of the accounts,
+    the helper's start paths included, holds one lock file,
+    `/run/userdb/.openseat-helper.lock`, only while it reads or writes
+    accounts, never through a walk of a tree or another long step. It
+    waits for it at most 10 seconds; the helper then answers "busy", and
+    the message says what the holder noted it was doing. The unit is
+    ordered after the local file systems only and requires no mount, so
+    a data directory on a network mount makes no ordering cycle at boot.
+    It runs when one of the directories that hold the stored ids
+    (`spaces`, `builds`, `envs` and `moving` of the data directory) is not
+    empty, and is skipped otherwise: on a new host, or while a network
+    data directory is not mounted yet and its mount point holds only the
+    empty directories of the package's `tmpfiles.d`. Neither the unit nor
+    the helper is ordered after such a mount, and the helper may start
+    before it too. So the unit does not cover a data directory that is
+    not mounted by `local-fs.target` (a network or `nofail` mount: keep
+    `server.data_dir` on a local file system, or restart the helper once
+    the mount is there), nor services without the default dependencies
+    that use dynamic users. Its conditions name `/var/lib/openseat`, the
+    packaged default. An installation with another `server.data_dir` adds
+    a drop-in (`systemctl edit openseat-helper-accounts.service`). An
+    empty `Condition…=` line removes every condition, so the drop-in
+    names them all again:
+
+    ```
+    [Unit]
+    ConditionDirectoryNotEmpty=
+    ConditionPathExists=/etc/openseat/hub.toml
+    ConditionDirectoryNotEmpty=|/srv/openseat/spaces
+    ConditionDirectoryNotEmpty=|/srv/openseat/builds
+    ConditionDirectoryNotEmpty=|/srv/openseat/envs
+    ConditionDirectoryNotEmpty=|/srv/openseat/moving
+    [Service]
+    ReadWritePaths=-/srv/openseat
+    ```
+
+    Every start of a unit of a space checks the space's id again in any
+    case. It does not choose an id that the name service resolves to an
+    account it did not make, that systemd gave to a dynamic user
+    (`/run/systemd/dynamic-uid/`), or that a live process holds; it asks
+    the name service through `getent`, with a time limit of 10 seconds and
+    at most 1 MiB of answer. An answer other than "found" or "not found"
+    refuses the choice. Before it starts a unit of a space it checks the
+    space's id again: given to a dynamic user, or held by a process outside
+    the space's own units, the start is refused with the id and what holds
+    it. It needs to see the processes of every user. With `/proc` mounted
+    with `hidepid=` alone it does: the group that may see every process
+    is then 0 (`gid=` unset), and the helper runs as root with group 0.
+    With `hidepid=` and `gid=<group>` it does not (it has no
+    `CAP_SYS_PTRACE`, and is not given it: that would let it trace any
+    process), and moves, new spaces and builds, starts and removals of
+    spaces are refused with what to change: give the helper's unit that
+    group, with `SupplementaryGroups=<group>` in a drop-in for
+    `openseat-helper.service` (`systemctl edit openseat-helper.service`).
+    `subset=pid` hides no process. Tried on Linux 6.18 with a separate
+    mount of `/proc` and the capabilities of the helper's unit.
+    **What the helper does not see.** The helper's unit has no network
+    (`IPAddressDeny=any`). A name service that `/etc/nsswitch.conf` names
+    and that asks a server itself, such as `ldap` (`libnss-ldap`) or `nis`,
+    cannot answer it, so an account of such a service is not seen and its
+    id may be given to a space. Services that ask a local daemon (`sss`,
+    `systemd`, `files` and the other local ones) are seen.
+    `openseat-hub check` warns when the file names another source.
+    **The range on a new installation.** The default `uid_range`,
+    `[61184, 65519]`, is also systemd's range for dynamic users. The
+    helper keeps out of systemd's way as above, and the host tests show
+    that systemd, asked for dynamic users many times after the helper
+    chose ids, never gives one of them; a reboot with the early unit has
+    not been tried on a host. On a new installation choose a range of its
+    own, outside systemd's and outside every account, for example
+    `[200000, 299999]`: then nothing of systemd can ever be given a
+    space's id. An existing installation keeps its range: changing it
+    gives the spaces new ids only when they are moved.
+*   **No kernel keyrings for content.** On the `systemd` kind, no unit
+    that runs content (instances, builds, runs and the probe) can use the
+    kernel's keyrings: `keyctl`, `add_key` and `request_key` fail with
+    `EPERM`, as the other refused calls do (`SystemCallFilter=~@keyring`
+    after `@system-service`). The kernel keeps a keyring for each user
+    id, shared by every process of it and outliving its units, and the
+    helper gives a space's id to another space once the first is gone.
+    Software that keeps credentials in a kernel keyring (for example a
+    Kerberos ticket cache of type `KEYRING`) must keep them in a file
+    instead.
 *   **Ubuntu 26.04 confines `pasta` by AppArmor**, and its profile does
     not allow the namespaces of the Hub (above). The package now ships a
     profile of its own, `/etc/apparmor.d/openseat-pasta`: the rules of
@@ -234,6 +322,48 @@ unpacking environments, checking a finished build, removing trees) by
 rules that refuse links leading out, devices, set-id files, hard links and
 trees too deep or too large, naming the entry. `shim selftest` prints what
 an image is; `shim probe` makes the attempts of the protection probes.
+
+**Maintenance containers** (stage 4, piece 4.3-M). The Hub makes them in
+the `podman` kind's trees, where it cannot write itself: the categories
+under `data`, a space's data directory, a run's directory, a bundle
+unpacked from the Hub's archive, an environment made read-only, a
+runtime directory emptied (`shim maint clear`, which removes every entry
+and leaves the directory), and a tree removed. A directory is made only
+after `shim maint check-dir` (read-only) found it absent (status 3) or of
+the right owner and group with another mode (status 5); `mkdir` then makes
+it, or sets its mode back. Something else there (not a directory, a link,
+another owner or group: status 4) is never taken. The checks look at the
+owner, the group and the type, never the mode, because a space may change
+the modes of its own directories.
+
+A space's trees are removed only after these checks, each read-only
+(`shim maint owns`):
+
+*   its data directory `data/spaces/<space>` is checked first, as the
+    space's id. If something else is there, nothing of the space is
+    removed. If it is not there, the removal goes on;
+*   each of its runs `data/runs/<run>` is removed only when the directory
+    is the runtime user's and its `work` and `output` are the space's id
+    or not there, all checked by one container;
+*   each runtime directory of its instances and runs is emptied only when
+    every entry in it is the space's id (`shim maint clear <tree> <id>`);
+*   its bundles directory `data/bundles/<space>` is removed only when it is
+    the runtime user's;
+*   the data directory is removed last.
+
+The whole removal has one time limit.
+Each container is initialised, inspected and compared before it starts. Each runs `shim maint` as
+its only process, as the runtime user (id 0 of its mapping) with the
+four capabilities `CHOWN`, `DAC_OVERRIDE`, `FOWNER` and `FSETID`, no
+network, and one tree mounted, with at most one of the Hub's operation
+directories. Both roots of the kind's trees are first covered by an
+empty, read-only memory file system of the container, so that a link
+the image holds there cannot send a mount elsewhere. The Hub learns how
+it ended only from the exit status (0 done, 1 refused or failed, 2 not
+understood, and for the checks 3 nothing there, 4 something else there, 5
+another mode): its log driver is `none`, so the shim's message is not
+kept. A container the Hub could not delete is removed at the Hub's next
+start, with any operation directory a stopped Hub left.
 
 It has to run in images whose C library is unknown, or that have none, so
 it is a static program for musl (`x86_64-unknown-linux-musl`;
@@ -275,12 +405,22 @@ output and error and nothing else.
 process group, or start a new session, so its group alone is not enough.
 What the shim can reach depends on where it runs:
 
-| | The shim is the first process of the container (pid 1) | Anywhere else (the relay in a unit of the `systemd` backend, the tests) |
+| | The shim is the first process of the container (pid 1) | Anywhere else (only the tests) |
 |---|---|---|
 | At the deadline | `TERM`, and 5 s later `KILL`, to the group and to every other process of the container (`kill(-1)`) | The same signals to the group, its first process and every descendant the shim finds in `/proc` |
 | When the command's first process ends | `KILL` to every other process of the container, then all are reaped; the record is written when none is left | `KILL` to every descendant it finds, until none is left (at most 10 s) |
 | A signal passed on | To the group and to every other process of the container | To the group and its first process |
-| What is sure | No process of the command outlives the shim or the record | Every process that is still a descendant is ended. The shim makes itself the reaper of its descendants, so an orphan stays one. A process found in `/proc` can end, and its id be given to another, before the signal is sent. The unit's own control group ends what is left. |
+| What is sure | No process of the command outlives the shim or the record | Every process that is still a descendant is ended. The shim makes itself the reaper of its descendants, so an orphan stays one. Each process is signalled through a descriptor of it (`pidfd`), and only while its start time (`/proc/<pid>/stat`) is the one read when it was listed: a process that ended and whose id went to another is not signalled. On a kernel without `pidfd_open` (before 5.3) the start time is read just before `kill`, which leaves a short window. |
+
+In production the shim is always pid 1: every container of the `podman`
+kind has a pid namespace of its own. The relay in a unit of the `systemd`
+backend is not the shim program: the unit runs `openseat-helper relay`,
+which uses the shim's relay code but has no sweep and does not make
+itself not dumpable. There the unit's control group (`KillMode=control-group`)
+ends every process, and the unit's system call filter
+(`SystemCallFilter=@system-service`) refuses `ptrace` and
+`process_vm_readv`/`process_vm_writev`. So the column "anywhere else"
+is only what the shim's tests see.
 
 So `podman stop` reaches every process of the container, not only the
 group. The shim stops trying after 10 s, which only a process the kernel
@@ -297,16 +437,54 @@ The command itself, started by `exec`, is dumpable again. This holds
 whatever Yama says; the test host had no Yama, so tracing was allowed
 there by default and the test shows the refusal really comes from this.
 
-**The exit record.** It is written only after the sweep above. The shim
-makes a new file with `O_CREAT | O_EXCL | O_NOFOLLOW` under a random
-name (`.exit.<32 hex digits>` from the kernel's random numbers), writes
-it and renames it over `exit`. A name that is taken is not used; another
-random name is tried, with no fixed number of tries. So a file the
-command planted cannot become the record. As pid 1 no process of the
-command is left when the record is written. Anywhere else, a process that
-escaped the sweep could overwrite the record afterwards; the record is
-evidence there only as far as the unit's control group has ended
-everything.
+The seccomp filter of the `podman` kind keeps `ptrace`,
+`process_vm_readv` and `process_vm_writev` allowed, on purpose: a
+debugger inside a workload (`gdb`, `strace`, `py-spy`) is allowed to
+trace the workload's own processes. Not being dumpable is what keeps it
+off the shim.
+
+**The exit record (C115: no record is better than a planted one).**
+The command runs as the same user as the shim and can write in the
+directory of the record, so it can plant a file at `exit`. Before the
+command starts, the shim reserves the record: a new file under a random
+name (`.exit.<32 hex digits>` from the kernel's random numbers), made with
+`O_CREAT | O_EXCL | O_NOFOLLOW`, with 256 bytes written (every record is
+shorter), synced and held open. A name that is taken is not used; another
+random name is tried, with no fixed number of tries. After the sweep
+above, the shim:
+
+1.  removes whatever lies at `exit` (a file, a link, a directory with what
+    it holds);
+2.  checks that its own name still leads to the file it holds: same
+    device and inode, one link;
+3.  writes the record through its descriptor from the start, cuts the
+    file to the record's length, gives it mode 0640 and no ACL, and syncs
+    it;
+4.  renames it over `exit`, and checks that `exit` is then that file.
+
+If any step fails there is no record: the reserved name and whatever lies
+at `exit` are removed as far as they can be. If the record could not be
+reserved at all (the file system was already full), the command still
+runs, and at its end whatever lies at `exit` is removed. So a command
+that fills the file system cannot stop the write, and a record the
+command left is never what remains; a missing record means the instance
+is lost (C97). A directory at `exit` that the shim cannot remove (one
+holding a directory of mode 0000) means no record too.
+
+As pid 1 no process of the command's own container is left when the
+record is written. Anywhere else (only the tests), a process that escaped
+the sweep could replace the record afterwards.
+
+The record is still a claim of the space, not a fact about one container
+(C118). Every container of a space runs under one host id and shares the
+space's data, so a container that still runs can be handed a descriptor
+of another's record and change it after that one's shim has gone. So the
+exit status always comes from Podman's own answer, a kill for memory is
+taken from Podman where Podman reports one, a record saying a time limit
+ended the command is believed only when the Hub's own clock says the
+limit had passed, and nothing that reaches beyond the space rests on a
+record. The record of a maintenance container, which runs no content, is
+the shim's own.
 
 If the log cannot be opened, the environment file cannot be read, the
 relay cannot listen or the command cannot be started, the record says so:
@@ -316,18 +494,38 @@ file is removed on every path, also when the shim fails early.
 An OOM kill of the shim itself (the first process) leaves no record. For
 4.3-F that is a run whose record is missing: "lost" under C97.
 
-**`selftest`.** The 10 s limit is absolute: it covers both the program
-ending and its output closing. At the limit, or when the program has
-ended, the shim kills everything the program started (the sweep above)
-and reports `"ran":false,"error":"did not answer within 10 s"` with the
-output it had.
+**`selftest`.** Each `--version` has one limit of 10 s for both the
+program ending and its output closing. At the limit, or when the program
+has ended, the shim kills everything the program started (the sweep
+above, which can take up to 10 s more for a process the kernel cannot
+end, and 1 s more to collect output) and reports
+`"ran":false,"error":"did not answer within 10 s"` with the output it had.
+So one `--version` takes at most about 21 s, not 10.
+
+`os-release` is read only as a regular file: `/etc/os-release`, else
+`/usr/lib/os-release`, each opened with
+`O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_NOCTTY` and checked with `fstat`,
+within 10 s. A pipe, a device or a link there is not read. Where
+`/etc/os-release` is the usual link to `../usr/lib/os-release`, the
+second is read; an image where both are links reports an empty
+`os_release`.
 
 **`probe`.** Each attempt gives `errno` (the number) and `errno_name`
 (such as `EROFS`) on failure. `open` gives `kind` (`file`, `directory`,
 `link`, ...). `write <dir>` makes its own file with a random name, with
-`O_CREAT | O_EXCL | O_NOFOLLOW`, in the directory opened with
-`O_DIRECTORY | O_NOFOLLOW`, and removes it. `ids` gives `dir_errno` when
-the directory could not be read.
+`O_CREAT | O_EXCL | O_NOFOLLOW`, in the directory, and removes it. `ids`
+gives `dir_errno` when the directory could not be read.
+
+No link is followed in any part of a path given to `open`, `write` or
+`ids`: the path is opened with `openat2` and `RESOLVE_NO_SYMLINKS` (Linux
+5.6 and later), so a link in the image above the target (an image's
+`/srv` leading to a read-only mount) cannot change the answer. A link
+anywhere in the path gives `"errno":40,"errno_name":"ELOOP"` and
+`"refused":"link"` (`"dir_refused":"link"` for `ids`). On a kernel
+without `openat2`, the shim opens the path one part at a time from `/`,
+each part with `O_PATH | O_NOFOLLOW` and checked to be a directory and
+not a link, then opens the last part relative to its directory and
+checks that it is the file it looked at; the answers are the same.
 
 Which values come from the kernel alone, and which the image or another
 process in the container could shape:
@@ -338,7 +536,7 @@ process in the container could shape:
 | `write`: the error number (such as `EROFS`) | `open`: whether a path exists and what it is |
 | `cpu`: `cpu.max` from the cgroup file system | `connect`: a process in the container could listen on the socket |
 | `links`: the interfaces, from `sysfs` | `net`: a process in the container could listen on the address |
-| `alloc` and `fork`: the limits, though other processes of the same container count against them | `selftest`: `os_release` and the program's `--version` |
+| `alloc`, `memory` and `fork`: the limits, though other processes of the same container count against them; `memory`'s `oom_kill` count from the container's own cgroup | `selftest`: `os_release` and the program's `--version` |
 
 **Maintenance.** A finished tree and a tree given to a space lose their
 access control lists (both kinds). A tree with an extended attribute in
@@ -348,7 +546,19 @@ their owner through a descriptor opened on the link itself
 (`O_PATH | O_NOFOLLOW`), checked, then changed, so nothing can be put in
 their place in between. A mount point in the tree is refused by `check`
 and by `remove`, also a bind mount from the same file system.
-`unpack` refuses a directory that is not empty.
+`unpack` refuses a directory that is not empty, and an archive that
+comes back to a directory it has left already (by then the directory has
+its owner and mode, and nothing more is written into it). A link with a
+second hard link is refused, like a file with one: giving it an owner
+would change the other name too, which may lie outside the tree.
+
+`pack` refuses a tree whose sparse files hold more than 64 MiB of holes
+together. The archive has no sparse entries, so a hole would be written
+out as zeros: a file of 60 GiB that takes no room would become 60 GiB of
+archive. The holes are found with `SEEK_DATA` and `SEEK_HOLE` (a file
+with as many blocks as bytes is not looked at further), so a file system
+that compresses is not taken for sparse. `check` does not refuse sparse
+files.
 
 What was run: the shim's tests on Ubuntu 24.04, x86_64, as root and as
 another user, against the debug build and against the static build. As
@@ -362,7 +572,14 @@ run as another user without capabilities, tries `PTRACE_ATTACH`,
 `PTRACE_SEIZE` and reading the shim's `environ` and `mem`, and is refused;
 a command plants files at the names a record could be written to, and the
 record is still the shim's. Mount points (bind mounts on the same file
-system) are refused by `check` and `remove`. The aarch64 shim was built and checked
+system) are refused by `check` and `remove`. The attacks of the second
+review: as root, a small `tmpfs` is mounted as the record's directory,
+and the command plants `exit` and then fills every block, or every inode,
+or the file system is full before the shim starts; the command replaces
+the reserved file by its own, gives it a second name, or writes into it
+(also as pid 1); a pipe is bound onto `os-release` in a mount namespace;
+`probe` is given paths with a link above the target. In every case no
+planted record remains and the answers are the kernel's. The aarch64 shim was built and checked
 for static linking, not run. Not run: the shim in a real container under
 podman.
 

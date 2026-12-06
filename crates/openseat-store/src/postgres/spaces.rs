@@ -5,6 +5,7 @@ use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, parsed, parsed_opt, repeated_insert, sql, word};
 use crate::model::{
     AccessRule, External, Millis, Principal, Secret, SecretChange, Space, SpaceKind, SpaceRole,
+    StoredUid,
 };
 use crate::repo::{AccessRepo, SpaceRepo, StoreError, StoreResult};
 use openseat_types::id::{AddressId, EventId, SpaceId, UserId, VersionId};
@@ -29,7 +30,35 @@ pub(crate) const RAISE_SECRETS_REVISION: &str =
 pub(super) const SPACE: &str = "SELECT * FROM spaces WHERE id = $1";
 const SPACE_EXISTS: &str = "SELECT id FROM spaces WHERE id = $1";
 const REVISION_OF_SPACE: &str = "SELECT revision FROM spaces WHERE id = $1";
-const BACKEND_OF_SPACE: &str = "SELECT backend FROM spaces WHERE id = $1";
+const KEPT_OF_SPACE: &str = "SELECT backend FROM spaces WHERE id = $1";
+const UID_OF_SPACE: &str = "SELECT uid, space_id, state FROM container_uids WHERE space_id = $1";
+
+/// The scope of the advisory guard of container-side ids (C76): no row
+/// owns "this id is free", so every allocation takes this key first and
+/// two spaces allocated at once get two ids.
+pub(crate) const CONTAINER_UIDS: (&str, &str) = ("spaces", "container uids");
+
+/// The state of an id while its space exists.
+const IN_USE: &str = "in_use";
+/// The state of an id from its space's deletion until its release.
+const BEING_RELEASED: &str = "releasing";
+
+/// The statement of a space's deletion that moves its id to "being
+/// released", in the same transaction (C125(1)).
+const RELEASING: &str = "UPDATE container_uids SET state = 'releasing' WHERE space_id = $1";
+
+/// The lowest id from `$1` to `$2` that is held by no space, in use or
+/// being released, or NULL: the first of the range if it is free, else
+/// the lowest held id in the range whose next id is free. The same as
+/// SQLite's.
+const LOWEST_FREE_UID: &str = "SELECT MIN(free) AS free FROM (
+        SELECT $1::bigint AS free
+        WHERE NOT EXISTS (SELECT 1 FROM container_uids WHERE uid = $1)
+        UNION ALL
+        SELECT held.uid + 1 FROM container_uids AS held
+        WHERE held.uid >= $1 AND held.uid < $2
+          AND NOT EXISTS (SELECT 1 FROM container_uids AS next WHERE next.uid = held.uid + 1)
+    ) AS candidates";
 const VERSION_OF_SPACE: &str = "SELECT id FROM versions WHERE id = $1 AND space_id = $2";
 
 /// Every column a space's own row holds, with the pointer to its output.
@@ -99,6 +128,24 @@ pub(super) fn space_from(row: &PgRow) -> StoreResult<Space> {
     })
 }
 
+/// A stored container-side id, which is never outside `u32`.
+fn container_uid(value: i64) -> StoreResult<u32> {
+    u32::try_from(value).map_err(|_| corrupt("container_uids"))
+}
+
+fn stored_uid_from(row: &PgRow) -> StoreResult<StoredUid> {
+    let state: String = get(row, "state")?;
+    Ok(StoredUid {
+        space: parsed(row, "space_id")?,
+        uid: container_uid(get(row, "uid")?)?,
+        releasing: match state.as_str() {
+            IN_USE => false,
+            BEING_RELEASED => true,
+            _ => return Err(corrupt("container_uids.state")),
+        },
+    })
+}
+
 pub(super) fn settings_json(space: &Space) -> String {
     serde_json::to_string(&space.settings).expect("settings serialise to JSON")
 }
@@ -107,15 +154,24 @@ fn revision_from(row: &PgRow) -> StoreResult<i64> {
     get(row, "revision")
 }
 
-/// The backend the store records for a space. A write of the space's own
-/// row never changes it, so the row written is given it back.
-pub(super) async fn stored_backend(tx: &mut Tx<'_>, id: SpaceId) -> TxResult<Option<String>> {
-    let backend = tx
-        .optional(sql(BACKEND_OF_SPACE).bind(id.to_string()), |row| {
-            get::<Option<String>, _>(row, "backend")
+/// What only the store writes on a space's row: its backend. A write of
+/// the space's own row never changes it, so the row written is given it
+/// back.
+#[derive(Default)]
+pub(super) struct Kept {
+    pub backend: Option<String>,
+}
+
+/// [`Kept`] as the store records it for a space.
+pub(super) async fn kept_columns(tx: &mut Tx<'_>, id: SpaceId) -> TxResult<Kept> {
+    let kept = tx
+        .optional(sql(KEPT_OF_SPACE).bind(id.to_string()), |row| {
+            Ok(Kept {
+                backend: get(row, "backend")?,
+            })
         })
         .await?;
-    Ok(backend.flatten())
+    Ok(kept.unwrap_or_default())
 }
 
 /// The compare-and-set of a space's own row and its output pointer, as
@@ -256,10 +312,10 @@ pub(super) async fn update_space_in(tx: &mut Tx<'_>, space: &Space) -> TxResult<
         super::variants::record_gone(tx, before, space).await?;
     }
     super::runs::drop_changed_variants(tx, space, space.updated_at).await?;
-    let backend = stored_backend(tx, space.id).await?;
+    let kept = kept_columns(tx, space.id).await?;
     Ok(Space {
         revision: space.revision + 1,
-        backend,
+        backend: kept.backend,
         ..space.clone()
     })
 }
@@ -403,6 +459,7 @@ impl SpaceRepo for PgStore {
             if revision_to_delete(tx, &id, revision).await?.is_none() {
                 return Ok(End::Rollback(()));
             }
+            refuse_held_uid(tx, &id).await?;
             keep_rebuild_rows(tx, &id).await?;
             // If anything else still refers to the space, the delete of the
             // space fails and its addresses stay with it.
@@ -431,43 +488,96 @@ impl SpaceRepo for PgStore {
     async fn delete_space_cascade(&self, id: SpaceId, revision: i64) -> StoreResult<()> {
         let id = id.to_string();
         with_retry!(self, "delete_space_cascade", |tx| {
-            tx.guard_row(sql(LOCK_SPACE_TO_DELETE).bind(&id)).await?;
-            if revision_to_delete(tx, &id, revision).await?.is_none() {
+            if !delete_cascade_in(tx, &id, revision, None).await? {
                 return Ok(End::Rollback(()));
-            }
-            keep_rebuild_rows(tx, &id).await?;
-            // In the order that leaves no row referring to a deleted one.
-            for text in [
-                "DELETE FROM auth_codes WHERE space_id = $1",
-                "DELETE FROM content_sessions WHERE space_id = $1",
-                "DELETE FROM addresses WHERE space_id = $1",
-                "DELETE FROM access_rules WHERE space_id = $1",
-                "DELETE FROM secrets WHERE space_id = $1",
-                "DELETE FROM sources WHERE space_id = $1",
-                "DELETE FROM grants WHERE space_id = $1",
-                "DELETE FROM space_integrations WHERE space_id = $1",
-                "DELETE FROM space_hub WHERE space_id = $1",
-                "DELETE FROM stray_units WHERE space_id = $1",
-                "DELETE FROM schedules WHERE space_id = $1",
-                "DELETE FROM space_mail WHERE space_id = $1",
-                "DELETE FROM mail_outbox WHERE space_id = $1",
-                "DELETE FROM mail_counts WHERE space_id = $1",
-                "DELETE FROM foreign_bundles WHERE space_id = $1",
-                "DELETE FROM changes WHERE space_id = $1",
-                "DELETE FROM variant_outputs WHERE space_id = $1",
-                "DELETE FROM variants_gone WHERE space_id = $1",
-                "DELETE FROM outputs WHERE space_id = $1",
-                "DELETE FROM deployments WHERE space_id = $1",
-                "DELETE FROM runs WHERE space_id = $1",
-                "DELETE FROM versions WHERE space_id = $1",
-                "DELETE FROM bundles WHERE space_id = $1",
-                "DELETE FROM environments WHERE private_space_id = $1",
-                "DELETE FROM spaces WHERE id = $1",
-            ] {
-                tx.execute(sql(text).bind(&id)).await?;
             }
             Ok(End::Commit(()))
         })
+    }
+
+    async fn container_uid(&self, space: SpaceId) -> StoreResult<Option<u32>> {
+        let id = space.to_string();
+        let held = self
+            .fetch_opt(sql(UID_OF_SPACE).bind(&id), stored_uid_from)
+            .await?;
+        if let Some(held) = held {
+            // A deleted space's id is read while it is being released.
+            return Ok(Some(held.uid));
+        }
+        let exists = self
+            .fetch_opt(sql(SPACE_EXISTS).bind(&id), |_| Ok(()))
+            .await?;
+        match exists {
+            Some(()) => Ok(None),
+            None => Err(StoreError::NotFound),
+        }
+    }
+
+    async fn allocate_container_uid(
+        &self,
+        space: SpaceId,
+        first: u32,
+        last: u32,
+    ) -> StoreResult<Option<u32>> {
+        if first > last {
+            return Err(StoreError::Invalid(
+                "the first id of the range is greater than its last",
+            ));
+        }
+        let id = space.to_string();
+        with_retry!(self, "allocate_container_uid", |tx| {
+            // Kind K: no row owns the free ids, so the key does.
+            tx.guard_keys(&[CONTAINER_UIDS]).await?;
+            // The space's row, locked as every write of what a space owns
+            // locks it: a deletion of it waits, or has happened and the
+            // space is gone. An id is never given to a deleted space.
+            if tx
+                .optional(sql(LOCK_SPACE).bind(&id), |_| Ok(()))
+                .await?
+                .is_none()
+            {
+                return Err(StoreError::NotFound.into());
+            }
+            if let Some(own) = tx
+                .optional(sql(UID_OF_SPACE).bind(&id), stored_uid_from)
+                .await?
+            {
+                return match crate::repo::own_uid_in_range(space, own.uid, first, last) {
+                    Ok(uid) => Ok(End::Rollback(Some(uid))),
+                    Err(e) => Err(e.into()),
+                };
+            }
+            let lowest = tx
+                .one(
+                    sql(LOWEST_FREE_UID)
+                        .bind(i64::from(first))
+                        .bind(i64::from(last)),
+                    |row| {
+                        let free: Option<i64> = get(row, "free")?;
+                        free.map(container_uid).transpose()
+                    },
+                )
+                .await?;
+            let Some(uid) = lowest else {
+                return Ok(End::Rollback(None));
+            };
+            tx.execute(
+                sql("INSERT INTO container_uids (uid, space_id, state) VALUES ($1, $2, $3)")
+                    .bind(i64::from(uid))
+                    .bind(&id)
+                    .bind(IN_USE),
+            )
+            .await?;
+            Ok(End::Commit(Some(uid)))
+        })
+    }
+
+    async fn container_uids(&self) -> StoreResult<Vec<StoredUid>> {
+        self.fetch_list(
+            sql("SELECT uid, space_id, state FROM container_uids ORDER BY uid"),
+            stored_uid_from,
+        )
+        .await
     }
 }
 
@@ -709,4 +819,80 @@ pub(super) async fn space_exists(tx: &mut Tx<'_>, id: &str) -> TxResult<bool> {
         .optional(sql(SPACE_EXISTS).bind(id.to_owned()), |_| Ok(()))
         .await?
         .is_some())
+}
+
+/// Refuses the plain deletion of a space that holds a container-side id
+/// (C132(1)): only a deletion that leaves rows of remains may delete it.
+/// The space's row is held `FOR UPDATE`, and an id is given only under a
+/// lock of that row: none is given meanwhile.
+async fn refuse_held_uid(tx: &mut Tx<'_>, id: &str) -> TxResult<()> {
+    let held = tx
+        .optional(
+            sql("SELECT space_id FROM container_uids WHERE space_id = $1").bind(id),
+            |_| Ok(()),
+        )
+        .await?;
+    if held.is_some() {
+        return Err(StoreError::Invalid(
+            "the space holds a container-side id: it is deleted only with its rows of remains",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// `delete_space_cascade` in the caller's transaction, from its guard on:
+/// `false`, and nothing deleted, when the space does not exist. Shared
+/// with `delete_space_leaving` (C126).
+pub(crate) async fn delete_cascade_in(
+    tx: &mut Tx<'_>,
+    id: &str,
+    revision: i64,
+    leaving: Option<super::remains::Leaving>,
+) -> TxResult<bool> {
+    tx.guard_row(sql(LOCK_SPACE_TO_DELETE).bind(id)).await?;
+    if revision_to_delete(tx, id, revision).await?.is_none() {
+        return Ok(false);
+    }
+    // The rows of remains made from the rows deleted here (C131(1)). The
+    // space's row is held `FOR UPDATE`: no row that names it can be
+    // stored meanwhile. A space that holds a container-side id is deleted
+    // only with them (C132(1)).
+    match leaving {
+        Some(leaving) => super::remains::remains_of_cascade(tx, id, leaving).await?,
+        None => refuse_held_uid(tx, id).await?,
+    }
+    keep_rebuild_rows(tx, id).await?;
+    // In the order that leaves no row referring to a deleted one.
+    for text in [
+        "DELETE FROM auth_codes WHERE space_id = $1",
+        "DELETE FROM content_sessions WHERE space_id = $1",
+        "DELETE FROM addresses WHERE space_id = $1",
+        "DELETE FROM access_rules WHERE space_id = $1",
+        "DELETE FROM secrets WHERE space_id = $1",
+        "DELETE FROM sources WHERE space_id = $1",
+        "DELETE FROM grants WHERE space_id = $1",
+        "DELETE FROM space_integrations WHERE space_id = $1",
+        "DELETE FROM space_hub WHERE space_id = $1",
+        "DELETE FROM stray_units WHERE space_id = $1",
+        "DELETE FROM schedules WHERE space_id = $1",
+        "DELETE FROM space_mail WHERE space_id = $1",
+        "DELETE FROM mail_outbox WHERE space_id = $1",
+        "DELETE FROM mail_counts WHERE space_id = $1",
+        "DELETE FROM foreign_bundles WHERE space_id = $1",
+        "DELETE FROM changes WHERE space_id = $1",
+        "DELETE FROM variant_outputs WHERE space_id = $1",
+        "DELETE FROM variants_gone WHERE space_id = $1",
+        "DELETE FROM outputs WHERE space_id = $1",
+        "DELETE FROM deployments WHERE space_id = $1",
+        "DELETE FROM runs WHERE space_id = $1",
+        "DELETE FROM versions WHERE space_id = $1",
+        "DELETE FROM bundles WHERE space_id = $1",
+        "DELETE FROM environments WHERE private_space_id = $1",
+        RELEASING,
+        "DELETE FROM spaces WHERE id = $1",
+    ] {
+        tx.execute(sql(text).bind(id)).await?;
+    }
+    Ok(true)
 }

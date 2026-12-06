@@ -2117,7 +2117,7 @@ const PYTHON_SANDBOX_CHUNK: &str = r#"
 ## The sandbox
 
 ```{python}
-import os, socket
+import ctypes, os, platform, socket
 def outside():
     try:
         socket.create_connection(("1.1.1.1", 443), timeout=3).close()
@@ -2130,8 +2130,18 @@ def loopback():
         server.listen(1)
         with socket.create_connection(server.getsockname(), timeout=3):
             return "works"
+def keyring():
+    # keyctl(KEYCTL_GET_KEYRING_ID, KEY_SPEC_USER_KEYRING, 0): the id of
+    # the user's keyring of the kernel, without making one.
+    number = {"x86_64": 250, "aarch64": 219}.get(platform.machine())
+    if number is None:
+        return "unknown on " + platform.machine()
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.syscall(ctypes.c_long(number), ctypes.c_long(0), ctypes.c_long(-4), ctypes.c_long(0)) >= 0:
+        return "allowed"
+    return "refused errno " + str(ctypes.get_errno())
 # Joined here, so that the code shown in the page does not hold the line.
-print("SANDBOX_" + "RESULT outside", outside(), "loopback", loopback(), "uid", os.getuid())
+print("SANDBOX_" + "RESULT outside", outside(), "loopback", loopback(), "uid", os.getuid(), "keyring", keyring())
 ```
 "#;
 
@@ -2168,6 +2178,12 @@ fn assert_sandbox_line(host: &HubConfig, page: &str) -> String {
         .unwrap_or_else(|| panic!("the page has no SANDBOX_RESULT line:\n{page}"))
         .to_owned();
     assert!(line.contains("SANDBOX_RESULT outside refused"), "{line}");
+    // Content does not reach the kernel's keyrings, and the call fails
+    // with EPERM as every other denied call does (J3). The R chunk does
+    // not try it.
+    if line.contains("keyring") {
+        assert!(line.contains("keyring refused errno 1"), "{line}");
+    }
     let uid: u32 = line
         .split("uid ")
         .nth(1)

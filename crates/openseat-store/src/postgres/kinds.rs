@@ -6,8 +6,8 @@
 //! fails for a write method that this table leaves out.
 
 use super::{
-    accounts, backends, events, hub_socket, integrations, leases, providers, rebuilds, runs, saml,
-    schedules, sessions, spaces,
+    accounts, backends, events, hub_socket, images, integrations, leases, providers, rebuilds,
+    remains, runs, saml, schedules, sessions, spaces,
 };
 
 /// How a transaction keeps its decision at READ COMMITTED (§1, P8).
@@ -219,6 +219,18 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::R,
         Guard::First(spaces::RAISE_SECRETS_REVISION),
     ),
+    (
+        "allocate_container_uid",
+        Kind::K,
+        Guard::Advisory(spaces::CONTAINER_UIDS.0),
+    ),
+    // images.rs
+    ("record_image", Kind::R, Guard::None),
+    (
+        "forget_images",
+        Kind::R,
+        Guard::First(images::FORGET_IMAGES),
+    ),
     // addresses.rs
     ("insert_address", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("delete_address", Kind::S, Guard::First(spaces::LOCK_SPACE)),
@@ -368,6 +380,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("assign_unassigned", Kind::N, Guard::None),
     ("record_space_backend", Kind::R, Guard::None),
     ("set_space_backend", Kind::R, Guard::None),
+    ("move_queued_runs", Kind::R, Guard::None),
     ("record_protections", Kind::R, Guard::None),
     // rebuilds.rs
     (
@@ -378,6 +391,20 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("update_rebuild_space", Kind::R, Guard::None),
     ("finish_rebuild", Kind::R, Guard::None),
     ("end_rebuild", Kind::R, Guard::None),
+    // remains.rs
+    (
+        "delete_space_leaving",
+        Kind::P,
+        Guard::First(spaces::LOCK_SPACE_TO_DELETE),
+    ),
+    ("insert_remain", Kind::R, Guard::None),
+    ("note_remain_try", Kind::R, Guard::None),
+    (
+        "delete_remain",
+        Kind::O,
+        Guard::First(remains::LOCK_UID_OF_REMAINS),
+    ),
+    ("update_rebuild_space_remains", Kind::R, Guard::None),
 ];
 
 /// The kind and guard of a method; `None` for one the table leaves out.

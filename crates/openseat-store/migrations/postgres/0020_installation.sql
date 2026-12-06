@@ -1,5 +1,5 @@
--- Migration 18: the installation's id (stage 5, piece 5.1-C2; C45, C48).
--- The twin of migrations/sqlite/0018_installation.sql: one row, made here.
+-- Migration 20: the installation's id (stage 5, piece 5.1-C2; C45, C48).
+-- The twin of migrations/sqlite/0020_installation.sql: one row, made here.
 -- gen_random_uuid() is the server's own (version 13 and later): no
 -- extension is used.
 

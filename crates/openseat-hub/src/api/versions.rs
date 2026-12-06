@@ -75,8 +75,31 @@ pub async fn versions_of(
             source,
             trigger: app.store.version_trigger(v.id).await?,
             created_at: Timestamp::from_millis(v.created_at),
+            image: image_ref(app, v.backend.as_deref(), v.image_id.as_deref()).await?,
             backend: v.backend,
         });
     }
     Ok(items)
+}
+
+/// The image a version runs on (stage 4.3): its id, and the name its row
+/// on the version's backend was first seen under; the id stands for the
+/// name when the row is gone.
+pub async fn image_ref(
+    app: &App,
+    backend: Option<&str>,
+    id: Option<&str>,
+) -> ApiResult<Option<openseat_types::api::images::ImageRef>> {
+    use openseat_store::repo::ImageRepo;
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let name = match backend {
+        Some(backend) => app.store.image(backend, id).await?.map(|row| row.name),
+        None => None,
+    };
+    Ok(Some(openseat_types::api::images::ImageRef {
+        name: name.unwrap_or_else(|| id.to_owned()),
+        id: id.to_owned(),
+    }))
 }

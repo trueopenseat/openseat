@@ -64,8 +64,11 @@ pub async fn at_start(
         })
         .await
         .map_err(|e| format!("the backends cannot be recorded: {e}"))?;
-    let assigned = match outcome {
-        AtStart::Recorded { assigned } => assigned,
+    let (assigned, environments) = match outcome {
+        AtStart::Recorded {
+            assigned,
+            environments,
+        } => (assigned, environments),
         AtStart::DefaultClosed => {
             return Err(format!(
                 "the default backend `{0}` is closed in the database: it takes no new spaces, \
@@ -99,6 +102,15 @@ pub async fn at_start(
         lines.push(format!(
             "the {spaces} deployed space(s) of before the upgrade, with every version and \
              environment of before, are on the default backend `{}`",
+            default.name
+        ));
+    }
+    // Given at this start because they had none (C129(4)); the event
+    // `backend.assigned` says so too.
+    if environments > 0 {
+        lines.push(format!(
+            "{environments} environment(s) recorded on no backend were given the default \
+             backend `{}`",
             default.name
         ));
     }

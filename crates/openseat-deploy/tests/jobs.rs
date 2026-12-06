@@ -15,7 +15,7 @@ use openseat_types::api::spaces::SpaceState;
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::id::{RunId, SpaceId};
 use openseat_types::ports::{OutputLocator, StaticContent};
-use openseat_types::spec::RunEnd;
+use openseat_types::spec::{RunEnd, RunStatus};
 use std::time::Duration;
 
 fn with_runs(runs: RunLimits) -> DeployConfig {
@@ -72,7 +72,14 @@ async fn ended(hub: &Hub, id: RunId) -> Run {
 async fn until_running(hub: &Hub, id: RunId) -> Run {
     for _ in 0..4000 {
         let run = hub.deployer.run(id).await.unwrap();
-        if run.state == RunState::Running && hub.fake.running_runs().contains(&id) {
+        // The Hub that started the run asks how it is doing only once its
+        // start is over, the second look at the backend's state included.
+        // A test that stops that Hub now does not leave its start going on
+        // beside the next Hub.
+        if run.state == RunState::Running
+            && hub.fake.running_runs().contains(&id)
+            && hub.backend.looked_at(id)
+        {
             return run;
         }
         assert!(!run.state.is_terminal(), "{run:?}");
@@ -184,7 +191,12 @@ async fn a_script_is_deployed_without_a_run_and_runs_when_asked() {
     // A script has no output: the space serves none.
     assert_eq!(state(&hub, space.id).await, SpaceState::NoOutput);
     assert!(hub.store.list_outputs(space.id).await.unwrap().is_empty());
-    // The run is gone from the backend.
+    // The run is gone from the backend: removed once its end is stored
+    // (C128(5)), so a moment after the end can be read.
+    hub.until("the run's removal", || async {
+        !hub.fake.removed_runs().is_empty()
+    })
+    .await;
     assert_eq!(hub.fake.removed_runs(), vec![run.id]);
     assert!(hub.fake.running_runs().is_empty());
 
@@ -2081,6 +2093,10 @@ async fn a_render_left_behind_that_cannot_be_stopped_still_counts_for_its_space(
     assert_eq!(stray(&hub).await, [render]);
 }
 
+/// The backend was asked to start this run, and its record says so: the
+/// message says that the backend was asked to start the run, not that the
+/// run was started, and never that no record of the start was found
+/// (C123(4), C128(6)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_that_was_lost_with_its_host_is_recorded_as_lost() {
     let hub = Hub::new().await;
@@ -2100,6 +2116,191 @@ async fn a_run_that_was_lost_with_its_host_is_recorded_as_lost() {
     let run = ended(&hub, going.id).await;
     assert_eq!(run.state, RunState::Lost);
     assert_eq!(run.reason, Some(ErrorCode::RunLost));
+    let message = run.message.unwrap_or_default();
+    assert!(
+        message.contains("the backend was asked to start the run"),
+        "{message}"
+    );
+    assert!(!message.contains("the run was started"), "{message}");
+    assert!(!message.contains("no record of its start"), "{message}");
+}
+
+/// A run is recorded `running` before its backend is asked to start it.
+/// A Hub that stops in between leaves a run that the store says is going
+/// and that nothing started. The next Hub finds no unit and no result: the
+/// run is lost, whatever its time limit, and its message says that no
+/// record of its start was found, which is all the backend can say; not
+/// that the Hub surely stopped before the start (C128(6)). Seeing a run
+/// `running` is not seeing its script run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_whose_start_a_stopped_hub_cut_off_is_recorded_as_lost() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nrun_timeout = \"3s\"\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    hub.fake.hold_run_starts(true);
+    let going = request(&hub, space.id).await;
+    hub.until("the run to be recorded running", || async {
+        hub.deployer.run(going.id).await.unwrap().state == RunState::Running
+    })
+    .await;
+    // The store says running; the backend was asked for nothing.
+    assert!(hub.fake.running_runs().is_empty());
+    assert!(
+        !hub.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::StartRun { run } if *run == going.id))
+    );
+
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    let report = hub.deployer.resume_runs().await.unwrap();
+    assert_eq!(report.watched, vec![going.id]);
+    hub.deployer.start_runner();
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Lost, "{run:?}");
+    assert_eq!(run.reason, Some(ErrorCode::RunLost));
+    let message = run.message.unwrap_or_default();
+    assert!(
+        message.contains("no record of its start was found"),
+        "{message}"
+    );
+    assert!(!message.contains("was asked to start"), "{message}");
+    assert!(
+        !message.contains("the Hub stopped before the run was started"),
+        "{message}"
+    );
+    // The run is not started by the Hub that took it up.
+    assert!(hub.fake.running_runs().is_empty());
+    // The task of the Hub that stopped is let go; it is released.
+    hub.fake.hold_run_starts(false);
+}
+
+/// The end of a run is stored before its backend is asked to remove it
+/// (C128(5)). A Hub that stops between the two leaves a run that is over,
+/// with its real end, never one still `running` whose traces are gone and
+/// that the next Hub could only call lost. The next Hub's sweep removes
+/// what is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_stopped_between_a_runs_end_and_its_removal_leaves_an_ended_run() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    let scratch = hub.layout.run_scratch(going.id);
+    std::fs::create_dir_all(scratch.join("output")).unwrap();
+    // The Hub stops where it asks for the removal.
+    hub.backend.hold_removals(true);
+    assert!(hub.fake.end_run(going.id, RunEnd::Success, Some(0)));
+    for _ in 0..4000 {
+        if hub.backend.removals_held() > 0 {
+            break;
+        }
+        tick(&hub).await;
+    }
+    assert_eq!(hub.backend.removals_held(), 1, "the removal was asked");
+    let run = hub.deployer.run(going.id).await.unwrap();
+    assert_eq!(run.state, RunState::Succeeded, "{run:?}");
+    assert!(scratch.exists());
+    assert!(!hub.fake.removed_runs().contains(&going.id));
+
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    host.backend.hold_removals(false);
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    let report = hub.deployer.resume_runs().await.unwrap();
+    assert!(report.watched.is_empty(), "{report:?}");
+    let swept = hub.deployer.sweep_runs().await.unwrap();
+    assert_eq!(swept.removed, vec![going.id], "{swept:?}");
+    assert!(!scratch.exists());
+    assert!(hub.fake.removed_runs().contains(&going.id));
+    let run = hub.deployer.run(going.id).await.unwrap();
+    assert_eq!(run.state, RunState::Succeeded, "{run:?}");
+}
+
+/// A run found going on a stopped backend whose cancel fails at a start
+/// does not keep the Hub from starting, and is not left going with only a
+/// line in the log: `admin status` names it, and each pass of the
+/// scheduler cancels it again until it is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_of_a_stopped_backend_whose_cancel_failed_is_cancelled_again() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    hub.until("the first Hub's start to be over", || async {
+        hub.backend.looked_at(going.id)
+    })
+    .await;
+    hub.store
+        .sync_backends(
+            &[(common::DEFAULT.to_owned(), "process".to_owned())],
+            hub.now(),
+        )
+        .await
+        .unwrap();
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    host.store
+        .set_backend_state(common::DEFAULT, BackendState::Stopped, None, 0)
+        .await
+        .unwrap();
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    // The store refuses to record the cancel.
+    hub.on_the_database(
+        "CREATE TRIGGER refuse_cancel BEFORE UPDATE ON runs \
+         WHEN NEW.reason = 'run.cancelled' \
+         BEGIN SELECT RAISE(ABORT, 'the test refuses the cancel'); END",
+    )
+    .await;
+    let report = hub.deployer.resume_runs().await.unwrap();
+    assert_eq!(report.watched, vec![going.id]);
+    assert!(report.stopped.is_empty(), "{report:?}");
+    assert_eq!(report.uncancelled, vec![going.id]);
+    let named = hub.deployer.uncancelled_runs();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(named[0].contains(&going.id.to_string()), "{named:?}");
+    assert!(
+        named[0].contains("stopped backend `default`")
+            && named[0].contains("could not be cancelled yet"),
+        "{named:?}"
+    );
+
+    // Tried again at each pass while the store refuses, and named.
+    hub.deployer.start_runner();
+    for _ in 0..4000 {
+        if hub
+            .deployer
+            .uncancelled_runs()
+            .first()
+            .is_some_and(|said| said.contains("tried 3 time(s)"))
+        {
+            break;
+        }
+        tick(&hub).await;
+    }
+    let said = hub.deployer.uncancelled_runs();
+    assert!(said[0].contains("tried 3 time(s)"), "{said:?}");
+    assert!(said[0].contains("the test refuses the cancel"), "{said:?}");
+    assert_eq!(
+        hub.deployer.run(going.id).await.unwrap().state,
+        RunState::Running
+    );
+
+    // Once the store records it, the run is cancelled and no longer named.
+    hub.on_the_database("DROP TRIGGER refuse_cancel").await;
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Cancelled, "{run:?}");
+    assert!(hub.deployer.uncancelled_runs().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2469,6 +2670,11 @@ async fn a_script_on_a_backend_without_a_required_protection_fails_in_restore() 
 /// stopped (the Hub was down at the stop, or the stop's cancel failed) is
 /// stopped and ended as cancelled, as the stop would have ended it, and as
 /// the instances of that backend are stopped at adoption (C59).
+///
+/// The first Hub's start must be over before the backend is stopped: the
+/// Hub of a test is not a process that ends, and a start still under way
+/// reads the backend's state once more after the backend started the run,
+/// finds it stopped, and ends the run `failed` itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_found_going_on_a_stopped_backend_at_a_start_is_stopped() {
     let hub = Hub::new().await;
@@ -2476,6 +2682,10 @@ async fn a_run_found_going_on_a_stopped_backend_at_a_start_is_stopped() {
     hub.fake.set_run_behaviour(RunBehaviour::Hangs);
     let going = request(&hub, space.id).await;
     until_running(&hub, going.id).await;
+    hub.until("the first Hub's start to be over", || async {
+        hub.backend.looked_at(going.id)
+    })
+    .await;
     hub.store
         .sync_backends(
             &[(common::DEFAULT.to_owned(), "process".to_owned())],
@@ -2506,4 +2716,508 @@ async fn a_run_found_going_on_a_stopped_backend_at_a_start_is_stopped() {
     .await;
     let run = ended(&hub, going.id).await;
     assert_eq!(run.state, RunState::Cancelled, "{run:?}");
+}
+
+/// Whether the backend of a run found going is stopped is read at a
+/// start; when it cannot be read, the start fails with the store's error
+/// instead of taking the run for one on an open backend, where it would
+/// go on with nothing to say so. Read again, the run is taken up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_cannot_read_whether_a_runs_backend_is_stopped_fails() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    hub.until("the first Hub's start to be over", || async {
+        hub.backend.looked_at(going.id)
+    })
+    .await;
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    hub.on_the_database("ALTER TABLE backends RENAME TO backends_away")
+        .await;
+    let error = hub.deployer.resume_runs().await.unwrap_err();
+    assert!(
+        error.message.contains("whether the backend of run")
+            && error.message.contains("cannot be read"),
+        "{}",
+        error.message
+    );
+    hub.on_the_database("ALTER TABLE backends_away RENAME TO backends")
+        .await;
+    let report = hub.deployer.resume_runs().await.unwrap();
+    assert_eq!(report.watched, vec![going.id]);
+    assert!(report.stopped.is_empty());
+}
+
+/// Whether the fake was asked to stop or to remove the run.
+fn stopped_or_removed(hub: &Hub, id: RunId) -> Vec<Call> {
+    hub.fake
+        .calls()
+        .into_iter()
+        .filter(
+            |call| matches!(call, Call::StopRun { run } | Call::RemoveRun { run } if *run == id),
+        )
+        .collect()
+}
+
+/// A store error right after a run started does not stop the run or
+/// remove it: the backend answered that it started, and it goes on. It
+/// ends by itself and is recorded with its own result (C136(1)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_error_right_after_a_start_neither_stops_nor_removes_the_run() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    hub.fake.hold_run_starts(true);
+    let going = request(&hub, space.id).await;
+    hub.until("the start to be under way", || async {
+        hub.backend.start_asked(going.id)
+    })
+    .await;
+    // The backend's state cannot be read from now on.
+    hub.on_the_database("ALTER TABLE backends RENAME TO backends_away")
+        .await;
+    hub.fake.hold_run_starts(false);
+    hub.until("the Hub to look at the run", || async {
+        hub.backend.looked_at(going.id)
+    })
+    .await;
+    for _ in 0..10 {
+        tick(&hub).await;
+    }
+    assert_eq!(stopped_or_removed(&hub, going.id), Vec::new());
+    assert!(hub.fake.running_runs().contains(&going.id));
+    hub.on_the_database("ALTER TABLE backends_away RENAME TO backends")
+        .await;
+    assert!(hub.fake.end_run(going.id, RunEnd::Failed, Some(3)));
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Failed, "{run:?}");
+    assert_eq!(run.exit_code, Some(3));
+    assert_eq!(
+        run.message.as_deref(),
+        Some("the run exited with code 3"),
+        "{run:?}"
+    );
+}
+
+/// A run taken up at the Hub's start whose version, or whose space,
+/// cannot be read from the store is kept: it is neither stopped nor
+/// removed nor ended, and is read again at each poll. Once the store
+/// answers, the run is followed to its own end (C137(8)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_taken_up_whose_space_or_version_cannot_be_read_is_kept_and_read_again() {
+    // A text that is not JSON, in front of what the column holds: the
+    // row cannot be read until the character is taken off again.
+    for (table, column) in [("versions", "plan"), ("spaces", "settings")] {
+        let hub = Hub::new().await;
+        let space = script(&hub, "nightly", "").await;
+        hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+        let going = request(&hub, space.id).await;
+        until_running(&hub, going.id).await;
+        hub.deployer.release_runs();
+
+        let host = hub.host.clone();
+        drop(hub);
+        let hub = Hub::on(host, config());
+        hub.deployer.recover().await.unwrap();
+        // The run's version (or space) cannot be read from now on.
+        hub.on_the_database(&format!("UPDATE {table} SET {column} = '!' || {column}"))
+            .await;
+        let report = hub.deployer.resume_runs().await.unwrap();
+        assert_eq!(report.watched, vec![going.id], "{table}");
+        hub.deployer.start_runner();
+        for _ in 0..10 {
+            tick(&hub).await;
+        }
+        assert_eq!(stopped_or_removed(&hub, going.id), Vec::new(), "{table}");
+        assert!(hub.fake.running_runs().contains(&going.id), "{table}");
+        let row = hub.deployer.run(going.id).await.unwrap();
+        assert_eq!(row.state, RunState::Running, "{table}: {row:?}");
+
+        hub.on_the_database(&format!(
+            "UPDATE {table} SET {column} = substr({column}, 2)"
+        ))
+        .await;
+        assert!(hub.fake.end_run(going.id, RunEnd::Failed, Some(3)));
+        let run = ended(&hub, going.id).await;
+        assert_eq!(run.state, RunState::Failed, "{table}: {run:?}");
+        assert_eq!(
+            run.message.as_deref(),
+            Some("the run exited with code 3"),
+            "{table}: {run:?}"
+        );
+    }
+}
+
+/// A waiting run whose version cannot be read from the store is not
+/// failed for it: the store said nothing about the run. It waits, and
+/// starts once the store answers (C137(8)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_run_whose_version_cannot_be_read_waits_and_is_not_failed() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "[job]\nconcurrency = \"queue\"\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let first = request(&hub, space.id).await;
+    until_running(&hub, first.id).await;
+    let second = request(&hub, space.id).await;
+    hub.on_the_database("ALTER TABLE versions RENAME TO versions_away")
+        .await;
+    hub.fake.end_run(first.id, RunEnd::Failed, Some(1));
+    ended(&hub, first.id).await;
+    for _ in 0..10 {
+        tick(&hub).await;
+    }
+    let waiting = hub.deployer.run(second.id).await.unwrap();
+    assert_eq!(waiting.state, RunState::Queued, "{waiting:?}");
+    hub.on_the_database("ALTER TABLE versions_away RENAME TO versions")
+        .await;
+    // The next pass of the scheduler reads it again.
+    tick(&hub).await;
+    tick(&hub).await;
+    until_running(&hub, second.id).await;
+}
+
+/// A backend of another release may answer an end this Hub does not
+/// know. The answer is read, and the run is recorded lost with the word
+/// as it came (C137(9)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_this_hub_does_not_know_is_recorded_lost_with_its_word() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    assert!(hub.fake.end_run_as(
+        going.id,
+        RunStatus::EndedUnknown {
+            end: "frozen".to_owned(),
+            exit_code: Some(4),
+        },
+    ));
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Lost, "{run:?}");
+    assert_eq!(run.reason, Some(ErrorCode::RunLost));
+    assert_eq!(run.exit_code, Some(4));
+    let message = run.message.unwrap_or_default();
+    assert!(message.contains("`frozen`"), "{message}");
+    assert!(message.contains("does not know"), "{message}");
+}
+
+/// The failure on a hosted runner: a Hub asked to stop right after it
+/// asked for a run's start. It lets go of its runs first, and its store
+/// closes; the start's answer arrives after that. Nothing stops or removes
+/// the run, which goes on until its own time limit ends it, and the next
+/// Hub records `timed_out` with its message (C136(2), (7)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_stopped_right_after_a_start_leaves_the_run_to_its_time_limit() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "takes-too-long", "[job]\nrun_timeout = \"20s\"\n").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    hub.fake.hold_run_starts(true);
+    let going = request(&hub, space.id).await;
+    hub.until("the start to be under way", || async {
+        hub.backend.start_asked(going.id)
+    })
+    .await;
+    // The Hub is asked to stop: it lets go of its runs, and its store
+    // closes while the start is under way.
+    hub.deployer.release_runs();
+    hub.on_the_database("ALTER TABLE backends RENAME TO backends_away")
+        .await;
+    hub.fake.hold_run_starts(false);
+    hub.until("the start to be answered", || async {
+        hub.fake.running_runs().contains(&going.id)
+    })
+    .await;
+    for _ in 0..10 {
+        tick(&hub).await;
+    }
+    assert_eq!(stopped_or_removed(&hub, going.id), Vec::new());
+
+    let host = hub.host.clone();
+    drop(hub);
+    let hub = Hub::on(host, config());
+    hub.on_the_database("ALTER TABLE backends_away RENAME TO backends")
+        .await;
+    hub.deployer.recover().await.unwrap();
+    let report = hub.deployer.resume_runs().await.unwrap();
+    assert_eq!(report.watched, vec![going.id]);
+    hub.deployer.start_runner();
+    // The unit's own limit ends it while no Hub stops it.
+    assert!(hub.fake.end_run(going.id, RunEnd::TimedOut, None));
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::TimedOut, "{run:?}");
+    assert_eq!(run.reason, Some(ErrorCode::RunTimedOut));
+    assert_eq!(
+        run.message.as_deref(),
+        Some("the run took longer than 20s and was ended (`[job] run_timeout`)"),
+        "{run:?}"
+    );
+}
+
+/// A Hub that let go of its runs stops nothing, records nothing and
+/// removes nothing for a start that answers an error meanwhile, also one
+/// that does not show that nothing was made: the next Hub takes the run
+/// up (C136(2)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_that_let_go_of_its_runs_stops_nothing_for_a_start_that_failed() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake
+        .push_run_behaviour(RunBehaviour::StartFails(Error::new(
+            ErrorCode::InstanceLost,
+            "scripted fault: the helper did not answer in time",
+        )));
+    hub.fake.hold_run_starts(true);
+    let going = request(&hub, space.id).await;
+    hub.until("the start to be under way", || async {
+        hub.backend.start_asked(going.id)
+    })
+    .await;
+    hub.deployer.release_runs();
+    hub.fake.hold_run_starts(false);
+    hub.until("the start to be answered", || async {
+        hub.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::StartRun { run } if *run == going.id))
+    })
+    .await;
+    for _ in 0..10 {
+        tick(&hub).await;
+    }
+    assert_eq!(stopped_or_removed(&hub, going.id), Vec::new());
+    let run = hub.deployer.run(going.id).await.unwrap();
+    assert_eq!(run.state, RunState::Running, "{run:?}");
+    let stray = hub.store.stray_units(space.id, hub.now()).await.unwrap();
+    assert!(stray.is_empty(), "{stray:?}");
+}
+
+/// A unit ended by a stop that no one in the Hub asked for is not the
+/// program's failure "ended by a signal": the run is lost, "stopped by a
+/// signal", and the message does not say who sent it (C136(3), C137(9)).
+/// A stop the Hub asked for, a cancel, keeps its own end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_stopped_from_outside_is_lost_and_not_failed_by_a_signal() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    assert!(hub.fake.end_run(going.id, RunEnd::Stopped, None));
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Lost, "{run:?}");
+    assert_eq!(run.reason, Some(ErrorCode::RunLost));
+    let message = run.message.unwrap_or_default();
+    assert!(message.contains("stopped by a signal"), "{message}");
+    assert!(message.contains("the Hub did not stop it"), "{message}");
+    assert!(!message.contains("ended by a signal"), "{message}");
+    assert!(!message.contains("outside"), "{message}");
+
+    // A cancel stops the unit too, and the run is cancelled.
+    let next = request(&hub, space.id).await;
+    until_running(&hub, next.id).await;
+    hub.deployer.cancel_run(next.id, None).await.unwrap();
+    let cancelled = ended(&hub, next.id).await;
+    assert_eq!(cancelled.state, RunState::Cancelled, "{cancelled:?}");
+    assert!(
+        hub.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::StopRun { run } if *run == next.id))
+    );
+}
+
+/// A Hub that finds a run's backend in a state that is not known decides
+/// nothing about the run's end: it is watched and not cancelled, and its
+/// own end is recorded (C136(4)). `admin status` names it meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_of_a_backend_whose_state_is_not_known_is_not_cancelled_at_a_start() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    // A state the store never gives, but the set of backends may (C129(4)).
+    host.backend
+        .say_state(common::DEFAULT, Some(BackendState::Unknown));
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    let report = hub.deployer.resume_runs().await.unwrap();
+    assert_eq!(report.watched, vec![going.id]);
+    assert!(report.stopped.is_empty(), "{report:?}");
+    assert!(report.uncancelled.is_empty(), "{report:?}");
+    assert_eq!(report.unknown, vec![going.id]);
+    let named = hub.deployer.uncancelled_runs();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(
+        named[0].contains(&going.id.to_string()) && named[0].contains("not known"),
+        "{named:?}"
+    );
+    hub.deployer.start_runner();
+    for _ in 0..10 {
+        tick(&hub).await;
+    }
+    assert!(hub.fake.running_runs().contains(&going.id));
+    // The run's own limit ends it: its end is its own.
+    assert!(hub.fake.end_run(going.id, RunEnd::TimedOut, None));
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::TimedOut, "{run:?}");
+    hub.until("the run to be no longer named", || async {
+        hub.deployer.uncancelled_runs().is_empty()
+    })
+    .await;
+}
+
+/// A start the backend answers busy made nothing: it is asked again, and
+/// the run is not recorded as lost (C136(6)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_answered_busy_is_asked_again_and_the_run_is_not_lost() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake
+        .push_run_behaviour(RunBehaviour::StartFails(openseat_exec::error::busy(
+            "the space's data",
+            "scripted fault: the accounts are locked; ask again",
+        )));
+    hub.fake.push_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    for _ in 0..400 {
+        if hub.fake.running_runs().contains(&going.id) {
+            break;
+        }
+        let run = hub.deployer.run(going.id).await.unwrap();
+        assert!(!run.state.is_terminal(), "{run:?}");
+        tick(&hub).await;
+    }
+    assert!(hub.fake.running_runs().contains(&going.id));
+    let starts = hub
+        .fake
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, Call::StartRun { run } if *run == going.id))
+        .count();
+    assert_eq!(starts, 2);
+    assert!(hub.fake.end_run(going.id, RunEnd::Success, Some(0)));
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Succeeded, "{run:?}");
+    assert_eq!(run.attempt, 1);
+}
+
+/// The start of a Hub asks for the stops of the units of every interrupted
+/// deployment at once, and waits for them as one, within a bound
+/// (C136(5)): units whose processes do not end do not hold the start one
+/// after the other. A unit not stopped by then counts for its space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stops_of_interrupted_deployments_are_asked_together_and_bounded() {
+    let hub = Hub::new().await;
+    let mut renders = Vec::new();
+    let mut spaces = Vec::new();
+    for name in ["report-a", "report-b"] {
+        let space = job_space(&hub, name, "quarto").await;
+        let project = job_project(name, "quarto", "");
+        hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+        hub.begin(space.id, &document_files(&project, "# Two\n"))
+            .await;
+        spaces.push(space.id);
+        let count = renders.len() + 1;
+        hub.until("the render to start", || async {
+            hub.fake.running_runs().len() == count
+        })
+        .await;
+        let render = hub
+            .fake
+            .running_runs()
+            .into_iter()
+            .find(|run| !renders.contains(run))
+            .unwrap();
+        renders.push(render);
+    }
+
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    // Units whose processes do not end: no stop returns.
+    hub.fake.hold_run_stops(true);
+    let resuming = {
+        let deployer = hub.deployer.clone();
+        tokio::spawn(async move { deployer.resume_runs().await })
+    };
+    hub.until("both stops to be asked", || async {
+        renders.iter().all(|render| {
+            hub.fake
+                .calls()
+                .iter()
+                .any(|call| matches!(call, Call::StopRun { run } if run == render))
+        })
+    })
+    .await;
+    for _ in 0..400 {
+        if resuming.is_finished() {
+            break;
+        }
+        tick(&hub).await;
+    }
+    assert!(resuming.is_finished(), "the start waits for the stops");
+    let report = resuming.await.unwrap().unwrap();
+    let mut abandoned = report.abandoned.clone();
+    abandoned.sort();
+    let mut expected = renders.clone();
+    expected.sort();
+    assert_eq!(abandoned, expected, "{report:?}");
+    for (space, render) in spaces.iter().zip(&renders) {
+        let run = hub.deployer.run(*render).await.unwrap();
+        assert_eq!(run.state, RunState::Cancelled, "{run:?}");
+        let stray: Vec<RunId> = hub
+            .store
+            .stray_units(*space, hub.now())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|unit| unit.run_id)
+            .collect();
+        assert_eq!(stray, [*render], "an unstopped unit counts for its space");
+    }
+    hub.fake.hold_run_stops(false);
+}
+
+/// A Hub that let go of its runs stops no run that is cancelled meanwhile,
+/// as a request still being answered while the Hub stops may ask: the row
+/// says cancelled, and the next Hub stops the unit and records the cancel
+/// (C136(2)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_after_the_hub_let_go_of_its_runs_is_carried_out_by_the_next_hub() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    hub.deployer.release_runs();
+    let marked = hub.deployer.cancel_run(going.id, None).await.unwrap();
+    assert_eq!(marked.reason, Some(ErrorCode::RunCancelled));
+    for _ in 0..10 {
+        tick(&hub).await;
+    }
+    assert_eq!(stopped_or_removed(&hub, going.id), Vec::new());
+    assert!(hub.fake.running_runs().contains(&going.id));
+
+    let host = hub.host.clone();
+    drop(hub);
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    hub.deployer.resume_runs().await.unwrap();
+    hub.deployer.start_runner();
+    let run = ended(&hub, going.id).await;
+    assert_eq!(run.state, RunState::Cancelled, "{run:?}");
+    assert!(!hub.fake.running_runs().contains(&going.id));
 }

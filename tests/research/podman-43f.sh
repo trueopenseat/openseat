@@ -1,0 +1,742 @@
+#!/usr/bin/env bash
+# The checks of piece 4.3-F that need a real Podman: the `podman` kind
+# itself, on a host with the set-up. Each check prints one line
+#
+#   F43|<arch>|<check>|<verdict>|<what was observed>
+#
+# with verdict PASS or FAIL, or INFO for a measurement. A failed check
+# never stops the others; the script's status is 1 when one failed. A
+# check passes only on what it observed: a command that failed for
+# another reason (it did not run, the configuration was refused, a file
+# it needs is not there) is a FAIL that says so.
+#
+# Run as root on a disposable, normally booted host (a CI runner):
+#
+#   sudo tests/research/podman-43f.sh [SECTION...]
+#
+# Sections (default: all, in order; BUILD and SETUP are needed by the
+# others and run first whatever is asked):
+#   BUILD    the Hub, the conformance test and the static shim, built from
+#            this checkout with the cargo of the user that ran sudo
+#            (OPENSEAT_HUB and OPENSEAT_SHIM name prebuilt ones); what the
+#            package installs under /usr/lib/openseat for the kind, put
+#            there as scripts/build-release.sh puts it: the shim and the
+#            system-call filter (packaging/seccomp.json, checked against
+#            the pin of scripts/verify-release.sh)
+#   SETUP    the host set-up as the Hub prints it (podman-step0b.sh V U Z,
+#            kept in place), then the runtime user's manager and socket
+#   IMAGE    the test image (tests/images/podman-test.Containerfile), as the
+#            runtime user
+#   SUITE    the exec crate's `podman_conformance` test as the Hub's user:
+#            the lifecycle, adoption, every protection Tested
+#
+# Every check that runs `check` first requires that the backend was
+# established (`check` printed no "NOT PROBED"): a backend left PENDING
+# because it refused its runtime proves nothing about the protection a
+# check looks at. The output of a failed check is printed, prefixed
+# with "  | ".
+#   RECORD   a start with nothing changed takes the record and starts no
+#            probe container (the suite's own test of it, which takes the
+#            record in one process as a serving Hub does); `check --again`
+#            says that it stores nothing
+#   RESTART  `systemctl restart user@<uid>.service`: `check --again` passes
+#            or names `containers recover --print`
+#   NET      the suite's test of the allowed network, both halves of C135:
+#            with the rules nothing is reached and `network_policy` is
+#            Tested (NET-BASE); with both drop-ins of the rules removed
+#            (the manager's and the slice's) and the slice made anew, a
+#            listener the Hub opened on an address of the host is reached
+#            and `allow` is refused (NET). The rules in force on each unit
+#            above the containers, and each target with what the probe got,
+#            are printed for both
+#   DELEGATE the `Delegate=` drop-in removed (shown: systemd 252 and later
+#            delegate the three controllers by default) and the delegation
+#            narrowed to `pids` by a test drop-in, the manager restarted:
+#            the runtime is refused for a controller that is not delegated,
+#            by name (C116), or established without `resource_limits`
+#            Tested; a refusal for any other reason fails
+#   READ     as the runtime user, outside a container: the Hub's data
+#            directory and configuration cannot be read (each first shown
+#            readable to the Hub's user)
+#   ENV      piece 4.3-G: the image is present (IMG-PRESENT) and passes its
+#            self-test (IMG-SELFTEST); a small Python environment is built
+#            in it through the relay and the proxy (ENV-BUILD), finished
+#            read-only, recorded and reused (ENV-RECORD) and removed
+#            (ENV-REMOVE); an image the runtime does not hold has no id
+#            and a build naming it fails with `backend.image_missing`
+#            (IMG-MISSING), and no pull happened (IMG-NOPULL: the runtime
+#            user's image store lists the same ids and references before and
+#            after the test and the absent reference resolves to nothing,
+#            after a control that loading a second tag changes the listing;
+#            Podman's events only as an INFO line); the builds have probes of their own
+#            (BUILD-PROBES). The suite's
+#            test `images_and_a_python_build_on_the_real_podman` prints
+#            one `F43-CHECK|<check>|<detail>` line per check that passed;
+#            a check it did not reach is a FAIL with its panic
+#   RUNS     piece 4.3-H: runs (jobs) in containers. A run that ends by
+#            itself with its output handed over (RUN-SUCCESS), one that
+#            fails (RUN-FAIL), one cut by its time limit (RUN-LIMIT), one
+#            stopped (RUN-CANCEL), one taken up by a new backend object as
+#            after a restart of the Hub (RUN-RESTART), outputs that hold
+#            what an output may not (RUN-OUTPUT-REFUSED), a log bounded by
+#            the Hub (RUN-LOG-BOUND), nothing left after removal
+#            (RUN-REMOVED). The test `runs_on_the_real_podman` prints one
+#            `F43-CHECK` line per check that passed, and an
+#            `F43-RUN-CASE` line before each; a check it did not reach is a
+#            FAIL with its panic
+
+# The sections are called by name ("s_$s").
+# shellcheck disable=SC2317
+set -u
+export LC_ALL=C
+
+if [ "$(id -u)" != 0 ]; then
+  echo "run as root" >&2
+  exit 2
+fi
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+ARCH=$(uname -m)
+HUB=openseat
+RT=openseat-runtime
+SOCKDIR=/run/openseat-podman
+SHIM_PATH=/usr/lib/openseat/shim
+SECCOMP_PATH=/usr/lib/openseat/seccomp.json
+CLEAN_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WORK=$(mktemp -d /tmp/os-43f.XXXXXX)
+chmod 755 "$WORK"
+DATA=$WORK/hub-data
+KEYS=$WORK/hub-keys
+CONFIG=$WORK/hub.toml
+IMAGE=localhost/openseat-test:1
+# What BUILD leaves, where the Hub's user can run it.
+HUBBIN=$WORK/openseat-hub
+SUITEBIN=$WORK/podman_conformance
+FAILED=0
+
+res() {
+  echo "F43|$ARCH|$1|$2|$3"
+  if [ "$2" = FAIL ]; then FAILED=1; fi
+}
+# The last lines of a log of the work directory, for a failed check (the
+# directory is removed at the end).
+show() { tail -n "${2:-40}" "$WORK/$1.log" 2>/dev/null | sed 's/^/  | /'; }
+sec() { echo; echo "================ $* ================"; }
+ruid() { id -u "$RT"; }
+asrt() {
+  local u
+  u=$(ruid)
+  (cd / && sudo -u "$RT" env -i PATH="$CLEAN_PATH" HOME="/var/lib/$RT" USER="$RT" LOGNAME="$RT" \
+    XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" "$@")
+}
+pm() { asrt podman "$@"; }
+ashub() { (cd / && sudo -u "$HUB" env -i PATH="$CLEAN_PATH" HOME=/ "$@"); }
+
+# The cargo of the user that ran sudo, run as that user with its own
+# directory first in PATH: sudo's secure_path does not hold it.
+CARGO_USER=${SUDO_USER:-root}
+cargo_bin() {
+  local home cargo
+  home=$(getent passwd "$CARGO_USER" | cut -d: -f6)
+  cargo=$home/.cargo/bin/cargo
+  [ -x "$cargo" ] || cargo=$(command -v cargo || true)
+  echo "$cargo"
+}
+as_builder() {
+  local cargo
+  cargo=$(cargo_bin)
+  if [ -z "$cargo" ] || [ ! -x "$cargo" ]; then
+    echo "no cargo for $CARGO_USER" >&2
+    return 1
+  fi
+  sudo -u "$CARGO_USER" -H env PATH="$(dirname "$cargo"):/usr/bin:/bin" CARGO_INCREMENTAL=0 \
+    CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 "$@"
+}
+
+# The runtime user's manager, its bus and the API's socket, waited for.
+runtime_up() {
+  local u
+  u=$(ruid) || return 1
+  systemctl start "user-runtime-dir@$u.service" "user@$u.service" >/dev/null 2>&1
+  for _ in $(seq 1 60); do [ -S "/run/user/$u/bus" ] && break; sleep 1; done
+  env -i PATH="$CLEAN_PATH" systemctl --user -M "$RT@" start podman.socket >/dev/null 2>&1
+  for _ in $(seq 1 60); do [ -S "$SOCKDIR/podman.sock" ] && break; sleep 1; done
+  [ -S "/run/user/$u/bus" ] && [ -S "$SOCKDIR/podman.sock" ]
+}
+
+# A configuration the Hub's parser takes: the required [server] and
+# [content] keys, the data and keys directories under the work directory,
+# the `podman` entry and the test image. Readable by the Hub's group
+# only, as the package installs /etc/openseat/hub.toml.
+write_config() {
+  install -d -m 0700 -o "$HUB" -g "$HUB" "$DATA" "$KEYS"
+  cat > "$CONFIG" <<EOF
+[server]
+hub_host = "localhost"
+listen = "127.0.0.1:8080"
+data_dir = "$DATA"
+keys_dir = "$KEYS"
+allow_insecure_cookies = true
+
+[content]
+mode = "subdomain"
+domain = "apps.test"
+
+[[backends]]
+name = "pod"
+kind = "podman"
+default = true
+
+[[images]]
+name = "default"
+reference = "$IMAGE"
+python = [{ version = "3.13", path = "/usr/local/bin/python3.13" }]
+tools = { uv = "/opt/uv" }
+EOF
+  chown "root:$HUB" "$CONFIG"
+  chmod 0640 "$CONFIG"
+}
+
+# `check` as the Hub's user, its output in $WORK/$1.log; fails unless the
+# configuration was taken. Further arguments go to `check`.
+hub_check() {
+  local name=$1
+  shift
+  [ -x "$HUBBIN" ] || { echo "no Hub was built" > "$WORK/$name.log"; return 2; }
+  ashub "$HUBBIN" check --config "$CONFIG" "$@" > "$WORK/$name.log" 2>&1
+  local rc=$?
+  grep -q '^configuration: valid' "$WORK/$name.log" || return 2
+  return "$rc"
+}
+# The line of `check` for one protection.
+protection_line() { grep -E "^ *$2:" "$WORK/$1.log" | head -n 1; }
+# Whether that `check` established the backend: it probed now or took
+# the record, and printed no "NOT PROBED" (the runtime was refused).
+established() {
+  ! grep -q 'NOT PROBED:' "$WORK/$1.log" \
+    && grep -qE '^  probed now:|recorded for this Hub and runtime are taken' "$WORK/$1.log"
+}
+# Why it did not: the line `check` printed.
+not_probed() { grep -m1 'NOT PROBED:' "$WORK/$1.log" | sed 's/^ *//'; }
+# A panic of the conformance test, with its message (the next line).
+panics() {
+  grep -A1 -E 'panicked at|^skipped' "$WORK/$1.log" | grep -v '^--$' | head -n 6 | tr '\n' ' '
+}
+# Each panic of a test log in full, one INFO line per line of it: the
+# place, the message and an assertion's `left` and `right`, up to the
+# blank line or the backtrace note that ends it.
+panic_lines() {
+  local check=$1 name=$2 line
+  awk '/panicked at/ { on = 1 } on && (/^$/ || /^note: /) { on = 0 } on' "$WORK/$name.log" \
+    | head -n 80 | while IFS= read -r line; do
+      echo "F43|$ARCH|$check-PANIC|INFO|$line"
+    done
+}
+
+# After an establishment that failed: the probe containers Podman still
+# has, and Podman's events of the probes since $2 (their ends and any
+# `oom` event), so that a run explains itself. A probe's raw answer and
+# Podman's state of it are in the pending reason, which the panic lines
+# print.
+probe_state() {
+  local check=$1 since=$2 line
+  {
+    pm ps -a --filter label=openseat.role=probe \
+      --format 'left: {{.Names}} {{.Status}}' 2>&1 | head -n 10
+    journalctl -q --since "@$since" _UID="$(ruid)" -o export 2>/dev/null \
+      | awk -F= '/^PODMAN_EVENT=/ { e = $2 } /^PODMAN_NAME=/ { n = $2 }
+          /^CONTAINER_EXIT_CODE=/ { c = $2 }
+          /^$/ { if (n ~ /^openseat-probe-/ && (e == "died" || e == "oom"))
+                   print "event: " e " " n " " c; e = n = c = "" }' | tail -n 30
+  } | while IFS= read -r line; do
+    echo "F43|$ARCH|$check-PROBES|INFO|$line"
+  done
+}
+
+s_BUILD() {
+  sec "BUILD: the Hub, the conformance test and the shim from this checkout"
+  if [ -n "${OPENSEAT_HUB:-}" ]; then
+    install -m 0755 "$OPENSEAT_HUB" "$HUBBIN"
+  elif as_builder cargo build -q --locked -p openseat-hub --bin openseat-hub \
+    --manifest-path "$ROOT/Cargo.toml" > "$WORK/build-hub.log" 2>&1; then
+    install -m 0755 "$ROOT/target/debug/openseat-hub" "$HUBBIN"
+  fi
+  if [ -x "$HUBBIN" ]; then
+    res BUILD-HUB PASS "$("$HUBBIN" --version 2>&1)"
+  else
+    res BUILD-HUB FAIL "$(tail -n 3 "$WORK/build-hub.log" 2>/dev/null | tr '\n' ' ')"
+  fi
+  local bin
+  if as_builder cargo test -q --locked -p openseat-exec --test podman_conformance --no-run \
+    --message-format=json --manifest-path "$ROOT/Cargo.toml" > "$WORK/build.json" 2> "$WORK/build-suite.log"; then
+    bin=$(grep -o '"executable":"[^"]*podman_conformance[^"]*"' "$WORK/build.json" | tail -n 1 | cut -d'"' -f4)
+    [ -n "$bin" ] && install -m 0755 "$bin" "$SUITEBIN"
+  fi
+  if [ -x "$SUITEBIN" ]; then
+    res BUILD-SUITE PASS "the conformance test is built"
+  else
+    res BUILD-SUITE FAIL "$(tail -n 3 "$WORK/build-suite.log" 2>/dev/null | tr '\n' ' ')"
+  fi
+  # The shim, static for musl as the release builds it: every container of
+  # the kind binds it as its entrypoint.
+  local src=${OPENSEAT_SHIM:-} target=$ARCH-unknown-linux-musl
+  if [ -z "$src" ]; then
+    local rustup
+    rustup=$(dirname "$(cargo_bin)")/rustup
+    [ -x "$rustup" ] && as_builder "$rustup" target add "$target" > "$WORK/build-shim.log" 2>&1
+    as_builder cargo build -q --locked --profile shim --target "$target" -p openseat-shim --bin shim \
+      --manifest-path "$ROOT/Cargo.toml" >> "$WORK/build-shim.log" 2>&1 \
+      && src=$ROOT/target/$target/shim/shim
+  fi
+  # Static as scripts/build-release.sh checks it: no program interpreter
+  # and no shared library (`ldd` answers 0 for a static-pie program on
+  # some hosts), and it runs here.
+  local why=""
+  if [ -z "$src" ] || [ ! -x "$src" ]; then
+    why="not built: $(tail -n 3 "$WORK/build-shim.log" 2>/dev/null | tr '\n' ' ')"
+  elif ! command -v readelf > /dev/null; then
+    why="readelf (binutils) is not installed, so the shim cannot be shown static"
+  elif readelf -lW "$src" | grep -q 'program interpreter'; then
+    why="$src has a program interpreter"
+  elif readelf -dW "$src" | grep -q '(NEEDED)'; then
+    why="$src needs a shared library"
+  elif ! "$src" selftest > /dev/null 2>&1; then
+    why="$src selftest does not run"
+  fi
+  if [ -z "$why" ]; then
+    install -d -m 0755 "$(dirname "$SHIM_PATH")"
+    install -m 0755 -o root -g root "$src" "$SHIM_PATH"
+    res BUILD-SHIM PASS "the static shim at $SHIM_PATH"
+  else
+    res BUILD-SHIM FAIL "no static shim: $why"
+    show build-shim 20
+  fi
+  # The kind's system-call filter, as the package installs it.
+  local pin
+  pin=$(sed -n 's/^SECCOMP_SHA256="\([0-9a-f]*\)"$/\1/p' "$ROOT/scripts/verify-release.sh")
+  if [ -n "$pin" ] && [ "$(sha256sum "$ROOT/packaging/seccomp.json" | cut -d' ' -f1)" = "$pin" ]; then
+    install -d -m 0755 "$(dirname "$SECCOMP_PATH")"
+    install -m 0644 -o root -g root "$ROOT/packaging/seccomp.json" "$SECCOMP_PATH"
+    res BUILD-SECCOMP PASS "the system-call filter at $SECCOMP_PATH"
+  else
+    res BUILD-SECCOMP FAIL "packaging/seccomp.json does not have the pinned SHA-256 (${pin:-no pin})"
+  fi
+}
+
+s_SETUP() {
+  sec "SETUP: the host set-up as the Hub prints it"
+  if [ ! -x "$HUBBIN" ]; then
+    res SETUP FAIL "no Hub was built to print the set-up"
+    return
+  fi
+  # Packages, users and the printed set-up, run twice; kept in place.
+  OS_S0B_KEEP=1 OPENSEAT_HUB="$HUBBIN" "$ROOT/tests/research/podman-step0b.sh" V U Z
+  if ! getent passwd "$RT" > /dev/null; then
+    res SETUP FAIL "the set-up made no runtime user"
+  elif ! [ -s /etc/openseat/podman-setup ]; then
+    res SETUP FAIL "the set-up's record /etc/openseat/podman-setup is not there"
+  elif ! runtime_up; then
+    res SETUP FAIL "the runtime user's manager or the runtime's socket did not come up ($(systemctl is-active "user@$(ruid).service"); linger $(loginctl show-user "$RT" -p Linger --value 2>&1))"
+  else
+    res SETUP PASS "the runtime's socket is there; the runtime user's manager is active"
+  fi
+}
+
+s_IMAGE() {
+  sec "IMAGE: the test image as the runtime user"
+  install -d -m 0755 "$WORK/image"
+  install -m 0644 "$ROOT/tests/images/podman-test.Containerfile" "$WORK/image/Containerfile"
+  install -m 0644 "$ROOT/tests/images/setuid-id.c" "$WORK/image/setuid-id.c"
+  if ! runtime_up; then
+    res IMAGE FAIL "the runtime user's manager is not up"
+  elif pm build -q -t "$IMAGE" -f "$WORK/image/Containerfile" "$WORK/image" > "$WORK/image.log" 2>&1; then
+    res IMAGE PASS "$(pm image inspect -f '{{.Id}}' "$IMAGE" | cut -c1-12)"
+  else
+    res IMAGE FAIL "$(tail -n 3 "$WORK/image.log" | tr '\n' ' ')"
+  fi
+}
+
+# The conformance test as the Hub's user; its output in $WORK/$1.log.
+suite() {
+  local name=$1
+  shift
+  ashub env OPENSEAT_PODMAN_CONFIG="$CONFIG" "$SUITEBIN" --test-threads=1 "$@" > "$WORK/$name.log" 2>&1
+}
+
+s_SUITE() {
+  sec "SUITE: the conformance suite on the podman kind"
+  write_config
+  if [ ! -x "$SUITEBIN" ]; then
+    res SUITE FAIL "the test was not built"
+    return
+  fi
+  local since
+  since=$(date +%s)
+  if suite suite && ! grep -q '^skipped' "$WORK/suite.log"; then
+    res SUITE PASS "$(grep 'test result' "$WORK/suite.log" | tail -n 1)"
+  else
+    res SUITE FAIL "$(panics suite) $(grep 'test result' "$WORK/suite.log" | tail -n 1)"
+    panic_lines SUITE suite
+    probe_state SUITE "$since"
+    show suite 60
+  fi
+}
+
+# Probe containers started since $1 (a time Podman's events read).
+# Podman writes its events to the journal; a user below 1000 has none of
+# its own, so `podman events` as the runtime user shows nothing. Root
+# reads them in the system journal.
+probes_started() {
+  journalctl -q --since "@$1" _UID="$(ruid)" PODMAN_EVENT=start -o export 2>/dev/null \
+    | grep -c '^PODMAN_NAME=openseat-probe-'
+}
+
+s_RECORD() {
+  sec "RECORD: a start with nothing changed takes the record"
+  write_config
+  local started
+  started=$(date +%s)
+  if [ ! -x "$SUITEBIN" ]; then
+    res RECORD FAIL "the test was not built"
+  elif suite record a_start_with_nothing_changed_takes_the_record --exact \
+    && grep -q '1 passed' "$WORK/record.log"; then
+    res RECORD PASS "the second establishment took the record and ran no probe"
+  else
+    res RECORD FAIL "$(panics record) $(grep 'test result' "$WORK/record.log" | tail -n 1)"
+    panic_lines RECORD record
+    probe_state RECORD "$started"
+    show record
+  fi
+  local since n
+  since=$(date +%s)
+  hub_check again --again
+  local rc=$?
+  n=$(probes_started "$since")
+  # It passes when the backend was established by probing (probe
+  # containers started) and `check` says that it stores nothing.
+  local why=""
+  if [ "$rc" = 2 ]; then
+    why="check did not run: $(tail -n 2 "$WORK/again.log" | tr '\n' ' ')"
+  elif ! established again; then
+    why="the backend was not established: $(not_probed again)"
+  elif [ "$n" -eq 0 ]; then
+    why="check --again started no probe container"
+  elif ! grep -q 'stores nothing' "$WORK/again.log"; then
+    why="check --again does not say that it stores nothing"
+  fi
+  if [ -z "$why" ]; then
+    res RECORD-AGAIN PASS "check --again probed ($n probe containers) and says it stores nothing"
+  else
+    res RECORD-AGAIN FAIL "$why"
+    show again
+  fi
+}
+
+s_RESTART() {
+  sec "RESTART: the runtime user's manager restarted"
+  write_config
+  local u
+  u=$(ruid)
+  systemctl restart "user@$u.service"
+  runtime_up
+  hub_check restart --again
+  local rc=$?
+  # Established again after the restart, or refused with the way out.
+  if [ "$rc" = 2 ]; then
+    res RESTART FAIL "check did not run: $(tail -n 2 "$WORK/restart.log" | tr '\n' ' ')"
+  elif established restart; then
+    res RESTART PASS "the backend is established again after the restart (check exit $rc)"
+  elif grep -q 'containers recover --print' "$WORK/restart.log"; then
+    res RESTART PASS "check names containers recover --print: $(not_probed restart)"
+  else
+    res RESTART FAIL "the backend was not established: $(not_probed restart)"
+    show restart
+  fi
+}
+
+# The address rules in force on every unit above the runtime user's
+# containers, as systemd reports them (C135: shown for both halves).
+rules_in_force() {
+  local u unit
+  u=$(ruid)
+  for unit in "user@$u.service" "user-$u.slice" user.slice -.slice; do
+    printf '%s: deny=[%s] allow=[%s]; ' "$unit" \
+      "$(systemctl show -p IPAddressDeny --value -- "$unit" 2>&1)" \
+      "$(systemctl show -p IPAddressAllow --value -- "$unit" 2>&1)"
+  done
+}
+
+# The suite's test of the allowed network, expecting $2 (none or reach);
+# its output, which names each target and what the probe got, in
+# $WORK/$1.log.
+net_test() {
+  ashub env OPENSEAT_PODMAN_CONFIG="$CONFIG" OPENSEAT_PODMAN_EXPECT_REACH="$2" "$SUITEBIN" \
+    --test-threads=1 --nocapture --exact the_allowed_network_is_judged_as_the_rules_say \
+    > "$WORK/$1.log" 2>&1 && grep -q '1 passed' "$WORK/$1.log"
+}
+net_targets() { grep -m1 '^allow-reach:' "$WORK/$1.log"; }
+
+# The runtime user's manager and slice stopped and started again, so that
+# the slice's rules are made anew from the files.
+restart_slice() {
+  local u
+  u=$(ruid)
+  systemctl daemon-reload
+  systemctl stop "user@$u.service" "user-$u.slice" > /dev/null 2>&1
+  runtime_up
+}
+
+s_NET() {
+  sec "NET: with the address rules, then without them (C135)"
+  write_config
+  local u files f
+  u=$(ruid)
+  if [ ! -x "$SUITEBIN" ]; then
+    res NET-BASE FAIL "the test was not built"
+    return
+  fi
+  # With the rules: nothing reached, network_policy tested.
+  res NET-RULES INFO "with the rules: $(rules_in_force)"
+  if net_test net-base none; then
+    res NET-BASE PASS "with the rules nothing is reached: $(net_targets net-base)"
+  else
+    res NET-BASE FAIL "$(net_targets net-base) $(panics net-base)"
+    show net-base
+  fi
+  # The rules are in two drop-ins: the runtime user's manager and its
+  # slice (the set-up's step 5); both go.
+  files=$(ls /etc/systemd/system/user@"$u".service.d/openseat-network.conf \
+    /etc/systemd/system/user-"$u".slice.d/openseat-network.conf 2>/dev/null)
+  if [ -z "$files" ]; then
+    res NET FAIL "no drop-in with the address rules"
+    return
+  fi
+  install -d "$WORK/rules-saved"
+  for f in $files; do
+    install -D -m 0644 "$f" "$WORK/rules-saved$f"
+    rm -f "$f"
+  done
+  restart_slice
+  local left
+  left=$(rules_in_force)
+  res NET-NORULES INFO "without the rules: $left"
+  if echo "$left" | grep -qE 'deny=\[[^]]'; then
+    res NET FAIL "rules are still in force after their drop-ins were removed: $left"
+  elif net_test net reach; then
+    res NET PASS "without the rules the probe reaches a listener of the Hub and allow is refused: $(net_targets net)"
+  else
+    res NET FAIL "$(net_targets net) $(panics net)"
+    show net
+  fi
+  for f in $files; do
+    install -D -m 0644 "$WORK/rules-saved$f" "$f"
+  done
+  restart_slice
+  res NET-RESTORED INFO "the rules back: $(rules_in_force)"
+}
+
+s_DELEGATE() {
+  sec "DELEGATE: the controllers not delegated"
+  write_config
+  local u dropin line test_dropin cg
+  u=$(ruid)
+  cg=/sys/fs/cgroup/user.slice/user-$u.slice/user@$u.service
+  dropin=$(grep -l '^Delegate=' /etc/systemd/system/user@"$u".service.d/*.conf 2>/dev/null | head -n 1)
+  if [ -z "$dropin" ]; then
+    res DELEGATE FAIL "no drop-in with Delegate="
+    return
+  fi
+  # systemd 252 and later delegate cpu, memory and pids to every user
+  # manager in its own user@.service: the set-up's drop-in alone removed
+  # changes nothing there. Shown, then the delegation narrowed to pids by
+  # a drop-in of this test (an empty Delegate= resets the list).
+  mv "$dropin" "$WORK/delegate-saved"
+  systemctl daemon-reload
+  systemctl restart "user@$u.service"
+  runtime_up
+  res DELEGATE-DEFAULT INFO "without the set-up's drop-in: $(systemctl show "user@$u.service" -p Delegate -p DelegateControllers | tr '\n' ' ')controllers $(cat "$cg/cgroup.controllers" 2>&1), subtree $(cat "$cg/cgroup.subtree_control" 2>&1)"
+  test_dropin=/etc/systemd/system/user@$u.service.d/zz-openseat-43f-test.conf
+  printf '[Service]\nDelegate=\nDelegate=pids\n' > "$test_dropin"
+  systemctl daemon-reload
+  systemctl restart "user@$u.service"
+  runtime_up
+  res DELEGATE-NARROW INFO "with Delegate=pids: $(systemctl show "user@$u.service" -p DelegateControllers | tr '\n' ' ')controllers $(cat "$cg/cgroup.controllers" 2>&1), subtree $(cat "$cg/cgroup.subtree_control" 2>&1)"
+  hub_check delegate --again
+  local rc=$?
+  line=$(protection_line delegate resource_limits)
+  if [ "$rc" = 2 ]; then
+    res DELEGATE FAIL "check did not run: $(tail -n 2 "$WORK/delegate.log" | tr '\n' ' ')"
+  elif ! established delegate; then
+    # Refused: the finding only when the refusal is for the controllers.
+    if not_probed delegate | grep -qE 'controller .(cpu|memory|pids). is not delegated'; then
+      res DELEGATE PASS "the runtime is refused: $(not_probed delegate)"
+    else
+      res DELEGATE FAIL "the backend was not established, not for the controllers: $(not_probed delegate)"
+      show delegate
+    fi
+  elif [ -z "$line" ]; then
+    res DELEGATE FAIL "check names no resource_limits"
+  elif echo "$line" | grep -q 'present (tested)'; then
+    res DELEGATE FAIL "resource_limits still tested with Delegate=pids: $line"
+    show delegate
+  else
+    res DELEGATE PASS "$line"
+  fi
+  rm -f "$test_dropin"
+  mv "$WORK/delegate-saved" "$dropin"
+  systemctl daemon-reload
+  systemctl restart "user@$u.service"
+  runtime_up
+}
+
+s_READ() {
+  sec "READ: the runtime user outside a container"
+  write_config
+  # Each first shown readable to the Hub's user: a refusal for the
+  # runtime user then says something.
+  if ! ashub ls "$DATA" > /dev/null 2>&1; then
+    res READ FAIL "the Hub's user cannot list its own data directory either"
+  elif asrt ls "$DATA" > /dev/null 2>&1; then
+    res READ FAIL "the runtime user lists the Hub's data directory"
+  else
+    res READ PASS "the Hub's data directory is closed to the runtime user"
+  fi
+  if ! ashub cat "$CONFIG" > /dev/null 2>&1; then
+    res READ-CONFIG FAIL "the Hub's user cannot read its configuration either"
+  elif asrt cat "$CONFIG" > /dev/null 2>&1; then
+    res READ-CONFIG FAIL "the runtime user reads the Hub's configuration"
+  else
+    res READ-CONFIG PASS "the Hub's configuration is closed to the runtime user"
+  fi
+}
+
+# The runtime user's image store: one line per image id and reference,
+# sorted. The evidence of IMG-NOPULL (C138(7)): it is the same before and
+# after the test, whatever Podman's events backend records.
+store_listing() {
+  pm images --all --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}' 2>&1 | sort
+}
+
+# The control of IMG-NOPULL: the listing does change when an image is
+# loaded on purpose (a second tag of the test image, from an archive),
+# and is as before once that tag is removed. Prints `changed`, or why
+# not.
+CONTROL_TAG=localhost/openseat-control-43g:1
+store_control() {
+  local dir before loaded after
+  dir=$(asrt mktemp -d) || { echo "no directory for the archive"; return; }
+  if ! pm tag "$IMAGE" "$CONTROL_TAG" > /dev/null 2>&1 \
+    || ! pm save -q -o "$dir/control.tar" "$CONTROL_TAG" > /dev/null 2>&1 \
+    || ! pm rmi "$CONTROL_TAG" > /dev/null 2>&1; then
+    pm rmi "$CONTROL_TAG" > /dev/null 2>&1
+    asrt rm -rf "$dir"
+    echo "the control's archive could not be made"
+    return
+  fi
+  before=$(store_listing)
+  pm load -q -i "$dir/control.tar" > /dev/null 2>&1
+  loaded=$(store_listing)
+  pm rmi "$CONTROL_TAG" > /dev/null 2>&1
+  after=$(store_listing)
+  asrt rm -rf "$dir"
+  if [ "$before" = "$loaded" ]; then
+    echo "the listing did not change when the control was loaded ($(echo "$before" | wc -l) lines)"
+  elif [ "$before" != "$after" ]; then
+    echo "the listing is not as before once the control was removed: $(diff <(echo "$before") <(echo "$after") | grep '^[<>]' | head -n 3 | tr '\n' ' ')"
+  else
+    echo changed
+  fi
+}
+
+s_ENV() {
+  sec "ENV: images and a Python environment (piece 4.3-G)"
+  write_config
+  if [ ! -x "$SUITEBIN" ]; then
+    res ENV FAIL "the test was not built"
+    return
+  fi
+  local since until check line failed control before after
+  control=$(store_control)
+  before=$(store_listing)
+  since=$(date +%s)
+  suite env images_and_a_python_build_on_the_real_podman --nocapture || true
+  after=$(store_listing)
+  if grep -q '^skipped' "$WORK/env.log"; then
+    res ENV FAIL "the test was skipped: $(grep -m1 '^skipped' "$WORK/env.log")"
+    return
+  fi
+  until=$(date +%s)
+  for check in BUILD-PROBES IMG-PRESENT IMG-SELFTEST ENV-BUILD ENV-RECORD ENV-REMOVE IMG-MISSING; do
+    # Anywhere on a line: the harness's `test … ` may stand before it.
+    line=$(grep -m1 -o "F43-CHECK|$check|.*" "$WORK/env.log" | cut -d'|' -f3-)
+    failed=$(grep -m1 -o "F43-FAILED|$check|.*" "$WORK/env.log" | cut -d'|' -f3-)
+    if [ -n "$line" ]; then
+      res "$check" PASS "$line"
+    elif [ -n "$failed" ]; then
+      res "$check" FAIL "$failed"
+    else
+      res "$check" FAIL "not reached: $(panics env)"
+    fi
+  done
+  # Nothing pulled: the image store is the same before and after the test
+  # and the absent reference resolves to nothing; the control shows the
+  # same listing changes when an image is loaded on purpose (C138(7)).
+  if [ "$control" != changed ]; then
+    res IMG-NOPULL FAIL "the control: $control"
+  elif [ "$before" != "$after" ]; then
+    res IMG-NOPULL FAIL "the image store changed in the test ($(echo "$before" | wc -l) lines before, $(echo "$after" | wc -l) after): $(diff <(echo "$before") <(echo "$after") | grep '^[<>]' | head -n 5 | tr '\n' ' ')"
+  elif pm image exists localhost/openseat-absent-43g:1; then
+    res IMG-NOPULL FAIL "the absent reference resolves to an image after the test"
+  else
+    res IMG-NOPULL PASS "the image store is as before ($(echo "$after" | wc -l) lines) and the absent reference resolves to nothing; loading the control changed it"
+  fi
+  # Podman's events, for the record only.
+  res IMG-NOPULL-EVENTS INFO "pull events in the test's window: $(pm events --stream=false --since "$since" --until "$until" --filter event=pull --format '{{.Name}}' 2>&1 | head -n 3 | tr '\n' ' ')"
+  if grep -q 'test result: FAILED' "$WORK/env.log"; then
+    panic_lines ENV env
+    show env 80
+  fi
+}
+
+s_RUNS() {
+  sec "RUNS: runs in containers (piece 4.3-H)"
+  write_config
+  if [ ! -x "$SUITEBIN" ]; then
+    res RUNS FAIL "the test was not built"
+    return
+  fi
+  local check line failed
+  suite runs runs_on_the_real_podman --nocapture || true
+  if grep -q '^skipped' "$WORK/runs.log"; then
+    res RUNS FAIL "the test was skipped: $(grep -m1 '^skipped' "$WORK/runs.log")"
+    return
+  fi
+  for check in RUN-SUCCESS RUN-FAIL RUN-LIMIT RUN-CANCEL RUN-OUTPUT-REFUSED RUN-RESTART RUN-LOG-BOUND RUN-REMOVED; do
+    line=$(grep -m1 -o "F43-CHECK|$check|.*" "$WORK/runs.log" | cut -d'|' -f3-)
+    failed=$(grep -m1 -o "F43-FAILED|$check|.*" "$WORK/runs.log" | cut -d'|' -f3-)
+    if [ -n "$line" ]; then
+      res "$check" PASS "$line"
+    elif [ -n "$failed" ]; then
+      res "$check" FAIL "$failed"
+    else
+      res "$check" FAIL "not reached: $(panics runs)"
+    fi
+  done
+  if grep -q 'test result: FAILED' "$WORK/runs.log"; then
+    panic_lines RUNS runs
+    show runs 80
+  fi
+}
+
+sections=("$@")
+if [ ${#sections[@]} = 0 ]; then
+  sections=(IMAGE SUITE RECORD RESTART NET DELEGATE READ ENV RUNS)
+fi
+s_BUILD
+s_SETUP
+for s in "${sections[@]}"; do
+  case $s in BUILD | SETUP) continue ;; esac
+  "s_$s"
+done
+rm -rf "$WORK"
+exit "$FAILED"

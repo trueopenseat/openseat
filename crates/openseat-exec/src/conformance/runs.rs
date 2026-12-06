@@ -52,6 +52,7 @@ impl Harness {
             timeout: openseat_types::units::Duration::from_secs(120),
             state: None,
             params_file: None,
+            image: None,
         }
     }
 }
@@ -85,6 +86,7 @@ pub async fn run_all<B: Backend>(backend: &B, harness: &Harness) {
     ends_a_run_at_its_time_limit(backend, harness).await;
     stops_a_run(backend, harness).await;
     refuses_an_output_with_a_link(backend, harness).await;
+    refuses_a_hostile_output(backend, harness).await;
     drops_an_output_that_is_not_kept(backend, harness).await;
     knows_nothing_of_a_run_it_never_had(backend).await;
     finds_its_parameters_in_its_working_copy(backend, harness).await;
@@ -314,6 +316,62 @@ pub async fn refuses_an_output_with_a_link<B: Backend>(backend: &B, harness: &Ha
     );
     assert!(!output_path.exists(), "a refused output is removed");
     backend.remove_run(&run).await.unwrap();
+}
+
+/// What an output may not hold (piece 4.3-H): a named pipe, a file with
+/// the set-user-id bit, a file with a second hard link, a link that leads
+/// out. Each is refused, the refusal names the entry, the output is
+/// removed, and nothing outside it is touched.
+pub async fn refuses_a_hostile_output<B: Backend>(backend: &B, harness: &Harness) {
+    let victim = harness.layout().data_dir().join("conformance-victim");
+    std::fs::write(&victim, "keep me\n").unwrap();
+    let cases: [(&str, String, &[&str]); 4] = [
+        ("a named pipe", "mkfifo \"$OUT/pipe\"".to_owned(), &["pipe"]),
+        (
+            "a set-user-id file",
+            "echo x > \"$OUT/setuid\"; chmod 4755 \"$OUT/setuid\"".to_owned(),
+            &["setuid"],
+        ),
+        (
+            "a hard link",
+            "echo x > \"$OUT/once\"; ln \"$OUT/once\" \"$OUT/twice\"".to_owned(),
+            &["once", "twice"],
+        ),
+        (
+            "a link that leads out",
+            format!("ln -s '{}' \"$OUT/victim.html\"", victim.display()),
+            &["victim.html"],
+        ),
+    ];
+    for (what, script, names) in cases {
+        let spec = harness.run_spec(&format!("echo ok > \"$OUT/index.html\"; {script}"));
+        let output_path = spec.output_path.clone().unwrap();
+        let run = backend.start_run(spec).await.unwrap();
+        let status = wait_ended(backend, &run, LIMIT).await;
+        assert!(
+            matches!(
+                status,
+                RunStatus::Ended {
+                    end: RunEnd::Success,
+                    ..
+                }
+            ),
+            "{what}: {status:?}; log: {}",
+            log_of(harness, &run)
+        );
+        let finished = backend.finish_run(&run, true).await.unwrap();
+        assert!(
+            matches!(
+                &finished.output,
+                OutputTree::Refused { reason } if names.iter().any(|n| reason.contains(n))
+            ),
+            "{what}: {finished:?}"
+        );
+        assert!(!output_path.exists(), "{what}: a refused output is removed");
+        backend.remove_run(&run).await.unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me\n");
+    let _ = std::fs::remove_file(&victim);
 }
 
 pub async fn drops_an_output_that_is_not_kept<B: Backend>(backend: &B, harness: &Harness) {

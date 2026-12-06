@@ -329,3 +329,514 @@ reader should look at these points.
     name, on any host, without sign-in, with a fixed short text and no
     log line. They reveal whether the Hub runs and whether its database
     answered recently, nothing else.
+
+## The helper's protocol 4: moving a space (stage 4, piece 4.3-J, 2026-12-05)
+
+**Not read by either reading.** Piece 4.3-J adds three operations to the
+root helper (C78, C99): `space_data_empty`, `hand_over_space` and
+`take_space`. They run as root and change the owner of every entry of a
+space's data. This section is the review of them that the plan asks for;
+it was written by the author of the code, not by a second reader, and a
+reading by a person is advised before a release.
+
+### What the three operations do as root
+
+*   **`space_data_empty`** opens `spaces/<space>/data` and says whether it
+    has an entry. It changes nothing. While what a move left is there (a
+    neutral form in `moving/<space>`, or a take that has not ended) it
+    does not answer at all: it refuses with "a move of this space is not
+    finished".
+*   **`hand_over_space`** renames `spaces/<space>/data` to
+    `moving/<space>` of the data directory, then gives every entry of the
+    tree that belongs to the space's user and group to the Hub's user and
+    group. Last, under the helper's lock, it looks once more for a unit or
+    a process of the space's user, removes the space's account from the
+    helper's `userdb` directory and then gives the top: the id is free
+    only once the account is gone and nothing of the id was found. It
+    removes the empty, root-owned `spaces/<space>`.
+*   **`take_space`** renames `moving/<space>` to `spaces/<space>/data`
+    (absent, or empty and then removed first), checks that what it renamed
+    is the tree it walked, gives the top to the space's user (the one of
+    the empty directory, or a free id of `isolation.uid_range`), then
+    every entry of the Hub's user to it. From right before the rename
+    until that walk has ended, a root-owned file `spaces/<space>/taking`
+    marks the take; while it is there no unit of the space starts and
+    `prepare_space` and `space_data_empty` refuse. With nothing to take it
+    makes nothing.
+
+The mode bits are not changed, nor any content, nor anything outside the
+tree. But the kernel changes two things as an owner changes or an ACL
+goes, and both are accepted: `fchown` removes a file's capabilities
+(`security.capability`), and removing an ACL leaves the group's
+permission bits as the ACL's mask had them (C117(6)). Example: group
+`---`, `user:W r--` and mask `r--` become plain mode `g=r`. After a
+hand-over the group is the Hub's, after a take the space's own; both
+places are inside directories of mode 0700, and the space's group has no
+other member.
+
+Each operation is refused while systemd knows any unit whose user is the
+space's, whatever its kind (instance, build, run, or a kind added later)
+and whatever its state (an exited unit that remains with
+`RemainAfterExit`, a failed one), and while any process runs as that user
+(C117(1)). The Hub must stop the space's units and have systemd forget
+them before a move. The helper refuses to start a unit of a space while
+one of the three works on it. It answers `busy`, which the Hub asks
+again, for a transient state: a move of a space that another request
+works on, a `prepare_space` or `remove_space` of it meanwhile, and a unit
+of the space's user that is stopping (`deactivating`, with its stop job)
+or was stopped a moment ago and that systemd still lists (`inactive`, no
+job queued), with the processes of the user left in that unit's control
+group. A process of the user in no unit or in another unit is a refusal.
+`busy` is answered only in protocol version 4; the Hub sends
+`prepare_space` and `remove_space` in it and asks again in the oldest
+version a helper of an earlier release speaks, where the answer is a
+refusal (C121(5)). Once a space has been busy for five minutes
+(`Policy::busy_report_after`), the answer adds when it began, in UTC,
+and for how many seconds, after what holds it (the units, the processes
+left, or the move that works on it). Every other refusal is final
+(C117(4)).
+
+Once a hand-over or a take has renamed the data (this call, or an
+earlier one whose walk did not end), it never answers `refused`: what
+stops it afterwards is `failed`, with "the space's data was already
+renamed" and the reason, and the same request asked again finishes it
+(C121(6)). `busy` stays `busy`. A take whose rename put something other
+than the walked tree in place puts it back, and that refusal stays
+`refused`: the data is where it was. Two operations of a move on one
+space never run at once.
+
+The processes are read from `/proc`, and the helper must see those of
+every user. When pid 1 or the helper's own parent is not shown with its
+`Uid:` line (`/proc` mounted with `hidepid=` and `gid=` of a group the
+helper is not in, or not the host's), every move, every choice of an id,
+every start and every `remove_space` refuses and says what to change.
+With `hidepid=` and no `gid=`, the group that sees every process is 0,
+the helper's own group, and nothing is hidden from it (C124(12); tried
+with a separate mount of `/proc`). The capability that would also decide
+it, `CAP_SYS_PTRACE`, is not in the helper's bounding set and is not
+added.
+
+The files of `/proc` are read as bytes: a process may give itself a name
+that is not text (`prctl(PR_SET_NAME)`), and it is still listed. A listed
+process whose `status` or `stat` cannot be read for a reason other than
+that it has gone (`ENOENT`, `ESRCH`) is not skipped: the check refuses
+and names it (C128(9)). This fits with the rule above. Where `hidepid=`
+hides other users, pid 1 is hidden too, so the check refuses before any
+single process and gives the `hidepid=` advice. A single process that
+cannot be read while pid 1 can points at something else, such as a
+security module, and the message names the process and the error. A
+process is live while any of its threads is: when its first thread has
+ended (state `Z` in `/proc/<pid>/stat`) the threads of `/proc/<pid>/task/`
+are read, and the control group is read from a live one (C128(8)). Only
+a process with no live thread counts for nothing. Linux keeps the ids of
+each thread apart, and `/proc/<pid>/status` shows those of the first
+thread only: a thread can change its own ids with the raw system call.
+So when a process has more than one thread, or its first thread has
+ended, the ids of every thread (`/proc/<pid>/task/<tid>/status`) count
+too, with the same rules for a thread that is gone or cannot be read
+(C130(3)).
+
+### Why the walk cannot be turned against root
+
+The trees are hostile: the space's user wrote the data, and the Hub's user
+wrote the neutral form. The walk is the shim's (`openseat_shim::walk`,
+`give_between`), the one set of tree rules both kinds use, with what a
+move allows beyond them (`Allow::MOVE`, C117(5)):
+
+*   Every directory is opened relative to its open parent with
+    `O_DIRECTORY | O_NOFOLLOW`, and compared by device and inode with
+    what `statat(AT_SYMLINK_NOFOLLOW)` saw. No path string is resolved
+    twice.
+*   Every entry that is changed is checked with `fstat` on the descriptor
+    that is then changed: a regular file opened with `O_NOFOLLOW |
+    O_NONBLOCK | O_NOCTTY`, a directory through its own descriptor, a link
+    or a socket through an `O_PATH | O_NOFOLLOW` descriptor of the entry
+    itself (`fchownat(AT_EMPTY_PATH)`). The check is the owner (exactly
+    the giving user and group, or already the receiving ones), the set-id
+    bits and, for a file with several hard links, that the tree holds all
+    of its names. A name swapped after the look cannot redirect a change:
+    the change goes to the inode that was checked.
+*   A link is changed as a link. What it points to is never opened or
+    looked at. A socket is given like any other entry; it is never
+    opened for use.
+*   A file with more than one hard link is given when every one of its
+    names lies in the tree: a first pass counts the names of each such
+    file against its link count, and the count is checked again on the
+    open file before it is given. A file with a name outside the tree is
+    refused before anything changes, so root never gives away a file it
+    was not meant to. The first pass keeps no paths, only, for each such
+    file, its device and inode, its link count and the names seen: about
+    32 bytes. It keeps at most 1,000,000 files (`walk::MAX_LINKED_FILES`,
+    about 32 MB, under 80 MB with the map's overhead); a tree with more
+    is refused before anything changes, with what to do (replace the hard
+    links with copies).
+*   A link or a socket with more than one name is refused for every
+    caller (C118(3)): when the walk sees it, and again on the descriptor
+    that is changed, so a second name made in between is seen too.
+*   A pipe or a device, a set-user-id or set-group-id bit (on a file or a
+    directory), a mount point (device, or statx `MOUNT_ROOT`), a name
+    with a control character, more than 128 levels, an extended attribute
+    of the `user` or `trusted` namespace, and an entry of any other owner
+    stop the walk.
+*   POSIX ACLs of what is given are removed, so that no other user keeps
+    a right that the old owner granted.
+*   Before the rename, the whole tree is checked once without changing
+    anything. A tree that breaks a rule is refused where it is, unchanged.
+*   The walk stops at the next entry when the Hub's call has ended (the
+    connection is closed). What was given stays given, and the same
+    request asked again finishes the walk.
+
+The rename uses `RENAME_NOREPLACE` between two open directories:
+`spaces/<space>` is root's, `moving` is the Hub's, mode 0700. The Hub's
+user can rename inside `moving` at any time, so after the rename of a
+take the helper compares what is now `spaces/<space>/data` with the tree
+it walked: device and inode, read with `lstat`, without opening it, so
+that a link or a file put there is compared too. When they differ it puts
+the object back with the same kind of rename, whatever it is, and
+refuses (C117(2)).
+
+What a tree can still do, accepted: the Hub's user owns `moving` and the
+Hub-owned directories of a neutral form, and can change them while a take
+walks them. It can only change its own files, and the walk then gives the
+space's user only inodes that were the Hub's user's when they were
+checked. A hard link it adds to one of its own files after the check of
+that file is caught by the second count on the open file; one it adds
+in the moment between that count and the change makes a file of its own
+the space's: it gives away its own file, which it could copy to the space
+anyway (below). During a hand-over no process of the space's user runs,
+so the space's side cannot do the same.
+
+A neutral form whose top is still the space's user's (a hand-over that
+stopped part way) holds that id until it is finished or until the space
+is removed: `remove_space` removes it with the space, and the account
+with it (C117(3)).
+
+**Accepted within K-2, and not changed (J5).** The count of a file's
+names compares numbers, not names, and the Hub's user owns every
+directory of a neutral form until the take gives it. During a take it
+can therefore fool the count in two ways: between the counting pass and
+the change, unlink one inside name of a file with two names and link it
+outside (the count stays 2), or, during the counting pass, rename a
+directory it has counted into a part not yet read, so that its files are
+counted twice. Either way a file of its own is given to the space's user
+with a name in the Hub's area. The Hub's user gains nothing it could not
+do through a unit of the space (K-2); what it loses is that this file
+still holds the space's id after the space is gone. The check holds
+against the space's content, which owns nothing during a take. No code
+prevents it.
+
+**The last look before an id is freed (J8).** The marker that keeps a
+start out while a move works on a space is kept in memory, by space id.
+The Hub's user owns `spaces/` and can rename the root-owned
+`spaces/<space>` within it. Since this change the mark of a take lies in
+that directory and moves with a rename, so a start under the new name is
+refused too. A hand-over looks once more for a unit or a process of the
+space's user under the lock, right before it removes the account and
+frees the id. That is the only code added for J8; everything else the
+Hub's user can do to the order of its own calls stays within K-2.
+
+### The ids the helper gives
+
+The default `isolation.uid_range`, 61184–65519, is also the range from
+which systemd gives ids to services with `DynamicUser=`. An id of the
+range is in use, and never chosen, when:
+
+*   the helper's own data holds it (a space's data, a build, an
+    environment, a tree in `moving`, a probe), or systemd lists a unit
+    that runs as it, in any state;
+*   systemd has given it to a dynamic user: its name, as a number or as
+    `direct:` and a number, is in `/run/systemd/dynamic-uid/`. Only the
+    names are read; nothing there is opened or followed, and a name of
+    any other form counts for nothing;
+*   a live process holds it as its real, effective, saved or file-system
+    user or group (one pass over `/proc`, which fails closed, above);
+*   the name service resolves it to a user or a group the helper did not
+    make (`getent passwd` and `getent group`, so that every module of
+    `/etc/nsswitch.conf`, `nss-systemd` among them, answers; an account
+    named `openseat-u<id>` is the helper's own).
+
+The helper's accounts are JSON records in `/run/userdb`
+(`openseat-u<id>.user` and `.group`, with links by id), which
+`nss-systemd` serves to the name service. systemd gives an id to a
+dynamic user by first making `/run/systemd/dynamic-uid/<id>` (its lock)
+and then asking the name service whether the id has an account. The
+helper does the reverse: when it chooses an id it writes the account
+first and then reads that directory again, and takes another id when
+the chosen one appears there. Either systemd sees the account and takes
+another id, or the helper sees systemd's entry. The accounts are in
+`/run` and a reboot removes them. The package's
+`openseat-helper-accounts.service` (C121(1)) writes the account of every
+id the data holds early in the boot: a oneshot without default
+dependencies, after the local file systems and
+`systemd-tmpfiles-setup.service`, before and wanted by `sysinit.target`,
+so before any service with the default dependencies, one with a dynamic
+user among them. It runs `openseat-helper restore-accounts`, which reads
+the configuration, `/etc/passwd`, `/etc/group` and the data directory,
+needs neither the bus nor the network, and exits. The helper does the
+same again when it starts. An id that systemd gave to a dynamic user
+before that is named in the log, and every space whose data holds it is
+marked with a root-owned file `spaces/<space>/held`: nothing of the
+space starts until the operator has freed the id and removed the mark
+(`docs/troubleshooting.md`, "A space's id is a dynamic user's").
+
+Before it starts any unit of a space, the helper looks at the space's id
+again (C121(2)): when it is in `/run/systemd/dynamic-uid/`, or a process
+whose control group is not one of the units systemd lists for that id
+runs as it, the start is refused with the id and what holds it.
+
+The name service is asked through `getent` with a time limit of 10 s:
+the program runs in a process group of its own, which is killed at the
+limit, so a child that keeps the pipe open does not hold the helper. At
+most 1 MiB of answer is read. An exit status other than 0 (found) or 2
+(not found) refuses the choice of an id (C121(4)). The helper's unit has
+no network, so a module that asks a server itself (`ldap`, `nis`) cannot
+answer; such an account is not seen. The `systemd` kind's note, shown by
+`openseat-hub check`, warns when
+`/etc/nsswitch.conf` names a `passwd` or `group` source other than
+`files`, `systemd`, `sss`, `compat`, `db`, `altfiles`, `mymachines` and
+`myhostname`. For a new installation the documentation recommends a range
+outside systemd's.
+
+### Why this does not widen K-2
+
+K-2 is that a Hub that has been taken over can already run commands of
+its choosing as any space (the systemd kind starts its units as the
+space's user). Such a Hub can read and change every space's data today.
+The three operations give it nothing beyond that:
+
+*   A hand-over gives the Hub's user a space's data: the Hub could read it
+    through a unit of the space.
+*   A take gives a space's user files that were the Hub's user's: the Hub
+    could write the same files into the space through a unit of the space.
+*   The space's user, the less trusted side, gains nothing: no unit of it
+    is known to systemd and no process of it runs during a move, its id
+    is never given to another space while a unit or a tree of it is
+    left, and the files it receives were given to it on purpose.
+*   Root never changes an entry of any other owner, never follows a link,
+    never crosses a mount point and never sets a mode. No file outside
+    `spaces/<space>/data` and `moving/<space>` is touched, but the
+    space's account in `userdb`, which the helper writes anyway, and the
+    root-owned `spaces/<space>` and its mark `taking` that a take makes
+    and a hand-over removes.
+
+So the new operations do not widen what root does for the Hub's user.
+
+### Tests
+
+`crates/openseat-helper/tests/hostile.rs`, as root with a recording
+systemd whose `list` and `every_unit` answer exactly what the real
+systemd is asked for:
+
+*   a round trip that keeps modes 0600 and 0755, links and an empty
+    directory, and one with hard links inside the tree and a socket;
+*   a link leading out changed as a link, with its target untouched;
+*   a fifo, a device, a set-user-id file, a set-group-id directory, a hard
+    link to a file outside the tree, a name with a newline, a `user.`
+    attribute and an entry of root or of another user each stop the walk,
+    with nothing changed;
+*   an ACL stripped;
+*   an interrupted hand-over and an interrupted take finished by a second
+    call, and a walk stopped because the caller left, finished when asked
+    again;
+*   refusals while a run, a unit of an unknown name, an instance that
+    exited and remains, a failed build or a bare process of the space's
+    user is there, and no id of such a unit given to another space;
+*   a neutral form swapped right before the rename of a take, put back;
+*   the account removed before the id is freed, under the lock;
+*   a half-given neutral form removed with its space, and a take of
+    nothing that makes nothing;
+*   `busy` for a second move of a space, apart from a refusal;
+*   no id chosen that a dynamic user, a foreign user or group, or a live
+    process holds; the account written when an id is chosen; an id that
+    systemd takes while it is chosen left to systemd; hostile names in
+    systemd's directory counting for nothing more; the accounts written
+    again at the helper's start;
+*   a `/proc` that hides pid 1 or the helper's parent stopping moves,
+    choices of an id and removals, with nothing changed;
+*   a link or a file put in place of the neutral form right before a take
+    renames it, put back;
+*   a unit that comes during a hand-over's walk keeping the id from being
+    freed;
+*   a hand-over or a take that stopped half way not answered "empty", not
+    prepared again and starting nothing; a half-taken space handed over;
+*   `busy` for a removal or a preparation during a move in protocol
+    version 4 and `refused` in version 1, `busy` for a unit stopped a
+    moment ago and for a stopping unit with a process left in it,
+    `refused` for a failed unit, for a start queued, and for a process in
+    no unit or in another unit; since when after the policy's time;
+*   `failed`, never `refused`, once a hand-over or a take has renamed the
+    data, also when asked again half way;
+*   a start refused while the space's id is a dynamic user's or a process
+    outside the space's units holds it, and allowed for a process in one
+    of its own; a collision found when the accounts are written again
+    holding the space back until the mark is removed;
+*   an account of the helper's own not holding its id while a foreign one
+    does.
+
+In `crates/openseat-shim/tests/hostile.rs`: a link or a socket with a
+second name inside or outside the tree, or with one made during the
+walk, refused by a move; a tree with more hard-linked files than the
+bound refused with nothing changed. The scan of the host's real `/proc`
+runs as root in CI (`ids::tests`).
+
+The fake systemd refuses to start a unit that `every_unit` would not see,
+so a unit of a new kind named otherwise fails every test that starts it.
+The shim's own walk is tested in `crates/openseat-shim/tests/hostile.rs`.
+The systemd host job runs the round trip through the real helper
+(`lifecycle::moves_data_unchanged`); `Bus::every_unit` is not run against
+a real systemd by any test of this piece.
+
+Only a host with systemd can show: that `Bus::every_unit` lists what the
+fake does, including a stopped unit that is still loaded; that systemd's
+choice of an id for a dynamic user sees the helper's accounts in
+`/run/userdb` through `nss-systemd`
+(`systemd_never_gives_a_dynamic_user_an_id_the_helper_chose` in
+`crates/openseat-helper/tests/host_systemd.rs` asks systemd for dynamic
+users 49 times after the helper chose an id, once with the name whose id
+it was, and `getent passwd` from the test's process answers the helper's
+account); that the packaged early unit loads, is ordered before
+`sysinit.target`, where a service with a dynamic user is ordered after,
+and writes the accounts
+(`the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start`;
+a real boot is not tried); that the second `SystemCallFilter`
+assignment takes the keyring calls out of `@system-service` with
+`EPERM` (`a_run_cannot_reach_the_kernel_keyrings`, and the systemd host
+job's sandbox line); and that the helper's `/proc` shows pid 1 and its
+parent under its own unit.
+
+## Known gap: the `podman` mount check is lexical (stage 4, piece 4.3-C, 2026-12-05)
+
+`spec::check` and `spec::place_of` (in `crates/openseat-exec`) decide
+which host directories a container may mount by reading the paths as
+text. They open nothing. Podman and crun follow symbolic links: on the
+host along a bind's source, and inside the image's root along a target.
+The check is therefore only as strong as the directories it admits.
+
+*   **On the host.** Every admitted source is a place of the mount table
+    in the kind's trees (C89), made by the set-up or by maintenance. What
+    lies below a place is content's, so no source may reach below one.
+    Since the second review of 4.3-C, the deeper trees under `data` are
+    limited to `data/bundles/<space>` and `data/runs/<run>`, for
+    maintenance only; a category directory itself (`data/bundles`,
+    `data/spaces`, ...) and anything deeper are refused. This holds only
+    if `bundles/<space>` and `runs/<run>` are the runtime user's, with
+    only `work` and `output` writable by the space: if `runs/<run>` were
+    the space's, content could replace `work` with a link before a later
+    mount of it. Piece 4.3-M makes them so (`trees::prepare_bundles`,
+    `trees::prepare_run`). The category directories themselves are
+    refused but for maintenance (below).
+*   **Category directories (piece 4.3-M, C116(2)).** Making a first entry
+    of a category (a space's data directory, its bundle directory, a run's
+    directory, an environment's directory) needs the category's directory
+    mounted. `spec::category_of` names `data` and its four categories;
+    `spec::check` admits one only for a maintenance container, which runs
+    the shim's own operations and no content, and counts it as that
+    container's one tree. `place_of` still gives `None` for each, so no
+    other role can mount one.
+*   **In the container.** A target equals its source, so it lies under
+    `/var/lib/openseat-podman` or `/run/openseat-ctr` in the image's root.
+    An image may hold a link at such a path, and crun follows it within
+    the root, so a bind may land elsewhere inside that container. Podman
+    orders mounts by the depth of the target as written, so such a bind is
+    made after the shim's mount and can hide `/usr/lib/openseat`: the
+    container would then run, at the shim's path, a file of content's.
+    Nothing outside that container is reached, and its sandbox
+    (namespaces, no capability, the seccomp filter, the limits) is
+    unchanged; what is lost is the shim's own work. Only an image the
+    operator configured can hold such a link (C81: nothing is pulled).
+    `inspect` reports targets as written, so the check after the create
+    (`podman::drift`) cannot see it. Not tried on a host.
+*   **What closes the second point (C116(1)).** Fresh memory-backed
+    mounts at `/var/lib/openseat-podman` and `/run/openseat-ctr` before
+    the binds: the binds' targets then lie in directories the image cannot
+    hold links in. Since piece 4.3-M a maintenance container's body has
+    them (`spec::root_mask`: read-only, `notmpcopyup` so that Podman
+    copies nothing of the image into them, `nosuid`, `nodev`, `noexec`),
+    right after the shim. Instances, runs, builds, probes and the
+    self-test get them with piece 4.3-F. Since the review of 4.3-M
+    (C120(1)) each maintenance container is inspected before it starts
+    and compared by `drift`, masks included; a difference deletes it
+    unstarted. Since its second review (C123(1)) the comparison happens
+    after `init`: the recording of Podman 4.9.3 shows that `init` adds
+    Podman's two annotations and `HOME` and `HOSTNAME`, and that nothing
+    but the state changes after it, so a container only created is never
+    taken as compared. Since its third review (C127(6)) every create body
+    names `HOME` itself (the working directory, `/root` for maintenance),
+    so the image's user database never gives it, and `drift` expects the
+    body's value. The recorded maintenance answers
+    (`inspect-maint-*.json`) show the masks as `drift` expects them. A
+    mount that `mounts.conf` or a hook adds is in no inspect answer, in
+    any state (recorded); the set-up's empty mounts file and 4.3-F's
+    checks cover it (`drift::UNSEEN`). A link the image holds at a parent
+    of a root (`/var`, `/var/lib`, `/run`) is not covered. Research
+    section F8 (F8-15) tries the masks on a real Podman.
+
+## The `podman` kind's transfer directory (stage 4, pieces 4.3-E and 4.3-M, 2026-12-05)
+
+**Not read by either reading.** Planned by 4.3-E, built by 4.3-M (below
+the plan's text). The set-up of the
+`podman` kind makes `/var/lib/openseat-podman/transfer`, the Hub's user's
+and the runtime user's group, mode 3730 (C115(6)): the runtime user may
+create entries there but may not remove or rename the Hub's, and cannot
+list it. The runtime user is content's side: anything it can reach, a
+container that escapes may reach. Piece 4.3-M, which puts files there,
+must open each operation's directory with `O_NOFOLLOW | O_DIRECTORY`,
+relative to a descriptor of `transfer` the Hub holds open, never by a
+path, and must give each operation a name content cannot guess, so that
+a link or directory the runtime user planted there in advance is refused
+instead of followed. The same holds for every entry inside an
+operation's directory: that directory is group-writable by the runtime
+user, so it can swap or plant entries there too. Each entry is opened
+relative to the descriptor of its operation's directory, with
+`O_NOFOLLOW` (or `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`),
+never by a path. A reader of 4.3-M should check exactly this.
+
+What piece 4.3-M built (`crates/openseat-exec/src/podman/transfer.rs`):
+
+*   `Transfer::open` opens `transfer` once, with `openat2` and
+    `RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS` (one component at a
+    time with `O_NOFOLLOW` on a kernel without `openat2`), and refuses it
+    unless it is the Hub's user's, sticky and closed to others. This is
+    the only path under the kind's data tree the Hub opens.
+*   `OpDir::make` names each operation directory `op-` and 32 hexadecimal
+    digits from `getrandom` (128 bits), makes it with `mkdirat` relative
+    to the held descriptor (an entry already there is a refusal, never
+    reused), opens it with `openat2(RESOLVE_BENEATH |
+    RESOLVE_NO_SYMLINKS)` (else `O_NOFOLLOW | O_DIRECTORY`), checks that it
+    is a directory of the Hub's user, of `transfer`'s group, and empty,
+    and only then gives it mode 0770.
+*   The archive in it is opened relative to that descriptor without
+    following a link and without blocking, and read only when it is a
+    regular file with one link, owned by the runtime user, and no larger
+    than the limits allow (`transfer::archive_bound`). Its entries are
+    unpacked by `openseat_shim::archive`'s rules into an empty directory
+    of the Hub's; a refusal names the entry and leaves that directory
+    empty. The archive is removed whatever the outcome.
+*   An operation directory is removed with what it holds through the
+    held descriptor, after its operation and, for what a stopped Hub
+    left, at the next start. Since the review (C120(3)) the Hub first
+    gives it mode 0700 through its descriptor, so the runtime user can no
+    longer add a name to it, even through a descriptor it holds, then
+    removes it within bounds (`walk::remove_within`): since the second
+    review (C122(6)) a number of passes over each directory, a number of
+    directories and a time, all per operation directory. The runtime user
+    can still add inside a subdirectory it made there during the
+    operation (its own, perhaps 0700), which the Hub cannot empty. Then
+    the Hub gives up, keeps the directory, counts it and says so
+    (`MaintError::OpDirKept`). The housekeeping (and the next start)
+    cleans `transfer` again and hands each directory the Hub still cannot
+    empty to a maintenance container: the Hub opens it to the runtime's
+    group again (0770), and a `shim maint clear` with only that directory
+    mounted, bounded like every operation, empties it; the Hub then
+    removes it. `Transfer::clean` reads in batches within a time limit and
+    counts any other entry without keeping its name. Since the third
+    review (C127(4)) it skips the operation directories of crossings
+    under way in the same process, and it changes the count of kept
+    directories by what it found instead of overwriting it. Dropping an `OpDir`
+    does constant work only; a directory it keeps is counted and named
+    for the housekeeping's report (C122(5)).
+*   `to_hub` unpacks only into an empty directory; after a refusal it
+    opens what it unpacked to the Hub's user and empties it, and says so
+    when it cannot.
+*   The paths of an operation directory appear only in a maintenance
+    container's create body, as its mount; the Hub never opens them.

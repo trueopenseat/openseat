@@ -22,9 +22,10 @@ use crate::model::{
     ScheduleRow, SealedTokens, Secret, SecretChange, Session, Source, Space, SpaceHub, SpaceMail,
     StrayUnit, Token, User, Version,
 };
-use crate::model::{Activated, GoneVariant, PurgedVariant};
+use crate::model::{Activated, GoneVariant, PurgedVariant, Remain};
 use crate::model::{
-    AtStart, BackendRow, BackendsAtStart, KindClash, ProtectionCheck, RebuildRow, RebuildSpaceRow,
+    AtStart, BackendRow, BackendsAtStart, ImageRow, KindClash, ProtectionCheck, RebuildRow,
+    RebuildSpaceRow, StoredUid,
 };
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
@@ -75,6 +76,10 @@ pub enum StoreError {
     /// Another program holds the database: the `hub` lease of a Postgres
     /// database has another holder (stage 5, C44).
     HeldElsewhere(String),
+    /// A space's container-side id lies outside the range asked for
+    /// (C125(2)): the operator changed `space_uids` under a held id. The
+    /// text names the space and the id.
+    UidOutsideRange(String),
 }
 
 /// How the text of `Unavailable` begins for a stored value that does not
@@ -107,6 +112,7 @@ impl fmt::Display for StoreError {
             StoreError::Unavailable(why) => write!(f, "the database is unavailable: {why}"),
             StoreError::Unsupported(why) => write!(f, "the database cannot be used: {why}"),
             StoreError::HeldElsewhere(why) => write!(f, "the database is in use: {why}"),
+            StoreError::UidOutsideRange(why) => f.write_str(why),
         }
     }
 }
@@ -158,12 +164,32 @@ impl From<StoreError> for Error {
             StoreError::Unavailable(_) => ErrorCode::StorageDatabaseUnavailable,
             StoreError::Unsupported(_) => ErrorCode::StorageDatabaseUnsupported,
             StoreError::HeldElsewhere(_) => ErrorCode::StorageDatabaseInUse,
+            StoreError::UidOutsideRange(_) => ErrorCode::BackendRuntimeRefused,
         };
         Error::new(code, e.to_string())
     }
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
+
+/// A space's own container-side id, when it lies in the range asked for;
+/// otherwise the refusal that names the space (C125(2)). Both stores
+/// answer an allocation with it.
+pub(crate) fn own_uid_in_range(
+    space: SpaceId,
+    uid: u32,
+    first: u32,
+    last: u32,
+) -> StoreResult<u32> {
+    if (first..=last).contains(&uid) {
+        Ok(uid)
+    } else {
+        Err(StoreError::UidOutsideRange(format!(
+            "the space {space} holds the container-side id {uid}, outside the range [{first}, \
+             {last}] asked for: a space keeps its id while anything owned by it is left"
+        )))
+    }
+}
 
 /// Accounts.
 pub trait UserRepo: Send + Sync {
@@ -566,6 +592,9 @@ pub trait SpaceRepo: Send + Sync {
     fn update_space(&self, space: &Space) -> impl Future<Output = StoreResult<Space>> + Send;
     /// Deletes the space and its addresses if `revision` is the stored one.
     /// Deleting a space that does not exist succeeds, so that the delete is safe to repeat.
+    /// [`StoreError::Invalid`], and nothing deleted, when the space holds a
+    /// container-side id: such a space is deleted only by
+    /// [`RemainsRepo::delete_space_leaving`] (C132(1)).
     fn delete_space(
         &self,
         id: SpaceId,
@@ -576,6 +605,9 @@ pub trait SpaceRepo: Send + Sync {
     /// versions, bundles and private environments. Events are kept.
     /// Deleting a space that does not exist succeeds.
     ///
+    /// [`StoreError::Invalid`], and nothing deleted, when the space holds a
+    /// container-side id, as for [`SpaceRepo::delete_space`].
+    ///
     /// Both deletions keep the space's rows of rebuilds, with its name as
     /// it was; in a running rebuild, a row still waiting or deploying
     /// becomes `skipped` with [`crate::model::REBUILD_SPACE_DELETED`].
@@ -584,6 +616,36 @@ pub trait SpaceRepo: Send + Sync {
         id: SpaceId,
         revision: i64,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// The space's container-side id on a `podman` backend (stage 4.3,
+    /// C76, C125(1)), if it has one: while the space exists, and after its
+    /// row is deleted for as long as the id is being released, so that the
+    /// removal of its trees can check what the id owns (C122(7)).
+    /// [`StoreError::NotFound`] when the space does not exist and holds no
+    /// id being released.
+    fn container_uid(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Option<u32>>> + Send;
+    /// Gives the space a container-side id from `first` to `last`, both
+    /// included, and returns it: the space's own when it has one already
+    /// and it lies in the range; otherwise the lowest id of the range that
+    /// is neither in use nor being released. `None`, and nothing written,
+    /// when every id of the range is held. Two allocations at once for two
+    /// spaces give two ids, and two for one space give the same id.
+    /// [`StoreError::NotFound`] when the space does not exist;
+    /// [`StoreError::Invalid`] when `first` is greater than `last`, or
+    /// when the space's own id lies outside the range (C125(2)): the
+    /// message names the space and its id, which is never given again
+    /// under another range.
+    fn allocate_container_uid(
+        &self,
+        space: SpaceId,
+        first: u32,
+        last: u32,
+    ) -> impl Future<Output = StoreResult<Option<u32>>> + Send;
+    /// Every container-side id held, in use or being released, by id: for
+    /// the kind's check at start (C125(2)) and for `check`.
+    fn container_uids(&self) -> impl Future<Output = StoreResult<Vec<StoredUid>>> + Send;
 }
 
 /// The addresses of spaces. A space gets its generated address, which is its
@@ -907,6 +969,13 @@ pub trait RunRepo: Send + Sync {
 
     /// Every run that is `queued` or `running`, oldest first.
     fn list_unfinished_runs(&self) -> impl Future<Output = StoreResult<Vec<Run>>> + Send;
+
+    /// The runs of one space that are `queued` or `running`, oldest first:
+    /// what a move waits on (C119).
+    fn list_unfinished_runs_of(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Vec<Run>>> + Send;
 
     /// Writes the run if its stored revision is the given one and its
     /// stored state is `expected`. Returns the stored row.
@@ -1674,6 +1743,10 @@ pub trait BackendRepo: Send + Sync {
     ///    may not take them, it refuses (`SpacesWait`).
     /// 3. The configured backends the store does not know are recorded,
     ///    `open`; a name recorded with another kind refuses (`Clash`).
+    /// 4. Every environment that still has no backend is given the
+    ///    default (C124(4)); when there was one, the event
+    ///    `backend.assigned` (`backend`, `environments`) is stored
+    ///    (C129(4)).
     ///
     /// A refusal, an error or a stop at any point changes nothing, so the
     /// next start decides again.
@@ -1759,14 +1832,34 @@ pub trait BackendRepo: Send + Sync {
     /// Stores `space` as [`SpaceRepo::update_space`] does and, in the same
     /// step, moves its backend from `from` to `to`: the activation of a
     /// move (C57). Nothing is stored when either part is refused:
-    /// [`StoreError::Conflict`] when the space's revision or its backend
-    /// is not the one given, [`StoreError::NotFound`] as `update_space`.
+    /// [`StoreError::Conflict`] when the space's backend is not `from`, or
+    /// when its revision is not the one given; [`StoreError::NotFound`]
+    /// when the space does not exist. The backend is checked first: a
+    /// space on another backend is `Conflict` whatever its revision.
+    ///
+    /// It never runs beside a deployment's activation of the same space,
+    /// another move's, or a delete of the space: each waits for the other
+    /// (SQLite has one writer; Postgres takes the space's row lock first).
     fn update_space_moved(
         &self,
         space: &Space,
         from: &str,
         to: &str,
     ) -> impl Future<Output = StoreResult<Space>> + Send;
+    /// Gives the queued runs of a space that wait for a version not on
+    /// `to` the version `version`, numbered `number`, at `now`: the runs
+    /// queued before or during a move start after it, on its target, with
+    /// the version active there (C114). A run of a deployment's render
+    /// keeps its own. Answers how many runs were changed; a space with
+    /// none changes nothing. Repeating it changes nothing more.
+    fn move_queued_runs(
+        &self,
+        space: SpaceId,
+        to: &str,
+        version: VersionId,
+        number: i64,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
     /// The spaces on a backend, by id.
     fn spaces_on(&self, name: &str) -> impl Future<Output = StoreResult<Vec<SpaceId>>> + Send;
     /// How many spaces each backend has; a backend with none is left out.
@@ -1855,6 +1948,116 @@ pub trait RebuildRepo: Send + Sync {
     fn unsettled_rebuilds(
         &self,
     ) -> impl Future<Output = StoreResult<Vec<(RebuildRow, Vec<RebuildSpaceRow>)>>> + Send;
+    /// The rebuild made next after `rebuild`: the oldest by creation time
+    /// and then by id, without its spaces. `None` when there is none.
+    fn next_rebuild(
+        &self,
+        rebuild: &RebuildRow,
+    ) -> impl Future<Output = StoreResult<Option<RebuildRow>>> + Send;
+}
+
+/// What the Hub found in images (stage 4.3, C81): one row per backend and
+/// image id (C125(6)).
+pub trait ImageRepo: Send + Sync {
+    /// Records an image id found on `image.backend`. The first record of
+    /// an id on a backend is kept as it is but for `checked_at`, `state`
+    /// and `reason`, which a later record replaces: the name, the
+    /// platform, the interpreters and the tools stay as they were when the
+    /// id was first seen there.
+    fn record_image(&self, image: &ImageRow) -> impl Future<Output = StoreResult<()>> + Send;
+    /// The images found on a backend, in the order they were first seen.
+    fn images(&self, backend: &str) -> impl Future<Output = StoreResult<Vec<ImageRow>>> + Send;
+    /// One image id's row on a backend.
+    fn image(
+        &self,
+        backend: &str,
+        image_id: &str,
+    ) -> impl Future<Output = StoreResult<Option<ImageRow>>> + Send;
+    /// How many versions are on the image id, and how many spaces those
+    /// versions belong to.
+    fn image_use(&self, image_id: &str) -> impl Future<Output = StoreResult<(u64, u64)>> + Send;
+    /// Removes the rows of `backend` whose image is gone from the host
+    /// (its id is not in `on_host`) and that no version and no
+    /// environment refers to, in one step; answers how many went
+    /// (C125(6)). The kind calls it after it listed the host's images
+    /// (piece 4.3-I); with `on_host` empty, for an entry that left the
+    /// configuration, every row nothing refers to goes with it.
+    fn forget_images(
+        &self,
+        backend: &str,
+        on_host: &[String],
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+}
+
+/// What deletions and moves still have to remove (C126): rows of their
+/// own, written in the same step as the change that leaves them, and each
+/// deleted once what it names is gone.
+pub trait RemainsRepo: Send + Sync {
+    /// Deletes a space with everything [`SpaceRepo::delete_space_cascade`]
+    /// deletes and, in the same transaction, stores `event` (an event
+    /// already stored is kept), the rows of `remains`, and the rows it makes
+    /// from the rows it deletes (C131(1), (9)): one `files` row of the
+    /// space with the ids of its deployments and runs (their logs), and one
+    /// `environment` row for each private environment of the space, on its
+    /// backend (empty when the environment has none); and, when the space
+    /// holds a container-side id and no row of its data is stored or in
+    /// `remains`, one `data` row on the backend recorded for the space
+    /// (empty when none is), so that an id being released always has a row
+    /// of data (C132(1)). Each made with the
+    /// space's stored name and `event`'s time. The space's id, if any, is
+    /// being released from then on. A row that names what a
+    /// stored row names already is not written again: the stored row is
+    /// kept as it is. `false`, and nothing written, when the space does not
+    /// exist; [`StoreError::Conflict`], and nothing written, when its
+    /// revision is not `revision`.
+    fn delete_space_leaving(
+        &self,
+        id: SpaceId,
+        revision: i64,
+        remains: &[Remain],
+        event: &Event,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Stores a row of remains. `false`, and the stored row kept as it is,
+    /// when a row names the same thing already.
+    fn insert_remain(&self, remain: &Remain) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// At most `limit` rows, the one tried longest ago first; rows never
+    /// tried come before all others, the oldest first.
+    fn list_remains(&self, limit: u32) -> impl Future<Output = StoreResult<Vec<Remain>>> + Send;
+    /// The rows of one space, in the order of [`RemainsRepo::list_remains`].
+    fn remains_of(&self, space: SpaceId) -> impl Future<Output = StoreResult<Vec<Remain>>> + Send;
+    /// Notes a look at the row that names what `remain` names: one more
+    /// try, at `at`, with `error`, also when the row only waits (C131(4)).
+    /// [`StoreError::NotFound`] when there is no such row.
+    fn note_remain_try(
+        &self,
+        remain: &Remain,
+        at: Millis,
+        error: &str,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Deletes the row that names what `remain` names: what it named is
+    /// gone. `false` when there was none. In the same transaction, when
+    /// the row deleted was a `data` row, the space is gone, its
+    /// container-side id is being released and no `data` row of the space
+    /// is left, the id is released: it may be given again (C125(1),
+    /// C132(1)). This is the only release of an id. A deletion that fails,
+    /// or finds no row, releases nothing.
+    fn delete_remain(&self, remain: &Remain) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Stores a space's row of a rebuild as
+    /// [`RebuildRepo::update_rebuild_space`] does and, in the same
+    /// transaction, stores the rows of `written` (a stored row that names
+    /// the same thing is kept) and deletes the rows that name what the rows
+    /// of `ended` name (C131(2)): a move writes the rows for the places it
+    /// is about to put data on and to leave with the phase that begins it,
+    /// and ends the row of a place that became the space's own with the
+    /// phase that says so. The errors are those of `update_rebuild_space`,
+    /// and then nothing is written or deleted.
+    fn update_rebuild_space_remains(
+        &self,
+        row: &RebuildSpaceRow,
+        now: Millis,
+        written: &[Remain],
+        ended: &[Remain],
+    ) -> impl Future<Output = StoreResult<()>> + Send;
 }
 
 /// Everything a database implementation provides.
@@ -1881,6 +2084,8 @@ pub trait Store:
     + VariantRepo
     + BackendRepo
     + RebuildRepo
+    + ImageRepo
+    + RemainsRepo
 {
 }
 
@@ -1907,6 +2112,8 @@ impl<T> Store for T where
         + VariantRepo
         + BackendRepo
         + RebuildRepo
+        + ImageRepo
+        + RemainsRepo
 {
 }
 

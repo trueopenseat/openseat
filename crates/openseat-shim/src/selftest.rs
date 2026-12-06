@@ -1,11 +1,16 @@
 //! `shim selftest`: what an image is, as the Hub records it (C81).
 //!
 //! ```text
-//! shim selftest [--interpreter <path>...] [--tool <path>...]
+//! shim selftest [--out <file>] [--interpreter <path>...] [--tool <path>...]
 //! ```
 //!
-//! Prints one JSON object on standard output: the image's `os-release`
-//! (`/etc/os-release`, else `/usr/lib/os-release`), the architecture, and
+//! Prints one JSON object on standard output, or appends it as one line
+//! to `--out`'s file (opened with `O_WRONLY | O_APPEND | O_NOFOLLOW`, as
+//! `probe` does: a self-test container's log driver is `none`, so the Hub
+//! reads the answer from a file of its own that the container has
+//! mounted, 4.3-G). The object holds the image's `os-release`
+//! (`/etc/os-release`, else `/usr/lib/os-release`; each only as a regular
+//! file, not through a link, and within 10 s), the architecture, and
 //! for each interpreter and tool what `<path> --version` printed (the
 //! first 4 KiB of its output and error, given 10 s) and how it ended.
 //! Ends with 0 when it could look; a path that does not run is a result.
@@ -23,12 +28,13 @@ use crate::json;
 use crate::signals::{self, Group};
 use crate::sweep;
 use nix::sys::signal::Signal;
+use rustix::fs::{FileType, Mode, OFlags};
 use rustix::process::{WaitId, WaitIdOptions};
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::Stdio;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 /// How long a `--version` may take.
@@ -38,16 +44,45 @@ const VERSION_BYTES: u64 = 4096;
 /// The most keys of `os-release` printed.
 const MAX_KEYS: usize = 64;
 
+/// Reads a file of the image only if it is a regular file: opened with
+/// `O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_NOCTTY`, so that a pipe or a
+/// device does not block and a link is not followed, then checked with
+/// `fstat`. At most `max` bytes.
+fn read_regular(path: &str, max: u64) -> Option<String> {
+    let flags =
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(path, flags, Mode::empty()).ok()?;
+    let stat = rustix::fs::fstat(&fd).ok()?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::from(fd)
+        .take(max)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+/// The image's `os-release`: `/etc/os-release`, else
+/// `/usr/lib/os-release`, each only as a regular file and not through a
+/// link (where `/etc/os-release` is the usual link to
+/// `../usr/lib/os-release`, the second is read). Read within the same
+/// limit as a `--version`; past it, nothing.
 fn os_release() -> Vec<(String, String)> {
-    let text = ["/etc/os-release", "/usr/lib/os-release"]
-        .iter()
-        .find_map(|path| {
-            let mut text = String::new();
-            std::fs::File::open(path)
-                .and_then(|f| f.take(64 * 1024).read_to_string(&mut text))
-                .ok()
-                .map(|_| text)
+    let (send, receive) = mpsc::channel();
+    let reader = std::thread::Builder::new()
+        .name("os-release".to_owned())
+        .spawn(move || {
+            let text = ["/etc/os-release", "/usr/lib/os-release"]
+                .iter()
+                .find_map(|path| read_regular(path, 64 * 1024));
+            let _ = send.send(text);
         });
+    let text = match reader {
+        Ok(_) => receive.recv_timeout(VERSION_TIME).ok().flatten(),
+        Err(_) => None,
+    };
     let Some(text) = text else {
         return Vec::new();
     };
@@ -239,6 +274,14 @@ fn version(path: &OsString) -> String {
 pub fn run(args: &[OsString]) -> u8 {
     let mut interpreters = Vec::new();
     let mut tools = Vec::new();
+    let mut out = None;
+    let args = match args {
+        [flag, file, rest @ ..] if flag == "--out" => {
+            out = Some(file.clone());
+            rest
+        }
+        _ => args,
+    };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let list = match flag.to_str() {
@@ -246,7 +289,7 @@ pub fn run(args: &[OsString]) -> u8 {
             Some("--tool") => &mut tools,
             _ => {
                 eprintln!(
-                    "openseat-shim: `selftest` takes `--interpreter <path>` and `--tool <path>`, not `{}`",
+                    "openseat-shim: `selftest` takes `--out <file>` first, then `--interpreter <path>` and `--tool <path>`, not `{}`",
                     flag.to_string_lossy()
                 );
                 return 2;
@@ -258,6 +301,20 @@ pub fn run(args: &[OsString]) -> u8 {
         };
         list.push(path.clone());
     }
+    // The file is opened before anything runs, so that a wrong one ends
+    // the self-test at once.
+    let out = match out.as_ref().map(open_out).transpose() {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!(
+                "openseat-shim: cannot open {} for the self-test's answer: {e}",
+                out.as_deref()
+                    .map(|o| o.to_string_lossy())
+                    .unwrap_or_default()
+            );
+            return 1;
+        }
+    };
     // What a `--version` leaves behind becomes this process's child, so
     // that it can be ended (`sweep`).
     sweep::become_reaper();
@@ -267,12 +324,32 @@ pub fn run(args: &[OsString]) -> u8 {
         .collect();
     let interpreters: Vec<String> = interpreters.iter().map(version).collect();
     let tools: Vec<String> = tools.iter().map(version).collect();
-    println!(
-        "{{\"os_release\":{{{}}},\"arch\":{},\"interpreters\":[{}],\"tools\":[{}]}}",
+    let line = format!(
+        "{{\"os_release\":{{{}}},\"arch\":{},\"interpreters\":[{}],\"tools\":[{}]}}\n",
         release.join(","),
         json::string(std::env::consts::ARCH),
         interpreters.join(","),
         tools.join(",")
     );
+    match out {
+        Some(mut file) => {
+            use std::io::Write;
+            if let Err(e) = file.write_all(line.as_bytes()) {
+                eprintln!("openseat-shim: cannot write the self-test's answer: {e}");
+                return 1;
+            }
+        }
+        None => print!("{line}"),
+    }
     0
+}
+
+/// Opens `--out`'s file for appending, never following a link.
+fn open_out(path: &OsString) -> std::io::Result<std::fs::File> {
+    let fd = rustix::fs::open(
+        path.as_os_str(),
+        OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(std::fs::File::from(fd))
 }
