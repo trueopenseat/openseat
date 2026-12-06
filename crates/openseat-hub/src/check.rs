@@ -515,7 +515,7 @@ pub async fn report_with_backends(
     given: Vec<(String, std::sync::Arc<dyn openseat_exec::set::KindBackend>)>,
 ) -> (String, bool) {
     let (records, ids, ids_ok) = records_for_check(config).await;
-    match startup::make_backends(config, &config::layout(config), given, records) {
+    match startup::make_backends(config, &config::layout(config), given, records, true) {
         Ok(made) => {
             let (text, ok) = report_with(config, &made).await;
             (format!("{text}{ids}"), ok && ids_ok)
@@ -683,6 +683,15 @@ async fn report_and_identity(
                 out,
                 "backend `{}`: the protections the Hub recorded for this Hub and runtime are \
                  taken; `openseat-hub check --again` probes each again",
+                entry.name
+            );
+        } else if again {
+            // C134(5): what `--again` does with what it found.
+            let _ = writeln!(
+                out,
+                "backend `{}`: probed again; `check` stores nothing: the Hub keeps its own \
+                 record until its next start probes (a start probes again whenever an answer \
+                 was missing, refused or unknown, or anything the probes depend on changed)",
                 entry.name
             );
         }
@@ -1230,6 +1239,7 @@ pub async fn run_again(config_path: &Path, again: bool) -> (String, bool) {
                 &config::layout(&config),
                 Vec::new(),
                 records,
+                true,
             ) {
                 Ok(made) => made,
                 Err(problem) => {
@@ -1640,9 +1650,22 @@ mod tests {
                 .any(|n| n.ends_with("-wal") || n.ends_with("-shm")),
             "{closed:?}"
         );
+        // Deviation 10 of the review: a read-write open would make both
+        // side files and remove them again at its close, which the list
+        // of files cannot see. With the directory not writable it cannot
+        // make them, and the database's inode and time stay.
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let stamp = || {
+            let m = std::fs::metadata(&database).unwrap();
+            (m.ino(), m.mtime(), m.mtime_nsec(), m.len())
+        };
+        let before = stamp();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
         let (_, out, ok) = records_for_check(&config).await;
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(ok && out.contains("containers: 1 stored"), "{out}");
         assert_eq!(files(), closed);
+        assert_eq!(stamp(), before);
         // One side file alone: nothing read, and said.
         let mut shm = database.as_os_str().to_owned();
         shm.push("-shm");

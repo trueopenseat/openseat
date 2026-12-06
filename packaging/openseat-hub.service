@@ -56,9 +56,11 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
 
-# The Hub writes to its data directory, its keys and /run/openseat only.
+# The Hub writes to its data directory, its keys and /run/openseat; and,
+# where the podman kind is set up, to that kind's two roots (C134(1)),
+# which the leading `-` lets be absent on a host without it.
 ProtectSystem=strict
-ReadWritePaths=/var/lib/openseat /etc/openseat/keys
+ReadWritePaths=/var/lib/openseat /etc/openseat/keys -/run/openseat-ctr -/var/lib/openseat-podman
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
@@ -68,6 +70,9 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
+# Hides other users' processes. The podman kind decides the loss of an
+# instance from its control group, which stays readable, and from signal 0
+# (C134(1)); it tests both against a live probe at its start.
 ProtectProc=invisible
 RestrictNamespaces=yes
 RestrictRealtime=yes

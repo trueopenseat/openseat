@@ -6140,3 +6140,86 @@ checks that need a real one are in `scripts/podman-tests.sh`.
   the conformance suite as the Hub's user, a start with nothing changed,
   the user manager restarted, the address rules removed and the
   `Delegate=` drop-in removed. Not run yet.
+
+### Stage 4, piece 4.3-F fixes
+
+The `podman` kind after its first review (C134).
+
+- Liveness (C134(1), F1, F6): an instance's processes are judged gone only
+  from sources the kind has tried against a live probe or a running
+  instance: conmon's entry under `/proc`, a signal 0 to conmon, and the
+  cgroup Podman reports, below the runtime user's manager. A source that
+  answers "not found" or "not permitted" is unknown; a scope is empty
+  when it says so, or when it was seen before and is now removed. With
+  no source the kind refuses and names `ProtectProc=`, `PrivatePIDs=` and
+  `ProtectControlGroups=`. A container is deleted by force only with the
+  cgroup source. The packaged unit gives the Hub `ReadWritePaths=` for
+  the kind's two roots, and keeps `ProtectProc=invisible`.
+- Installation id (C134(2), F2, deviation 6): a random id in
+  `podman-installation-id` in the data directory, not a hash of its
+  spelling. Containers with another id are foreign: named in the note,
+  they block their space's start and removal.
+- Removal (C134(3), F3, F15): starts of the space are refused from the
+  removal's first step to its end; it answers `Ok` only after a second
+  list finds nothing that names the space or runs as its id; the data
+  directory's proof comes before `remove-owned` on `runs`.
+- Maintenance and probe containers carry their maker (process id, start
+  time, a random part); another object removes only those of a maker
+  that is gone (C134(4), F4).
+- The record (C134(5), F5): keyed by Podman's and the set-up's versions
+  and a digest of the set-up's files, the entry, the host's addresses,
+  the manager's start and the boot. `check --again` stores nothing.
+- Probes (C134(6), F7, F8, F9, F10): counted within the reserve,
+  labelled, removed on every path and by the housekeeping. A silent
+  probe leaves its protection pending; memory needs exit 137 and a rise
+  of `oom_kill`; the network probe needs one result per target with
+  EPERM. New probes: labels not readable, writes to the bundle and the
+  environment, a sleeping probe for the sources. `drift`'s texts no
+  longer claim what nothing covers.
+- Smaller points (C134(7), F11-F14, F16, F18, F20, deviations 1, 2, 4, 7,
+  11): missing swap accounting refuses; a kill for memory is reported;
+  housekeeping never touches a starting instance's files, and removes
+  orphan bundle copies and old probe directories and logs; `systemctl`
+  has a time limit; a container in a passing state does not fail the
+  list; an adopted Hub socket gets 0600 and the space's entry; the data
+  and keys directories are checked apart from the kind's trees again at
+  start; owners' texts hold no Hub paths; `podman_settings()` errors are
+  errors; the peer probe's id is kept free; the tail rotation copies data
+  runs only. `establish_needed` has no default body: every implementor
+  states it.
+- Conformance (F19): no new privileges, CPU and process limits, no Hub
+  labels in the container, the whole log after an exit; on `podman`, the
+  environment file gone, the workload's mask 0007 and a set-user-id
+  program that gains nothing.
+- Scripts (C134(8), F17): `tests/research/podman-43f.sh` builds the Hub,
+  the test and the static shim as the invoking user, installs them,
+  keeps the set-up in place (`OS_S0B_KEEP=1`), waits for the runtime
+  user's manager and socket, writes a configuration the parser takes,
+  and fails each check whose command failed. The test image builds its
+  set-user-id program from C (`tests/images/setuid-id.c`).
+- Tests:
+  - New in `crates/openseat-exec/tests/podman_fake.rs`:
+    `the_packaged_unit_with_a_live_instance_deletes_nothing`,
+    `a_hub_that_sees_no_source_of_liveness_is_refused`,
+    `a_changed_spelling_of_the_data_directory_keeps_every_container`,
+    `a_foreign_container_blocks_the_start_of_its_space`,
+    `a_start_during_a_removal_is_refused`,
+    `each_key_of_the_record_changed_alone_probes_again`,
+    `a_silent_probe_leaves_its_protection_pending`,
+    `housekeeping_removes_the_probes_of_a_maker_that_is_gone`.
+  - New in `podman_maint.rs`:
+    `two_maintenance_objects_remove_only_their_own_left_containers`,
+    `remove_space_owned_proves_the_data_directory_first`.
+  - New unit tests: the installation id, the maker, the network answer
+    per target, the sources and scopes, probe leftovers, the peer
+    probe's id, the adopted Hub socket's mode, the unit's paths
+    (`openseat-helper/tests/packaging.rs`), and
+    `keeps_the_whole_log_after_an_exit`.
+  - Changed: the kind's version string has the inputs digest; the probe
+    list adds `labels` and `sleep` and three `write` probes, every named
+    attempt refused; the conmon-gone test keeps its scope; a foreign
+    container now blocks a space's removal, which succeeds once it is
+    gone; the housekeeping note names foreign containers; the tail
+    rotation test has a hole between two runs of data; `check`'s
+    read-only test makes the data directory unwritable and compares the
+    database's inode and times.

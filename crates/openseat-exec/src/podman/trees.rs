@@ -641,7 +641,8 @@ pub async fn remove_space(
 }
 
 /// [`remove_space`] for a space whose run records are gone with its row
-/// (B2 of the review of 4.3-M and 4.3-D): first every run directory under
+/// (B2 of the review of 4.3-M and 4.3-D): first the proof that the
+/// space's data directory, if there, is `uid`'s; then every run directory under
 /// `data/runs` that holds a `work` or `output` of `uid` is removed, by one
 /// maintenance container that mounts only the category
 /// ([`MaintOp::RemoveOwned`]); then [`remove_space`] with the runtime
@@ -660,6 +661,17 @@ pub async fn remove_space_owned(
         ));
     }
     let deadline = Deadline::new(limit);
+    // The proof first (C127(2), C130(1)): nothing of the space's runs is
+    // removed while its data directory is another id's.
+    owned(
+        maint,
+        &Tree::Category(Category::Spaces),
+        &space.to_string(),
+        uid,
+        &[],
+        deadline.left(SHORT_LIMIT)?,
+    )
+    .await?;
     maint
         .run_ok(
             &MaintOp::RemoveOwned { uid },

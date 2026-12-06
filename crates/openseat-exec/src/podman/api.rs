@@ -1000,6 +1000,29 @@ impl Client {
         Ok(containers.0)
     }
 
+    /// `GET /containers/json?all=true`: every container of the runtime
+    /// user, running or not, whatever its labels: for the containers of
+    /// another installation of the Hub (C134(2)) and for the second look
+    /// of a space's removal (C134(3)). `ExitCode` is kept only for a
+    /// container that has exited.
+    pub async fn list_all(&self) -> Result<Vec<ContainerSummary>, ApiError> {
+        let call = Call::List;
+        let target = target(call, &[], &[("all", "true")])?;
+        let answer = self
+            .plain(call, target, None, self.time_limit(call))
+            .await?;
+        let mut containers: Nullable<Vec<ContainerSummary>> = decode(call, &answer.body)?;
+        for container in &mut containers.0 {
+            container.id = container_id(call, &container.id)?;
+            let exited = container.exited == Some(true)
+                && matches!(container.state.as_deref(), Some("exited" | "stopped"));
+            if !exited {
+                container.exit_code = None;
+            }
+        }
+        Ok(containers.0)
+    }
+
     /// `DELETE /containers/{id}?force=true`, `id` a full id or a name.
     ///
     /// Libpod 4.9 answers 200 with one report per container removed. The

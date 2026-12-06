@@ -23,11 +23,15 @@ use std::sync::Arc;
 pub type Show =
     Arc<dyn Fn(String, &'static str) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
 
-/// The host's `systemctl`.
+/// How long one `systemctl show` may take (C134(7)): past it the call is
+/// killed and its answer is a failure, which refuses what needed it.
+pub const SYSTEMCTL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The host's `systemctl`, each call within [`SYSTEMCTL_LIMIT`].
 pub fn systemctl() -> Show {
     Arc::new(|unit: String, property: &'static str| {
         Box::pin(async move {
-            let out = tokio::process::Command::new("systemctl")
+            let run = tokio::process::Command::new("systemctl")
                 .arg("show")
                 .arg(format!("--property={property}"))
                 .arg("--value")
@@ -35,8 +39,16 @@ pub fn systemctl() -> Show {
                 .arg(&unit)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
-                .output()
+                .kill_on_drop(true)
+                .output();
+            let out = tokio::time::timeout(SYSTEMCTL_LIMIT, run)
                 .await
+                .map_err(|_| {
+                    format!(
+                        "systemctl show --property={property} {unit} did not end within {} s",
+                        SYSTEMCTL_LIMIT.as_secs()
+                    )
+                })?
                 .map_err(|e| format!("cannot run systemctl show: {e}"))?;
             if !out.status.success() {
                 return Err(format!(

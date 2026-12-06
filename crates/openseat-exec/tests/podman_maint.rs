@@ -1685,6 +1685,100 @@ async fn at_start_left_over_containers_and_operation_directories_are_removed() {
     assert_eq!(fake.creates().len(), 4);
 }
 
+/// [C134(4)] Two maintenance objects of one runtime user: each removes
+/// only its own left containers and those whose maker is gone (another
+/// start time, or no such process); another living object's are left and
+/// named, and a container without a maker counts as one whose maker is
+/// gone. Mutation caught: `remove_left_over` deleting every container of
+/// the Hub's label (the living other's is then deleted).
+#[tokio::test]
+async fn two_maintenance_objects_remove_only_their_own_left_containers() {
+    let _limit = hard_limit();
+    let layout = layout();
+    let pid = std::process::id();
+    let start =
+        openseat_exec::podman::lifetime::read_process(Path::new("/proc"), i64::from(pid), None)
+            .unwrap()
+            .start_time;
+    let living = format!("{pid}-{start}-0badc0de");
+    let restarted = format!("{pid}-{}-0badc0de", start + 1);
+    // Above the kernel's largest pid: no such process.
+    let gone = "99999999-1-0badc0de".to_owned();
+    let made = |n: usize, maker: Option<&str>| {
+        let mut labels = json!({"openseat.hub": HUB, "openseat.role": "maint"});
+        if let Some(maker) = maker {
+            labels[spec::MAKER_LABEL] = json!(maker);
+        }
+        json!({
+            "Id": container_id(2000 + n),
+            "Names": [format!("openseat-maint-{n}")],
+            "Labels": labels,
+            "State": "exited",
+        })
+    };
+    let fake = Fake::start(Script {
+        listed: vec![
+            made(1, Some(&living)),
+            made(2, Some(&restarted)),
+            made(3, Some(&gone)),
+            made(4, None),
+        ],
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    assert_ne!(m.maker(), living);
+    let left = m.remove_left_over().await.unwrap();
+    assert_eq!(
+        left.removed,
+        ["openseat-maint-2", "openseat-maint-3", "openseat-maint-4"]
+    );
+    assert_eq!(left.others, ["openseat-maint-1"]);
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("DELETE") && c.contains(&container_id(2001)))
+    );
+}
+
+/// [C134(4), F15] A space's removal by ownership checks its data directory
+/// first: another id's (status 4) ends it before the runs' `remove-owned`
+/// or anything else runs. Mutation caught: `remove_space_owned` without
+/// the proof first (then `clear` of the runs is the first container).
+#[tokio::test]
+async fn remove_space_owned_proves_the_data_directory_first() {
+    let _limit = hard_limit();
+    let layout = layout();
+    let fake = Fake::start(Script {
+        codes: vec![4, 0],
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let err = trees::remove_space_owned(&m, space(), 10001, &[], LIMIT)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, MaintError::NotOwned { uid: 10001, .. }),
+        "{err}"
+    );
+    let bodies = fake.creates();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert_eq!(bodies[0]["command"][1], "owns");
+    // The space's own: the runs' removal by owner follows the proof.
+    let fake = Fake::start(Script::default());
+    let m = maint(&fake, &layout);
+    trees::remove_space_owned(&m, space(), 10001, &[], LIMIT)
+        .await
+        .unwrap();
+    let words: Vec<String> = fake
+        .creates()
+        .iter()
+        .map(|b| b["command"][1].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(words[0], "owns");
+    assert!(words[1..].iter().any(|w| w == "remove-owned"), "{words:?}");
+}
+
 // ---------------------------------------------------------------------
 // [C120(1); third review M1] Compared before it starts
 

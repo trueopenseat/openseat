@@ -3,12 +3,19 @@
 Standard library only. Usage: test_server.py <socket> [flags]
 
   --exit <code>     print a line and exit at once with this code
+  --lines <n>       with --exit: print n numbered lines first
   --delay <seconds> wait before listening
   --ignore-term     ignore SIGTERM, so that only SIGKILL ends it
   --litter          leave a private directory with a file beside the socket
 
 GET /relink?target=<path> replaces the socket's name with a symbolic link
 to <path>, as hostile content may; the server goes on listening.
+
+GET /nnp answers the process's NoNewPrivs flag (1: a set-user-id program
+gains nothing); /cgroup?file=<name> a file of its own control group;
+/fork?n=<n> how many of n child processes could be started; /umask the
+process's file mode mask, in octal; /exec?path=<program> what the
+program prints.
 """
 
 import http.server
@@ -85,6 +92,41 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 os.unlink(sys.argv[1])
                 os.symlink(query["target"], sys.argv[1])
                 self.answer(200, "relinked")
+            elif url.path == "/nnp":
+                with open("/proc/self/status") as f:
+                    flags = [l.split()[1] for l in f if l.startswith("NoNewPrivs:")]
+                self.answer(200, flags[0] if flags else "unknown")
+            elif url.path == "/cgroup":
+                name = query["file"]
+                if "/" in name:
+                    raise ValueError("a file name, not a path")
+                with open("/proc/self/cgroup") as f:
+                    own = [l.strip().split(":", 2)[2] for l in f if l.startswith("0::")][0]
+                with open(os.path.join("/sys/fs/cgroup" + own.rstrip("/"), name)) as f:
+                    self.answer(200, f.read().strip())
+            elif url.path == "/fork":
+                children = []
+                for _ in range(int(query["n"])):
+                    try:
+                        pid = os.fork()
+                    except OSError:
+                        break
+                    if pid == 0:
+                        time.sleep(5)
+                        os._exit(0)
+                    children.append(pid)
+                for pid in children:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                self.answer(200, str(len(children)))
+            elif url.path == "/exec":
+                import subprocess
+                done = subprocess.run([query["path"]], capture_output=True, timeout=10)
+                self.answer(200, done.stdout.decode("utf-8", "replace").strip())
+            elif url.path == "/umask":
+                mask = os.umask(0)
+                os.umask(mask)
+                self.answer(200, "%04o" % mask)
             elif url.path == "/stderr":
                 print("a line on standard error", file=sys.stderr, flush=True)
                 self.answer(200, "printed")
@@ -102,6 +144,8 @@ def main():
     path = sys.argv[1]
     code = flag("--exit")
     if code is not None:
+        for n in range(int(flag("--lines", "0"))):
+            print(f"line {n} of the output before the exit", flush=True)
         print("exiting at start as asked", flush=True)
         sys.exit(int(code))
     if "--ignore-term" in sys.argv:

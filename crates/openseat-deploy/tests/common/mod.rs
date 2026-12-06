@@ -310,6 +310,9 @@ impl Backend for Scripted {
     fn kind_version(&self) -> String {
         String::new()
     }
+    async fn establish_needed(&self, _last: Option<openseat_exec::LastEstablished>) -> bool {
+        true
+    }
     fn attempts(&self) -> Option<Vec<openseat_types::helper_protocol::ProbeCheck>> {
         None
     }

@@ -19,6 +19,7 @@ pub async fn run_all<B: Backend>(backend: &B, harness: &Harness) {
     stops_within_the_grace_period(backend, harness).await;
     kills_after_the_grace_period(backend, harness).await;
     reports_an_exit_at_start(backend, harness).await;
+    keeps_the_whole_log_after_an_exit(backend, harness).await;
     refuses_a_command_that_cannot_run(backend, harness).await;
     lists_instances_with_their_metadata(backend, harness).await;
     fails_for_an_instance_it_does_not_hold(backend).await;
@@ -299,6 +300,44 @@ pub async fn reports_an_exit_at_start<B: Backend>(backend: &B, harness: &Harness
         lines.iter().any(|l| l.text == "exiting at start as asked"),
         "{lines:?}"
     );
+    backend
+        .stop(&instance, Duration::from_secs(1))
+        .await
+        .expect("stop");
+    assert_gone(backend, harness, &instance).await;
+}
+
+/// A workload that writes many lines and ends: once it is `exited`, its
+/// log holds every line, in order (F19).
+pub async fn keeps_the_whole_log_after_an_exit<B: Backend>(backend: &B, harness: &Harness) {
+    let instance = backend
+        .start(harness.spec(&["--lines", "500", "--exit", "3"]))
+        .await
+        .expect("start");
+    let status = wait_status(backend, &instance, READY, Status::is_exited).await;
+    assert_eq!(
+        status,
+        Status::Exited {
+            code: Some(3),
+            reason: ExitReason::Exited
+        }
+    );
+    let lines = backend
+        .logs(&instance, 0, false)
+        .await
+        .expect("logs")
+        .collect()
+        .await;
+    let numbered: Vec<&str> = lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .filter(|t| t.starts_with("line "))
+        .collect();
+    let wanted: Vec<String> = (0..500)
+        .map(|n| format!("line {n} of the output before the exit"))
+        .collect();
+    assert_eq!(numbered, wanted, "the log after the exit is not complete");
+    assert!(lines.iter().any(|l| l.text == "exiting at start as asked"));
     backend
         .stop(&instance, Duration::from_secs(1))
         .await

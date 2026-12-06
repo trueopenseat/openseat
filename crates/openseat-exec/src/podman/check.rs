@@ -15,7 +15,9 @@
 //!     the user manager restarted (C97).
 //! 3.  The runtime root: a tmpfs of its own (`check_run_root_mount`), a
 //!     warning without user quotas, nothing mounted below it.
-//! 4.  Each directory of `TREE_MODES` and their parents (`trees::check`).
+//! 4.  Each directory of `TREE_MODES` and their parents (`trees::check`),
+//!     and the trees the Hub writes not read-only for it
+//!     ([`check_writable`], C134(1)).
 //! 5.  The set-up's record (its version), `containers.conf` and the
 //!     mounts file root's, 0644, in a directory only root may change; the
 //!     mounts file empty.
@@ -24,10 +26,13 @@
 //!     and for `cron` and `at`.
 //! 7.  `_ping`, `info` and `version`: rootless, cgroup v2, the systemd
 //!     cgroup manager, the controllers `cpu`, `memory` and `pids`, swap
-//!     accounting (a warning), an id mapping that covers 1 to 65,536, no
+//!     accounting in the runtime user's slice (refused without it,
+//!     C134(7)), an id mapping that covers 1 to 65,536, no
 //!     enforcing SELinux, Podman 4.9.x or exactly `accept_version` (with a
 //!     warning), the OCI runtime under `/usr/bin` (a warning).
-//! 8.  `/proc` mounted with `hidepid`: a warning (C97).
+//! 8.  `/proc` mounted with `hidepid`: a warning (C97). Which sources of
+//!     liveness the kind uses is decided with a live probe container at
+//!     establishment ([`crate::podman::lifetime`], C134(1)).
 //! 9.  The seccomp filter: root's, 0644, and meaning what it must
 //!     ([`host::check_seccomp`]).
 //!
@@ -86,7 +91,12 @@ pub struct Host {
     pub selinux_enforce: PathBuf,
     /// `/proc/net/route`: the gateways an allowed network's probe tries.
     pub route: PathBuf,
+    /// `/proc/sys/kernel/random/boot_id`: part of the user manager's
+    /// start in the record's key (C134(5)).
+    pub boot_id: PathBuf,
     pub show: Show,
+    /// `kill(pid, 0)`: one of the sources of liveness (C134(1)).
+    pub signal: crate::podman::lifetime::Signal,
     pub addresses: Arc<dyn Fn() -> Result<Vec<IpAddr>, String> + Send + Sync>,
 }
 
@@ -124,7 +134,9 @@ impl Host {
             cgroup_root: "/sys/fs/cgroup".into(),
             selinux_enforce: "/sys/fs/selinux/enforce".into(),
             route: "/proc/net/route".into(),
+            boot_id: "/proc/sys/kernel/random/boot_id".into(),
             show: netrules::systemctl(),
+            signal: crate::podman::lifetime::kill_zero(),
             addresses: Arc::new(host::host_addresses),
         }
     }
@@ -256,9 +268,15 @@ pub fn check_info(
             h.oci_runtime.path
         ));
     }
+    // C116(4), C134(7): refused, as a memory limit that does not cover
+    // swap is not a limit.
     if !swap_accounting {
-        found.warnings.push(
-            "the kernel does not account swap to cgroups: the memory limit does not cover swap"
+        found.refusals.push(
+            "the kernel does not account swap to the runtime user's cgroups (no \
+             memory.swap.max in its slice): the memory limit would not cover swap. Boot with \
+             swap accounting on (the kernel's `swapaccount=1`, the default since Linux 5.8) and \
+             give the runtime user's slice the memory controller (the set-up's `Delegate=` \
+             drop-in)"
                 .into(),
         );
     }
@@ -416,6 +434,10 @@ pub async fn run(host: &Host, settings: &PodmanConfig) -> Result<Checked, Refusa
             "{first}; the set-up makes it so (openseat-hub containers setup --print)"
         )));
     }
+    // The Hub writes its two roots (C134(1)): a unit that leaves them
+    // read-only (`ProtectSystem=strict` without the set-up's
+    // `ReadWritePaths=`) would fail every start.
+    check_writable(host).map_err(Refusal::Refused)?;
     // 5. The set-up's files.
     let setup = read_setup_file(host, &host.setup_file)?;
     let setup_version = host::setup_version(&setup).map_err(Refusal::Refused)?;
@@ -448,13 +470,13 @@ pub async fn run(host: &Host, settings: &PodmanConfig) -> Result<Checked, Refusa
     let info = client.info().await.map_err(answered)?;
     client.version().await.map_err(answered)?;
     let enforcing = std::fs::read_to_string(&host.selinux_enforce).is_ok_and(|t| t.trim() == "1");
+    // The runtime user's own slice, not `user.slice` (C134(7)).
     let swap = host
         .cgroup_root
         .join("user.slice")
         .join(format!("user-{}.slice", runtime.0))
         .join("memory.swap.max")
-        .exists()
-        || host.cgroup_root.join("user.slice/memory.swap.max").exists();
+        .exists();
     let found = check_info(&info, settings.accept_version.as_deref(), enforcing, swap);
     if let Some(first) = found.refusals.first() {
         return Err(Refusal::Refused(first.clone()));
@@ -463,8 +485,9 @@ pub async fn run(host: &Host, settings: &PodmanConfig) -> Result<Checked, Refusa
     // 8. /proc.
     if host::proc_hides_pids(&mountinfo) {
         warnings.push(
-            "/proc hides other users' processes (hidepid): the Hub cannot see conmon, and only \
-             Podman's answers decide whether an instance is gone"
+            "/proc hides other users' processes (hidepid): the Hub cannot read conmon's entry, \
+             and decides an instance's loss only from the sources the establishment saw work \
+             (kill(pid, 0) and the container's cgroup)"
                 .into(),
         );
     }
@@ -479,6 +502,32 @@ pub async fn run(host: &Host, settings: &PodmanConfig) -> Result<Checked, Refusa
         setup_version,
         warnings,
     })
+}
+
+/// The directories of the kind's two roots the Hub writes in, each on a
+/// file system the Hub's mount namespace lets it write: `EROFS` from
+/// `access(W_OK)` names the unit's setting that is missing.
+pub fn check_writable(host: &Host) -> Result<(), String> {
+    for dir in [
+        &host.trees.run_i,
+        &host.trees.run_h,
+        &host.trees.logs,
+        &host.trees.transfer,
+    ] {
+        if let Err(rustix::io::Errno::ROFS) = rustix::fs::access(dir, rustix::fs::Access::WRITE_OK)
+        {
+            return Err(format!(
+                "{} is read-only for the Hub: its unit does not let it write the podman kind's \
+                 trees (`ProtectSystem=strict` without `ReadWritePaths=-{} -{}`, which the \
+                 packaged openseat-hub.service has; a local drop-in or copy of the unit drops \
+                 them)",
+                dir.display(),
+                openseat_types::podman::RUN_ROOT,
+                openseat_types::podman::DATA_ROOT
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// An entry of `TREE_MODES` under the host's roots.
@@ -562,6 +611,8 @@ mod tests {
         assert!(check_info(&i, None, false, true).refusals.is_empty());
         let mut i = base.clone();
         i.host.oci_runtime.path = "/opt/crun".into();
-        assert!(check_info(&i, None, false, false).warnings.len() == 2);
+        assert!(check_info(&i, None, false, true).warnings.len() == 1);
+        // Without swap accounting: refused (C116(4), C134(7)).
+        assert!(check_info(&base, None, false, false).refusals[0].contains("swap"));
     }
 }

@@ -441,11 +441,46 @@ refusal is `backend.runtime_refused`, and a socket that does not answer
     are in force, and the note says so.
 
 **The record.** At a Hub start the backend compares the record of its
-last establishment with the host: the same Hub version and the same
-`podman <version>; setup <version>` take the record's protections, and
-no probe container is started (one is made, inspected and deleted to
-read the service's limits). `openseat-hub check` takes the record too;
-`openseat-hub check --again` probes again.
+last establishment with the host. Its key is
+`podman <version>; setup <version>; inputs <digest>`, where the digest
+covers what could change an answer: the set-up's record, Podman's
+configuration and mounts file, the seccomp filter, the entry's
+configuration and images, the host's addresses, the start of the
+runtime user's manager and the boot. An answer that was not tested is
+never taken from the record: it is tried again at every start. The same Hub version and the same key take the
+record's protections, and no probe container is started (one is made,
+inspected and deleted to read the service's limits). Any part of the
+key changed alone probes again. `openseat-hub check` takes the record
+too; `openseat-hub check --again` probes again and stores nothing, so
+the Hub's next start still compares with the record it made itself.
+
+**Sources of liveness.** The backend decides that an instance's
+processes are gone from three sources: `/proc` (the conmon process and
+its start time), a signal 0 to that process, and the instance's cgroup
+scope below the runtime user's manager. Each source is tried before it
+is used: against a probe that sleeps, or a running instance. A source
+that does not see the probe is not used. With no source left the kind is
+refused, and the note names the unit settings that hide them
+(`ProtectProc=`, `PrivatePIDs=`, `ProtectControlGroups=`). The packaged
+unit keeps `ProtectProc=invisible`: the signal and the cgroup scope
+still see. It also gives the Hub write access to the kind's two roots
+(`ReadWritePaths=-/run/openseat-ctr -/var/lib/openseat-podman`, each
+ignored where the set-up was not run); `openseat-hub check` says when
+either is not writable. A container is deleted by force only when the cgroup source
+is in use.
+
+**The installation's label.** The first start makes the file
+`podman-installation-id` in the Hub's data directory; the containers of
+this Hub carry the label `hub-<id>` from it. A change of the data
+directory's spelling keeps every container. A container with the
+`openseat.` labels but another installation's label is foreign: the
+note names it, its space is not started, and its space's removal fails
+until it is removed by hand.
+
+**Probe containers** carry a label naming the process that made them
+(its id, its start time and a random part). Housekeeping removes the
+probes of a maker that is gone, and the probe directories and logs that
+are older than 15 minutes and not held by a running probe.
 
 **Instances.** Each instance is one container, `openseat-<instance id>`,
 labelled with the Hub's label and the instance's metadata, run as its
@@ -468,7 +503,9 @@ the command below.
 **A space's removal** finds what is the space's by ownership: its
 containers by its label (this Hub's only), the runtime and socket
 directories that give its host id an entry, and its files in the kind's
-trees by their owner.
+trees by their owner. While it runs, a start of that space is refused
+("being removed"); the mark ends with the removal. A foreign container
+of the space fails the removal, and the space is kept.
 
 ## When Podman refuses to work after a restart
 
@@ -556,7 +593,8 @@ package as it was before the set-up (ZU1).
 ## What was not tried
 
 *   The backend of piece 4.3-F on any host with Podman: everything in
-    "The backend at work" was tried only against a fake Podman.
+    "The backend at work" was tried only against a fake Podman, the
+    sources of liveness and the cgroup paths Podman reports included.
     `scripts/podman-tests.sh` (and `tests/research/podman-43f.sh`) holds
     the checks that need a real one; neither has run yet.
 *   This script, as printed, on any host. The research script runs it

@@ -86,7 +86,10 @@ pub fn given_by_test(entry: &BackendConfig) -> bool {
 /// builds: the Hub makes them once, from `builds.concurrent`, and passes
 /// the same to every entry, so that the limit stays one for the Hub.
 /// `records` are the Hub's records of backends; the `podman` kind keeps
-/// its spaces' container-side ids there (C76).
+/// its spaces' container-side ids there (C76). `observe` is set by
+/// `openseat-hub check`: a kind that keeps things of its own on the host
+/// (the `podman` kind's maintenance) then checks and probes and removes
+/// nothing (C134(4)).
 pub fn make(
     config: &HubConfig,
     entry: &BackendConfig,
@@ -94,6 +97,7 @@ pub fn make(
     mut builds: BuildSettings,
     slots: &BuildSlots,
     records: Arc<dyn Records>,
+    observe: bool,
 ) -> Result<Arc<dyn KindBackend>, String> {
     let backend: Arc<dyn KindBackend> = match entry.kind {
         BackendKind::Process => {
@@ -121,17 +125,27 @@ pub fn make(
         // bundle; the host as installed (piece 4.3-F).
         BackendKind::Podman => {
             let _ = slots;
+            // F18 of the review of 4.3-F: no settings is an error, never
+            // the defaults.
+            let podman = entry.podman_settings().ok_or_else(|| {
+                format!(
+                    "the backend `{}` is of kind `podman` and its settings cannot be read",
+                    entry.name
+                )
+            })?;
             Arc::new(crate::podman::PodmanBackend::installed(
                 crate::podman::kind::Settings {
                     name: entry.name.clone(),
-                    podman: entry.podman_settings().unwrap_or_default(),
+                    podman,
                     images: config.images.clone(),
                     layout: layout.clone(),
+                    keys_dir: config.server.keys_dir.clone(),
                     bundle_limits: openseat_shim::Limits {
                         max_bytes: config.limits.bundle_size.as_bytes(),
                         max_entries: u64::from(config.limits.bundle_files),
                         max_depth: openseat_shim::DEPTH_CEILING,
                     },
+                    observe,
                 },
                 records,
             ))
@@ -252,6 +266,7 @@ mod tests {
             BuildSettings::default(),
             &BuildSlots::new(2),
             records(),
+            false,
         )
         .unwrap();
         let caps = process.capabilities();
@@ -264,6 +279,7 @@ mod tests {
             BuildSettings::default(),
             &BuildSlots::new(2),
             records(),
+            false,
         )
         .unwrap();
         let caps = systemd.capabilities();
@@ -279,6 +295,7 @@ mod tests {
             BuildSettings::default(),
             &BuildSlots::new(2),
             records(),
+            false,
         )
         .unwrap();
         let caps = podman.capabilities();

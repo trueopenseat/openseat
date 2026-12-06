@@ -182,6 +182,11 @@ pub const ROLE_LABEL: &str = "openseat.role";
 /// The label that holds the Hub's installation id; every plan must give it.
 pub const HUB_LABEL: &str = "openseat.hub";
 
+/// The label of a maintenance or probe container that names the object
+/// that made it: the process's id and start time, and a random part
+/// (C134(4)). Another object removes it only once that process is gone.
+pub const MAKER_LABEL: &str = "openseat.maker";
+
 // ---- Total sizes ----------------------------------------------------
 //
 // The runtime keeps a container's command, labels and mounts and returns

@@ -115,17 +115,19 @@ pub const UNSEEN: &[(&str, &str)] = &[
         "a default mount (`mounts.conf`)",
         "recorded: a mount `mounts.conf` adds works in the container and is in no inspect \
          answer, at `created`, `initialized` or `running` (`inspect-default-mount-*.json`). \
-         Covered by the set-up, which starts the service with `--default-mounts-file` naming \
-         its own empty file (C115(4); the step-0b run shows neither the system's nor the \
-         runtime user's `mounts.conf` is then read), by the service's command line as the \
-         kind's start reads it, and by a probe container's own mount table at the \
-         establishment (4.3-F)",
+         Covered by the set-up alone, which starts the service with `--default-mounts-file` \
+         naming its own empty file (C115(4); the step-0b run shows neither the system's nor \
+         the runtime user's `mounts.conf` is then read); a change of that file's content makes \
+         the kind probe again (the record's key, C134(5)). The kind reads neither the \
+         service's command line nor a container's mount table: a service started otherwise \
+         after the set-up is not seen (C134(6))",
     ),
     (
         "a mount an OCI hook adds",
         "a hook runs in the OCI runtime, after Podman wrote what it reports. Covered by the \
-         set-up's `containers.conf`, which names the hooks directories (none), and by a probe \
-         container's own mount table at the establishment (4.3-F)",
+         set-up's `containers.conf` alone, which names the hooks directories (none); a change \
+         of its content makes the kind probe again (C134(5)). No container's mount table is \
+         read (C134(6))",
     ),
 ];
 
@@ -294,19 +296,17 @@ pub const NOT_COMPARED: &[(&str, &str)] = &[
         "seccomp_policy",
         "not in the answer. Stands in: `SecurityOpt` holds no `seccomp=` (a filter turned off \
          from the command line); `Seccomp: 2` in /proc/1/status shows that some filter is in \
-         force, not which. Until 4.3-F, nothing on the operator's host tells which: 4.3-F's \
-         establishment will try a user namespace (`unshare`), which answers \"not permitted\" \
-         under the Hub's filter (C120(5)). Where the host forbids user namespaces to everyone \
-         (`user.max_user_namespaces` 0), Podman's default filter answers the same, and the \
-         attempt cannot tell the two apart",
+         force, not which. The establishment's `seccomp-filter` attempt stands in: \
+         `unshare(0)`, which the Hub's filter refuses with `EPERM` (C120(5)). Whether \
+         Podman's default filter of 4.9 lets it through, so that the attempt tells the two \
+         apart, is to be tried on a real host",
     ),
     (
         "seccomp_profile_path",
         "not in the answer (the path is in the runtime's own config.json only), and Podman's \
-         default filter would also give `Seccomp: 2`. Until 4.3-F, nothing on the operator's \
-         host stands in: 4.3-F's establishment will try a user namespace, which tells the Hub's \
-         filter from Podman's default (C120(5)) only where the host lets some user make one; \
-         where it forbids them to everyone, the attempt cannot tell the two apart",
+         default filter would also give `Seccomp: 2`. The establishment's `seccomp-filter` \
+         attempt stands in (`unshare(0)` refused with `EPERM`, C120(5)), with the doubt named \
+         for `seccomp_policy`; the profile's content is in the record's key (C134(5))",
     ),
     (
         "read_only_tmpfs",

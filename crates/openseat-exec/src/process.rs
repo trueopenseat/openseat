@@ -322,6 +322,11 @@ impl Backend for ProcessBackend {
         String::new()
     }
 
+    /// It probes nothing: nothing is kept.
+    async fn establish_needed(&self, _last: Option<crate::LastEstablished>) -> bool {
+        true
+    }
+
     fn attempts(&self) -> Option<Vec<openseat_types::helper_protocol::ProbeCheck>> {
         None
     }

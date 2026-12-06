@@ -30,6 +30,7 @@ use openseat_exec::podman::check::{self, Host};
 use openseat_exec::podman::kind::{
     self, ALLOW_REFUSED, INSTANCE_LABEL, PodmanBackend, SPACE_LABEL, Settings, container_name,
 };
+use openseat_exec::podman::lifetime::Presence;
 use openseat_exec::podman::spec::{DATA_ROOT, HUB_LABEL, ROLE_LABEL, RUN_ROOT};
 use openseat_exec::set::{MemoryRecords, Records};
 use openseat_exec::{Established, LastEstablished};
@@ -50,6 +51,8 @@ mod assumed_inspect;
 
 /// The pid the fake gives every instance's conmon.
 const CONMON: i64 = 4242;
+/// The pid the fake gives the conmon of a probe container.
+const PROBE_CONMON: i64 = 4343;
 /// The configured image's reference.
 const IMAGE_REF: &str = "localhost/openseat-test:1";
 
@@ -72,6 +75,16 @@ fn as_root() -> bool {
         return true;
     }
     false
+}
+
+/// The cgroup of the runtime user's manager, as `systemctl show` gives it.
+fn manager_cgroup() -> String {
+    format!("/user.slice/user-{0}.slice/user@{0}.service", me())
+}
+
+/// A container's scope as the fake reports it (`State.CgroupPath`).
+fn scope_of(id: &str) -> String {
+    format!("{}/user.slice/libpod-{id}.scope", manager_cgroup())
 }
 
 fn fixtures() -> PathBuf {
@@ -97,6 +110,16 @@ struct Knobs {
     image_missing: bool,
     /// The allowed network's probe reaches its first target.
     net_reaches: bool,
+    /// The probes (by mode) that end without writing an answer.
+    silent: Vec<String>,
+    /// The kill of the memory probe is not counted in the manager's
+    /// `memory.events`.
+    alloc_uncounted: bool,
+    /// A scope keeps a process after its container's delete with force.
+    scope_outlives: bool,
+    /// The scopes are not written where the Hub reads them (its view of
+    /// the cgroups is another).
+    scopes_hidden: bool,
 }
 
 impl Default for Knobs {
@@ -106,6 +129,10 @@ impl Default for Knobs {
             hang: false,
             image_missing: false,
             net_reaches: false,
+            silent: Vec::new(),
+            alloc_uncounted: false,
+            scope_outlives: false,
+            scopes_hidden: false,
         }
     }
 }
@@ -263,10 +290,32 @@ fn probe_answer(body: &Value, knobs: &Knobs, limits: (u64, u64)) -> (Option<Valu
             "probe": "open",
             "results": mode[1..].iter().map(|_| refused("ENOENT")).collect::<Vec<_>>(),
         }),
-        "write" if mode.get(1).map(String::as_str) == Some("/") => {
-            json!({"probe": "write", "results": [refused("EROFS")]})
+        // The image's root and the read-only binds: EROFS; the peer's
+        // directory, writable but another id's: EACCES.
+        "write" => {
+            let read_only = |path: &str| {
+                path == "/"
+                    || body["mounts"].as_array().unwrap().iter().any(|m| {
+                        m["destination"] == path
+                            && m["options"].as_array().unwrap().iter().any(|o| o == "ro")
+                    })
+            };
+            json!({
+                "probe": "write",
+                "results": mode[1..]
+                    .iter()
+                    .map(|p| refused(if read_only(p) { "EROFS" } else { "EACCES" }))
+                    .collect::<Vec<_>>(),
+            })
         }
-        "write" => json!({"probe": "write", "results": [refused("EACCES")]}),
+        "sleep" => json!({"probe": "sleep", "pid": 1}),
+        // No label in /run/.containerenv; no socket reached.
+        "labels" => json!({
+            "probe": "labels",
+            "results": std::iter::once(refused("ENODATA"))
+                .chain(mode[1..].iter().map(|_| refused("ENOENT")))
+                .collect::<Vec<_>>(),
+        }),
         "ids" => {
             let user = body["user"].as_str().unwrap();
             let uid: u64 = user.split(':').next().unwrap().parse().unwrap();
@@ -288,7 +337,8 @@ fn probe_answer(body: &Value, knobs: &Knobs, limits: (u64, u64)) -> (Option<Valu
                 .map(|(i, t)| if knobs.net_reaches && i == 0 {
                     json!({"target": t, "ok": true})
                 } else {
-                    json!({"target": t, "ok": false, "errno_name": "ECONNREFUSED"})
+                    // The cgroup's filter refuses every target.
+                    json!({"target": t, "ok": false, "errno_name": "EPERM"})
                 })
                 .collect::<Vec<_>>(),
         }),
@@ -298,7 +348,7 @@ fn probe_answer(body: &Value, knobs: &Knobs, limits: (u64, u64)) -> (Option<Valu
 }
 
 impl Fake {
-    fn start(socket: &Path, logs: PathBuf) -> Fake {
+    fn start(socket: &Path, logs: PathBuf, cgroup_root: PathBuf) -> Fake {
         let listener = UnixListener::bind(socket).unwrap();
         let knobs = Arc::new(Mutex::new(Knobs::default()));
         let world = Arc::new(Mutex::new(World::default()));
@@ -320,8 +370,35 @@ impl Fake {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
-                let (knobs, world, inspected, logs) =
-                    (k.clone(), w.clone(), inspected.clone(), logs.clone());
+                let (knobs, world, inspected, logs, cgroup_root) = (
+                    k.clone(),
+                    w.clone(),
+                    inspected.clone(),
+                    logs.clone(),
+                    cgroup_root.clone(),
+                );
+                // A scope as the kernel shows it: populated or not, and
+                // removed once empty.
+                let scope_root = cgroup_root.clone();
+                let scope = move |id: &str, populated: Option<bool>, hidden: bool| {
+                    if hidden {
+                        return;
+                    }
+                    let dir = scope_root.join(scope_of(id).trim_start_matches('/'));
+                    match populated {
+                        Some(p) => {
+                            std::fs::create_dir_all(&dir).unwrap();
+                            std::fs::write(
+                                dir.join("cgroup.events"),
+                                format!("populated {}\nfrozen 0\n", u8::from(p)),
+                            )
+                            .unwrap();
+                        }
+                        None => {
+                            let _ = std::fs::remove_dir_all(&dir);
+                        }
+                    }
+                };
                 tokio::spawn(async move {
                     let Some((method, target, body)) = read_request(&mut stream).await else {
                         return;
@@ -417,7 +494,12 @@ impl Fake {
                                 let running = c.status == "running";
                                 found["State"]["Status"] = json!(c.status);
                                 found["State"]["Running"] = json!(running);
-                                found["State"]["ConmonPid"] = json!(CONMON);
+                                found["State"]["ConmonPid"] = json!(if c.role() == "probe" {
+                                    PROBE_CONMON
+                                } else {
+                                    CONMON
+                                });
+                                found["State"]["CgroupPath"] = json!(scope_of(&c.id));
                                 found["State"]["ExitCode"] = json!(c.exit_code);
                                 found["State"]["OOMKilled"] = json!(c.oom);
                                 (200, serde_json::to_vec(&found).unwrap())
@@ -427,6 +509,7 @@ impl Fake {
                     } else if path.ends_with("/init")
                         || path.ends_with("/start")
                         || path.ends_with("/stop")
+                        || path.ends_with("/kill")
                     {
                         let mut world = world.lock().unwrap();
                         match world.find(&id_of(&path)) {
@@ -437,9 +520,10 @@ impl Fake {
                                 let c2 = world.alive.get_mut(&id).unwrap();
                                 if path.ends_with("/init") {
                                     c2.status = "initialized".into();
-                                } else if path.ends_with("/stop") {
+                                } else if path.ends_with("/stop") || path.ends_with("/kill") {
                                     c2.status = "exited".into();
-                                    c2.exit_code = 143;
+                                    c2.exit_code = if path.ends_with("/kill") { 137 } else { 143 };
+                                    scope(&id, Some(false), knobs_now.scopes_hidden);
                                 } else {
                                     match c.role() {
                                         "probe" => {
@@ -450,19 +534,52 @@ impl Fake {
                                             let file = log_in
                                                 .strip_prefix(&format!("{DATA_ROOT}/logs/"))
                                                 .unwrap();
-                                            if let Some(answer) = answer {
+                                            let mode = args[3].as_str().unwrap().to_owned();
+                                            if let Some(answer) = answer
+                                                && !knobs_now.silent.contains(&mode)
+                                            {
                                                 std::fs::write(
                                                     logs.join(file),
                                                     format!("{answer}\n"),
                                                 )
                                                 .unwrap();
                                             }
-                                            c2.status = "exited".into();
-                                            c2.exit_code = code;
-                                            c2.oom = code == 137;
-                                            started = Some(args[3].as_str().unwrap().to_owned());
+                                            if mode == "sleep" {
+                                                c2.status = "running".into();
+                                                scope(&id, Some(true), knobs_now.scopes_hidden);
+                                            } else {
+                                                c2.status = "exited".into();
+                                                c2.exit_code = code;
+                                                c2.oom = code == 137;
+                                            }
+                                            if mode == "alloc" && !knobs_now.alloc_uncounted {
+                                                // The kernel counts the kill in the manager's
+                                                // subtree.
+                                                let events = cgroup_root
+                                                    .join(manager_cgroup().trim_start_matches('/'))
+                                                    .join("memory.events");
+                                                let before = std::fs::read_to_string(&events)
+                                                    .ok()
+                                                    .and_then(|t| {
+                                                        t.lines()
+                                                            .find_map(|l| {
+                                                                l.strip_prefix("oom_kill ")
+                                                            })
+                                                            .and_then(|v| v.parse::<u64>().ok())
+                                                    })
+                                                    .unwrap_or(0);
+                                                std::fs::write(
+                                                    &events,
+                                                    format!("oom 1\noom_kill {}\n", before + 1),
+                                                )
+                                                .unwrap();
+                                            }
+                                            started = Some(mode);
                                         }
-                                        "instance" => c2.status = "running".into(),
+                                        "instance" => {
+                                            c2.status = "running".into();
+                                            scope(&id, Some(true), knobs_now.scopes_hidden);
+                                        }
                                         _ => {
                                             c2.status = "exited".into();
                                             c2.exit_code = 0;
@@ -487,6 +604,11 @@ impl Fake {
                         match world.find(&id_of(&path)) {
                             Some(id) => {
                                 world.alive.remove(&id);
+                                // Deleted with force: its processes killed,
+                                // and its scope removed once empty.
+                                if !knobs_now.scope_outlives {
+                                    scope(&id, None, false);
+                                }
                                 (200, serde_json::to_vec(&json!([{"Id": id}])).unwrap())
                             }
                             None => not_found,
@@ -558,6 +680,13 @@ impl Fake {
     fn id_of(&self, name: &str) -> Option<String> {
         self.world.lock().unwrap().find(name)
     }
+
+    /// Removes a container as another party would.
+    fn remove(&self, name: &str) {
+        let mut world = self.world.lock().unwrap();
+        let id = world.find(name).unwrap();
+        world.alive.remove(&id);
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -565,6 +694,10 @@ impl Fake {
 
 /// The address rules `systemctl show` gives, by unit and property.
 type Props = Arc<Mutex<BTreeMap<(String, &'static str), String>>>;
+
+/// What `kill(pid, 0)` answers for a pid, where the test says; elsewhere
+/// it follows the fake `/proc`.
+type Signals = Arc<Mutex<BTreeMap<i32, Presence>>>;
 
 struct Place {
     root: tempfile::TempDir,
@@ -577,6 +710,7 @@ struct Place {
     props: Props,
     addresses: Arc<Mutex<Vec<IpAddr>>>,
     bundle: PathBuf,
+    signals: Signals,
 }
 
 fn mode(path: &Path, mode: u32) {
@@ -595,6 +729,17 @@ fn rules(uid: u32, host: &str) -> BTreeMap<(String, &'static str), String> {
             format!("user-{uid}.slice"),
         ),
         ((format!("user-{uid}.slice"), "Slice"), "user.slice".into()),
+        (
+            (format!("user@{uid}.service"), "ControlGroup"),
+            format!("/user.slice/user-{uid}.slice/user@{uid}.service"),
+        ),
+        (
+            (
+                format!("user@{uid}.service"),
+                "ExecMainStartTimestampMonotonic",
+            ),
+            "5000000".into(),
+        ),
         (("user.slice".into(), "Slice"), "-.slice".into()),
         (
             (format!("user-{uid}.slice"), "IPAddressDeny"),
@@ -647,8 +792,22 @@ impl Place {
         std::fs::write(r.join("mountinfo"), "").unwrap();
         std::fs::write(r.join("route"), "Iface\tDestination\tGateway\n").unwrap();
         std::fs::create_dir_all(r.join("proc")).unwrap();
-        std::fs::create_dir_all(r.join("cgroup/user.slice")).unwrap();
-        std::fs::write(r.join("cgroup/user.slice/memory.swap.max"), "max\n").unwrap();
+        // The runtime user's slice accounts swap; its manager's cgroup
+        // counts the kills for memory.
+        let slice = r.join(format!("cgroup/user.slice/user-{}.slice", me()));
+        std::fs::create_dir_all(&slice).unwrap();
+        std::fs::write(slice.join("memory.swap.max"), "max\n").unwrap();
+        let manager = r
+            .join("cgroup")
+            .join(manager_cgroup().trim_start_matches('/'));
+        std::fs::create_dir_all(&manager).unwrap();
+        std::fs::write(manager.join("memory.events"), "oom 0\noom_kill 0\n").unwrap();
+        std::fs::write(r.join("boot_id"), "0b7c3f5e-0000-4000-8000-000000000001\n").unwrap();
+        // The live probe's conmon, the runtime user's (this test's user).
+        stat(&r.join("proc"), PROBE_CONMON, "conmon", 3);
+        std::fs::create_dir(r.join("hub-data")).unwrap();
+        let signals: Signals = Arc::new(Mutex::new(BTreeMap::new()));
+        let (answers, proc_seen) = (signals.clone(), r.join("proc"));
         let runtime = (me(), my_gid());
         let props: Props = Arc::new(Mutex::new(rules(runtime.0, "192.0.2.7/32")));
         let shown = props.clone();
@@ -674,6 +833,17 @@ impl Place {
             meminfo: r.join("meminfo"),
             proc_root: r.join("proc"),
             cgroup_root: r.join("cgroup"),
+            boot_id: r.join("boot_id"),
+            signal: Arc::new(move |pid| {
+                if let Some(answer) = answers.lock().unwrap().get(&pid) {
+                    return *answer;
+                }
+                if proc_seen.join(pid.to_string()).exists() {
+                    Presence::There
+                } else {
+                    Presence::NoSuch
+                }
+            }),
             selinux_enforce: r.join("selinux-enforce"),
             route: r.join("route"),
             show: Arc::new(move |unit, property| {
@@ -709,11 +879,17 @@ impl Place {
                 max_entries: 100,
                 max_depth: 16,
             },
+            keys_dir: r.join("keys"),
+            observe: false,
         };
         let bundle = r.join("bundle");
         std::fs::create_dir(&bundle).unwrap();
         std::fs::write(bundle.join("app.py"), "print('hello')\n").unwrap();
-        let fake = Fake::start(&settings.podman.socket, trees.logs.clone());
+        let fake = Fake::start(
+            &settings.podman.socket,
+            trees.logs.clone(),
+            r.join("cgroup"),
+        );
         Place {
             root,
             socket_dir,
@@ -725,6 +901,7 @@ impl Place {
             props,
             addresses,
             bundle,
+            signals,
         }
     }
 
@@ -763,6 +940,14 @@ impl Place {
         spec.workdir = self.bundle.clone();
         spec.space_data_path = self.root.path().join("space-data");
         spec.env_path = PathBuf::new();
+        spec
+    }
+
+    /// An instance's spec in the space `space`.
+    fn spec_in(&self, space: SpaceId, network: Network) -> openseat_types::spec::InstanceSpec {
+        let mut spec = self.spec(network);
+        spec.space_id = space;
+        self.records.add_space(space);
         spec
     }
 
@@ -820,16 +1005,31 @@ async fn establishment_probes_each_protection() {
     assert!(caps.warning.is_none(), "{:?}", caps.warning);
     assert_eq!(caps.kind, "podman");
     assert!(!caps.testing_only);
-    assert_eq!(
-        backend.kind_version(),
-        format!("podman 4.9.3; setup {SETUP_VERSION}")
+    // C134(5): the versions, and a digest of what else could change an
+    // answer.
+    let version = backend.kind_version();
+    let inputs = version
+        .strip_prefix(&format!("podman 4.9.3; setup {SETUP_VERSION}; inputs "))
+        .unwrap_or_else(|| panic!("{version}"));
+    assert!(
+        inputs.len() == 16 && inputs.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{version}"
     );
     let started = place.fake.probes_started();
     for probe in [
-        "limits", "userns", "open", "write", "ids", "cpu", "alloc", "fork", "links", "net",
+        "limits", "userns", "open", "labels", "write", "ids", "cpu", "alloc", "fork", "links",
+        "net", "sleep",
     ] {
         assert!(started.iter().any(|p| p == probe), "{probe} in {started:?}");
     }
+    // The image's root, the read-only binds and the peer's directory.
+    assert_eq!(started.iter().filter(|p| *p == "write").count(), 3);
+    // Every source of liveness saw the live probe (C134(1)).
+    let note = caps.note.clone().unwrap_or_default();
+    assert!(
+        note.contains("conmon's entry under /proc, kill(pid, 0), the container's cgroup"),
+        "{note}"
+    );
     // Every probe container was deleted, and its directory and log too.
     assert!(
         !place
@@ -846,8 +1046,36 @@ async fn establishment_probes_each_protection() {
             .next()
             .is_none()
     );
-    // The attempts are kept for `check`.
-    assert!(backend.attempts().is_some_and(|a| a.len() >= 10));
+    // The attempts are kept for `check`, every one refused as it must be.
+    let attempts = backend.attempts().unwrap();
+    for name in [
+        "seccomp-filter",
+        "user-namespace",
+        "open-1",
+        "open-2",
+        "read-labels",
+        "inspect-labels",
+        "write-image",
+        "write-bundle",
+        "write-environment",
+        "own-id",
+        "write-other-space",
+        "cpu-quota",
+        "memory-limit",
+        "process-limit",
+        "deny-interfaces",
+        "allow-reach",
+    ] {
+        let found = attempts
+            .iter()
+            .find(|a| a.name == name)
+            .unwrap_or_else(|| panic!("no attempt {name}: {attempts:?}"));
+        assert_eq!(
+            found.outcome,
+            openseat_types::helper_protocol::ProbeOutcome::Refused,
+            "{found:?}"
+        );
+    }
 }
 
 /// [4.3-F] A Hub start with nothing changed takes the record and starts
@@ -1180,10 +1408,19 @@ async fn a_container_whose_conmon_is_gone_is_lost_once_its_scope_is_empty() {
     std::fs::write(place.instance_dir(&spec).join("s"), "").unwrap();
     assert_eq!(backend.status(&instance).await.unwrap(), Status::Running);
     let id = place.fake.id_of(&name).unwrap();
-    // The scope still holds a process.
-    let events = openseat_exec::podman::lifetime::scope_events(&place.host.cgroup_root, me(), &id);
-    std::fs::create_dir_all(events.parent().unwrap()).unwrap();
-    std::fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
+    // The scope, where Podman reports it, still holds a process after the
+    // delete with force.
+    place.fake.set(|k| k.scope_outlives = true);
+    let events = place
+        .host
+        .cgroup_root
+        .join(scope_of(&id).trim_start_matches('/'))
+        .join("cgroup.events");
+    assert!(
+        std::fs::read_to_string(&events)
+            .unwrap()
+            .contains("populated 1")
+    );
     // conmon gone: deleted with force, and not decided.
     std::fs::remove_dir_all(place.host.proc_root.join(CONMON.to_string())).unwrap();
     let e = backend.status(&instance).await.unwrap_err();
@@ -1198,6 +1435,7 @@ async fn a_container_whose_conmon_is_gone_is_lost_once_its_scope_is_empty() {
     );
     // Empty: lost.
     std::fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
+    place.fake.set(|k| k.scope_outlives = false);
     assert_eq!(
         backend.status(&instance).await.unwrap(),
         Status::Exited {
@@ -1213,7 +1451,8 @@ async fn a_container_whose_conmon_is_gone_is_lost_once_its_scope_is_empty() {
     stat(&place.host.proc_root, CONMON, "conmon", 7);
     assert_eq!(backend.status(&instance).await.unwrap(), Status::Running);
     stat(&place.host.proc_root, CONMON, "conmon", 8);
-    // Its scope is gone: lost at once.
+    // Deleted with force, its scope is removed: lost at once (the scope was
+    // seen at its path, and its parent is read without it).
     assert_eq!(
         backend.status(&instance).await.unwrap(),
         Status::Exited {
@@ -1418,6 +1657,9 @@ async fn housekeeping_removes_leftovers() {
     backend.housekeeping().await.unwrap();
     assert!(place.fake.id_of(&left_name).is_none());
     assert!(place.fake.id_of("openseat-other").is_some());
+    // ... and named (C134(2)).
+    let note = backend.capabilities().note.unwrap_or_default();
+    assert!(note.contains("openseat-other"), "{note}");
     assert!(!place.trees.run_i.join(orphan.as_str()).exists());
     assert!(!log.exists());
     // The running instance keeps everything.
@@ -1498,13 +1740,17 @@ async fn a_spaces_removal_finds_what_is_its_by_ownership() {
         .unwrap();
     let other = place.spec(Network::Deny);
     backend.start(other.clone()).await.unwrap();
-    // Another Hub's container of the same space is not this Hub's.
+    // Another installation's container of the same space is not this
+    // Hub's: never touched, and the space is not removed while it is
+    // there (C134(2)); everything of this Hub's is removed meanwhile.
     place.fake.plant(
         "openseat-elsewhere",
         json!({HUB_LABEL: "hub-other", SPACE_LABEL: space.to_string(), ROLE_LABEL: "instance"}),
         "running",
     );
-    backend.remove_space(space).await.unwrap();
+    let e = backend.remove_space(space).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(e.message.contains("openseat-elsewhere"), "{e}");
     assert!(
         place
             .fake
@@ -1521,6 +1767,9 @@ async fn a_spaces_removal_finds_what_is_its_by_ownership() {
     assert!(!place.instance_dir(&spec).exists());
     assert!(!place.trees.run_h.join(spec.instance_id.as_str()).exists());
     assert!(place.instance_dir(&other).exists());
+    // Gone: the removal succeeds.
+    place.fake.remove("openseat-elsewhere");
+    backend.remove_space(space).await.unwrap();
     let uid = place.records.container_uid(space).await.unwrap().unwrap();
     assert!(
         place.fake.bodies().iter().any(|b| {
@@ -1536,4 +1785,471 @@ async fn a_spaces_removal_finds_what_is_its_by_ownership() {
     );
     // A space that never had an id: nothing to do.
     backend.remove_space(SpaceId::new()).await.unwrap();
+}
+
+// ---------------------------------------------------------------------
+// The first review's fixes (C134)
+
+/// [C134(1), C134(9)] The Hub's unit as packaged: `ProtectProc=invisible`
+/// hides conmon's entry under `/proc`, and signal 0 and the cgroup still
+/// see it. A Hub that starts with a live instance (the record taken)
+/// tests its sources on that instance and deletes nothing at its first
+/// status check; with signal 0 unknown too, the cgroup alone decides
+/// nothing is gone. Mutation caught: a conmon not found under `/proc`
+/// taken as gone (the instance is then deleted with force).
+#[tokio::test]
+async fn the_packaged_unit_with_a_live_instance_deletes_nothing() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    // The Hub sees no process of the runtime user's under /proc.
+    std::fs::remove_dir_all(place.host.proc_root.join(PROBE_CONMON.to_string())).unwrap();
+    place.signals.lock().unwrap().extend([
+        (PROBE_CONMON as i32, Presence::There),
+        (CONMON as i32, Presence::There),
+    ]);
+    let first = place.backend();
+    let caps = first.establish().await.unwrap();
+    let note = caps.note.clone().unwrap_or_default();
+    assert!(
+        note.contains("decided from: kill(pid, 0), the container's cgroup"),
+        "{note}"
+    );
+    let spec = place.spec(Network::Deny);
+    let instance = InstanceRef::new(spec.instance_id.clone());
+    let name = container_name(&spec.instance_id);
+    first.start(spec.clone()).await.unwrap();
+    std::fs::write(place.instance_dir(&spec).join("s"), "").unwrap();
+    assert_eq!(first.status(&instance).await.unwrap(), Status::Running);
+    let last = LastEstablished {
+        hub_version: openseat_types::VERSION.to_owned(),
+        kind_version: first.kind_version(),
+        capabilities: caps,
+    };
+    drop(first);
+    // The Hub restarts with the instance running: the record is taken.
+    let second = place.backend();
+    assert!(!second.establish_needed(Some(last.clone())).await);
+    let started = place.fake.probes_started().len();
+    let caps = second.establish().await.unwrap();
+    assert_eq!(place.fake.probes_started().len(), started);
+    assert!(
+        caps.note
+            .unwrap_or_default()
+            .contains("decided from: kill(pid, 0), the container's cgroup")
+    );
+    assert_eq!(second.status(&instance).await.unwrap(), Status::Running);
+    // Signal 0 answers nothing it can be sure of: still nothing is gone.
+    place
+        .signals
+        .lock()
+        .unwrap()
+        .insert(CONMON as i32, Presence::Unknown);
+    assert_eq!(second.status(&instance).await.unwrap(), Status::Running);
+    assert!(place.fake.id_of(&name).is_some());
+    assert!(
+        !place
+            .fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("DELETE") && c.contains(&place.fake.id_of(&name).unwrap())),
+        "{:?}",
+        place.fake.calls()
+    );
+    assert_eq!(second.list().await.unwrap().len(), 1);
+}
+
+/// [C134(1)] No source of liveness sees the live probe: the kind refuses
+/// to start and names the settings of the Hub's unit that hide them.
+/// Mutation caught: establishment that does not test the sources (it then
+/// succeeds).
+#[tokio::test]
+async fn a_hub_that_sees_no_source_of_liveness_is_refused() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    std::fs::remove_dir_all(place.host.proc_root.join(PROBE_CONMON.to_string())).unwrap();
+    place
+        .signals
+        .lock()
+        .unwrap()
+        .insert(PROBE_CONMON as i32, Presence::NoSuch);
+    place.fake.set(|k| k.scopes_hidden = true);
+    let backend = place.backend();
+    let e = backend.establish().await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    for setting in ["ProtectProc", "PrivatePIDs", "ProtectControlGroups"] {
+        assert!(e.message.contains(setting), "{setting}: {e}");
+    }
+    // The live probe was deleted.
+    assert!(
+        !place
+            .fake
+            .alive_names()
+            .iter()
+            .any(|n| n.starts_with("openseat-probe-"))
+    );
+    // One source is enough: the cgroup alone.
+    place.fake.set(|k| k.scopes_hidden = false);
+    let backend = place.backend();
+    let caps = backend.establish().await.unwrap();
+    assert!(
+        caps.note
+            .unwrap_or_default()
+            .contains("decided from: the container's cgroup"),
+    );
+}
+
+/// [C134(2), C134(9)] The installation id is kept with the Hub's data,
+/// not taken from how its path is written: the data directory spelled
+/// otherwise keeps every container the Hub's. Mutation caught: a label
+/// derived from the data directory's text (the instance is then foreign
+/// and never adopted).
+#[tokio::test]
+async fn a_changed_spelling_of_the_data_directory_keeps_every_container() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    let first = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let instance = InstanceRef::new(spec.instance_id.clone());
+    first.start(spec.clone()).await.unwrap();
+    stat(&place.host.proc_root, CONMON, "conmon", 7);
+    std::fs::write(place.instance_dir(&spec).join("s"), "").unwrap();
+    assert_eq!(first.status(&instance).await.unwrap(), Status::Running);
+    drop(first);
+    let data = place.settings.layout.data_dir().to_path_buf();
+    let id = std::fs::read_to_string(data.join(kind::INSTALLATION_FILE)).unwrap();
+    // Through a link, with a `.` and a trailing slash.
+    let link = place.root.path().join("data-link");
+    std::os::unix::fs::symlink(&data, &link).unwrap();
+    for spelled in [
+        link.join("."),
+        PathBuf::from(format!("{}/", data.display())),
+    ] {
+        place.settings.layout = Layout::new(spelled, place.root.path().join("hub-run"));
+        let backend = established(&place).await;
+        assert_eq!(backend.status(&instance).await.unwrap(), Status::Running);
+        assert_eq!(backend.list().await.unwrap().len(), 1);
+        backend.housekeeping().await.unwrap();
+        assert!(
+            place
+                .fake
+                .id_of(&container_name(&spec.instance_id))
+                .is_some()
+        );
+        let note = backend.capabilities().note.unwrap_or_default();
+        assert!(!note.contains("another installation id"), "{note}");
+    }
+    // Made once, never again.
+    assert_eq!(
+        std::fs::read_to_string(data.join(kind::INSTALLATION_FILE)).unwrap(),
+        id
+    );
+}
+
+/// [C134(2), C134(9)] A container of another installation that names a
+/// space blocks its start (before anything is made) and is named in the
+/// capabilities' note. Mutation caught: `may_start` without the look for
+/// other installations' containers.
+#[tokio::test]
+async fn a_foreign_container_blocks_the_start_of_its_space() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let space = SpaceId::new();
+    place.fake.plant(
+        "openseat-foreign",
+        json!({HUB_LABEL: "hub-00000000000000000000000000000000", SPACE_LABEL: space.to_string(), ROLE_LABEL: "instance"}),
+        "running",
+    );
+    let backend = established(&place).await;
+    let note = backend.capabilities().note.unwrap_or_default();
+    assert!(
+        note.contains(&format!("openseat-foreign (space {space})")),
+        "{note}"
+    );
+    let creates = place.fake.bodies().len();
+    let e = backend
+        .start(place.spec_in(space, Network::Deny))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(e.message.contains("openseat-foreign"), "{e}");
+    assert_eq!(place.fake.bodies().len(), creates, "nothing was made");
+    // Another space starts.
+    backend.start(place.spec(Network::Deny)).await.unwrap();
+    // Gone: the space starts.
+    place.fake.remove("openseat-foreign");
+    backend
+        .start(place.spec_in(space, Network::Deny))
+        .await
+        .unwrap();
+}
+
+/// [C134(3), C134(9)] A start of a space while its removal runs is
+/// refused; a removal waits for a start under way and removes what it
+/// made; once the removal ended the space may start again. Mutation
+/// caught: no mark at the removal's start (the start then succeeds and
+/// its container outlives the removal).
+#[tokio::test]
+async fn a_start_during_a_removal_is_refused() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let space = spec.space_id;
+    backend.start(spec.clone()).await.unwrap();
+    // The removal is under way (its maintenance runs) when the start comes.
+    let later = place.spec_in(space, Network::Deny);
+    let (removed, started) = tokio::join!(backend.remove_space(space), async {
+        tokio::task::yield_now().await;
+        backend.start(later.clone()).await
+    });
+    removed.unwrap();
+    let e = started.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(e.message.contains("being removed"), "{e}");
+    assert!(
+        place
+            .fake
+            .id_of(&container_name(&later.instance_id))
+            .is_none()
+    );
+    // The other way round: a start under way, then the removal, which
+    // waits for it to end: the start is refused at its next step (before
+    // its create or its start), or it ends first and the removal removes
+    // what it made. Either way nothing of it is left.
+    let again = place.spec_in(space, Network::Deny);
+    let (started, removed) = tokio::join!(backend.start(again.clone()), async {
+        tokio::task::yield_now().await;
+        backend.remove_space(space).await
+    });
+    removed.unwrap();
+    if let Err(e) = started {
+        assert!(e.message.contains("being removed"), "{e}");
+    }
+    assert!(
+        place
+            .fake
+            .id_of(&container_name(&again.instance_id))
+            .is_none()
+    );
+    // The removal ended: the space may come back.
+    backend
+        .start(place.spec_in(space, Network::Deny))
+        .await
+        .unwrap();
+}
+
+/// [C134(5), C134(9)] The record is taken only when nothing that could
+/// change an answer changed: each of the set-up's files, the entry, the
+/// images, the host's addresses, the user manager's start, the boot and
+/// Podman's version, changed alone, makes the Hub probe again; a record
+/// with an answer that was not `Tested` or `Derived` is never taken.
+/// Mutation caught: a key without one of these parts (that case then
+/// takes the record).
+#[tokio::test]
+async fn each_key_of_the_record_changed_alone_probes_again() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    let first = place.backend();
+    let caps = first.establish().await.unwrap();
+    let last = LastEstablished {
+        hub_version: openseat_types::VERSION.to_owned(),
+        kind_version: first.kind_version(),
+        capabilities: caps.clone(),
+    };
+    drop(first);
+    let taken = |place: &Place| {
+        let last = last.clone();
+        let backend = place.backend();
+        async move { !backend.establish_needed(Some(last)).await }
+    };
+    assert!(taken(&place).await);
+    let etc = place.root.path().join("etc");
+    for file in [
+        "podman-setup",
+        "containers.conf",
+        "mounts.conf",
+        "seccomp.json",
+    ] {
+        let path = etc.join(file);
+        let before = std::fs::read(&path).unwrap();
+        // Another text; for the set-up's file, of the same version.
+        let mut changed = before.clone();
+        changed.push(b'\n');
+        std::fs::write(&path, &changed).unwrap();
+        assert!(!taken(&place).await, "{file}");
+        std::fs::write(&path, &before).unwrap();
+        assert!(taken(&place).await, "{file} put back");
+    }
+    // The entry, and the images.
+    let settings = place.settings.clone();
+    place.settings.podman.space_uids.1 -= 1;
+    assert!(!taken(&place).await, "the entry");
+    place.settings = settings.clone();
+    place.settings.images[0]
+        .tools
+        .insert("t".into(), PathBuf::from("/usr/bin/t"));
+    assert!(!taken(&place).await, "the images");
+    place.settings = settings;
+    assert!(taken(&place).await);
+    // The host's addresses.
+    place
+        .addresses
+        .lock()
+        .unwrap()
+        .push("198.51.100.9".parse().unwrap());
+    assert!(!taken(&place).await, "the addresses");
+    place.addresses.lock().unwrap().pop();
+    // The user manager's start.
+    let key = (
+        format!("user@{}.service", me()),
+        "ExecMainStartTimestampMonotonic",
+    );
+    let started = place.props.lock().unwrap()[&key].clone();
+    place
+        .props
+        .lock()
+        .unwrap()
+        .insert(key.clone(), "5000001".into());
+    assert!(!taken(&place).await, "the manager's start");
+    place.props.lock().unwrap().insert(key, started);
+    // The boot.
+    let boot = place.root.path().join("boot_id");
+    let before = std::fs::read(&boot).unwrap();
+    std::fs::write(&boot, "0b7c3f5e-0000-4000-8000-000000000002\n").unwrap();
+    assert!(!taken(&place).await, "the boot");
+    std::fs::write(&boot, &before).unwrap();
+    // Podman's version.
+    place.fake.set(|k| k.version = "4.9.4".into());
+    assert!(!taken(&place).await, "Podman's version");
+    place.fake.set(|k| k.version = "4.9.3".into());
+    assert!(taken(&place).await, "all put back");
+    // A record that holds an answer not tested: never taken.
+    let mut pending = last.clone();
+    pending.capabilities.protections[0].instances = Established::pending("no answer");
+    assert!(place.backend().establish_needed(Some(pending)).await);
+    let mut refused = last.clone();
+    refused.capabilities.note = Some(format!("x. {ALLOW_REFUSED} until y"));
+    assert!(place.backend().establish_needed(Some(refused)).await);
+}
+
+/// [C134(6), C134(9)] A probe that gives no answer leaves its protection
+/// `Pending`, never `Tested` and never "refused as it should be": each
+/// probe of the table silent alone, and the memory probe's kill (it gives
+/// no answer when killed) not counted by the Hub. Mutation caught: an attempt without an answer
+/// judged `Refused` (the protection is then `Tested`).
+#[tokio::test]
+async fn a_silent_probe_leaves_its_protection_pending() {
+    if as_root() {
+        return;
+    }
+    for (mode, protections) in [
+        ("userns", &[Protection::FsIsolation][..]),
+        ("open", &[Protection::FsIsolation]),
+        ("labels", &[Protection::FsIsolation]),
+        (
+            "write",
+            &[Protection::FsIsolation, Protection::PeerIsolation],
+        ),
+        ("ids", &[Protection::DistinctIdentity]),
+        ("cpu", &[Protection::ResourceLimits]),
+        ("fork", &[Protection::ResourceLimits]),
+        ("links", &[Protection::NetworkPolicy]),
+        ("net", &[Protection::NetworkPolicy]),
+        ("uncounted", &[Protection::ResourceLimits]),
+    ] {
+        let place = Place::new();
+        if mode == "uncounted" {
+            place.fake.set(|k| k.alloc_uncounted = true);
+        } else {
+            place.fake.set(|k| k.silent = vec![mode.to_owned()]);
+        }
+        let backend = place.backend();
+        let caps = backend.establish().await.unwrap();
+        for report in &caps.protections {
+            let silent = protections.contains(&report.protection);
+            if silent {
+                assert!(
+                    matches!(report.instances, Established::Pending { .. }),
+                    "{mode}: {report:?}"
+                );
+            } else if report.protection != Protection::SurvivesHubRestart {
+                assert_eq!(report.instances, Established::Tested, "{mode}: {report:?}");
+            }
+        }
+        // The allowed network not shown: `allow` refused.
+        if mode == "net" {
+            assert!(caps.note.unwrap_or_default().contains(ALLOW_REFUSED));
+        }
+        // And such a record is never taken.
+        let last = LastEstablished {
+            hub_version: openseat_types::VERSION.to_owned(),
+            kind_version: backend.kind_version(),
+            capabilities: Backend::capabilities(&backend),
+        };
+        assert!(place.backend().establish_needed(Some(last)).await, "{mode}");
+    }
+}
+
+/// [C134(6)] Probe containers are labelled with the Hub's id and their
+/// maker, and the housekeeping removes those whose maker is gone; a living
+/// maker's are left. Mutation caught: the housekeeping skipping probes.
+#[tokio::test]
+async fn housekeeping_removes_the_probes_of_a_maker_that_is_gone() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let probe = place
+        .fake
+        .bodies()
+        .into_iter()
+        .find(|b| b["labels"][ROLE_LABEL] == "probe")
+        .unwrap();
+    let hub = probe["labels"][HUB_LABEL].clone();
+    let maker = probe["labels"]["openseat.maker"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        maker.starts_with(&format!("{}-", std::process::id())),
+        "{maker}"
+    );
+    place.fake.plant(
+        "openseat-probe-gone",
+        json!({HUB_LABEL: hub, ROLE_LABEL: "probe", "openseat.maker": "99999999-1-0badc0de"}),
+        "exited",
+    );
+    let pid = std::process::id();
+    let start =
+        openseat_exec::podman::lifetime::read_process(Path::new("/proc"), i64::from(pid), None)
+            .unwrap()
+            .start_time;
+    place.fake.plant(
+        "openseat-probe-living",
+        json!({HUB_LABEL: hub, ROLE_LABEL: "probe", "openseat.maker": format!("{pid}-{start}-0badc0de")}),
+        "exited",
+    );
+    // One of this backend's own, held by no establishment.
+    place.fake.plant(
+        "openseat-probe-mine",
+        json!({HUB_LABEL: hub, ROLE_LABEL: "probe", "openseat.maker": maker}),
+        "exited",
+    );
+    backend.housekeeping().await.unwrap();
+    assert!(place.fake.id_of("openseat-probe-gone").is_none());
+    assert!(place.fake.id_of("openseat-probe-mine").is_none());
+    assert!(place.fake.id_of("openseat-probe-living").is_some());
 }

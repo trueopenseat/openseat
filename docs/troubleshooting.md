@@ -1958,8 +1958,12 @@ owner or mode, the socket is served by another uid, Podman is older than
 rootless, the host is not on cgroup v2 with the systemd cgroup manager,
 a controller is missing, SELinux is enforcing, a tree of the set-up has
 the wrong owner or mode, a stored container-side id lies outside
-`space_uids` or inside `build_uids`, or a host address is missing from
-the network rules. `openseat-hub containers setup --print` prints what the
+`space_uids` or inside `build_uids`, a host address is missing from
+the network rules, or the Hub sees no source of liveness. For the last,
+the message names `ProtectProc=`, `PrivatePIDs=` and
+`ProtectControlGroups=`: a drop-in that sets them stricter than the
+packaged unit hides `/proc`, the signal and the cgroup scope alike;
+remove it, or give the unit back the packaged settings. `openseat-hub containers setup --print` prints what the
 set-up should be.
 
 At the start of an instance with an allowed network, the same code
@@ -1971,6 +1975,12 @@ and run the rules again (`openseat-hub containers setup --print
 --network-rules`), then run `openseat-hub check --again`. It also refuses
 a container that Podman made other than asked (the message names each
 difference); the container is deleted before it starts.
+
+The same code refuses the start of a space that has a foreign
+container: one with the `openseat.` labels of another installation (the
+backend's note names it). It is not this Hub's, so the Hub never
+deletes it, and the space's removal fails while it is there. Check whose
+it is; then remove it as the runtime user (`podman rm -f <name>`).
 
 ### `backend.uids_exhausted`
 

@@ -166,7 +166,9 @@ impl Real {
             .expect("the configuration has a `podman` entry");
         let settings = Settings {
             name: entry.name.clone(),
-            podman: entry.podman_settings().unwrap_or_default(),
+            podman: entry
+                .podman_settings()
+                .expect("the `podman` entry has its settings"),
             images: config.images.clone(),
             layout: openseat_exec::kinds::layout(&config),
             bundle_limits: openseat_shim::Limits {
@@ -174,6 +176,8 @@ impl Real {
                 max_entries: u64::from(config.limits.bundle_files),
                 max_depth: openseat_shim::DEPTH_CEILING,
             },
+            keys_dir: config.server.keys_dir.clone(),
+            observe: false,
         };
         assert!(
             !settings.images.is_empty(),
@@ -257,6 +261,62 @@ async fn a_start_with_nothing_changed_takes_the_record() {
         .expect("established from the record");
     assert_eq!(again.protections, caps.protections);
     assert!(second.attempts().is_none(), "no probe ran");
+}
+
+/// [F19, deviation 12] What the `podman` kind adds inside an instance:
+/// the environment file is gone once the workload runs (the shim read
+/// and removed it), the workload's file mode mask is the shim's
+/// `WORKLOAD_MASK` (C95), not the body's, and the image's set-user-id
+/// program keeps the workload's effective id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_environment_file_is_gone_and_the_mask_is_the_workloads() {
+    let Some(real) = Real::read() else {
+        return;
+    };
+    let backend = real.backend();
+    backend
+        .establish()
+        .await
+        .expect("the backend is established");
+    let harness = Harness::new(&real.settings.layout, &real.python)
+        .expect("the Hub's data directory is writable");
+    let instance = backend.start(harness.spec(&[])).await.expect("start");
+    openseat_exec::conformance::wait_ready(&backend, &instance, Duration::from_secs(30)).await;
+    let env = format!(
+        "{}/i/{}/env",
+        openseat_types::podman::RUN_ROOT,
+        instance.instance_id
+    );
+    let read =
+        openseat_exec::conformance::http_get(&backend, &instance, &format!("/read?path={env}"))
+            .await
+            .expect("an answer");
+    let mask = openseat_exec::conformance::http_get(&backend, &instance, "/umask")
+        .await
+        .expect("an answer");
+    // The image's set-user-id root program (tests/images): no effective
+    // id of its owner.
+    let ids = openseat_exec::conformance::http_get(
+        &backend,
+        &instance,
+        "/exec?path=/usr/local/bin/id-setuid",
+    )
+    .await
+    .expect("an answer");
+    backend
+        .stop(&instance, Duration::from_secs(5))
+        .await
+        .expect("stop");
+    assert!(
+        read.0 != 200 && read.1.contains("FileNotFoundError"),
+        "the environment file is still there: {read:?}"
+    );
+    assert_eq!(mask, (200, "0007".to_owned()));
+    let found: Vec<&str> = ids.1.split_whitespace().collect();
+    assert!(
+        ids.0 == 200 && found.len() == 2 && found[0] == found[1] && found[1] != "0",
+        "the set-user-id program changed its effective id: {ids:?}"
+    );
 }
 
 /// Runs a future to its end on a thread of its own: the second backend

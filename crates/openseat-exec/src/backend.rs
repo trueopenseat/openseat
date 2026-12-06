@@ -1061,13 +1061,8 @@ pub trait Backend: Send + Sync + 'static {
     /// kind that answers `false` takes the recorded declarations as its
     /// own at its next `establish` and launches no probe for them.
     ///
-    /// The default answers `true` (probe again): it never keeps a record
-    /// the kind did not compare. The Hub's wrapper forwards it through
-    /// `DynBackend`, where it has no default (C124(1)).
-    fn establish_needed(&self, last: Option<LastEstablished>) -> impl Future<Output = bool> + Send {
-        let _ = last;
-        async { true }
-    }
+    /// It has no default (C124(1), C134(7)): every kind says its answer.
+    fn establish_needed(&self, last: Option<LastEstablished>) -> impl Future<Output = bool> + Send;
 
     /// The single attempts of the last `establish`, for `check` to list:
     /// a kind that probes its host says what it tried and how each

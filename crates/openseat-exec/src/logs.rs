@@ -321,12 +321,26 @@ pub fn rotate_tail(path: &Path, max_bytes: u64, keep: u32) -> io::Result<bool> {
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .mode(0o600)
             .open(&first)?;
-        let mut source = &file;
-        io::Seek::seek(&mut source, io::SeekFrom::Start(start))?;
-        io::copy(
-            &mut io::Read::take(source, len.saturating_sub(start)),
-            &mut out,
-        )?;
+        // Each run of data from `start` on; the holes between them (a
+        // writer that does not append writes past an earlier truncation)
+        // are not copied as zeros (F20).
+        let mut at = start;
+        while at < len {
+            let data = match rustix::fs::seek(&file, SeekFrom::Data(at)) {
+                Ok(data) if data < len => data,
+                Ok(_) | Err(rustix::io::Errno::NXIO) => break,
+                Err(e) => return Err(e.into()),
+            };
+            let hole = match rustix::fs::seek(&file, SeekFrom::Hole(data)) {
+                Ok(hole) => hole.min(len),
+                Err(rustix::io::Errno::NXIO) => len,
+                Err(e) => return Err(e.into()),
+            };
+            let mut source = &file;
+            io::Seek::seek(&mut source, io::SeekFrom::Start(data))?;
+            io::copy(&mut io::Read::take(source, hole - data), &mut out)?;
+            at = hole;
+        }
     }
     file.set_len(0)?;
     Ok(true)
@@ -557,6 +571,22 @@ mod tests {
         assert!(kept.len() <= 64, "{}", kept.len());
         assert!(kept.ends_with(b"after the hole\n"));
         assert!(!kept.contains(&0), "no zero byte of the hole is copied");
+        // F20: data, a hole, data, inside the kept range: the hole after
+        // the first run of data is not copied either.
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&[b'a'; 4096]).unwrap();
+        f.seek(std::io::SeekFrom::Start(1 << 20)).unwrap();
+        f.write_all(b"second run\n").unwrap();
+        drop(f);
+        // The kept range starts 1,024 bytes before the end of the first run.
+        assert!(rotate_tail(&path, (1 << 20) - 4096 + 1024 + 11, 3).unwrap());
+        let kept = std::fs::read(rotated(&path, 1)).unwrap();
+        assert!(
+            !kept.contains(&0),
+            "no zero byte of the inner hole is copied"
+        );
+        assert_eq!(kept.len(), 1024 + 11, "the data runs alone");
+        assert!(kept.starts_with(b"aaaa") && kept.ends_with(b"second run\n"));
         for n in 0..4 {
             std::fs::write(&path, format!("{} generation {n}\n", "x".repeat(80))).unwrap();
             assert!(rotate_tail(&path, 64, 3).unwrap());

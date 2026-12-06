@@ -34,7 +34,9 @@
 # unless OPENSEAT_HUB names an openseat-hub to use. F8 does its file work
 # with `shim maint`, as maintenance containers of the kind do (piece
 # 4.3-M): the package's /usr/lib/openseat/shim, the shim OPENSEAT_SHIM
-# names, or one built from this checkout for musl.
+# names, or one built from this checkout for musl. OS_S0B_KEEP=1 skips
+# the clean-up at the end (the set-up, the lingering and the runtime
+# user's containers stay).
 
 set -u
 export LC_ALL=C
@@ -1503,7 +1505,13 @@ sections=("$@")
 for s in "${sections[@]}"; do
   "s_$s"
 done
-cleanup
+# OS_S0B_KEEP=1 leaves the set-up in place for a caller that goes on with
+# it (tests/research/podman-43f.sh): only the work directory goes.
+if [ "${OS_S0B_KEEP:-0}" = 1 ]; then
+  rm -rf "$WORK"
+else
+  cleanup
+fi
 echo
 echo "================ results ================"
 grep -a '^S0R|' "$LOGF"
