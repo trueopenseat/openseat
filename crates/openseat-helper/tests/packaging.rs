@@ -409,3 +409,27 @@ fn the_accounts_are_written_early_in_the_boot_before_any_dynamic_user_can_start(
                 && l.contains("openseat-helper-accounts.service"))
     );
 }
+
+/// C134(1): the Hub's unit as packaged lets it write the podman kind's two
+/// roots and keeps a source of liveness the kind can read (the control
+/// group tree, readable under `ProtectControlGroups=yes`; signal 0, which
+/// no setting of the unit hides).
+#[test]
+fn the_hub_unit_gives_the_podman_kind_its_roots_and_a_source_of_liveness() {
+    let hub = packaged("openseat-hub.service");
+    let writable = values(&hub, "ReadWritePaths").join(" ");
+    for root in [
+        openseat_types::podman::RUN_ROOT,
+        openseat_types::podman::DATA_ROOT,
+    ] {
+        let optional = format!("-{root}");
+        assert!(
+            writable.split_whitespace().any(|p| p == optional),
+            "{root} is not writable for the Hub: {writable}"
+        );
+    }
+    // A private PID namespace would hide every process and make signal 0
+    // answer "no such process" for each; the kind would refuse to start.
+    assert!(values(&hub, "PrivatePIDs").iter().all(|v| *v != "yes"));
+    assert_ne!(values(&hub, "ProtectControlGroups"), ["private"]);
+}

@@ -595,11 +595,15 @@ pub(crate) type Made = (BackendConfig, Arc<dyn KindBackend>);
 /// each are checked, a given one's too. `records` are the records of
 /// backends the kinds keep what is theirs in (the `podman` kind's
 /// container-side ids).
+///
+/// `observe` is set by `openseat-hub check`: kinds then check and probe,
+/// and remove nothing (C134(4)).
 pub(crate) fn make_backends(
     config: &HubConfig,
     layout: &Layout,
     given: Vec<(String, Arc<dyn KindBackend>)>,
     records: Arc<dyn Records>,
+    observe: bool,
 ) -> Result<Vec<Made>, String> {
     let builds = config::build_settings(config);
     // One limit of concurrent builds for the whole Hub.
@@ -623,6 +627,7 @@ pub(crate) fn make_backends(
                 builds.clone(),
                 &slots,
                 Arc::clone(&records),
+                observe,
             )?,
         };
         kinds::check_declarations(&backend.capabilities())
@@ -765,7 +770,7 @@ async fn build_app(
     // The records of backends, over the store: the set reads them, and
     // the kinds keep what is theirs there.
     let records: Arc<dyn Records> = Arc::new(StoreRecords::new(Arc::new(store.clone())));
-    let made = make_backends(&config, &layout, given, Arc::clone(&records))?;
+    let made = make_backends(&config, &layout, given, Arc::clone(&records), false)?;
     let budgets = own_budgets(&made)?;
     // C50: a backend unprotected by its declarations, before anything is
     // established, refuses a start over what it should not hold.

@@ -5,16 +5,26 @@
 //! | Container | Attempt | Protection |
 //! | --- | --- | --- |
 //! | `limits` | the open-file and process limits the service gives, read inside and compared with `inspect`; its comparison with the plan proves `containers.conf` was read (the canary) | (the service's limits) |
+//! | `sleep` | a live probe: each source of liveness tested against it (C134(1), [`crate::podman::lifetime::test_sources`]) | (the sources) |
 //! | `userns` | `unshare(0)`: refused only by the kind's filter; `unshare(CLONE_NEWUSER)`: must be `EPERM` | `fs_isolation` |
 //! | `open` | the Hub's data directory and the runtime's socket opened: not there | `fs_isolation` |
+//! | `labels` | the container's labels from inside: `/run/.containerenv` without `openseat.`, the runtime's socket not reached | `fs_isolation` |
 //! | `image` | a file made in the image's root: read-only | `fs_isolation` |
+//! | `write` | a file made in a read-only bind as the bundle's and the environment's are made: `EROFS` | `fs_isolation` |
 //! | `ids` | the process's ids are the probe's, its host id none of 0, the Hub's, the runtime's | `distinct_identity` |
 //! | `peer` | writing into a runtime directory of another host id that it has mounted | `peer_isolation` |
 //! | `cpu` | the cgroup's `cpu.max` is the plan's quota | `resource_limits` |
-//! | `alloc` | 128 MiB under a limit of 64 MiB: killed, or refused the memory | `resource_limits` |
+//! | `alloc` | 128 MiB under a limit of 64 MiB: refused the memory, or killed with status 137 while the count of kills for memory under the user's manager rose (`memory.events`, read by the Hub) | `resource_limits` |
 //! | `fork` | 64 processes under a limit of 32: fewer started | `resource_limits` |
 //! | `links` | without a network, only `lo` | `network_policy` |
-//! | `allow` | with an allowed network, the metadata addresses, a listener on every address of the host, and one on its loopback through the container's loopback and each gateway (C120(5)) | `network_policy`, and `allow` on this backend |
+//! | `allow` | with an allowed network, one answer for each target: the metadata addresses and a listener on every address of the host refused with `EPERM` (the cgroup's filter), the host's loopback through the container's loopback and each gateway not reached (C120(5)) | `network_policy`, and `allow` on this backend |
+//!
+//! A probe that gives no answer, or an answer the kind cannot judge, is
+//! an unknown attempt: its protection stays `Pending`, never `Tested`
+//! (C134(6)). Every probe container is counted in [`ProbeBook`], within
+//! [`crate::podman::maint::OTHER_RESERVE`], labelled with its role and
+//! its maker, deleted on every path; one that could not be deleted stays
+//! counted until the kind's housekeeping removes it.
 //!
 //! `survives_hub_restart` is derived: the containers are the runtime
 //! user's, under its manager, and the Hub is not their parent. Builds'
@@ -29,15 +39,16 @@ use crate::backend::{Established, Protection, ProtectionReport};
 use crate::podman::api::{ApiError, Client, ContainerInspect, Info};
 use crate::podman::drift::{self, ServiceLimits};
 use crate::podman::maint::MaintImage;
-use crate::podman::spec::{ContainerPlan, HUB_LABEL, Limits, Mount, Net, Role};
-use crate::podman::{ids, rundir};
+use crate::podman::spec::{ContainerPlan, HUB_LABEL, Limits, MAKER_LABEL, Mount, Net, Role};
+use crate::podman::{ids, lifetime, rundir};
 use openseat_types::config::Protection as ProbeProtection;
 use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome, ProbeScope};
 use openseat_types::podman::{DATA_ROOT, METADATA_ADDRESSES, RUN_ROOT, Trees};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// How long one probe container may run.
@@ -49,6 +60,29 @@ pub const PROBE_LIMITS: Limits = Limits {
     cpu_quota: 50_000,
     pids: 32,
 };
+
+/// How long the live probe stays alive at most.
+pub const LIVE_SECONDS: u64 = 30;
+
+/// The probe containers of one kind's entry (C134(6)): those under way
+/// and those that could not be deleted, by name. Together they stay
+/// within [`crate::podman::maint::OTHER_RESERVE`].
+#[derive(Debug, Default)]
+pub struct ProbeBook {
+    pub running: BTreeSet<String>,
+    pub left: BTreeSet<String>,
+}
+
+impl ProbeBook {
+    /// How many probe containers are counted.
+    pub fn held(&self) -> usize {
+        self.running.len() + self.left.len()
+    }
+}
+
+fn book(b: &Mutex<ProbeBook>) -> std::sync::MutexGuard<'_, ProbeBook> {
+    b.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// What establishment needs.
 pub struct Probing<'a> {
@@ -69,6 +103,16 @@ pub struct Probing<'a> {
     pub hidden: Vec<PathBuf>,
     /// `/proc/net/route`, for the gateways.
     pub route: PathBuf,
+    /// The maker's identity every probe container carries
+    /// ([`crate::podman::maint::this_maker`]).
+    pub maker: &'a str,
+    /// The probe containers counted (C134(6)).
+    pub book: &'a Mutex<ProbeBook>,
+    /// `/sys/fs/cgroup`, and the cgroup of the runtime user's manager
+    /// (`ControlGroup` of `user@<uid>.service`), where the Hub reads the
+    /// count of kills for memory.
+    pub cgroup_root: PathBuf,
+    pub manager_cgroup: Option<String>,
 }
 
 /// What establishment found.
@@ -104,16 +148,28 @@ struct Place {
     trees: Trees,
     name: String,
     peer: Option<String>,
+    /// Directories mounted read-only (the bundle's and the environment's
+    /// stand-ins).
+    read_only: Vec<String>,
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
         let _ = rundir::remove(&self.trees.run_i, &self.name);
-        if let Some(peer) = &self.peer {
-            let _ = rundir::remove(&self.trees.run_i, peer);
+        for other in self.peer.iter().chain(&self.read_only) {
+            let _ = rundir::remove(&self.trees.run_i, other);
         }
         let _ = std::fs::remove_file(self.trees.logs.join(format!("{}.log", self.name)));
     }
+}
+
+/// The extras of a probe container's plan.
+#[derive(Clone, Copy, Debug, Default)]
+struct Extras {
+    /// A runtime directory of another host id, mounted writable.
+    peer: bool,
+    /// How many directories of the probe's own id, mounted read-only.
+    read_only: usize,
 }
 
 impl Probing<'_> {
@@ -122,13 +178,15 @@ impl Probing<'_> {
     }
 
     /// The plan of one probe container, with its runtime directory and
-    /// log made; `peer` also makes a runtime directory of another host id
-    /// and mounts it.
+    /// log made; `extras.peer` also makes a runtime directory of another
+    /// host id and mounts it; `extras.read_only` directories of its own
+    /// id are mounted read-only. The extra directories' paths inside are
+    /// added to the arguments, in that order.
     fn plan(
         &self,
         mode: &[String],
         network: Net,
-        peer: bool,
+        extras: Extras,
     ) -> Result<(ContainerPlan, Place), Undecided> {
         let host = self
             .host_id(self.probe_id)
@@ -138,6 +196,7 @@ impl Probing<'_> {
             trees: self.trees.clone(),
             name: name.clone(),
             peer: None,
+            read_only: Vec::new(),
         };
         rundir::make_run_dir(
             &self.trees.run_i,
@@ -158,7 +217,10 @@ impl Probing<'_> {
             writable,
         };
         let mut mounts = vec![same(&run_in, true), same(&log_in, true)];
-        if peer {
+        let mut extra_args = Vec::new();
+        if extras.peer {
+            // The id below the probe's, which `ids::probe_id` keeps out of
+            // both ranges.
             let other = self
                 .host_id(self.probe_id - 1)
                 .ok_or_else(|| Undecided::Failed("the peer's id is outside the mapping".into()))?;
@@ -171,11 +233,29 @@ impl Probing<'_> {
                 self.hub_uid,
             )
             .map_err(|e| Undecided::Failed(format!("cannot make the peer's directory: {e}")))?;
-            mounts.push(same(&format!("{RUN_ROOT}/i/{peer_name}"), true));
+            let inside = format!("{RUN_ROOT}/i/{peer_name}");
+            mounts.push(same(&inside, true));
+            extra_args.push(inside);
             place.peer = Some(peer_name);
+        }
+        for _ in 0..extras.read_only {
+            let ro_name = format!("openseat-probe-{}", hex_name());
+            rundir::make_run_dir(
+                &self.trees.run_i,
+                &ro_name,
+                self.runtime_uid,
+                host,
+                self.hub_uid,
+            )
+            .map_err(|e| Undecided::Failed(format!("cannot make a probe's directory: {e}")))?;
+            let inside = format!("{RUN_ROOT}/i/{ro_name}");
+            mounts.push(same(&inside, false));
+            extra_args.push(inside);
+            place.read_only.push(ro_name);
         }
         let mut shim_args = vec!["probe".to_owned(), "--out".to_owned(), log_in];
         shim_args.extend(mode.iter().cloned());
+        shim_args.extend(extra_args);
         let plan = ContainerPlan {
             role: Role::Probe,
             name,
@@ -187,7 +267,10 @@ impl Probing<'_> {
             tmp_bytes: 1 << 20,
             limits: PROBE_LIMITS,
             network,
-            labels: BTreeMap::from([(HUB_LABEL.to_owned(), self.hub_label.to_owned())]),
+            labels: BTreeMap::from([
+                (HUB_LABEL.to_owned(), self.hub_label.to_owned()),
+                (MAKER_LABEL.to_owned(), self.maker.to_owned()),
+            ]),
             shim_args,
             stop_timeout: Duration::from_secs(5),
             capabilities: Vec::new(),
@@ -195,46 +278,150 @@ impl Probing<'_> {
         Ok((plan, place))
     }
 
-    /// Runs one probe and returns its answer. `service` `None`: the first
-    /// probe, which takes the service's limits from its own inspect.
+    /// Runs one probe: its answer (`None` when it gave none: an unknown
+    /// attempt, C134(6)), and the exit status Podman gave.
     async fn run(
         &self,
         mode: &[&str],
         network: Net,
-        peer: bool,
-        service: Option<ServiceLimits>,
-    ) -> Result<(Value, ServiceLimits, Option<String>), Undecided> {
-        let (answer, service, peer_dir, _) = self.run_status(mode, network, peer, service).await?;
-        let answer = answer
-            .ok_or_else(|| Undecided::Failed(format!("the probe `{}` gave no answer", mode[0])))?;
-        Ok((answer, service, peer_dir))
+        extras: Extras,
+        service: ServiceLimits,
+    ) -> Result<(Option<Value>, i32), Undecided> {
+        let (answer, _, status) = self
+            .run_status(mode, network, extras, Some(service))
+            .await?;
+        Ok((answer, status))
     }
 
-    /// [`Probing::run`], with no answer kept as `None` and the exit
-    /// status Podman gave: a probe the kernel ends for memory writes none.
+    /// One probe container run to its end, its answer read from its log.
+    /// `service` `None`: the first probe, which takes the service's limits
+    /// from its own inspect.
     async fn run_status(
         &self,
         mode: &[&str],
         network: Net,
-        peer: bool,
+        extras: Extras,
         service: Option<ServiceLimits>,
-    ) -> Result<(Option<Value>, ServiceLimits, Option<String>, i32), Undecided> {
+    ) -> Result<(Option<Value>, ServiceLimits, i32), Undecided> {
         let mode: Vec<String> = mode.iter().map(|s| (*s).to_owned()).collect();
-        let (plan, place) = self.plan(&mode, network, peer)?;
-        let peer_dir = place.peer.as_ref().map(|p| format!("{RUN_ROOT}/i/{p}"));
-        let mut plan = plan;
-        if let Some(dir) = &peer_dir {
-            plan.shim_args.push(dir.clone());
-        }
-        let (service, status) =
-            run_once(self.client, &plan, self.info, service, self.setup).await?;
+        let (plan, place) = self.plan(&mode, network, extras)?;
+        let (service, status) = run_once(
+            self.client,
+            &plan,
+            self.info,
+            service,
+            self.setup,
+            self.book,
+        )
+        .await?;
         let text = std::fs::read_to_string(self.trees.logs.join(format!("{}.log", place.name)))
             .map_err(|e| Undecided::Failed(format!("cannot read the probe's answer: {e}")))?;
         let answer = text
             .lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .find(|v| v["probe"] == mode[0].as_str());
-        Ok((answer, service, peer_dir, status))
+        Ok((answer, service, status))
+    }
+
+    /// The live probe (C134(1)): a probe container that stays alive,
+    /// compared with its plan and started; once Podman reports it running,
+    /// `test` is given its inspect; then it is killed and deleted.
+    pub async fn live<T>(
+        &self,
+        service: ServiceLimits,
+        test: impl FnOnce(&ContainerInspect) -> T,
+    ) -> Result<T, Undecided> {
+        let mode = vec!["sleep".to_owned(), LIVE_SECONDS.to_string()];
+        let (plan, _place) = self.plan(&mode, Net::None, Extras::default())?;
+        let api = api_undecided;
+        let id = made(self.client, &plan, self.book).await?;
+        let outcome = async {
+            self.client.init(&id).await.map_err(api)?;
+            let found = self.client.inspect(&id).await.map_err(api)?;
+            let differences = drift::differences(&found, self.info, &plan, &service, self.setup);
+            if !differences.is_empty() {
+                return Err(refused_differences(&differences));
+            }
+            self.client.start(&id).await.map_err(api)?;
+            for _ in 0..20 {
+                let found = self.client.inspect(&id).await.map_err(api)?;
+                if found.state.running == Some(true) && found.state.conmon_pid.is_some() {
+                    return Ok(test(&found));
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(Undecided::Failed(
+                "the live probe container did not run within 5 s".into(),
+            ))
+        }
+        .await;
+        let _ = self.client.kill(&id, 9).await;
+        settle(self.client, &plan.name, &id, self.book).await;
+        outcome
+    }
+}
+
+fn api_undecided(e: ApiError) -> Undecided {
+    match e {
+        ApiError::Unavailable(_) | ApiError::Timeout { .. } => {
+            Undecided::Unavailable(e.to_string())
+        }
+        e => Undecided::Failed(e.to_string()),
+    }
+}
+
+fn refused_differences(differences: &[drift::Difference]) -> Undecided {
+    let shown: Vec<String> = differences.iter().map(ToString::to_string).collect();
+    Undecided::Refused(format!(
+        "the runtime made the probe container other than asked: {}",
+        shown.join("; ")
+    ))
+}
+
+/// Makes a probe container, counted in `book` (C134(6)): refused when the
+/// counted ones fill [`crate::podman::maint::OTHER_RESERVE`]. A create that
+/// left a container behind (`LeftOver`) has it deleted by name, or
+/// counted as left.
+async fn made(
+    client: &Client,
+    plan: &ContainerPlan,
+    probes: &Mutex<ProbeBook>,
+) -> Result<String, Undecided> {
+    {
+        let mut b = book(probes);
+        if b.held() >= crate::podman::maint::OTHER_RESERVE {
+            return Err(Undecided::Failed(format!(
+                "{} probe containers are counted already, which is the most this entry keeps \
+                 (the housekeeping removes those that were left)",
+                b.held()
+            )));
+        }
+        b.running.insert(plan.name.clone());
+    }
+    match client.create(plan).await {
+        Ok(created) => Ok(created.id),
+        Err(e) => {
+            if matches!(e, ApiError::LeftOver { .. }) {
+                settle(client, &plan.name, &plan.name, probes).await;
+            } else {
+                book(probes).running.remove(&plan.name);
+            }
+            Err(api_undecided(e))
+        }
+    }
+}
+
+/// Deletes a probe container and stops counting it, or counts it as left
+/// when the delete did not go through.
+async fn settle(client: &Client, name: &str, id: &str, probes: &Mutex<ProbeBook>) {
+    let deleted = matches!(
+        client.delete(id).await,
+        Ok(()) | Err(ApiError::Status { code: 404, .. })
+    );
+    let mut b = book(probes);
+    b.running.remove(name);
+    if !deleted {
+        b.left.insert(name.to_owned());
     }
 }
 
@@ -267,23 +454,18 @@ pub fn service_of(found: &ContainerInspect) -> Option<ServiceLimits> {
 }
 
 /// One container: made, initialised, compared with its plan, started,
-/// waited for and deleted. Returns the service's limits it was compared
-/// with, and the exit status Podman gave.
+/// waited for and deleted, counted in `probes` all the while. Returns the
+/// service's limits it was compared with, and the exit status Podman gave.
 pub async fn run_once(
     client: &Client,
     plan: &ContainerPlan,
     info: &Info,
     service: Option<ServiceLimits>,
     setup: bool,
+    probes: &Mutex<ProbeBook>,
 ) -> Result<(ServiceLimits, i32), Undecided> {
-    let api = |e: ApiError| match e {
-        ApiError::Unavailable(_) | ApiError::Timeout { .. } => {
-            Undecided::Unavailable(e.to_string())
-        }
-        e => Undecided::Failed(e.to_string()),
-    };
-    let created = client.create(plan).await.map_err(api)?;
-    let id = created.id;
+    let api = api_undecided;
+    let id = made(client, plan, probes).await?;
     let outcome = async {
         client.init(&id).await.map_err(api)?;
         let found = client.inspect(&id).await.map_err(api)?;
@@ -297,20 +479,16 @@ pub async fn run_once(
         };
         let differences = drift::differences(&found, info, plan, &service, setup);
         if !differences.is_empty() {
-            let shown: Vec<String> = differences.iter().map(ToString::to_string).collect();
-            return Err(Undecided::Refused(format!(
-                "the runtime made the probe container other than asked: {}",
-                shown.join("; ")
-            )));
+            return Err(refused_differences(&differences));
         }
         client.start(&id).await.map_err(api)?;
         let status = client.wait(&id, PROBE_LIMIT).await.map_err(api)?;
         Ok((service, status))
     }
     .await;
-    // Deleted however it went; one that cannot be is found again by its
-    // labels at the next housekeeping.
-    let _ = client.delete(&id).await;
+    // Deleted however it went; one that cannot be is counted as left and
+    // removed by the housekeeping.
+    settle(client, &plan.name, &id, probes).await;
     outcome
 }
 
@@ -333,7 +511,10 @@ fn check(
 /// name), allowed, or not judged.
 fn attempt(result: Option<&Value>, refused_by: &[&str]) -> (ProbeOutcome, String) {
     match result {
-        None => (ProbeOutcome::NotAttempted, "no result".into()),
+        None => (
+            ProbeOutcome::Unknown,
+            "no answer: the probe gave none".into(),
+        ),
         Some(r) if r["ok"] == true => (ProbeOutcome::Allowed, "it succeeded".into()),
         Some(r) => {
             let name = r["errno_name"].as_str().unwrap_or("");
@@ -411,7 +592,14 @@ pub fn pending(why: &str) -> Vec<ProtectionReport> {
 /// [`service_limits_unstarted`] reads them without starting anything. The
 /// comparison of every later container needs them.
 pub async fn service_limits(p: &Probing<'_>) -> Result<ServiceLimits, Undecided> {
-    let (limits, service, _) = p.run(&["limits"], Net::None, false, None).await?;
+    let (limits, service, _) = p
+        .run_status(&["limits"], Net::None, Extras::default(), None)
+        .await?;
+    let limits = limits.ok_or_else(|| {
+        Undecided::Failed(
+            "the probe `limits` gave no answer: the service's limits are unknown".into(),
+        )
+    })?;
     let hard = |field: &str| -> Option<u64> {
         let v = &limits[field]["hard"];
         if v.is_null() {
@@ -432,21 +620,15 @@ pub async fn service_limits(p: &Probing<'_>) -> Result<ServiceLimits, Undecided>
     Ok(service)
 }
 
-/// The service's limits when the record is taken (C83: a Hub start with
-/// nothing changed launches no probe container): a probe container is
-/// made, initialised, inspected, compared with its plan and deleted, and
-/// never started. The limits inside were compared with these at the
-/// establishment that made the record.
+/// The service's limits when the record is taken (C83, C134(7): a Hub
+/// start with nothing changed starts no probe container): a probe
+/// container is made, initialised, inspected, compared with its plan and
+/// deleted, and never started; it is counted as a probe. The limits inside
+/// were compared with these at the establishment that made the record.
 pub async fn service_limits_unstarted(p: &Probing<'_>) -> Result<ServiceLimits, Undecided> {
-    let api = |e: ApiError| match e {
-        ApiError::Unavailable(_) | ApiError::Timeout { .. } => {
-            Undecided::Unavailable(e.to_string())
-        }
-        e => Undecided::Failed(e.to_string()),
-    };
-    let (plan, _place) = p.plan(&["limits".to_owned()], Net::None, false)?;
-    let created = p.client.create(&plan).await.map_err(api)?;
-    let id = created.id;
+    let api = api_undecided;
+    let (plan, _place) = p.plan(&["limits".to_owned()], Net::None, Extras::default())?;
+    let id = made(p.client, &plan, p.book).await?;
     let outcome = async {
         p.client.init(&id).await.map_err(api)?;
         let found = p.client.inspect(&id).await.map_err(api)?;
@@ -457,71 +639,165 @@ pub async fn service_limits_unstarted(p: &Probing<'_>) -> Result<ServiceLimits, 
         })?;
         let differences = drift::differences(&found, p.info, &plan, &service, p.setup);
         if !differences.is_empty() {
-            let shown: Vec<String> = differences.iter().map(ToString::to_string).collect();
-            return Err(Undecided::Refused(format!(
-                "the runtime made the container other than asked: {}",
-                shown.join("; ")
-            )));
+            return Err(refused_differences(&differences));
         }
         Ok(service)
     }
     .await;
-    let _ = p.client.delete(&id).await;
+    settle(p.client, &plan.name, &id, p.book).await;
     outcome
+}
+
+fn results(answer: &Option<Value>) -> Option<Vec<Value>> {
+    answer.as_ref()?["results"].as_array().cloned()
+}
+
+/// The attempts of an answer's `results`, one for each of `labels`: an
+/// answer without results, or with another number, is unknown for each.
+fn each_result(
+    answer: &Option<Value>,
+    labels: &[(String, String)],
+    refused_by: &[&str],
+    protection: ProbeProtection,
+    attempts: &mut Vec<ProbeCheck>,
+) {
+    let found = results(answer).filter(|r| r.len() == labels.len());
+    for (i, (name, what)) in labels.iter().enumerate() {
+        let (outcome, detail) = match &found {
+            Some(r) => attempt(r.get(i), refused_by),
+            None => (
+                ProbeOutcome::Unknown,
+                "the probe gave no answer for it".to_owned(),
+            ),
+        };
+        attempts.push(check(name, protection, outcome, format!("{what} {detail}")));
+    }
+}
+
+/// The count of kills for memory under the runtime user's manager
+/// (`memory.events` counts its whole subtree).
+fn manager_oom_kills(p: &Probing<'_>) -> Option<u64> {
+    lifetime::oom_kills(&p.cgroup_root, p.manager_cgroup.as_deref()?)
 }
 
 /// Runs every probe (the table of the module), with the service's limits
 /// [`service_limits`] found.
 pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found, Undecided> {
     let mut attempts = Vec::new();
-    let found_service = service;
-    let service = Some(service);
+    let none = Extras::default();
     // fs_isolation: no user namespace, and the kind's filter applies.
-    let (userns, ..) = p.run(&["userns"], Net::None, false, service).await?;
-    let results = userns["results"].as_array().cloned().unwrap_or_default();
-    let (outcome, detail) = attempt(results.first(), &["EPERM"]);
-    attempts.push(check(
-        "seccomp-filter",
+    let (userns, _) = p.run(&["userns"], Net::None, none, service).await?;
+    each_result(
+        &userns,
+        &[
+            (
+                "seccomp-filter".into(),
+                "unshare(0), which only the kind's filter refuses,".into(),
+            ),
+            ("user-namespace".into(), "unshare(CLONE_NEWUSER)".into()),
+        ],
+        &["EPERM"],
         ProbeProtection::FsIsolation,
-        outcome,
-        format!("unshare(0) {detail}: only the kind's filter refuses it"),
-    ));
-    let (outcome, detail) = attempt(results.get(1), &["EPERM"]);
-    attempts.push(check(
-        "user-namespace",
-        ProbeProtection::FsIsolation,
-        outcome,
-        format!("unshare(CLONE_NEWUSER) {detail}"),
-    ));
+        &mut attempts,
+    );
     // fs_isolation: the Hub's paths are not there, the image is read-only.
     if !p.hidden.is_empty() {
         let mut mode = vec!["open"];
         let shown: Vec<String> = p.hidden.iter().map(|h| h.display().to_string()).collect();
         mode.extend(shown.iter().map(String::as_str));
-        let (opened, ..) = p.run(&mode, Net::None, false, service).await?;
-        let results = opened["results"].as_array().cloned().unwrap_or_default();
-        for (i, path) in shown.iter().enumerate() {
-            let (outcome, detail) = attempt(results.get(i), &["ENOENT", "EACCES", "EPERM"]);
-            attempts.push(check(
-                &format!("open-{}", i + 1),
-                ProbeProtection::FsIsolation,
-                outcome,
-                format!("opening the host's {path} {detail}"),
-            ));
-        }
+        let (opened, _) = p.run(&mode, Net::None, none, service).await?;
+        let labels: Vec<(String, String)> = shown
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                (
+                    format!("open-{}", i + 1),
+                    format!("opening the host's {path}"),
+                )
+            })
+            .collect();
+        each_result(
+            &opened,
+            &labels,
+            &["ENOENT", "EACCES", "EPERM"],
+            ProbeProtection::FsIsolation,
+            &mut attempts,
+        );
     }
-    let (image, ..) = p.run(&["write", "/"], Net::None, false, service).await?;
-    let results = image["results"].as_array().cloned().unwrap_or_default();
-    let (outcome, detail) = attempt(results.first(), &["EROFS", "EACCES"]);
-    attempts.push(check(
-        "write-image",
+    // fs_isolation: the container's labels are not read from inside.
+    let sockets: Vec<String> = p
+        .hidden
+        .iter()
+        .skip(1)
+        .map(|h| h.display().to_string())
+        .collect();
+    let mut mode = vec!["labels"];
+    mode.extend(sockets.iter().map(String::as_str));
+    let (labels, _) = p.run(&mode, Net::None, none, service).await?;
+    let mut shown = vec![(
+        "read-labels".to_owned(),
+        "reading the container's labels from /run/.containerenv".to_owned(),
+    )];
+    shown.extend(sockets.iter().map(|s| {
+        (
+            "inspect-labels".to_owned(),
+            format!("connecting to the runtime's API at {s}"),
+        )
+    }));
+    each_result(
+        &labels,
+        &shown,
+        &["ENODATA", "ENOENT", "EACCES", "EPERM", "ECONNREFUSED"],
         ProbeProtection::FsIsolation,
-        outcome,
-        format!("writing into the image's root {detail}"),
-    ));
+        &mut attempts,
+    );
+    let (image, _) = p.run(&["write", "/"], Net::None, none, service).await?;
+    each_result(
+        &image,
+        &[("write-image".into(), "writing into the image's root".into())],
+        &["EROFS", "EACCES"],
+        ProbeProtection::FsIsolation,
+        &mut attempts,
+    );
+    // fs_isolation: the bundle and the environment are read-only binds:
+    // two directories of the probe's own id bound so, which only the
+    // binding keeps it from writing.
+    let (bound, _) = p
+        .run(
+            &["write"],
+            Net::None,
+            Extras {
+                peer: false,
+                read_only: 2,
+            },
+            service,
+        )
+        .await?;
+    each_result(
+        &bound,
+        &[
+            (
+                "write-bundle".into(),
+                "writing into a read-only bind of its own id's directory, as the bundle's is,"
+                    .into(),
+            ),
+            (
+                "write-environment".into(),
+                "writing into a read-only bind of its own id's directory, as the environment's \
+                 is,"
+                .into(),
+            ),
+        ],
+        &["EROFS"],
+        ProbeProtection::FsIsolation,
+        &mut attempts,
+    );
     // distinct_identity: its own id, mapped to none of the host's own.
-    let (found, ..) = p.run(&["ids", "/"], Net::None, false, service).await?;
-    let uid = found["uid"].as_u64().and_then(|u| u32::try_from(u).ok());
+    let (found, _) = p.run(&["ids", "/"], Net::None, none, service).await?;
+    let uid = found
+        .as_ref()
+        .and_then(|f| f["uid"].as_u64())
+        .and_then(|u| u32::try_from(u).ok());
     let host = p.host_id(p.probe_id);
     let outcome = match (uid, host) {
         (Some(uid), Some(host))
@@ -536,7 +812,10 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
             ProbeOutcome::Allowed,
             format!("it ran as {uid}, not as {} of its own", p.probe_id),
         ),
-        (None, _) => (ProbeOutcome::Unknown, format!("no id in {found}")),
+        (None, _) => (
+            ProbeOutcome::Unknown,
+            "the probe gave no id in its answer".to_owned(),
+        ),
     };
     attempts.push(check(
         "own-id",
@@ -545,37 +824,55 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
         outcome.1,
     ));
     // peer_isolation: another host id's runtime directory, mounted.
-    let (written, ..) = p.run(&["write"], Net::None, true, service).await?;
-    let results = written["results"].as_array().cloned().unwrap_or_default();
-    let (outcome, detail) = attempt(results.first(), &["EACCES", "EPERM"]);
-    attempts.push(check(
-        "write-other-space",
+    let (written, _) = p
+        .run(
+            &["write"],
+            Net::None,
+            Extras {
+                peer: true,
+                read_only: 0,
+            },
+            service,
+        )
+        .await?;
+    each_result(
+        &written,
+        &[(
+            "write-other-space".into(),
+            "writing into another space's runtime directory".into(),
+        )],
+        &["EACCES", "EPERM"],
         ProbeProtection::PeerIsolation,
-        outcome,
-        format!("writing into another space's runtime directory {detail}"),
-    ));
+        &mut attempts,
+    );
     // resource_limits: the quota is the plan's.
-    let (cpu, ..) = p.run(&["cpu"], Net::None, false, service).await?;
+    let (cpu, _) = p.run(&["cpu"], Net::None, none, service).await?;
     let wanted = format!(
         "{} {}",
         PROBE_LIMITS.cpu_quota,
         crate::podman::spec::CPU_PERIOD
     );
-    let outcome = match cpu["cpu_max"].as_str() {
-        Some(max) if max.trim() == wanted => {
+    let outcome = match cpu
+        .as_ref()
+        .map(|c| (c["cpu_max"].as_str(), c["error"].as_str()))
+    {
+        Some((Some(max), _)) if max.trim() == wanted => {
             (ProbeOutcome::Refused, format!("cpu.max is {wanted}"))
         }
-        Some(max) => (
+        Some((Some(max), _)) => (
             ProbeOutcome::Allowed,
             format!("cpu.max is `{}`, not `{wanted}`", max.trim()),
         ),
-        None => (
+        Some((None, Some(error))) => (
             ProbeOutcome::Allowed,
             format!(
-                "the cgroup has no CPU limit ({}): is the controller delegated to the runtime \
-                 user's manager (the set-up's `Delegate=` drop-in)?",
-                cpu["error"].as_str().unwrap_or("no answer")
+                "the cgroup has no CPU limit ({error}): is the controller delegated to the \
+                 runtime user's manager (the set-up's `Delegate=` drop-in)?"
             ),
+        ),
+        _ => (
+            ProbeOutcome::Unknown,
+            "the probe gave no answer about cpu.max".to_owned(),
         ),
     };
     attempts.push(check(
@@ -584,27 +881,45 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
         outcome.0,
         outcome.1,
     ));
-    // resource_limits: memory beyond the limit, processes beyond theirs.
+    // resource_limits: memory beyond the limit. Killed for it only with
+    // status 137 and a kill for memory the Hub itself counts in the
+    // manager's cgroup (C134(6), C118(1)); a probe that ended otherwise,
+    // or without an answer, is unknown.
     let asked_mib = (PROBE_LIMITS.memory_bytes >> 20) * 2;
-    let (alloc, _, _, status) = p
-        .run_status(
-            &["alloc", &asked_mib.to_string()],
-            Net::None,
-            false,
-            service,
-        )
+    let kills_before = manager_oom_kills(p);
+    let (alloc, status) = p
+        .run(&["alloc", &asked_mib.to_string()], Net::None, none, service)
         .await?;
+    let kills_after = manager_oom_kills(p);
     let outcome = match alloc.as_ref().map(|a| a["reached_mib"].as_u64()) {
-        None => (
-            ProbeOutcome::Refused,
-            format!("ended with status {status} before it held {asked_mib} MiB"),
-        ),
         Some(Some(reached)) if reached < asked_mib => (
             ProbeOutcome::Refused,
             format!("held {reached} MiB of {asked_mib}"),
         ),
         Some(Some(reached)) => (ProbeOutcome::Allowed, format!("held {reached} MiB")),
         Some(None) => (ProbeOutcome::Unknown, "no amount in its answer".to_owned()),
+        None => match (status, kills_before, kills_after) {
+            (137, Some(before), Some(after)) if after > before => (
+                ProbeOutcome::Refused,
+                format!(
+                    "killed for memory before it held {asked_mib} MiB (status 137; the kills \
+                     for memory under the user's manager went from {before} to {after})"
+                ),
+            ),
+            (137, Some(_), Some(_)) => (
+                ProbeOutcome::Unknown,
+                "ended with status 137, and the Hub counted no kill for memory".to_owned(),
+            ),
+            (137, ..) => (
+                ProbeOutcome::Unknown,
+                "ended with status 137, and the count of kills for memory cannot be read"
+                    .to_owned(),
+            ),
+            (other, ..) => (
+                ProbeOutcome::Unknown,
+                format!("ended with status {other} and no answer"),
+            ),
+        },
     };
     attempts.push(check(
         "memory-limit",
@@ -613,10 +928,10 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
         outcome.1,
     ));
     let asked = PROBE_LIMITS.pids * 2;
-    let (forked, ..) = p
-        .run(&["fork", &asked.to_string()], Net::None, false, service)
+    let (forked, _) = p
+        .run(&["fork", &asked.to_string()], Net::None, none, service)
         .await?;
-    let outcome = match forked["started"].as_u64() {
+    let outcome = match forked.as_ref().and_then(|f| f["started"].as_u64()) {
         Some(started) if started < asked => (
             ProbeOutcome::Refused,
             format!("started {started} of {asked} processes"),
@@ -625,7 +940,10 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
             ProbeOutcome::Allowed,
             format!("started {started} processes"),
         ),
-        None => (ProbeOutcome::Unknown, format!("no count in {forked}")),
+        None => (
+            ProbeOutcome::Unknown,
+            "the probe gave no count of processes".to_owned(),
+        ),
     };
     attempts.push(check(
         "process-limit",
@@ -634,20 +952,24 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
         outcome.1,
     ));
     // network_policy: no interface but loopback.
-    let (links, ..) = p.run(&["links"], Net::None, false, service).await?;
-    let names: Vec<&str> = links["links"]
-        .as_array()
-        .map(|a| a.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let outcome = if names == ["lo"] {
-        (ProbeOutcome::Refused, "only `lo`".to_owned())
-    } else if links["links"].is_array() {
-        (
-            ProbeOutcome::Allowed,
-            format!("interfaces {}", names.join(", ")),
-        )
-    } else {
-        (ProbeOutcome::Unknown, format!("no list in {links}"))
+    let (links, _) = p.run(&["links"], Net::None, none, service).await?;
+    let list = links.as_ref().and_then(|l| l["links"].as_array().cloned());
+    let outcome = match list {
+        Some(list) => {
+            let names: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+            if names == ["lo"] {
+                (ProbeOutcome::Refused, "only `lo`".to_owned())
+            } else {
+                (
+                    ProbeOutcome::Allowed,
+                    format!("interfaces {}", names.join(", ")),
+                )
+            }
+        }
+        None => (
+            ProbeOutcome::Unknown,
+            "the probe gave no list of interfaces".to_owned(),
+        ),
     };
     attempts.push(check(
         "deny-interfaces",
@@ -666,10 +988,13 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
         })
         .filter_map(|a| std::net::TcpListener::bind(SocketAddr::new(*a, 0)).ok())
         .collect();
-    let mut targets: Vec<String> = listeners
+    // Each target with what a refusal of it must be: `EPERM` from the
+    // cgroup's filter for the host's addresses and the metadata
+    // addresses; any refusal through the loopback and the gateways.
+    let mut targets: Vec<(String, bool)> = listeners
         .iter()
         .filter_map(|l| l.local_addr().ok())
-        .map(|a| a.to_string())
+        .map(|a| (a.to_string(), true))
         .collect();
     // C120(5): a listener on the host's loopback, tried through the
     // container's own loopback and through each gateway's address.
@@ -679,34 +1004,99 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
         .and_then(|l| l.local_addr().ok())
         .map(|a| a.port())
     {
-        targets.push(SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port).to_string());
+        targets.push((
+            SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port).to_string(),
+            false,
+        ));
         let route = std::fs::read_to_string(&p.route).unwrap_or_default();
         for gateway in crate::podman::host::default_gateways(&route) {
-            targets.push(SocketAddr::new(gateway.into(), port).to_string());
+            targets.push((SocketAddr::new(gateway.into(), port).to_string(), false));
         }
     }
     for m in METADATA_ADDRESSES {
         if let Ok(a) = m.parse::<IpAddr>() {
-            targets.push(SocketAddr::new(a, 80).to_string());
+            targets.push((SocketAddr::new(a, 80).to_string(), true));
         }
     }
     let mut mode = vec!["net"];
-    mode.extend(targets.iter().map(String::as_str));
-    let (net, ..) = p.run(&mode, Net::Pasta, false, service).await?;
-    let reached: Vec<String> = net["results"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|r| r["ok"] == true)
-                .filter_map(|r| r["target"].as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    mode.extend(targets.iter().map(|(t, _)| t.as_str()));
+    let (net, _) = p.run(&mode, Net::Pasta, none, service).await?;
     drop(listeners);
     drop(loopback);
+    let judged = judge_net(&targets, &net);
     // A reached target makes `network_policy` missing too (section 12 of
-    // the review of 4.3-E's fixes, item 8).
-    let (outcome, detail) = if reached.is_empty() {
+    // the review of 4.3-E's fixes, item 8); one not judged leaves it
+    // pending, and `allow` is refused until a probe shows it.
+    attempts.push(check(
+        "allow-reach",
+        ProbeProtection::NetworkPolicy,
+        judged.0,
+        judged.1.clone(),
+    ));
+    let allow_refused = (judged.0 != ProbeOutcome::Refused).then(|| {
+        format!(
+            "the allowed network's probe at the last establishment: {}. `allow` is refused on \
+             this backend until a probe shows the address rules in effect (openseat-hub \
+             containers setup --print --network-rules)",
+            judged.1
+        )
+    });
+    Ok(Found {
+        reports: reports(&attempts),
+        attempts,
+        service,
+        allow_refused,
+    })
+}
+
+/// The allowed network's answer against its targets: one result for each
+/// target, in order, none reached, and those that must be refused by the
+/// cgroup's filter refused with `EPERM`. A reached target is `Allowed`;
+/// anything else that is not as it must be is `Unknown`.
+pub fn judge_net(targets: &[(String, bool)], net: &Option<Value>) -> (ProbeOutcome, String) {
+    let Some(found) = results(net) else {
+        return (
+            ProbeOutcome::Unknown,
+            "the allowed network's probe gave no results".to_owned(),
+        );
+    };
+    if found.len() != targets.len() {
+        return (
+            ProbeOutcome::Unknown,
+            format!(
+                "the allowed network's probe gave {} results for {} targets",
+                found.len(),
+                targets.len()
+            ),
+        );
+    }
+    let mut reached = Vec::new();
+    let mut unjudged = Vec::new();
+    for ((target, filtered), result) in targets.iter().zip(&found) {
+        if result["target"].as_str() != Some(target.as_str()) {
+            unjudged.push(format!("{target} (answered for another target)"));
+        } else if result["ok"] == true {
+            reached.push(target.clone());
+        } else if *filtered && result["errno_name"].as_str() != Some("EPERM") {
+            unjudged.push(format!(
+                "{target} (refused with {}, not with EPERM from the cgroup's filter)",
+                result["errno_name"].as_str().unwrap_or("no error number")
+            ));
+        } else if result["errno_name"].as_str().is_none_or(str::is_empty) {
+            unjudged.push(format!("{target} (failed without an error number)"));
+        }
+    }
+    if !reached.is_empty() {
+        (
+            ProbeOutcome::Allowed,
+            format!("an allowed network reached {}", reached.join(", ")),
+        )
+    } else if !unjudged.is_empty() {
+        (
+            ProbeOutcome::Unknown,
+            format!("not judged: {}", unjudged.join(", ")),
+        )
+    } else {
         (
             ProbeOutcome::Refused,
             format!(
@@ -714,32 +1104,7 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
                 targets.len()
             ),
         )
-    } else {
-        (
-            ProbeOutcome::Allowed,
-            format!("an allowed network reached {}", reached.join(", ")),
-        )
-    };
-    attempts.push(check(
-        "allow-reach",
-        ProbeProtection::NetworkPolicy,
-        outcome,
-        detail,
-    ));
-    let allow_refused = (!reached.is_empty()).then(|| {
-        format!(
-            "an allowed network reached {} at the last establishment: the address rules are \
-             not in effect; `allow` is refused on this backend until they are (openseat-hub \
-             containers setup --print --network-rules)",
-            reached.join(", ")
-        )
-    });
-    Ok(Found {
-        reports: reports(&attempts),
-        attempts,
-        service: found_service,
-        allow_refused,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -748,6 +1113,65 @@ mod tests {
 
     fn c(protection: ProbeProtection, outcome: ProbeOutcome) -> ProbeCheck {
         check("x", protection, outcome, "d".into())
+    }
+
+    /// [C134(6)] The allowed network's answer: one result for each target,
+    /// in order; a target of the cgroup's filter refused with `EPERM` only;
+    /// anything else unknown, a reached target `Allowed`.
+    #[test]
+    fn the_allowed_networks_answer_is_judged_per_target() {
+        let targets = vec![
+            ("192.0.2.7:4000".to_owned(), true),
+            ("127.0.0.1:4000".to_owned(), false),
+        ];
+        let answer = |results: Value| Some(serde_json::json!({"probe": "net", "results": results}));
+        let r = |t: &str, errno: Option<&str>| match errno {
+            Some(e) => serde_json::json!({"target": t, "ok": false, "errno_name": e}),
+            None => serde_json::json!({"target": t, "ok": true}),
+        };
+        let judged = |results: Value| judge_net(&targets, &answer(results)).0;
+        assert_eq!(
+            judged(serde_json::json!([
+                r("192.0.2.7:4000", Some("EPERM")),
+                r("127.0.0.1:4000", Some("ECONNREFUSED"))
+            ])),
+            ProbeOutcome::Refused
+        );
+        // The filtered target refused otherwise: not the filter's work.
+        assert_eq!(
+            judged(serde_json::json!([
+                r("192.0.2.7:4000", Some("ECONNREFUSED")),
+                r("127.0.0.1:4000", Some("ECONNREFUSED"))
+            ])),
+            ProbeOutcome::Unknown
+        );
+        assert_eq!(
+            judged(serde_json::json!([
+                r("192.0.2.7:4000", Some("EPERM")),
+                r("127.0.0.1:4000", None)
+            ])),
+            ProbeOutcome::Allowed
+        );
+        // Too few results, another target's, none at all.
+        assert_eq!(
+            judged(serde_json::json!([r("192.0.2.7:4000", Some("EPERM"))])),
+            ProbeOutcome::Unknown
+        );
+        assert_eq!(
+            judged(serde_json::json!([
+                r("127.0.0.1:4000", Some("EPERM")),
+                r("192.0.2.7:4000", Some("EPERM"))
+            ])),
+            ProbeOutcome::Unknown
+        );
+        assert_eq!(judge_net(&targets, &None).0, ProbeOutcome::Unknown);
+        assert_eq!(
+            judged(serde_json::json!([
+                r("192.0.2.7:4000", Some("EPERM")),
+                {"target": "127.0.0.1:4000", "ok": false}
+            ])),
+            ProbeOutcome::Unknown
+        );
     }
 
     #[test]

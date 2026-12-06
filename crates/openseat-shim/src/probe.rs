@@ -13,6 +13,9 @@
 //! shim probe links                 the network interfaces the container has
 //! shim probe userns                unshare(0), then unshare(CLONE_NEWUSER)
 //! shim probe limits                the soft and hard limits of open files and processes
+//! shim probe sleep <s>             stays alive that many seconds (60 at most), answering first
+//! shim probe labels <socket>...    the container's labels read from inside: `/run/.containerenv`
+//!                                  holding `openseat.`, then each socket of the runtime's API
 //! ```
 //!
 //! `--out <file>` before the mode appends the object to that file instead
@@ -53,7 +56,7 @@ use std::time::Duration;
 
 const USAGE: &str = "`probe` takes [--out <file>] and `ids <dir>`, `open <path>...`, \
     `write <dir>...`, `alloc <MiB>`, `fork <n>`, `cpu`, `connect <socket>...`, \
-    `net <addr:port>...`, `links`, `userns` or `limits`";
+    `net <addr:port>...`, `links`, `userns`, `limits`, `sleep <s>` or `labels <socket>...`";
 
 /// Where the answer goes when `--out` names a file.
 static OUT: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
@@ -62,6 +65,10 @@ static OUT: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 const MAX_ALLOC_MIB: usize = 64 * 1024;
 /// The most processes `fork` starts.
 const MAX_FORK: usize = 4096;
+/// The longest `sleep`.
+const MAX_SLEEP: u64 = 60;
+/// Where Podman tells a container about itself.
+const CONTAINERENV: &str = "/run/.containerenv";
 
 /// The fields of a failure: the error number and its name when the kernel
 /// gave one, and the message.
@@ -200,6 +207,18 @@ pub fn run(args: &[OsString]) -> u8 {
         (Some("links"), []) => links(),
         (Some("userns"), []) => userns(),
         (Some("limits"), []) => limits(),
+        (Some("sleep"), [s]) => match s.to_str().and_then(|t| t.parse::<u64>().ok()) {
+            Some(s) if s <= MAX_SLEEP => {
+                let answered = print("sleep", &format!(",\"seconds\":{s}"));
+                std::thread::sleep(Duration::from_secs(s));
+                answered
+            }
+            _ => {
+                eprintln!("openseat-shim: `sleep` takes a number of seconds up to {MAX_SLEEP}");
+                2
+            }
+        },
+        (Some("labels"), sockets) => labels(sockets),
         // Held by `fork`: waits until its standard input closes.
         (Some("hold"), []) => {
             let _ = std::io::stdin().read(&mut [0u8; 1]);
@@ -491,6 +510,39 @@ fn limits() -> u8 {
             &format!(",\"error\":{}", json::string(&e.to_string())),
         ),
     }
+}
+
+/// The container's labels from inside: `/run/.containerenv` read (it
+/// must not hold the text `openseat.`: a label of the Hub's read from
+/// inside is `ok`; a file without one is refused with `ENODATA`), then
+/// each socket of the runtime's API connected to.
+fn labels(sockets: &[OsString]) -> u8 {
+    let mut results = vec![result(CONTAINERENV, {
+        match open_without_links(CONTAINERENV, OFlags::RDONLY | OFlags::NONBLOCK) {
+            Ok(fd) => {
+                let mut text = String::new();
+                match std::fs::File::from(fd)
+                    .take(1 << 20)
+                    .read_to_string(&mut text)
+                {
+                    Ok(_) if text.contains("openseat.") => Ok(String::new()),
+                    Ok(_) => Err(std::io::Error::from_raw_os_error(
+                        Errno::NODATA.raw_os_error(),
+                    )),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    })];
+    for socket in sockets {
+        let socket = socket.to_string_lossy();
+        results.push(result(
+            &socket,
+            std::os::unix::net::UnixStream::connect(socket.as_ref()).map(|_| String::new()),
+        ));
+    }
+    print("labels", &format!(",\"results\":[{}]", results.join(",")))
 }
 
 fn links() -> u8 {

@@ -166,7 +166,9 @@ impl Real {
             .expect("the configuration has a `podman` entry");
         let settings = Settings {
             name: entry.name.clone(),
-            podman: entry.podman_settings().unwrap_or_default(),
+            podman: entry
+                .podman_settings()
+                .expect("the `podman` entry has its settings"),
             images: config.images.clone(),
             layout: openseat_exec::kinds::layout(&config),
             bundle_limits: openseat_shim::Limits {
@@ -174,6 +176,8 @@ impl Real {
                 max_entries: u64::from(config.limits.bundle_files),
                 max_depth: openseat_shim::DEPTH_CEILING,
             },
+            keys_dir: config.server.keys_dir.clone(),
+            observe: false,
         };
         assert!(
             !settings.images.is_empty(),

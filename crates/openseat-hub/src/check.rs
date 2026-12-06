@@ -515,7 +515,7 @@ pub async fn report_with_backends(
     given: Vec<(String, std::sync::Arc<dyn openseat_exec::set::KindBackend>)>,
 ) -> (String, bool) {
     let (records, ids, ids_ok) = records_for_check(config).await;
-    match startup::make_backends(config, &config::layout(config), given, records) {
+    match startup::make_backends(config, &config::layout(config), given, records, true) {
         Ok(made) => {
             let (text, ok) = report_with(config, &made).await;
             (format!("{text}{ids}"), ok && ids_ok)
@@ -683,6 +683,15 @@ async fn report_and_identity(
                 out,
                 "backend `{}`: the protections the Hub recorded for this Hub and runtime are \
                  taken; `openseat-hub check --again` probes each again",
+                entry.name
+            );
+        } else if again {
+            // C134(5): what `--again` does with what it found.
+            let _ = writeln!(
+                out,
+                "backend `{}`: probed again; `check` stores nothing: the Hub keeps its own \
+                 record until its next start probes (a start probes again whenever an answer \
+                 was missing, refused or unknown, or anything the probes depend on changed)",
                 entry.name
             );
         }
@@ -1230,6 +1239,7 @@ pub async fn run_again(config_path: &Path, again: bool) -> (String, bool) {
                 &config::layout(&config),
                 Vec::new(),
                 records,
+                true,
             ) {
                 Ok(made) => made,
                 Err(problem) => {

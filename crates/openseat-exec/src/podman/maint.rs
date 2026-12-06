@@ -83,8 +83,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::os::fd::BorrowedFd;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -96,13 +96,52 @@ use openseat_types::id::SpaceId;
 use crate::podman::api::{ApiError, Call, Client, Info};
 use crate::podman::drift::{self, Difference, ServiceLimits};
 use crate::podman::spec::{
-    self, Category, ContainerPlan, DATA_ROOT, HUB_LABEL, ImageEnv, MAINT_CAPABILITIES, Mount, Net,
-    RUN_ROOT, Role,
+    self, Category, ContainerPlan, DATA_ROOT, HUB_LABEL, ImageEnv, MAINT_CAPABILITIES, MAKER_LABEL,
+    Mount, Net, RUN_ROOT, Role,
 };
 use crate::podman::transfer::{self, OpDir, Transfer, TransferError};
 
 /// The label that holds a maintenance container's operation.
 pub const OP_LABEL: &str = "openseat.maint";
+
+/// A new maker's identity (the value of [`MAKER_LABEL`], C134(4)): this
+/// process's id and start time (clock ticks since boot, from
+/// `/proc/self/stat`), and 8 random hexadecimal digits that tell two
+/// objects of one process apart.
+pub fn new_maker() -> String {
+    let pid = std::process::id();
+    let start = crate::podman::lifetime::read_process(Path::new("/proc"), i64::from(pid), None)
+        .map_or(0, |seen| seen.start_time);
+    let nonce = transfer::random_hex()
+        .map(|h| h.chars().take(8).collect::<String>())
+        .unwrap_or_else(|_| "00000000".into());
+    format!("{pid}-{start}-{nonce}")
+}
+
+/// Whether the process that made a container is gone, from its
+/// [`MAKER_LABEL`]: its entry under `proc_root` shows another start time,
+/// or `signal` says no process has its id. A label that cannot be read
+/// counts as a maker that is gone (containers made before makers were
+/// labelled). Anything else, a process that cannot be seen included, is
+/// a maker that may live.
+pub fn maker_gone(
+    value: Option<&str>,
+    proc_root: &Path,
+    signal: &crate::podman::lifetime::Signal,
+) -> bool {
+    let Some((pid, start)) = value.and_then(|v| {
+        let mut parts = v.split('-');
+        let pid: i32 = parts.next()?.parse().ok()?;
+        let start: u64 = parts.next()?.parse().ok()?;
+        Some((pid, start))
+    }) else {
+        return true;
+    };
+    match crate::podman::lifetime::read_process(proc_root, i64::from(pid), None) {
+        Some(seen) => seen.start_time != start,
+        None => signal(pid) == crate::podman::lifetime::Presence::NoSuch,
+    }
+}
 
 /// The runtime user's own id inside a container: maintenance runs as it.
 pub const RUNTIME_ID: u32 = 0;
@@ -694,7 +733,6 @@ pub(crate) async fn blocking<T: Send + 'static>(
 /// Maintenance on one backend: the runtime's client and what its
 /// comparison needs, the image, the Hub's installation id, the held
 /// `transfer` directory, and what was left.
-#[derive(Debug)]
 pub struct Maint {
     client: Client,
     runtime: Runtime,
@@ -704,12 +742,28 @@ pub struct Maint {
     transfer: Transfer,
     /// The host's `<RUN_ROOT>/i`.
     run_i: PathBuf,
-    state: Mutex<State>,
+    /// This object's identity on its containers ([`MAKER_LABEL`]).
+    maker: String,
+    /// `/proc` and `kill(pid, 0)`, for whether another maker is gone.
+    proc_root: PathBuf,
+    signal: crate::podman::lifetime::Signal,
+    /// Shared with the objects [`Maint::renewed`] makes from this one.
+    state: Arc<Mutex<State>>,
     /// Whether the category directories were made or found
     /// (`trees::prepare_categories`), and whether the Hub's start could
     /// not make them, so that housekeeping tries again (C127(5)).
-    categories_ready: AtomicBool,
-    categories_owed: AtomicBool,
+    categories_ready: Arc<AtomicBool>,
+    categories_owed: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for Maint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Maint")
+            .field("hub", &self.hub)
+            .field("maker", &self.maker)
+            .field("run_i", &self.run_i)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What became of an operation's container.
@@ -782,10 +836,58 @@ impl Maint {
             limits,
             transfer,
             run_i,
-            state: Mutex::new(State::default()),
-            categories_ready: AtomicBool::new(false),
-            categories_owed: AtomicBool::new(false),
+            maker: new_maker(),
+            proc_root: PathBuf::from("/proc"),
+            signal: crate::podman::lifetime::kill_zero(),
+            state: Arc::new(Mutex::new(State::default())),
+            categories_ready: Arc::new(AtomicBool::new(false)),
+            categories_owed: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Where whether another maker is gone is read (tests give their own
+    /// `/proc` and `kill(pid, 0)`).
+    pub fn with_sight(
+        mut self,
+        proc_root: PathBuf,
+        signal: crate::podman::lifetime::Signal,
+    ) -> Maint {
+        self.proc_root = proc_root;
+        self.signal = signal;
+        self
+    }
+
+    /// The same maintenance object for a new runtime (a re-establishment
+    /// in the same process, C134(4)): the same maker, the same count of
+    /// what runs and what was left, the same `transfer` with its live
+    /// operation directories, and the same state of the categories; only
+    /// the client, the runtime's facts and the image are new.
+    pub fn renewed(
+        &self,
+        client: Client,
+        runtime: Runtime,
+        image: MaintImage,
+    ) -> std::io::Result<Maint> {
+        Ok(Maint {
+            client,
+            runtime,
+            image,
+            hub: self.hub.clone(),
+            limits: self.limits,
+            transfer: self.transfer.try_clone()?,
+            run_i: self.run_i.clone(),
+            maker: self.maker.clone(),
+            proc_root: self.proc_root.clone(),
+            signal: self.signal.clone(),
+            state: self.state.clone(),
+            categories_ready: self.categories_ready.clone(),
+            categories_owed: self.categories_owed.clone(),
+        })
+    }
+
+    /// This object's identity on its containers.
+    pub fn maker(&self) -> &str {
+        &self.maker
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -906,6 +1008,7 @@ impl Maint {
         let mut labels = BTreeMap::new();
         labels.insert(HUB_LABEL.to_owned(), self.hub.clone());
         labels.insert(OP_LABEL.to_owned(), op.word().to_owned());
+        labels.insert(MAKER_LABEL.to_owned(), self.maker.clone());
         let name = format!(
             "openseat-maint-{}",
             transfer::random_hex().map_err(|e| MaintError::Plan(e.to_string()))?
@@ -1316,8 +1419,9 @@ impl Maint {
     }
 
     /// Removes every maintenance container of this Hub's (by the labels
-    /// [`HUB_LABEL`] and `openseat.role`) but those of operations under
-    /// way in this process, whatever its state: at the Hub's start, before
+    /// [`HUB_LABEL`] and `openseat.role`) that this object made or whose
+    /// maker is gone ([`MAKER_LABEL`], C134(4)), but those of operations
+    /// under way, whatever its state: at the Hub's start, before
     /// any maintenance runs, and in housekeeping (C116(3), C120(2)).
     ///
     /// A pass stops counting only what was counted when it listed and that
@@ -1356,6 +1460,15 @@ impl Maint {
                 .first()
                 .map(|n| n.trim_start_matches('/').to_owned())
                 .unwrap_or_else(|| container.id.clone());
+            // Another object's, whose process lives: not this one's to
+            // remove (C134(4)), and not counted here.
+            let maker = container.labels.get(MAKER_LABEL).map(String::as_str);
+            if maker != Some(self.maker.as_str())
+                && !maker_gone(maker, &self.proc_root, &self.signal)
+            {
+                out.others.push(shown);
+                continue;
+            }
             seen.insert(shown.clone());
             seen.insert(container.id.clone());
             if self.state().running.contains(&shown) {
@@ -1495,6 +1608,9 @@ fn busy_of_listed(command: &[String], mounts: &[String]) -> Vec<PathBuf> {
 pub struct LeftOvers {
     pub removed: Vec<String>,
     pub kept: Vec<(String, String)>,
+    /// Those of another maintenance object whose process lives: left to
+    /// it (C134(4)).
+    pub others: Vec<String>,
 }
 
 /// Removes the operation directory after a crossing, on a thread for
@@ -1577,5 +1693,42 @@ pub fn describe_end(
         oom_killed,
         deadline: claims.is_some_and(|c| c.deadline) && deadline_passed,
         claims,
+    }
+}
+
+#[cfg(test)]
+mod maker_tests {
+    use super::*;
+    use crate::podman::lifetime::Presence;
+
+    /// [C134(4)] A maker is gone only on a positive answer: another start
+    /// time at its pid, or no such process; one not seen under `/proc`
+    /// that the signal cannot place either may live. A label that cannot
+    /// be read counts as gone.
+    #[test]
+    fn a_maker_is_gone_only_on_a_positive_answer() {
+        let proc = tempfile::tempdir().unwrap();
+        let d = proc.path().join("77");
+        std::fs::create_dir(&d).unwrap();
+        let mut fields = vec!["S".to_owned()];
+        fields.extend((0..18).map(|_| "0".to_owned()));
+        fields.push("900".to_owned());
+        std::fs::write(d.join("stat"), format!("77 (hub) {}", fields.join(" "))).unwrap();
+        let answer = |p: Presence| -> crate::podman::lifetime::Signal { Arc::new(move |_| p) };
+        let gone = |v: Option<&str>, p: Presence| maker_gone(v, proc.path(), &answer(p));
+        assert!(!gone(Some("77-900-0badc0de"), Presence::NoSuch));
+        assert!(gone(Some("77-901-0badc0de"), Presence::There));
+        assert!(gone(Some("78-900-0badc0de"), Presence::NoSuch));
+        assert!(!gone(Some("78-900-0badc0de"), Presence::There));
+        assert!(!gone(Some("78-900-0badc0de"), Presence::Unknown));
+        assert!(gone(None, Presence::There));
+        assert!(gone(Some("x-y"), Presence::There));
+        // This process's own maker lives.
+        let mine = new_maker();
+        assert!(!maker_gone(
+            Some(&mine),
+            Path::new("/proc"),
+            &crate::podman::lifetime::kill_zero()
+        ));
     }
 }
