@@ -4568,39 +4568,57 @@ fn the_capabilities_follow_the_role() {
     );
 }
 
-/// [C120(6); third review C4] An absent time zone, sysctl list or `Init`
-/// is read as empty only for a version whose recorded answers leave them
-/// out when empty; a restart policy named `""` is never `no`.
+/// A change to a recorded answer.
+type AnswerEdit = fn(&mut Value);
+
+/// [C120(6), C143(1); third review C4] An absent time zone, sysctl list or
+/// `Init` is read as empty on every version, since the plan asks for none
+/// (Podman 4.9.3 and 5.7.0 leave them out when empty); present with a
+/// value, each is a difference naming the field. A restart policy named
+/// `""` is never `no`.
 #[test]
-fn an_absent_key_is_empty_only_for_a_version_that_omits_it() {
+fn an_absent_key_is_empty_on_every_version_and_a_value_is_a_difference() {
     let mut info = recorded_info();
-    assert!(
-        info.version.version.starts_with("4.9."),
-        "{}",
-        info.version.version
-    );
     let plan = plan_of("inspect");
     let clean = recorded_body("inspect");
     assert!(clean["Config"].get("Timezone").is_none());
     for key in ["Sysctls", "Init"] {
         assert!(clean["HostConfig"].get(key).is_none(), "{key}");
     }
-    assert_eq!(differs(&clean, &info, &plan, "inspect"), Vec::<&str>::new());
-    // Written as empty: equal for any version.
+    // Written as empty, or left out: equal, on the recorded version and on
+    // another.
     let mut written = clean.clone();
     written["Config"]["Timezone"] = json!("");
     written["HostConfig"]["Sysctls"] = json!({});
     written["HostConfig"]["Init"] = json!(false);
-    info.version.version = "5.4.0".into();
-    assert_eq!(
-        differs(&written, &info, &plan, "inspect"),
-        Vec::<&str>::new()
-    );
-    // Left out by a version not known to leave them out: each a difference.
-    assert_eq!(
-        differs(&clean, &info, &plan, "inspect"),
-        ["the time zone", "the first process", "the sysctls"]
-    );
+    for version in [info.version.version.clone(), "5.7.0".into(), "6.0.0".into()] {
+        info.version.version = version.clone();
+        for body in [&clean, &written] {
+            assert_eq!(
+                differs(body, &info, &plan, "inspect"),
+                Vec::<&str>::new(),
+                "{version}"
+            );
+        }
+        // Present with a value the plan did not ask for: each a
+        // difference, on every version.
+        let cases: [(&str, AnswerEdit); 3] = [
+            ("the time zone", |b| {
+                b["Config"]["Timezone"] = json!("local")
+            }),
+            ("the first process", |b| {
+                b["HostConfig"]["Init"] = json!(true)
+            }),
+            ("the sysctls", |b| {
+                b["HostConfig"]["Sysctls"] = json!({"net.ipv4.ping_group_range": "0 0"})
+            }),
+        ];
+        for (what, change) in cases {
+            let mut body = clean.clone();
+            change(&mut body);
+            assert_eq!(differs(&body, &info, &plan, "inspect"), [what], "{version}");
+        }
+    }
     let info = recorded_info();
     let mut nameless = clean.clone();
     nameless["HostConfig"]["RestartPolicy"]["Name"] = json!("");
@@ -4616,6 +4634,134 @@ fn an_absent_key_is_empty_only_for_a_version_that_omits_it() {
         differs(&nameless, &info, &plan, "inspect"),
         ["the restart policy"]
     );
+}
+
+/// [C143(2)] The two annotations a runtime derives from the stop signal and
+/// the stop timeout (Podman 5.7.0 adds them at `init`) are accepted when
+/// they say what the plan says, on an instance and on a maintenance
+/// container alike (one comparison for every container: probes,
+/// instances, runs, builds and maintenance containers); a wrong signal, a
+/// wrong or unreadable timeout, or another `org.systemd.property.*` key is
+/// a difference naming the annotations.
+#[test]
+fn the_derived_stop_annotations_are_taken_only_when_they_say_the_plans() {
+    let info = recorded_info();
+    let (maint, maint_plan) = maint_answer();
+    let instance = recorded_body("inspect");
+    let instance_plan = plan_of("inspect");
+    let with = |body: &Value, pairs: &[(&str, String)]| {
+        let mut body = body.clone();
+        for (k, v) in pairs {
+            body["Config"]["Annotations"][*k] = json!(v);
+        }
+        body
+    };
+    for (body, plan, is_maint) in [
+        (&instance, &instance_plan, false),
+        (&maint, &maint_plan, true),
+    ] {
+        let check = |b: &Value| {
+            if is_maint {
+                maint_differs(b, &info, plan)
+            } else {
+                differs(b, &info, plan, "inspect")
+            }
+        };
+        assert_eq!(check(body), Vec::<&str>::new());
+        let micros = spec::stop_timeout_secs(plan) * 1_000_000;
+        let signal = (
+            "org.systemd.property.KillSignal",
+            drift::STOP_SIGNAL.to_string(),
+        );
+        let timeout = (
+            "org.systemd.property.TimeoutStopUSec",
+            format!("uint64 {micros}"),
+        );
+        // Each alone, and both: accepted.
+        for pairs in [
+            vec![signal.clone()],
+            vec![timeout.clone()],
+            vec![signal.clone(), timeout.clone()],
+        ] {
+            assert_eq!(check(&with(body, &pairs)), Vec::<&str>::new(), "{pairs:?}");
+        }
+        // Anything else: refused, naming the annotations.
+        let wrong = [
+            ("org.systemd.property.KillSignal", "9".to_owned()),
+            ("org.systemd.property.KillSignal", "SIGTERM".to_owned()),
+            ("org.systemd.property.KillSignal", String::new()),
+            (
+                "org.systemd.property.TimeoutStopUSec",
+                format!("uint64 {}", micros + 1),
+            ),
+            ("org.systemd.property.TimeoutStopUSec", format!("{micros}")),
+            (
+                "org.systemd.property.TimeoutStopUSec",
+                format!("uint32 {micros}"),
+            ),
+            (
+                "org.systemd.property.TimeoutStopUSec",
+                format!("uint64 0{micros}"),
+            ),
+            (
+                "org.systemd.property.TimeoutStopUSec",
+                format!("uint64 +{micros}"),
+            ),
+            (
+                "org.systemd.property.TimeoutStopUSec",
+                format!("uint64  {micros}"),
+            ),
+            (
+                "org.systemd.property.TimeoutStopUSec",
+                format!("uint64 {micros} "),
+            ),
+            ("org.systemd.property.TimeoutStopUSec", "uint64 ".to_owned()),
+            (
+                "org.systemd.property.TimeoutStopUSec",
+                "uint64 99999999999999999999999".to_owned(),
+            ),
+            ("org.systemd.property.TimeoutStopSec", "10".to_owned()),
+            ("org.systemd.property.Delegate", "true".to_owned()),
+        ];
+        for (k, v) in wrong {
+            assert_eq!(
+                check(&with(
+                    body,
+                    &[signal.clone(), timeout.clone(), (k, v.clone())]
+                )),
+                ["the annotations"],
+                "{k}={v:?}"
+            );
+        }
+        // The plan's own annotations are still all required.
+        let mut missing = with(body, &[signal.clone(), timeout.clone()]);
+        missing["Config"]["Annotations"]
+            .as_object_mut()
+            .unwrap()
+            .remove("io.container.manager");
+        assert_eq!(check(&missing), ["the annotations"]);
+    }
+    // The strict reading itself.
+    assert!(drift::derived_annotation_right(
+        "org.systemd.property.TimeoutStopUSec",
+        "uint64 10000000",
+        10
+    ));
+    assert!(drift::derived_annotation_right(
+        "org.systemd.property.TimeoutStopUSec",
+        "uint64 0",
+        0
+    ));
+    assert!(!drift::derived_annotation_right(
+        "org.systemd.property.TimeoutStopUSec",
+        "uint64 00",
+        0
+    ));
+    assert!(!drift::derived_annotation_right(
+        "org.systemd.property.TimeoutStopUSec",
+        "uint64 18446744073709551615",
+        u64::MAX
+    ));
 }
 
 /// [A1] A field of another type than Podman 4.9 writes does not make the

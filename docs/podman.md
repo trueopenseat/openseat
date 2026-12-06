@@ -59,7 +59,18 @@ in the research runs, written down as a script.
 *   Podman 4.9.x. Any other version is refused, unless the configuration
     names that exact version with `accept_version` in
     `[backends.podman]`. Debian 13 (Podman 5.4) is not supported yet: it could not be
-    tried. Hosts of the RHEL family are not promised.
+    tried. Hosts of the RHEL family are not promised. Every container
+    (probes, instances, runs, build steps and maintenance containers) is
+    compared with its plan the same way on every version (C143): a time
+    zone, sysctl list or init that `inspect` leaves out counts as empty,
+    since the plan asks for none, and one present with a value is refused.
+    Of the annotations Podman 5.7 adds at `init`,
+    `org.systemd.property.KillSignal` and
+    `org.systemd.property.TimeoutStopUSec` are accepted only when they say
+    the plan's stop signal (15) and stop timeout (`uint64` and the
+    microseconds); any other annotation is refused as before. A test host
+    with another Podman names it in `OPENSEAT_TEST_PODMAN_ACCEPT_VERSION`
+    for the real-host scripts and tests.
 *   **SELinux enforcing is refused.** It was not tried. The bind mounts of
     the kind's directories would need SELinux labels, and the design does
     not let Podman change labels. Permissive or disabled is accepted and

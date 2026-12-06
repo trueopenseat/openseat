@@ -7758,3 +7758,39 @@ point; these are the ones of the lease and the work gate.
   lets the Hub's user into the checkout, as the `aarch64` job does, and
   may take four hours.
 - No product code, migration, error code, route or table was changed.
+
+### Stage 4, piece 4.3-L: a container compared with its plan on a Podman that leaves empty fields out (C143)
+
+- Found on a test host with Podman 5.7.0 (systemd 259, crun 1.21),
+  accepted there by `accept_version`: the establishment refused the
+  runtime for four differences of the version.
+  `crates/openseat-exec/src/podman/drift.rs` now compares every container
+  (probes, instances, runs, build steps and maintenance containers: all go
+  through `drift::differences`) so:
+  - a time zone, sysctl list or `HostConfig.Init` that `inspect` leaves
+    out is the field empty, on every version, since the plan asks for none
+    (C143(1)); the version list `OMITS_EMPTY` is gone. Present with a
+    value, each is still a difference naming its field;
+  - `org.systemd.property.KillSignal` and
+    `org.systemd.property.TimeoutStopUSec`, which Podman 5.7 adds at
+    `init`, are accepted only when they say the plan's stop signal (15) and
+    stop timeout (`uint64 <microseconds>`, read strictly:
+    `drift::derived_annotation_right`) (C143(2)). Another value, another
+    `org.systemd.property.*` key or any other annotation not in the plan
+    is refused as before.
+- Nothing else changes for another version (C143(3)): it is refused unless
+  `accept_version` names it, `check` warns, and every protection is still
+  established by its probe.
+- The real-host scripts and tests take `OPENSEAT_TEST_PODMAN_ACCEPT_VERSION`
+  (C143(4)): set to an exact version, every configuration that
+  `tests/research/podman-step0b.sh` and `podman-43f.sh` write, and those
+  the tests write (`common::accept_podman_version`, the conformance test),
+  names it as `accept_version`; the scripts print an INFO line that it is
+  not a tested version. Under it, step0b's V4 reports a host default
+  system-call filter other than the pinned source as information.
+- Tests (`crates/openseat-exec/tests/podman_api.rs`):
+  `an_absent_key_is_empty_on_every_version_and_a_value_is_a_difference`
+  and `the_derived_stop_annotations_are_taken_only_when_they_say_the_plans`
+  (an instance and a maintenance container: each tolerated shape passes; a
+  wrong signal, a wrong or unreadable timeout and an unknown
+  `org.systemd.property.*` key are refused).
