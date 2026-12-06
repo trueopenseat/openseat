@@ -1106,11 +1106,13 @@ impl EnvBuilder {
         let build_dir = self.layout.build(spec.build_id);
         let log_path = logs::build_log(&self.layout, spec.build_id);
         let result = self
-            .build(&spec, &env_dir, &build_dir, &log_path, &log, runner)
+            .build(&spec, &env_dir, &build_dir, &log_path, &log, runner, &lease)
             .await;
         self.builds_run.fetch_add(1, Ordering::Relaxed);
-        // The scratch directory and its private cache never outlive a build.
-        let _ = remove_tree(&build_dir);
+        // The scratch directory and its private cache never outlive a build;
+        // removed off the runtime's threads, under the key's lock.
+        let scratch = build_dir.clone();
+        let _ = off_runtime(Some(&lease), move || remove_tree(&scratch)).await;
         match &result {
             Ok(()) => {
                 cut_off.done = true;
@@ -1338,6 +1340,7 @@ impl EnvBuilder {
             .map_err(|e| io_error("cannot remove what a resolution left", &e))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn build(
         &self,
         spec: &EnvironmentSpec,
@@ -1346,6 +1349,7 @@ impl EnvBuilder {
         log_path: &Path,
         sink: &LogSink,
         runner: &impl BuildRunner,
+        lease: &Lease,
     ) -> Result<()> {
         // The lockfile is read again: a spec may be older than the file, and
         // the checks must hold for what is built.
@@ -1354,8 +1358,15 @@ impl EnvBuilder {
         info.check(&self.settings.allowed_hosts)?;
 
         let fs_error = |what: &str, e: std::io::Error| io_error(what, &e);
-        remove_tree(env_dir).map_err(|e| fs_error("cannot remove an unfinished environment", e))?;
-        remove_tree(build_dir).map_err(|e| fs_error("cannot remove an old build directory", e))?;
+        // Off the runtime's threads, under the key's lock to their end
+        // (C133(2)).
+        let (unfinished, old_build) = (env_dir.to_path_buf(), build_dir.to_path_buf());
+        off_runtime(Some(lease), move || remove_tree(&unfinished))
+            .await
+            .map_err(|e| fs_error("cannot remove an unfinished environment", e))?;
+        off_runtime(Some(lease), move || remove_tree(&old_build))
+            .await
+            .map_err(|e| fs_error("cannot remove an old build directory", e))?;
         for dir in ["cache", "home", "tmp", "project"] {
             std::fs::create_dir_all(build_dir.join(dir))
                 .map_err(|e| fs_error("cannot create the build directory", e))?;
@@ -2110,8 +2121,7 @@ impl CutOff {
         let hold = self.hold.take()?;
         let healing = Error::new(
             ErrorCode::DeployInterrupted,
-            "the earlier environment is being put back after a build in its place ended; \
-             putting it back was cut off",
+            "the earlier environment is being put back after a build in its place ended",
         );
         match hold.keep_until_healed(&healing) {
             Ok(held) => Some(held),
@@ -2141,10 +2151,10 @@ impl CutOff {
         let kept = self.keep_while_healing();
         let mut cut = CutShort {
             key: self.key.clone(),
-            armed: kept.is_some(),
+            kept: kept.clone(),
         };
         let healed = self.heal_now(lease).await;
-        cut.armed = false;
+        cut.kept = None;
         match healed {
             Ok(()) => {
                 if let Some(kept) = kept {
@@ -2182,12 +2192,15 @@ impl CutOff {
 /// cut off: the key stays held (C133(1)).
 struct CutShort {
     key: String,
-    armed: bool,
+    /// Where the hold is kept while the heal runs; `None` once it ended.
+    kept: Option<Arc<crate::backend::HeldKey>>,
 }
 
 impl Drop for CutShort {
     fn drop(&mut self) {
-        if self.armed {
+        if let Some(kept) = self.kept.take() {
+            // A try, and the reason says it was cut off (C137(10)).
+            kept.cut();
             tracing::error!(
                 environment = %self.key,
                 "putting back the earlier environment after a build in its place was cut off; \
@@ -2261,14 +2274,17 @@ impl Drop for CutOff {
         // Held before the task waits for the lock: a task that never runs
         // (the runtime ends) leaves the key held (C133(1)).
         let kept = cut_off.keep_while_healing();
+        // Made before the task: a task dropped before it ran, or while it
+        // waits for the lock, is a heal cut off.
+        let cut = CutShort {
+            key: cut_off.key.clone(),
+            kept: kept.clone(),
+        };
         runtime.spawn(async move {
+            let mut cut = cut;
             let lease = Lease::take(&cut_off.lock).await;
-            let mut cut = CutShort {
-                key: cut_off.key.clone(),
-                armed: kept.is_some(),
-            };
             let healed = cut_off.heal_now(&lease).await;
-            cut.armed = false;
+            cut.kept = None;
             match healed {
                 Ok(()) => {
                     if let Some(kept) = kept {
@@ -3700,6 +3716,38 @@ mod tests {
         assert!(held.failure().is_some(), "let go only by the set");
         held.release();
         assert!(starts.try_read().is_ok());
+    }
+
+    /// C133(1), C137(10): a build in place dropped where no runtime is left
+    /// to put it right (the Hub stops) keeps the key held, with why,
+    /// instead of letting the hold go.
+    #[test]
+    fn a_build_in_place_dropped_without_a_runtime_leaves_the_key_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let key = "a".repeat(63) + "5";
+        let env = built_for_another_platform(&layout, &key);
+        let starts = Arc::new(tokio::sync::RwLock::new(()));
+        let held = Arc::new(crate::backend::HeldKey::default());
+        let cut_off = CutOff {
+            key: key.clone(),
+            env_dir: env.clone(),
+            aside: replaced_path(&env, &key),
+            build: BuildId::new(),
+            discard: Some(Box::pin(std::future::pending())),
+            lock: Arc::default(),
+            hold: Some(crate::backend::EnvironmentHold::kept_by(
+                Arc::clone(&starts).try_write_owned().unwrap(),
+                Arc::clone(&held),
+                Some("local".into()),
+            )),
+            done: false,
+        };
+        std::thread::spawn(move || drop(cut_off)).join().unwrap();
+        let failure = held.failure().expect("the key is held, with why");
+        assert!(failure.error.message.contains("stopped"), "{failure:?}");
+        assert!(!failure.healing);
+        assert!(starts.try_read().is_err(), "starts are still held");
     }
 
     /// C133(1): a build in place cancelled during its build keeps the key

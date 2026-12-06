@@ -6039,6 +6039,38 @@ Builds in place, as decision C133 (1) and (2) says.
   `a_cancelled_build_in_place_is_held_before_its_heal_runs` and
   `a_removal_whose_caller_is_dropped_keeps_the_lock_to_its_end`.
 
+### Stage 4, piece 4.0-C: changed after its eighth review
+
+Builds in place, as decision C137 (10) says, and three races of tests.
+
+- A key whose first heal is under way now says so: a start of it is
+  refused at once with "the environment ... is being put back after a
+  build in its place ended", and does not wait for the heal's lock. The
+  Hub's pass over held keys passes it by until the heal ends. The heal's
+  beginning is not counted as a try; its end is, whether it fails or is
+  cut off, and only a heal that is cut off is called cut off. A heal
+  whose task is dropped before it runs counts as cut off.
+- The removals in a build of a key (the unfinished environment, the build
+  directory, a scratch tree of the build) run on the blocking pool like
+  the others and keep the key's lock to their end (review note D10).
+- A deployment read as failed the moment its state is stored, before its
+  log has the result, now gives its error: the error is kept with the
+  running deployment from before the state is stored until the log has
+  it. Before, such a read answered "the deployment failed; its log is no
+  longer kept".
+- Tests: in `crates/openseat-exec/tests/set.rs`, a key whose heal is
+  under way, a stop of the backend and an ended deployment during the
+  first heal (each names the key in `held_environments`); in `env`, a build
+  in place dropped without a runtime; in
+  `crates/openseat-deploy/tests/deployments.rs`,
+  `a_deployment_read_as_failed_says_why_before_its_log_has_the_result`.
+  `a_rejected_or_abandoned_upload_leaves_nothing_behind` waits for the
+  threads of the uploads it stopped or dropped before it looks at the
+  directory: such a thread may make its temporary directory after the
+  upload is gone. The scheduler's end-to-end test closes its Hub's
+  database before it returns, so that the pool of one test no longer
+  closes after the next test has emptied the shared data directory.
+
 ### Stage 4, piece 4.3-F: the `podman` backend
 
 The kind `podman` now exists (`crates/openseat-exec/src/podman/kind.rs`).

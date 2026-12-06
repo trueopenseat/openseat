@@ -586,6 +586,7 @@ impl<S: Store + 'static> Deployer<S> {
                 cancel: cancel_tx,
                 done: done_rx,
                 moving: trigger == DeploymentTrigger::Rebuild && self.is_moving(space_id),
+                error: None,
             },
         );
         self.event(
@@ -697,7 +698,13 @@ impl<S: Store + 'static> Deployer<S> {
             .inner
             .logs
             .result(deployment.id)
-            .and_then(|result| result.error);
+            .and_then(|result| result.error)
+            .or_else(|| {
+                // Ended a moment ago: the log's result is being written.
+                locked(&self.inner.running)
+                    .get(&deployment.id)
+                    .and_then(|running| running.error.clone())
+            });
         Some(stored.unwrap_or_else(|| {
             // No result in the log: the Hub stopped before it wrote one,
             // or the log is past its retention.
@@ -815,6 +822,11 @@ impl<S: Store + 'static> Deployer<S> {
         // the commit once more.
         if let Some(failed) = &failed {
             self.source_deployment_failed(&run.row, failed).await;
+        }
+        // The error is known before the state that makes the deployment
+        // read as ended is stored; the log has it only a moment later.
+        if let Some(running) = locked(&inner.running).get_mut(&run.row.id) {
+            running.error.clone_from(&error);
         }
         let expected = run.row.state;
         let mut last = run.row.clone();
