@@ -826,8 +826,9 @@ the exit status is 1, because the check is incomplete. Run it again.
 
 On a `podman` backend it runs the checks of the host and of Podman, and
 then takes the record of the last establishment when nothing changed (the
-same Hub version, Podman version and set-up version): no probe container
-is started. `--again` ignores the record and runs every probe. It reads
+same Hub version, Podman version, set-up version and inputs digest): no
+probe container is started. `--again` ignores the record and runs every
+probe; it stores nothing, so the record stays the one the Hub made. It reads
 the stored container-side ids from the SQLite database without making any
 file in the data directory; where it cannot (PostgreSQL, or a database
 with only one of its side files), it says that the ids were not checked.
@@ -835,7 +836,7 @@ See [podman.md](./podman.md#the-backend-at-work).
 
 | Option | Meaning |
 | --- | --- |
-| `--again` | Probe every protection again instead of taking the record. |
+| `--again` | Probe every protection again instead of taking the record; store nothing. |
 
 Under "sign-in" it prints who may use a local password and, for each
 provider, the redirect address to register and whether the provider is
