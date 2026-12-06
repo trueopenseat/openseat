@@ -151,7 +151,9 @@
 #   NEUTRAL  piece 4.3-L, C86: the neutral suite (C46) with
 #            OPENSEAT_TEST_BACKEND=podman, as the Hub's user, on a
 #            configuration of its own (the `podman` backend `pod` and the
-#            test image) in a data directory of its own. Each test of each
+#            neutral image, tests/images/podman-neutral.Containerfile:
+#            Python 3.13 on glibc, so the fixtures' packages come as
+#            wheels) in a data directory of its own. Each test of each
 #            file of piece 4.0-A runs alone, under a time limit, and prints
 #            one line NEUTRAL-<file>::<test>; one that fails does not stop
 #            the others. What a test leaves out is printed as an INFO line
@@ -1457,6 +1459,7 @@ EOF
 
 NEUTRAL_DATA=$WORK/neutral-data
 NEUTRAL_CONFIG=$WORK/neutral.toml
+NEUTRAL_IMAGE=localhost/openseat-neutral:1
 
 s_NEUTRAL() {
   sec "NEUTRAL: the neutral suite on the podman backend (piece 4.3-L, C86)"
@@ -1472,7 +1475,17 @@ s_NEUTRAL() {
     res NEUTRAL FAIL "the CLI or a test program was not built: $(tail -n 5 "$WORK/hub-tests-build.log" | tr '\n' ' ')"
     return
   fi
-  write_tests_config "$NEUTRAL_DATA" "$NEUTRAL_CONFIG" "default=$IMAGE"
+  # The neutral suite's own image: glibc, so that its fixtures' packages
+  # come as wheels (tests/images/podman-neutral.Containerfile).
+  install -d -m 0755 "$WORK/neutral-image"
+  install -m 0644 "$ROOT/tests/images/podman-neutral.Containerfile" "$WORK/neutral-image/Containerfile"
+  if ! CALL_LIMIT=1200 pm build -q -t "$NEUTRAL_IMAGE" -f "$WORK/neutral-image/Containerfile" \
+    "$WORK/neutral-image" > "$WORK/neutral-image.log" 2>&1; then
+    res NEUTRAL FAIL "the neutral suite's image was not built: $(tail -n 5 "$WORK/neutral-image.log" | tr '\n' ' ')"
+    return
+  fi
+  res NEUTRAL-IMAGE INFO "$NEUTRAL_IMAGE is $(CALL_LIMIT=60 pm image inspect -f '{{.Id}}' "$NEUTRAL_IMAGE" | cut -c1-12)"
+  write_tests_config "$NEUTRAL_DATA" "$NEUTRAL_CONFIG" "default=$NEUTRAL_IMAGE"
   install -d -m 0700 -o "$HUB" -g "$HUB" "$WORK/neutral-home"
   # Where the tests put a directory of content types the Hub accepts
   # (tests/common/types_dir.rs), as scripts/host-tests.sh makes it.

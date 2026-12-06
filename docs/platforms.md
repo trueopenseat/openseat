@@ -51,7 +51,7 @@ platform is not in the table above until a run shows it.
 section `NEUTRAL` of `tests/research/podman-43f.sh`), after the kind's
 set-up and the test image. The tests run as the Hub's user, one at a
 time, each under a time limit, on a configuration the script writes: the
-`podman` backend `pod` and the test image, in a data directory of their
+`podman` backend `pod` and an image of its own, in a data directory of their
 own. Each test empties that directory first but keeps what the kind
 keeps of the host there (the entries whose names begin with `podman-`),
 since the environments and containers it names outlive a Hub. The job
@@ -66,10 +66,14 @@ decision:
 | `e2e_sessions` | Runs, but for the look into the environments' directories, which the kind keeps in its own trees (skipped by name). |
 | `e2e_per_user`, `e2e_hub_socket`, `e2e_variants`, `e2e_scheduler`, `e2e_rebuild` | Run. The parts that speak on a Hub socket as the space's user are skipped by name (C46). |
 | `e2e_unstable_parts` | Runs, but for the build step of a content type: the kind refuses a type's own build steps when the deployment is planned (C138(10)). |
-| `e2e_jobs` | Runs, but for R (C108: R environments are refused on this kind) and for Quarto and Pandoc (C138(4): a run's tools come from its image's record, and the test image has neither). The parts that wait for files of the test's directory are skipped by name (C46). |
+| `e2e_jobs` | Runs, but for R (C108: R environments are refused on this kind) and for Quarto and Pandoc (C138(4): a run's tools come from its image's record, and the neutral image has neither). The parts that wait for files of the test's directory are skipped by name (C46). |
 
 A part left out prints `LEFT OUT on podman (<decision>): <what>`; the
-job prints each such line again. The test image has bash for the
+job prints each such line again. The neutral image
+(`tests/images/podman-neutral.Containerfile`) is Python 3.13 on glibc,
+so that the fixtures' packages come as wheels (on Alpine, the Shiny
+fixture's `libsass` has no wheel and needs a compiler); the other
+sections keep the Alpine test image, which also has bash for the
 scripts. The same job runs CUJ-C3 through a running Hub (the test
 `e2e_images`, section `CUJ`): the images are built in the job from the
 test image, and the operator's Podman commands are the script's. The
