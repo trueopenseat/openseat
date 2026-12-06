@@ -6299,6 +6299,24 @@ The `podman` kind after its first review (C134).
   not a source of liveness when another process has conmon's pid, the CPU
   quota is also found on a group above the instance's, and `check` refuses
   any tree the Hub cannot write.
+- After the sixth run on a real Podman: Podman 4.9.3 did not set
+  `OOMKilled` for the memory probe killed at its limit, so the protection
+  stayed pending. The probe (`shim probe memory`) now allocates nothing
+  itself: a child takes the memory and reports each MiB it holds, and the
+  probe reports how the child ended and the `oom_kill` count of its own
+  cgroup before and after. The kind counts the limit as tested when the
+  child was killed after holding at least half the limit and that count
+  rose; `OOMKilled` is taken only when the whole probe was killed. A
+  pending memory verdict carries the probe's answer and Podman's state of
+  the probe, and the research script prints the probe containers' ends
+  from Podman's events when the suite fails. The allowed-network check
+  reads the kind of each reached target by the kind's own constants
+  (`Target::reached_in`), not by its prose. The note of a container
+  deleted with force now lives in the Hub's data directory
+  (`podman-deleted/<instance id>`), where the workload cannot remove it.
+  A maintenance test whose writers outgrew the Hub's time bound on a slow
+  runner is now decided by the Hub's count of directories, with writers
+  bounded by count and a fake whose `clear` answers success.
 
 ### Run states: changed after their third review and a hosted CI failure (C136)
 

@@ -265,6 +265,16 @@ fn hard_limit() -> std::sync::mpsc::Sender<()> {
 /// write stays bounded even when a test fails before it stops them.
 const WRITE_TIME: Duration = Duration::from_secs(120);
 
+/// The head start of the writers of a crossing ([`Script::fill_op_dir`]),
+/// made inside the crossing's create and its limit; the directories the
+/// fake plants there make the Hub give up by its count, so this many is
+/// enough. And the most files they make together: few enough that the
+/// fake's `maint clear` empties them within the client's create limit on a
+/// slow runner. Bounded by count, so that what the test leaves for
+/// maintenance does not grow with the runner's speed.
+const CROSSING_HEAD_START: u64 = 2_000;
+const WRITE_MAX: u64 = 10 * CROSSING_HEAD_START;
+
 /// How many files the writers make before the Hub begins, so that the
 /// directory is already full, and how long that may take at most: less
 /// than the client's create limit (`api::CREATE_TIMEOUT`, 30 s), which
@@ -276,8 +286,8 @@ const HEAD_START_TIME: Duration = Duration::from_secs(20);
 const _: () = assert!(HEAD_START_TIME.as_secs() < api::CREATE_TIMEOUT.as_secs());
 
 /// Four threads that keep adding files to a directory through descriptors
-/// of it, as the runtime user could, until `stop` and for at most
-/// [`WRITE_TIME`]. A writer whose create fails stops and says why.
+/// of it, as the runtime user could, until `stop`, for at most
+/// [`WRITE_TIME`] and `max` files. A writer whose create fails stops and says why.
 struct Writers {
     written: Arc<AtomicU64>,
     failed: Arc<Mutex<Option<String>>>,
@@ -286,7 +296,7 @@ struct Writers {
 }
 
 impl Writers {
-    fn start(dir: &Path, stop: &Arc<AtomicBool>) -> Writers {
+    fn start(dir: &Path, stop: &Arc<AtomicBool>, max: u64) -> Writers {
         let written = Arc::new(AtomicU64::new(0));
         let failed = Arc::new(Mutex::new(None));
         let started = Instant::now();
@@ -304,7 +314,10 @@ impl Writers {
             let (stop, written, failed) = (stop.clone(), written.clone(), failed.clone());
             threads.push(std::thread::spawn(move || {
                 let mut n = 0u64;
-                while !stop.load(Ordering::Relaxed) && started.elapsed() < WRITE_TIME {
+                while !stop.load(Ordering::Relaxed)
+                    && started.elapsed() < WRITE_TIME
+                    && written.load(Ordering::Relaxed) < max
+                {
                     n += 1;
                     let name = format!("w{writer}-{n}");
                     match rustix::fs::openat(
@@ -336,10 +349,10 @@ impl Writers {
     }
 
     /// The head start: `None` while it runs; then whether the writers made
-    /// [`HEAD_START`] files, or why they did not within [`HEAD_START_TIME`].
-    fn head_start(&self) -> Option<Result<(), String>> {
+    /// `need` files, or why they did not within [`HEAD_START_TIME`].
+    fn head_start(&self, need: u64) -> Option<Result<(), String>> {
         let written = self.written.load(Ordering::Relaxed);
-        if written >= HEAD_START {
+        if written >= need {
             return Some(Ok(()));
         }
         if let Some(why) = self.failed.lock().unwrap().clone() {
@@ -349,7 +362,7 @@ impl Writers {
         }
         if self.started.elapsed() >= HEAD_START_TIME {
             return Some(Err(format!(
-                "the writers made {written} files of the head start of {HEAD_START} within \
+                "the writers made {written} files of the head start of {need} within \
                  {HEAD_START_TIME:?}"
             )));
         }
@@ -378,10 +391,15 @@ impl Drop for StopOnDrop {
 /// A head start that fails stops them and is said by
 /// [`Fake::writers_failed`].
 async fn start_writer(body: &Value, transfer: &Path, stop: &Arc<AtomicBool>) -> Option<String> {
+    // Stopped for good: a later container (maintenance's `clear`) gets
+    // none, and does not wait for a head start that never comes.
+    if stop.load(Ordering::Relaxed) {
+        return None;
+    }
     let op = mounted_op_dir(body)?;
-    let writers = Writers::start(&transfer.join(op), stop);
+    let writers = Writers::start(&transfer.join(op), stop, WRITE_MAX);
     loop {
-        match writers.head_start() {
+        match writers.head_start(CROSSING_HEAD_START) {
             None => tokio::time::sleep(Duration::from_millis(5)).await,
             Some(Ok(())) => return None,
             Some(Err(why)) => {
@@ -511,21 +529,25 @@ impl Fake {
                                 world.bodies.insert(id.clone(), body.clone());
                                 id
                             };
-                            if let Some(transfer) = &script.fill_op_dir
-                                && let Some(why) = start_writer(&body, transfer, &stopping).await
-                            {
-                                world.lock().unwrap().writers_failed.get_or_insert(why);
-                            }
+                            // What the runtime does first, then the writers:
+                            // planted directories are made without their
+                            // contention, within the create's time.
                             if let Some(transfer) = script.transfer.clone() {
                                 // On a thread for blocking work: the
                                 // runtime's thread, the test's, stays free.
                                 let (plant, trash) = (script.plant_dirs, trash.clone());
+                                let body = body.clone();
                                 let cleared = tokio::task::spawn_blocking(move || {
                                     act_on_op_dir(&body, &transfer, plant, &trash)
                                 })
                                 .await
                                 .expect("the fake's work on the operation directory");
                                 world.lock().unwrap().cleared.extend(cleared);
+                            }
+                            if let Some(transfer) = &script.fill_op_dir
+                                && let Some(why) = start_writer(&body, transfer, &stopping).await
+                            {
+                                world.lock().unwrap().writers_failed.get_or_insert(why);
                             }
                             if script.create_hangs {
                                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -2324,25 +2346,33 @@ async fn a_crossing_whose_operation_directory_keeps_filling_ends_and_says_so() {
     std::fs::create_dir(&from).unwrap();
     std::fs::write(from.join("f"), b"x").unwrap();
     // The shim refuses (1), and meanwhile the runtime user keeps adding
-    // to the operation directory through a descriptor it holds.
+    // to the operation directory through a descriptor it holds; it also
+    // left more directories there than the Hub's removal enters, so that
+    // the Hub gives up by its count, whatever the runner's speed.
+    // Maintenance's `clear` then succeeds (0).
     let fake = Fake::start(Script {
-        codes: vec![1],
+        codes: vec![1, 0],
         fill_op_dir: Some(layout.trees.transfer.clone()),
         transfer: Some(layout.trees.transfer.clone()),
+        plant_dirs: 2 * usize::try_from(transfer::REMOVE_DIRS).unwrap() + 16,
         ..Script::default()
     });
     let m = maint(&fake, &layout);
+    // The crossing's own limit, which its create runs inside: long enough
+    // for the fake's planting and the writers' head start on a slow file
+    // system (the create of [`LIMIT`] once ran out on one).
+    let limit = HEAD_START_TIME + Duration::from_secs(5);
     let started = Instant::now();
     // The crossing ends by its own bound; one that does not fails here,
     // with what it was doing, and does not hang.
     let crossing = tokio::time::timeout(
-        HEAD_START_TIME + transfer::REMOVE_TIME + Duration::from_secs(60),
+        limit + transfer::REMOVE_TIME + Duration::from_secs(60),
         m.cross_in(
             &from,
             &Tree::Bundle(space(), "b1".into()),
             (0, 0),
             LIMITS,
-            LIMIT,
+            limit,
         ),
     )
     .await;
@@ -2352,8 +2382,9 @@ async fn a_crossing_whose_operation_directory_keeps_filling_ends_and_says_so() {
     let err = crossing
         .expect("the crossing did not end by its bound")
         .unwrap_err();
+    // The create within its limit, then the removal within its bound.
     assert!(
-        started.elapsed() < transfer::REMOVE_TIME + Duration::from_secs(10),
+        started.elapsed() < limit + transfer::REMOVE_TIME + Duration::from_secs(10),
         "the removal was bounded"
     );
     match &err {
@@ -2379,17 +2410,15 @@ async fn a_crossing_whose_operation_directory_keeps_filling_ends_and_says_so() {
         .unwrap()
         .mode();
     assert_eq!(mode & 0o777, 0o700);
-    // With the writers stopped, housekeeping removes it: the Hub itself,
-    // or, when what they wrote is more than its bound, maintenance.
+    // With the writers stopped, housekeeping removes it: the Hub gives up
+    // again by its count of directories, and maintenance clears it. (Once
+    // the fake answered 1 to the `clear` too, and the test passed only
+    // when the Hub's own removal ended within its time.)
     std::thread::sleep(Duration::from_millis(100));
     let done = trees::housekeeping(&m).await.unwrap();
     let cleaned = done.op_dirs.clone().expect("a directory was kept");
-    let handed: Vec<_> = done
-        .by_maintenance
-        .iter()
-        .filter(|(_, why)| why.is_none())
-        .collect();
-    assert_eq!(cleaned.removed + handed.len() as u64, 1, "{done:?}");
+    assert_eq!((cleaned.removed, cleaned.kept), (0, 1), "{done:?}");
+    assert_eq!(done.by_maintenance, [(left[0].clone(), None)], "{done:?}");
     assert_eq!(m.transfer().kept(), 0);
     assert!(op_dirs(&layout.trees).is_empty());
 }
@@ -3145,10 +3174,11 @@ fn a_clean_keeps_what_was_counted_while_it_ran() {
     let stop = Arc::new(AtomicBool::new(false));
     // The writers stop also when this test fails.
     let _stop = StopOnDrop(stop.clone());
-    let writers = Writers::start(&left.host_path(), &stop);
+    // Until stopped: the clean must stay at its bound.
+    let writers = Writers::start(&left.host_path(), &stop, u64::MAX);
     std::mem::forget(left);
     let head_start = loop {
-        match writers.head_start() {
+        match writers.head_start(HEAD_START) {
             None => std::thread::sleep(Duration::from_millis(5)),
             Some(done) => break done,
         }

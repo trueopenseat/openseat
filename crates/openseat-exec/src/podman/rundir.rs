@@ -27,9 +27,11 @@ use std::path::Path;
 pub const ENV_FILE: &str = "env";
 /// The name of the exit record in a runtime directory.
 pub const EXIT_FILE: &str = "exit";
-/// The Hub's note of a container it deleted with force: the path of its
-/// scope (C137(2)).
-pub const DELETED_FILE: &str = "hub-deleted";
+/// The directory, in the Hub's data directory, of the Hub's notes of the
+/// containers it deleted with force: one file per instance, named by its
+/// id, holding the path of its scope (C137(2)). It is never mounted in a
+/// container, so a workload can neither remove nor forge a note.
+pub const DELETED_DIR: &str = "podman-deleted";
 
 const ACL_VERSION: u32 = 2;
 const USER_OBJ: u16 = 0x01;
@@ -236,40 +238,76 @@ pub fn remove(parent: &Path, name: &str) -> io::Result<()> {
     crate::hub_dir::remove(parent, name)
 }
 
-/// Notes in the runtime directory `dir` that the Hub deletes its
-/// container with force, with the path of its scope and whether the Hub
-/// read that scope before (`seen`). The file is the Hub's: one of that
-/// name the workload left is removed first.
-pub fn note_deleted(dir: &Path, scope: &str, seen: bool) -> io::Result<()> {
+/// A note's name: an instance's id, one plain component.
+fn note_name(name: &str) -> io::Result<&str> {
+    if name.is_empty() || name.starts_with('.') || name.contains('/') || name.contains('\0') {
+        return Err(io::Error::other("a note's name is not one plain name"));
+    }
+    Ok(name)
+}
+
+/// Notes in the Hub's data directory `data_dir` ([`DELETED_DIR`]) that
+/// the Hub deletes the container of instance `name` with force, with the
+/// path of its scope and whether the Hub read that scope before (`seen`).
+/// Synced, with its directory, before the delete.
+pub fn note_deleted(data_dir: &Path, name: &str, scope: &str, seen: bool) -> io::Result<()> {
+    let name = note_name(name)?;
     if scope.contains('\n') {
         return Err(io::Error::other("a scope's path with a line break"));
     }
-    let fd = open_dir(dir)?;
-    match rustix::fs::unlinkat(&fd, DELETED_FILE, AtFlags::empty()) {
+    let fd = make_dir(data_dir, DELETED_DIR)?;
+    match rustix::fs::unlinkat(&fd, name, AtFlags::empty()) {
         Ok(()) | Err(rustix::io::Errno::NOENT) => {}
         Err(e) => return Err(e.into()),
     }
     let file = rustix::fs::openat(
         &fd,
-        DELETED_FILE,
+        name,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
     )?;
     let text = format!("{} {scope}\n", u8::from(seen));
     let mut file = std::fs::File::from(file);
     io::Write::write_all(&mut file, text.as_bytes())?;
-    file.sync_all()
+    file.sync_all()?;
+    rustix::fs::fsync(&fd)?;
+    Ok(())
 }
 
-/// The note of [`note_deleted`] in `dir`: `None` when there is none. A
-/// note that is not this process's user's (the Hub's), or not one, is an
-/// error: not seen is not gone.
-pub fn read_deleted(dir: &Path) -> io::Result<Option<(String, bool)>> {
+/// The notes directory, when there is one, checked to be the Hub's own.
+fn notes_dir(data_dir: &Path) -> io::Result<Option<OwnedFd>> {
+    let at = open_dir(data_dir)?;
+    let fd = match rustix::fs::openat(
+        &at,
+        DELETED_DIR,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let stat = rustix::fs::fstat(&fd)?;
+    if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
+        return Err(io::Error::other(
+            "the directory of the notes of deletes is not the Hub's alone",
+        ));
+    }
+    Ok(Some(fd))
+}
+
+/// The note of [`note_deleted`] for instance `name`: `None` when there is
+/// none. A note that is not this process's user's (the Hub's), or not
+/// one, is an error: not seen is not gone.
+pub fn read_deleted(data_dir: &Path, name: &str) -> io::Result<Option<(String, bool)>> {
+    let name = note_name(name)?;
     let hub = rustix::process::geteuid().as_raw();
-    let fd = open_dir(dir)?;
+    let Some(fd) = notes_dir(data_dir)? else {
+        return Ok(None);
+    };
     let file = match rustix::fs::openat(
         &fd,
-        DELETED_FILE,
+        name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     ) {
@@ -299,6 +337,26 @@ pub fn read_deleted(dir: &Path) -> io::Result<Option<(String, bool)>> {
         return Err(io::Error::other("the note of the delete is not one"));
     }
     Ok(Some((path.to_owned(), seen)))
+}
+
+/// Removes the note of instance `name`; succeeds when there is none.
+pub fn forget_deleted(data_dir: &Path, name: &str) -> io::Result<()> {
+    let name = note_name(name)?;
+    let Some(fd) = notes_dir(data_dir)? else {
+        return Ok(());
+    };
+    match rustix::fs::unlinkat(&fd, name, AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The instances that have a note.
+pub fn noted_deletes(data_dir: &Path) -> io::Result<Vec<String>> {
+    match notes_dir(data_dir)? {
+        None => Ok(Vec::new()),
+        Some(_) => crate::hub_dir::list(&data_dir.join(DELETED_DIR)),
+    }
 }
 
 /// The access-control list a path has, as the kernel holds it.

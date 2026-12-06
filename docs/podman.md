@@ -448,9 +448,15 @@ refusal is `backend.runtime_refused`, and a socket that does not answer
     the protection stays pending and `allow` refused. Without a listener
     of the Hub (the host's addresses cannot be read, or none can be
     bound) nothing is judged either: the metadata addresses alone do not
-    show that the host is closed. The memory probe counts as limited only
-    when Podman says its own container was killed for memory (exit 137
-    and `OOMKilled`); any other end leaves the protection pending.
+    show that the host is closed. The memory probe's first process
+    allocates nothing: a child takes the memory and reports each MiB it
+    holds, and the probe counts as limited when that child was killed
+    after it held at least half the limit and the `oom_kill` count of the
+    probe's own cgroup rose meanwhile. Podman 4.9.3 did not set
+    `OOMKilled` for a probe killed at its limit; it is taken only when the
+    whole probe was killed (exit 137, no answer). Any other end leaves the
+    protection pending, and its reason carries the probe's answer and
+    Podman's state of the probe.
     The fs probes and the conformance suite's placed paths show that
     another space's files are not mounted in a container, not that the
     kernel would refuse them; the refusal is shown only by the probe
@@ -525,10 +531,13 @@ removes; they are not in the container's configuration.
 exited or does not know it. When its conmon process is gone, the Hub
 deletes the container and counts the instance lost only once its scope
 has no process left; until then it is "not decided", and nothing replaces
-it. Before such a delete a note of its scope goes into the instance's
-runtime directory, so that a Hub started later still waits for that
-scope instead of taking the missing container as gone; an access list
-or a note that cannot be read is "not decided" too. An API that does not answer loses nothing. When the runtime user's
+it. Before such a delete a note of its scope goes into
+`podman-deleted/<instance id>` in the Hub's data directory, which no
+container mounts, so that a Hub started later still waits for that
+scope instead of taking the missing container as gone; the housekeeping
+removes the note with the runtime directory once the scope is empty. An
+access list or a note that cannot be read is "not decided" too. An API
+that does not answer loses nothing. When the runtime user's
 manager restarted (the socket is served by another process than before),
 the backend looks at every instance again in the same way, and the note
 says so with the command below: one whose conmon still runs is kept,

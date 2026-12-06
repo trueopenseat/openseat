@@ -536,7 +536,7 @@ process in the container could shape:
 | `write`: the error number (such as `EROFS`) | `open`: whether a path exists and what it is |
 | `cpu`: `cpu.max` from the cgroup file system | `connect`: a process in the container could listen on the socket |
 | `links`: the interfaces, from `sysfs` | `net`: a process in the container could listen on the address |
-| `alloc` and `fork`: the limits, though other processes of the same container count against them | `selftest`: `os_release` and the program's `--version` |
+| `alloc`, `memory` and `fork`: the limits, though other processes of the same container count against them; `memory`'s `oom_kill` count from the container's own cgroup | `selftest`: `os_release` and the program's `--version` |
 
 **Maintenance.** A finished tree and a tree given to a space lose their
 access control lists (both kinds). A tree with an extended attribute in
