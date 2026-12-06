@@ -1238,10 +1238,10 @@ without its value. The operator changes the server, the role or the
 environment as the message says: the Hub takes its connection only from
 the `[database]` table and the password file.
 
-`backup` answers with this code on PostgreSQL in this release: back the
-database up with `pg_dump`, and the data directory and the keys as for
-SQLite. A build of the Hub made without the feature `postgres` refuses
-`database.kind = "postgres"` with this code as well.
+A build of the Hub made without the feature `postgres` refuses
+`database.kind = "postgres"` with this code as well, and so does
+`db copy` asked to copy from PostgreSQL to SQLite, which is not built in
+this release.
 
 ## Integrations and Git sources
 

@@ -28,9 +28,9 @@ allow_insecure_cookies = false
 # PostgreSQL 15 or newer, write the table as below, with the defaults
 # shown. There is no `password` key: the password is
 # read from password_file only, which the Hub's user owns and nobody else
-# can read. See docs/postgres.md. This release reads and checks the table
-# and then refuses to start on PostgreSQL: a later part of stage 5 lets
-# the Hub use it.
+# can read. See docs/postgres.md. An installation on SQLite moves to
+# PostgreSQL with `openseat-hub db copy` (docs/upgrade.md, "Moving to
+# PostgreSQL").
 #   [database]
 #   kind = "postgres"
 #   host = "db.example.com"          # or the directory of a Unix socket
