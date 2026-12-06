@@ -1654,14 +1654,23 @@ s_CUJ() {
   gate_open s-seen seen
   # Step 4 and 5: nothing needs the old id; its keep tag is gone, and the
   # operator's prune removes it.
-  if ! gate_wait t-unneeded "$pid"; then
+  # The Hub's clean-up removes the keep tag on its own time once nothing
+  # needs the id: up to five minutes.
+  local waited=0
+  if gate_wait t-unneeded "$pid"; then
+    while tags_of "$old" | grep -q "$KEEP_REPO:" && [ "$waited" -lt 300 ]; do
+      sleep 5
+      waited=$((waited + 5))
+    done
+  fi
+  if [ ! -e "$GATES/t-unneeded" ]; then
     res CUJ-HUB-UNKEPT FAIL "the test did not open the gate t-unneeded: $(panics cuj)"
   elif tags_of "$old" | grep -q "$KEEP_REPO:"; then
-    res CUJ-HUB-UNKEPT FAIL "$old keeps a keep tag once nothing needs it: $(tags_of "$old")"
+    res CUJ-HUB-UNKEPT FAIL "$old keeps a keep tag $waited s after nothing needs it: $(tags_of "$old")"
   elif ! tags_of "$new" | grep -q "$KEEP_REPO:$new"; then
     res CUJ-HUB-UNKEPT FAIL "the new id has no keep tag: $(tags_of "$new")"
   else
-    res CUJ-HUB-UNKEPT PASS "the old id's tags: '$(tags_of "$old")'; the new id's: $(tags_of "$new")"
+    res CUJ-HUB-UNKEPT PASS "after $waited s the old id's tags: '$(tags_of "$old")'; the new id's: $(tags_of "$new")"
   fi
   if [ -n "$(on_image "$old" | tr -d ' ')" ]; then
     res CUJ-HUB-GONE FAIL "containers still hold $old: $(on_image "$old")"

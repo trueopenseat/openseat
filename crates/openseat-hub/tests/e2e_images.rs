@@ -335,19 +335,26 @@ fn current_is(entry: &serde_json::Value, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The ids the Hub's store says the kind must keep.
-fn needed(hub: &Hub) -> Result<Vec<String>, String> {
+/// The ids the Hub's store says the kind must keep. The store is the
+/// Hub's alone while it runs (its SQLite file is held), so the Hub is
+/// stopped for the read and started again; its instances outlive it.
+fn needed(hub: &mut Hub) -> Result<Vec<String>, String> {
+    hub.stop();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
     let path = hub.config_path();
-    runtime.block_on(async move {
-        let store = common::store_of(&path).await;
-        let ids = store.images_needed().await.map_err(|e| e.to_string());
-        store.close().await;
-        ids
-    })
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(async move {
+            let store = common::store_of(&path).await;
+            let ids = store.images_needed().await.map_err(|e| e.to_string());
+            store.close().await;
+            ids
+        })
+    }));
+    start(hub)?;
+    read.map_err(|_| "the Hub's store could not be read while the Hub was stopped".to_owned())?
 }
 
 /// Whether the store's list holds `id`.
@@ -473,7 +480,7 @@ fn the_operator_patches_an_image_through_a_running_hub() {
     });
     // CUJ-HUB-NEEDED-OLD: the store needs the first id.
     checks.check("CUJ-HUB-NEEDED-OLD", || {
-        let ids = needed(&hub)?;
+        let ids = needed(&mut hub)?;
         if !needs(&ids, &old) {
             return Err(format!("the store's ids needed lack {old}: {ids:?}"));
         }
@@ -516,7 +523,7 @@ fn the_operator_patches_an_image_through_a_running_hub() {
         if older["spaces"] != 2 {
             return Err(format!("{old} should have both spaces on it: {entry}"));
         }
-        let ids = needed(&hub)?;
+        let ids = needed(&mut hub)?;
         if !needs(&ids, &old) {
             return Err(format!("the store's ids needed lack {old}: {ids:?}"));
         }
@@ -603,7 +610,7 @@ fn the_operator_patches_an_image_through_a_running_hub() {
                 "{old} should show no space and its retained versions: {entry}"
             ));
         }
-        let ids = needed(&hub)?;
+        let ids = needed(&mut hub)?;
         if !needs(&ids, &old) || !needs(&ids, &new) {
             return Err(format!(
                 "the store's ids needed should hold both ids: {ids:?}; `admin images`: {entry}"
@@ -634,13 +641,18 @@ fn the_operator_patches_an_image_through_a_running_hub() {
         start(&mut hub)?;
         let entry = wait(LONG, || {
             let entry = listed(&hub)?;
-            let ids = needed(&hub)?;
-            Ok((older(&entry, &old).is_none() && !needs(&ids, &old)).then_some((entry, ids)))
+            Ok(older(&entry, &old).is_none().then_some(entry))
         })
         .map_err(|why| format!("{why} / the Hub's log ends: {}", log_tail(&hub, 40)))?;
+        let ids = needed(&mut hub)?;
+        if needs(&ids, &old) {
+            return Err(format!(
+                "`admin images` no longer lists {old}, but the store's ids needed hold it: \
+                 {ids:?}; `admin images`: {entry}"
+            ));
+        }
         Ok(format!(
-            "`admin images`: {}; the store's ids needed: {:?}",
-            entry.0, entry.1
+            "`admin images`: {entry}; the store's ids needed: {ids:?}"
         ))
     });
     gates.open("t-unneeded", &old);
