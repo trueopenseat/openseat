@@ -98,7 +98,25 @@ fn tool_or_skip(name: &'static str, variable: &str, what: &str) -> Option<Tool> 
 }
 
 fn quarto_or_skip(what: &str) -> Option<Tool> {
+    if left_out_without_tools(what, "Quarto") {
+        return None;
+    }
     tool_or_skip("quarto", QUARTO_VARIABLE, what)
+}
+
+/// Whether a test of a document tool is left out because the backend is
+/// `podman`: there a run takes its tools from the record of its image's id
+/// (C138(4)), not from the host, and the test image holds no Quarto and no
+/// Pandoc; a test that needs one of them runs where the job has it, as on
+/// the other kinds (C46).
+fn left_out_without_tools(what: &str, tool: &str) -> bool {
+    common::left_out_on_podman(
+        &format!(
+            "{what}: {tool} comes from the image's record on this kind, and the test image \
+             holds no {tool}"
+        ),
+        "C138(4)",
+    )
 }
 
 fn append_config(hub: &Hub, text: &str) {
@@ -145,6 +163,12 @@ struct R {
 /// On systemd it is the R of the helper's configuration, which the Hub
 /// lists already.
 fn r_or_skip(what: &str) -> Option<R> {
+    if common::left_out_on_podman(
+        &format!("{what}: R environments are refused on this kind until an R image was tried"),
+        "C108",
+    ) {
+        return None;
+    }
     let first = if common::test_backend() == common::TestBackend::Systemd {
         common::host_config().interpreters.r.first().map(|r| R {
             version: r.version.clone(),
@@ -1397,6 +1421,9 @@ fn a_quarto_document_with_r_is_restored_rendered_and_served() {
 #[test]
 fn an_r_markdown_document_is_restored_rendered_and_served() {
     let what = "the R Markdown test";
+    if left_out_without_tools(what, "Pandoc") {
+        return;
+    }
     let Some(pandoc) = tool_or_skip("pandoc", PANDOC_VARIABLE, what) else {
         return;
     };

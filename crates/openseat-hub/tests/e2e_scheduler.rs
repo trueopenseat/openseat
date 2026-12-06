@@ -146,6 +146,9 @@ impl World {
             common::TestBackend::Systemd => {
                 common::fresh_systemd_config(port, "mode = \"subdomain\"\ndomain = \"apps.test\"\n")
             }
+            common::TestBackend::Podman => {
+                common::fresh_podman_config(port, "mode = \"subdomain\"\ndomain = \"apps.test\"\n")
+            }
         };
         // On Postgres when `OPENSEAT_TEST_POSTGRES` names a server (5.1-C2).
         // Its `database.password_file` is a credential file, which a Hub on
@@ -153,7 +156,7 @@ impl World {
         // (C50): lifted there, as `common` does for every Hub of the tests.
         let database = openseat_store::testing_postgres::database_table_for(dir.path());
         let lifted =
-            if database.is_empty() || common::test_backend() == common::TestBackend::Systemd {
+            if database.is_empty() || common::test_backend() != common::TestBackend::Process {
                 ""
             } else {
                 "\n[safeguards]\nallow_unprotected = true\n"
@@ -277,11 +280,12 @@ impl World {
     }
 }
 
-/// On the systemd backend the tests share the helper's data directory,
-/// and its units outlive the Hub: this test's spaces go.
+/// On the systemd and podman backends the tests share one data
+/// directory, and units and containers outlive the Hub: this test's spaces
+/// go.
 impl Drop for World {
     fn drop(&mut self) {
-        if common::test_backend() == common::TestBackend::Systemd {
+        if common::test_backend() != common::TestBackend::Process {
             common::delete_spaces_at(self.port, "localhost", &self.token);
         }
         // The Hub stops as the service does, and its database is closed

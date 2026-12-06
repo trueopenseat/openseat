@@ -1227,6 +1227,18 @@ package as it was before the set-up (ZU1).
     checks (section `LIVE`, `CUJ-*` lines). `detect-interpreters
     --image` was not run on any image.
 
+*   CUJ-C3 through a running Hub (piece 4.3-L, C141(5)): `admin images`,
+    `admin rebuild --image`, the store's ids needed and the keep tags
+    against a real `podman image prune`, step by step as above. The
+    Hub's test `e2e_images` and the section `CUJ` of
+    `tests/research/podman-43f.sh` (`CUJ-HUB-*` lines) hold the checks;
+    they have not run yet.
+
+*   The neutral suite on this backend (piece 4.3-L): the end-to-end tests
+    of the Hub with `OPENSEAT_TEST_BACKEND=podman`, section `NEUTRAL`
+    (`NEUTRAL-*` lines); what it leaves out, and why, is in
+    [platforms.md](./platforms.md). It has not run yet.
+
 *   Moves (piece 4.3-K) on a real host: a space with data moved from
     `systemd` to `podman` and back, the refusals of each side, and the
     count and room before the stop. They were tried against the fake

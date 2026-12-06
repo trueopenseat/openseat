@@ -29,7 +29,8 @@ name no mechanism: `e2e_fastapi`, `e2e_sessions`, `e2e_per_user`,
 `e2e_jobs`, `e2e_hub_socket`, `e2e_unstable_parts`, `e2e_variants`,
 `e2e_scheduler` and `e2e_rebuild`. They take their backend from `OPENSEAT_TEST_BACKEND`:
 unset, `process`; `systemd` on a host that `scripts/host-tests.sh` set
-up; any other value fails them and names the variable. Locally and in
+up; `podman` on a host with the `podman` kind's set-up (below); any
+other value fails them and names the variable. Locally and in
 the `check` job of `ci.yml` they run on `process`, as before.
 `scripts/host-tests.sh` runs them on `systemd` as the Hub's user, one
 test at a time: after the host tests by default, or alone with the name
@@ -43,6 +44,38 @@ user) prints `SKIPPED (names a mechanism)` and what it is; nothing else is
 skipped without saying so. The R and Quarto parts run where the job has
 the tool, as in the other tests. What the neutral suite showed on each
 platform is not in the table above until a run shows it.
+
+**The neutral suite on `podman`** (piece 4.3-L). The `podman` job of
+`platforms.yml`, on Ubuntu 24.04 on x86_64 and on aarch64, runs it with
+`OPENSEAT_TEST_BACKEND=podman` through `scripts/podman-tests.sh` (the
+section `NEUTRAL` of `tests/research/podman-43f.sh`), after the kind's
+set-up and the test image. The tests run as the Hub's user, one at a
+time, each under a time limit, on a configuration the script writes: the
+`podman` backend `pod` and the test image, in a data directory of their
+own. Each test empties that directory first but keeps what the kind
+keeps of the host there (the entries whose names begin with `podman-`),
+since the environments and containers it names outlive a Hub. The job
+prints one line per test, and for a failed test its panics, the end of
+its output and of its Hub's log, and the runtime's containers and events
+of its time. What runs on `podman`, and what is left out by which
+decision:
+
+| File | On `podman` |
+| --- | --- |
+| `e2e_fastapi` | Runs. The parts that name the testing backend are skipped by name (C46). |
+| `e2e_sessions` | Runs, but for the look into the environments' directories, which the kind keeps in its own trees (skipped by name). |
+| `e2e_per_user`, `e2e_hub_socket`, `e2e_variants`, `e2e_scheduler`, `e2e_rebuild` | Run. The parts that speak on a Hub socket as the space's user are skipped by name (C46). |
+| `e2e_unstable_parts` | Runs, but for the build step of a content type: the kind refuses a type's own build steps when the deployment is planned (C138(10)). |
+| `e2e_jobs` | Runs, but for R (C108: R environments are refused on this kind) and for Quarto and Pandoc (C138(4): a run's tools come from its image's record, and the test image has neither). The parts that wait for files of the test's directory are skipped by name (C46). |
+
+A part left out prints `LEFT OUT on podman (<decision>): <what>`; the
+job prints each such line again. The test image has bash for the
+scripts. The same job runs CUJ-C3 through a running Hub (the test
+`e2e_images`, section `CUJ`): the images are built in the job from the
+test image, and the operator's Podman commands are the script's. The
+job is not required (`continue-on-error`) until its hosted run passes.
+The `check` job's step that shows that an unknown test backend fails the
+suite uses the name `nonesuch`.
 
 The `process` backend is the testing backend: content runs as the Hub's
 own user with no sandbox, and there is no bubblewrap. A Hub with it
