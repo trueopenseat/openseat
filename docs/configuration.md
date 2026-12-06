@@ -63,10 +63,12 @@ command that opens the database (`serve`, `check`, `init-admin`,
 `backup`, `rotate-keys`, `backend open`, `backend assign`) makes the
 checks below first; it never falls back to SQLite. One Hub at a time uses
 a database: [postgres.md](./postgres.md#two-hubs-on-one-database) says
-what a second Hub, and a command that writes while a Hub runs, do. Moving
-an installation from SQLite, and `backup` on PostgreSQL, come in a later
-part of stage 5; [postgres.md](./postgres.md) says how to prepare a
-server.
+what a second Hub, and a command that writes while a Hub runs, do. An
+installation on SQLite moves with `db copy`, and `backup` on PostgreSQL
+prints the `pg_dump` command for the database
+([postgres.md](./postgres.md#moving-from-sqlite)); the copy back to
+SQLite comes in a later part of stage 5. [postgres.md](./postgres.md)
+says how to prepare a server.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |

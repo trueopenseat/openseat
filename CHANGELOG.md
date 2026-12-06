@@ -7534,3 +7534,14 @@ point; these are the ones of the lease and the work gate.
   check of 5 seconds is gone from the test of a Hub started during a
   copy.
 - Docs: `postgres.md`, `upgrade.md`, `cli.md`, `troubleshooting.md`.
+
+### Stage 5, piece 5.1-D1: changed after the hosted CI of the join
+
+- The neutral suite (`tests/e2e_fastapi.rs`) on PostgreSQL: `backup`
+  succeeds, writes the keys, `layout_version` and `database.toml` with
+  mode 0600 and without the password, prints the `pg_dump` command under
+  `umask 077` without the rows of `leases`, and refuses a second time into
+  the same directory. It said that `backup` refuses until 5.1-D1.
+- Docs that still said `backup` on PostgreSQL and moving from SQLite come
+  later: `install.md`, `configuration.md`, `troubleshooting.md`
+  (`storage.database_unsupported`).
