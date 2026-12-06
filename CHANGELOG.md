@@ -6199,7 +6199,14 @@ The `podman` kind after its first review (C134).
   keeps the set-up in place (`OS_S0B_KEEP=1`), waits for the runtime
   user's manager and socket, writes a configuration the parser takes,
   and fails each check whose command failed. The test image builds its
-  set-user-id program from C (`tests/images/setuid-id.c`).
+  set-user-id program from C (`tests/images/setuid-id.c`). After its
+  first run on the CI job: it installs the system-call filter beside the
+  shim (`/usr/lib/openseat/seccomp.json`, checked against its pin); it
+  judges the shim static as `build-release.sh` does (`readelf`, and
+  `selftest`), since `ldd` answers 0 for a static-pie program; every check
+  that runs `check` first requires that the backend was established
+  (DELEGATE also passes on a refusal that names the controller not
+  delegated); and a failed check prints its log.
 - Tests:
   - New in `crates/openseat-exec/tests/podman_fake.rs`:
     `the_packaged_unit_with_a_live_instance_deletes_nothing`,
