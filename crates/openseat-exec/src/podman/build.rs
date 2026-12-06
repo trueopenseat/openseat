@@ -896,21 +896,22 @@ impl PodmanBackend {
     }
 
     /// Reserves, once per process, the ids builds before it may still use
-    /// (C138(8)): those of notes and of build containers.
-    async fn reserve_left(&self, live: &Live) -> Result<()> {
+    /// (C138(8)): those of notes and of build containers. Before any id is
+    /// lent, also to the probes (C138(7)): a listing that fails is an
+    /// error, never "nothing left".
+    pub(super) async fn reserve_left(&self, client: &crate::podman::api::Client) -> Result<()> {
         if self.builds.left_known() {
             return Ok(());
         }
-        let left = self.left_uids(live).await?;
+        let left = self.left_uids(client).await?;
         self.builds.set_left(left);
         Ok(())
     }
 
     /// The ids notes and build containers name.
-    async fn left_uids(&self, live: &Live) -> Result<BTreeSet<u32>> {
+    async fn left_uids(&self, client: &crate::podman::api::Client) -> Result<BTreeSet<u32>> {
         let mut left: BTreeSet<u32> = self.notes()?.iter().map(|n| n.uid).collect();
-        let listed = live
-            .client
+        let listed = client
             .list(ROLE_LABEL, "build")
             .await
             .map_err(|e| self.api_error("the build containers cannot be listed", &e))?;
@@ -1026,7 +1027,7 @@ impl PodmanBackend {
                 format!("the image `{}` cannot be used: {why}", record.entry.name),
             )
         })?;
-        self.reserve_left(&live).await?;
+        self.reserve_left(&live.client).await?;
         let slot = self
             .settings
             .slots
@@ -1665,7 +1666,7 @@ impl PodmanBackend {
             }
         }
         // The ids builds before this process may still use, read anew.
-        match self.left_uids(live).await {
+        match self.left_uids(&live.client).await {
             Ok(left) => {
                 let mine = lock(&self.builds.uids).clone();
                 self.builds

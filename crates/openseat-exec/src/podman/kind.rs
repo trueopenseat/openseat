@@ -999,7 +999,12 @@ impl PodmanBackend {
             ))
         })?;
         // The probes shaped as a build run as an id no build holds
-        // (C138(7)), held until establishment ends.
+        // (C138(7)), held until establishment ends; the ids builds before
+        // a restart left are reserved first, and a listing that fails
+        // leaves the establishment undecided (not seen is not gone).
+        self.reserve_left(&checked.client)
+            .await
+            .map_err(|e| refusal(Refusal::Unavailable(e.message)))?;
         let build_loan = self.builds.lend_uid(self.settings.podman.build_uids);
         let manager_cgroup =
             (self.host.show)(format!("user@{runtime_uid}.service"), "ControlGroup")

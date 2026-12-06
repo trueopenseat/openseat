@@ -683,9 +683,14 @@ start removes what it made. A build's id and slot are let go last, once
 its containers are confirmed gone and what it made is removed; until
 then another build takes the next id. After a restart, the ids that
 notes and build containers still name are reserved until the
-housekeeping has removed them. The housekeeping also deletes again a
-build container whose delete failed, and sweeps the projects, socket
-directories and logs of builds that no note names. Instances mount the
+housekeeping has removed them; they are read before any id is lent,
+also to the establishment's probes shaped as a build, and when they
+cannot be read the establishment is undecided. The housekeeping also
+deletes again a build container whose delete failed, and sweeps the
+projects, socket directories and logs of builds that no note names. A
+build's scratch tree is made after its note is written and the note is
+removed after the scratch tree, so each scratch tree has a note to find
+it by. Instances mount the
 environment read-only.
 
 A record of an environment that cannot be read, or an answer of
