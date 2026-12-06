@@ -641,6 +641,11 @@ does not list. The operator installs the tool and names it in a
 `[[tools.installed]]` table of `hub.toml`, then restarts the Hub.
 `openseat-hub check` lists the tools it found. See [Jobs](jobs.md).
 
+On a `podman` backend this code also refuses, when the deployment is
+planned, a content type that runs build steps of its own: the backend does
+not run them in this release. Deploy that content on a backend of another
+kind. See [Podman](podman.md).
+
 ### `plan.mode_unsupported`
 
 HTTP none. Fault: operator.
@@ -1936,14 +1941,20 @@ HTTP 409. Fault: operator.
 
 The image a deployment chose is recorded as unusable: the Hub's
 self-test container could not run in it, an interpreter the
-configuration names is missing or reports another version, its
-architecture is not the host's, or its configuration carries a label
-under the prefix `openseat.`. `openseat admin images` shows the reason.
-Fix the image or its `[[images]]` entry, then restart the Hub or run
-`openseat-hub check`: a new image id is examined again. An R environment
-on a `podman` backend is refused with this code too in this release: no
-R image has been tried with the backend yet. Deploy R content on a
-backend of another kind.
+configuration names is missing or reports another version, the
+runtime's inspect gives it another architecture or system than the
+host's, or its configuration carries a label under the prefix
+`openseat.`. `openseat-hub check` shows the reason. The verdict is stored
+with the image id and the `[[images]]` entry as it was when the id was
+first seen: fix the image and build it again (a new id, examined when the
+Hub next starts or deploys), and list it in `[[images]]`. A changed entry
+for an id already recorded does not change its record; `check` says so.
+`openseat-hub check --again` examines every id again but stores nothing.
+Two entries that resolve to one id are refused with this code, naming
+both. An R environment on a `podman` backend is refused with this code
+too in this release, when the deployment is planned: no R image has been
+tried with the backend yet. Deploy R content on a backend of another
+kind.
 
 ### `backend.image_missing`
 
@@ -1952,10 +1963,10 @@ HTTP 503. Fault: operator.
 The runtime does not have the image a deployment chose, or no longer
 has an image id that a version needs: it was never loaded as the runtime
 user, or someone removed it (`podman rmi`, `podman image prune -a`). The Hub never pulls
-and never removes images. The space shows `platform_changed` with the
-detail `image_missing`. Load the image again with the same id
-(`podman load` keeps the id), or rebuild the spaces onto the current image
-with `openseat admin rebuild --image <name>`.
+and never removes images. A build or a start that needs the id is
+refused with this code, also for an environment that was built before.
+Load the image again with the same id (`podman load` keeps the id), or
+deploy again so that a current image is chosen.
 
 ### `backend.runtime_unavailable`
 

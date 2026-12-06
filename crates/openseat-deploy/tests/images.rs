@@ -48,6 +48,8 @@ fn image(name: &str, c: char, python: &[&str]) -> FoundImage {
         },
         tools: BTreeMap::from([("uv".to_owned(), uv_dir)]),
         r_platform: None,
+        undecided: false,
+        notes: Vec::new(),
     }
 }
 
@@ -211,4 +213,84 @@ async fn a_backend_without_images_chooses_none() {
     assert_eq!(deployed.state, DeploymentState::Succeeded);
     assert_eq!(hub.active_version(space.id).await.image_id, None);
     assert!(hub.store.images(DEFAULT).await.unwrap().is_empty());
+}
+
+/// A new `plumber` space.
+async fn plumber_space(hub: &Hub) -> openseat_store::model::Space {
+    hub.deployer
+        .ensure_space(&"sales".parse().unwrap(), "plumber", None, None, hub.user)
+        .await
+        .unwrap()
+        .0
+}
+
+/// A `plumber` bundle: R, with its lockfile naming R 4.4.1.
+const PLUMBER_PROJECT: &str =
+    "schema_version = 1\n\n[space]\nname = \"sales\"\ntype = \"plumber\"\n";
+const PLUMBER_R: &str = "#* @get /\nfunction() \"hello\"\n";
+const RENV_LOCK: &str = r#"{
+  "R": {"Version": "4.4.1", "Repositories": [{"Name": "CRAN", "URL": "https://cloud.r-project.org"}]},
+  "Packages": {"plumber": {"Package": "plumber", "Version": "1.2.1", "Source": "Repository", "Repository": "CRAN"}}
+}"#;
+
+/// [4.3-G, C138(10)] An R bundle on a backend with images (the `podman`
+/// kind's rule) fails when the deployment is planned, with
+/// `backend.image_unusable` and a message that says why, never late at
+/// the build; nothing is prepared. Mutation caught: R planned on the
+/// image and refused only by the build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_r_bundle_on_a_backend_with_images_is_refused_at_plan() {
+    let hub = Hub::new().await;
+    let mut with_r = image("r", 'a', &["3.12"]);
+    with_r.interpreters.r = vec![Interpreter {
+        version: "4.4".into(),
+        path: "/usr/lib/R/bin".into(),
+    }];
+    hub.fake.set_images(vec![with_r]);
+    let space = plumber_space(&hub).await;
+    let files = vec![
+        ("openseat.toml", PLUMBER_PROJECT),
+        ("plumber.R", PLUMBER_R),
+        ("renv.lock", RENV_LOCK),
+    ];
+    let begun = hub.begin(space.id, &files).await;
+    let ended = hub.finish(begun.id).await;
+    let body = hub
+        .assert_failed(&ended, ErrorCode::BackendImageUnusable, Phase::Plan)
+        .await;
+    assert!(
+        body.message
+            .contains("R environments are not built on a `podman` backend"),
+        "{}",
+        body.message
+    );
+    assert!(hub.fake.prepared().is_empty());
+}
+
+/// [4.3-G, C138(10)] A lockfile that names its language without a version
+/// needs an image with that language: an R bundle whose `renv.lock` gives
+/// no version, on a backend whose images have only Python, is
+/// `restore.interpreter_unavailable` at plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_language_without_a_version_needs_an_image_with_it() {
+    let hub = Hub::new().await;
+    hub.fake.set_images(vec![image("py", 'a', &["3.12"])]);
+    let space = plumber_space(&hub).await;
+    let lock = RENV_LOCK.replace("\"Version\": \"4.4.1\", ", "");
+    let files = vec![
+        ("openseat.toml", PLUMBER_PROJECT),
+        ("plumber.R", PLUMBER_R),
+        ("renv.lock", lock.as_str()),
+    ];
+    let begun = hub.begin(space.id, &files).await;
+    let ended = hub.finish(begun.id).await;
+    let body = hub
+        .assert_failed(
+            &ended,
+            ErrorCode::RestoreInterpreterUnavailable,
+            Phase::Plan,
+        )
+        .await;
+    assert!(body.message.contains("R interpreter"), "{}", body.message);
+    assert!(hub.fake.prepared().is_empty());
 }

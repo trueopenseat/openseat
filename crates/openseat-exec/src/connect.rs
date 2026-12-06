@@ -532,6 +532,9 @@ mod tests {
             // what a container can connect to.
             "openseat-shim/src/relay.rs",
             "openseat-shim/src/probe.rs",
+            // And the build's log, written to the socket the Hub listens
+            // on for it (C138(1)), when `--log` names one.
+            "openseat-shim/src/exec.rs",
         ];
         let needles = [
             "UnixStream::connect",

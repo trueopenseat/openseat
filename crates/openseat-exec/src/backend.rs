@@ -535,11 +535,18 @@ pub struct FoundImage {
     pub state: openseat_types::api::images::ImageState,
     /// Why it is unusable.
     pub reason: Option<String>,
-    /// The interpreters, tools and `r_platform` configured for it now
-    /// (piece 4.3-G): what the Hub records when it first sees the id.
+    /// The interpreters, tools and `r_platform` of the id: as configured
+    /// when the kind first saw the id (C81, C138(4)), which the Hub records
+    /// when it first sees the id.
     pub interpreters: openseat_types::config::InterpretersConfig,
     pub tools: std::collections::BTreeMap<String, PathBuf>,
     pub r_platform: Option<String>,
+    /// The self-test could not run, so nothing is decided: the image is not
+    /// chosen now, and the Hub records nothing of it (C138(4)).
+    pub undecided: bool,
+    /// What the operator should know: the configuration now says
+    /// otherwise than the id's record (C138(4)).
+    pub notes: Vec<String>,
 }
 
 /// What a plan on an image needs of it (stage 4.3): its id, which enters
@@ -1374,6 +1381,19 @@ pub trait Environments: Send + Sync + 'static {
         bundle: &str,
         image: &ImageUse,
     ) -> Result<EnvironmentSpec>;
+
+    /// What the kind refuses of a plan on an image, asked when the
+    /// deployment is planned, before anything is planned on the image, so
+    /// that the refusal has the plan's phase and the cause's code
+    /// (C138(10)). Nothing, for a kind that builds whatever it plans.
+    fn refused_on_image(
+        &self,
+        plan: &EnvironmentPlan,
+        steps: &[openseat_types::plan::PlanStep],
+    ) -> Result<()> {
+        let _ = (plan, steps);
+        Ok(())
+    }
 
     /// Whether the finished environment was built for another platform
     /// than this host's. `None` when there is no finished environment.

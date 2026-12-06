@@ -63,7 +63,11 @@
 #            in it through the relay and the proxy (ENV-BUILD), finished
 #            read-only, recorded and reused (ENV-RECORD) and removed
 #            (ENV-REMOVE); an image the runtime does not hold has no id
-#            (IMG-MISSING) and no pull happened (IMG-NOPULL). The suite's
+#            and a build naming it fails with `backend.image_missing`
+#            (IMG-MISSING), and no pull happened (IMG-NOPULL: Podman's events
+#            of the test's window, after a control that a pull of an archive
+#            is seen there); the builds have probes of their own
+#            (BUILD-PROBES). The suite's
 #            test `images_and_a_python_build_on_the_real_podman` prints
 #            one `F43-CHECK|<check>|<detail>` line per check that passed;
 #            a check it did not reach is a FAIL with its panic
@@ -593,6 +597,27 @@ s_READ() {
   fi
 }
 
+# The control of IMG-NOPULL: a pull from an archive of the test image, as
+# the runtime user, is seen in Podman's events of its window. Prints
+# `seen`, or why not.
+pull_control() {
+  local dir start stop seen
+  dir=$(asrt mktemp -d) || { echo "no directory for the archive"; return; }
+  if ! pm save -q -o "$dir/image.tar" "$IMAGE" > /dev/null 2>&1; then
+    asrt rm -rf "$dir"
+    echo "the image could not be saved"
+    return
+  fi
+  start=$(date +%s)
+  pm pull -q "docker-archive:$dir/image.tar" > /dev/null 2>&1
+  sleep 1
+  stop=$(( $(date +%s) + 1 ))
+  seen=$(pm events --stream=false --since "$start" --until "$stop" --filter event=pull \
+    --format '{{.Name}}' 2>&1 | head -n 1)
+  asrt rm -rf "$dir"
+  if [ -n "$seen" ]; then echo seen; else echo "no event between $start and $stop"; fi
+}
+
 s_ENV() {
   sec "ENV: images and a Python environment (piece 4.3-G)"
   write_config
@@ -600,27 +625,40 @@ s_ENV() {
     res ENV FAIL "the test was not built"
     return
   fi
-  local since check line
+  local since until check line failed
   since=$(date +%s)
   suite env images_and_a_python_build_on_the_real_podman --nocapture || true
   if grep -q '^skipped' "$WORK/env.log"; then
     res ENV FAIL "the test was skipped: $(grep -m1 '^skipped' "$WORK/env.log")"
     return
   fi
-  for check in IMG-PRESENT IMG-SELFTEST ENV-BUILD ENV-RECORD ENV-REMOVE IMG-MISSING; do
-    line=$(grep -m1 "^F43-CHECK|$check|" "$WORK/env.log" | cut -d'|' -f3-)
+  until=$(date +%s)
+  for check in BUILD-PROBES IMG-PRESENT IMG-SELFTEST ENV-BUILD ENV-RECORD ENV-REMOVE IMG-MISSING; do
+    # Anywhere on a line: the harness's `test … ` may stand before it.
+    line=$(grep -m1 -o "F43-CHECK|$check|.*" "$WORK/env.log" | cut -d'|' -f3-)
+    failed=$(grep -m1 -o "F43-FAILED|$check|.*" "$WORK/env.log" | cut -d'|' -f3-)
     if [ -n "$line" ]; then
       res "$check" PASS "$line"
+    elif [ -n "$failed" ]; then
+      res "$check" FAIL "$failed"
     else
       res "$check" FAIL "not reached: $(panics env)"
     fi
   done
-  # Podman writes a pull to the journal; none may have happened.
-  if journalctl -q --since "@$since" _UID="$(ruid)" PODMAN_EVENT=pull -o export 2>/dev/null \
-    | grep -q '^PODMAN_EVENT=pull'; then
-    res IMG-NOPULL FAIL "the runtime's journal shows a pull"
+  # No pull in the test's window, as Podman's events say; the control
+  # first shows that a pull would be seen there (C138(7)).
+  local control pulls
+  control=$(pull_control)
+  if [ "$control" != seen ]; then
+    res IMG-NOPULL FAIL "the control: a pull is not seen in Podman's events ($control)"
   else
-    res IMG-NOPULL PASS "no pull in the runtime's journal since the test began"
+    pulls=$(pm events --stream=false --since "$since" --until "$until" --filter event=pull \
+      --format '{{.Name}}' 2>&1)
+    if [ -n "$pulls" ]; then
+      res IMG-NOPULL FAIL "Podman's events show a pull in the test: $(echo "$pulls" | head -n 3 | tr '\n' ' ')"
+    else
+      res IMG-NOPULL PASS "no pull in Podman's events of the test; a pull of the control was seen"
+    fi
   fi
   if grep -q 'test result: FAILED' "$WORK/env.log"; then
     panic_lines ENV env

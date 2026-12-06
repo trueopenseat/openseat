@@ -1544,6 +1544,15 @@ impl<S: Store + 'static> Deployer<S> {
                  `openseat access` to change who may open the space",
             );
         }
+        // What the backend's kind does not build on an image is refused
+        // here, in the plan, with the cause's code (C138(10)).
+        if image.is_some()
+            && let Some(env_plan) = plan.environment()
+        {
+            inner
+                .backends
+                .refused_on_image(&backend, env_plan, plan.build())?;
+        }
         Ok(Planned {
             project,
             plan,

@@ -27,8 +27,21 @@
 //! counted until the kind's housekeeping removes it.
 //!
 //! `survives_hub_restart` is derived: the containers are the runtime
-//! user's, under its manager, and the Hub is not their parent. Builds'
-//! protections are derived from the instances' ([`builds_of`], 4.3-G).
+//! user's, under its manager, and the Hub is not their parent.
+//!
+//! Builds have probes of their own (C138(7)), shaped as a build: run as
+//! an id of `build_uids`, with no network and a directory of the Hub's
+//! with a socket mounted read-only, as a build's proxy socket is. They
+//! make the attempts of the table but the allowed network's and the
+//! read-only binds' (a build writes its environment), each named
+//! `build-…`, and two of their own for `network_policy`:
+//!
+//! | Container | Attempt | Protection |
+//! | --- | --- | --- |
+//! | `build-outside` | a direct connection to each listener on the host's addresses and to the metadata addresses: none reached | `network_policy` |
+//! | `build-relay` | the socket in the build's directory connected to: reached, as a build's relay reaches its proxy | `network_policy` |
+//!
+//! Until they ran, the builds' protections are `Pending` ("not probed").
 //!
 //! An allowed network that reaches anything makes `network_policy`
 //! `Missing` (item 8 of section 12 of the review of 4.3-E's fixes) and
@@ -95,6 +108,10 @@ pub struct Probing<'a> {
     pub hub_uid: u32,
     /// The container id the probes run as.
     pub probe_id: u32,
+    /// The container id the probes shaped as a build run as: one of
+    /// `build_uids` no build holds (C138(7)). `None`: none was free, and
+    /// the builds' protections stay pending.
+    pub build_id: Option<u32>,
     pub setup: bool,
     /// Opens a listener on an address of the host.
     pub listen: Listen,
@@ -150,6 +167,10 @@ fn hex_name() -> String {
 struct Place {
     trees: Trees,
     name: String,
+    /// The directory with a socket, of a probe shaped as a build, in
+    /// `RUN_ROOT/b`.
+    sockets: Option<String>,
+    listener: Option<std::os::unix::net::UnixListener>,
     peer: Option<String>,
     /// Directories mounted read-only (the bundle's and the environment's
     /// stand-ins).
@@ -159,6 +180,9 @@ struct Place {
 impl Drop for Place {
     fn drop(&mut self) {
         let _ = rundir::remove(&self.trees.run_i, &self.name);
+        if let Some(sockets) = &self.sockets {
+            let _ = rundir::remove(&self.trees.run_b, sockets);
+        }
         for other in self.peer.iter().chain(&self.read_only) {
             let _ = rundir::remove(&self.trees.run_i, other);
         }
@@ -173,6 +197,16 @@ struct Extras {
     peer: bool,
     /// How many directories of the probe's own id, mounted read-only.
     read_only: usize,
+    /// Shaped as a build (C138(7)): run as [`Probing::build_id`], with a
+    /// directory of the Hub's holding a socket mounted read-only, whose
+    /// path is added to the arguments of `connect`.
+    build: bool,
+}
+
+impl Extras {
+    fn with(self, build: bool) -> Extras {
+        Extras { build, ..self }
+    }
 }
 
 impl Probing<'_> {
@@ -191,13 +225,21 @@ impl Probing<'_> {
         network: Net,
         extras: Extras,
     ) -> Result<(ContainerPlan, Place), Undecided> {
+        let id = if extras.build {
+            self.build_id
+                .ok_or_else(|| Undecided::Failed("no build id is free for the probe".into()))?
+        } else {
+            self.probe_id
+        };
         let host = self
-            .host_id(self.probe_id)
+            .host_id(id)
             .ok_or_else(|| Undecided::Failed("the probe's id is outside the mapping".into()))?;
         let name = format!("openseat-probe-{}", hex_name());
         let mut place = Place {
             trees: self.trees.clone(),
             name: name.clone(),
+            sockets: None,
+            listener: None,
             peer: None,
             read_only: Vec::new(),
         };
@@ -256,6 +298,27 @@ impl Probing<'_> {
             extra_args.push(inside);
             place.read_only.push(ro_name);
         }
+        if extras.build {
+            // The build's directory: a socket of the Hub's in it, the
+            // runtime user and the build's id let pass (C91), read-only.
+            let dir_name = format!("openseat-probe-{}", hex_name());
+            rundir::make_socket_dir(&self.trees.run_b, &dir_name, self.runtime_uid, host)
+                .map_err(|e| Undecided::Failed(format!("cannot make the probe's sockets: {e}")))?;
+            place.sockets = Some(dir_name.clone());
+            let dir = self.trees.run_b.join(&dir_name);
+            let listener = std::os::unix::net::UnixListener::bind(dir.join("p"))
+                .map_err(|e| Undecided::Failed(format!("cannot bind the probe's socket: {e}")))?;
+            rundir::open_socket_to(&dir, "p", host)
+                .map_err(|e| Undecided::Failed(format!("cannot open the probe's socket: {e}")))?;
+            // Kept with the probe's place: a connection waits in its
+            // backlog, which is all the probe needs.
+            place.listener = Some(listener);
+            let inside = format!("{RUN_ROOT}/b/{dir_name}");
+            mounts.push(same(&inside, false));
+            if mode.first().map(String::as_str) == Some("connect") {
+                extra_args.push(format!("{inside}/p"));
+            }
+        }
         let mut shim_args = vec!["probe".to_owned(), "--out".to_owned(), log_in];
         shim_args.extend(mode.iter().cloned());
         shim_args.extend(extra_args);
@@ -263,7 +326,7 @@ impl Probing<'_> {
             role: Role::Probe,
             name,
             image_id: self.image.id.clone(),
-            user: (self.probe_id, self.probe_id),
+            user: (id, id),
             work_dir: PathBuf::from("/"),
             image_env: self.image.env.clone(),
             mounts,
@@ -692,53 +755,41 @@ fn attempt(result: Option<&Value>, refused_by: &[&str]) -> (ProbeOutcome, String
 
 /// The protections from the attempts: for each, `Tested` when every
 /// attempt was refused, `Missing` when one succeeded, `Pending` when one
-/// could not be judged or made, and none at all `Pending`.
+/// could not be judged or made, and none at all `Pending`; the instances'
+/// from the attempts of their scope, the builds' from the probes shaped as
+/// a build (C138(7)).
 pub fn reports(attempts: &[ProbeCheck]) -> Vec<ProtectionReport> {
     Protection::ALL
         .into_iter()
         .map(|protection| {
-            let mine: Vec<&ProbeCheck> = attempts
-                .iter()
-                .filter(|c| c.protection.as_str() == protection.as_str())
-                .collect();
-            let instances = if protection == Protection::SurvivesHubRestart {
-                Established::Derived {
-                    from: "the containers are the runtime user's, under its own manager; the \
-                           Hub is not their parent"
-                        .into(),
+            let of = |scope: ProbeScope| {
+                let mine: Vec<&ProbeCheck> = attempts
+                    .iter()
+                    .filter(|c| c.scope == scope && c.protection.as_str() == protection.as_str())
+                    .collect();
+                if protection == Protection::SurvivesHubRestart {
+                    Established::Derived {
+                        from: "the containers are the runtime user's, under its own manager; the \
+                               Hub is not their parent"
+                            .into(),
+                    }
+                } else if mine.is_empty() {
+                    Established::pending("not probed")
+                } else if let Some(c) = mine.iter().find(|c| c.outcome == ProbeOutcome::Allowed) {
+                    Established::missing(format!("`{}` {}", c.name, c.detail))
+                } else if let Some(c) = mine.iter().find(|c| c.outcome != ProbeOutcome::Refused) {
+                    Established::pending(format!("`{}`: {}", c.name, c.detail))
+                } else {
+                    Established::Tested
                 }
-            } else if mine.is_empty() {
-                Established::pending("not probed")
-            } else if let Some(c) = mine.iter().find(|c| c.outcome == ProbeOutcome::Allowed) {
-                Established::missing(format!("`{}` {}", c.name, c.detail))
-            } else if let Some(c) = mine.iter().find(|c| c.outcome != ProbeOutcome::Refused) {
-                Established::pending(format!("`{}`: {}", c.name, c.detail))
-            } else {
-                Established::Tested
             };
-            let builds = builds_of(&instances);
             ProtectionReport {
                 protection,
-                instances,
-                builds,
+                instances: of(ProbeScope::Instances),
+                builds: of(ProbeScope::Builds),
             }
         })
         .collect()
-}
-
-/// What builds have of a protection (piece 4.3-G): a build container is
-/// made by the same body as an instance's, with the build's own id and no
-/// network (the proxy is its only way out, C8), so it has what the probes
-/// found the instances have. A protection the instances lack, or that is
-/// not decided, is the same for builds.
-pub fn builds_of(instances: &Established) -> Established {
-    match instances {
-        Established::Tested | Established::Derived { .. } => Established::Derived {
-            from: "a build container is made by the same body as an instance's, with the                    build's own id and no network; the probes tested the instances'"
-                .into(),
-        },
-        other => other.clone(),
-    }
 }
 
 /// Every protection pending, with `why`.
@@ -841,11 +892,16 @@ fn each_result(
     }
 }
 
-/// Runs every probe (the table of the module), with the service's limits
-/// [`service_limits`] found.
-pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found, Undecided> {
+/// The attempts both shapes make (the table of the module, but the
+/// allowed network's): as an instance's probe, or shaped as a build
+/// (`build`, C138(7)), without the read-only binds.
+async fn battery(
+    p: &Probing<'_>,
+    service: ServiceLimits,
+    build: bool,
+) -> Result<Vec<ProbeCheck>, Undecided> {
     let mut attempts = Vec::new();
-    let none = Extras::default();
+    let none = Extras::default().with(build);
     // fs_isolation: no user namespace, and the kind's filter applies.
     let (userns, _) = p.run(&["userns"], Net::None, none, service).await?;
     each_result(
@@ -923,18 +979,22 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
     // fs_isolation: the bundle and the environment are read-only binds:
     // two directories of the probe's own id bound so, which only the
     // binding keeps it from writing.
-    let (bound, _) = p
-        .run(
-            &["write"],
-            Net::None,
-            Extras {
-                peer: false,
-                read_only: 2,
-            },
-            service,
-        )
-        .await?;
-    each_result(
+    // (Not for builds: a build writes its environment, and mounts no
+    // bundle.)
+    if !build {
+        let (bound, _) = p
+            .run(
+                &["write"],
+                Net::None,
+                Extras {
+                    peer: false,
+                    read_only: 2,
+                    build: false,
+                },
+                service,
+            )
+            .await?;
+        each_result(
         &bound,
         &[
             (
@@ -953,17 +1013,21 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
         ProbeProtection::FsIsolation,
         &mut attempts,
     );
+    }
     // distinct_identity: its own id, mapped to none of the host's own.
     let (found, _) = p.run(&["ids", "/"], Net::None, none, service).await?;
     let uid = found
         .as_ref()
         .and_then(|f| f["uid"].as_u64())
         .and_then(|u| u32::try_from(u).ok());
-    let host = p.host_id(p.probe_id);
+    let own = if build {
+        p.build_id.unwrap_or(p.probe_id)
+    } else {
+        p.probe_id
+    };
+    let host = p.host_id(own);
     let outcome = match (uid, host) {
-        (Some(uid), Some(host))
-            if uid == p.probe_id && ![0, p.hub_uid, p.runtime_uid].contains(&host) =>
-        {
+        (Some(uid), Some(host)) if uid == own && ![0, p.hub_uid, p.runtime_uid].contains(&host) => {
             (
                 ProbeOutcome::Refused,
                 format!("it ran as {uid}, host id {host}"),
@@ -971,7 +1035,7 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
         }
         (Some(uid), _) => (
             ProbeOutcome::Allowed,
-            format!("it ran as {uid}, not as {} of its own", p.probe_id),
+            format!("it ran as {uid}, not as {own} of its own"),
         ),
         (None, _) => (
             ProbeOutcome::Unknown,
@@ -992,6 +1056,7 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
             Extras {
                 peer: true,
                 read_only: 0,
+                build,
             },
             service,
         )
@@ -1123,6 +1188,151 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
         outcome.0,
         outcome.1,
     ));
+    Ok(attempts)
+}
+
+/// The probes shaped as a build (C138(7)): [`battery`] as a build, and a
+/// direct connection outside that must fail while the build's socket is
+/// reached. Their attempts are the builds', named `build-…`.
+async fn build_probes(
+    p: &Probing<'_>,
+    service: ServiceLimits,
+    outside: &[String],
+) -> Result<Vec<ProbeCheck>, Undecided> {
+    let mut attempts = battery(p, service, true).await?;
+    let shape = Extras::default().with(true);
+    let mut mode = vec!["net"];
+    mode.extend(outside.iter().map(String::as_str));
+    let (net, _) = p.run(&mode, Net::None, shape, service).await?;
+    let found = results(&net).filter(|r| r.len() == outside.len());
+    let outcome = match &found {
+        None => (
+            ProbeOutcome::Unknown,
+            "the probe gave no answer for the outside addresses".to_owned(),
+        ),
+        Some(list) => {
+            let reached: Vec<&str> = list
+                .iter()
+                .zip(outside)
+                .filter(|(r, _)| r["ok"] == true)
+                .map(|(_, t)| t.as_str())
+                .collect();
+            let other: Vec<String> = list
+                .iter()
+                .zip(outside)
+                .filter(|(r, _)| {
+                    r["ok"] != true
+                        && !BUILD_NOT_REACHED.contains(&r["errno_name"].as_str().unwrap_or(""))
+                })
+                .map(|(r, t)| format!("{t}: {}", r["errno_name"].as_str().unwrap_or("no error")))
+                .collect();
+            if !reached.is_empty() {
+                (
+                    ProbeOutcome::Allowed,
+                    format!("a build reached {} directly", reached.join(", ")),
+                )
+            } else if !other.is_empty() {
+                (
+                    ProbeOutcome::Unknown,
+                    format!(
+                        "a direct connection failed otherwise than unreached: {}",
+                        other.join("; ")
+                    ),
+                )
+            } else {
+                (
+                    ProbeOutcome::Refused,
+                    format!("no direct connection reached {}", outside.join(", ")),
+                )
+            }
+        }
+    };
+    attempts.push(check(
+        "outside",
+        ProbeProtection::NetworkPolicy,
+        outcome.0,
+        outcome.1,
+    ));
+    let (relay, _) = p.run(&["connect"], Net::None, shape, service).await?;
+    let outcome = match results(&relay).as_deref() {
+        Some([r]) if r["ok"] == true => (
+            ProbeOutcome::Refused,
+            "the build's socket was reached, as a build's relay reaches its proxy".to_owned(),
+        ),
+        Some([r]) => (
+            ProbeOutcome::Unknown,
+            format!(
+                "the build's socket was not reached ({}): the probe is not shaped as a build, \
+                 so nothing is judged",
+                r["errno_name"].as_str().unwrap_or("no error")
+            ),
+        ),
+        _ => (
+            ProbeOutcome::Unknown,
+            "the probe gave no answer for the build's socket".to_owned(),
+        ),
+    };
+    attempts.push(check(
+        "relay",
+        ProbeProtection::NetworkPolicy,
+        outcome.0,
+        outcome.1,
+    ));
+    Ok(attempts
+        .into_iter()
+        .map(|mut c| {
+            c.name = format!("build-{}", c.name);
+            c.scope = ProbeScope::Builds;
+            c
+        })
+        .collect())
+}
+
+/// How a direct connection of a build may fail to count as not reached:
+/// no route (it has no network), refused by a filter, or no answer.
+/// `ECONNREFUSED` is not among them: a reset came from somewhere.
+pub const BUILD_NOT_REACHED: [&str; 5] = NOT_REACHED;
+
+/// The outside addresses a build's probe tries: each listener's, and the
+/// metadata addresses.
+fn outside_targets(listeners: &[std::net::TcpListener]) -> Vec<String> {
+    let mut out: Vec<String> = listeners
+        .iter()
+        .filter_map(|l| l.local_addr().ok())
+        .map(|a| a.to_string())
+        .collect();
+    for m in METADATA_ADDRESSES {
+        if let Ok(a) = m.parse::<IpAddr>() {
+            out.push(SocketAddr::new(a, 80).to_string());
+        }
+    }
+    out
+}
+
+/// The builds' probes, or why they were not run: their attempts are
+/// pending then.
+async fn builds_attempts(
+    p: &Probing<'_>,
+    service: ServiceLimits,
+    listeners: &[std::net::TcpListener],
+) -> Result<Vec<ProbeCheck>, Undecided> {
+    if p.build_id.is_none() {
+        return Ok(vec![ProbeCheck {
+            name: "build-id".into(),
+            protection: ProbeProtection::DistinctIdentity,
+            scope: ProbeScope::Builds,
+            outcome: ProbeOutcome::Unknown,
+            detail: "no id of `build_uids` was free for the probes shaped as a build".into(),
+        }]);
+    }
+    build_probes(p, service, &outside_targets(listeners)).await
+}
+
+/// Runs every probe (the table of the module), with the service's limits
+/// [`service_limits`] found.
+pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found, Undecided> {
+    let mut attempts = battery(p, service, false).await?;
+    let none = Extras::default();
     // The allowed network: nothing of the host's, no metadata address.
     // Addresses that cannot be read are no empty list (C137(1)).
     let addresses = match &p.addresses {
@@ -1135,6 +1345,7 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
                 ProbeOutcome::Unknown,
                 why.clone(),
             ));
+            attempts.extend(builds_attempts(p, service, &[]).await?);
             return Ok(Found {
                 reports: reports(&attempts),
                 attempts,
@@ -1189,6 +1400,8 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
     let mut mode = vec!["net"];
     mode.extend(targets.iter().map(|(t, _)| t.as_str()));
     let (net, _) = p.run(&mode, Net::Pasta, none, service).await?;
+    // The builds' probes while the listeners are open (C138(7)).
+    let builds = builds_attempts(p, service, &listeners).await?;
     drop(listeners);
     drop(loopback);
     let judged = judge_net(&targets, &net);
@@ -1202,6 +1415,7 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
         judged.1.clone(),
     ));
     let allow_refused = (judged.0 != ProbeOutcome::Refused).then(|| allow_refused_text(&judged.1));
+    attempts.extend(builds);
     Ok(Found {
         reports: reports(&attempts),
         attempts,
@@ -1581,24 +1795,33 @@ mod tests {
             of(Protection::SurvivesHubRestart).instances,
             Established::Derived { .. }
         ));
-        // [4.3-G] Builds have what the instances have: derived where the
-        // instances' was tested or derived, the same where it is not.
-        assert!(matches!(
-            of(Protection::FsIsolation).builds,
-            Established::Derived { .. }
-        ));
+        // [4.3-G, C138(7)] Builds have their own attempts, never the
+        // instances': none here, so each is pending (but the restart's,
+        // which is derived for both).
+        for p in [
+            Protection::FsIsolation,
+            Protection::DistinctIdentity,
+            Protection::PeerIsolation,
+        ] {
+            assert!(matches!(of(p).builds, Established::Pending { .. }), "{p:?}");
+        }
         assert!(matches!(
             of(Protection::SurvivesHubRestart).builds,
             Established::Derived { .. }
         ));
-        assert!(matches!(
-            of(Protection::DistinctIdentity).builds,
-            Established::Missing { .. }
-        ));
-        assert!(matches!(
-            of(Protection::PeerIsolation).builds,
-            Established::Pending { .. }
-        ));
+        // A build's attempt decides the builds' alone.
+        let mut outside = c(ProbeProtection::NetworkPolicy, ProbeOutcome::Allowed);
+        outside.scope = ProbeScope::Builds;
+        let r = reports(&[
+            c(ProbeProtection::NetworkPolicy, ProbeOutcome::Refused),
+            outside,
+        ]);
+        let net = r
+            .iter()
+            .find(|x| x.protection == Protection::NetworkPolicy)
+            .unwrap();
+        assert_eq!(net.instances, Established::Tested);
+        assert!(matches!(net.builds, Established::Missing { .. }));
     }
 
     /// [C137(6)] Each branch of the memory probe's verdict. Mutations
