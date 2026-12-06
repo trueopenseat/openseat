@@ -563,7 +563,8 @@ runtime user's storage is `backend.image_missing`.
 *   runs the Hub's shim, which is mounted into every container: a glibc
     or musl system with `/bin/sh` is enough, and the image's own entry
     point and command are not used;
-*   is built for the host's architecture;
+*   is built for the host's architecture and for Linux, as the runtime's
+    inspect of the image says (`Architecture`, `Os`);
 *   has each interpreter `[[images]]` lists for it, at the path given,
     reporting that version to `--version`;
 *   has each tool it lists, as a program named after the tool in the
@@ -571,11 +572,12 @@ runtime user's storage is `backend.image_missing`.
 *   carries no label that begins with `openseat.`, and labels of at most
     16 KiB.
 
-A small example, built as the runtime user:
+A small example, built as the runtime user. What it copies is pinned by
+digest, so that a rebuild gives the same image:
 
 ```text
-FROM docker.io/library/python:3.12-slim-bookworm
-COPY --from=ghcr.io/astral-sh/uv:0.8.0 /uv /opt/uv/uv
+FROM docker.io/library/python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+COPY --from=ghcr.io/astral-sh/uv:0.8.0@sha256:5778d479c0fd7995fedd44614570f38a9d849256851f2786c451c220d7bd8ccd /uv /opt/uv/uv
 ```
 
 ```toml
@@ -590,17 +592,40 @@ tools = { uv = "/opt/uv" }
 container of the role `selftest` from it: no network, the probes' id, its
 own runtime directory and log. The shim inside runs
 `<interpreter> --version` and `<tool>/<name> --version` and writes what
-it found to the log: the image's `os-release`, its architecture and each
-answer. The image is `unusable` when the shim gave no answer, the
-architecture is not the host's, an interpreter is missing or reports
-another version, or a tool does not run. Its platform (the `ID` and
-`VERSION_ID` of its `os-release`, and the architecture) is what its
-environments are built for. The verdict is kept for the life of the Hub
-process; a restart examines each id again.
+it found to the log (at most 256 KiB are read): the image's `os-release`
+and each answer. The image is `unusable` when the runtime's inspect of
+the id names another architecture or system than the host's (what a
+program inside the image says of itself is not evidence), the shim gave
+no answer, an interpreter is missing or reports another version, or a
+tool does not run. Its platform (the `ID` and `VERSION_ID` of its
+`os-release`, each cut to 64 printable characters, and the architecture)
+is what its environments are built for.
+
+**The record of an image id.** The verdict is stored with what it was
+judged on, one file per id in `<data dir>/podman-images/<id>.json`: the
+`[[images]]` entry as it was when the id was first seen, the inputs of the
+judgement (that entry, the host's architecture and the self-test's
+version), and the verdict. An id is examined once per verdict: again only
+when its inputs changed, at `openseat-hub check --again`, or when the
+file cannot be read. A self-test the runtime refused or that failed for a
+reason of the Hub's own decides nothing and is not stored; the next look
+tries again. Builds and starts take the interpreters, the tools and the
+paths from this record, never from today's configuration: an entry that
+now says otherwise for an id already recorded is said at the start and in
+`check`, and the record is kept; to use the new values, build an image
+with them (it has a new id) and rebuild the spaces onto it. Two entries
+that resolve to one id are refused, naming both.
 
 The Hub records each image id it finds in the store, at its start and
 before each deployment to the backend: its name, its platform, and the
-interpreters and tools configured for it when the id was first seen.
+interpreters and tools of the record. (Piece 4.3-I adds `admin images`; it
+keeps this: images are recorded at the start and at deployments, not on a
+schedule of their own.)
+
+**`check`** resolves every listed image, self-tests those not examined
+under its own label, prints each with its verdict and what its entry now
+says otherwise, and stores nothing. An image a deployment cannot use is a
+problem of the check.
 
 **The choice.** A deployment to the backend takes the image the project
 file names (`[backend] image`, see [project-file.md](./project-file.md)).
@@ -612,8 +637,10 @@ bundle's lockfile asks for, or `[runtime] python`. The errors:
 | --- | --- |
 | `backend.image_unknown` | No `[[images]]` entry has the name the project file gives. |
 | `backend.image_unusable` | The image failed its self-test; the message says why. |
-| `backend.image_missing` | The image is not in the runtime user's storage. |
-| `restore.interpreter_unavailable` | No usable image has a matching interpreter. |
+| `backend.image_missing` | The image is not in the runtime user's storage, also when an environment or an instance built on it is used again. |
+| `restore.interpreter_unavailable` | No usable image has a matching interpreter; a lockfile that names its language without a version needs an image with that language. |
+| `backend.image_unusable` | An R bundle (no R image has been tried on this kind yet), at plan. |
+| `plan.tool_unavailable` | The content type runs build steps of its own, which this kind does not run yet, at plan. |
 
 The version records the image's id, and its instances run in that image.
 
@@ -633,7 +660,13 @@ another image is another environment.
     that only the build's id may use. A build container has no network.
     `shim relay` inside listens on `127.0.0.1:3128` and passes each
     connection to that socket, so the proxy and its `allowed_hosts` are
-    the build's only way out.
+    the build's only way out. The build's output goes to a second socket
+    there (`l`), which the Hub reads into the build's log
+    (`<data dir>/logs/openseat-build-<build>.log`, never mounted) and
+    passes on line by line; past 16 MiB it is cut, with a line saying so.
+    The only writable mounts of a build are the environment being made and
+    its scratch tree; each step's variables come in a file of the scratch
+    tree, which the shim reads and removes.
 3.  Each step (`uv venv`, then `uv sync` or `uv pip sync`, then the launch
     scripts copied in by the image's Python) runs in a container of its
     own. Each container is checked against its plan before it starts,
@@ -645,13 +678,43 @@ another image is another environment.
 
 A failed build removes everything it made. A build the Hub's stop cut
 off leaves a note (`<data dir>/podman-envs/building-<key>.json`); the
-next build or removal of the key, or the Hub's next start, removes what
-it made. Instances mount the environment read-only.
+next build or removal of the key, the housekeeping, or the Hub's next
+start removes what it made. A build's id and slot are let go last, once
+its containers are confirmed gone and what it made is removed; until
+then another build takes the next id. After a restart, the ids that
+notes and build containers still name are reserved until the
+housekeeping has removed them. The housekeeping also deletes again a
+build container whose delete failed, and sweeps the projects, socket
+directories and logs of builds that no note names. Instances mount the
+environment read-only.
+
+A record of an environment that cannot be read, or an answer of
+maintenance other than "there" or "not there" when a finished tree is
+checked, is an error that removes nothing. A finished environment is
+removed only by the removal the Hub asks for, which holds the key's lock
+to its end; asked of a backend that is not established, that removal is
+an error. Build containers carry their space's label: a build of a space
+whose removal began is refused, and a removal fails while a build's note
+names its space.
+
+**The builds' own probes.** The builds' protections are established by
+probes shaped as a build: run as an id of `build_uids` that no build
+holds, without network, with a directory of sockets of the Hub's mounted
+read-only. Besides the instances' attempts (but the read-only binds, as a
+build writes its environment), `build-outside` tries a direct connection
+to the host's listeners and the metadata addresses, which must fail
+(`ENETUNREACH`, `EHOSTUNREACH`, `EPERM`, `EACCES` or `ETIMEDOUT`), and
+`build-relay` connects to the build's socket, which must be reached. A
+protection whose build probe did not run, or could not decide, is pending
+for builds; a Hub start then probes again.
 
 Only the cache strategy `none` exists: each build has a cache of its own.
-Not yet on this backend: R environments (refused with
-`backend.image_unusable`), the build steps of a content type (refused as
-not supported), and resolutions of a bundle without a lockfile.
+Not yet on this backend, each refused when the deployment is planned: R
+environments (`backend.image_unusable`), the build steps of a content
+type (`plan.tool_unavailable`); and resolutions of a bundle without a
+lockfile. A hold for replacing an environment is refused: nothing is
+moved aside on this kind, and the kind never answers that an
+environment's platform changed (the image's id is in the key).
 
 ## When Podman refuses to work after a restart
 

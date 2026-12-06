@@ -91,8 +91,13 @@ pub fn tools_of(row: &ImageRow) -> BTreeMap<String, PathBuf> {
     serde_json::from_str(&row.tools).unwrap_or_default()
 }
 
-/// The row of an image a backend found, as it is recorded.
+/// The row of an image a backend found, as it is recorded. An image whose
+/// self-test could not decide (the runtime refused or failed it) is not
+/// recorded: no verdict is kept for it (C138(4)).
 pub fn row_of(backend: &str, found: &FoundImage, now: i64) -> Option<ImageRow> {
+    if found.undecided {
+        return None;
+    }
     let id = found.id.clone()?;
     let platform = found.platform.clone().unwrap_or(Platform {
         os: "unknown".into(),
@@ -153,8 +158,11 @@ pub fn content_platform(row: &ImageRow) -> openseat_content::Platform {
     }
 }
 
+/// Whether the image of `row` has what `needs` asks: an interpreter of the
+/// language that matches the version; a lockfile that names its language
+/// and no version needs an image with that language (C138(10)).
 fn matches(needs: &Needs, row: &ImageRow) -> bool {
-    let (Some(language), Some(wanted)) = (needs.language, needs.wanted.as_deref()) else {
+    let Some(language) = needs.language else {
         return true;
     };
     let configured = interpreters_of(row);
@@ -162,6 +170,9 @@ fn matches(needs: &Needs, row: &ImageRow) -> bool {
         &configured.r
     } else {
         &configured.python
+    };
+    let Some(wanted) = needs.wanted.as_deref() else {
+        return !list.is_empty();
     };
     let installed: Vec<Interpreter> = list
         .iter()
@@ -306,7 +317,7 @@ fn no_interpreter(backend: &str, needs: &Needs, rows: &[ImageRow]) -> Error {
             "no image of the backend `{backend}` has a {language} interpreter for `{}` (the \
              images have {}). Ask for a version an image has, or ask the operator for an image \
              with this one",
-            needs.wanted.as_deref().unwrap_or(""),
+            needs.wanted.as_deref().unwrap_or("any version"),
             offered.join("; ")
         ),
     )
@@ -341,7 +352,42 @@ mod tests {
             },
             tools: BTreeMap::new(),
             r_platform: None,
+            undecided: false,
+            notes: Vec::new(),
         }
+    }
+
+    /// [4.3-G, C138(10)] A lockfile that names its language without a
+    /// version needs an image with that language; an image whose
+    /// self-test did not decide is not recorded. Mutation caught: a
+    /// language without a version matched by any image.
+    #[test]
+    fn a_language_without_a_version_needs_an_image_with_it() {
+        let image = found("py", Some(&"a".repeat(64)), ImageState::Usable, &["3.12"]);
+        let row = row_of("pod", &image, 5).unwrap();
+        let python = Needs {
+            language: Some("Python"),
+            wanted: None,
+        };
+        let r = Needs {
+            language: Some("R"),
+            wanted: None,
+        };
+        let chosen = choose_image(
+            "pod",
+            None,
+            &python,
+            std::slice::from_ref(&image),
+            std::slice::from_ref(&row),
+        )
+        .unwrap();
+        assert_eq!(chosen.unwrap().name, "py");
+        let e = choose_image("pod", None, &r, std::slice::from_ref(&image), &[row]).unwrap_err();
+        assert_eq!(e.code, ErrorCode::RestoreInterpreterUnavailable, "{e}");
+        assert!(e.message.contains("any version"), "{e}");
+        let mut unsure = image;
+        unsure.undecided = true;
+        assert!(row_of("pod", &unsure, 5).is_none());
     }
 
     #[test]

@@ -14,7 +14,9 @@
 //!     If that fails there will be no record, and whatever lies at its
 //!     name is removed at the end.
 //! 1.  The log file, which the Hub made and mounted (C69, C96), is opened
-//!     with `O_WRONLY | O_APPEND | O_NOFOLLOW` and must be a regular file.
+//!     with `O_WRONLY | O_APPEND | O_NOFOLLOW` and must be a regular file;
+//!     or, where `--log` names a Unix socket (a build's, C138(1)), the
+//!     socket is connected to and the Hub writes the log.
 //!     It becomes the workload's standard output and error, and the
 //!     shim's own messages go there too.
 //! 2.  `oom_kill` of the container's cgroup is read from `memory.events`
@@ -208,8 +210,19 @@ impl Say {
 }
 
 /// Opens the log file the Hub made: for appending, without following a
-/// link, and only a regular file. It is never created here.
+/// link, and only a regular file. It is never created here. A Unix
+/// socket at that path (a build's, C138(1)) is connected to instead: the
+/// Hub listens on it and keeps the log itself, so that no file of the
+/// Hub's is writable in the container.
 fn open_log(path: &Path) -> Result<File, String> {
+    if let Ok(meta) = rustix::fs::lstat(path)
+        && rustix::fs::FileType::from_raw_mode(meta.st_mode) == rustix::fs::FileType::Socket
+    {
+        let stream = std::os::unix::net::UnixStream::connect(path)
+            .map_err(|e| format!("cannot connect to the log socket {}: {e}", path.display()))?;
+        let _ = stream.shutdown(std::net::Shutdown::Read);
+        return Ok(File::from(OwnedFd::from(stream)));
+    }
     let flags = OFlags::WRONLY
         | OFlags::APPEND
         | OFlags::NOFOLLOW

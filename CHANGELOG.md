@@ -6486,8 +6486,9 @@ The `podman` kind after its first review (C134).
     with no network and small limits. The image passes when its system
     has the host's architecture, each configured interpreter reports the
     configured version and each tool runs.
-  - `shim selftest` now takes `--out <file>` first and writes its answer
-    there as one line. It prints nothing.
+  - `shim selftest` takes an optional `--out <file>`, which must come
+    first: with it, the answer is appended there as one line and nothing
+    is printed; without it, the answer is printed on standard output.
   - The Hub records each image it is told of, at its start and at each
     deployment to a backend with images.
 - **The choice of an image (§4).**
@@ -6531,3 +6532,111 @@ The `podman` kind after its first review (C134).
   - `the_attempts_make_the_declarations` now expects the builds'
     protections derived from the instances', not pending.
   - The test image installs `uv` at `/opt/uv/uv`.
+
+### Stage 4, piece 4.3-G: changed after its review (C138)
+
+- **A build's output is bounded (C138(1)).** `shim relay --log` may name
+  a Unix socket: the build writes its output there, and the Hub, which
+  listens on it in `<runtime root>/b/<build>/l`, writes it into the
+  build's log and passes it on line by line, cut at 16 MiB with a line
+  saying so. The build's log and its run directory are no longer mounted
+  into a build; each step's variables come in a file of the scratch tree
+  (`env-<n>`), which the shim reads and removes. The only writable mounts
+  of a build are the environment being made and its scratch tree. The
+  build proxy adds no line to a log past 17 MiB.
+- **An unsure read removes nothing finished (C138(2), (9)).** A record of
+  an environment that cannot be read, or an answer of `check-dir` other
+  than "there" or "not there", is an error that removes nothing. A
+  removal of an environment on a backend that is not established is an
+  error.
+- **The image's architecture is the runtime's word (C138(3)).** The
+  self-test compares the `Architecture` and `Os` of the runtime's inspect
+  of the id with the host's (`amd64` is `x86_64`, `arm64` is `aarch64`);
+  what the shim reports of itself is not used.
+- **The record of an image id wins (C138(4)).** The verdict is stored in
+  `<data dir>/podman-images/<id>.json` with the entry as first seen and
+  the inputs of the judgement; an id is examined again only when those
+  changed, at `check --again`, or when the file cannot be read. Builds
+  take the tools from the record. An entry that now says otherwise is
+  said at the start and in `check`. Two entries of one id are refused,
+  naming both. A self-test that could not run decides nothing and is not
+  stored (`FoundImage::undecided`), and the deployer does not record it.
+- **A gone image is said (C138(5)).** A reuse of an environment whose
+  image is gone is `backend.image_missing`; `platform_changed` is never
+  true on this kind; a hold for replacing is refused.
+- **`check` looks at images (C138(6)).** It lists each image with its
+  verdict and notes; one a deployment cannot use is a problem.
+- **Builds have their own probes (C138(7)).** Establishment runs the
+  probes again shaped as a build (an id of `build_uids` no build holds,
+  no network, a directory of sockets mounted read-only), and adds
+  `build-outside` (a direct connection to the host's listeners and the
+  metadata addresses, which must fail) and `build-relay` (the build's
+  socket, which must be reached). The builds' protections come from
+  these attempts; a record that derived them from the instances' is not
+  taken at a start.
+- **A build's id and slot are let go last (C138(8)).** Only once its
+  containers are confirmed gone and what it made is removed, also for a
+  build that was cut off. After a restart the ids that notes and build
+  containers name are reserved until the housekeeping removed them. The
+  housekeeping deletes again a build container whose delete failed, heals
+  notes no build holds, and sweeps the projects, socket directories and
+  logs that no note names; an unreadable note or listing is its error.
+  The blocking part of a removal or a build keeps the key's lock to its
+  end, also when its caller goes away.
+- **A build belongs to its space (C138(9)).** Build containers carry the
+  space's label; a build of a space under removal is refused; a removal
+  fails while a build's note names the space.
+- **Refused early (C138(10)).** R and content types' build steps are
+  refused when the deployment is planned: R with `backend.image_unusable`,
+  build steps with `plan.tool_unavailable`. New:
+  `Environments::refused_on_image`, asked in the plan phase. A lockfile
+  that names its language without a version needs an image with that
+  language.
+- **Smaller points (C138(11)).** The system's name and version an image
+  gives are cut to 64 printable characters; an error text from an image
+  is cut too; the self-test's answer is read up to 256 KiB. The test
+  image and the documented example pin what they copy by digest.
+- The research script's `ENV` section: the checks' lines are found
+  anywhere on a line (the harness's `test … ` stood before the first);
+  a check that fails prints what it found (`F43-FAILED`); `IMG-MISSING`
+  uses a second entry (the first is also the maintenance image) and
+  checks that a build naming it fails with `backend.image_missing`;
+  `IMG-NOPULL` reads Podman's events after a control that a pull of an
+  archive is seen there; new `BUILD-PROBES`.
+- Tests:
+  - New in `crates/openseat-exec/tests/podman_fake.rs`:
+    `the_builds_have_probes_of_their_own`,
+    `a_builds_output_is_bounded_and_nothing_of_the_hubs_is_writable`,
+    `an_unsure_read_removes_nothing_finished`,
+    `a_removal_on_a_backend_not_established_is_an_error`,
+    `the_verdict_on_an_image_is_stored`,
+    `two_entries_of_one_id_are_refused`,
+    `the_record_of_an_image_id_wins`,
+    `a_gone_image_is_said_and_a_hold_for_replacing_is_refused`,
+    `a_build_container_whose_delete_failed_is_deleted_by_the_housekeeping`,
+    `the_ids_of_builds_before_a_restart_are_reserved`,
+    `a_build_belongs_to_its_space`, `build_steps_are_refused_at_plan`.
+  - New in `crates/openseat-deploy/tests/images.rs`:
+    `an_r_bundle_on_a_backend_with_images_is_refused_at_plan`,
+    `a_language_without_a_version_needs_an_image_with_it`; in
+    `crates/openseat-deploy/src/images.rs`:
+    `a_language_without_a_version_needs_an_image_with_it`.
+  - New in `crates/openseat-hub/src/check.rs`: `check_looks_at_the_images`.
+  - New in `crates/openseat-shim/tests/exec.rs`:
+    `relay_writes_its_log_to_a_socket_the_hub_listens_on`.
+  - New unit tests in `crates/openseat-exec`: the runtime's words for an
+    architecture, the bounds of an image's text, a record read back, the
+    ids of builds before a restart reserved, the log cut at its cap.
+  - Changed: `establishment_probes_each_protection` counts five `write`
+    probes (three of instances, two shaped as a build) and the `connect`
+    probe; `an_image_that_fails_its_self_test_is_unusable` takes the
+    architecture from the runtime's inspect;
+    `the_attempts_make_the_declarations` expects the builds' protections
+    from their own attempts.
+  - `a_build_in_place_that_fails_or_is_cancelled_leaves_the_earlier_environment`
+    (`crates/openseat-exec/tests/env_build.rs`) no longer races a 300 ms
+    clock: the cancelled build's `uv` waits at a gate the test holds, and
+    the build is dropped once the test sees it inside. A hosted run had
+    finished the build within the 300 ms.
+  - `no_operation_of_the_interface_falls_through_to_another_backend`
+    drives the new `Backends::refused_on_image`, by the backend's name.

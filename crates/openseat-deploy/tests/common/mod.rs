@@ -376,7 +376,9 @@ impl Environments for Scripted {
         image: &openseat_exec::ImageUse,
     ) -> Result<EnvironmentSpec> {
         // As a kind with images plans (4.3-G): the image's interpreters,
-        // platform and uv.
+        // platform and uv; R and build steps refused as the `podman` kind
+        // refuses them (C138(10)), the only kind with images.
+        openseat_exec::podman::kind::build::plan_refused(plan, steps)?;
         let envs = self.envs();
         openseat_exec::env::plan_on_image(
             envs.layout(),
@@ -388,6 +390,13 @@ impl Environments for Scripted {
             bundle,
             image,
         )
+    }
+    fn refused_on_image(
+        &self,
+        plan: &openseat_types::plan::EnvironmentPlan,
+        steps: &[openseat_types::plan::PlanStep],
+    ) -> Result<()> {
+        openseat_exec::podman::kind::build::plan_refused(plan, steps)
     }
     fn platform_changed(&self, key: &str) -> Option<bool> {
         Environments::platform_changed(&*self.envs(), key)

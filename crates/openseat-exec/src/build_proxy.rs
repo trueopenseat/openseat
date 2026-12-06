@@ -58,6 +58,11 @@ pub struct ProxyReport {
     pub unreachable: Vec<String>,
 }
 
+/// The size of the build's log past which the proxy adds nothing: the
+/// build's own output is cut at 16 MiB, and the proxy's lines have one
+/// more MiB.
+pub const NOTE_CAP: u64 = 17 << 20;
+
 struct Shared {
     allowed_hosts: BTreeSet<String>,
     allowed_ports: Vec<u16>,
@@ -69,7 +74,11 @@ struct Shared {
 impl Shared {
     fn note(&self, line: &str) {
         // The log is for people; a failure to write it must not end a
-        // connection that is otherwise fine.
+        // connection that is otherwise fine. Past [`NOTE_CAP`] nothing is
+        // added: a build that asks without end does not grow it (C138(1)).
+        if std::fs::metadata(&self.log).is_ok_and(|m| m.len() >= NOTE_CAP) {
+            return;
+        }
         let _ = logs::append_line(&self.log, &format!("[proxy] {line}"));
     }
 

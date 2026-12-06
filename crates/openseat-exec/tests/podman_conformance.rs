@@ -475,9 +475,17 @@ async fn the_allowed_network_is_judged_as_the_rules_say() {
 }
 
 /// One check of piece 4.3-G for `tests/research/podman-43f.sh`, which
-/// prints each as an `F43` line.
+/// prints each as an `F43` line. On a line of its own: under
+/// `--nocapture` the harness's `test … ` may stand before it.
 fn check_line(name: &str, detail: &str) {
-    println!("F43-CHECK|{name}|{}", detail.replace('\n', " "));
+    println!("\nF43-CHECK|{name}|{}", detail.replace('\n', " "));
+}
+
+/// A check that failed, with what is needed to mend it from the job's log
+/// alone; then the test ends.
+fn check_failed(name: &str, detail: &str) -> ! {
+    println!("\nF43-FAILED|{name}|{}", detail.replace('\n', " "));
+    panic!("{name}: {detail}");
 }
 
 /// [4.3-G] On a real Podman: the configured image is present and passes
@@ -496,9 +504,54 @@ async fn images_and_a_python_build_on_the_real_podman() {
         .establish()
         .await
         .expect("the backend is established");
-    let found = backend.images().await.expect("the images can be examined");
-    let image = found.first().expect("one image is configured").clone();
-    assert!(image.id.is_some(), "IMG-PRESENT: {image:?}");
+    // The builds' own probes (C138(7)).
+    let attempts = backend.attempts().unwrap_or_default();
+    let shaped: Vec<String> = attempts
+        .iter()
+        .filter(|a| a.name.starts_with("build-"))
+        .map(|a| format!("{} {:?}: {}", a.name, a.outcome, a.detail))
+        .collect();
+    let builds_ok = backend.capabilities().protections.iter().all(|r| {
+        matches!(
+            r.builds,
+            openseat_exec::Established::Tested | openseat_exec::Established::Derived { .. }
+        )
+    });
+    if shaped.is_empty() || !builds_ok {
+        check_failed(
+            "BUILD-PROBES",
+            &format!(
+                "the builds' protections: {:?}; their attempts: {}",
+                backend
+                    .capabilities()
+                    .protections
+                    .iter()
+                    .map(|r| (r.protection, r.builds.clone()))
+                    .collect::<Vec<_>>(),
+                shaped.join("; ")
+            ),
+        );
+    }
+    check_line(
+        "BUILD-PROBES",
+        &format!(
+            "{} attempts shaped as a build, every protection present",
+            shaped.len()
+        ),
+    );
+    let found = match backend.images().await {
+        Ok(found) => found,
+        Err(e) => check_failed(
+            "IMG-PRESENT",
+            &format!("the images cannot be examined: {e}"),
+        ),
+    };
+    let Some(image) = found.first().cloned() else {
+        check_failed("IMG-PRESENT", "no image is configured");
+    };
+    if image.id.is_none() {
+        check_failed("IMG-PRESENT", &format!("{image:?}"));
+    }
     check_line(
         "IMG-PRESENT",
         &format!("{} is {:?}", image.reference, image.id),
@@ -578,13 +631,54 @@ async fn images_and_a_python_build_on_the_real_podman() {
     check_line("ENV-REMOVE", "record and tree removed");
     let _ = std::fs::remove_dir_all(&bundle);
 
-    // An image the runtime does not hold: no id, nothing pulled.
+    // An image the runtime does not hold, as a second entry (the first
+    // is also the maintenance image): no id, and a deployment naming it
+    // fails with `backend.image_missing`; nothing is pulled (the script
+    // looks at Podman's events).
+    const ABSENT: &str = "localhost/openseat-absent-43g:1";
     let mut settings = real.settings.clone();
-    settings.images[0].reference = "localhost/openseat-absent-43g:1".into();
+    let mut entry = settings.images[0].clone();
+    entry.name = "absent".into();
+    entry.reference = ABSENT.into();
+    settings.images.push(entry);
     let absent = PodmanBackend::installed(settings, real.records.clone());
-    absent.establish().await.ok();
-    if let Ok(found) = absent.images().await {
-        assert_eq!(found[0].id, None, "IMG-MISSING: {found:?}");
-        check_line("IMG-MISSING", "no id, image_missing at a deployment");
+    if let Err(e) = absent.establish().await {
+        check_failed(
+            "IMG-MISSING",
+            &format!("the backend is not established: {e}"),
+        );
+    }
+    let found = match absent.images().await {
+        Ok(found) => found,
+        Err(e) => check_failed(
+            "IMG-MISSING",
+            &format!("the images cannot be examined: {e}"),
+        ),
+    };
+    let Some(missing) = found.iter().find(|f| f.name == "absent") else {
+        check_failed(
+            "IMG-MISSING",
+            &format!("the entry is not listed: {found:?}"),
+        );
+    };
+    if missing.id.is_some() || missing.state != openseat_types::api::images::ImageState::Unusable {
+        check_failed("IMG-MISSING", &format!("{missing:?}"));
+    }
+    let mut named = spec.clone();
+    named.image = Some(ABSENT.into());
+    match absent
+        .prepare(named, openseat_exec::backend::LogSink::discard())
+        .await
+    {
+        Err(e) if e.code == openseat_types::error::ErrorCode::BackendImageMissing => {
+            check_line(
+                "IMG-MISSING",
+                &format!("no id; a deployment naming it: {}", e.code.as_str()),
+            );
+        }
+        other => check_failed(
+            "IMG-MISSING",
+            &format!("a build naming the absent image ended otherwise: {other:?}"),
+        ),
     }
 }

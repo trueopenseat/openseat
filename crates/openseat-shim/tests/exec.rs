@@ -779,6 +779,68 @@ fn relay_carries_the_workloads_connections_to_the_proxy_socket() {
     assert_eq!(output.status.code(), Some(1));
 }
 
+/// [C138(1)] A build's log is a Unix socket the Hub listens on: the
+/// shim connects to it and the command's output and the shim's own lines
+/// go there, so that no file of the Hub's is writable in a build. An
+/// environment file in a directory of the build's own is read and
+/// removed as in a runtime directory.
+#[test]
+fn relay_writes_its_log_to_a_socket_the_hub_listens_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("l");
+    let listener = std::os::unix::net::UnixListener::bind(&log).unwrap();
+    let read = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut text = String::new();
+        conn.read_to_string(&mut text).unwrap();
+        text
+    });
+    let scratch = dir.path().join("scratch");
+    std::fs::create_dir(&scratch).unwrap();
+    let vars = BTreeMap::from([("STEP_SAYS".to_owned(), "from the step".to_owned())]);
+    envfile::write(dir_fd(&scratch).as_fd(), "env-0", &vars, 0o600).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let output = Command::new(&*SHIM)
+        .args(["relay", "--socket"])
+        .arg(dir.path().join("no-proxy"))
+        .args(["--port", &port.to_string(), "--log"])
+        .arg(&log)
+        .arg("--env")
+        .arg(scratch.join("env-0"))
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo \"$STEP_SAYS\"; echo to-error >&2",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = read.join().unwrap();
+    assert!(text.contains("from the step"), "{text}");
+    assert!(text.contains("to-error"), "{text}");
+    assert!(!scratch.join("env-0").exists());
+    // Nothing listens: the shim says so and runs nothing.
+    let gone = dir.path().join("gone");
+    let _ = std::os::unix::net::UnixListener::bind(&gone).unwrap();
+    let ran = dir.path().join("ran");
+    let output = Command::new(&*SHIM)
+        .args(["relay", "--socket"])
+        .arg(dir.path().join("no-proxy"))
+        .args(["--port", &port.to_string(), "--log"])
+        .arg(&gone)
+        .args(["--", "/bin/sh", "-c"])
+        .arg(format!("touch {}", ran.display()))
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(!ran.exists());
+}
+
 // ------------------------------------------------------------------- maint
 
 fn maint(args: &[&Path]) -> Output {

@@ -10,10 +10,19 @@
 //!     Hub's (`openseat.`) or labels too large is unusable.
 //! *   **Self-test.** A container of the role `selftest`, made like a
 //!     probe (no network, the probe's id, its own runtime directory and
-//!     log), runs `shim selftest --out <log>` with each configured
-//!     interpreter and tool. Its answer is judged by [`judge`]. The
-//!     verdict is kept in memory by the image's id and what is configured
-//!     for it, so that one id is examined once per Hub process.
+//!     log), runs `shim selftest --out <log>` with each interpreter and
+//!     tool of the id's record. Its answer is judged by [`judge`]: the
+//!     architecture and the system are those the runtime's inspect of the
+//!     id reports, never what a program inside the image says (C138(3)).
+//! *   **The record of an id (C138(4)).** The Hub keeps one file for each
+//!     id it examined, in `<data dir>/podman-images/<id>.json`
+//!     ([`ImageRecord`]): the entry as it was configured when the id was
+//!     first seen (its interpreters, tools and `r_platform`, which builds
+//!     and starts take, C81), the inputs of the verdict and the verdict.
+//!     An id is examined once per verdict: again only when the inputs
+//!     changed, at `check --again`, or when the record cannot be read. A
+//!     configuration that now says otherwise for a recorded id is said;
+//!     the record is kept. `check` examines but stores nothing (C138(6)).
 
 use crate::env::Platform;
 use crate::podman::api::Info;
@@ -25,9 +34,11 @@ use crate::podman::spec::{
 use crate::podman::{api, rundir};
 use openseat_types::config::ImageConfig;
 use openseat_types::podman::Trees;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -64,17 +75,184 @@ pub fn selftest_args(out_in: &str, image: &ImageConfig) -> Vec<String> {
     args
 }
 
-/// What is configured for an image that its verdict depends on: the same
-/// id with other interpreters or tools is examined again.
-pub fn fingerprint(id: &str, image: &ImageConfig) -> String {
-    format!(
-        "{id} {}",
-        serde_json::json!({
-            "python": image.python,
-            "r": image.r,
-            "tools": image.tools,
-        })
+/// The Hub's directory of the records of image ids, in its data
+/// directory: never mounted in a container.
+pub const IMAGES_DIR: &str = "podman-images";
+
+/// The version of what the self-test asks and how its answer is judged:
+/// a change examines every id again.
+pub const SELFTEST_VERSION: u32 = 2;
+
+/// The most of a self-test's answer the Hub reads.
+pub const MAX_ANSWER_BYTES: u64 = 256 * 1024;
+
+/// What a verdict depends on: the interpreters and tools of the id's
+/// record, the host's architecture and system, and the self-test's
+/// version. The same inputs give the same verdict.
+pub fn inputs(image: &ImageConfig, host: (&str, &str)) -> String {
+    serde_json::json!({
+        "python": image.python,
+        "r": image.r,
+        "tools": image.tools,
+        "r_platform": image.r_platform,
+        "host": [host.0, host.1],
+        "selftest": SELFTEST_VERSION,
+    })
+    .to_string()
+}
+
+/// The verdict on an id, as recorded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Verdict {
+    Usable { platform: Platform },
+    Unusable { reason: String },
+}
+
+impl Verdict {
+    pub fn of(judged: Result<Platform, String>) -> Verdict {
+        match judged {
+            Ok(platform) => Verdict::Usable { platform },
+            Err(reason) => Verdict::Unusable { reason },
+        }
+    }
+
+    pub fn result(&self) -> Result<Platform, String> {
+        match self {
+            Verdict::Usable { platform } => Ok(platform.clone()),
+            Verdict::Unusable { reason } => Err(reason.clone()),
+        }
+    }
+}
+
+/// The Hub's record of an image id (C138(4)).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRecord {
+    pub id: String,
+    /// The `[[images]]` entry as it was when the id was first seen: its
+    /// interpreters, tools and `r_platform` are the id's (C81).
+    pub entry: ImageConfig,
+    /// [`inputs`] of the verdict.
+    pub inputs: String,
+    pub verdict: Verdict,
+}
+
+/// The path of the record of `id` in `dir`.
+pub fn record_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.json"))
+}
+
+/// Whether `id` may name a record: 64 lower-case hexadecimal digits.
+pub fn is_image_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The record of `id`: `None` when there is none; an error when it is
+/// there and cannot be read or is not the id's.
+pub fn read_record(dir: &Path, id: &str) -> Result<Option<ImageRecord>, String> {
+    if !is_image_id(id) {
+        return Err(format!("`{}` is not an image id", cut(id, 80)));
+    }
+    let mut text = String::new();
+    match std::fs::File::open(record_path(dir, id)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("the record of the image {id} cannot be read: {e}")),
+        Ok(file) => {
+            file.take(MAX_ANSWER_BYTES)
+                .read_to_string(&mut text)
+                .map_err(|e| format!("the record of the image {id} cannot be read: {e}"))?;
+        }
+    }
+    let record: ImageRecord = serde_json::from_str(&text)
+        .map_err(|e| format!("the record of the image {id} cannot be read: {e}"))?;
+    if record.id != id {
+        return Err(format!("the record of the image {id} names another id"));
+    }
+    Ok(Some(record))
+}
+
+/// Writes the record whole, and to the disk.
+pub fn write_record(dir: &Path, record: &ImageRecord) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    crate::podman::kind::build::write_whole(
+        &record_path(dir, &record.id),
+        &serde_json::to_vec(record).map_err(std::io::Error::other)?,
     )
+}
+
+/// What the configuration now says otherwise than the record of its id
+/// (C138(4)): said, never taken.
+pub fn differs(record: &ImageRecord, now: &ImageConfig) -> Option<String> {
+    let mut parts = Vec::new();
+    if record.entry.python != now.python || record.entry.r != now.r {
+        parts.push("its interpreters");
+    }
+    if record.entry.tools != now.tools {
+        parts.push("its tools");
+    }
+    if record.entry.r_platform != now.r_platform {
+        parts.push("its `r_platform`");
+    }
+    (!parts.is_empty()).then(|| {
+        format!(
+            "the `[[images]]` entry `{}` now gives {} other than the Hub recorded when it first \
+             saw the image {}; the record is kept. To use the new values, build an image with \
+             them (it has a new id) and rebuild the spaces onto it",
+            now.name,
+            parts.join(" and "),
+            &record.id[..12.min(record.id.len())]
+        )
+    })
+}
+
+/// The architecture as the host names it, for the name the runtime's
+/// inspect gives (Go's: `amd64`, `arm64`).
+pub fn runtime_arch(goarch: &str) -> String {
+    match goarch {
+        "amd64" => "x86_64".to_owned(),
+        "arm64" => "aarch64".to_owned(),
+        "386" => "x86".to_owned(),
+        "ppc64le" => "powerpc64le".to_owned(),
+        other => clean_word(other),
+    }
+}
+
+/// Text an image supplies, as the Hub records and logs it (C138(11)):
+/// at most 64 characters of letters, digits and `.`, `_`, `-`, `+`, `~`;
+/// anything else is `unknown`.
+pub fn clean_word(text: &str) -> String {
+    let fine = !text.is_empty()
+        && text.len() <= 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-+~".contains(&b));
+    if fine {
+        text.to_owned()
+    } else {
+        "unknown".to_owned()
+    }
+}
+
+/// At most `most` characters of `text`, control characters escaped.
+pub fn cut(text: &str, most: usize) -> String {
+    let escaped: Vec<char> = text
+        .chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect();
+    let mut shown: String = escaped.iter().take(most).collect();
+    if escaped.len() > most {
+        shown.push('…');
+    }
+    shown
 }
 
 /// The version a `--version` printed: the first word that starts with a
@@ -102,15 +280,34 @@ pub fn same_version(configured: &str, reported: &str) -> bool {
 }
 
 /// The verdict on a self-test's answer: the image's platform, or why it
-/// is unusable (C81). Unusable: no answer (the shim does not run in the
-/// image), an architecture other than the host's `host_arch`, an
-/// interpreter that did not run, failed, or reports another version than
-/// configured, or a tool that did not run or failed.
+/// is unusable (C81). `found` is the architecture and the system the
+/// runtime's inspect of the id reports (`Architecture`, `Os`) and `host`
+/// the host's (C138(3)); what the shim inside says of itself is not
+/// evidence. Unusable: another architecture or system than the host's, no
+/// answer (the shim does not run in the image), an interpreter that did
+/// not run, failed, or reports another version than its record, or a
+/// tool that did not run or failed.
 pub fn judge(
     answer: Option<&Value>,
     image: &ImageConfig,
-    host_arch: &str,
+    found: (&str, &str),
+    host: (&str, &str),
 ) -> Result<Platform, String> {
+    let arch = runtime_arch(found.0);
+    if arch != host.0 {
+        return Err(format!(
+            "the runtime reports it built for `{arch}`, and this host is `{}`; build the image \
+             for the host's architecture",
+            host.0
+        ));
+    }
+    if found.1 != host.1 {
+        return Err(format!(
+            "the runtime reports it built for the system `{}`, and this host runs `{}`",
+            clean_word(found.1),
+            host.1
+        ));
+    }
     let Some(answer) = answer else {
         return Err(
             "its self-test gave no answer: the Hub's shim does not run in it (the image needs \
@@ -118,13 +315,6 @@ pub fn judge(
                 .to_owned(),
         );
     };
-    let arch = answer["arch"].as_str().unwrap_or_default();
-    if arch != host_arch {
-        return Err(format!(
-            "it is built for `{arch}` and this host is `{host_arch}`; build the image for the \
-             host's architecture"
-        ));
-    }
     let results = |key: &str| -> Vec<Value> { answer[key].as_array().cloned().unwrap_or_default() };
     let find = |list: &[Value], path: &str| -> Option<Value> {
         list.iter()
@@ -135,7 +325,7 @@ pub fn judge(
         if result["ran"].as_bool() != Some(true) {
             return Some(format!(
                 "does not run there ({})",
-                result["error"].as_str().unwrap_or("no reason given")
+                cut(result["error"].as_str().unwrap_or("no reason given"), 200)
             ));
         }
         match result["status"].as_i64() {
@@ -184,17 +374,11 @@ pub fn judge(
         }
     }
     let release = &answer["os_release"];
-    let field = |key: &str| {
-        release[key]
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .unwrap_or("unknown")
-            .to_owned()
-    };
+    let field = |key: &str| clean_word(release[key].as_str().unwrap_or_default());
     Ok(Platform {
         os: field("ID"),
         os_version: field("VERSION_ID"),
-        arch: arch.to_owned(),
+        arch,
     })
 }
 
@@ -309,8 +493,13 @@ impl SelfTest<'_> {
             self.book,
         )
         .await?;
-        let text = std::fs::read_to_string(&log)
+        // Read with a bound: the image is the operator's, still its
+        // answer is never read whole (C138(1)).
+        let mut bytes = Vec::new();
+        std::fs::File::open(&log)
+            .and_then(|f| f.take(MAX_ANSWER_BYTES).read_to_end(&mut bytes))
             .map_err(|e| Undecided::Failed(format!("cannot read the self-test's answer: {e}")))?;
+        let text = String::from_utf8_lossy(&bytes);
         drop(place);
         Ok(text
             .lines()
@@ -342,6 +531,7 @@ mod tests {
     fn answer(python: &str, arch: &str) -> Value {
         json!({
             "os_release": {"ID": "debian", "VERSION_ID": "12"},
+            // What the shim says of itself: never taken (C138(3)).
             "arch": arch,
             "interpreters": [{"path": "/usr/bin/python3.12", "ran": true, "status": 0, "output": python}],
             "tools": [{"path": "/opt/uv/uv", "ran": true, "status": 0, "output": "uv 0.8.0"}],
@@ -366,12 +556,21 @@ mod tests {
         );
     }
 
+    const HOST: (&str, &str) = ("x86_64", "linux");
+    const AMD64: (&str, &str) = ("amd64", "linux");
+
     /// [4.3-G] The verdict: the platform from `os-release`; unusable when
     /// the shim gave nothing, the architecture is another, an interpreter
     /// reports another version or does not run, or a tool fails.
     #[test]
     fn the_verdict_follows_the_image_contract() {
-        let platform = judge(Some(&answer("Python 3.12.3", "x86_64")), &image(), "x86_64").unwrap();
+        let platform = judge(
+            Some(&answer("Python 3.12.3", "x86_64")),
+            &image(),
+            AMD64,
+            HOST,
+        )
+        .unwrap();
         assert_eq!(
             platform,
             Platform {
@@ -381,33 +580,96 @@ mod tests {
             }
         );
         assert!(
-            judge(None, &image(), "x86_64")
+            judge(None, &image(), AMD64, HOST)
                 .unwrap_err()
                 .contains("shim")
         );
-        let other = judge(
-            Some(&answer("Python 3.12.3", "aarch64")),
+        let wrong = judge(
+            Some(&answer("Python 3.11.9", "x86_64")),
             &image(),
-            "x86_64",
+            AMD64,
+            HOST,
         );
-        assert!(other.unwrap_err().contains("aarch64"));
-        let wrong = judge(Some(&answer("Python 3.11.9", "x86_64")), &image(), "x86_64");
         assert!(wrong.unwrap_err().contains("3.11.9"));
         let mut gone = answer("", "x86_64");
         gone["interpreters"][0] =
             json!({"path": "/usr/bin/python3.12", "ran": false, "error": "No such file"});
         assert!(
-            judge(Some(&gone), &image(), "x86_64")
+            judge(Some(&gone), &image(), AMD64, HOST)
                 .unwrap_err()
                 .contains("does not run")
         );
         let mut tool = answer("Python 3.12.3", "x86_64");
         tool["tools"][0]["status"] = json!(127);
         assert!(
-            judge(Some(&tool), &image(), "x86_64")
+            judge(Some(&tool), &image(), AMD64, HOST)
                 .unwrap_err()
                 .contains("uv")
         );
+    }
+
+    /// [C138(3)] The architecture and the system are the runtime's
+    /// word: an arm64 image on an x86_64 host is unusable whatever the
+    /// shim inside says of itself (an emulated interpreter answers too),
+    /// and an image whose shim claims another architecture is judged by
+    /// the runtime's. Mutation caught: the shim's `arch` compared again.
+    #[test]
+    fn the_architecture_is_the_runtimes_word() {
+        let said_host = answer("Python 3.12.3", "x86_64");
+        let other = judge(Some(&said_host), &image(), ("arm64", "linux"), HOST);
+        assert!(other.unwrap_err().contains("aarch64"));
+        let windows = judge(Some(&said_host), &image(), ("amd64", "windows"), HOST);
+        assert!(windows.unwrap_err().contains("windows"));
+        let said_other = answer("Python 3.12.3", "riscv64");
+        let platform = judge(Some(&said_other), &image(), AMD64, HOST).unwrap();
+        assert_eq!(platform.arch, "x86_64");
+        assert_eq!(runtime_arch("arm64"), "aarch64");
+    }
+
+    /// [C138(11)] Text of the image's `os-release` is recorded only when
+    /// short and plain; otherwise `unknown`.
+    #[test]
+    fn the_images_own_text_is_bounded() {
+        let mut said = answer("Python 3.12.3", "x86_64");
+        said["os_release"]["ID"] = json!("debian\u{1b}[31m");
+        said["os_release"]["VERSION_ID"] = json!("1".repeat(65));
+        let platform = judge(Some(&said), &image(), AMD64, HOST).unwrap();
+        assert_eq!(platform.os, "unknown");
+        assert_eq!(platform.os_version, "unknown");
+        assert_eq!(clean_word("12.4~rc1+x"), "12.4~rc1+x");
+        assert_eq!(cut("a\u{7}b", 10), "a\\u{7}b");
+    }
+
+    /// [C138(4)] A record is read back as written; one that does not parse
+    /// or names another id is an error, never "none"; the configuration
+    /// that now differs is said.
+    #[test]
+    fn a_record_is_read_back_and_an_unreadable_one_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "a".repeat(64);
+        assert_eq!(read_record(dir.path(), &id), Ok(None));
+        let record = ImageRecord {
+            id: id.clone(),
+            entry: image(),
+            inputs: inputs(&image(), HOST),
+            verdict: Verdict::Unusable { reason: "x".into() },
+        };
+        write_record(dir.path(), &record).unwrap();
+        assert_eq!(read_record(dir.path(), &id), Ok(Some(record.clone())));
+        std::fs::write(record_path(dir.path(), &id), b"{").unwrap();
+        assert!(read_record(dir.path(), &id).is_err());
+        let mut other = record.clone();
+        other.id = "b".repeat(64);
+        std::fs::write(
+            record_path(dir.path(), &id),
+            serde_json::to_vec(&other).unwrap(),
+        )
+        .unwrap();
+        assert!(read_record(dir.path(), &id).is_err());
+        assert_eq!(differs(&record, &image()), None);
+        let mut now = image();
+        now.tools.insert("uv".into(), "/elsewhere".into());
+        assert!(differs(&record, &now).unwrap().contains("tools"));
     }
 
     #[test]

@@ -150,10 +150,41 @@ struct Knobs {
     /// What every interpreter's `--version` prints in a self-test (4.3-G);
     /// `None`: the self-test gives no answer (the shim does not run).
     selftest_says: Option<String>,
-    /// The architecture a self-test reports.
-    selftest_arch: String,
+    /// The architecture the runtime's inspect of an image reports, in
+    /// the runtime's words (`amd64`, `arm64`): the self-test's evidence
+    /// (C138(3)). The self-test's own answer says the host's always.
+    image_arch: String,
+    /// References the runtime does not hold (404), besides `image_missing`.
+    missing_refs: Vec<String>,
+    /// Every reference resolves to the fixture's id; otherwise a reference
+    /// other than [`IMAGE_REF`] has an id of its own.
+    one_id: bool,
     /// The build step (counted from 0) that ends with status 1.
     build_fails_at: Option<usize>,
+    /// How many bytes each build step writes to its log, through the
+    /// socket the relay's `--log` names, as the shim would.
+    build_writes: usize,
+    /// The exit status of maintenance operations by their word.
+    maint_status: BTreeMap<String, i64>,
+    /// A probe shaped as a build reaches the outside directly.
+    outside_reaches: bool,
+    /// A probe shaped as a build does not reach the build's socket.
+    relay_unreached: bool,
+    /// The deletes of containers whose name starts so fail (500).
+    delete_fails: Option<String>,
+    /// A maintenance operation (by its word) answers only after so many
+    /// milliseconds.
+    maint_delay: Option<(String, u64)>,
+}
+
+/// The host's architecture in the runtime's words.
+fn runtime_arch() -> String {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+    .to_owned()
 }
 
 impl Default for Knobs {
@@ -172,8 +203,16 @@ impl Default for Knobs {
             space_dirs_stay: false,
             appears_during_removal: None,
             selftest_says: Some("Python 3.12.3".into()),
-            selftest_arch: std::env::consts::ARCH.into(),
+            image_arch: runtime_arch(),
+            missing_refs: Vec::new(),
+            one_id: false,
             build_fails_at: None,
+            build_writes: 64,
+            maint_status: BTreeMap::new(),
+            outside_reaches: false,
+            relay_unreached: false,
+            delete_fails: None,
+            maint_delay: None,
         }
     }
 }
@@ -409,6 +448,30 @@ fn probe_answer(body: &Value, knobs: &Knobs, limits: (u64, u64)) -> (Option<Valu
         }
         "fork" => json!({"probe": "fork", "started": 1}),
         "links" => json!({"probe": "links", "links": ["lo"]}),
+        // A probe without network (a build's shape): nothing is reached.
+        "net" if body["netns"]["nsmode"] == "none" => json!({
+            "probe": "net",
+            "results": mode[1..]
+                .iter()
+                .map(|t| if knobs.outside_reaches {
+                    json!({"target": t, "ok": true})
+                } else {
+                    json!({"target": t, "ok": false, "errno_name": "ENETUNREACH"})
+                })
+                .collect::<Vec<_>>(),
+        }),
+        // The build's socket, mounted read-only.
+        "connect" => json!({
+            "probe": "connect",
+            "results": mode[1..]
+                .iter()
+                .map(|t| if knobs.relay_unreached {
+                    json!({"target": t, "ok": false, "errno_name": "ENOENT"})
+                } else {
+                    json!({"target": t, "ok": true})
+                })
+                .collect::<Vec<_>>(),
+        }),
         "net" => json!({
             "probe": "net",
             "results": mode[1..]
@@ -428,7 +491,7 @@ fn probe_answer(body: &Value, knobs: &Knobs, limits: (u64, u64)) -> (Option<Valu
 }
 
 impl Fake {
-    fn start(socket: &Path, logs: PathBuf, cgroup_root: PathBuf) -> Fake {
+    fn start(socket: &Path, logs: PathBuf, cgroup_root: PathBuf, run_b: PathBuf) -> Fake {
         let listener = UnixListener::bind(socket).unwrap();
         let knobs = Arc::new(Mutex::new(Knobs::default()));
         let world = Arc::new(Mutex::new(World::default()));
@@ -450,12 +513,13 @@ impl Fake {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
-                let (knobs, world, inspected, logs, cgroup_root) = (
+                let (knobs, world, inspected, logs, cgroup_root, run_b) = (
                     k.clone(),
                     w.clone(),
                     inspected.clone(),
                     logs.clone(),
                     cgroup_root.clone(),
+                    run_b.clone(),
                 );
                 // A scope as the kernel shows it: populated or not, and
                 // removed once empty.
@@ -519,10 +583,23 @@ impl Fake {
                     } else if path == "/version" {
                         (200, serde_json::to_vec(&recorded("version")).unwrap())
                     } else if path.starts_with("/images/") {
-                        if knobs_now.image_missing {
+                        let reference = percent_decode(
+                            path.trim_start_matches("/images/")
+                                .trim_end_matches("/json"),
+                        );
+                        if knobs_now.image_missing || knobs_now.missing_refs.contains(&reference) {
                             (404, br#"{"message":"no such image"}"#.to_vec())
                         } else {
-                            (200, serde_json::to_vec(&recorded("image-inspect")).unwrap())
+                            let mut image = recorded("image-inspect");
+                            image["Architecture"] = json!(knobs_now.image_arch);
+                            let own = image["Id"].as_str().unwrap().to_owned();
+                            if !knobs_now.one_id && reference != IMAGE_REF && reference != own {
+                                use std::hash::{Hash, Hasher};
+                                let mut h = std::collections::hash_map::DefaultHasher::new();
+                                reference.hash(&mut h);
+                                image["Id"] = json!(format!("{:064x}", h.finish()));
+                            }
+                            (200, serde_json::to_vec(&image).unwrap())
                         }
                     } else if path == "/containers/create" {
                         let body: Value = serde_json::from_slice(&body).unwrap();
@@ -598,218 +675,280 @@ impl Fake {
                         || path.ends_with("/stop")
                         || path.ends_with("/kill")
                     {
-                        let mut world = world.lock().unwrap();
-                        match world.find(&id_of(&path)) {
-                            None => not_found,
-                            Some(id) => {
-                                let c = world.alive.get(&id).unwrap().clone();
-                                let mut started = None;
-                                let mut built: Option<String> = None;
-                                let mut not_running = false;
-                                let mut maint: Option<Vec<String>> = None;
-                                let c2 = world.alive.get_mut(&id).unwrap();
-                                if path.ends_with("/init") {
-                                    c2.status = "initialized".into();
-                                } else if path.ends_with("/stop") || path.ends_with("/kill") {
-                                    let term =
-                                        path.ends_with("/stop") || target.ends_with("signal=15");
-                                    // libpod: a kill of a container that does not run
-                                    // is refused.
-                                    not_running = c2.status != "running" && path.ends_with("/kill");
-                                    let ignored =
-                                        term && knobs_now.ignores_term && c.role() == "instance";
-                                    if !ignored && !not_running {
-                                        c2.status = "exited".into();
-                                        c2.exit_code = if term { 143 } else { 137 };
-                                        scope(&id, Some(false), knobs_now.scopes_hidden);
-                                    }
-                                } else {
-                                    match c.role() {
-                                        "probe" => {
-                                            let (answer, code) =
-                                                probe_answer(&c.body, &knobs_now, limits);
-                                            let args = c.body["command"].as_array().unwrap();
-                                            let log_in = args[2].as_str().unwrap();
-                                            let file = log_in
-                                                .strip_prefix(&format!("{DATA_ROOT}/logs/"))
-                                                .unwrap();
-                                            let mode = args[3].as_str().unwrap().to_owned();
-                                            if let Some(answer) = answer
-                                                && !knobs_now.silent.contains(&mode)
-                                            {
-                                                std::fs::write(
-                                                    logs.join(file),
-                                                    format!("{answer}\n"),
-                                                )
-                                                .unwrap();
+                        let (status, out, log_to, delay) = {
+                            let mut world = world.lock().unwrap();
+                            match world.find(&id_of(&path)) {
+                                None => (not_found.0, not_found.1, None, 0),
+                                Some(id) => {
+                                    let c = world.alive.get(&id).unwrap().clone();
+                                    let mut started = None;
+                                    let mut built: Option<String> = None;
+                                    let mut not_running = false;
+                                    let mut maint: Option<Vec<String>> = None;
+                                    let mut log_to: Option<PathBuf> = None;
+                                    let mut delay = 0;
+                                    let c2 = world.alive.get_mut(&id).unwrap();
+                                    if path.ends_with("/init") {
+                                        c2.status = "initialized".into();
+                                    } else if path.ends_with("/stop") || path.ends_with("/kill") {
+                                        let term = path.ends_with("/stop")
+                                            || target.ends_with("signal=15");
+                                        // libpod: a kill of a container that does not run
+                                        // is refused.
+                                        not_running =
+                                            c2.status != "running" && path.ends_with("/kill");
+                                        let ignored = term
+                                            && knobs_now.ignores_term
+                                            && c.role() == "instance";
+                                        if !ignored && !not_running {
+                                            c2.status = "exited".into();
+                                            c2.exit_code = if term { 143 } else { 137 };
+                                            scope(&id, Some(false), knobs_now.scopes_hidden);
+                                        }
+                                    } else {
+                                        match c.role() {
+                                            "probe" => {
+                                                let (answer, code) =
+                                                    probe_answer(&c.body, &knobs_now, limits);
+                                                let args = c.body["command"].as_array().unwrap();
+                                                let log_in = args[2].as_str().unwrap();
+                                                let file = log_in
+                                                    .strip_prefix(&format!("{DATA_ROOT}/logs/"))
+                                                    .unwrap();
+                                                let mode = args[3].as_str().unwrap().to_owned();
+                                                if let Some(answer) = answer
+                                                    && !knobs_now.silent.contains(&mode)
+                                                {
+                                                    std::fs::write(
+                                                        logs.join(file),
+                                                        format!("{answer}\n"),
+                                                    )
+                                                    .unwrap();
+                                                }
+                                                if mode == "sleep" {
+                                                    c2.status = "running".into();
+                                                    scope(&id, Some(true), knobs_now.scopes_hidden);
+                                                } else {
+                                                    c2.status = "exited".into();
+                                                    c2.exit_code = code;
+                                                    c2.oom = mode == "memory"
+                                                        && knobs_now.memory
+                                                            == MemoryEnd::WholeKilled(true);
+                                                }
+                                                if mode == "memory"
+                                                    && knobs_now.memory != MemoryEnd::ChildSurvived
+                                                {
+                                                    // The kernel counts a kill in the manager's
+                                                    // subtree, the probe's or another's.
+                                                    let events = cgroup_root
+                                                        .join(
+                                                            manager_cgroup()
+                                                                .trim_start_matches('/'),
+                                                        )
+                                                        .join("memory.events");
+                                                    let before = std::fs::read_to_string(&events)
+                                                        .ok()
+                                                        .and_then(|t| {
+                                                            t.lines()
+                                                                .find_map(|l| {
+                                                                    l.strip_prefix("oom_kill ")
+                                                                })
+                                                                .and_then(|v| v.parse::<u64>().ok())
+                                                        })
+                                                        .unwrap_or(0);
+                                                    std::fs::write(
+                                                        &events,
+                                                        format!("oom 1\noom_kill {}\n", before + 1),
+                                                    )
+                                                    .unwrap();
+                                                }
+                                                started = Some(mode);
                                             }
-                                            if mode == "sleep" {
+                                            "instance" => {
                                                 c2.status = "running".into();
                                                 scope(&id, Some(true), knobs_now.scopes_hidden);
-                                            } else {
-                                                c2.status = "exited".into();
-                                                c2.exit_code = code;
-                                                c2.oom = mode == "memory"
-                                                    && knobs_now.memory
-                                                        == MemoryEnd::WholeKilled(true);
                                             }
-                                            if mode == "memory"
-                                                && knobs_now.memory != MemoryEnd::ChildSurvived
-                                            {
-                                                // The kernel counts a kill in the manager's
-                                                // subtree, the probe's or another's.
-                                                let events = cgroup_root
-                                                    .join(manager_cgroup().trim_start_matches('/'))
-                                                    .join("memory.events");
-                                                let before = std::fs::read_to_string(&events)
-                                                    .ok()
-                                                    .and_then(|t| {
-                                                        t.lines()
-                                                            .find_map(|l| {
-                                                                l.strip_prefix("oom_kill ")
-                                                            })
-                                                            .and_then(|v| v.parse::<u64>().ok())
-                                                    })
-                                                    .unwrap_or(0);
-                                                std::fs::write(
-                                                    &events,
-                                                    format!("oom 1\noom_kill {}\n", before + 1),
-                                                )
-                                                .unwrap();
-                                            }
-                                            started = Some(mode);
-                                        }
-                                        "instance" => {
-                                            c2.status = "running".into();
-                                            scope(&id, Some(true), knobs_now.scopes_hidden);
-                                        }
-                                        // The self-test writes its answer
-                                        // to its `--out` (4.3-G).
-                                        "selftest" => {
-                                            let args = c.body["command"].as_array().unwrap();
-                                            let log_in = args[2].as_str().unwrap();
-                                            let file = log_in
-                                                .strip_prefix(&format!("{DATA_ROOT}/logs/"))
-                                                .unwrap();
-                                            if let Some(says) = &knobs_now.selftest_says {
-                                                let mut interpreters = Vec::new();
-                                                let mut tools = Vec::new();
-                                                let mut it = args.iter().skip(3);
-                                                while let (Some(flag), Some(path)) =
-                                                    (it.next(), it.next())
-                                                {
-                                                    let ran = json!({
-                                                        "path": path, "ran": true, "status": 0,
-                                                        "output": if flag == "--tool" {
-                                                            "uv 0.8.0"
+                                            // The self-test writes its answer
+                                            // to its `--out` (4.3-G).
+                                            "selftest" => {
+                                                let args = c.body["command"].as_array().unwrap();
+                                                let log_in = args[2].as_str().unwrap();
+                                                let file = log_in
+                                                    .strip_prefix(&format!("{DATA_ROOT}/logs/"))
+                                                    .unwrap();
+                                                if let Some(says) = &knobs_now.selftest_says {
+                                                    let mut interpreters = Vec::new();
+                                                    let mut tools = Vec::new();
+                                                    let mut it = args.iter().skip(3);
+                                                    while let (Some(flag), Some(path)) =
+                                                        (it.next(), it.next())
+                                                    {
+                                                        let ran = json!({
+                                                            "path": path, "ran": true, "status": 0,
+                                                            "output": if flag == "--tool" {
+                                                                "uv 0.8.0"
+                                                            } else {
+                                                                says.as_str()
+                                                            },
+                                                        });
+                                                        if flag == "--tool" {
+                                                            tools.push(ran);
                                                         } else {
-                                                            says.as_str()
-                                                        },
-                                                    });
-                                                    if flag == "--tool" {
-                                                        tools.push(ran);
-                                                    } else {
-                                                        interpreters.push(ran);
+                                                            interpreters.push(ran);
+                                                        }
                                                     }
+                                                    let answer = json!({
+                                                        "os_release": {"ID": "debian", "VERSION_ID": "12"},
+                                                        "arch": std::env::consts::ARCH,
+                                                        "interpreters": interpreters,
+                                                        "tools": tools,
+                                                    });
+                                                    std::fs::write(
+                                                        logs.join(file),
+                                                        format!("{answer}\n"),
+                                                    )
+                                                    .unwrap();
                                                 }
-                                                let answer = json!({
-                                                    "os_release": {"ID": "debian", "VERSION_ID": "12"},
-                                                    "arch": knobs_now.selftest_arch,
-                                                    "interpreters": interpreters,
-                                                    "tools": tools,
-                                                });
-                                                std::fs::write(
-                                                    logs.join(file),
-                                                    format!("{answer}\n"),
-                                                )
-                                                .unwrap();
+                                                c2.status = "exited".into();
+                                                c2.exit_code = if knobs_now.selftest_says.is_some()
+                                                {
+                                                    0
+                                                } else {
+                                                    127
+                                                };
+                                                built = Some(c.name.clone());
                                             }
-                                            c2.status = "exited".into();
-                                            c2.exit_code = if knobs_now.selftest_says.is_some() {
-                                                0
-                                            } else {
-                                                127
-                                            };
-                                            built = Some(c.name.clone());
-                                        }
-                                        "build" => {
-                                            let step = c
-                                                .name
-                                                .rsplit('-')
-                                                .next()
-                                                .and_then(|n| n.parse::<usize>().ok());
-                                            c2.status = "exited".into();
-                                            c2.exit_code = if step.is_some()
-                                                && step == knobs_now.build_fails_at
-                                            {
-                                                1
-                                            } else {
-                                                0
-                                            };
-                                            built = Some(c.name.clone());
-                                        }
-                                        _ => {
-                                            c2.status = "exited".into();
-                                            c2.exit_code = 0;
-                                            maint = Some(
-                                                c.body["command"]
+                                            "build" => {
+                                                // `relay … --log <RUN_ROOT>/b/<name>/l`.
+                                                let args: Vec<&str> = c.body["command"]
                                                     .as_array()
                                                     .unwrap()
                                                     .iter()
-                                                    .map(|a| a.as_str().unwrap().to_owned())
-                                                    .collect::<Vec<String>>(),
-                                            );
+                                                    .map(|a| a.as_str().unwrap())
+                                                    .collect();
+                                                log_to = args
+                                                    .iter()
+                                                    .position(|a| *a == "--log")
+                                                    .and_then(|at| args.get(at + 1))
+                                                    .and_then(|l| {
+                                                        l.strip_prefix(&format!("{RUN_ROOT}/b/"))
+                                                    })
+                                                    .map(|rest| run_b.join(rest));
+                                                let step = c
+                                                    .name
+                                                    .rsplit('-')
+                                                    .next()
+                                                    .and_then(|n| n.parse::<usize>().ok());
+                                                c2.status = "exited".into();
+                                                c2.exit_code = if step.is_some()
+                                                    && step == knobs_now.build_fails_at
+                                                {
+                                                    1
+                                                } else {
+                                                    0
+                                                };
+                                                built = Some(c.name.clone());
+                                            }
+                                            _ => {
+                                                c2.status = "exited".into();
+                                                c2.exit_code = 0;
+                                                maint = Some(
+                                                    c.body["command"]
+                                                        .as_array()
+                                                        .unwrap()
+                                                        .iter()
+                                                        .map(|a| a.as_str().unwrap().to_owned())
+                                                        .collect::<Vec<String>>(),
+                                                );
+                                            }
                                         }
                                     }
-                                }
-                                world.probes_started.extend(started);
-                                world.builds_started.extend(built);
-                                // Maintenance of the spaces' data
-                                // directories, as the shim would answer.
-                                if let Some(args) = maint {
-                                    let spaces = format!("{DATA_ROOT}/data/spaces");
-                                    let under = |a: &str| {
-                                        a.strip_prefix(&format!("{spaces}/")).map(str::to_owned)
-                                    };
-                                    let code = match (args[1].as_str(), args.get(2)) {
-                                        ("mkdir", Some(at)) => {
-                                            if let Some(name) = under(at) {
-                                                world.spaces.insert(name);
+                                    world.probes_started.extend(started);
+                                    world.builds_started.extend(built);
+                                    // Maintenance of the spaces' data
+                                    // directories, as the shim would answer.
+                                    if let Some(args) = maint {
+                                        let spaces = format!("{DATA_ROOT}/data/spaces");
+                                        let under = |a: &str| {
+                                            a.strip_prefix(&format!("{spaces}/")).map(str::to_owned)
+                                        };
+                                        let code = match (args[1].as_str(), args.get(2)) {
+                                            ("mkdir", Some(at)) => {
+                                                if let Some(name) = under(at) {
+                                                    world.spaces.insert(name);
+                                                }
+                                                0
                                             }
-                                            0
-                                        }
-                                        ("check-dir" | "owns", Some(at)) => match under(at) {
-                                            Some(name) if !world.spaces.contains(&name) => 3,
+                                            ("check-dir" | "owns", Some(at)) => match under(at) {
+                                                Some(name) if !world.spaces.contains(&name) => 3,
+                                                _ => 0,
+                                            },
+                                            ("remove-owned", _) => {
+                                                if let Some((run_h, name, runtime, host)) =
+                                                    &knobs_now.appears_during_removal
+                                                {
+                                                    openseat_exec::podman::rundir::make_socket_dir(
+                                                        run_h, name, *runtime, *host,
+                                                    )
+                                                    .unwrap();
+                                                }
+                                                0
+                                            }
+                                            ("remove", Some(tree)) if *tree == spaces => {
+                                                if !knobs_now.space_dirs_stay {
+                                                    world.spaces.remove(&args[3]);
+                                                }
+                                                0
+                                            }
                                             _ => 0,
-                                        },
-                                        ("remove-owned", _) => {
-                                            if let Some((run_h, name, runtime, host)) =
-                                                &knobs_now.appears_during_removal
-                                            {
-                                                openseat_exec::podman::rundir::make_socket_dir(
-                                                    run_h, name, *runtime, *host,
-                                                )
-                                                .unwrap();
-                                            }
-                                            0
+                                        };
+                                        let code = knobs_now
+                                            .maint_status
+                                            .get(&args[1])
+                                            .copied()
+                                            .unwrap_or(code);
+                                        world.alive.get_mut(&id).unwrap().exit_code = code;
+                                        if let Some((word, ms)) = &knobs_now.maint_delay
+                                            && *word == args[1]
+                                        {
+                                            delay = *ms;
                                         }
-                                        ("remove", Some(tree)) if *tree == spaces => {
-                                            if !knobs_now.space_dirs_stay {
-                                                world.spaces.remove(&args[3]);
-                                            }
-                                            0
-                                        }
-                                        _ => 0,
-                                    };
-                                    world.alive.get_mut(&id).unwrap().exit_code = code;
-                                }
-                                if not_running {
-                                    (409, br#"{"message":"not running"}"#.to_vec())
-                                } else {
-                                    (204, Vec::new())
+                                    }
+
+                                    if not_running {
+                                        (
+                                            409,
+                                            br#"{"message":"not running"}"#.to_vec(),
+                                            log_to,
+                                            delay,
+                                        )
+                                    } else {
+                                        (204, Vec::new(), log_to, delay)
+                                    }
                                 }
                             }
+                        };
+                        if delay > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
                         }
+                        // The build step's output, written to the
+                        // socket the Hub listens on before it ends.
+                        if let Some(log) = log_to
+                            && let Ok(mut out) = tokio::net::UnixStream::connect(&log).await
+                        {
+                            let line: &[u8] = b"0123456789abcdef0123456789abcdef\n";
+                            let chunk = line.repeat(2048);
+                            let mut left = knobs_now.build_writes;
+                            while left > 0 {
+                                let n = left.min(chunk.len());
+                                if out.write_all(&chunk[chunk.len() - n..]).await.is_err() {
+                                    break;
+                                }
+                                left -= n;
+                            }
+                            let _ = out.shutdown().await;
+                        }
+                        (status, out)
                     } else if path.ends_with("/wait") {
                         // An instance's wait answers once it has exited.
                         let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -836,7 +975,18 @@ impl Fake {
                         }
                     } else if method == "DELETE" {
                         let mut world = world.lock().unwrap();
+                        let fails = |id: &str| {
+                            knobs_now.delete_fails.as_deref().is_some_and(|prefix| {
+                                world
+                                    .alive
+                                    .get(id)
+                                    .is_some_and(|c| c.name.starts_with(prefix))
+                            })
+                        };
                         match world.find(&id_of(&path)) {
+                            Some(id) if fails(&id) => {
+                                (500, br#"{"message":"the delete failed"}"#.to_vec())
+                            }
                             Some(id) => {
                                 world.alive.remove(&id);
                                 // Deleted with force: its processes killed,
@@ -1169,6 +1319,7 @@ impl Place {
             &settings.podman.socket,
             trees.logs.clone(),
             r.join("cgroup"),
+            trees.run_b.clone(),
         );
         Place {
             root,
@@ -1302,12 +1453,13 @@ async fn establishment_probes_each_protection() {
     let started = place.fake.probes_started();
     for probe in [
         "limits", "userns", "open", "labels", "write", "ids", "cpu", "memory", "fork", "links",
-        "net", "sleep",
+        "net", "sleep", "connect",
     ] {
         assert!(started.iter().any(|p| p == probe), "{probe} in {started:?}");
     }
-    // The image's root, the read-only binds and the peer's directory.
-    assert_eq!(started.iter().filter(|p| *p == "write").count(), 3);
+    // The image's root, the read-only binds and the peer's directory; and
+    // shaped as a build (C138(7)), the image's root and the peer's.
+    assert_eq!(started.iter().filter(|p| *p == "write").count(), 5);
     // Every source of liveness saw the live probe (C134(1)).
     let note = caps.note.clone().unwrap_or_default();
     assert!(
@@ -1360,6 +1512,125 @@ async fn establishment_probes_each_protection() {
             "{found:?}"
         );
     }
+}
+
+/// [4.3-G] The builds' protections come from probes shaped as a build
+/// (C138(7)): run as an id of `build_uids`, without network, with a
+/// directory of sockets of the Hub's mounted read-only; among them a
+/// direct connection outside, which must fail while the build's socket is
+/// reached. A reached outside makes the builds' `network_policy` missing,
+/// the instances' unchanged; a socket not reached leaves it pending.
+/// Mutation caught: the builds' reports derived from the instances'
+/// (`builds_of`), or the build probes run in the instances' shape.
+#[tokio::test]
+async fn the_builds_have_probes_of_their_own() {
+    if as_root() {
+        return;
+    }
+    use openseat_types::helper_protocol::{ProbeOutcome, ProbeScope};
+    let place = Place::new();
+    let backend = place.backend();
+    let caps = backend.establish().await.unwrap();
+    for report in &caps.protections {
+        if report.protection == Protection::SurvivesHubRestart {
+            assert!(matches!(report.builds, Established::Derived { .. }));
+        } else {
+            assert_eq!(report.builds, Established::Tested, "{report:?}");
+        }
+    }
+    let attempts = backend.attempts().unwrap();
+    for name in [
+        "build-seccomp-filter",
+        "build-write-image",
+        "build-own-id",
+        "build-write-other-space",
+        "build-cpu-quota",
+        "build-memory-limit",
+        "build-process-limit",
+        "build-deny-interfaces",
+        "build-outside",
+        "build-relay",
+    ] {
+        let found = attempts
+            .iter()
+            .find(|a| a.name == name)
+            .unwrap_or_else(|| panic!("no attempt {name}: {attempts:?}"));
+        assert_eq!(found.scope, ProbeScope::Builds, "{found:?}");
+        assert_eq!(found.outcome, ProbeOutcome::Refused, "{found:?}");
+    }
+    // Their containers: the first id of `build_uids`, no network, the
+    // sockets' directory read-only; `connect` given the socket.
+    let (first, _) = place.settings.podman.build_uids;
+    let shaped: Vec<Value> = place
+        .fake
+        .bodies()
+        .into_iter()
+        .filter(|b| b["user"] == format!("{first}:{first}"))
+        .collect();
+    assert!(shaped.len() >= 10, "{}", shaped.len());
+    for body in &shaped {
+        assert_eq!(body["netns"]["nsmode"], "none");
+        let sockets = body["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| {
+                m["destination"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("{RUN_ROOT}/b/"))
+            })
+            .unwrap_or_else(|| panic!("{body}"));
+        assert!(
+            sockets["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o == "ro")
+        );
+    }
+    let connect = shaped
+        .iter()
+        .find(|b| b["command"][3] == "connect")
+        .unwrap();
+    assert!(
+        connect["command"][4].as_str().unwrap().ends_with("/p"),
+        "{connect}"
+    );
+    // The outside: the host's listener and the metadata addresses.
+    let outside = shaped.iter().find(|b| b["command"][3] == "net").unwrap();
+    assert!(outside.to_string().contains("169.254.169.254"), "{outside}");
+    // Nothing of theirs is left.
+    assert!(
+        std::fs::read_dir(&place.trees.run_b)
+            .unwrap()
+            .next()
+            .is_none()
+    );
+
+    // A build reaches the outside directly: the builds' network policy
+    // is missing, the instances' is not.
+    let place = Place::new();
+    place.fake.set(|k| k.outside_reaches = true);
+    let caps = place.backend().establish().await.unwrap();
+    let net = caps
+        .protections
+        .iter()
+        .find(|r| r.protection == Protection::NetworkPolicy)
+        .unwrap();
+    assert!(matches!(net.builds, Established::Missing { .. }), "{net:?}");
+    assert_eq!(net.instances, Established::Tested);
+
+    // The socket is not reached: pending, not tested.
+    let place = Place::new();
+    place.fake.set(|k| k.relay_unreached = true);
+    let caps = place.backend().establish().await.unwrap();
+    let net = caps
+        .protections
+        .iter()
+        .find(|r| r.protection == Protection::NetworkPolicy)
+        .unwrap();
+    assert!(matches!(net.builds, Established::Pending { .. }), "{net:?}");
 }
 
 /// [4.3-F] A Hub start with nothing changed takes the record and starts
@@ -3231,7 +3502,7 @@ async fn an_image_that_fails_its_self_test_is_unusable() {
 
     let mut place = Place::new();
     with_python_image(&mut place);
-    place.fake.set(|k| k.selftest_arch = "riscv64".into());
+    place.fake.set(|k| k.image_arch = "riscv64".into());
     let backend = established(&place).await;
     let found = backend.images().await.unwrap();
     assert!(
@@ -3494,4 +3765,575 @@ async fn plans_without_an_image_and_r_are_refused() {
         "{e}"
     );
     assert_eq!(place.fake.bodies().len(), creates);
+}
+
+/// The note of a build of `key`, and the record of its environment.
+fn env_files(place: &Place, key: &str) -> (PathBuf, PathBuf) {
+    let records = place.root.path().join("hub-data/podman-envs");
+    (
+        records.join(format!("building-{key}.json")),
+        records.join(format!("{key}.json")),
+    )
+}
+
+/// The maintenance `remove` operations that named `key`.
+fn removes_of(place: &Place, key: &str) -> usize {
+    bodies_of(place, "maint")
+        .iter()
+        .filter(|b| {
+            let c = b["command"].to_string();
+            c.contains(key) && c.contains("\"remove\"")
+        })
+        .count()
+}
+
+/// [4.3-G, C138(1)] A build's output reaches the Hub through a socket the
+/// Hub listens on, and is cut at 16 MiB with a line saying so; nothing of
+/// the Hub's is mounted writable into a build but the environment being
+/// made and its own scratch tree, and no log at all. Mutation caught: the
+/// log file mounted writable into the build, or the output kept past the
+/// cap.
+#[tokio::test]
+async fn a_builds_output_is_bounded_and_nothing_of_the_hubs_is_writable() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    // 17 MiB from the first step, more from the second.
+    place.fake.set(|k| k.build_writes = 17 << 20);
+    let heard = Arc::new(Mutex::new((0usize, Vec::<String>::new())));
+    let into = heard.clone();
+    let sink = openseat_exec::backend::LogSink::new(move |l| {
+        let mut heard = into.lock().unwrap();
+        heard.0 += l.len() + 1;
+        if l.contains("openseat:") {
+            heard.1.push(l.to_owned());
+        }
+    });
+    backend.prepare(spec.clone(), sink).await.unwrap();
+    let (bytes, said) = heard.lock().unwrap().clone();
+    assert!(
+        bytes <= (16 << 20) + 4096,
+        "{bytes} bytes of the build's output passed on"
+    );
+    assert!(bytes >= 16 << 20, "{bytes}");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("cut here, at 16 MiB"), "{said:?}");
+    for body in bodies_of(&place, "build") {
+        for m in body["mounts"].as_array().unwrap() {
+            let at = m["destination"].as_str().unwrap();
+            if m["type"] == "tmpfs" {
+                continue;
+            }
+            let read_only = m["options"].as_array().unwrap().iter().any(|o| o == "ro");
+            assert!(!at.starts_with(&format!("{DATA_ROOT}/logs")), "{m}");
+            if !read_only {
+                assert!(
+                    at == format!("{DATA_ROOT}/data/envs/{}", spec.key)
+                        || at.starts_with(&format!("{DATA_ROOT}/data/envs/build-")),
+                    "a writable mount {at}"
+                );
+            }
+        }
+        let command = body["command"].to_string();
+        assert!(command.contains("\"--log\""), "{command}");
+        assert!(command.contains(&format!("{RUN_ROOT}/b/")), "{command}");
+    }
+}
+
+/// [4.3-G, C138(2)] An unsure read removes nothing finished: a record of
+/// the environment that cannot be parsed, or maintenance answering other
+/// than "there" or "not there" when it is checked, is an error of the call
+/// and no `remove` of its tree is asked. Mutation caught: an unreadable
+/// record taken as "no record" (the build then removes the tree first),
+/// or any status of `check-dir` but 0 taken as "not there".
+#[tokio::test]
+async fn an_unsure_read_removes_nothing_finished() {
+    if as_root() {
+        return;
+    }
+    use openseat_exec::backend::Environments;
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    let (_, record) = env_files(&place, &spec.key);
+    let kept = std::fs::read(&record).unwrap();
+    let removes = removes_of(&place, &spec.key);
+    // A record cut short.
+    std::fs::write(&record, &kept[..kept.len() / 2]).unwrap();
+    let e = backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(e.message.contains("nothing is removed"), "{e}");
+    let e = backend.remove(&spec.key, None).await.unwrap_err();
+    assert!(e.message.contains("nothing is removed"), "{e}");
+    assert_eq!(removes_of(&place, &spec.key), removes);
+    assert!(record.is_file());
+    // Maintenance cannot say: status 1 of `check-dir`.
+    std::fs::write(&record, &kept).unwrap();
+    place.fake.set(|k| {
+        k.maint_status.insert("check-dir".into(), 1);
+    });
+    let e = backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
+    assert!(e.message.contains("nothing is removed"), "{e}");
+    assert_eq!(removes_of(&place, &spec.key), removes);
+    assert!(record.is_file());
+    // Answered plainly again: reused.
+    place.fake.set(|k| k.maint_status.clear());
+    let again = backend
+        .prepare(spec, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    assert!(again.reused);
+}
+
+/// [4.3-G, C138(9)] A removal of an environment asked of a backend that
+/// is not established is an error, never a success without looking.
+#[tokio::test]
+async fn a_removal_on_a_backend_not_established_is_an_error() {
+    if as_root() {
+        return;
+    }
+    use openseat_exec::backend::Environments;
+    let place = Place::new();
+    let backend = place.backend();
+    let e = backend.remove(&"a".repeat(64), None).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeUnavailable, "{e}");
+    assert!(place.fake.bodies().is_empty());
+}
+
+/// [4.3-G, C138(4)] The verdict on an image id is stored with its inputs:
+/// another backend object (a restart) asks no second self-test; changed
+/// inputs or an unreadable record examine it again; `check` stores
+/// nothing. Mutation caught: the verdict kept in memory only.
+#[tokio::test]
+async fn the_verdict_on_an_image_is_stored() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    backend.images().await.unwrap();
+    assert_eq!(bodies_of(&place, "selftest").len(), 1);
+    drop(backend);
+    // A restart: the record answers.
+    let backend = established(&place).await;
+    let found = backend.images().await.unwrap();
+    assert_eq!(
+        found[0].state,
+        openseat_types::api::images::ImageState::Usable
+    );
+    assert_eq!(bodies_of(&place, "selftest").len(), 1);
+    // Its inputs changed (another self-test's version): examined again.
+    let dir = place.root.path().join("hub-data/podman-images");
+    let file = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    record["inputs"] = json!("an older self-test's inputs");
+    std::fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
+    let backend = established(&place).await;
+    backend.images().await.unwrap();
+    assert_eq!(bodies_of(&place, "selftest").len(), 2);
+    // Unreadable: examined again, and written anew.
+    std::fs::write(&file, b"{").unwrap();
+    let backend = established(&place).await;
+    backend.images().await.unwrap();
+    assert_eq!(bodies_of(&place, "selftest").len(), 3);
+    let again: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(again["verdict"]["state"], "usable", "{again}");
+    // `check` (observe): examines what has no record, stores nothing.
+    std::fs::remove_file(&file).unwrap();
+    let mut observing = place.settings.clone();
+    observing.observe = true;
+    let check = PodmanBackend::new(observing, place.host.clone(), place.records.clone());
+    check.establish().await.unwrap();
+    check.images().await.unwrap();
+    assert_eq!(bodies_of(&place, "selftest").len(), 4);
+    assert!(!file.exists());
+}
+
+/// [4.3-G, C138(4)] Two entries that resolve to one id are refused,
+/// naming both. Mutation caught: the second entry taken silently.
+#[tokio::test]
+async fn two_entries_of_one_id_are_refused() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let mut other = place.settings.images[0].clone();
+    other.name = "another".into();
+    other.reference = "localhost/openseat-test:another".into();
+    place.settings.images.push(other);
+    place.fake.set(|k| k.one_id = true);
+    let backend = established(&place).await;
+    let e = backend.images().await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendImageUnusable, "{e}");
+    assert!(
+        e.message.contains("`default`") && e.message.contains("`another`"),
+        "{e}"
+    );
+    // Ids of their own: both listed.
+    place.fake.set(|k| k.one_id = false);
+    let found = backend.images().await.unwrap();
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_ne!(found[0].id, found[1].id);
+}
+
+/// [4.3-G, C138(4)] A build takes its tools from the record of the image
+/// id, as first seen, never from today's configuration; the change is
+/// said. Mutation caught: the build's `uv` read from the settings.
+#[tokio::test]
+async fn the_record_of_an_image_id_wins() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    drop(backend);
+    // The configuration now says another place for uv.
+    place.settings.images[0].tools =
+        BTreeMap::from([("uv".to_owned(), PathBuf::from("/elsewhere"))]);
+    let backend = established(&place).await;
+    let found = backend.images().await.unwrap();
+    assert_eq!(found[0].tools["uv"], PathBuf::from("/opt/uv"), "{found:?}");
+    assert!(
+        found[0].notes.iter().any(|n| n.contains("its tools")),
+        "{found:?}"
+    );
+    backend
+        .prepare(spec, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    for body in bodies_of(&place, "build") {
+        let command = body["command"].to_string();
+        assert!(command.contains("/opt/uv/uv"), "{command}");
+        assert!(!command.contains("/elsewhere"), "{command}");
+    }
+}
+
+/// [4.3-G, C138(5)] An environment whose image the runtime no longer
+/// holds is `backend.image_missing`, for a reuse too; the kind never says
+/// the platform changed, and refuses a hold for replacing. Mutation
+/// caught: a reuse that does not look at the image, or a hold dropped.
+#[tokio::test]
+async fn a_gone_image_is_said_and_a_hold_for_replacing_is_refused() {
+    if as_root() {
+        return;
+    }
+    use openseat_exec::backend::Environments;
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    place.fake.set(|k| k.image_missing = true);
+    let e = backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendImageMissing, "{e}");
+    assert_eq!(backend.platform_changed(&spec.key), Some(false));
+    place.fake.set(|k| k.image_missing = false);
+    let mut held = spec.clone();
+    held.before_replacing = Some(openseat_exec::backend::ReplaceCheck::new(|| {
+        Box::pin(async { Ok(()) })
+    }));
+    let creates = place.fake.bodies().len();
+    let e = backend
+        .prepare(held, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(e.message.contains("aside"), "{e}");
+    assert_eq!(place.fake.bodies().len(), creates);
+}
+
+/// [4.3-G, C138(8)] A build container whose delete failed keeps its id
+/// held (another build takes the next) until the housekeeping deleted it,
+/// healed the build's note and gave the id back. Mutation caught: the id
+/// given back before the containers are confirmed gone, or a housekeeping
+/// that leaves build containers of this process.
+#[tokio::test]
+async fn a_build_container_whose_delete_failed_is_deleted_by_the_housekeeping() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    let (first, _) = place.settings.podman.build_uids;
+    place
+        .fake
+        .set(|k| k.delete_fails = Some("openseat-build-".into()));
+    backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    let (note, record) = env_files(&place, &spec.key);
+    assert!(record.is_file());
+    assert!(note.is_file(), "the note stays while its containers do");
+    assert!(
+        place
+            .fake
+            .alive_names()
+            .iter()
+            .any(|n| n.starts_with("openseat-build-"))
+    );
+    // Another build meanwhile: the next id.
+    place.fake.set(|k| k.delete_fails = None);
+    let mut other = spec.clone();
+    other.key = "b".repeat(64);
+    other.build_id = openseat_types::id::BuildId::new();
+    let before = bodies_of(&place, "build").len();
+    backend
+        .prepare(other, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    let next = format!("{}:{}", first + 1, first + 1);
+    assert!(
+        bodies_of(&place, "build")[before..]
+            .iter()
+            .all(|b| b["user"] == next.as_str()),
+        "{:?}",
+        bodies_of(&place, "build")[before..]
+            .iter()
+            .map(|b| b["user"].clone())
+            .collect::<Vec<_>>()
+    );
+    backend.housekeeping().await.unwrap();
+    assert!(
+        place
+            .fake
+            .alive_names()
+            .iter()
+            .all(|n| !n.starts_with("openseat-build-")),
+        "{:?}",
+        place.fake.alive_names()
+    );
+    assert!(!note.exists());
+    assert!(record.is_file(), "the finished environment is kept");
+    // The id is free again.
+    let mut third = spec.clone();
+    third.key = "c".repeat(64);
+    third.build_id = openseat_types::id::BuildId::new();
+    let before = bodies_of(&place, "build").len();
+    backend
+        .prepare(third, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    let own = format!("{first}:{first}");
+    assert!(
+        bodies_of(&place, "build")[before..]
+            .iter()
+            .all(|b| b["user"] == own.as_str())
+    );
+}
+
+/// [4.3-G, C138(8)] After a restart, the ids of build containers a Hub
+/// before left are reserved until the housekeeping removed them; the
+/// housekeeping sweeps the directories of builds no note names.
+/// Mutation caught: a build after a restart that takes the id of a build
+/// container still there.
+#[tokio::test]
+async fn the_ids_of_builds_before_a_restart_are_reserved() {
+    if as_root() {
+        return;
+    }
+    use openseat_exec::backend::Environments;
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    let hub = bodies_of(&place, "selftest")[0]["labels"][HUB_LABEL].clone();
+    drop(backend);
+    let (first, _) = place.settings.podman.build_uids;
+    place.fake.plant(
+        "openseat-build-0123456789abcdef-0",
+        json!({
+            HUB_LABEL: hub,
+            ROLE_LABEL: "build",
+            "openseat.build": "0123456789abcdef",
+            "openseat.build-uid": first.to_string(),
+            "openseat.maker": "99999999-1-0badc0de",
+        }),
+        "running",
+    );
+    // What a build left of the Hub's own, which no note names.
+    let stray_project = place
+        .root
+        .path()
+        .join("hub-data/podman-builds/0123456789abcdee");
+    std::fs::create_dir_all(&stray_project).unwrap();
+    let stray_log = place.trees.logs.join("openseat-build-0123456789abcdee.log");
+    std::fs::write(&stray_log, "x").unwrap();
+    let backend = established(&place).await;
+    backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    let next = format!("{}:{}", first + 1, first + 1);
+    assert!(
+        bodies_of(&place, "build")
+            .iter()
+            .all(|b| b["user"] == next.as_str())
+    );
+    backend.housekeeping().await.unwrap();
+    assert!(
+        place
+            .fake
+            .id_of("openseat-build-0123456789abcdef-0")
+            .is_none()
+    );
+    assert!(!stray_project.exists());
+    assert!(!stray_log.exists());
+    // Read anew: the first id is free.
+    backend.remove(&spec.key, None).await.unwrap();
+    let before = bodies_of(&place, "build").len();
+    backend
+        .prepare(spec, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    let own = format!("{first}:{first}");
+    assert!(
+        bodies_of(&place, "build")[before..]
+            .iter()
+            .all(|b| b["user"] == own.as_str())
+    );
+}
+
+/// [4.3-G, C138(9)] A build belongs to its space: its containers carry
+/// the space's label; a build for a space whose removal began is refused;
+/// the removal's second look finds what a build of the space left.
+/// Mutation caught: a build container without the space's label, or a
+/// removal that answers success while a build's note names the space.
+#[tokio::test]
+async fn a_build_belongs_to_its_space() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = Arc::new(established(&place).await);
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    backend
+        .prepare(spec.clone(), openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap();
+    for body in bodies_of(&place, "build") {
+        assert_eq!(body["labels"][SPACE_LABEL], space.to_string(), "{body}");
+    }
+    // A note of a build of the space, as a build cut off leaves it.
+    let (note, _) = env_files(&place, &"d".repeat(64));
+    std::fs::write(
+        &note,
+        serde_json::to_vec(&json!({
+            "key": "d".repeat(64),
+            "build": "00000000000000aa",
+            "uid": place.settings.podman.build_uids.0,
+            "space": space.to_string(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let e = backend.remove_space(space).await.unwrap_err();
+    assert!(e.message.contains("openseat-build-00000000000000aa"), "{e}");
+    std::fs::remove_file(&note).unwrap();
+    // While the removal runs, a build of the space is refused (an
+    // instance of the space first, so that the removal has its id).
+    backend
+        .start(place.spec_in(space, Network::Deny))
+        .await
+        .unwrap();
+    place
+        .fake
+        .set(|k| k.maint_delay = Some(("remove-owned".into(), 400)));
+    let removing = {
+        let backend = backend.clone();
+        tokio::spawn(async move { backend.remove_space(space).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut during = spec.clone();
+    during.key = "e".repeat(64);
+    let e = backend
+        .prepare(during, openseat_exec::backend::LogSink::discard())
+        .await
+        .unwrap_err();
+    assert!(e.message.contains("being removed"), "{e}");
+    let _ = removing.await.unwrap();
+}
+
+/// [4.3-G, C138(10)] Build steps are refused when the deployment is
+/// planned, with the plan's code for a project the backend cannot build;
+/// R with `backend.image_unusable`. Mutation caught: steps accepted at
+/// plan and refused only at the build.
+#[tokio::test]
+async fn build_steps_are_refused_at_plan() {
+    if as_root() {
+        return;
+    }
+    use openseat_exec::backend::Environments;
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    let found = backend.images().await.unwrap().remove(0);
+    let image = openseat_exec::ImageUse {
+        backend: place.settings.name.clone(),
+        id: found.id.clone().unwrap(),
+        platform: found.platform.clone().unwrap(),
+        interpreters: found.interpreters.clone(),
+        tools: found.tools.clone(),
+        r_platform: None,
+    };
+    let plan = openseat_types::plan::EnvironmentPlan::PythonUv {
+        lockfile: "uv.lock".into(),
+        python: None,
+    };
+    let steps = [openseat_types::plan::PlanStep {
+        command: vec!["{env}/bin/python".into(), "-c".into(), "pass".into()],
+        env: BTreeMap::new(),
+    }];
+    let e = backend
+        .plan_on_image(&plan, &place.bundle, space, &steps, "b", &image)
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
+    assert!(e.message.contains("podman"), "{e}");
 }

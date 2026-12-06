@@ -647,6 +647,7 @@ async fn report_and_identity(
     // systemd backend the helper now attempts each forbidden action in
     // probe units; nothing is taken from a setting.
     let mut established: Vec<(&BackendConfig, Capabilities, Probed)> = Vec::new();
+    let mut images: Vec<(String, Result<Vec<openseat_exec::FoundImage>, String>)> = Vec::new();
     // What C50's start refusal looks at: the declarations before anything
     // is established.
     let declared_unprotected: Vec<String> = made
@@ -695,10 +696,19 @@ async fn report_and_identity(
                 entry.name
             );
         }
-        let probed = match backend.establish().await {
-            Err(e) => Some(Err(e.message)),
+        let made_it = backend.establish().await;
+        let probed = match &made_it {
+            Err(e) => Some(Err(e.message.clone())),
             Ok(_) => backend.attempts().map(Ok),
         };
+        // C138(6): each listed image resolved, and those not examined
+        // self-tested under `check`'s own label; nothing is stored.
+        if made_it.is_ok() && !backend.capabilities().platforms.is_empty() {
+            images.push((
+                entry.name.clone(),
+                backend.images().await.map_err(|e| e.to_string()),
+            ));
+        }
         established.push((entry, backend.capabilities(), probed));
     }
     let all: Vec<Capabilities> = established
@@ -869,6 +879,10 @@ async fn report_and_identity(
         );
     }
 
+    for (name, found) in &images {
+        images_of(&mut out, name, found, &mut problems);
+    }
+
     let identity_missing = check_safeguards(
         &mut out,
         config,
@@ -898,6 +912,62 @@ async fn report_and_identity(
         }
     );
     (out, ok, identity_missing)
+}
+
+/// The images of a backend whose kind has them (C138(6)): each entry's id,
+/// platform and verdict, what its configuration now says otherwise than the
+/// record of its id, and as a problem each one a deployment cannot use.
+fn images_of(
+    out: &mut String,
+    backend: &str,
+    found: &Result<Vec<openseat_exec::FoundImage>, String>,
+    problems: &mut u32,
+) {
+    use openseat_types::api::images::ImageState;
+    let _ = writeln!(out, "images of backend `{backend}`:");
+    let found = match found {
+        Ok(found) => found,
+        Err(why) => {
+            *problems += 1;
+            let _ = writeln!(out, "  PROBLEM: the images cannot be examined: {why}");
+            return;
+        }
+    };
+    for image in found {
+        let id = image.id.as_deref().map_or_else(
+            || "no id".to_owned(),
+            |id| format!("id {}", &id[..id.len().min(12)]),
+        );
+        match (&image.state, &image.platform) {
+            (ImageState::Usable, Some(p)) => {
+                let _ = writeln!(
+                    out,
+                    "  {} ({}): usable, {id}, {} {} {}",
+                    image.name, image.reference, p.os, p.os_version, p.arch
+                );
+            }
+            _ => {
+                *problems += 1;
+                let _ = writeln!(
+                    out,
+                    "  PROBLEM: {} ({}): {}{id}: {}",
+                    image.name,
+                    image.reference,
+                    if image.undecided {
+                        "not decided, "
+                    } else if image.id.is_none() {
+                        "missing, "
+                    } else {
+                        "unusable, "
+                    },
+                    image.reason.as_deref().unwrap_or("no reason given")
+                );
+            }
+        }
+        for note in &image.notes {
+            let _ = writeln!(out, "    note: {note}");
+        }
+    }
 }
 
 /// The safeguards of stage 4 (C25, C50): for each backend whether it is
@@ -1899,6 +1969,63 @@ mod tests {
         assert!(text.contains("uv: NOT FOUND"), "{text}");
         assert!(!ok);
         assert!(text.trim_end().ends_with("problem(s) to fix"), "{text}");
+    }
+
+    /// [4.3-G, C138(6)] `check` looks at the images of a backend whose
+    /// kind has them: each with its verdict, a note of what the
+    /// configuration says otherwise, and as a problem each that cannot be
+    /// used. Mutation caught: `check` that does not ask for the images.
+    #[tokio::test]
+    async fn check_looks_at_the_images() {
+        use openseat_types::api::images::ImageState;
+        let dir = tempfile::tempdir().unwrap();
+        let config = process_config(dir.path(), "/nonexistent/python3");
+        let fake = openseat_exec::fake::FakeBackend::new();
+        let image = |name: &str, state: ImageState, id: Option<&str>| openseat_exec::FoundImage {
+            name: name.into(),
+            reference: format!("localhost/{name}:1"),
+            id: id.map(str::to_owned),
+            platform: (state == ImageState::Usable).then(|| openseat_exec::env::Platform {
+                os: "debian".into(),
+                os_version: "12".into(),
+                arch: "x86_64".into(),
+            }),
+            state,
+            reason: (state != ImageState::Usable).then(|| "its self-test failed".to_owned()),
+            interpreters: Default::default(),
+            tools: Default::default(),
+            r_platform: None,
+            undecided: false,
+            notes: Vec::new(),
+        };
+        let mut good = image("good", ImageState::Usable, Some(&"a".repeat(64)));
+        good.notes = vec!["the entry now gives its tools otherwise".into()];
+        fake.set_images(vec![
+            good,
+            image("broken", ImageState::Unusable, Some(&"b".repeat(64))),
+            image("absent", ImageState::Unusable, None),
+        ]);
+        let entry = config.default_backend().clone();
+        let made = vec![(entry, Arc::new(fake.clone()) as Arc<dyn KindBackend>)];
+        let (text, ok) = report_with(&config, &made).await;
+        assert!(!ok);
+        assert!(text.contains("images of backend `"), "{text}");
+        assert!(
+            text.contains("good (localhost/good:1): usable, id aaaaaaaaaaaa, debian 12 x86_64"),
+            "{text}"
+        );
+        assert!(
+            text.contains("note: the entry now gives its tools otherwise"),
+            "{text}"
+        );
+        assert!(
+            text.contains("PROBLEM: broken (localhost/broken:1): unusable, id bbbbbbbbbbbb"),
+            "{text}"
+        );
+        assert!(
+            text.contains("PROBLEM: absent (localhost/absent:1): missing, no id"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

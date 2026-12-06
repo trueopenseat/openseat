@@ -27,9 +27,9 @@
 //! *   **Spaces**: made and removed by maintenance; a space's removal finds
 //!     what is its by ownership (C132(3)).
 //!
-//! *   **Images** ([`super::images`], piece 4.3-G): each configured
-//!     reference resolved to an id, each new id examined once by a
-//!     self-test container.
+//! *   **Images** ([`super::images`], piece 4.3-G, C138): each configured
+//!     reference resolved to an id, each id examined once per verdict by a
+//!     self-test container, its record kept by the Hub.
 //! *   **Environments** ([`build`], piece 4.3-G): built in place in
 //!     `data/envs/<key>` by build containers, inside the image the key
 //!     names.
@@ -315,18 +315,13 @@ pub struct PodmanBackend {
     /// The identity this object's probe containers carry.
     maker: String,
     /// The builds under way (4.3-G).
-    builds: build::Builds,
-    /// The configured images by the id their reference resolved to at the
-    /// last look, with the verdict of the id's self-test.
-    resolved: Mutex<HashMap<String, (ImageConfig, Examined)>>,
-    /// The verdicts of self-tests, by [`super::images::fingerprint`]: an
-    /// id is examined once per process.
-    examined: Mutex<HashMap<String, Examined>>,
+    builds: Arc<build::Builds>,
+    /// `check --again` (C138(6)): every image id is examined again.
+    examine_again: std::sync::atomic::AtomicBool,
+    /// The ids whose configuration now differs from their record, said
+    /// once in this process (C138(4)).
+    said: Mutex<BTreeSet<String>>,
 }
-
-/// The verdict of an image's self-test: its platform, or why it is
-/// unusable.
-type Examined = std::result::Result<crate::env::Platform, String>;
 
 impl std::fmt::Debug for PodmanBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -453,9 +448,9 @@ impl PodmanBackend {
             watcher: Mutex::new(None),
             probes: Mutex::new(establish::ProbeBook::default()),
             maker: maint::new_maker(),
-            builds: build::Builds::default(),
-            resolved: Mutex::new(HashMap::new()),
-            examined: Mutex::new(HashMap::new()),
+            builds: Arc::new(build::Builds::default()),
+            examine_again: std::sync::atomic::AtomicBool::new(false),
+            said: Mutex::new(BTreeSet::new()),
             settings,
         }
     }
@@ -1003,6 +998,9 @@ impl PodmanBackend {
                 "space_uids and build_uids leave no id from 1000 below 65534 for the probes".into(),
             ))
         })?;
+        // The probes shaped as a build run as an id no build holds
+        // (C138(7)), held until establishment ends.
+        let build_loan = self.builds.lend_uid(self.settings.podman.build_uids);
         let manager_cgroup =
             (self.host.show)(format!("user@{runtime_uid}.service"), "ControlGroup")
                 .await
@@ -1018,6 +1016,7 @@ impl PodmanBackend {
             runtime_uid,
             hub_uid: self.host.hub.0,
             probe_id,
+            build_id: build_loan.as_ref().map(|l| l.uid),
             setup: true,
             addresses,
             listen: self.host.listen.clone(),
@@ -2102,6 +2101,19 @@ impl PodmanBackend {
                 ),
             ));
         }
+        // What builds of the space hold or left: their scratch trees and
+        // containers, named by their notes (C138(9)).
+        let building = self.builds_of_space(space)?;
+        if !building.is_empty() {
+            return Err(Error::new(
+                ErrorCode::BackendRuntimeRefused,
+                format!(
+                    "the space is not removed: builds of its environments are still under way \
+                     or being cleaned up ({})",
+                    building.join(", ")
+                ),
+            ));
+        }
         if let Some((uid, _)) = ids {
             // Its data directory too (C137(3)).
             let there = trees::space_dir_there(&live.maint, space, uid)
@@ -2193,37 +2205,22 @@ impl PodmanBackend {
                 }
             }
         }
-        // Build containers (4.3-G): this object's that no build holds, and
-        // those whose maker is gone. A build of this object's under way is
-        // never stopped here.
-        for container in &listed {
-            if container.labels.get(ROLE_LABEL).map(String::as_str) != Some("build") {
-                continue;
-            }
-            let name = shown_name(container);
-            let maker = container.labels.get(spec::MAKER_LABEL).map(String::as_str);
-            let mine = maker == Some(self.maker.as_str());
-            let gone =
-                !mine && maint::maker_gone(maker, Path::new("/proc"), &lifetime::kill_zero());
-            if (mine && !self.build_held(&name)) || gone {
-                let _ = live.client.kill(&container.id, 9).await;
-                match live.client.delete(&container.id).await {
-                    Ok(()) | Err(ApiError::Status { code: 404, .. }) => {}
-                    Err(e) => {
-                        first.get_or_insert(self.api_error("a build's container", &e));
-                    }
-                }
-            }
+        // Builds (4.3-G, C138(8)): their containers, notes, directories
+        // and ids.
+        if let Some(e) = self.builds_housekeeping(live).await {
+            first.get_or_insert(e);
         }
         // The probes of a `check` before the first start (C137(5)), once
         // their maker is gone.
         if live.hub_label != CHECK_LABEL {
             match live.client.list(HUB_LABEL, CHECK_LABEL).await {
                 Ok(checks) => {
-                    for container in checks
-                        .iter()
-                        .filter(|c| c.labels.get(ROLE_LABEL).map(String::as_str) == Some("probe"))
-                    {
+                    for container in checks.iter().filter(|c| {
+                        matches!(
+                            c.labels.get(ROLE_LABEL).map(String::as_str),
+                            Some("probe" | "selftest")
+                        )
+                    }) {
                         let maker = container.labels.get(spec::MAKER_LABEL).map(String::as_str);
                         if !maint::maker_gone(maker, Path::new("/proc"), &lifetime::kill_zero()) {
                             continue;
@@ -2866,16 +2863,30 @@ impl Backend for PodmanBackend {
     /// start. Anything else, a check that does not pass included, probes.
     async fn establish_needed(&self, last: Option<LastEstablished>) -> bool {
         let Some(last) = last else {
+            // `check --again` gives no record (C83): its images are
+            // examined again too, and it stores nothing (C138(6)).
+            if self.settings.observe {
+                self.examine_again
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             return true;
         };
         if last.hub_version != openseat_types::VERSION || last.capabilities.kind != KIND {
             return true;
         }
+        // The builds' protections are probed since C138(7): a record that
+        // derived them from the instances' is not taken.
         let settled = last.capabilities.protections.iter().all(|r| {
-            matches!(
-                r.instances,
-                crate::backend::Established::Tested | crate::backend::Established::Derived { .. }
-            )
+            let build_tested = r.protection == crate::backend::Protection::SurvivesHubRestart
+                || matches!(r.builds, crate::backend::Established::Tested);
+            build_tested
+                && [&r.instances, &r.builds].iter().all(|e| {
+                    matches!(
+                        e,
+                        crate::backend::Established::Tested
+                            | crate::backend::Established::Derived { .. }
+                    )
+                })
         });
         let allow_refused = last
             .capabilities
@@ -2901,53 +2912,112 @@ impl Backend for PodmanBackend {
     }
 
     /// Each configured image in the order of the configuration (piece
-    /// 4.3-G, [`super::images`]): its reference resolved to an id, the id
-    /// admitted, and its self-test's verdict, examined once per id in this
-    /// process. An image the runtime does not hold has no id. A failed
-    /// call of the runtime fails the whole answer: an image not seen is
-    /// not gone (C134(1)).
+    /// 4.3-G, [`super::images`], C138(3), (4)): its reference resolved to
+    /// an id, the id admitted, and its verdict: the record's when its
+    /// inputs are today's, else a self-test with the record's entry (the
+    /// entry as first seen). An image the runtime does not hold has no id.
+    /// A failed call of the runtime fails the whole answer: an image not
+    /// seen is not gone (C134(1)). Two entries that resolve to one id are
+    /// refused, naming both. `check` stores nothing.
     async fn images(&self) -> Result<Vec<FoundImage>> {
+        use super::images::{self as img, ImageRecord, Verdict};
         use openseat_types::api::images::ImageState;
         let live = self.live()?;
+        let dir = self.settings.layout.data_dir().join(img::IMAGES_DIR);
+        let host = (std::env::consts::ARCH, std::env::consts::OS);
+        let again = self
+            .examine_again
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
         let mut out = Vec::new();
         for image in &self.settings.images {
-            let configured = openseat_types::config::InterpretersConfig {
-                python: image.python.clone(),
-                r: image.r.clone(),
-            };
-            let unusable = |id: Option<String>, platform, why: String| FoundImage {
+            let found_image = |entry: &ImageConfig,
+                               id: Option<String>,
+                               platform: Option<crate::env::Platform>,
+                               why: Option<String>| FoundImage {
                 name: image.name.clone(),
                 reference: image.reference.clone(),
                 id,
                 platform,
-                state: ImageState::Unusable,
-                reason: Some(why),
-                interpreters: configured.clone(),
-                tools: image.tools.clone(),
-                r_platform: image.r_platform.clone(),
+                state: if why.is_none() {
+                    ImageState::Usable
+                } else {
+                    ImageState::Unusable
+                },
+                reason: why,
+                interpreters: openseat_types::config::InterpretersConfig {
+                    python: entry.python.clone(),
+                    r: entry.r.clone(),
+                },
+                tools: entry.tools.clone(),
+                r_platform: entry.r_platform.clone(),
+                undecided: false,
+                notes: Vec::new(),
             };
             let found = match live.client.image_inspect(&image.reference).await {
                 Ok(found) => found,
                 Err(ApiError::Status { code: 404, .. }) => {
-                    out.push(unusable(
+                    out.push(found_image(
+                        image,
                         None,
                         None,
-                        format!(
-                            "`{}` is not in the runtime user's image storage; nothing is                              pulled. Load or build it as the runtime user",
+                        Some(format!(
+                            "`{}` is not in the runtime user's image storage; nothing is \
+                             pulled. Load or build it as the runtime user",
                             image.reference
-                        ),
+                        )),
                     ));
                     continue;
                 }
                 Err(e) => return Err(self.api_error("cannot inspect a configured image", &e)),
             };
+            if let Some(other) = seen.insert(found.id.clone(), image.name.clone()) {
+                return Err(Error::new(
+                    ErrorCode::BackendImageUnusable,
+                    format!(
+                        "the `[[images]]` entries `{other}` and `{}` of the backend `{}` refer \
+                         to one image id ({}); each entry needs an image of its own. Correct \
+                         the configuration",
+                        image.name,
+                        self.settings.name,
+                        &found.id[..12.min(found.id.len())]
+                    ),
+                ));
+            }
             if let Err(e) = api::check_image(&found) {
-                out.push(unusable(Some(found.id.clone()), None, e.to_string()));
+                out.push(found_image(
+                    image,
+                    Some(found.id.clone()),
+                    None,
+                    Some(e.to_string()),
+                ));
                 continue;
             }
-            let fingerprint = super::images::fingerprint(&found.id, image);
-            let known = lock(&self.examined).get(&fingerprint).cloned();
-            let verdict = match known {
+            // The record of the id: its entry as first seen wins (C81,
+            // C138(4)); an unreadable one is examined again.
+            let recorded = match img::read_record(&dir, &found.id) {
+                Ok(recorded) => recorded,
+                Err(why) => {
+                    tracing::warn!(backend = %self.settings.name, "{why}; examined again");
+                    None
+                }
+            };
+            let entry = recorded
+                .as_ref()
+                .map_or_else(|| image.clone(), |r| r.entry.clone());
+            let mut notes = Vec::new();
+            if let Some(differs) = recorded.as_ref().and_then(|r| img::differs(r, image)) {
+                if lock(&self.said).insert(found.id.clone()) {
+                    tracing::warn!(backend = %self.settings.name, "{differs}");
+                }
+                notes.push(differs);
+            }
+            let inputs = img::inputs(&entry, host);
+            let kept = recorded
+                .as_ref()
+                .filter(|r| !again && r.inputs == inputs)
+                .map(|r| r.verdict.clone());
+            let verdict = match kept {
                 Some(verdict) => verdict,
                 None => {
                     let test = super::images::SelfTest {
@@ -2964,16 +3034,31 @@ impl Backend for PodmanBackend {
                         book: &self.probes,
                     };
                     match test
-                        .run(&found.id, image_env(&found.config.env), image)
+                        .run(&found.id, image_env(&found.config.env), &entry)
                         .await
                     {
                         Ok(answer) => {
-                            let verdict = super::images::judge(
+                            let verdict = Verdict::of(img::judge(
                                 answer.as_ref(),
-                                image,
-                                std::env::consts::ARCH,
-                            );
-                            lock(&self.examined).insert(fingerprint, verdict.clone());
+                                &entry,
+                                (&found.architecture, &found.os),
+                                host,
+                            ));
+                            if !self.settings.observe {
+                                let record = ImageRecord {
+                                    id: found.id.clone(),
+                                    entry: entry.clone(),
+                                    inputs,
+                                    verdict: verdict.clone(),
+                                };
+                                if let Err(e) = img::write_record(&dir, &record) {
+                                    tracing::warn!(
+                                        backend = %self.settings.name,
+                                        "the record of the image {} cannot be written: {e}",
+                                        found.id
+                                    );
+                                }
+                            }
                             verdict
                         }
                         Err(Undecided::Unavailable(why)) => {
@@ -2982,28 +3067,33 @@ impl Backend for PodmanBackend {
                                 format!("the self-test of the image `{}`: {why}", image.name),
                             ));
                         }
-                        // Not kept: the next look tries again.
+                        // Not recorded, and never written as unusable: the
+                        // next look tries again (C138(4)).
                         Err(Undecided::Refused(why) | Undecided::Failed(why)) => {
-                            Err(format!("its self-test could not run: {why}"))
+                            let mut undecided = found_image(
+                                &entry,
+                                Some(found.id.clone()),
+                                None,
+                                Some(format!("its self-test could not run: {why}")),
+                            );
+                            undecided.undecided = true;
+                            undecided.notes = notes;
+                            out.push(undecided);
+                            continue;
                         }
                     }
                 }
             };
-            lock(&self.resolved).insert(found.id.clone(), (image.clone(), verdict.clone()));
-            out.push(match verdict {
-                Ok(platform) => FoundImage {
-                    name: image.name.clone(),
-                    reference: image.reference.clone(),
-                    id: Some(found.id.clone()),
-                    platform: Some(platform),
-                    state: ImageState::Usable,
-                    reason: None,
-                    interpreters: configured.clone(),
-                    tools: image.tools.clone(),
-                    r_platform: image.r_platform.clone(),
-                },
-                Err(why) => unusable(Some(found.id.clone()), None, why),
-            });
+            let mut reported = match verdict {
+                Verdict::Usable { platform } => {
+                    found_image(&entry, Some(found.id.clone()), Some(platform), None)
+                }
+                Verdict::Unusable { reason } => {
+                    found_image(&entry, Some(found.id.clone()), None, Some(reason))
+                }
+            };
+            reported.notes = notes;
+            out.push(reported);
         }
         Ok(out)
     }
@@ -3047,9 +3137,9 @@ impl crate::backend::Environments for PodmanBackend {
         bundle: &str,
         image: &crate::backend::ImageUse,
     ) -> Result<EnvironmentSpec> {
-        if matches!(plan, openseat_types::plan::EnvironmentPlan::RRenv { .. }) {
-            return Err(build::r_refused());
-        }
+        // Refused when the deployment is planned, with the cause's code
+        // (C138(10)).
+        build::plan_refused(plan, steps)?;
         crate::env::plan_on_image(
             &self.settings.layout,
             &self.settings.builds,
@@ -3060,6 +3150,14 @@ impl crate::backend::Environments for PodmanBackend {
             bundle,
             image,
         )
+    }
+
+    fn refused_on_image(
+        &self,
+        plan: &openseat_types::plan::EnvironmentPlan,
+        steps: &[openseat_types::plan::PlanStep],
+    ) -> Result<()> {
+        build::plan_refused(plan, steps)
     }
 
     fn platform_changed(&self, key: &str) -> Option<bool> {
