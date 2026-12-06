@@ -78,8 +78,9 @@
 #            fails (RUN-FAIL), one cut by its time limit (RUN-LIMIT), one
 #            stopped (RUN-CANCEL), one taken up by a new backend object as
 #            after a restart of the Hub (RUN-RESTART), outputs that hold
-#            what an output may not (RUN-OUTPUT-REFUSED), a log bounded by
-#            the Hub (RUN-LOG-BOUND), a published output removed by
+#            what an output may not (RUN-OUTPUT-REFUSED), an output past
+#            its limit ended by the shim's watch (RUN-TREE-WATCH), a log
+#            bounded by the Hub (RUN-LOG-BOUND), a published output removed by
 #            retention (RUN-RETENTION), nothing left after removal
 #            (RUN-REMOVED). The test `runs_on_the_real_podman` prints an
 #            `F43-RUN-CASE` line before each check, then its `F43-CHECK`
@@ -713,7 +714,7 @@ s_RUNS() {
     res RUNS FAIL "the test was skipped: $(grep -m1 '^skipped' "$WORK/runs.log")"
     return
   fi
-  for check in RUN-SUCCESS RUN-FAIL RUN-LIMIT RUN-CANCEL RUN-OUTPUT-REFUSED RUN-RESTART RUN-LOG-BOUND RUN-RETENTION RUN-REMOVED; do
+  for check in RUN-SUCCESS RUN-FAIL RUN-LIMIT RUN-CANCEL RUN-OUTPUT-REFUSED RUN-RESTART RUN-TREE-WATCH RUN-LOG-BOUND RUN-RETENTION RUN-REMOVED; do
     line=$(grep -m1 -o "F43-CHECK|$check|.*" "$WORK/runs.log" | cut -d'|' -f3-)
     failed=$(grep -m1 -o "F43-FAILED|$check|.*" "$WORK/runs.log" | cut -d'|' -f3-)
     if [ -n "$line" ]; then

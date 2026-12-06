@@ -796,8 +796,9 @@ fn attempt(result: Option<&Value>, refused_by: &[&str]) -> (ProbeOutcome, String
 /// from the attempts of their scope, the builds' from the probes shaped as
 /// a build (C138(7)). The runs' (C139(2)) from the probes shaped as a run
 /// where a run differs from an instance, and from the instances' attempts,
-/// reused by name, where it does not; `resource_limits` of runs is at most
-/// `Partial`: nothing bounds a run's trees while it runs ([`RUN_TREES`]).
+/// reused by name, where it does not. `resource_limits` is the processor,
+/// the memory and the processes on every kind (C140(1)); a run's trees are
+/// watched by the shim while it runs, which is no part of it (C140(2)).
 pub fn reports(attempts: &[ProbeCheck]) -> Vec<ProtectionReport> {
     Protection::ALL
         .into_iter()
@@ -833,11 +834,6 @@ pub fn reports(attempts: &[ProbeCheck]) -> Vec<ProtectionReport> {
             if !own {
                 runs = runs.reused_for_runs(RUNS_AS_INSTANCES);
             }
-            if protection == Protection::ResourceLimits && runs.is_present() {
-                runs = Established::Partial {
-                    limit: RUN_TREES.to_owned(),
-                };
-            }
             ProtectionReport {
                 protection,
                 instances,
@@ -853,12 +849,6 @@ pub fn reports(attempts: &[ProbeCheck]) -> Vec<ProtectionReport> {
 pub const RUNS_AS_INSTANCES: &str = "a run's container is made from an instance's plan (its \
     id, network, capabilities, limits and image), with its working copy and output as the \
     space's own trees";
-
-/// The limit of `resource_limits` for runs on this kind (C139(3)).
-pub const RUN_TREES: &str = "a run's processor, memory and processes are limited as an \
-    instance's, but its working copy and output are not bounded while it runs: no mechanism of \
-    this kind bounds a tree of the data directory (the output is measured only when it is \
-    taken); see `docs/podman.md`";
 
 /// Every protection pending, with `why`.
 pub fn pending(why: &str) -> Vec<ProtectionReport> {
@@ -1403,9 +1393,9 @@ async fn builds_attempts(
 /// (C139(2)): a run writes nowhere but its working copy and output (the
 /// image's root, a read-only tree as its bundle's copy and the Hub socket
 /// directory are refused), and another space's id does not reach a run's
-/// log socket. Their attempts are the runs', named `run-…`; the third
-/// difference, that a run's trees are bounded while it runs, has no
-/// attempt: nothing bounds them ([`RUN_TREES`]).
+/// log socket. Their attempts are the runs', named `run-…`. A run's trees
+/// are watched by the shim while it runs (C140(2)); that is no protection
+/// and has no attempt.
 async fn run_probes(p: &Probing<'_>, service: ServiceLimits) -> Result<Vec<ProbeCheck>, Undecided> {
     let shape = Extras {
         run: true,

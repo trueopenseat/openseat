@@ -129,6 +129,9 @@ pub enum RunEnd {
     Failed,
     TimedOut,
     OomKilled,
+    /// Its work copy or output passed its limits while it ran, and the
+    /// watch of its trees ended it (C140(2); the `podman` kind only).
+    TreeLimit,
     /// A stop ended it: its service manager recorded a clean end with the
     /// signal that ended it (C136(3)). The signal may come from a stop
     /// request or from inside the unit (C137(9)). It says nothing about the

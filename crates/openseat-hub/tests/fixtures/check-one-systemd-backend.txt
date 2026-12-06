@@ -9,6 +9,7 @@ backend `default` (Systemd): the six protections
   network_policy: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
   survives_hub_restart: instances present (refused); builds present (refused); runs as for instances
   runs: the instances' attempts, reused by name: a run's unit is made by the helper from an instance's properties, with its working copy and output as the space's own directories
+  runs' disk (information): nothing measures a run's work copy and output before the output is taken; no limit bounds it: give the runs directory a filesystem of its own or a quota (docs/podman.md, "A run's trees")
 === Allowed ok=false
 warning: NOT FIT FOR UNTRUSTED CODE ON THIS HOST: the helper's probe has not established resource_limits here. `openseat-hub check` attempts each forbidden action and says which succeeded and why.
 warning: The systemd backend was verified on Ubuntu 24.04 with systemd 255 only. Not verified anywhere: hosts with AppArmor profiles for instances, a host with public IPv6 (the IPv6 of instances was tested on a test network only), other distributions, a reading of the helper and the build proxy by a second person, and a 24-hour run.
@@ -24,6 +25,7 @@ backend `default` (Systemd): the six protections
   network_policy: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
   survives_hub_restart: instances present (refused); builds present (refused); runs as for instances
   runs: the instances' attempts, reused by name: a run's unit is made by the helper from an instance's properties, with its working copy and output as the space's own directories
+  runs' disk (information): nothing measures a run's work copy and output before the output is taken; no limit bounds it: give the runs directory a filesystem of its own or a quota (docs/podman.md, "A run's trees")
 === Unknown ok=false
 warning: NOT FIT FOR UNTRUSTED CODE ON THIS HOST: the helper's probe has not established resource_limits here. `openseat-hub check` attempts each forbidden action and says which succeeded and why.
 warning: The systemd backend was verified on Ubuntu 24.04 with systemd 255 only. Not verified anywhere: hosts with AppArmor profiles for instances, a host with public IPv6 (the IPv6 of instances was tested on a test network only), other distributions, a reading of the helper and the build proxy by a second person, and a 24-hour run.
@@ -39,6 +41,7 @@ backend `default` (Systemd): the six protections
   network_policy: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
   survives_hub_restart: instances present (refused); builds present (refused); runs as for instances
   runs: the instances' attempts, reused by name: a run's unit is made by the helper from an instance's properties, with its working copy and output as the space's own directories
+  runs' disk (information): nothing measures a run's work copy and output before the output is taken; no limit bounds it: give the runs directory a filesystem of its own or a quota (docs/podman.md, "A run's trees")
 === NotAttempted ok=false
 warning: NOT FIT FOR UNTRUSTED CODE ON THIS HOST: the helper's probe has not established resource_limits here. `openseat-hub check` attempts each forbidden action and says which succeeded and why.
 warning: The systemd backend was verified on Ubuntu 24.04 with systemd 255 only. Not verified anywhere: hosts with AppArmor profiles for instances, a host with public IPv6 (the IPv6 of instances was tested on a test network only), other distributions, a reading of the helper and the build proxy by a second person, and a 24-hour run.
@@ -55,3 +58,4 @@ backend `default` (Systemd): the six protections
   network_policy: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
   survives_hub_restart: instances present (refused); builds present (refused); runs as for instances
   runs: the instances' attempts, reused by name: a run's unit is made by the helper from an instance's properties, with its working copy and output as the space's own directories
+  runs' disk (information): nothing measures a run's work copy and output before the output is taken; no limit bounds it: give the runs directory a filesystem of its own or a quota (docs/podman.md, "A run's trees")

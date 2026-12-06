@@ -322,6 +322,8 @@ fn result_of(status: &RunStatus) -> Option<String> {
         (RunEnd::TimedOut, _) => result_text("timeout", "", ""),
         (RunEnd::OomKilled, _) => result_text("oom-kill", "", ""),
         (RunEnd::Stopped, _) => result_text("success", "killed", "TERM"),
+        // No unit of this kind watches its trees (C140(2)).
+        (RunEnd::TreeLimit, _) => return None,
     };
     // The file must say what was answered.
     (parse_result(&text) == *status).then_some(text)

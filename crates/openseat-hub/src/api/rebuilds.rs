@@ -62,7 +62,7 @@ pub async fn create(
         if app.backends.get(&backend).is_none() {
             continue;
         }
-        let missing = app.missing_protections_on(&backend)?;
+        let missing = app.missing_protections_on(&backend, &crate::state::DEPLOYMENT_WORK)?;
         if missing.is_empty() {
             continue;
         }

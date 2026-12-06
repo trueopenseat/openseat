@@ -953,6 +953,61 @@ fn a_frozen_hub_does_not_hold_the_workload() {
     drop(held);
 }
 
+/// A run whose log is a socket ends when its workload ends: the shim
+/// holds no end of the log's pipe of its own past the workload's start,
+/// so its copy reads the pipe's end at once, not at the shim's bound for
+/// the copy (`FORWARD_END`, 10 s). On real Podman, a run of 2 s past its
+/// time limit read as ended after 12 s. Mutation caught: the spawned
+/// command (which holds the ends it gave the child) kept to the shim's
+/// end.
+#[test]
+fn a_run_with_a_log_socket_ends_with_its_workload() {
+    for (args, code, said) in [
+        (&["--", "/bin/sh", "-c", "echo hi"][..], 0, "hi"),
+        (
+            &[
+                "--deadline",
+                "1",
+                "--",
+                "/bin/sh",
+                "-c",
+                "echo started; sleep 300",
+            ][..],
+            143,
+            "ended at its deadline",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("l");
+        let listener = std::os::unix::net::UnixListener::bind(&log).unwrap();
+        let served = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut text = String::new();
+            conn.read_to_string(&mut text).unwrap();
+            text
+        });
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        envfile::write(dir_fd(&scratch).as_fd(), "env", &BTreeMap::new(), 0o600).unwrap();
+        let began = Instant::now();
+        let output = Command::new(&*SHIM)
+            .args(["exec", "--env"])
+            .arg(scratch.join("env"))
+            .arg("--log")
+            .arg(&log)
+            .args(args)
+            .output()
+            .unwrap();
+        let took = began.elapsed();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        // The deadline's second, and room for a slow host; far from the
+        // copy's own bound of 10 s.
+        assert!(took < Duration::from_secs(5), "{args:?} took {took:?}");
+        let text = served.join().unwrap();
+        assert!(text.contains(said), "{text}");
+    }
+}
+
 // ------------------------------------------------------------------- maint
 
 fn maint(args: &[&Path]) -> Output {
@@ -2172,4 +2227,108 @@ fn a_probe_writes_its_answer_to_the_file_it_is_given() {
         .output()
         .unwrap();
     assert_eq!(refused.status.code(), Some(1), "a link is not followed");
+}
+
+/// [C140(2)] A watched tree past its limit ends the workload, as the
+/// deadline does, and the shim exits with the tree's status; the log says
+/// why. With a short interval given, no test waits 5 s. Mutation caught:
+/// a tree past its limit left to grow.
+#[test]
+fn a_watched_tree_past_its_limit_ends_the_workload() {
+    let b = Run::new(&[]);
+    let tree = b.run.join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    let watch = format!("1000:100:{}", tree.display());
+    let started = Instant::now();
+    let script = format!(
+        "head -c 5000 /dev/zero > '{}/big'; sleep 60",
+        tree.display()
+    );
+    let output = b
+        .command(
+            &["--watch", &watch, "--watch-every", "50"],
+            &["/bin/sh", "-c", &script],
+        )
+        .output()
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(openseat_shim::watch::TREE_LIMIT_STATUS))
+    );
+    let record = b.record();
+    assert!(!record.deadline);
+    let log = b.log();
+    assert!(
+        log.contains("past its limit") && log.contains("more than 1000 bytes"),
+        "{log}"
+    );
+}
+
+/// [C140(2)] Within its limits, a watched tree changes nothing: the
+/// workload's own status is the shim's; and past its entries a tree is
+/// over too.
+#[test]
+fn a_watched_tree_within_its_limits_changes_nothing() {
+    let b = Run::new(&[]);
+    let tree = b.run.join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    let watch = format!("100000:100:{}", tree.display());
+    let script = format!("echo x > '{}/small'; sleep 0.3; exit 3", tree.display());
+    let output = b
+        .command(
+            &["--watch", &watch, "--watch-every", "50"],
+            &["/bin/sh", "-c", &script],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+
+    let b = Run::new(&[]);
+    let tree = b.run.join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    let watch = format!("100000:3:{}", tree.display());
+    let script = format!(
+        "for n in 1 2 3 4 5 6; do : > '{}/f'$n; done; sleep 60",
+        tree.display()
+    );
+    let output = b
+        .command(
+            &["--watch", &watch, "--watch-every", "50"],
+            &["/bin/sh", "-c", &script],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(openseat_shim::watch::TREE_LIMIT_STATUS))
+    );
+    assert!(b.log().contains("more than 3 entries"), "{}", b.log());
+}
+
+/// [C140(2)] The deadline wins over a tree that passes its limit later:
+/// the status is the deadline's.
+#[test]
+fn the_deadline_is_not_read_as_a_tree_past_its_limit() {
+    let b = Run::new(&[]);
+    let output = b
+        .command(
+            &[
+                "--deadline",
+                "1",
+                "--watch",
+                &format!("1:1:{}", b.run.join("none").display()),
+                "--watch-every",
+                "50",
+            ],
+            &["sleep", "60"],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(128 + 15));
+    assert!(b.record().deadline);
 }

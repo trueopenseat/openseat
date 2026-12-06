@@ -897,6 +897,12 @@ HTTP none. Fault: bundle.
 The output holds more bytes than `limits.output_size` or more files than
 `limits.output_files`. Write less, or ask the operator to raise the limit.
 
+On the `podman` backend the run's working copy and output are also
+measured while it runs, every 5 seconds: past those limits (and, for the
+working copy, the bundle's limits added), the run is ended with this
+reason, and its log names the tree. A run that exits with status 251
+itself is read the same way.
+
 ### `run.timed_out`
 
 HTTP none. Fault: caller.

@@ -2920,14 +2920,12 @@ impl Backend for PodmanBackend {
         // derived them from the instances' is not taken.
         // The runs' column since C139(2): a record without one (an earlier
         // release's, read as pending), or whose run-shaped attempts were
-        // not made, is not taken. Its `resource_limits` is at most partial
-        // ([`establish::RUN_TREES`]).
+        // not made, is not taken. A record of C139 whose runs'
+        // `resource_limits` was `partial` for the runs' trees is not taken
+        // either: since C140(1) it is decided again, and present.
         let runs_settled = |r: &crate::backend::ProtectionReport| {
             use crate::backend::{Established, Protection};
             match r.protection {
-                Protection::ResourceLimits => {
-                    matches!(&r.runs, Established::Partial { limit } if limit == establish::RUN_TREES)
-                }
                 Protection::FsIsolation | Protection::PeerIsolation => {
                     matches!(r.runs, Established::Tested)
                 }

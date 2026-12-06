@@ -1238,7 +1238,8 @@ fn protections_of(
         let name = report.protection.as_str();
         let protection = Protection::ALL.into_iter().find(|p| p.as_str() == name);
         let is_required = protection.is_some_and(|p| required.contains(&p));
-        let present = protection.is_some_and(|p| has_protection(caps, p));
+        let present =
+            protection.is_some_and(|p| has_protection(caps, p, &openseat_exec::Work::ALL));
         let runs = match &report.runs {
             same if *same == report.instances => "as for instances".to_owned(),
             Established::Derived { from } if from.starts_with(REUSED_FOR_RUNS) => {
@@ -1280,6 +1281,16 @@ fn protections_of(
     }
     if let Some(from) = reused {
         let _ = writeln!(out, "  runs: {from}");
+    }
+    // C140(3): what holds a run's trees, one line of information, never a
+    // refusal.
+    let watch = openseat_exec::kinds::runs_disk(entry.kind);
+    if let Some(watch) = watch {
+        let _ = writeln!(
+            out,
+            "  runs' disk (information): {watch}; no limit bounds it: give the runs directory a \
+             filesystem of its own or a quota (docs/podman.md, \"A run's trees\")"
+        );
     }
 
     // Each attempt that did not end refused, by name: what an operator

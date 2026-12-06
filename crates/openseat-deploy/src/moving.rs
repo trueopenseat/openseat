@@ -68,7 +68,7 @@
 use crate::{Deployer, locked};
 use openseat_dispatch::Hold;
 use openseat_exec::set::BackendState;
-use openseat_store::model::{RebuildSpaceRow, Space};
+use openseat_store::model::{RebuildSpaceRow, Space, SpaceKind};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::runs::RunState;
 use openseat_types::error::{Error, ErrorCode, Result};
@@ -382,7 +382,8 @@ impl<S: Store + 'static> Deployer<S> {
         if let Some(refused) = self.unprotected_refusal(space, to).await? {
             return Ok(Some(refused));
         }
-        if !allow_weaker && let Some(weaker) = self.weaker(&from, to) {
+        if !allow_weaker && let Some(weaker) = self.weaker(&from, to, space.kind == SpaceKind::Job)
+        {
             return Ok(Some(weaker));
         }
         Ok(None)
@@ -446,8 +447,9 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// `backend.weaker` when a protection present on `from`, for instances
-    /// or for builds, is not present on `to` (C34).
-    fn weaker(&self, from: &str, to: &str) -> Option<Error> {
+    /// or for builds, and for runs of a space with jobs (`jobs`, R9), is not
+    /// present on `to` (C34).
+    fn weaker(&self, from: &str, to: &str, jobs: bool) -> Option<Error> {
         let backends = &self.inner.backends;
         let (Some(source), Some(target)) = (backends.get(from), backends.get(to)) else {
             return None;
@@ -465,7 +467,8 @@ impl<S: Store + 'static> Deployer<S> {
             let instances =
                 had(&report.instances) && !there.is_some_and(|r| r.instances.is_present());
             let builds = had(&report.builds) && !there.is_some_and(|r| r.builds.is_present());
-            if instances || builds {
+            let runs = jobs && had(&report.runs) && !there.is_some_and(|r| r.runs.is_present());
+            if instances || builds || runs {
                 lost.push(report.protection.as_str());
             }
         }

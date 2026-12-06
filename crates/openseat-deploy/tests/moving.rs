@@ -1111,6 +1111,59 @@ async fn a_protection_still_pending_on_the_source_counts_as_present() {
     );
 }
 
+/// [R9] A space with jobs counts the runs' column: a move to a backend
+/// that lacks a protection for runs only, which the source has, is
+/// `backend.weaker`. Mutation caught: the runs' column left out of the
+/// comparison.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_with_jobs_counts_the_runs_column_of_a_move() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space: _,
+    } = moving().await;
+    hub.deployer.start_runner();
+    let job = hub
+        .deployer
+        .ensure_space(
+            &"nightly".parse().unwrap(),
+            "script-bash",
+            None,
+            None,
+            hub.user,
+        )
+        .await
+        .unwrap()
+        .0;
+    hub.deploy(
+        job.id,
+        &[
+            (
+                "openseat.toml",
+                "schema_version = 1\n\n[space]\nname = \"nightly\"\ntype = \"script-bash\"\n",
+            ),
+            ("main.sh", "echo hello\n"),
+        ],
+    )
+    .await;
+    b.fake.set_protection_for(
+        Protection::FsIsolation,
+        openseat_exec::Work::Runs,
+        Established::missing("not for runs on b"),
+    );
+    let refused = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["nightly"]))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::BackendWeaker, "{refused:?}");
+    assert_eq!(
+        refused.detail.unwrap()["lost"],
+        serde_json::json!(["fs_isolation"])
+    );
+}
+
 /// [4.1-E] The refusals of a move, before anything stops: a weaker
 /// target (`backend.weaker`, unless allowed), a closed, a stopped or a
 /// missing one, one that does not admit the owner, the same backend, and

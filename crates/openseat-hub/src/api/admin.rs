@@ -79,7 +79,8 @@ pub async fn status_of(app: &App) -> AdminStatus {
             });
             ProtectionStatus {
                 name,
-                present: has_protection(&caps, name) && held_missing.is_none(),
+                present: has_protection(&caps, name, &openseat_exec::Work::ALL)
+                    && held_missing.is_none(),
                 required: required.contains(&name),
                 pending,
                 decided_at: kept
@@ -94,10 +95,11 @@ pub async fn status_of(app: &App) -> AdminStatus {
             }
         })
         .collect();
-    // What a deployment reads: the declarations.
+    // What a deployment reads: the declarations, of the instances' and the
+    // builds' columns (R2); runs are gated by their own.
     let ready = protections
         .iter()
-        .all(|p| has_protection(&caps, p.name) || !p.required);
+        .all(|p| has_protection(&caps, p.name, &crate::state::DEPLOYMENT_WORK) || !p.required);
     // What the dispatcher runs now, and what it may use at most.
     let mut instances = 0u32;
     let mut memory = 0u64;

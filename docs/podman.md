@@ -754,28 +754,47 @@ column comes from two kinds of attempts:
     capabilities, limits and image). The runs' column says so: such a
     protection is `derived` for runs, naming the reuse.
 
-`resource_limits` is at most `partial` for runs on this kind. A run's
-processor, memory and processes are limited as an instance's, but its
-working copy and output are **not bounded while it runs**: nothing in
-this kind bounds a tree of the runtime's data directory. The output is
-measured only when it is taken (`limits.output_size`,
-`limits.output_files`); until then a run can fill the disk that holds
-`/var/lib/openseat-podman`. The same is true of a build's scratch tree.
-With the default `isolation.require`, which holds `resource_limits`,
-**every run of a job on this kind is refused** (`isolation.protection_missing`,
-for runs); instances and builds are not affected. `check` says so in a
-line of its own. A development host can take `resource_limits` out of
-the backend's required protections. The smallest mechanism that would
-bound the trees, not built yet: a project quota (XFS, or ext4 with the
-`project` feature) on `data/runs/<run>` and on each build's scratch tree,
-set by the root set-up with a project id per tree, or a filesystem of a
-bounded size (a `tmpfs` with a size, as the runtime root already is)
-under `data/runs`. Either is enforced by the kernel while the run writes,
-which a check after the fact is not.
+`resource_limits` means the same on every kind (C140): the processor,
+the memory and the number of processes of the work. A run's are limited
+as an instance's, so the protection is present for runs as for
+instances, and the default `isolation.require` refuses no run for it.
+Disk use is not part of it.
+
+**A run's trees** (its working copy and its output) are watched while it
+runs, not bounded. The shim in the run's container measures each of them
+every 5 seconds, by the bytes of its files and its number of entries:
+the output against `limits.output_size` and `limits.output_files`, the
+working copy against the bundle's limits (`limits.bundle_size`,
+`limits.bundle_files`) and the output's together. Past either, it ends
+the workload (`TERM`, then `KILL` 5 seconds later, as at the time limit),
+says which tree in the run's log, and exits with its own status (251).
+The run is then recorded `run.output_too_large`, the limit's own reason,
+not a failure of the content. A workload that exits with 251 itself is
+read the same way: the Hub cannot tell the two apart. The measurement
+stops counting once a limit is passed, and a tree deeper than 128
+levels, or with a directory the shim cannot read (the workload took the
+permission away), is over its limit too. A build's scratch tree is
+watched the same way while each step runs, against 16 GiB and 2,000,000
+entries (no key of the configuration sets these); a step ended so fails
+the build, naming the limit.
+
+**A watch is not a bound.** Between two measurements a run can write far
+more than its limit, as fast as the disk takes it; and on the `systemd`
+kind nothing measures a run's trees before its output is taken. The
+remedy, for both kinds, is to give the directory that holds the runs a
+filesystem of its own, or a quota: on this kind `/var/lib/openseat-podman`
+(or `data/runs` below it), on `systemd` the runs directory of the Hub's
+data directory. A full disk there then stops runs, not the host. The
+smallest kernel-enforced bound, not built (Q73): a project quota (XFS, or
+ext4 with the `project` feature) on `data/runs/<run>` and on each build's
+scratch tree, set by the root set-up. `check` prints one line of
+information about this (`runs' disk (information)`), never a refusal.
 
 A record of the establishment made by an earlier release has no runs'
 column: it is read as pending (`not recorded`), the Hub probes again at
-its next start, and until then runs are refused.
+its next start, and until then runs are refused. A record of the release
+before this one, whose runs' `resource_limits` was `partial` for the
+runs' trees, is probed again too.
 
 1.  **The note.** Before anything is made, the Hub writes a note of the
     run in `<data dir>/podman-runs/<run>/`, which no container mounts:
@@ -817,15 +836,26 @@ its next start, and until then runs are refused.
     Podman's own times show that it ran its limit, or ran to within 1
     second of it and ended by `TERM` or `KILL` (143 or 137): Podman takes
     the start time after the workload began, so its measure falls a
-    little short of the shim's. Where Podman's times cannot be read, the
-    limit is never believed and the status decides. One the Hub stopped is
-    `stopped`. Status 0 is a success. `oom_killed`, `timed_out` and
+    little short of the shim's. The limit compared is the shim's own, the
+    run's time limit rounded up to whole seconds: a run of a 2.5 s limit
+    that ends by itself at 2.7 s succeeded. A workload that ends by
+    itself with 143 or 137 in the last second before its limit cannot be
+    told apart from one the shim ended, and is read as `timed_out`: that
+    reading blames the limit, not the content. Where Podman's times
+    cannot be read, the limit is never believed and the status decides.
+    One the Hub stopped is `stopped`. Status 251 is the watch of the
+    run's trees (above): `run.output_too_large`. Status 0 is a success. `oom_killed`, `timed_out` and
     `stopped` carry no exit status, as on the `systemd` kind. The end is
     written into the note before it is answered, and the same answer is
     given from then on.
     A run Podman does not know is lost only when the scope noted for it is
-    empty or gone; while the scope still holds processes, or cannot be
-    read, the run is not decided. A note of a run that cannot be read is
+    empty or gone, or when its note says that nothing was made; while the
+    scope still holds processes, or cannot be read, or no scope was noted
+    (a Hub that stopped before it noted one, a host whose manager gives
+    no cgroup, a run of an earlier release), the run is not decided, and
+    its trees are not removed. The scope is noted before the start is
+    answered, and a start whose scope cannot be noted fails. The runner
+    gives an undecided run up once its time limit is long past. A note of a run that cannot be read is
     an error that `admin status` and `check` name with its path; the
     space's removal waits for it, and the message says what to do.
 6.  **The output** of a run that succeeded and is to be kept is packed by
@@ -839,15 +869,26 @@ its next start, and until then runs are refused.
     message. A fault of the Hub's side (no space, an error of reading or
     writing, a time limit) is an error of the Hub that may be tried again,
     never the output's refusal: the run stays as it was, and its output
-    in the kind's tree, for the next try. The record that the output was
-    taken is written, whole, before the run's tree is removed: a Hub
-    stopped at any step of this finds the same output, or the same
-    refusal, at its next look.
+    in the kind's tree, for the next try; the error names that tree. The
+    Hub's own reading of its copy is the Hub's side too. The runner tries
+    again, twice as long after each try, up to a minute apart; after five
+    failed tries it says the error once in the run's log and the Hub's
+    log, and goes on trying. The run stays `running` meanwhile (a cancel
+    gives its output up), and is never recorded lost or removed for it.
+    The record that the output was taken is written, whole, before the
+    run's tree is removed: a Hub stopped at any step of this finds the
+    same output, or the same refusal, at its next look. A Hub stopped
+    after the runner moved the output to its place, and before it
+    recorded the run's end, finds no output left to take in the kind's
+    tree; the runner keeps the one it moved and publishes it once.
 7.  **Removal** deletes the container its note names, and only when its
     labels name the run, stops the log server, and removes the runtime and
     socket directories, the run's copy of the bundle, the Hub's scratch,
-    and then the note. The log stays, for the runner's own retention, and
-    so does the published output, until retention removes it.
+    and then the note. The output handed over lies in the Hub's scratch
+    (`<data_dir>/runs/<run>/output`), and goes with it: the runner moves
+    it to its place before it asks for the removal, as on every kind. The
+    log stays, for the runner's own retention, and so does the published
+    output, until retention removes it.
 
 **A run outlives the Hub.** The run does not depend on the Hub's
 process. When the Hub stops, the shim keeps the workload running, and
@@ -859,7 +900,15 @@ shim first writes a line: `openseat-shim: N bytes of the log were lost
 while nothing listened`. So the loss window is from the Hub's stop until
 the first write of the workload at least one second after the new Hub
 listens. If the workload ends while nothing listens, the shim tries once
-more before it exits. A Hub that is there but does not read (frozen, or
+more before it exits, within what is left of its 10 seconds for the log
+at its end. Those 10 seconds are a bound, not a wait: the shim keeps no
+end of the log's pipe of its own past the workload's start, so the copy
+ends as soon as the workload's last process is gone. What the stopped Hub had read and not yet written is not
+counted by the shim: so the Hub that takes the log up again writes a
+line where a gap may be (`openseat: the Hub was not reading this log
+between an earlier Hub's stop and …; lines of the run may be missing
+here`), and writes it at the end of the log too when the run ended while
+no Hub read it. A Hub that is there but does not read (frozen, or
 far behind) does not hold the workload either: a write to the log socket
 that does not finish within 5 seconds drops the connection, and what was
 not written is counted with the bytes lost. A run that is still going when the new Hub looks
@@ -874,8 +923,9 @@ directory, and, while it is unpacked, in the Hub's output directory. The
 archive is removed as soon as it is unpacked, and the run's tree as soon
 as the output is recorded as taken, when the run is finished (not at its
 removal). Each copy takes time as well as disk. The output's limits
-(`limits.output_size` and `limits.output_files`) bound the copy, but not
-the tree while the run writes it (see the runs' column above), and each
+(`limits.output_size` and `limits.output_files`) bound the copy; the
+tree while the run writes it is only watched (see "A run's trees"
+above), and each
 crossing may take at most 10 minutes. Leave room on the disk for about
 three times the largest output you allow, for each run that finishes at
 once.

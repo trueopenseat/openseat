@@ -225,14 +225,23 @@ impl<S: Store + 'static> Deployer<S> {
                     std::fs::create_dir_all(parent)
                         .map_err(|e| io_error("cannot create the outputs directory", &e))?;
                 }
-                if dest.exists() {
-                    // Left by an attempt that was cut off after the move.
-                    remove_tree(&dest)
-                        .map_err(|e| io_error("cannot replace a half-stored output", &e))?;
+                if from.symlink_metadata().is_err() && dest.is_dir() {
+                    // An earlier attempt, cut off after the move, moved
+                    // it already, and the backend still names the place
+                    // it was taken from: the stored output is the one
+                    // (R1). It is never removed for a source that is gone.
+                    measure(&dest)
+                } else {
+                    if dest.symlink_metadata().is_ok() {
+                        // Left by an attempt cut off during a copy, while
+                        // the source is still there to be moved again.
+                        remove_tree(&dest)
+                            .map_err(|e| io_error("cannot replace a half-stored output", &e))?;
+                    }
+                    std::fs::rename(from, &dest)
+                        .map_err(|e| io_error("cannot move the output to its place", &e))?;
+                    (size, files)
                 }
-                std::fs::rename(from, &dest)
-                    .map_err(|e| io_error("cannot move the output to its place", &e))?;
-                (size, files)
             }
             // The backend no longer has the tree: an earlier attempt, cut
             // off, moved it already.
