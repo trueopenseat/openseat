@@ -7556,3 +7556,9 @@ point; these are the ones of the lease and the work gate.
   `pg_hba.conf` line once, and makes the role and an empty database so
   that it can run again on the same host. A failure prints the clusters,
   the units and journal of PostgreSQL, and the end of the cluster's log.
+- The Hub's library built without the feature `postgres` (CI's "Test the
+  Hub without the Connect extension"): the test
+  `sqlite_is_opened_as_before_and_postgres_after_its_checks` expected the
+  password file to be read before opening, which only a build with
+  PostgreSQL does; that part now runs only in such a build. The step had
+  not run in CI since the test changed, because the step before it failed.
