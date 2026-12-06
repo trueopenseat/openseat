@@ -7544,7 +7544,9 @@ point; these are the ones of the lease and the work gate.
   the same directory. It said that `backup` refuses until 5.1-D1.
 - Docs that still said `backup` on PostgreSQL and moving from SQLite come
   later: `install.md`, `configuration.md`, `troubleshooting.md`
-  (`storage.database_unsupported`).
+  (`storage.database_unsupported`); and the example configuration
+  (`packaging/hub.toml.example`, `crates/openseat-types/hub.example.toml`),
+  which still said that the Hub refuses to start on PostgreSQL.
 - `tests/e2e/upgrade.sh`, step 3b: the PostgreSQL server is started and
   waited for. On the hosted runner the package's service was not active
   after `apt-get install postgresql`, and the step stopped at the reload
