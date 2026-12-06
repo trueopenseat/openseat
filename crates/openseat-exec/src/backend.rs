@@ -535,6 +535,11 @@ pub struct FoundImage {
     pub state: openseat_types::api::images::ImageState,
     /// Why it is unusable.
     pub reason: Option<String>,
+    /// The interpreters, tools and `r_platform` configured for it now
+    /// (piece 4.3-G): what the Hub records when it first sees the id.
+    pub interpreters: openseat_types::config::InterpretersConfig,
+    pub tools: std::collections::BTreeMap<String, PathBuf>,
+    pub r_platform: Option<String>,
 }
 
 /// What a plan on an image needs of it (stage 4.3): its id, which enters

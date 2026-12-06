@@ -1940,14 +1940,18 @@ configuration names is missing or reports another version, its
 architecture is not the host's, or its configuration carries a label
 under the prefix `openseat.`. `openseat admin images` shows the reason.
 Fix the image or its `[[images]]` entry, then restart the Hub or run
-`openseat-hub check`: a new image id is examined again.
+`openseat-hub check`: a new image id is examined again. An R environment
+on a `podman` backend is refused with this code too in this release: no
+R image has been tried with the backend yet. Deploy R content on a
+backend of another kind.
 
 ### `backend.image_missing`
 
 HTTP 503. Fault: operator.
 
-The runtime no longer has an image id that a version needs: someone
-removed it (`podman rmi`, `podman image prune -a`). The Hub never pulls
+The runtime does not have the image a deployment chose, or no longer
+has an image id that a version needs: it was never loaded as the runtime
+user, or someone removed it (`podman rmi`, `podman image prune -a`). The Hub never pulls
 and never removes images. The space shows `platform_changed` with the
 detail `image_missing`. Load the image again with the same id
 (`podman load` keeps the id), or rebuild the spaces onto the current image

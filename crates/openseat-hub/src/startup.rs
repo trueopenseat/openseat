@@ -587,6 +587,47 @@ async fn establish_at_start(backends: &Backends, observer: &Arc<crate::safeguard
     }
 }
 
+/// Records the images each backend found once established (stage 4.3,
+/// piece 4.3-G): every image id with its platform, and the interpreters
+/// and tools configured for it when it is first seen. A backend that
+/// cannot answer now is said in the log; a deployment to it records them
+/// again before it chooses one.
+async fn record_images(backends: &Backends, store: &SqliteStore) {
+    use openseat_store::repo::ImageRepo;
+    for (name, found) in backends.images().await {
+        let found = match found {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(backend = %name, "its images could not be examined: {e}");
+                continue;
+            }
+        };
+        for image in &found {
+            if image.id.is_some()
+                && let Some(reason) = &image.reason
+            {
+                tracing::warn!(
+                    backend = %name,
+                    image = %image.name,
+                    "the image cannot be used: {reason}"
+                );
+            }
+            let Some(row) = openseat_deploy::images::row_of(&name, image, now_ms()) else {
+                tracing::warn!(
+                    backend = %name,
+                    image = %image.name,
+                    "the image is not in the runtime user's storage: {}",
+                    image.reason.as_deref().unwrap_or("no id")
+                );
+                continue;
+            };
+            if let Err(e) = store.record_image(&row).await {
+                tracing::warn!(backend = %name, "an image could not be recorded: {e}");
+            }
+        }
+    }
+}
+
 /// A configured backend with what was made for it.
 pub(crate) type Made = (BackendConfig, Arc<dyn KindBackend>);
 
@@ -837,6 +878,7 @@ async fn build_app(
         &config,
     ));
     establish_at_start(&backends, &observer).await;
+    record_images(&backends, &store).await;
     let signer: Arc<dyn Signer> = Arc::new(keys.signer());
     let mut options = DispatchOptions::from_config(&config.dispatch, &config.limits);
     options.budgets = budgets;

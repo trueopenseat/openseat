@@ -58,6 +58,15 @@
 #   READ     as the runtime user, outside a container: the Hub's data
 #            directory and configuration cannot be read (each first shown
 #            readable to the Hub's user)
+#   ENV      piece 4.3-G: the image is present (IMG-PRESENT) and passes its
+#            self-test (IMG-SELFTEST); a small Python environment is built
+#            in it through the relay and the proxy (ENV-BUILD), finished
+#            read-only, recorded and reused (ENV-RECORD) and removed
+#            (ENV-REMOVE); an image the runtime does not hold has no id
+#            (IMG-MISSING) and no pull happened (IMG-NOPULL). The suite's
+#            test `images_and_a_python_build_on_the_real_podman` prints
+#            one `F43-CHECK|<check>|<detail>` line per check that passed;
+#            a check it did not reach is a FAIL with its panic
 
 # The sections are called by name ("s_$s").
 # shellcheck disable=SC2317
@@ -164,6 +173,8 @@ default = true
 [[images]]
 name = "default"
 reference = "$IMAGE"
+python = [{ version = "3.13", path = "/usr/local/bin/python3.13" }]
+tools = { uv = "/opt/uv" }
 EOF
   chown "root:$HUB" "$CONFIG"
   chmod 0640 "$CONFIG"
@@ -582,9 +593,44 @@ s_READ() {
   fi
 }
 
+s_ENV() {
+  sec "ENV: images and a Python environment (piece 4.3-G)"
+  write_config
+  if [ ! -x "$SUITEBIN" ]; then
+    res ENV FAIL "the test was not built"
+    return
+  fi
+  local since check line
+  since=$(date +%s)
+  suite env images_and_a_python_build_on_the_real_podman --nocapture || true
+  if grep -q '^skipped' "$WORK/env.log"; then
+    res ENV FAIL "the test was skipped: $(grep -m1 '^skipped' "$WORK/env.log")"
+    return
+  fi
+  for check in IMG-PRESENT IMG-SELFTEST ENV-BUILD ENV-RECORD ENV-REMOVE IMG-MISSING; do
+    line=$(grep -m1 "^F43-CHECK|$check|" "$WORK/env.log" | cut -d'|' -f3-)
+    if [ -n "$line" ]; then
+      res "$check" PASS "$line"
+    else
+      res "$check" FAIL "not reached: $(panics env)"
+    fi
+  done
+  # Podman writes a pull to the journal; none may have happened.
+  if journalctl -q --since "@$since" _UID="$(ruid)" PODMAN_EVENT=pull -o export 2>/dev/null \
+    | grep -q '^PODMAN_EVENT=pull'; then
+    res IMG-NOPULL FAIL "the runtime's journal shows a pull"
+  else
+    res IMG-NOPULL PASS "no pull in the runtime's journal since the test began"
+  fi
+  if grep -q 'test result: FAILED' "$WORK/env.log"; then
+    panic_lines ENV env
+    show env 80
+  fi
+}
+
 sections=("$@")
 if [ ${#sections[@]} = 0 ]; then
-  sections=(IMAGE SUITE RECORD RESTART NET DELEGATE READ)
+  sections=(IMAGE SUITE RECORD RESTART NET DELEGATE READ ENV)
 fi
 s_BUILD
 s_SETUP

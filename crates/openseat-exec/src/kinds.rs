@@ -124,7 +124,7 @@ pub fn make(
         // The kind's settings, its images and the Hub's limits of a
         // bundle; the host as installed (piece 4.3-F).
         BackendKind::Podman => {
-            let _ = slots;
+            builds.backend = "podman".to_owned();
             // F18 of the review of 4.3-F: no settings is an error, never
             // the defaults.
             let podman = entry.podman_settings().ok_or_else(|| {
@@ -146,6 +146,9 @@ pub fn make(
                         max_depth: openseat_shim::DEPTH_CEILING,
                     },
                     observe,
+                    builds,
+                    slots: slots.clone(),
+                    build_limits: crate::podman::kind::build_limits(&config.builds),
                 },
                 records,
             ))

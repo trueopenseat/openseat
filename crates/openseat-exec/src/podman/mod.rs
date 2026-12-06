@@ -17,6 +17,7 @@ pub mod drift;
 pub mod establish;
 pub mod host;
 pub mod ids;
+pub mod images;
 pub mod kind;
 pub mod lifetime;
 pub mod maint;

@@ -256,6 +256,8 @@ struct Inner {
     /// The operations a test can find no other trace of, by name, in
     /// order: `images` and `plan_on_image`.
     asked: Vec<&'static str>,
+    /// What `images` answers (4.3-G).
+    images: Vec<crate::backend::FoundImage>,
     failing_removals: u32,
     /// Runs whose removal fails every time.
     stuck_removals: std::collections::HashSet<RunId>,
@@ -393,6 +395,7 @@ impl FakeBackend {
                 failing_heals: HashMap::new(),
                 prepare_with: None,
                 asked: Vec::new(),
+                images: Vec::new(),
                 failing_removals: 0,
                 stuck_removals: std::collections::HashSet::new(),
                 stuck_stops: std::collections::HashSet::new(),
@@ -636,6 +639,14 @@ impl FakeBackend {
 
     /// What plans, checks and resolves environments for this fake, such
     /// as an `EnvBuilder`. Without one, planning fails.
+    /// Declares images, as a kind with images does (4.3-G): `images`
+    /// answers them and the capabilities name them as platforms.
+    pub fn set_images(&self, images: Vec<crate::backend::FoundImage>) {
+        let mut inner = self.lock();
+        inner.capabilities.platforms = images.iter().map(|i| i.name.clone()).collect();
+        inner.images = images;
+    }
+
     pub fn set_environments(&self, environments: Arc<dyn Environments>) {
         self.lock().environments = Some(environments);
     }
@@ -1736,10 +1747,11 @@ impl Backend for FakeBackend {
         None
     }
 
-    /// No images: the image's checks are the `podman` kind's own tests.
+    /// What [`FakeBackend::set_images`] declared; none by default.
     async fn images(&self) -> Result<Vec<crate::backend::FoundImage>> {
-        self.lock().asked.push("images");
-        Ok(Vec::new())
+        let mut inner = self.lock();
+        inner.asked.push("images");
+        Ok(inner.images.clone())
     }
 }
 

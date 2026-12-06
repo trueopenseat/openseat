@@ -10,7 +10,7 @@
 //!          | finish-build <tree> | pack <tree> <archive> | unpack <archive> <tree> <uid> <gid>
 //! shim probe [--out <file>] ids <dir> | open <path>... | write <path>... | alloc <MiB> | fork <n> | cpu
 //!          | connect <socket>... | net <addr:port>... | links | userns | limits
-//! shim selftest [--interpreter <path>...] [--tool <path>...]
+//! shim selftest [--out <file>] [--interpreter <path>...] [--tool <path>...]
 //! ```
 //!
 //! Each mode is described in its module. Status 2 means the command line

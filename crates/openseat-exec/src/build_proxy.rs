@@ -171,6 +171,29 @@ impl BuildProxy {
         Ok(proxy)
     }
 
+    /// A proxy on a Unix socket its caller bound, in a directory its
+    /// caller made and removes (the `podman` kind's `b/<build>`, with
+    /// C91's entries, 4.3-G): the relay inside the build listens on
+    /// [`BUILD_RELAY_PORT`]. Must be called within a Tokio runtime.
+    pub fn serve_unix(
+        allowed_hosts: Vec<String>,
+        log: PathBuf,
+        listener: std::os::unix::net::UnixListener,
+    ) -> io::Result<Self> {
+        listener.set_nonblocking(true)?;
+        let listener = UnixListener::from_std(listener)?;
+        Ok(Self::serve_on(
+            BuildProxyConfig {
+                allowed_hosts,
+                allowed_ports: vec![443],
+                log,
+                connect_timeout: Duration::from_secs(30),
+            },
+            Listener::Unix(listener),
+            BUILD_RELAY_PORT,
+        ))
+    }
+
     pub async fn start_with(config: BuildProxyConfig) -> io::Result<Self> {
         // Loopback only, and a port the system chooses for this build.
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
