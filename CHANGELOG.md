@@ -6962,7 +6962,28 @@ The `podman` kind after its first review (C134).
     run's trees holds no end of the log: its line is written once the
     command has ended. RUN-LIMIT now fails past 2 s, the 5 s grace and
     3 s of margin.
+- After the hosted checks of 69da634:
+  - The hostile-output case read a plain file left by a prevented
+    attempt (the `systemd` unit refuses the set-user-id bit after the
+    workload wrote the file) as the hostile entry. Where the kind
+    prevented the entry, the case now checks what was published by its
+    property: only files and directories, no set-user-id, set-group-id
+    or sticky bit, no file of two names, and no name but the page's and
+    the attempt's own. Where the entry was made, the refusal must still
+    name it.
+  - A file of two names is refused by the name the walk meets first, in
+    the directory's order; ext4 orders a directory by a hash seeded for
+    each filesystem, so the stand-in Podman's test accepts either name.
+  - The conformance server wrote its line with `print`, which writes the
+    text and its end apart, from a handler of `SIGTERM` that a second
+    `SIGTERM` can enter (the shim passes a stop to the group, the first
+    process and, as init, every process): two lines were joined. Each
+    line is now one write.
 - Changed statements of tests:
+  - `refuses_a_hostile_output` checks a prevented entry's published
+    tree by its entries' properties, not by their names alone;
+    `a_hostile_output_is_refused_and_names_its_entry` accepts either
+    name of a file of two names.
   - RUN-REMOVED and RUN-RETENTION check the output moved to its place,
     not the one handed over; RUN-LIMIT has an upper bound.
   - `the_runs_have_probes_of_their_own` expects the runs'
