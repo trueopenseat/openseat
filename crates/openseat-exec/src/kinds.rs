@@ -77,6 +77,22 @@ pub fn given_by_test(entry: &BackendConfig) -> bool {
     }
 }
 
+/// What holds the disk a run of `kind` writes, for `check`'s line of
+/// information (C140(3)): never a refusal. `None` for a kind with no runs'
+/// trees of its own to speak of.
+pub fn runs_disk(kind: BackendKind) -> Option<&'static str> {
+    match kind {
+        BackendKind::Podman => Some(
+            "the shim measures a run's work copy and output every 5 s and ends the run past \
+             its limits; between two measurements it can write more",
+        ),
+        BackendKind::Systemd => {
+            Some("nothing measures a run's work copy and output before the output is taken")
+        }
+        _ => None,
+    }
+}
+
 /// Builds the backend of one entry, and refuses it when it declares what
 /// this stage cannot serve (`check_declarations`).
 ///
@@ -89,7 +105,10 @@ pub fn given_by_test(entry: &BackendConfig) -> bool {
 /// its spaces' container-side ids there (C76). `observe` is set by
 /// `openseat-hub check`: a kind that keeps things of its own on the host
 /// (the `podman` kind's maintenance) then checks and probes and removes
-/// nothing (C134(4)).
+/// nothing (C134(4)). `run_log_limit` is the runner's limit of a run's
+/// log (`runs.log_limit`), which the `podman` kind's log server cuts at
+/// with a margin (C139(3), R13).
+#[allow(clippy::too_many_arguments)]
 pub fn make(
     config: &HubConfig,
     entry: &BackendConfig,
@@ -98,6 +117,7 @@ pub fn make(
     slots: &BuildSlots,
     records: Arc<dyn Records>,
     observe: bool,
+    run_log_limit: u64,
 ) -> Result<Arc<dyn KindBackend>, String> {
     let backend: Arc<dyn KindBackend> = match entry.kind {
         BackendKind::Process => {
@@ -153,6 +173,9 @@ pub fn make(
                         size: config.limits.output_size.as_bytes(),
                         files: u64::from(config.limits.output_files),
                     },
+                    // The runner's limit, as the Hub gives it to the runner
+                    // (C139(3), R13).
+                    run_log_limit,
                 },
                 records,
             ))
@@ -274,6 +297,7 @@ mod tests {
             &BuildSlots::new(2),
             records(),
             false,
+            openseat_types::spec::RUN_LOG_LIMIT,
         )
         .unwrap();
         let caps = process.capabilities();
@@ -287,6 +311,7 @@ mod tests {
             &BuildSlots::new(2),
             records(),
             false,
+            openseat_types::spec::RUN_LOG_LIMIT,
         )
         .unwrap();
         let caps = systemd.capabilities();
@@ -303,6 +328,7 @@ mod tests {
             &BuildSlots::new(2),
             records(),
             false,
+            openseat_types::spec::RUN_LOG_LIMIT,
         )
         .unwrap();
         let caps = podman.capabilities();

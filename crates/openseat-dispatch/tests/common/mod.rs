@@ -159,6 +159,9 @@ impl Backend for Scripted {
     async fn images(&self) -> Result<Vec<openseat_exec::FoundImage>> {
         Ok(Vec::new())
     }
+    async fn unreadable_notes(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 impl Environments for Scripted {

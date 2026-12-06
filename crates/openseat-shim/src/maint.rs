@@ -23,7 +23,10 @@
 //! failed (for `empty`: the tree has an entry), 2 not understood. A
 //! refusal names the entry on standard error, one line; a refused `pack`
 //! also writes it into `refusal` beside the archive's name (the
-//! operation directory), where the Hub reads it.
+//! operation directory), where the Hub reads it, its first field its kind
+//! (`content:` or `limit:`). A `pack` whose reading or writing failed for
+//! a reason that is not the tree's answers [`PACK_FAULT`] 6, or
+//! [`PACK_NO_SPACE`] 7 for a full disk, and writes no refusal (C139(4)).
 //!
 //! The checks answer with statuses of their own (C122(7), C127(3)), each
 //! said on standard error but 0: [`AS_ASKED`] 0, [`NOTHING`] 3 (there is
@@ -89,6 +92,8 @@ pub const SOMETHING_ELSE: u8 = 4;
 /// `check-dir`'s answer: the directory of that owner and group, with
 /// another mode.
 pub const OTHER_MODE: u8 = 5;
+
+use openseat_shim::archive::{PACK_FAULT, PACK_NO_SPACE};
 
 /// A check's answer other than [`AS_ASKED`], said on standard error.
 fn answer(status: u8, why: impl std::fmt::Display) -> u8 {
@@ -204,7 +209,10 @@ pub fn run(args: &[OsString]) -> u8 {
             .and_then(|dir| walk::remove(dir.as_fd(), name).map_err(|e| e.to_string())),
         (Some("finish-build"), [tree]) => finish_build(Path::new(tree)),
         (Some("pack"), [tree, archive, limits @ ..]) => {
-            pack(Path::new(tree), Path::new(archive), limits)
+            return match pack(Path::new(tree), Path::new(archive), limits) {
+                Ok(()) => 0,
+                Err((status, why)) => answer(status, why),
+            };
         }
         (Some("unpack"), [archive, tree, uid, gid, limits @ ..]) => {
             unpack(Path::new(archive), Path::new(tree), uid, gid, limits)
@@ -492,35 +500,60 @@ fn finish_build(tree: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn pack(tree: &Path, archive_path: &Path, rest: &[OsString]) -> Result<(), String> {
-    let limits = limits(rest)?;
-    let dir = open_dir(tree)?;
-    let (parent, name) = parent_of(archive_path)?;
+/// Packs the tree into the archive. A refusal of the tree (its content or
+/// a limit) is answered 1 and written beside the archive as `refusal`,
+/// its first field the kind (`content:` or `limit:`), for the Hub
+/// (C139(4)); a fault of reading or writing is answered [`PACK_FAULT`],
+/// and a full disk [`PACK_NO_SPACE`], with no refusal.
+fn pack(tree: &Path, archive_path: &Path, rest: &[OsString]) -> Result<(), (u8, String)> {
+    use openseat_shim::RefusalKind;
+    let failed = |why: String| (1, why);
+    let limits = limits(rest).map_err(failed)?;
+    let dir = open_dir(tree).map_err(failed)?;
+    let (parent, name) = parent_of(archive_path).map_err(failed)?;
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rustix::fs::openat(&parent, name, flags, Mode::from_bits_truncate(0o644))
-        .map_err(|e| format!("cannot make the archive {}: {e}", archive_path.display()))?;
+    let fd =
+        rustix::fs::openat(&parent, name, flags, Mode::from_bits_truncate(0o644)).map_err(|e| {
+            let status = match RefusalKind::of_errno(e) {
+                RefusalKind::NoSpace => PACK_NO_SPACE,
+                _ => PACK_FAULT,
+            };
+            (
+                status,
+                format!("cannot make the archive {}: {e}", archive_path.display()),
+            )
+        })?;
     rustix::fs::fchmod(&fd, Mode::from_bits_truncate(0o644))
-        .map_err(|e| format!("cannot give the archive its mode: {e}"))?;
+        .map_err(|e| (PACK_FAULT, format!("cannot give the archive its mode: {e}")))?;
     let mut out = std::io::BufWriter::new(std::fs::File::from(fd));
-    let packed = archive::pack(dir.as_fd(), &mut out, limits).map_err(|r| r.to_string());
+    let packed = archive::pack(dir.as_fd(), &mut out, limits);
     drop(out);
-    if let Err(why) = &packed {
-        let _ = rustix::fs::unlinkat(&parent, name, rustix::fs::AtFlags::empty());
-        // Beside the archive, for the Hub: maintenance has no log.
-        let flags =
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        if let Ok(fd) = rustix::fs::openat(
-            &parent,
-            archive::REFUSAL,
-            flags,
-            Mode::from_bits_truncate(0o644),
-        ) {
-            let _ = rustix::fs::fchmod(&fd, Mode::from_bits_truncate(0o644));
-            let line: String = why.chars().take(archive::REFUSAL_MAX).collect();
-            let _ = std::io::Write::write_all(&mut std::fs::File::from(fd), line.as_bytes());
-        }
+    let Err(refusal) = packed else {
+        return Ok(());
+    };
+    let _ = rustix::fs::unlinkat(&parent, name, rustix::fs::AtFlags::empty());
+    let field = match refusal.kind {
+        RefusalKind::Content => archive::REFUSED_CONTENT,
+        RefusalKind::Limit => archive::REFUSED_LIMIT,
+        RefusalKind::Io => return Err((PACK_FAULT, refusal.to_string())),
+        RefusalKind::NoSpace => return Err((PACK_NO_SPACE, refusal.to_string())),
+    };
+    // Beside the archive, for the Hub: maintenance has no log.
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    if let Ok(fd) = rustix::fs::openat(
+        &parent,
+        archive::REFUSAL,
+        flags,
+        Mode::from_bits_truncate(0o644),
+    ) {
+        let _ = rustix::fs::fchmod(&fd, Mode::from_bits_truncate(0o644));
+        let line: String = format!("{field}{refusal}")
+            .chars()
+            .take(archive::REFUSAL_MAX)
+            .collect();
+        let _ = std::io::Write::write_all(&mut std::fs::File::from(fd), line.as_bytes());
     }
-    packed.map(|_| ())
+    Err((1, refusal.to_string()))
 }
 
 fn unpack(

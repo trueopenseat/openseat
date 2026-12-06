@@ -51,6 +51,7 @@
 
 pub use crate::{Limits, Refusal, Summary};
 
+use crate::RefusalKind;
 use crate::names;
 use rustix::fs::{AtFlags, Dir, FileType, Gid, Mode, OFlags, Stat, Uid};
 use rustix::io::Errno;
@@ -222,8 +223,9 @@ fn visit_allowing(
     allow: Allow,
     visit: &mut dyn FnMut(&Entry<'_>) -> Result<(), Refusal>,
 ) -> Result<Summary, Refusal> {
-    let top = rustix::fs::fstat(tree)
-        .map_err(|e| Refusal::new("", format!("cannot look at the tree: {e}")))?;
+    let top = rustix::fs::fstat(tree).map_err(|e| {
+        Refusal::new("", format!("cannot look at the tree: {e}")).of(RefusalKind::of_errno(e))
+    })?;
     if file_type(&top) != FileType::Directory {
         return Err(Refusal::new("", "the tree is not a directory"));
     }
@@ -245,10 +247,15 @@ impl Walk<'_> {
     }
 
     fn dir(&mut self, dir: BorrowedFd<'_>, depth: u32) -> Result<(), Refusal> {
-        let mut names =
-            Dir::read_from(dir).map_err(|e| self.refuse(format!("cannot be read: {e}")))?;
+        let mut names = Dir::read_from(dir).map_err(|e| {
+            self.refuse(format!("cannot be read: {e}"))
+                .of(RefusalKind::of_errno(e))
+        })?;
         while let Some(entry) = names.read() {
-            let entry = entry.map_err(|e| self.refuse(format!("cannot be read: {e}")))?;
+            let entry = entry.map_err(|e| {
+                self.refuse(format!("cannot be read: {e}"))
+                    .of(RefusalKind::of_errno(e))
+            })?;
             let name = entry.file_name().to_bytes();
             if name == b"." || name == b".." {
                 continue;
@@ -272,10 +279,12 @@ impl Walk<'_> {
             )));
         }
         if self.summary.entries >= self.limits.max_entries {
-            return Err(self.refuse(format!(
-                "is one entry more than the {} allowed",
-                self.limits.max_entries
-            )));
+            return Err(self
+                .refuse(format!(
+                    "is one entry more than the {} allowed",
+                    self.limits.max_entries
+                ))
+                .of(RefusalKind::Limit));
         }
         if names::has_control(&name) {
             return Err(self.refuse("has a control character in its name"));
@@ -283,7 +292,11 @@ impl Walk<'_> {
         let stat = match rustix::fs::statat(parent, name.as_slice(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => stat,
             Err(Errno::NOENT) => return Err(self.refuse("disappeared while the tree was read")),
-            Err(e) => return Err(self.refuse(format!("cannot be looked at: {e}"))),
+            Err(e) => {
+                return Err(self
+                    .refuse(format!("cannot be looked at: {e}"))
+                    .of(RefusalKind::of_errno(e)));
+            }
         };
         self.summary.entries += 1;
         self.summary.depth = self.summary.depth.max(depth);
@@ -297,10 +310,14 @@ impl Walk<'_> {
                     Errno::LOOP | Errno::NOTDIR | Errno::NOENT => {
                         self.refuse("was swapped for something else while the tree was read")
                     }
-                    e => self.refuse(format!("cannot be opened: {e}")),
+                    e => self
+                        .refuse(format!("cannot be opened: {e}"))
+                        .of(RefusalKind::of_errno(e)),
                 })?;
-                let opened = rustix::fs::fstat(&child)
-                    .map_err(|e| self.refuse(format!("cannot be looked at: {e}")))?;
+                let opened = rustix::fs::fstat(&child).map_err(|e| {
+                    self.refuse(format!("cannot be looked at: {e}"))
+                        .of(RefusalKind::of_errno(e))
+                })?;
                 if !same_file(&stat, &opened) {
                     return Err(
                         self.refuse("was swapped for something else while the tree was read")
@@ -324,10 +341,12 @@ impl Walk<'_> {
                 }
                 let bytes = self.summary.bytes.saturating_add(size_of(&stat));
                 if bytes > self.limits.max_bytes {
-                    return Err(self.refuse(format!(
-                        "makes the tree larger than the {} bytes allowed",
-                        self.limits.max_bytes
-                    )));
+                    return Err(self
+                        .refuse(format!(
+                            "makes the tree larger than the {} bytes allowed",
+                            self.limits.max_bytes
+                        ))
+                        .of(RefusalKind::Limit));
                 }
                 self.summary.bytes = bytes;
                 self.summary.files += 1;
@@ -397,11 +416,16 @@ fn open_file_allowing(entry: &Entry<'_>, hard_links: bool) -> Result<OwnedFd, Re
             Errno::LOOP | Errno::NOENT => {
                 entry.refuse("was swapped for something else while the tree was read")
             }
-            e => entry.refuse(format!("cannot be opened: {e}")),
+            e => entry
+                .refuse(format!("cannot be opened: {e}"))
+                .of(RefusalKind::of_errno(e)),
         },
     )?;
-    let stat =
-        rustix::fs::fstat(&file).map_err(|e| entry.refuse(format!("cannot be looked at: {e}")))?;
+    let stat = rustix::fs::fstat(&file).map_err(|e| {
+        entry
+            .refuse(format!("cannot be looked at: {e}"))
+            .of(RefusalKind::of_errno(e))
+    })?;
     if file_type(&stat) != FileType::RegularFile || !same_file(&stat, entry.stat) {
         return Err(entry.refuse("was swapped for something else while the tree was read"));
     }
@@ -792,8 +816,11 @@ pub fn give_between(
     let names = &names;
     let open = |entry: &Entry<'_>| -> Result<OwnedFd, Refusal> {
         let file = open_file_allowing(entry, allow.hard_links)?;
-        let stat = rustix::fs::fstat(&file)
-            .map_err(|e| entry.refuse(format!("cannot be looked at: {e}")))?;
+        let stat = rustix::fs::fstat(&file).map_err(|e| {
+            entry
+                .refuse(format!("cannot be looked at: {e}"))
+                .of(RefusalKind::of_errno(e))
+        })?;
         if !names.still_inside(&stat) {
             return Err(entry.refuse("has a hard link whose name lies outside the tree"));
         }
@@ -866,9 +893,16 @@ fn open_socket(entry: &Entry<'_>) -> Result<OwnedFd, Refusal> {
         OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| entry.refuse(format!("cannot be opened: {e}")))?;
-    let stat = rustix::fs::fstat(&socket)
-        .map_err(|e| entry.refuse(format!("cannot be looked at: {e}")))?;
+    .map_err(|e| {
+        entry
+            .refuse(format!("cannot be opened: {e}"))
+            .of(RefusalKind::of_errno(e))
+    })?;
+    let stat = rustix::fs::fstat(&socket).map_err(|e| {
+        entry
+            .refuse(format!("cannot be looked at: {e}"))
+            .of(RefusalKind::of_errno(e))
+    })?;
     if file_type(&stat) != FileType::Socket || !same_file(entry.stat, &stat) {
         return Err(entry.refuse("was swapped for something else while the tree was read"));
     }
@@ -879,8 +913,11 @@ fn open_socket(entry: &Entry<'_>) -> Result<OwnedFd, Refusal> {
 /// as [`give_link`] gives a link.
 fn give_socket(entry: &Entry<'_>, from: Option<Ids>, to: Ids) -> Result<(), Refusal> {
     let socket = open_socket(entry)?;
-    let stat = rustix::fs::fstat(&socket)
-        .map_err(|e| entry.refuse(format!("cannot be looked at: {e}")))?;
+    let stat = rustix::fs::fstat(&socket).map_err(|e| {
+        entry
+            .refuse(format!("cannot be looked at: {e}"))
+            .of(RefusalKind::of_errno(e))
+    })?;
     if stat.st_nlink != 1 {
         return Err(entry.refuse("has more than one hard link"));
     }
@@ -891,7 +928,11 @@ fn give_socket(entry: &Entry<'_>, from: Option<Ids>, to: Ids) -> Result<(), Refu
     for acl in ACLS {
         match rustix::fs::removexattr(path.as_str(), acl) {
             Ok(()) | Err(Errno::NODATA) | Err(Errno::OPNOTSUPP) => {}
-            Err(e) => return Err(entry.refuse(format!("cannot lose its ACL: {e}"))),
+            Err(e) => {
+                return Err(entry
+                    .refuse(format!("cannot lose its ACL: {e}"))
+                    .of(RefusalKind::of_errno(e)));
+            }
         }
     }
     foreign_attributes_at(&path).map_err(|why| entry.refuse(why))?;
@@ -902,7 +943,11 @@ fn give_socket(entry: &Entry<'_>, from: Option<Ids>, to: Ids) -> Result<(), Refu
         Some(Gid::from_raw(to.gid)),
         AtFlags::EMPTY_PATH,
     )
-    .map_err(|e| entry.refuse(format!("cannot be given its owner: {e}")))
+    .map_err(|e| {
+        entry
+            .refuse(format!("cannot be given its owner: {e}"))
+            .of(RefusalKind::of_errno(e))
+    })
 }
 
 /// Gives the link of `entry` through an `O_PATH | O_NOFOLLOW` descriptor
@@ -915,9 +960,16 @@ fn give_link(entry: &Entry<'_>, from: Option<Ids>, to: Ids) -> Result<(), Refusa
         OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| entry.refuse(format!("cannot be opened: {e}")))?;
-    let stat =
-        rustix::fs::fstat(&link).map_err(|e| entry.refuse(format!("cannot be looked at: {e}")))?;
+    .map_err(|e| {
+        entry
+            .refuse(format!("cannot be opened: {e}"))
+            .of(RefusalKind::of_errno(e))
+    })?;
+    let stat = rustix::fs::fstat(&link).map_err(|e| {
+        entry
+            .refuse(format!("cannot be looked at: {e}"))
+            .of(RefusalKind::of_errno(e))
+    })?;
     if file_type(&stat) != FileType::Symlink || !same_file(entry.stat, &stat) {
         return Err(entry.refuse("was swapped for something else while the tree was read"));
     }
@@ -935,7 +987,11 @@ fn give_link(entry: &Entry<'_>, from: Option<Ids>, to: Ids) -> Result<(), Refusa
         Some(Gid::from_raw(to.gid)),
         AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
     )
-    .map_err(|e| entry.refuse(format!("cannot be given its owner: {e}")))
+    .map_err(|e| {
+        entry
+            .refuse(format!("cannot be given its owner: {e}"))
+            .of(RefusalKind::of_errno(e))
+    })
 }
 
 /// Gives the open directory `fd` to `to` if it belongs to `from`,

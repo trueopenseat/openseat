@@ -723,8 +723,26 @@ impl OpDir {
     /// ([`archive::REFUSAL`]): read as an archive is, only a regular file
     /// with one name, of the runtime user, of at most a few KiB; its
     /// control characters shown escaped. `None` when there is none or it
-    /// is not such a file.
-    pub fn read_refusal(&self) -> Option<String> {
+    /// is not such a file. Its kind is its first field (C139(4)): a limit
+    /// only when it starts [`archive::REFUSED_LIMIT`]; anything else is
+    /// the content's.
+    pub fn read_refusal(&self) -> Option<openseat_shim::Refusal> {
+        let text = self.read_refusal_text()?;
+        let (kind, reason) = match text.strip_prefix(archive::REFUSED_LIMIT) {
+            Some(rest) => (openseat_shim::RefusalKind::Limit, rest),
+            None => (
+                openseat_shim::RefusalKind::Content,
+                text.strip_prefix(archive::REFUSED_CONTENT).unwrap_or(&text),
+            ),
+        };
+        Some(openseat_shim::Refusal {
+            entry: String::new(),
+            reason: reason.to_owned(),
+            kind,
+        })
+    }
+
+    fn read_refusal_text(&self) -> Option<String> {
         let fd = open_beneath(
             self.dir.as_fd(),
             archive::REFUSAL,

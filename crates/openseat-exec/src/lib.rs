@@ -42,6 +42,6 @@ pub use backend::{
     EnvironmentRef, EnvironmentSpec, Environments, Established, ExitReason, FileWork, FoundImage,
     HubSocketPlace, ImageUse, InstanceRef, Interpreter, LastEstablished, ListedInstance,
     ListenMode, Location, LogSink, Output, ProbeResult, Protection, ProtectionReport, ReplaceCheck,
-    RunRef, Status, Storage,
+    RunRef, Status, Storage, Work,
 };
 pub use logs::{LogLine, LogStream};

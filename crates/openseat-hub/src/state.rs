@@ -7,7 +7,7 @@ use openseat_deploy::spec_builder::effective_settings;
 use openseat_deploy::{AddressRule, DeployConfig, Deployer};
 use openseat_dispatch::{Dispatcher, Lease, Refusal, Request};
 use openseat_exec::set::Backends;
-use openseat_exec::{Capabilities, Established};
+use openseat_exec::{Capabilities, Established, Work};
 use openseat_proxy::{
     BoxIo, Connector, DispatcherSlots, Grant, Resolved, Slots, SpaceResolver, SpaceRoute,
 };
@@ -139,17 +139,20 @@ impl App {
     pub fn missing_protections(
         &self,
         space: &Space,
+        works: &[Work],
     ) -> Result<(String, Vec<Protection>), openseat_types::Error> {
         let name = self.backend_of(space);
-        let missing = self.missing_protections_on(&name)?;
+        let missing = self.missing_protections_on(&name, works)?;
         Ok((name, missing))
     }
 
-    /// The required protections the backend `name` lacks; `backend.missing`
+    /// The required protections the backend `name` lacks for any of
+    /// `works` (the columns of the work asked for; R2); `backend.missing`
     /// when it is not configured.
     pub fn missing_protections_on(
         &self,
         name: &str,
+        works: &[Work],
     ) -> Result<Vec<Protection>, openseat_types::Error> {
         let named = self
             .backends
@@ -158,6 +161,7 @@ impl App {
         Ok(missing_protections(
             &named.backend.capabilities(),
             &config_protections(&named.required),
+            works,
         ))
     }
 
@@ -230,12 +234,20 @@ pub fn config_protections(list: &[openseat_exec::Protection]) -> Vec<Protection>
         .collect()
 }
 
-/// Whether a backend has a protection, by the name the configuration uses.
-pub fn has_protection(caps: &Capabilities, protection: Protection) -> bool {
+/// The columns a deployment or a rebuild needs: its instances' and its
+/// builds' (C139(2)).
+pub const DEPLOYMENT_WORK: [Work; 2] = [Work::Instances, Work::Builds];
+
+/// The column a run of a job needs: the runs' own (C139(2)).
+pub const RUN_WORK: [Work; 1] = [Work::Runs];
+
+/// Whether a backend has a protection, by the name the configuration uses,
+/// for each of `works`: each column gates its own work only (C139(2), R2).
+pub fn has_protection(caps: &Capabilities, protection: Protection, works: &[Work]) -> bool {
     caps.protections
         .iter()
         .find(|report| report.protection.as_str() == protection.as_str())
-        .is_some_and(|report| report.instances.is_present() && report.builds.is_present())
+        .is_some_and(|report| works.iter().all(|work| report.of(*work).is_present()))
 }
 
 /// How a protection is established, for an operator.
@@ -249,11 +261,16 @@ pub fn established_text(state: &Established) -> String {
     }
 }
 
-pub fn missing_protections(caps: &Capabilities, required: &[Protection]) -> Vec<Protection> {
+/// The required protections a backend lacks for any of `works`.
+pub fn missing_protections(
+    caps: &Capabilities,
+    required: &[Protection],
+    works: &[Work],
+) -> Vec<Protection> {
     required
         .iter()
         .copied()
-        .filter(|p| !has_protection(caps, *p))
+        .filter(|p| !has_protection(caps, *p, works))
         .collect()
 }
 

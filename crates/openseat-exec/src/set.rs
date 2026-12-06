@@ -31,7 +31,7 @@
 use crate::backend::{
     BoxFuture, Capabilities, Capacity, Check, DynBackend, EnvironmentRef, EnvironmentSpec,
     Environments, FoundImage, HubSocketPlace, ImageUse, InstanceRef, ListedInstance, LogSink,
-    ProbeResult, Protection, ReplaceCheck, RunRef, Status, unknown_instance,
+    ProbeResult, Protection, ReplaceCheck, RunRef, Status, Work, unknown_instance,
 };
 use crate::env::{ResolveRequest, Resolved};
 use crate::error::Error as BackendError;
@@ -302,9 +302,11 @@ impl Backends {
     /// Sets what is asked before every step that changes something on a
     /// backend, or builds, begins (stage 5, C58(2)): the start of an
     /// instance or a run, a build or a resolution, the preparation of a
-    /// space's data, each operation of a move, a removal (of a space's
-    /// data, a run, an environment, a socket directory or a resolution),
-    /// a heal and each backend's housekeeping. While it answers no, none
+    /// space's data, each operation of a move, the finish of a run (the
+    /// take of its output, the removal of its trees), a removal (of a
+    /// space's data, a run, an environment, a socket directory or a
+    /// resolution), a heal and each backend's housekeeping (the `podman`
+    /// kind's sweep of its builds' directories is part of it). While it answers no, none
     /// begins: the step is answered `storage.database_unavailable`, and
     /// its caller stops where it is, leaving what the next holder of the
     /// database's lease recovers. A step already under way ends; what its
@@ -787,13 +789,19 @@ impl Backends {
     /// a protection the space's backend requires is not present. A
     /// `Pending` one is not.
     pub async fn require_for(&self, space: SpaceId) -> Result<()> {
-        require(self.of_space(space).await?)
+        require(self.of_space(space).await?, Work::Instances)
     }
 
     /// As [`Backends::require_for`], on the backend `name`: a move's
     /// target, which the space's record does not name yet (C57).
     pub fn require_on(&self, name: &str) -> Result<()> {
-        require(self.named(name)?)
+        require(self.named(name)?, Work::Instances)
+    }
+
+    /// As [`Backends::require_on`], for the work `work` (C139(2)): a run
+    /// is asked of the runs' column before anything of it is made.
+    pub fn require_on_for(&self, name: &str, work: Work) -> Result<()> {
+        require(self.named(name)?, work)
     }
 
     /// Whether the backend `name` moves spaces: it implements the three
@@ -965,7 +973,7 @@ impl Backends {
             .await?;
         let _starting = self.starting(named).await;
         self.check_starting(named).await?;
-        require(named)?;
+        require(named, Work::Runs)?;
         let id = spec.instance_id.clone();
         self.node().decide(&id, &named.name);
         let started = match named.backend.start_run(spec).await {
@@ -1035,7 +1043,11 @@ impl Backends {
         self.check_held(Some(&named.name), &spec.key).await?;
         let key = spec.key.clone();
         match self
-            .build(named, || require(named), named.backend.prepare(spec, log))
+            .build(
+                named,
+                || require(named, Work::Builds),
+                named.backend.prepare(spec, log),
+            )
             .await
         {
             Build::Done(environment) => Ok(environment),
@@ -1312,12 +1324,15 @@ impl Backends {
         Ok(self.of_run(run).await?.backend.run_was_started(run).await)
     }
 
+    /// Finishes a run that ended: its output taken over or removed, and
+    /// its trees removed. It changes what the backend holds, so it is a
+    /// step the work gate is asked about: a Hub that may not work takes no
+    /// output and removes nothing, and the run's tree stays for the next
+    /// holder of the database's lease, which finishes it (C58(2), C139(1)).
     pub async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
-        self.of_run(run)
-            .await?
-            .backend
-            .finish_run(run, keep_output)
-            .await
+        let named = self.of_run(run).await?;
+        self.may_begin("the finish of a run", &named.name)?;
+        named.backend.finish_run(run, keep_output).await
     }
 
     /// Removes what the run left, and forgets its unit on this node.
@@ -1495,6 +1510,18 @@ impl Backends {
         all
     }
 
+    /// The notes each backend keeps of its own that cannot be read
+    /// (C139(5)), each said with the backend's name.
+    pub async fn unreadable_notes(&self) -> Vec<String> {
+        let mut all = Vec::new();
+        for named in &self.named {
+            for note in named.backend.unreadable_notes().await {
+                all.push(format!("backend `{}`: {note}", named.name));
+            }
+        }
+        all
+    }
+
     /// Whether the environment was built for another platform, asked of
     /// the backend recorded for it. `None` when none is recorded or there
     /// is no finished environment.
@@ -1638,14 +1665,17 @@ fn of_backend(named: &Named, mut error: Error) -> Error {
     error
 }
 
-/// Fails with `isolation.protection_missing`, naming the backend, while a
-/// required protection is not present for instances.
-fn require(named: &Named) -> Result<()> {
-    let missing = named.backend.capabilities().missing(&named.required);
+/// Fails with `isolation.protection_missing`, naming the backend, when a protection `named` requires is not in effect for `work`:
+/// each column of the protections gates its own work (C139(2)).
+fn require(named: &Named, work: Work) -> Result<()> {
+    let missing = named
+        .backend
+        .capabilities()
+        .missing_for(&named.required, work);
     if missing.is_empty() {
         Ok(())
     } else {
-        Err(protection_missing(named, &missing))
+        Err(protection_missing_for(named, &missing, work))
     }
 }
 
@@ -1665,11 +1695,20 @@ enum Build<T> {
 /// The refusal of a start because `named` lacks a protection it requires.
 /// It carries the mark of a refusal made before the start.
 fn protection_missing(named: &Named, missing: &[Protection]) -> Error {
+    protection_missing_for(named, missing, Work::Instances)
+}
+
+/// [`protection_missing`] for `work`: the refusal names the column.
+fn protection_missing_for(named: &Named, missing: &[Protection], work: Work) -> Error {
     let names: Vec<&str> = missing.iter().map(|p| p.as_str()).collect();
+    let column = match work {
+        Work::Instances => String::new(),
+        other => format!(" for {other}"),
+    };
     let refusal = Error::new(
         ErrorCode::IsolationProtectionMissing,
         format!(
-            "the backend `{}` cannot provide: {}. Fix its host, or remove these from its \
+            "the backend `{}` cannot provide{column}: {}. Fix its host, or remove these from its \
              required protections if this is a development machine",
             named.name,
             names.join(", ")

@@ -35,7 +35,7 @@ use openseat_types::settings::{
     Concurrency, EffectiveSettings, SettingsFor, SpaceSettings, resolve_for,
 };
 use openseat_types::spec::RunSpec;
-use openseat_types::spec::{OutputTree, RunEnd, RunStatus};
+use openseat_types::spec::{OutputTree, RunEnd, RunFinished, RunStatus};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -355,6 +355,16 @@ const BUSY_START_LIMIT: Duration = Duration::from_secs(600);
 
 /// The longest wait between two tries of a start that was answered busy.
 const BUSY_START_WAIT: Duration = Duration::from_secs(30);
+
+/// How many tries of finishing a run whose output is kept fail before the
+/// error is said, in the run's log and in the Hub's (R3). The tries go on
+/// after it, [`FINISH_WAIT`] apart at most: the run stays to be finished,
+/// and its tree stays where the backend keeps it, until a try succeeds,
+/// the run is cancelled, or the Hub lets go of its runs.
+const FINISH_TRIES: u32 = 5;
+
+/// The longest wait between two tries of finishing a run (R3).
+const FINISH_WAIT: Duration = Duration::from_secs(60);
 
 fn not_a_job(space: &Space) -> Error {
     if !space.has_type() {
@@ -1898,6 +1908,9 @@ impl<S: Store + 'static> Deployer<S> {
             // `backend.stopped`: the run is not lost, it was not started.
             let reason = match error.code {
                 ErrorCode::RunFailed => ErrorCode::RunFailed,
+                // The version's image has no record (C139(7)): refused
+                // before anything was made, with its own code.
+                ErrorCode::BackendImageMissing if made_nothing => ErrorCode::BackendImageMissing,
                 code if refused => code,
                 _ => ErrorCode::RunLost,
             };
@@ -2024,7 +2037,7 @@ impl<S: Store + 'static> Deployer<S> {
         // Nothing writes to the log any more. A run that ended by itself
         // with a log over the limit keeps its end; its log is cut too.
         cut_log(&log, limit);
-        let cancelled = self.is_cancelled(run.id).await;
+        let mut cancelled = self.is_cancelled(run.id).await;
         let succeeded = matches!(
             status,
             RunStatus::Ended {
@@ -2032,7 +2045,7 @@ impl<S: Store + 'static> Deployer<S> {
                 ..
             }
         );
-        let keep = succeeded && !cancelled && !log_over && context.job.outputs.is_some();
+        let mut keep = succeeded && !cancelled && !log_over && context.job.outputs.is_some();
         // Of a run found gone, whether its backend was ever asked to start
         // it, from the backend's own record of the start; read before
         // `finish_run` and `remove_run` can remove that record. The end is
@@ -2043,7 +2056,20 @@ impl<S: Store + 'static> Deployer<S> {
         } else {
             None
         };
-        let finished = inner.backends.finish_run(&target, keep).await;
+        let finished = if keep {
+            // A fault of finishing is the Hub's, and is tried again (R3).
+            match self.finish_kept(&run, &target, &log).await {
+                Kept::Finished(finished) => Ok(finished),
+                Kept::Released => return,
+                Kept::Cancelled => {
+                    cancelled = true;
+                    keep = false;
+                    inner.backends.finish_run(&target, false).await
+                }
+            }
+        } else {
+            inner.backends.finish_run(&target, false).await
+        };
         let (ending, output) = if cancelled {
             (
                 Ending {
@@ -2069,16 +2095,6 @@ impl<S: Store + 'static> Deployer<S> {
             )
         } else {
             match (&status, finished) {
-                (RunStatus::Ended { .. }, Err(error)) if keep => (
-                    Ending::failed(
-                        ErrorCode::RunLost,
-                        format!(
-                            "the run's output could not be taken over: {}",
-                            error.message
-                        ),
-                    ),
-                    None,
-                ),
                 // A run this Hub took up is recorded `running` before its
                 // backend is asked to start it: the Hub that stopped may
                 // never have asked. The backend's own record that it was
@@ -2126,6 +2142,66 @@ impl<S: Store + 'static> Deployer<S> {
         // traces are gone, which the next Hub could only call lost.
         if self.conclude(&run, &context, ending, output).await {
             self.remove_run(&target).await;
+        }
+    }
+
+    /// Finishes a run whose output is to be kept (R3). An error of the
+    /// backend's is a fault of the Hub's side (the kind keeps the run's
+    /// tree and answers the same output, or the same refusal, at the next
+    /// try; C139(1), (4)): it is tried again, twice as long after each
+    /// try, up to [`FINISH_WAIT`]. After [`FINISH_TRIES`] failed tries the
+    /// error is said once, in the run's log and the Hub's, naming what the
+    /// backend keeps. The run is never recorded lost for it, and its tree
+    /// is never removed for it.
+    async fn finish_kept(&self, run: &Run, target: &RunRef, log: &std::path::Path) -> Kept {
+        let inner = &self.inner;
+        let mut tries = 0u32;
+        let mut wait = inner.config.runs.poll;
+        loop {
+            match inner.backends.finish_run(target, true).await {
+                Ok(finished) => return Kept::Finished(finished),
+                // The Hub may not work (its database's lease, C58(2)): the
+                // backend was not asked, the run's tree is kept, and the
+                // finish waits until the Hub may work again, or is left to
+                // the next holder of the lease. It is no fault of the
+                // backend's, and is not counted as a try.
+                Err(error) if error.code == ErrorCode::StorageDatabaseUnavailable => {
+                    tracing::debug!(
+                        run = %run.id,
+                        "the run's output is not taken over while this Hub may not work"
+                    );
+                }
+                Err(error) => {
+                    tries = tries.saturating_add(1);
+                    tracing::warn!(
+                        run = %run.id,
+                        tries,
+                        "the run's output could not be taken over yet: {}",
+                        error.message
+                    );
+                    if tries == FINISH_TRIES {
+                        let said = format!(
+                            "the run ended and its output could not be taken over after \
+                             {tries} tries: {}. The run stays to be finished and is tried again; \
+                             cancel it to give its output up",
+                            error.message
+                        );
+                        tracing::error!(run = %run.id, "{said}");
+                        say_in_log(log, &said);
+                    }
+                }
+            }
+            if inner.jobs.released() {
+                return Kept::Released;
+            }
+            if self.is_cancelled(run.id).await {
+                return Kept::Cancelled;
+            }
+            inner.clock.sleep(wait).await;
+            wait = wait.saturating_mul(2).min(FINISH_WAIT);
+            if inner.jobs.released() {
+                return Kept::Released;
+            }
         }
     }
 
@@ -2347,7 +2423,33 @@ impl<S: Store + 'static> Deployer<S> {
                 chosen: on.to_owned(),
             }));
         }
-        inner.backends.require_on(on)?;
+        // On a backend with images, the run's tools are those the record
+        // of its version's image lists (C138(4)); a version whose image
+        // has no record is refused, naming the image, before anything is
+        // made (C139(7)).
+        let image_tools = match &context.version.image_id {
+            Some(id) => Some(
+                inner
+                    .store
+                    .image(on, id)
+                    .await?
+                    .map(|row| crate::images::tools_of(&row))
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::BackendImageMissing,
+                            format!(
+                                "version {} runs on the image {id}, which backend `{on}` has \
+                                 no record of any more; deploy the bundle again",
+                                context.version.number
+                            ),
+                        )
+                    })?,
+            ),
+            None => None,
+        };
+        inner
+            .backends
+            .require_on_for(on, openseat_exec::Work::Runs)?;
         inner
             .backends
             .prepare_space_on(on, context.space.id)
@@ -2394,19 +2496,6 @@ impl<S: Store + 'static> Deployer<S> {
         };
         let secrets = self.open_secrets(context.space.id).await?;
         let address = self.primary_address(&context.space).await?;
-        // On a backend with images, the run's tools are those the record
-        // of its version's image lists (C138(4)).
-        let image_tools = match &context.version.image_id {
-            Some(id) => Some(
-                inner
-                    .store
-                    .image(on, id)
-                    .await?
-                    .map(|row| crate::images::tools_of(&row))
-                    .unwrap_or_default(),
-            ),
-            None => None,
-        };
         let mut spec = run_spec(
             crate::spec_builder::RunInputs {
                 address,
@@ -2511,6 +2600,19 @@ impl<S: Store + 'static> Deployer<S> {
                                  run_timeout`)",
                                 context.settings.run_timeout
                             ),
+                        )),
+                        None,
+                    ),
+                    // The watch of its trees ended it (C140(2)): the
+                    // limit's own reason, neither a failure of the content
+                    // nor a refusal of its output.
+                    RunEnd::TreeLimit => (
+                        with_code(Ending::failed(
+                            ErrorCode::RunOutputTooLarge,
+                            "the run's work copy or output grew past its limits while it ran \
+                             and the run was ended (`limits.output_size`, \
+                             `limits.output_files`, and the bundle's limits for the work copy); \
+                             the run's log names the tree",
                         )),
                         None,
                     ),
@@ -3086,6 +3188,27 @@ pub(crate) struct RenderOf<'a> {
     pub log: &'a DeployLog,
     /// Becomes true when the deployment is cancelled.
     pub cancel: &'a watch::Receiver<bool>,
+}
+
+/// How [`Deployer::finish_kept`] ended.
+enum Kept {
+    Finished(RunFinished),
+    /// The Hub let go of its runs: nothing is recorded.
+    Released,
+    /// The run was cancelled meanwhile: its output is given up.
+    Cancelled,
+}
+
+/// Appends one line of the Hub's to a run's log.
+fn say_in_log(path: &std::path::Path, line: &str) {
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "\n[openseat] {line}");
+    }
 }
 
 /// Cuts a run's log at `limit` bytes and says so in a last line. Does

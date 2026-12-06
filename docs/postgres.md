@@ -174,8 +174,8 @@ Hub carries the identity in its `application_name`.
 *   **No step on a backend begins while the Hub may not work.** Before
     each step that changes something on a backend (a start, a build, a
     resolution, the preparation of a space's data, each step of a move,
-    a removal, a heal, a backend's housekeeping) the Hub asks whether it
-    may work. When it may not, the step does not begin and what was
+    the finish of a run, a removal, a heal, a backend's housekeeping)
+    the Hub asks whether it may work. When it may not, the step does not begin and what was
     under way stops where it is, for the next holder of the lease to
     recover. A step already handed to a backend ends, and ends before
     the Hub stops; what the Hub would write of it is refused. No mail is

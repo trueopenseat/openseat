@@ -156,6 +156,9 @@ pub struct Settings {
     /// What a run's output may hold (`limits.output_size`,
     /// `output_files`).
     pub output_limits: crate::runs::OutputLimits,
+    /// The runner's `runs.log_limit`: the Hub keeps a run's log up to it
+    /// and [`runs::RUN_LOG_MARGIN`] (C139(3)).
+    pub run_log_limit: u64,
 }
 
 /// The limits of a build container from `[builds]`.
@@ -330,7 +333,7 @@ pub struct PodmanBackend {
     /// once in this process (C138(4)).
     said: Mutex<BTreeSet<String>>,
     /// The log servers of the runs this object serves (4.3-H).
-    run_logs: Mutex<HashMap<openseat_types::id::RunId, tokio::task::JoinHandle<()>>>,
+    run_logs: Mutex<HashMap<openseat_types::id::RunId, runs::LogServer>>,
 }
 
 impl std::fmt::Debug for PodmanBackend {
@@ -348,8 +351,8 @@ impl Drop for PodmanBackend {
         }
         // A Hub that goes away stops listening for its runs' logs; the
         // next one listens again (C136(2)).
-        for (_, task) in lock(&self.run_logs).drain() {
-            task.abort();
+        for (_, server) in lock(&self.run_logs).drain() {
+            server.task.abort();
         }
     }
 }
@@ -2134,8 +2137,19 @@ impl PodmanBackend {
             return Err(Error::new(
                 ErrorCode::BackendRuntimeRefused,
                 format!(
-                    "the space is not removed: {} of its runs are still noted on this backend",
-                    runs.len()
+                    "the space is not removed: {} of its runs are still noted on this backend \
+                     ({}, under {}); a note that cannot be read counts as the space's and is \
+                     named by `openseat admin status` and `openseat-hub check` with what to do",
+                    runs.len(),
+                    runs.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    self.settings
+                        .layout
+                        .data_dir()
+                        .join(runs::RUNS_DIR)
+                        .display()
                 ),
             ));
         }
@@ -2904,10 +2918,25 @@ impl Backend for PodmanBackend {
         }
         // The builds' protections are probed since C138(7): a record that
         // derived them from the instances' is not taken.
+        // The runs' column since C139(2): a record without one (an earlier
+        // release's, read as pending), or whose run-shaped attempts were
+        // not made, is not taken. A record of C139 whose runs'
+        // `resource_limits` was `partial` for the runs' trees is not taken
+        // either: since C140(1) it is decided again, and present.
+        let runs_settled = |r: &crate::backend::ProtectionReport| {
+            use crate::backend::{Established, Protection};
+            match r.protection {
+                Protection::FsIsolation | Protection::PeerIsolation => {
+                    matches!(r.runs, Established::Tested)
+                }
+                _ => r.runs.is_present(),
+            }
+        };
         let settled = last.capabilities.protections.iter().all(|r| {
             let build_tested = r.protection == crate::backend::Protection::SurvivesHubRestart
                 || matches!(r.builds, crate::backend::Established::Tested);
             build_tested
+                && runs_settled(r)
                 && [&r.instances, &r.builds].iter().all(|e| {
                     matches!(
                         e,
@@ -2937,6 +2966,18 @@ impl Backend for PodmanBackend {
 
     fn attempts(&self) -> Option<Vec<ProbeCheck>> {
         lock(&self.state).attempts.clone()
+    }
+
+    /// The notes of runs and of builds that cannot be read (C139(5)).
+    async fn unreadable_notes(&self) -> Vec<String> {
+        let data = self.settings.layout.data_dir().to_path_buf();
+        let mut out = maint::blocking(move || runs::unreadable_notes(&data))
+            .await
+            .unwrap_or_else(|e| vec![format!("the notes of runs cannot be looked at: {e}")]);
+        // The notes of builds are few small files, read as the housekeeping
+        // reads them.
+        out.extend(self.unreadable_build_notes());
+        out
     }
 
     /// Each configured image in the order of the configuration (piece

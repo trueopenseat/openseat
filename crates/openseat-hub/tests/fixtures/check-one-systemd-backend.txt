@@ -2,49 +2,60 @@
 warning: The systemd backend was verified on Ubuntu 24.04 with systemd 255 only. Not verified anywhere: hosts with AppArmor profiles for instances, a host with public IPv6 (the IPv6 of instances was tested on a test network only), other distributions, a reading of the helper and the build proxy by a second person, and a 24-hour run.
 backend `default` (Systemd): the six protections
   probed now: the helper attempted 13 forbidden actions in probe units; 13 were refused
-  fs_isolation: instances present (tested); builds present (tested)
-  distinct_identity: instances present (tested); builds present (tested)
-  resource_limits: instances present (tested); builds present (tested)
-  peer_isolation: instances present (tested); builds present (tested)
-  network_policy: instances present (tested); builds present (tested)
-  survives_hub_restart: instances present (refused); builds present (refused)
+  fs_isolation: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
+  distinct_identity: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
+  resource_limits: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
+  peer_isolation: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
+  network_policy: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
+  survives_hub_restart: instances present (refused); builds present (refused); runs as for instances
+  runs: the instances' attempts, reused by name: a run's unit is made by the helper from an instance's properties, with its working copy and output as the space's own directories
+  runs' disk (information): nothing measures a run's work copy and output before the output is taken; no limit bounds it: give the runs directory a filesystem of its own or a quota (docs/podman.md, "A run's trees")
 === Allowed ok=false
 warning: NOT FIT FOR UNTRUSTED CODE ON THIS HOST: the helper's probe has not established resource_limits here. `openseat-hub check` attempts each forbidden action and says which succeeded and why.
 warning: The systemd backend was verified on Ubuntu 24.04 with systemd 255 only. Not verified anywhere: hosts with AppArmor profiles for instances, a host with public IPv6 (the IPv6 of instances was tested on a test network only), other distributions, a reading of the helper and the build proxy by a second person, and a 24-hour run.
 backend `default` (Systemd): the six protections
   probed now: the helper attempted 13 forbidden actions in probe units; 12 were refused
-  fs_isolation: instances present (tested); builds present (tested)
-  distinct_identity: instances present (tested); builds present (tested)
-  resource_limits: instances PARTIAL: `memory` succeeded: not attempted: the probe unit ended before it made this attempt; builds present (tested)
+  fs_isolation: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
+  distinct_identity: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
+  resource_limits: instances PARTIAL: `memory` succeeded: not attempted: the probe unit ended before it made this attempt; builds present (tested); runs as for instances
       provided by cgroup v2, mounted and delegated to systemd: CPU, memory and process limits of each unit
       REQUIRED by isolation.require: every deployment is refused with `isolation.protection_missing` until it is present
-  peer_isolation: instances present (tested); builds present (tested)
-  network_policy: instances present (tested); builds present (tested)
-  survives_hub_restart: instances present (refused); builds present (refused)
+      REQUIRED by isolation.require: every run of a job is refused with `isolation.protection_missing` until it is present for runs
+  peer_isolation: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
+  network_policy: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
+  survives_hub_restart: instances present (refused); builds present (refused); runs as for instances
+  runs: the instances' attempts, reused by name: a run's unit is made by the helper from an instance's properties, with its working copy and output as the space's own directories
+  runs' disk (information): nothing measures a run's work copy and output before the output is taken; no limit bounds it: give the runs directory a filesystem of its own or a quota (docs/podman.md, "A run's trees")
 === Unknown ok=false
 warning: NOT FIT FOR UNTRUSTED CODE ON THIS HOST: the helper's probe has not established resource_limits here. `openseat-hub check` attempts each forbidden action and says which succeeded and why.
 warning: The systemd backend was verified on Ubuntu 24.04 with systemd 255 only. Not verified anywhere: hosts with AppArmor profiles for instances, a host with public IPv6 (the IPv6 of instances was tested on a test network only), other distributions, a reading of the helper and the build proxy by a second person, and a 24-hour run.
 backend `default` (Systemd): the six protections
   probed now: the helper attempted 13 forbidden actions in probe units; 12 were refused
-  fs_isolation: instances present (tested); builds present (tested)
-  distinct_identity: instances present (tested); builds present (tested)
-  resource_limits: instances PARTIAL: `memory` could not be judged: not attempted: the probe unit ended before it made this attempt; builds present (tested)
+  fs_isolation: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
+  distinct_identity: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
+  resource_limits: instances PARTIAL: `memory` could not be judged: not attempted: the probe unit ended before it made this attempt; builds present (tested); runs as for instances
       provided by cgroup v2, mounted and delegated to systemd: CPU, memory and process limits of each unit
       REQUIRED by isolation.require: every deployment is refused with `isolation.protection_missing` until it is present
-  peer_isolation: instances present (tested); builds present (tested)
-  network_policy: instances present (tested); builds present (tested)
-  survives_hub_restart: instances present (refused); builds present (refused)
+      REQUIRED by isolation.require: every run of a job is refused with `isolation.protection_missing` until it is present for runs
+  peer_isolation: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
+  network_policy: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
+  survives_hub_restart: instances present (refused); builds present (refused); runs as for instances
+  runs: the instances' attempts, reused by name: a run's unit is made by the helper from an instance's properties, with its working copy and output as the space's own directories
+  runs' disk (information): nothing measures a run's work copy and output before the output is taken; no limit bounds it: give the runs directory a filesystem of its own or a quota (docs/podman.md, "A run's trees")
 === NotAttempted ok=false
 warning: NOT FIT FOR UNTRUSTED CODE ON THIS HOST: the helper's probe has not established resource_limits here. `openseat-hub check` attempts each forbidden action and says which succeeded and why.
 warning: The systemd backend was verified on Ubuntu 24.04 with systemd 255 only. Not verified anywhere: hosts with AppArmor profiles for instances, a host with public IPv6 (the IPv6 of instances was tested on a test network only), other distributions, a reading of the helper and the build proxy by a second person, and a 24-hour run.
 backend `default` (Systemd): the six protections
   probed now: the helper attempted 12 forbidden actions in probe units; 12 were refused
   PROBLEM: 1 more were NOT ATTEMPTED, so this check is incomplete: nothing is known about them, and none is counted as refused. They are listed below with the reason; where that is a busy machine, run `openseat-hub check` again
-  fs_isolation: instances present (tested); builds present (tested)
-  distinct_identity: instances present (tested); builds present (tested)
-  resource_limits: instances PENDING: `memory` was not attempted: not attempted: the probe unit ended before it made this attempt; builds present (tested)
+  fs_isolation: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
+  distinct_identity: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
+  resource_limits: instances PENDING: `memory` was not attempted: not attempted: the probe unit ended before it made this attempt; builds present (tested); runs as for instances
       provided by cgroup v2, mounted and delegated to systemd: CPU, memory and process limits of each unit
       REQUIRED by isolation.require: every deployment is refused with `isolation.protection_missing` until it is present
-  peer_isolation: instances present (tested); builds present (tested)
-  network_policy: instances present (tested); builds present (tested)
-  survives_hub_restart: instances present (refused); builds present (refused)
+      REQUIRED by isolation.require: every run of a job is refused with `isolation.protection_missing` until it is present for runs
+  peer_isolation: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
+  network_policy: instances present (tested); builds present (tested); runs present (the instances' attempts, reused by name)
+  survives_hub_restart: instances present (refused); builds present (refused); runs as for instances
+  runs: the instances' attempts, reused by name: a run's unit is made by the helper from an instance's properties, with its working copy and output as the space's own directories
+  runs' disk (information): nothing measures a run's work copy and output before the output is taken; no limit bounds it: give the runs directory a filesystem of its own or a quota (docs/podman.md, "A run's trees")

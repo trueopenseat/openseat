@@ -359,6 +359,10 @@ fn established(protection: Protection, scope: ProbeScope, checks: &[ProbeCheck])
     }
 }
 
+/// Why the runs' column of this kind is the instances' (C139(2)).
+pub const RUNS_AS_INSTANCES: &str = "a run's unit is made by the helper from an instance's \
+    properties, with its working copy and output as the space's own directories";
+
 /// The six protections as a probe established them. A protection the
 /// probe left undecided (see [`undecided`]) is pending where it is not
 /// present: no attempt of it succeeded.
@@ -374,18 +378,20 @@ pub fn protections_from(checks: &[ProbeCheck]) -> Vec<ProtectionReport> {
         .map(|protection| {
             let instances = established(protection, ProbeScope::Instances, checks);
             let builds = established(protection, ProbeScope::Builds, checks);
-            if undecided.contains(&protection) {
-                ProtectionReport {
-                    protection,
-                    instances: pending(instances),
-                    builds: pending(builds),
-                }
+            let (instances, builds) = if undecided.contains(&protection) {
+                (pending(instances), pending(builds))
             } else {
-                ProtectionReport {
-                    protection,
-                    instances,
-                    builds,
-                }
+                (instances, builds)
+            };
+            // A run's unit is made by the helper as an instance's is, from
+            // the same properties (C139(2)): the instances' attempts hold
+            // for it, reused by name.
+            let runs = instances.reused_for_runs(RUNS_AS_INSTANCES);
+            ProtectionReport {
+                protection,
+                instances,
+                builds,
+                runs,
             }
         })
         .collect()
@@ -466,6 +472,11 @@ impl Backend for SystemdBackend {
     /// No images.
     async fn images(&self) -> Result<Vec<crate::backend::FoundImage>> {
         Ok(Vec::new())
+    }
+
+    /// No notes of its own: the helper keeps its records.
+    async fn unreadable_notes(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// The helper probes at every establishment: no record is taken.

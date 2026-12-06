@@ -120,7 +120,7 @@ pub async fn create(
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Run).await?;
     // Nothing of a bundle is started on a backend that lacks a protection
     // the operator requires.
-    let (backend, missing) = app.missing_protections(&granted.space)?;
+    let (backend, missing) = app.missing_protections(&granted.space, &crate::state::RUN_WORK)?;
     if !missing.is_empty() {
         let names: Vec<&str> = missing.iter().map(|p| p.as_str()).collect();
         return Err(openseat_types::Error::new(

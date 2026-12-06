@@ -248,7 +248,7 @@ impl Default for RunLimits {
             poll: Duration::from_millis(500),
             stop_grace: Duration::from_secs(10),
             output_grace: Duration::from_secs(10 * 60),
-            log_limit: 64 * 1024 * 1024,
+            log_limit: openseat_types::spec::RUN_LOG_LIMIT,
             remove_retries: 6,
             remove_backoff: Duration::from_secs(2),
             sweep_batch: 100,

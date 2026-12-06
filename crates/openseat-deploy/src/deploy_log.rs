@@ -52,6 +52,21 @@ pub fn missing_or_partial(caps: &Capabilities) -> Vec<Protection> {
         .collect()
 }
 
+/// [`missing_or_partial`], and for a space with jobs (`jobs`), what the
+/// backend lacks for runs too (R9).
+pub fn missing_or_partial_for(caps: &Capabilities, jobs: bool) -> Vec<Protection> {
+    Protection::ALL
+        .into_iter()
+        .filter(|protection| {
+            caps.report(*protection).is_none_or(|report| {
+                report.instances.is_missing_or_partial()
+                    || report.builds.is_missing_or_partial()
+                    || (jobs && report.runs.is_missing_or_partial())
+            })
+        })
+        .collect()
+}
+
 fn established(state: &Established) -> String {
     match state {
         Established::Tested => "present (tested)".to_owned(),
@@ -68,16 +83,23 @@ fn established(state: &Established) -> String {
 /// backend was established to lack. These lines begin the plan phase of
 /// every deployment, whether an environment is built or reused, and are
 /// the deployment's `warnings`. A backend with every protection present
-/// or pending has none.
-pub fn backend_lines(name: &str, caps: &Capabilities) -> Vec<String> {
+/// or pending has none. For a space with jobs (`jobs`), the runs' column
+/// counts too, and is named (R9).
+pub fn backend_lines(name: &str, caps: &Capabilities, jobs: bool) -> Vec<String> {
     let mut lines = Vec::new();
     if caps.testing_only
         && let Some(warning) = &caps.warning
     {
         lines.push(warning.clone());
     }
-    for protection in missing_or_partial(caps) {
+    for protection in missing_or_partial_for(caps, jobs) {
         let line = match caps.report(protection) {
+            Some(report) if jobs => format!(
+                "the backend `{name}` lacks `{protection}`: instances {}; builds {}; runs {}",
+                established(&report.instances),
+                established(&report.builds),
+                established(&report.runs)
+            ),
             Some(report) => format!(
                 "the backend `{name}` lacks `{protection}`: instances {}; builds {}",
                 established(&report.instances),
@@ -787,6 +809,32 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// [R9] A space with jobs is told what its backend lacks for runs; a
+    /// space without them is not. Mutation caught: the runs' column left
+    /// out of the lines.
+    #[test]
+    fn a_space_with_jobs_is_told_of_the_runs_column() {
+        let mut caps = Capabilities::uniform("b", &Established::Tested);
+        for report in &mut caps.protections {
+            if report.protection == Protection::FsIsolation {
+                report.runs = Established::missing("not for runs here");
+            }
+        }
+        assert!(backend_lines("b", &caps, false).is_empty());
+        let lines = backend_lines("b", &caps, true);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("`fs_isolation`"), "{lines:?}");
+        assert!(
+            lines[0].contains("runs MISSING: not for runs here"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            missing_or_partial_for(&caps, true),
+            vec![Protection::FsIsolation]
+        );
+        assert!(missing_or_partial(&caps).is_empty());
     }
 
     #[tokio::test]

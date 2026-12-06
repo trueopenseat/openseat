@@ -987,7 +987,7 @@ impl<S: Store + 'static> Deployer<S> {
         // project file decides (`plan_inputs`).
         match &moving {
             Some(ends) => {
-                for line in self.backend_lines_of(&ends.to) {
+                for line in self.backend_lines_of(&ends.to, space.kind == SpaceKind::Job) {
                     run.log.hub(&line);
                 }
             }
@@ -1304,7 +1304,7 @@ impl<S: Store + 'static> Deployer<S> {
             }
         };
         if space.backend.is_none() {
-            for line in self.backend_lines_of(&backend) {
+            for line in self.backend_lines_of(&backend, space.kind == SpaceKind::Job) {
                 log.hub(&line);
             }
         }
@@ -1792,15 +1792,18 @@ impl<S: Store + 'static> Deployer<S> {
             .backend
             .clone()
             .unwrap_or_else(|| self.inner.backends.default_name().to_owned());
-        self.backend_lines_of(&name)
+        self.backend_lines_of(&name, space.kind == SpaceKind::Job)
     }
 
-    /// [`Deployer::backend_lines`] of the backend `name`.
-    fn backend_lines_of(&self, name: &str) -> Vec<String> {
+    /// [`Deployer::backend_lines`] of the backend `name`; `jobs` for a
+    /// space with jobs, whose runs' column counts too (R9).
+    fn backend_lines_of(&self, name: &str, jobs: bool) -> Vec<String> {
         self.inner
             .backends
             .get(name)
-            .map(|named| crate::deploy_log::backend_lines(name, &named.backend.capabilities()))
+            .map(|named| {
+                crate::deploy_log::backend_lines(name, &named.backend.capabilities(), jobs)
+            })
             .unwrap_or_default()
     }
 

@@ -513,6 +513,56 @@ async fn a_pending_protection_does_not_refuse_an_instance_and_refuses_a_deployme
     );
 }
 
+/// [C139(2)] Each column of the protections gates its own work: a build by
+/// the builds' column, a run by the runs', an instance by the instances';
+/// a protection missing in one column refuses that work alone, and the
+/// refusal names the column. Mutation caught: the runs (or the builds)
+/// gated by the instances' column.
+#[tokio::test]
+async fn each_column_gates_its_own_work() {
+    use openseat_exec::Work;
+    let mut two = Two::new();
+    two.required_b = vec![Protection::FsIsolation];
+    let set = two.set();
+    let (space_b, version_b) = two.space_on("b");
+    for work in Work::ALL {
+        two.b.set_protection(
+            Protection::FsIsolation,
+            Established::Tested,
+            Established::Tested,
+        );
+        two.b.set_protection_for(
+            Protection::FsIsolation,
+            work,
+            Established::missing("written outside"),
+        );
+        let started = set.start(instance_spec(space_b, version_b)).await;
+        let built = set.prepare(env_spec(space_b), LogSink::discard()).await;
+        let ran = set.start_run(run_spec(space_b, version_b)).await;
+        let refused_for = |result: Result<(), Error>, which: Work| match result {
+            Ok(()) => assert_ne!(which, work, "{which} started while missing for {work}"),
+            Err(e) if which == work => {
+                assert_eq!(e.code, ErrorCode::IsolationProtectionMissing, "{e:?}");
+                assert!(e.message.contains("fs_isolation"), "{}", e.message);
+                if work != Work::Instances {
+                    assert!(e.message.contains(&format!("for {work}")), "{}", e.message);
+                }
+            }
+            Err(e) => panic!("{which} refused while missing for {work} only: {e:?}"),
+        };
+        refused_for(started.map(|_| ()), Work::Instances);
+        refused_for(built.map(|_| ()), Work::Builds);
+        refused_for(ran.map(|_| ()), Work::Runs);
+        assert_eq!(
+            set.require_on_for("b", work).unwrap_err().code,
+            ErrorCode::IsolationProtectionMissing
+        );
+        for other in Work::ALL.into_iter().filter(|w| *w != work) {
+            set.require_on_for("b", other).unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_space_is_recorded_on_its_chosen_backend_once() {
     let two = Two::new();
@@ -707,6 +757,12 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
                 })
                 .collect(),
         ),
+        // Asked of every configured backend; each note is prefixed with
+        // its name (the fake has no notes: the calls show who was asked).
+        "unreadable_notes" => {
+            let _ = set.unreadable_notes().await;
+            names(set.names().iter().map(|n| (*n).to_owned()).collect())
+        }
         // Each entry comes with a configured backend's name.
         "list" | "hub_socket_dirs" | "images" => {
             let found: Vec<String> = if op == "list" {
@@ -839,6 +895,8 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         "establish_needed",
         "housekeeping",
         "heal_all",
+        // Read by admin status and check, of every backend (C139(5)).
+        "unreadable_notes",
     ];
     let by_instance = [
         "stop",
@@ -2575,7 +2633,10 @@ async fn while_the_hub_may_not_work_no_step_begins_on_any_backend() {
     assert_eq!(all_listed(&set).await.len(), 1);
     let r = run_ref(&hanging);
     set.stop_run(&r, grace()).await.unwrap();
-    set.finish_run(&r, false).await.unwrap();
+    // The finish of a run takes its output and removes its trees: it is a
+    // step, and is left for the next holder (merged with 4.3-H, C139(1)).
+    unavailable(set.finish_run(&r, true).await.map(drop));
+    unavailable(set.finish_run(&r, false).await.map(drop));
     unavailable(set.remove_run(&r).await);
     set.stop(&instance, grace()).await.unwrap();
     let begun = |calls: Vec<Call>| {
@@ -2584,11 +2645,7 @@ async fn while_the_hub_may_not_work_no_step_begins_on_any_backend() {
             .filter(|call| {
                 !matches!(
                     call,
-                    Call::Status { .. }
-                        | Call::List
-                        | Call::Stop { .. }
-                        | Call::StopRun { .. }
-                        | Call::FinishRun { .. }
+                    Call::Status { .. } | Call::List | Call::Stop { .. } | Call::StopRun { .. }
                 )
             })
             .collect::<Vec<_>>()
@@ -2598,6 +2655,7 @@ async fn while_the_hub_may_not_work_no_step_begins_on_any_backend() {
 
     // The Hub may work again: the same steps begin.
     may.store(true, Ordering::SeqCst);
+    set.finish_run(&r, false).await.unwrap();
     set.remove_run(&r).await.unwrap();
     assert!(!set.space_data_empty(space).await.unwrap());
     set.start(instance_spec(space, version)).await.unwrap();

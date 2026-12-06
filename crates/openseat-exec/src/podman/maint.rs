@@ -652,6 +652,11 @@ impl fmt::Display for MaintError {
                 match status {
                     1 => "refused or failed",
                     2 => "not understood, or the tree could not be opened",
+                    6 if *op == "pack" => {
+                        "reading the tree or writing the archive failed, not for the tree's \
+                         content; it may be tried again"
+                    }
+                    7 if *op == "pack" => "the disk or a quota was full",
                     _ => "not the shim's own status",
                 }
             ),
@@ -1420,18 +1425,25 @@ impl Maint {
                 tree,
                 status: 1,
             }) => match op_dir.read_refusal() {
-                Some(reason) => Err(MaintError::Transfer(TransferError::Refused(
-                    openseat_shim::Refusal {
-                        entry: String::new(),
-                        reason,
-                    },
-                ))),
+                Some(refusal) => Err(MaintError::Transfer(TransferError::Refused(refusal))),
                 None => Err(MaintError::Failed {
                     op,
                     tree,
                     status: 1,
                 }),
             },
+            // A full disk while the archive was written (C139(4)): the
+            // Hub's side, never the tree's refusal.
+            Err(MaintError::Failed { status, .. })
+                if status == i32::from(openseat_shim::archive::PACK_NO_SPACE) =>
+            {
+                Err(MaintError::Transfer(TransferError::Io(
+                    std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
+                        "maintenance found the disk or a quota full while it wrote the archive",
+                    ),
+                )))
+            }
             Err(e) => Err(e),
         };
         finish(op_dir, done).await

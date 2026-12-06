@@ -3291,8 +3291,9 @@ fn a_run_that_left_no_result_is_answered_from_systemds_record_of_its_program() {
 /// for the limit, and the word `run-ended` writes for it. Any other end is
 /// read as `run-ended` would have written it (C136(4)): before the limit,
 /// or after it with another word, an exit status of 0 is `succeeded` and
-/// any other a failure with it. Times systemd does not give make an exit 0
-/// a failure with no status, and the log says which time is missing.
+/// any other a failure with it. Where systemd does not give the times, the
+/// word of the limit is not believed and the status decides: an exit 0 is
+/// a success (C139(6)), and the log says which time is missing.
 #[test]
 fn the_time_limit_of_a_run_that_left_no_result_is_read_from_systemds_times() {
     let world = run_world();
@@ -3408,20 +3409,21 @@ fn the_time_limit_of_a_run_that_left_no_result_is_read_from_systemds_times() {
         ended(Some(203), None, "exit-code", 2_999_999, LIMIT),
         RunStatus::SetupFailed { .. }
     ));
-    // Times systemd did not give: an exit 0 is a failure with no status,
-    // a signal a failure, and the note says which time is missing.
-    assert_eq!(ended(Some(0), None, "success", 0, LIMIT), failed(None));
+    // Times systemd did not give: the status decides (C139(6)), so an
+    // exit 0 is a success and a signal a failure, and the note says which
+    // time is missing.
+    assert_eq!(ended(Some(0), None, "success", 0, LIMIT), succeeded);
     let note = last_note();
     assert!(note.contains("cannot be told"), "{note}");
     assert!(
         note.contains("no time at which the program exited"),
         "{note}"
     );
-    assert_eq!(ended(Some(0), None, "success", 3_000_000, 0), failed(None));
+    assert_eq!(ended(Some(0), None, "success", 3_000_000, 0), succeeded);
     assert!(last_note().contains("no run-time limit"));
     let _ = std::fs::remove_file(run.run_dir.join("result/result"));
     world.systemd.set_times(&run.unit(), UnitTimes::default());
-    assert_eq!(run.status(&world), failed(None));
+    assert_eq!(run.status(&world), succeeded);
     assert!(last_note().contains("no time at which the unit became active"));
     assert_eq!(ended(None, Some(15), "signal", 0, LIMIT), failed(None));
     assert!(last_note().contains("cannot be told"));

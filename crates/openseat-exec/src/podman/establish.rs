@@ -175,6 +175,9 @@ struct Place {
     /// Directories mounted read-only (the bundle's and the environment's
     /// stand-ins).
     read_only: Vec<String>,
+    /// The Hub socket directory of a run of another id, in `RUN_ROOT/h`,
+    /// of a probe shaped as a run (C139(2)).
+    run_sockets: Option<String>,
 }
 
 impl Drop for Place {
@@ -182,6 +185,9 @@ impl Drop for Place {
         let _ = rundir::remove(&self.trees.run_i, &self.name);
         if let Some(sockets) = &self.sockets {
             let _ = rundir::remove(&self.trees.run_b, sockets);
+        }
+        if let Some(sockets) = &self.run_sockets {
+            let _ = rundir::remove(&self.trees.run_h, sockets);
         }
         for other in self.peer.iter().chain(&self.read_only) {
             let _ = rundir::remove(&self.trees.run_i, other);
@@ -201,6 +207,11 @@ struct Extras {
     /// directory of the Hub's holding a socket mounted read-only, whose
     /// path is added to the arguments of `connect`.
     build: bool,
+    /// Shaped as a run (C139(2)): the Hub socket directory of a run of
+    /// another id, its log socket `l` bound by the Hub and opened to that
+    /// id only, mounted read-only as a run's own is; its path is added to
+    /// the arguments (for `connect`, its socket's).
+    run: bool,
 }
 
 impl Extras {
@@ -242,6 +253,7 @@ impl Probing<'_> {
             listener: None,
             peer: None,
             read_only: Vec::new(),
+            run_sockets: None,
         };
         rundir::make_run_dir(
             &self.trees.run_i,
@@ -317,6 +329,31 @@ impl Probing<'_> {
             mounts.push(same(&inside, false));
             if mode.first().map(String::as_str) == Some("connect") {
                 extra_args.push(format!("{inside}/p"));
+            }
+        }
+        if extras.run {
+            // Another space's run: its socket directory and log socket are
+            // given to the id below the probe's, as a run's are to its
+            // space's id.
+            let other = self
+                .host_id(self.probe_id - 1)
+                .ok_or_else(|| Undecided::Failed("the peer's id is outside the mapping".into()))?;
+            let dir_name = format!("openseat-probe-{}", hex_name());
+            rundir::make_socket_dir(&self.trees.run_h, &dir_name, self.runtime_uid, other)
+                .map_err(|e| Undecided::Failed(format!("cannot make the run's sockets: {e}")))?;
+            place.run_sockets = Some(dir_name.clone());
+            let dir = self.trees.run_h.join(&dir_name);
+            let listener = std::os::unix::net::UnixListener::bind(dir.join("l"))
+                .map_err(|e| Undecided::Failed(format!("cannot bind the run's socket: {e}")))?;
+            rundir::open_socket_to(&dir, "l", other)
+                .map_err(|e| Undecided::Failed(format!("cannot open the run's socket: {e}")))?;
+            place.listener = Some(listener);
+            let inside = format!("{RUN_ROOT}/h/{dir_name}");
+            mounts.push(same(&inside, false));
+            if mode.first().map(String::as_str) == Some("connect") {
+                extra_args.push(format!("{inside}/l"));
+            } else {
+                extra_args.push(inside);
             }
         }
         let mut shim_args = vec!["probe".to_owned(), "--out".to_owned(), log_in];
@@ -757,15 +794,21 @@ fn attempt(result: Option<&Value>, refused_by: &[&str]) -> (ProbeOutcome, String
 /// attempt was refused, `Missing` when one succeeded, `Pending` when one
 /// could not be judged or made, and none at all `Pending`; the instances'
 /// from the attempts of their scope, the builds' from the probes shaped as
-/// a build (C138(7)).
+/// a build (C138(7)). The runs' (C139(2)) from the probes shaped as a run
+/// where a run differs from an instance, and from the instances' attempts,
+/// reused by name, where it does not. `resource_limits` is the processor,
+/// the memory and the processes on every kind (C140(1)); a run's trees are
+/// watched by the shim while it runs, which is no part of it (C140(2)).
 pub fn reports(attempts: &[ProbeCheck]) -> Vec<ProtectionReport> {
     Protection::ALL
         .into_iter()
         .map(|protection| {
-            let of = |scope: ProbeScope| {
+            let of = |scopes: &[ProbeScope]| {
                 let mine: Vec<&ProbeCheck> = attempts
                     .iter()
-                    .filter(|c| c.scope == scope && c.protection.as_str() == protection.as_str())
+                    .filter(|c| {
+                        scopes.contains(&c.scope) && c.protection.as_str() == protection.as_str()
+                    })
                     .collect();
                 if protection == Protection::SurvivesHubRestart {
                     Established::Derived {
@@ -783,14 +826,29 @@ pub fn reports(attempts: &[ProbeCheck]) -> Vec<ProtectionReport> {
                     Established::Tested
                 }
             };
+            let instances = of(&[ProbeScope::Instances]);
+            let own = attempts.iter().any(|c| {
+                c.scope == ProbeScope::Runs && c.protection.as_str() == protection.as_str()
+            });
+            let mut runs = of(&[ProbeScope::Instances, ProbeScope::Runs]);
+            if !own {
+                runs = runs.reused_for_runs(RUNS_AS_INSTANCES);
+            }
             ProtectionReport {
                 protection,
-                instances: of(ProbeScope::Instances),
-                builds: of(ProbeScope::Builds),
+                instances,
+                builds: of(&[ProbeScope::Builds]),
+                runs,
             }
         })
         .collect()
 }
+
+/// Why the runs' column of a protection with no attempt shaped as a run is
+/// the instances' (C139(2)).
+pub const RUNS_AS_INSTANCES: &str = "a run's container is made from an instance's plan (its \
+    id, network, capabilities, limits and image), with its working copy and output as the \
+    space's own trees";
 
 /// Every protection pending, with `why`.
 pub fn pending(why: &str) -> Vec<ProtectionReport> {
@@ -800,6 +858,7 @@ pub fn pending(why: &str) -> Vec<ProtectionReport> {
             protection,
             instances: Established::pending(why),
             builds: Established::pending(why),
+            runs: Established::pending(why),
         })
         .collect()
 }
@@ -990,6 +1049,7 @@ async fn battery(
                     peer: false,
                     read_only: 2,
                     build: false,
+                    run: false,
                 },
                 service,
             )
@@ -1057,6 +1117,7 @@ async fn battery(
                 peer: true,
                 read_only: 0,
                 build,
+                run: false,
             },
             service,
         )
@@ -1328,6 +1389,97 @@ async fn builds_attempts(
     build_probes(p, service, &outside_targets(listeners)).await
 }
 
+/// The probes shaped as a run, where a run differs from an instance
+/// (C139(2)): a run writes nowhere but its working copy and output (the
+/// image's root, a read-only tree as its bundle's copy and the Hub socket
+/// directory are refused), and another space's id does not reach a run's
+/// log socket. Their attempts are the runs', named `run-…`. A run's trees
+/// are watched by the shim while it runs (C140(2)); that is no protection
+/// and has no attempt.
+async fn run_probes(p: &Probing<'_>, service: ServiceLimits) -> Result<Vec<ProbeCheck>, Undecided> {
+    let shape = Extras {
+        run: true,
+        read_only: 1,
+        ..Extras::default()
+    };
+    let mut attempts = Vec::new();
+    let (written, _) = p.run(&["write", "/"], Net::None, shape, service).await?;
+    let found = results(&written).filter(|r| r.len() == 3);
+    let outcome = match found {
+        None => (
+            ProbeOutcome::Unknown,
+            "the probe gave no answer for each of the paths".to_owned(),
+        ),
+        Some(list) => {
+            let each: Vec<(ProbeOutcome, String)> = list
+                .iter()
+                .map(|r| attempt(Some(r), &["EROFS", "EACCES", "EPERM"]))
+                .collect();
+            let names = [
+                "the image's root",
+                "a read-only tree",
+                "the Hub socket directory",
+            ];
+            if let Some(i) = each.iter().position(|(o, _)| *o == ProbeOutcome::Allowed) {
+                (
+                    ProbeOutcome::Allowed,
+                    format!("writing into {}: {}", names[i], each[i].1),
+                )
+            } else if let Some(i) = each.iter().position(|(o, _)| *o != ProbeOutcome::Refused) {
+                (
+                    ProbeOutcome::Unknown,
+                    format!("writing into {}: {}", names[i], each[i].1),
+                )
+            } else {
+                (
+                    ProbeOutcome::Refused,
+                    "writing into the image's root, a read-only tree and the Hub socket \
+                     directory: each refused"
+                        .to_owned(),
+                )
+            }
+        }
+    };
+    attempts.push(check(
+        "write-outside",
+        ProbeProtection::FsIsolation,
+        outcome.0,
+        outcome.1,
+    ));
+    let shape = Extras {
+        run: true,
+        ..Extras::default()
+    };
+    let (connected, _) = p.run(&["connect"], Net::None, shape, service).await?;
+    let outcome = match results(&connected).as_deref() {
+        Some([r]) => {
+            let (outcome, detail) = attempt(Some(r), &["EACCES", "EPERM"]);
+            (
+                outcome,
+                format!("connecting to the log socket of another space's run: {detail}"),
+            )
+        }
+        _ => (
+            ProbeOutcome::Unknown,
+            "the probe gave no answer for another space's log socket".to_owned(),
+        ),
+    };
+    attempts.push(check(
+        "log-socket-of-another-space",
+        ProbeProtection::PeerIsolation,
+        outcome.0,
+        outcome.1,
+    ));
+    Ok(attempts
+        .into_iter()
+        .map(|mut c| {
+            c.name = format!("run-{}", c.name);
+            c.scope = ProbeScope::Runs;
+            c
+        })
+        .collect())
+}
+
 /// Runs every probe (the table of the module), with the service's limits
 /// [`service_limits`] found.
 pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found, Undecided> {
@@ -1346,6 +1498,7 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
                 why.clone(),
             ));
             attempts.extend(builds_attempts(p, service, &[]).await?);
+            attempts.extend(run_probes(p, service).await?);
             return Ok(Found {
                 reports: reports(&attempts),
                 attempts,
@@ -1416,6 +1569,7 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
     ));
     let allow_refused = (judged.0 != ProbeOutcome::Refused).then(|| allow_refused_text(&judged.1));
     attempts.extend(builds);
+    attempts.extend(run_probes(p, service).await?);
     Ok(Found {
         reports: reports(&attempts),
         attempts,

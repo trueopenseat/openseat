@@ -78,6 +78,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -175,7 +176,25 @@ pub struct Builds {
     /// delete was not seen to go through, by name: housekeeping leaves
     /// them.
     pub running: Mutex<BTreeSet<String>>,
+    /// The sweep of builds' leftovers and the start of a build exclude
+    /// each other (C139(8)): a build holds it to read from before its note
+    /// is written until its directories are made and it ended; the sweep
+    /// of directories takes it to write, and skips its pass while a build
+    /// holds it.
+    pub sweep: Arc<tokio::sync::RwLock<()>>,
+    /// The passes of the sweep skipped in a row because a build held
+    /// [`Builds::sweep`] (R17).
+    pub skipped_sweeps: std::sync::atomic::AtomicU32,
 }
+
+/// After this many passes skipped in a row, the sweep waits for the builds
+/// under way, at most [`SWEEP_WAIT`], instead of skipping again: builds that
+/// overlap without end do not starve it (R17). Builds that begin
+/// meanwhile wait behind it.
+pub const SWEEP_SKIPS: u32 = 6;
+
+/// How long a sweep that skipped [`SWEEP_SKIPS`] passes waits.
+pub const SWEEP_WAIT: Duration = Duration::from_secs(120);
 
 impl Builds {
     fn key_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -326,20 +345,77 @@ fn now_secs(left: Duration) -> u64 {
 }
 
 /// Writes `bytes` to `path` whole and to the disk: a new file beside it,
-/// synced, renamed, and the directory synced (C138(2)).
+/// synced, renamed, and the directory synced (C138(2)). The new file has a
+/// name of this writer's own (`<name>.<pid>-<n>.new`, made exclusively),
+/// so that two writers of one file never write into one temporary file
+/// (C139(8)); a writer that fails removes its own.
 pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("new");
-    {
-        let mut file = std::fs::File::create(&tmp)?;
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("a file to write whole has no name"))?;
+    let mut tmp_name = name.to_os_string();
+    tmp_name.push(format!(".{}-{n}{TEMP_SUFFIX}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path)?;
     if let Some(dir) = path.parent() {
         std::fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
+}
+
+/// The most a build's scratch tree may hold while a step runs, watched by
+/// the shim (C140(2)). No key of the configuration sets it: a choice of
+/// this kind, far above what an environment's build needs, against a
+/// step that fills the disk.
+pub const BUILD_SCRATCH_BYTES: u64 = 16 << 30;
+
+/// The most entries of a build's scratch tree while a step runs.
+pub const BUILD_SCRATCH_ENTRIES: u64 = 2_000_000;
+
+/// The end of the name of a file [`write_whole`] is writing.
+pub const TEMP_SUFFIX: &str = ".new";
+
+/// A temporary file of another process older than this is left over,
+/// whatever its pid says (a pid is used again).
+pub const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Whether `file` is what a [`write_whole`] of another process left (R11):
+/// never this process's own, which may be under way; another process's
+/// only when that process is gone, or the file is older than
+/// [`STALE_TEMP_AGE`]. `age` is the file's age, `None` when unknown.
+pub fn stale_temp(file: &str, age: Option<std::time::Duration>) -> bool {
+    let Some(rest) = file.strip_suffix(TEMP_SUFFIX) else {
+        return false;
+    };
+    let writer = rest
+        .rsplit_once('.')
+        .and_then(|(_, tag)| tag.split_once('-'))
+        .and_then(|(pid, _)| pid.parse::<u32>().ok());
+    if writer == Some(std::process::id()) {
+        return false;
+    }
+    if age.is_some_and(|age| age >= STALE_TEMP_AGE) {
+        return true;
+    }
+    let alive = writer
+        .and_then(|pid| i32::try_from(pid).ok())
+        .is_none_or(|pid| (super::lifetime::kill_zero())(pid) != super::lifetime::Presence::NoSuch);
+    !alive
 }
 
 fn not_found_ok(r: std::io::Result<()>) -> std::io::Result<()> {
@@ -607,7 +683,11 @@ impl LogServer {
                         state.sink.line(&String::from_utf8_lossy(&pending));
                     }
                 });
-                lock(&held).push(task);
+                // Only the connections that still run are kept: one that
+                // ended leaves no handle behind (C139(8)).
+                let mut held = lock(&held);
+                held.retain(|t| !t.is_finished());
+                held.push(task);
             }
         });
         Ok(LogServer {
@@ -634,6 +714,13 @@ impl LogServer {
 }
 
 impl PodmanBackend {
+    /// The lock a build and the sweep of builds' leftovers share
+    /// (C139(8)), for tests that hold it as a sweep does.
+    #[doc(hidden)]
+    pub fn builds_sweep_lock(&self) -> Arc<tokio::sync::RwLock<()>> {
+        self.builds.sweep.clone()
+    }
+
     fn records_dir(&self) -> PathBuf {
         self.settings.layout.data_dir().join(RECORDS_DIR)
     }
@@ -726,6 +813,18 @@ impl PodmanBackend {
             })
             .filter(|k| is_key(k))
             .collect())
+    }
+
+    /// Each note of a build that cannot be read, said as its error says it
+    /// (C139(5)).
+    pub(super) fn unreadable_build_notes(&self) -> Vec<String> {
+        match self.noted_keys() {
+            Err(e) => vec![e.message],
+            Ok(keys) => keys
+                .iter()
+                .filter_map(|k| self.note(k).err().map(|e| e.message))
+                .collect(),
+        }
     }
 
     /// Every note, read; an unreadable one is an error.
@@ -1061,6 +1160,9 @@ impl PodmanBackend {
             uid,
             space: Some(spec.space_id),
         };
+        // No sweep of leftovers while this build's note and directories
+        // are made and used (C139(8)).
+        let sweep_held = self.builds.sweep.clone().read_owned().await;
         if let Err(e) = self.write_note(&note) {
             self.builds.give_back(uid);
             return Err(e);
@@ -1076,6 +1178,7 @@ impl PodmanBackend {
         let built = self
             .build_in(&live, &lease, &spec, &record, &found, &note, &sink)
             .await;
+        drop(sweep_held);
         let outcome = match built {
             Ok(()) => {
                 let record = PodmanRecord {
@@ -1366,6 +1469,14 @@ impl PodmanBackend {
                 format!("{scratch_in}/env-{number}"),
                 "--deadline".to_owned(),
                 now_secs(left).to_string(),
+                // The build's scratch tree, watched while it runs (C140(2)).
+                "--watch".to_owned(),
+                openseat_shim::watch::Watched {
+                    max_bytes: BUILD_SCRATCH_BYTES,
+                    max_entries: BUILD_SCRATCH_ENTRIES,
+                    path: PathBuf::from(&scratch_in),
+                }
+                .to_arg(),
                 "--".to_owned(),
             ]
             .to_vec();
@@ -1405,6 +1516,19 @@ impl PodmanBackend {
             };
             match self.run_step(live, &plan, left).await {
                 Ok(0) => {}
+                Ok(code) if code == i32::from(openseat_shim::watch::TREE_LIMIT_STATUS) => {
+                    outcome = Err(Error::new(
+                        ErrorCode::RestorePackageBuildFailed,
+                        format!(
+                            "step {} of the build was ended: its scratch tree grew past {} or \
+                             {} entries (the build's log names it)",
+                            number + 1,
+                            openseat_types::units::ByteSize::from_bytes(BUILD_SCRATCH_BYTES),
+                            BUILD_SCRATCH_ENTRIES
+                        ),
+                    ));
+                    break;
+                }
                 Ok(code) if code == 137 && started.elapsed() >= timeout => {
                     outcome = Err(timed_out(timeout));
                     break;
@@ -1539,12 +1663,14 @@ impl PodmanBackend {
 
     /// What of the space `space` builds still hold (C138(9)): the notes
     /// that name it (a build under way or what one left: its scratch
-    /// tree, its containers). An unreadable note is an error.
+    /// tree, its containers). An unreadable note is an error. A note of an
+    /// earlier release names no space: it may be any space's, and counts
+    /// until it is healed (C139(5)).
     pub(super) fn builds_of_space(&self, space: SpaceId) -> Result<Vec<String>> {
         Ok(self
             .notes()?
             .into_iter()
-            .filter(|n| n.space == Some(space))
+            .filter(|n| n.space.is_none_or(|s| s == space))
             .map(|n| n.name())
             .collect())
     }
@@ -1602,9 +1728,31 @@ impl PodmanBackend {
             }
         }
         // The Hub's own directories of builds no note names and no call
-        // holds: projects, socket directories, logs.
-        match self.notes() {
-            Ok(notes) => {
+        // holds: projects, socket directories, logs; never while a build
+        // is under way (C139(8)): its pass is skipped, and the next one
+        // sweeps.
+        let sweeping = match self.builds.sweep.clone().try_write_owned() {
+            Ok(held) => Some(held),
+            Err(_) if self.builds.skipped_sweeps.load(Ordering::Relaxed) >= SWEEP_SKIPS => {
+                tokio::time::timeout(SWEEP_WAIT, self.builds.sweep.clone().write_owned())
+                    .await
+                    .ok()
+            }
+            Err(_) => None,
+        };
+        if sweeping.is_some() {
+            self.builds.skipped_sweeps.store(0, Ordering::Relaxed);
+        } else {
+            let skipped = self.builds.skipped_sweeps.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::info!(
+                backend = %self.name(),
+                skipped,
+                "the sweep of builds' leftovers is skipped while a build is under way"
+            );
+        }
+        match sweeping.as_ref().map(|_| self.notes()) {
+            None => {}
+            Some(Ok(notes)) => {
                 let named: BTreeSet<String> = notes.iter().map(|n| n.build.clone()).collect();
                 let busy: BTreeSet<String> = lock(&self.builds.keys)
                     .iter()
@@ -1655,14 +1803,23 @@ impl PodmanBackend {
                     }
                 }
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 first.get_or_insert(e);
             }
         }
-        // What a write cut short left beside the records.
+        drop(sweeping);
+        // What a write cut short left beside the records: never a write
+        // of this process's, which may be under way (C139(8)).
         if let Ok(files) = crate::hub_dir::list(&self.records_dir()) {
-            for file in files.iter().filter(|f| f.ends_with(".new")) {
-                let _ = std::fs::remove_file(self.records_dir().join(file));
+            for file in &files {
+                let path = self.records_dir().join(file);
+                let age = std::fs::symlink_metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|m| m.elapsed().ok());
+                if stale_temp(file, age) {
+                    let _ = std::fs::remove_file(path);
+                }
             }
         }
         // The ids builds before this process may still use, read anew.
@@ -1694,6 +1851,81 @@ fn timed_out(timeout: Duration) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [C139(8)] A build's log server keeps no handle of a connection
+    /// that ended: a build that connects and closes again and again does
+    /// not grow the Hub's memory.
+    #[tokio::test]
+    async fn the_log_server_keeps_no_handle_of_an_ended_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("l");
+        let listener = std::os::unix::net::UnixListener::bind(&at).unwrap();
+        let file = std::fs::File::create(dir.path().join("log")).unwrap();
+        let server = LogServer::start(listener, file, LogSink::discard()).unwrap();
+        for _ in 0..500 {
+            let mut c = tokio::net::UnixStream::connect(&at).await.unwrap();
+            use tokio::io::AsyncWriteExt;
+            let _ = c.write_all(b"x\n").await;
+            drop(c);
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut c = tokio::net::UnixStream::connect(&at).await.unwrap();
+        use tokio::io::AsyncWriteExt;
+        c.write_all(b"last\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let kept = lock(&server.connections).len();
+        assert!(kept <= LOG_CONNECTIONS + 1, "{kept} handles kept");
+        drop(c);
+        server.stop().await;
+    }
+
+    /// [C139(8)] Two writers of one file write their own temporary files,
+    /// and the sweep never takes this process's own.
+    #[test]
+    fn writers_of_one_file_have_temporary_files_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.json");
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let text = format!("{{\"writer\": {i}, \"pad\": \"{}\"}}", "x".repeat(4096));
+                    for _ in 0..50 {
+                        write_whole(&path, text.as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let read: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(read["writer"].is_u64());
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("image.json")]);
+        let mine = format!("image.json.{}-7.new", std::process::id());
+        assert!(!stale_temp(&mine, None));
+        assert!(!stale_temp(&mine, Some(STALE_TEMP_AGE * 2)));
+        // R11: another process's, while it lives, only when old.
+        let parent = format!("image.json.{}-7.new", std::os::unix::process::parent_id());
+        assert!(!stale_temp(&parent, None));
+        assert!(!stale_temp(
+            &parent,
+            Some(std::time::Duration::from_secs(5))
+        ));
+        assert!(stale_temp(&parent, Some(STALE_TEMP_AGE)));
+        // A process that is gone: at once. The largest pid is never one.
+        assert!(stale_temp(&format!("image.json.{}-7.new", i32::MAX), None));
+        // No pid to look at: only when old.
+        assert!(!stale_temp("image.new", None));
+        assert!(stale_temp("image.new", Some(STALE_TEMP_AGE)));
+        assert!(!stale_temp("image.json", Some(STALE_TEMP_AGE)));
+    }
 
     #[test]
     fn a_builds_id_is_the_lowest_free_one() {

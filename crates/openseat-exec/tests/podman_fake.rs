@@ -173,7 +173,7 @@ struct Knobs {
     /// The deletes of containers whose name starts so fail (500).
     delete_fails: Option<String>,
     /// A maintenance operation (by its word) answers only after so many
-    /// milliseconds.
+    /// milliseconds, or once this is taken away (a gate).
     /// The word may be followed by a text the command must hold too.
     maint_delay: Option<(String, u64)>,
     /// The delay holds from the n-th matching operation on (1: all).
@@ -183,6 +183,12 @@ struct Knobs {
     /// How a run's container ends right after its start, with what
     /// status; `None`: it runs until it is stopped or killed (4.3-H).
     run_exits: Option<i64>,
+    /// A probe shaped as a run reaches the log socket of another space's
+    /// run (C139(2)).
+    run_socket_reached: bool,
+    /// A probe shaped as a run writes into the Hub socket directory
+    /// mounted in it (C139(2)).
+    run_writes_outside: bool,
     /// What a run writes to its log, through the socket its `--log`
     /// names, as the shim would.
     run_writes: Vec<u8>,
@@ -232,6 +238,8 @@ impl Default for Knobs {
             maint_delay_from: 1,
             list_fails_for: None,
             run_exits: Some(0),
+            run_socket_reached: false,
+            run_writes_outside: false,
             run_writes: b"hello from the run\n".to_vec(),
             run_started_ago: Duration::ZERO,
             run_output: None,
@@ -292,6 +300,9 @@ struct World {
     spaces: BTreeSet<String>,
     /// The commands of maintenance containers, as each was started.
     maint_started: Vec<String>,
+    /// The runs whose tree (`data/runs/<run>`) a maintenance `remove`
+    /// removed: a later `pack` of their output finds nothing.
+    runs_removed: BTreeSet<String>,
 }
 
 impl World {
@@ -433,7 +444,11 @@ fn probe_answer(body: &Value, knobs: &Knobs, limits: (u64, u64)) -> (Option<Valu
                 "probe": "write",
                 "results": mode[1..]
                     .iter()
-                    .map(|p| refused(if read_only(p) { "EROFS" } else { "EACCES" }))
+                    .map(|p| if knobs.run_writes_outside && p.starts_with(&format!("{RUN_ROOT}/h/")) {
+                        json!({"path": p, "ok": true})
+                    } else {
+                        refused(if read_only(p) { "EROFS" } else { "EACCES" })
+                    })
                     .collect::<Vec<_>>(),
             })
         }
@@ -492,7 +507,14 @@ fn probe_answer(body: &Value, knobs: &Knobs, limits: (u64, u64)) -> (Option<Valu
             "probe": "connect",
             "results": mode[1..]
                 .iter()
-                .map(|t| if knobs.relay_unreached {
+                .map(|t| if t.starts_with(&format!("{RUN_ROOT}/h/")) {
+                    // A run's log socket, given to another id (C139(2)).
+                    if knobs.run_socket_reached {
+                        json!({"target": t, "ok": true})
+                    } else {
+                        json!({"target": t, "ok": false, "errno_name": "EACCES"})
+                    }
+                } else if knobs.relay_unreached {
                     json!({"target": t, "ok": false, "errno_name": "ENOENT"})
                 } else {
                     json!({"target": t, "ok": true})
@@ -545,7 +567,7 @@ fn rfc3339(at: std::time::SystemTime) -> String {
 /// knob's tree (or an empty one) archived into the operation directory,
 /// within the limits the command gives; a refusal written beside the
 /// archive's name, and status 1.
-fn fake_pack(args: &[String], knobs: &Knobs, logs: &Path) -> i64 {
+fn fake_pack(args: &[String], knobs: &Knobs, logs: &Path, gone: bool) -> i64 {
     let data_root = logs.parent().unwrap();
     let archive = data_root.join(args[3].strip_prefix(&format!("{DATA_ROOT}/")).unwrap());
     let mut limits = openseat_shim::Limits {
@@ -563,20 +585,32 @@ fn fake_pack(args: &[String], knobs: &Knobs, logs: &Path) -> i64 {
         }
     }
     let empty = tempfile::tempdir().unwrap();
+    // A run whose tree was removed has no output left to pack.
     let tree = knobs
         .run_output
         .clone()
+        .filter(|_| !gone)
         .unwrap_or(empty.path().to_path_buf());
     let dir = std::fs::File::open(&tree).unwrap();
     let mut out = std::fs::File::create(&archive).unwrap();
     match openseat_shim::archive::pack(std::os::fd::AsFd::as_fd(&dir), &mut out, limits) {
         Ok(_) => 0,
+        // As the shim's `maint pack` answers (C139(4)): a refusal with its
+        // kind as its first field; a fault or a full disk with a status of
+        // its own and no refusal.
         Err(refusal) => {
+            use openseat_shim::{RefusalKind, archive};
             drop(out);
             std::fs::remove_file(&archive).unwrap();
+            let field = match refusal.kind {
+                RefusalKind::Content => archive::REFUSED_CONTENT,
+                RefusalKind::Limit => archive::REFUSED_LIMIT,
+                RefusalKind::Io => return i64::from(archive::PACK_FAULT),
+                RefusalKind::NoSpace => return i64::from(archive::PACK_NO_SPACE),
+            };
             std::fs::write(
-                archive.with_file_name(openseat_shim::archive::REFUSAL),
-                refusal.to_string(),
+                archive.with_file_name(archive::REFUSAL),
+                format!("{field}{refusal}"),
             )
             .unwrap();
             1
@@ -1033,6 +1067,18 @@ impl Fake {
                                                 }
                                                 0
                                             }
+                                            ("owns", Some(at))
+                                                if at.starts_with(&format!(
+                                                    "{DATA_ROOT}/data/runs/"
+                                                )) =>
+                                            {
+                                                let run = at.rsplit('/').next().unwrap();
+                                                if world.runs_removed.contains(run) {
+                                                    3
+                                                } else {
+                                                    4
+                                                }
+                                            }
                                             ("check-dir" | "owns", Some(at)) => match under(at) {
                                                 Some(name) if !world.spaces.contains(&name) => 3,
                                                 _ => 0,
@@ -1053,7 +1099,18 @@ impl Fake {
                                                     "{DATA_ROOT}/data/runs/"
                                                 )) =>
                                             {
-                                                fake_pack(&args, &knobs_now, &logs)
+                                                let gone = world.runs_removed.iter().any(|r| {
+                                                    tree.starts_with(&format!(
+                                                        "{DATA_ROOT}/data/runs/{r}/"
+                                                    ))
+                                                });
+                                                fake_pack(&args, &knobs_now, &logs, gone)
+                                            }
+                                            ("remove", Some(tree))
+                                                if *tree == format!("{DATA_ROOT}/data/runs") =>
+                                            {
+                                                world.runs_removed.insert(args[3].clone());
+                                                0
                                             }
                                             ("remove", Some(tree)) if *tree == spaces => {
                                                 if !knobs_now.space_dirs_stay {
@@ -1110,8 +1167,15 @@ impl Fake {
                                 }
                             }
                         };
+                        // A gate as well: the wait ends at once when a
+                        // test takes the delay away.
                         if delay > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                            let until = std::time::Instant::now() + Duration::from_millis(delay);
+                            while std::time::Instant::now() < until
+                                && knobs.lock().unwrap().maint_delay.is_some()
+                            {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
                         }
                         // The build step's output and a run's log are
                         // written after the start answered, as a real
@@ -1536,6 +1600,8 @@ impl Place {
                 size: 1 << 20,
                 files: 100,
             },
+            // Small, so that the cut is shown quickly (C139(3)).
+            run_log_limit: 1 << 20,
         };
         let bundle = r.join("bundle");
         std::fs::create_dir(&bundle).unwrap();
@@ -1682,9 +1748,11 @@ async fn establishment_probes_each_protection() {
     ] {
         assert!(started.iter().any(|p| p == probe), "{probe} in {started:?}");
     }
-    // The image's root, the read-only binds and the peer's directory; and
-    // shaped as a build (C138(7)), the image's root and the peer's.
-    assert_eq!(started.iter().filter(|p| *p == "write").count(), 5);
+    // The image's root, the read-only binds and the peer's directory;
+    // shaped as a build (C138(7)), the image's root and the peer's; and
+    // shaped as a run (C139(2)), the image's root, a read-only tree and the
+    // Hub socket directory, in one probe.
+    assert_eq!(started.iter().filter(|p| *p == "write").count(), 6);
     // Every source of liveness saw the live probe (C134(1)).
     let note = caps.note.clone().unwrap_or_default();
     assert!(
@@ -1726,6 +1794,8 @@ async fn establishment_probes_each_protection() {
         "process-limit",
         "deny-interfaces",
         "allow-reach",
+        "run-write-outside",
+        "run-log-socket-of-another-space",
     ] {
         let found = attempts
             .iter()
@@ -1735,6 +1805,82 @@ async fn establishment_probes_each_protection() {
             found.outcome,
             openseat_types::helper_protocol::ProbeOutcome::Refused,
             "{found:?}"
+        );
+    }
+}
+
+/// [C139(2)] The runs' column: the probes shaped as a run decide
+/// `fs_isolation` and `peer_isolation` (`Tested`), the others are the
+/// instances' reused by name (`Derived`, saying so), and `resource_limits`
+/// is `Partial`, naming the unbounded trees. A run that writes into the
+/// Hub socket directory, or reaches another space's log socket, makes the
+/// runs' column missing and leaves the instances' as it was. Mutation
+/// caught: the runs' column copied from the instances'.
+#[tokio::test]
+async fn the_runs_have_probes_of_their_own() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let caps = place.backend().establish().await.unwrap();
+    for report in &caps.protections {
+        match report.protection {
+            Protection::FsIsolation | Protection::PeerIsolation => {
+                assert_eq!(report.runs, Established::Tested, "{report:?}");
+            }
+            Protection::SurvivesHubRestart => {
+                assert!(
+                    matches!(report.runs, Established::Derived { .. }),
+                    "{report:?}"
+                );
+            }
+            _ => match &report.runs {
+                Established::Derived { from } => assert!(
+                    from.contains(openseat_exec::podman::establish::RUNS_AS_INSTANCES),
+                    "{report:?}"
+                ),
+                other => panic!("{:?}: {other:?}", report.protection),
+            },
+        }
+    }
+    for (knob, protection, attempt) in [
+        (
+            "socket",
+            Protection::PeerIsolation,
+            "run-log-socket-of-another-space",
+        ),
+        ("write", Protection::FsIsolation, "run-write-outside"),
+    ] {
+        let place = Place::new();
+        place.fake.set(|k| {
+            if knob == "socket" {
+                k.run_socket_reached = true;
+            } else {
+                k.run_writes_outside = true;
+            }
+        });
+        let backend = place.backend();
+        let caps = backend.establish().await.unwrap();
+        let report = caps
+            .protections
+            .iter()
+            .find(|r| r.protection == protection)
+            .unwrap();
+        assert_eq!(report.instances, Established::Tested, "{report:?}");
+        assert_eq!(report.builds, Established::Tested, "{report:?}");
+        match &report.runs {
+            Established::Missing { reason } => assert!(reason.contains(attempt), "{reason}"),
+            other => panic!("{knob}: {other:?}"),
+        }
+        assert!(
+            caps.missing_for(&[protection], openseat_exec::Work::Runs)
+                .contains(&protection),
+            "{knob}"
+        );
+        assert!(
+            caps.missing_for(&[protection], openseat_exec::Work::Instances)
+                .is_empty(),
+            "{knob}"
         );
     }
 }
@@ -1893,6 +2039,18 @@ async fn the_record_is_taken_when_nothing_changed() {
     other.hub_version = "0.0.0".into();
     assert!(place.backend().establish_needed(Some(other)).await);
     assert!(place.backend().establish_needed(None).await);
+    // [C140(1)] A record of C139, whose runs' `resource_limits` was
+    // `partial` for the runs' trees, is decided again, not taken (and so
+    // runs are not refused for ever by it).
+    let mut old = last.clone();
+    for r in &mut old.capabilities.protections {
+        if r.protection == Protection::ResourceLimits {
+            r.runs = Established::Partial {
+                limit: "the runs' trees are not bounded".into(),
+            };
+        }
+    }
+    assert!(place.backend().establish_needed(Some(old)).await);
 }
 
 /// [4.3-F] A socket served by uid 0, by the Hub's uid, or in a directory
@@ -3831,6 +3989,16 @@ async fn a_python_environment_is_built_in_its_image() {
             "{command:?}"
         );
         assert!(command.contains(&"/opt/uv/uv"), "{command:?}");
+        // C140(2): the build's scratch tree is watched while the step runs.
+        let at = command.iter().position(|a| *a == "--watch").unwrap();
+        assert!(
+            command[at + 1].starts_with(&format!(
+                "{}:{}:{DATA_ROOT}/data/envs/",
+                openseat_exec::podman::kind::build::BUILD_SCRATCH_BYTES,
+                openseat_exec::podman::kind::build::BUILD_SCRATCH_ENTRIES
+            )),
+            "{command:?}"
+        );
     }
     // `uv venv` makes the environment at its place in the kind's tree,
     // which the build mounts writable.
@@ -3990,6 +4158,132 @@ async fn plans_without_an_image_and_r_are_refused() {
         "{e}"
     );
     assert_eq!(place.fake.bodies().len(), creates);
+}
+
+/// [C139(8), G2-3, R15, R17] The sweep of builds' leftovers and a build
+/// under way exclude each other: while a build runs, the housekeeping
+/// sweeps none of the Hub's directories of builds (a build that began
+/// after the sweep read the notes would lose its own), and the next pass
+/// after the build sweeps what no note names. The build is held by a gate,
+/// not by time. A build that begins while a sweep holds the lock waits
+/// for it and keeps its directories. After [`SWEEP_SKIPS`] skipped passes
+/// the sweep waits for the build instead of skipping again (R17).
+/// Mutation caught: the sweep not waiting for the builds under way.
+#[tokio::test]
+async fn the_sweep_of_builds_leftovers_waits_for_a_build_under_way() {
+    use openseat_exec::podman::kind::build::SWEEP_SKIPS;
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = Arc::new(established(&place).await);
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    let spec = planned(&place, &backend, space).await;
+    let stray_log = place.trees.logs.join("openseat-build-0123456789abcdee.log");
+    std::fs::write(&stray_log, "x").unwrap();
+    // The build waits in its last step of maintenance, until the gate opens.
+    place
+        .fake
+        .set(|k| k.maint_delay = Some(("finish-build".into(), 600_000)));
+    let building = {
+        let backend = backend.clone();
+        let spec = spec.clone();
+        tokio::spawn(async move {
+            backend
+                .prepare(spec, openseat_exec::backend::LogSink::discard())
+                .await
+        })
+    };
+    let started = std::time::Instant::now();
+    while !place
+        .fake
+        .world
+        .lock()
+        .unwrap()
+        .maint_started
+        .iter()
+        .any(|c| c.contains("finish-build"))
+    {
+        assert!(started.elapsed() < Duration::from_secs(60), "no finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for _ in 0..SWEEP_SKIPS {
+        backend.housekeeping().await.unwrap();
+        assert!(stray_log.exists(), "swept while a build was under way");
+    }
+    // The next pass waits for the build: it ends only after the gate opens.
+    let sweeping = {
+        let backend = backend.clone();
+        tokio::spawn(async move { backend.housekeeping().await })
+    };
+    tokio::task::yield_now().await;
+    assert!(stray_log.exists(), "swept while a build was under way");
+    place.fake.set(|k| k.maint_delay = None);
+    building.await.unwrap().unwrap();
+    sweeping.await.unwrap().unwrap();
+    assert!(!stray_log.exists());
+    // A build begun while the sweep holds the lock keeps what it made.
+    let held = backend.builds_sweep_lock().write_owned().await;
+    let again = planned(&place, &backend, space).await;
+    let building = {
+        let backend = backend.clone();
+        tokio::spawn(async move {
+            backend
+                .prepare(again, openseat_exec::backend::LogSink::discard())
+                .await
+        })
+    };
+    // It waits: no note of it is written while the sweep holds the lock.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let records = place.root.path().join("hub-data/podman-envs");
+    let notes = || {
+        std::fs::read_dir(&records)
+            .map(|d| {
+                d.filter_map(|e| e.ok())
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("building-"))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    assert_eq!(notes(), 0, "a build began under the sweep");
+    drop(held);
+    building.await.unwrap().unwrap();
+}
+
+/// [C139(5), G2-5] A note of a build written by an earlier release names
+/// no space: it may be any space's, so a space's removal is refused while
+/// it is there, naming the build; once it is gone the removal ends.
+/// Mutation caught: such a note matched to no space.
+#[tokio::test]
+async fn a_build_note_without_a_space_holds_every_spaces_removal() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let space = spec.space_id;
+    backend.start(spec.clone()).await.unwrap();
+    backend
+        .stop(&InstanceRef::new(spec.instance_id.clone()), Duration::ZERO)
+        .await
+        .unwrap();
+    let records = place.root.path().join("hub-data/podman-envs");
+    std::fs::create_dir_all(&records).unwrap();
+    let key = "ab".repeat(32);
+    let note = records.join(format!("building-{key}.json"));
+    // As an earlier release wrote it: no `space`.
+    std::fs::write(
+        &note,
+        format!(r#"{{"key": "{key}", "build": "00000000000000bf", "uid": 4000000000}}"#),
+    )
+    .unwrap();
+    let e = backend.remove_space(space).await.unwrap_err();
+    assert!(e.message.contains("openseat-build-00000000000000bf"), "{e}");
+    std::fs::remove_file(&note).unwrap();
+    backend.remove_space(space).await.unwrap();
 }
 
 /// The note of a build of `key`, and the record of its environment.
@@ -4874,6 +5168,15 @@ async fn a_run_is_made_as_planned_succeeds_and_hands_over_its_output() {
         .iter()
         .map(|a| a.as_str().unwrap())
         .collect();
+    // The run's trees, watched (C140(2)): the work copy by the bundle's
+    // limits and the output's, the output by its own.
+    let (out_limits, bundle) = (place.settings.output_limits, place.settings.bundle_limits);
+    let watch_work = format!(
+        "{}:{}:{work}",
+        bundle.max_bytes + out_limits.size,
+        bundle.max_entries + out_limits.files
+    );
+    let watch_output = format!("{}:{}:{output}", out_limits.size, out_limits.files);
     assert_eq!(
         command,
         [
@@ -4886,6 +5189,10 @@ async fn a_run_is_made_as_planned_succeeds_and_hands_over_its_output() {
             &format!("{run_dir}/exit"),
             "--deadline",
             "60",
+            "--watch",
+            &watch_work,
+            "--watch",
+            &watch_output,
             "--",
             "/bin/sh",
             "-c",
@@ -4981,6 +5288,16 @@ async fn a_run_is_made_as_planned_succeeds_and_hands_over_its_output() {
     // The same answers again, from the note.
     assert_eq!(backend.finish_run(&run, true).await.unwrap(), finished);
     assert_eq!(backend.run_status(&run).await.unwrap(), success);
+    // The runner moves the output to its place (`store_output`) before it
+    // removes the run: the run's removal removes the run's own directory,
+    // where the output was handed over.
+    let published = place
+        .settings
+        .layout
+        .outputs(spec.space_id)
+        .join(run_id.to_string());
+    std::fs::create_dir_all(published.parent().unwrap()).unwrap();
+    std::fs::rename(&hub_output, &published).unwrap();
     // A finished run's trees are gone; its container waits for removal.
     let removes = |place: &Place| {
         place
@@ -4995,7 +5312,14 @@ async fn a_run_is_made_as_planned_succeeds_and_hands_over_its_output() {
     };
     assert!(removes(&place) >= 1);
     assert!(place.fake.id_of(&name).is_some());
+    let evidence = backend.run_evidence(&run).await;
+    assert!(
+        evidence.contains("ExitCode Some(0)") && evidence.contains("stopped false"),
+        "{evidence}"
+    );
     backend.remove_run(&run).await.unwrap();
+    assert!(!backend.run_tree_left(run_id).await.unwrap());
+    assert!(backend.run_evidence(&run).await.contains("(status 404)"));
     assert!(place.fake.id_of(&name).is_none());
     assert!(!place.trees.run_i.join(id.as_str()).exists());
     assert!(!place.trees.run_h.join(id.as_str()).exists());
@@ -5005,6 +5329,64 @@ async fn a_run_is_made_as_planned_succeeds_and_hands_over_its_output() {
     assert_eq!(backend.run_was_started(&run).await, Some(false));
     backend.remove_run(&run).await.unwrap();
     assert!(run_log_of(&place, &spec).contains("hello from the run"));
+    // The published output outlives the run's removal.
+    assert!(published.join("index.html").is_file());
+    // Retention (C139(9)): the published output, read-only as it is
+    // handed over, is removed by the runner's own path for it, by the
+    // Hub's user alone, after the run is gone.
+    openseat_exec::runs::remove_tree(&published).expect("retention removes the output");
+    assert!(std::fs::symlink_metadata(&published).is_err());
+}
+
+/// [C140(2)] A run's shim watches its working copy and its output: the
+/// output by `limits.output_size` and `limits.output_files`, the working
+/// copy by the bundle's limits and the output's. The shim's own status
+/// for a tree past its limits (251) is the end `tree_limit`, with no exit
+/// status, and no output is handed over. Mutation caught: the status read
+/// as a failure of the content.
+#[tokio::test]
+async fn a_run_past_its_trees_limits_ends_tree_limit() {
+    use openseat_types::spec::{OutputTree, RunEnd, RunStatus};
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    place
+        .fake
+        .set(|k| k.run_exits = Some(i64::from(openseat_shim::watch::TREE_LIMIT_STATUS)));
+    let spec = run_spec(&place, &["/bin/true"]);
+    let run = run_ref(&spec);
+    backend.start_run(spec.clone()).await.unwrap();
+    let body = instance_body(&place, &container_name(&spec.instance_id)).to_string();
+    let (output, bundle) = (place.settings.output_limits, place.settings.bundle_limits);
+    let run_dir = format!(
+        "{}/data/runs/{}",
+        openseat_types::podman::DATA_ROOT,
+        spec.run_id
+    );
+    for watched in [
+        format!(
+            "\"--watch\",\"{}:{}:{run_dir}/work\"",
+            bundle.max_bytes + output.size,
+            bundle.max_entries + output.files
+        ),
+        format!(
+            "\"--watch\",\"{}:{}:{run_dir}/output\"",
+            output.size, output.files
+        ),
+    ] {
+        assert!(body.contains(&watched), "{watched} not in {body}");
+    }
+    let ended = RunStatus::Ended {
+        end: RunEnd::TreeLimit,
+        exit_code: None,
+    };
+    assert_eq!(ended_status(&backend, &run).await, ended);
+    let finished = backend.finish_run(&run, true).await.unwrap();
+    assert_eq!(finished.status, ended);
+    assert_eq!(finished.output, OutputTree::None);
+    backend.remove_run(&run).await.unwrap();
 }
 
 /// [4.3-H] A run that fails: Podman's status, and no output is handed
@@ -5076,8 +5458,9 @@ async fn a_stopped_run_reads_as_stopped() {
     assert_eq!(
         backend.run_status(&run).await.unwrap(),
         RunStatus::Ended {
+            // C139(6): as the helper answers a stop: no status.
             end: RunEnd::Stopped,
-            exit_code: Some(143)
+            exit_code: None
         }
     );
     backend.stop_run(&run, Duration::ZERO).await.unwrap();
@@ -5093,6 +5476,281 @@ async fn a_stopped_run_reads_as_stopped() {
             exit_code: Some(143)
         }
     );
+}
+
+/// Runs `finish_run` of `run` on a backend of its own, in a runtime of its
+/// own, until `inside` says the fake is in the maintenance operation the
+/// test waits for; then the runtime is shut down with every task of it,
+/// as a killed Hub's.
+async fn killed_finishing(
+    place: &Place,
+    run: openseat_exec::backend::RunRef,
+    inside: impl Fn(&[String]) -> bool + Send + 'static,
+) {
+    let (settings, host, records) = (
+        place.settings.clone(),
+        place.host.clone(),
+        place.records.clone(),
+    );
+    let world = place.fake.world.clone();
+    tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let backend: &'static PodmanBackend =
+                Box::leak(Box::new(PodmanBackend::new(settings, host, records)));
+            backend.establish().await.unwrap();
+            let mut finish = Box::pin(backend.finish_run(&run, true));
+            loop {
+                tokio::select! {
+                    ended = &mut finish => panic!(
+                        "the finish ended before the kill: {ended:?} {:?}",
+                        world.lock().unwrap().maint_started
+                    ),
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {
+                        if inside(&world.lock().unwrap().maint_started) {
+                            break;
+                        }
+                    }
+                }
+            }
+            std::mem::forget(finish);
+        });
+        rt.shutdown_background();
+    })
+    .await
+    .unwrap();
+}
+
+/// [4.3-H, C139(1), H1] A good output is never lost to a crash: a Hub
+/// stopped at each step of finishing a run (inside the crossing of its
+/// output; inside the removal of its tree, after the record; and with
+/// the record not writable) ends, when it finishes again, with the same
+/// published output. Mutation caught: the run's tree removed before the
+/// record is written (the next finish finds no output and hands over
+/// nothing).
+#[tokio::test]
+async fn a_good_output_is_never_lost_to_a_stop_while_finishing() {
+    use openseat_types::spec::{OutputTree, RunEnd, RunStatus};
+    use std::os::unix::fs::PermissionsExt as _;
+    if as_root() {
+        return;
+    }
+    let produced_tree = |place: &Place| {
+        let produced = place.root.path().join("produced");
+        std::fs::create_dir_all(&produced).unwrap();
+        std::fs::write(produced.join("index.html"), "<p>hello</p>\n").unwrap();
+        place.fake.set(|k| k.run_output = Some(produced.clone()));
+    };
+    let success = RunStatus::Ended {
+        end: RunEnd::Success,
+        exit_code: Some(0),
+    };
+    let ops = |place: &Place| place.fake.world.lock().unwrap().maint_started.clone();
+    for op in ["pack", "remove"] {
+        let place = Place::new();
+        produced_tree(&place);
+        let backend = established(&place).await;
+        let spec = run_spec(&place, &["/bin/true"]);
+        let run = run_ref(&spec);
+        backend.start_run(spec.clone()).await.unwrap();
+        assert_eq!(ended_status(&backend, &run).await, success);
+        drop(backend);
+        let id = spec.run_id.to_string();
+        let before = ops(&place).len();
+        place.fake.set(|k| {
+            k.maint_delay = Some((format!("{op} {id}"), 60_000));
+            k.maint_delay_from = 1;
+        });
+        let (id2, op2) = (id.clone(), op.to_owned());
+        killed_finishing(&place, run.clone(), move |s: &[String]| {
+            s[before.min(s.len())..]
+                .iter()
+                .any(|c| c.split(' ').nth(1) == Some(op2.as_str()) && c.contains(&id2))
+        })
+        .await;
+        place.fake.set(|k| k.maint_delay = None);
+        // The next Hub finishes it: the same output.
+        let backend = established(&place).await;
+        let finished = backend.finish_run(&run, true).await.unwrap();
+        assert_eq!(finished.status, success, "stopped inside `{op}`");
+        assert_eq!(
+            finished.output,
+            OutputTree::Accepted {
+                path: place.settings.layout.run_output(spec.run_id),
+                size: 13,
+                files: 1,
+            },
+            "stopped inside `{op}`"
+        );
+        assert_eq!(backend.finish_run(&run, true).await.unwrap(), finished);
+        // R1: the runner moves the output to its place, and the Hub stops
+        // before it records the run's end. The next Hub's finish answers
+        // that there is no output left to take, so that the runner keeps
+        // the one it moved; it never names the old place again. Mutation
+        // caught: the stored record answered as it was.
+        let moved = place.root.path().join(format!("moved-{op}"));
+        std::fs::rename(place.settings.layout.run_output(spec.run_id), &moved).unwrap();
+        drop(backend);
+        let backend = established(&place).await;
+        let again = backend.finish_run(&run, true).await.unwrap();
+        assert_eq!(again.status, success, "stopped inside `{op}`");
+        assert_eq!(again.output, OutputTree::None, "stopped inside `{op}`");
+        assert_eq!(
+            std::fs::read_to_string(moved.join("index.html")).unwrap(),
+            "<p>hello</p>\n"
+        );
+        backend.remove_run(&run).await.unwrap();
+    }
+
+    // The record cannot be written: the finish fails, the tree stays, and
+    // the next finish publishes the output.
+    let place = Place::new();
+    produced_tree(&place);
+    let backend = established(&place).await;
+    let spec = run_spec(&place, &["/bin/true"]);
+    let run = run_ref(&spec);
+    backend.start_run(spec.clone()).await.unwrap();
+    assert_eq!(ended_status(&backend, &run).await, success);
+    let note = note_of(&place, &spec);
+    std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let removes = |place: &Place| {
+        ops(place)
+            .iter()
+            .filter(|c| {
+                c.split(' ').nth(1) == Some("remove") && c.contains(&spec.run_id.to_string())
+            })
+            .count()
+    };
+    let removed_before = removes(&place);
+    assert!(backend.finish_run(&run, true).await.is_err());
+    assert_eq!(
+        removes(&place),
+        removed_before,
+        "the run's tree is not removed before its record is written"
+    );
+    std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let finished = backend.finish_run(&run, true).await.unwrap();
+    assert_eq!(finished.status, success);
+    assert!(
+        matches!(finished.output, OutputTree::Accepted { files: 1, .. }),
+        "{finished:?}"
+    );
+    backend.remove_run(&run).await.unwrap();
+}
+
+/// [4.3-H, C139(5), H7] A removal acts on the container the run's own note
+/// names, not on the instance id it is asked with (the runner's sweep asks
+/// with a made-up one for a run whose row is gone), and only when that
+/// container is the run's and has ended. Mutation caught: the asked id
+/// used, which found nothing and deleted the running container by the
+/// note.
+#[tokio::test]
+async fn a_removal_acts_on_the_container_the_runs_note_names() {
+    use openseat_types::id::InstanceId;
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    place.fake.set(|k| k.run_exits = None);
+    let spec = run_spec(&place, &["/bin/sleep", "300"]);
+    backend.start_run(spec.clone()).await.unwrap();
+    let name = container_name(&spec.instance_id);
+    let swept = openseat_exec::backend::RunRef {
+        run_id: spec.run_id,
+        instance_id: InstanceId::new(),
+    };
+    let e = backend.remove_run(&swept).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::RunLost, "{e}");
+    assert!(place.fake.id_of(&name).is_some(), "a running run is kept");
+    assert!(note_of(&place, &spec).exists());
+    backend
+        .stop_run(&run_ref(&spec), Duration::ZERO)
+        .await
+        .unwrap();
+    backend.remove_run(&swept).await.unwrap();
+    assert!(place.fake.id_of(&name).is_none());
+    assert!(!note_of(&place, &spec).exists());
+}
+
+/// [4.3-H, C139(5), DH1] Not seen is not gone, for runs: the runtime's 404
+/// for a run's container is "lost" only when the scope noted for the run
+/// is empty or gone; while it still holds processes the run is not
+/// decided. A container under the note's name whose labels name another
+/// run is never removed. Mutation caught: a 404 read as lost whatever the
+/// scope.
+#[tokio::test]
+async fn a_run_the_runtime_forgot_is_lost_only_once_its_scope_is_empty() {
+    use openseat_types::spec::RunStatus;
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    place.fake.set(|k| k.run_exits = None);
+    let spec = run_spec(&place, &["/bin/sleep", "300"]);
+    let run = run_ref(&spec);
+    backend.start_run(spec.clone()).await.unwrap();
+    assert_eq!(backend.run_status(&run).await.unwrap(), RunStatus::Running);
+    let name = container_name(&spec.instance_id);
+    let id = place.fake.id_of(&name).unwrap();
+    let scope = std::fs::read_to_string(note_of(&place, &spec).join("scope")).unwrap();
+    assert_eq!(scope, scope_of(&id), "the scope is noted at the start");
+    let events = place
+        .host
+        .cgroup_root
+        .join(scope.trim_start_matches('/'))
+        .join("cgroup.events");
+    assert!(
+        std::fs::read_to_string(&events)
+            .unwrap()
+            .contains("populated 1")
+    );
+    // The runtime forgets the container; its scope still holds processes.
+    place.fake.remove(&name);
+    let e = backend.run_status(&run).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeUnavailable, "{e}");
+    assert!(e.message.contains("still holds processes"), "{e}");
+    // R14: nor are its trees removed meanwhile.
+    let e = backend.remove_run(&run).await.unwrap_err();
+    assert!(e.message.contains("trees are not removed"), "{e}");
+    assert!(note_of(&place, &spec).exists());
+    // Empty: lost.
+    std::fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
+    assert_eq!(backend.run_status(&run).await.unwrap(), RunStatus::Lost);
+    // A container of another run under the note's name: never removed.
+    place.fake.plant(
+        &name,
+        json!({ "openseat.run": openseat_types::id::RunId::new().to_string() }),
+        "exited",
+    );
+    let e = backend.remove_run(&run).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(place.fake.id_of(&name).is_some());
+
+    // R5: no scope noted (a Hub stopped before it noted one, a host
+    // without the manager's cgroup, a run of an earlier release): the 404
+    // decides nothing, and the trees stay. Mutation caught: no scope read
+    // as "it never ran".
+    let spec = run_spec(&place, &["/bin/sleep", "300"]);
+    let run = run_ref(&spec);
+    backend.start_run(spec.clone()).await.unwrap();
+    std::fs::remove_file(note_of(&place, &spec).join("scope")).unwrap();
+    let name = container_name(&spec.instance_id);
+    place.fake.remove(&name);
+    let e = backend.run_status(&run).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeUnavailable, "{e}");
+    assert!(e.message.contains("no scope was noted"), "{e}");
+    assert!(backend.remove_run(&run).await.is_err());
+    assert!(note_of(&place, &spec).exists());
+    // A note that says nothing was made: lost, and removed.
+    std::fs::write(note_of(&place, &spec).join("not-made"), "").unwrap();
+    assert_eq!(backend.run_status(&run).await.unwrap(), RunStatus::Lost);
+    backend.remove_run(&run).await.unwrap();
+    assert!(!note_of(&place, &spec).exists());
 }
 
 /// [4.3-H] A run still going long past its time limit and the shim's
@@ -5129,8 +5787,10 @@ async fn a_run_long_past_its_limit_is_ended_by_the_hub() {
     assert_eq!(
         backend.run_status(&run).await.unwrap(),
         RunStatus::Ended {
+            // C139(6): an end the Hub decided carries no status, as the
+            // helper's answers do.
             end: RunEnd::TimedOut,
-            exit_code: Some(137)
+            exit_code: None
         }
     );
     // One within its limit is never ended by the Hub.
@@ -5184,19 +5844,38 @@ async fn a_run_outlives_the_hub_and_its_log_is_taken_up_again() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     drop(first);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(std::os::unix::net::UnixStream::connect(&socket).is_err());
+    // Until the dropped object's server is gone (R15: no fixed sleep).
+    let mut gone = false;
+    for _ in 0..1000 {
+        if std::os::unix::net::UnixStream::connect(&socket).is_err() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(gone, "nothing listens once the backend object is gone");
     let second = established(&place).await;
     assert_eq!(second.run_status(&run).await.unwrap(), RunStatus::Running);
     let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
     stream.write_all(b"after the restart\n").unwrap();
     drop(stream);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let log = run_log_of(&place, &spec);
+    let mut log = String::new();
+    for _ in 0..1000 {
+        log = run_log_of(&place, &spec);
+        if log.contains("after the restart") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
         log.contains("hello from the run") && log.contains("after the restart"),
         "{log}"
     );
+    // R7: the time no Hub read the log is said, before what came after.
+    let said = log
+        .find("the Hub was not reading this log")
+        .unwrap_or_else(|| panic!("the gap is not said: {log}"));
+    assert!(said < log.find("after the restart").unwrap(), "{log}");
     place.fake.end(&container_name(&spec.instance_id), 0);
     assert_eq!(
         second.run_status(&run).await.unwrap(),
@@ -5216,7 +5895,9 @@ async fn a_runs_log_is_cut_at_its_cap() {
     }
     let place = Place::new();
     let backend = established(&place).await;
-    let cap = kind::runs::RUN_LOG_CAP;
+    // C139(3): the cap is the configured log limit and the margin.
+    let cap = kind::runs::run_log_cap(place.settings.run_log_limit);
+    assert_eq!(cap, (1 << 20) + kind::runs::RUN_LOG_MARGIN);
     place
         .fake
         .set(|k| k.run_writes = vec![b'x'; usize::try_from(cap).unwrap() + (2 << 20)]);
@@ -5231,6 +5912,53 @@ async fn a_runs_log_is_cut_at_its_cap() {
     let bytes = std::fs::read(&path).unwrap();
     let tail = String::from_utf8_lossy(&bytes[bytes.len() - 200..]).into_owned();
     assert!(tail.contains("the run's log is cut here"), "{tail}");
+    assert!(tail.contains(&format!("at {cap} bytes")), "{tail}");
+}
+
+/// [4.3-H, C139(3), H9] The end of a run's log is not dropped without a
+/// line: what a writer sent before the Hub stopped serving the log is
+/// kept, and a writer still connected [`LOG_DRAIN`] after it is cut off
+/// with a line saying the end may be missing. Mutation caught: the server
+/// aborted at once (the last bytes lost, no line).
+#[tokio::test]
+async fn the_tail_of_a_runs_log_is_kept_or_said_to_be_missing() {
+    use std::io::Write;
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    place.fake.set(|k| {
+        k.run_exits = None;
+        k.run_writes = Vec::new();
+    });
+    let spec = run_spec(&place, &["/bin/sleep", "300"]);
+    let run = run_ref(&spec);
+    backend.start_run(spec.clone()).await.unwrap();
+    let socket = place
+        .trees
+        .run_h
+        .join(spec.instance_id.as_str())
+        .join(kind::runs::RUN_LOG_SOCKET);
+    // A writer that sends its last line and stays connected, as a workload
+    // whose child keeps the output open.
+    let mut writer = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    writer.write_all(b"the last line of the run\n").unwrap();
+    place.fake.end(&container_name(&spec.instance_id), 0);
+    let began = std::time::Instant::now();
+    backend.finish_run(&run, false).await.unwrap();
+    assert!(
+        began.elapsed() >= kind::runs::LOG_DRAIN,
+        "{:?}",
+        began.elapsed()
+    );
+    let log = run_log_of(&place, &spec);
+    assert!(log.contains("the last line of the run"), "{log}");
+    assert!(
+        log.contains("the end of the run's log may be missing"),
+        "{log}"
+    );
+    drop(writer);
 }
 
 /// [4.3-H] An output that holds what an output may not hold is refused
@@ -5320,6 +6048,90 @@ async fn a_hostile_output_is_refused_and_names_its_entry() {
     let finished = backend.finish_run(&run, true).await.unwrap();
     assert!(
         matches!(finished.output, OutputTree::TooLarge { .. }),
+        "{finished:?}"
+    );
+}
+
+/// [4.3-H, C139(4), H3, H5] A fault of the Hub's side is not the
+/// workload's refusal: a `pack` that failed reading or writing (its own
+/// status, no refusal) is an error to be tried again, and the next finish
+/// publishes the output; a full disk is "no space". "Too large" and
+/// "refused" are told apart by the refusal's kind: an entry whose name
+/// holds a limit's words is refused, not too large. Mutation caught: a
+/// failed `pack` read as the output's refusal.
+#[tokio::test]
+async fn a_fault_of_packing_is_the_hubs_and_never_the_outputs_refusal() {
+    use openseat_types::spec::OutputTree;
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let produced = place.root.path().join("produced");
+    std::fs::create_dir(&produced).unwrap();
+    std::fs::write(produced.join("index.html"), "ok\n").unwrap();
+    place.fake.set(|k| k.run_output = Some(produced.clone()));
+    let spec = run_spec(&place, &["/bin/true"]);
+    let run = run_ref(&spec);
+    backend.start_run(spec.clone()).await.unwrap();
+    ended_status(&backend, &run).await;
+    place.fake.set(|k| {
+        k.maint_status
+            .insert("pack".into(), i64::from(openseat_shim::archive::PACK_FAULT));
+    });
+    let e = backend.finish_run(&run, true).await.unwrap_err();
+    assert_ne!(e.code, ErrorCode::RunLost, "{e}");
+    // R3: the error names the tree kept for the next try (the runner says
+    // it after its tries; `jobs.rs` shows that it tries again).
+    assert!(
+        e.message
+            .contains(&format!("data/runs/{}/output", spec.run_id)),
+        "{e}"
+    );
+    assert!(!note_of(&place, &spec).join("finished.json").exists());
+    place.fake.set(|k| {
+        k.maint_status.insert(
+            "pack".into(),
+            i64::from(openseat_shim::archive::PACK_NO_SPACE),
+        );
+    });
+    let other = run_spec(&place, &["/bin/true"]);
+    let other_run = run_ref(&other);
+    backend.start_run(other.clone()).await.unwrap();
+    ended_status(&backend, &other_run).await;
+    let finished = backend.finish_run(&other_run, true).await.unwrap();
+    assert!(
+        matches!(finished.output, OutputTree::NoSpace { .. }),
+        "{finished:?}"
+    );
+    // Tried again once the fault is gone: the output is published.
+    place.fake.set(|k| {
+        k.maint_status.remove("pack");
+    });
+    let finished = backend.finish_run(&run, true).await.unwrap();
+    assert!(
+        matches!(finished.output, OutputTree::Accepted { files: 1, .. }),
+        "{finished:?}"
+    );
+    // A hostile name with a limit's words: refused, not too large.
+    let hostile = place.root.path().join("produced-hostile");
+    std::fs::create_dir(&hostile).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        hostile.join("makes the tree larger than the 10 bytes allowed"),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o644),
+        0,
+    )
+    .unwrap();
+    place.fake.set(|k| k.run_output = Some(hostile.clone()));
+    let third = run_spec(&place, &["/bin/true"]);
+    let third_run = run_ref(&third);
+    backend.start_run(third.clone()).await.unwrap();
+    ended_status(&backend, &third_run).await;
+    let finished = backend.finish_run(&third_run, true).await.unwrap();
+    assert!(
+        matches!(finished.output, OutputTree::Refused { .. }),
         "{finished:?}"
     );
 }

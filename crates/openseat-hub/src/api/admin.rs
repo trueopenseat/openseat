@@ -67,34 +67,39 @@ pub async fn status_of(app: &App) -> AdminStatus {
         .map(|name| {
             let kept = crate::state::exec_protections(&[name]).into_iter().next();
             let pending = kept.and_then(|p| caps.report(p)).is_some_and(|r| {
-                matches!(r.instances, Established::Pending { .. })
-                    || matches!(r.builds, Established::Pending { .. })
+                r.columns()
+                    .iter()
+                    .any(|c| matches!(c, Established::Pending { .. }))
             });
             let held_missing = kept.and_then(|p| held.as_ref()?.report(p)).and_then(|r| {
-                [&r.instances, &r.builds]
+                r.columns()
                     .into_iter()
                     .find(|s| s.is_missing_or_partial())
                     .map(crate::state::established_text)
             });
             ProtectionStatus {
                 name,
-                present: has_protection(&caps, name) && held_missing.is_none(),
+                present: has_protection(&caps, name, &openseat_exec::Work::ALL)
+                    && held_missing.is_none(),
                 required: required.contains(&name),
                 pending,
                 decided_at: kept
                     .and_then(|p| {
-                        let at = |builds| app.safeguards.decided_at(&default, p, builds);
-                        at(false).max(at(true))
+                        openseat_exec::Work::ALL
+                            .into_iter()
+                            .filter_map(|work| app.safeguards.decided_at(&default, p, work))
+                            .max()
                     })
                     .map(openseat_types::api::Timestamp::from_millis),
                 held_missing,
             }
         })
         .collect();
-    // What a deployment reads: the declarations.
+    // What a deployment reads: the declarations, of the instances' and the
+    // builds' columns (R2); runs are gated by their own.
     let ready = protections
         .iter()
-        .all(|p| has_protection(&caps, p.name) || !p.required);
+        .all(|p| has_protection(&caps, p.name, &crate::state::DEPLOYMENT_WORK) || !p.required);
     // What the dispatcher runs now, and what it may use at most.
     let mut instances = 0u32;
     let mut memory = 0u64;
@@ -149,6 +154,7 @@ pub async fn status_of(app: &App) -> AdminStatus {
         warnings: {
             let mut warnings = app.all_warnings().await;
             warnings.extend(held_warnings(app).await);
+            warnings.extend(app.backends.unreadable_notes().await);
             warnings
         },
         // What the store cannot say is left at nothing: the status is shown

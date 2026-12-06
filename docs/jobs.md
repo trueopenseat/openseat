@@ -518,6 +518,17 @@ directories open. With a copy, nothing it holds is part of what is served.
 The copy needs disk space: for a short time an output is on the disk twice,
 so up to twice `limits.output_size` for each run that is being finished.
 
+### Disk use while a run goes
+
+The output's limits are checked when the output is taken, after the run.
+While a run goes, its working copy and its output are not bounded: on the
+`systemd` backend nothing measures them before the output is taken, and
+on `podman` the shim measures them every 5 seconds and ends a run past
+its limits (`run.output_too_large`), which is a watch, not a bound (see
+"A run's trees" in [podman.md](podman.md)). A run can fill the disk that
+holds the runs' directories. Give that directory a filesystem of its own,
+or a quota. `openseat-hub check` says this in a line of information.
+
 ### Which output is served
 
 *   A deployment's render is published together with the new version. If

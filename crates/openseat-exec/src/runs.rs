@@ -321,6 +321,10 @@ impl Default for OutputLimits {
 enum Verdict {
     Refused(String),
     TooLarge(String),
+    /// An error of the checker's own calls (reading a directory, looking
+    /// at an entry): of the content where the content is the Hub's own
+    /// user's, of the Hub where the tree is the Hub's copy (R4).
+    Fault(std::io::Error, String),
 }
 
 struct Walk {
@@ -345,13 +349,13 @@ impl Walk {
             )));
         }
         let entries = std::fs::read_dir(dir)
-            .map_err(|e| Verdict::Refused(format!("cannot read `{}`: {e}", shown(dir))))?;
+            .map_err(|e| Verdict::Fault(e, format!("cannot read `{}`", shown(dir))))?;
         for entry in entries {
-            let entry = entry
-                .map_err(|e| Verdict::Refused(format!("cannot read `{}`: {e}", shown(dir))))?;
+            let entry =
+                entry.map_err(|e| Verdict::Fault(e, format!("cannot read `{}`", shown(dir))))?;
             let path = entry.path();
             let meta = std::fs::symlink_metadata(&path)
-                .map_err(|e| Verdict::Refused(format!("cannot look at `{}`: {e}", shown(&path))))?;
+                .map_err(|e| Verdict::Fault(e, format!("cannot look at `{}`", shown(&path))))?;
             self.entries += 1;
             if self.entries > self.limits.files {
                 return Err(Verdict::TooLarge(format!(
@@ -406,6 +410,30 @@ impl Walk {
 /// (the `process` backend), and for nothing else. A tree that is refused
 /// is removed.
 pub fn check_output(path: &Path, limits: OutputLimits) -> OutputTree {
+    match check_tree(path, limits) {
+        Ok(tree) => tree,
+        Err((e, what)) => {
+            let _ = remove_tree(path);
+            OutputTree::Refused {
+                reason: format!("{what}: {e}"),
+            }
+        }
+    }
+}
+
+/// The check of the Hub's own copy of an output (the `podman` kind's): the
+/// same rules, but an error of reading the tree is the Hub's fault, not the
+/// content's (R4). It is answered as `Err`, and the tree is left as it is;
+/// only a refusal or a limit removes it.
+pub fn check_hub_copy(path: &Path, limits: OutputLimits) -> std::io::Result<OutputTree> {
+    check_tree(path, limits)
+        .map_err(|(e, what)| std::io::Error::new(e.kind(), format!("{what}: {e}")))
+}
+
+fn check_tree(
+    path: &Path,
+    limits: OutputLimits,
+) -> std::result::Result<OutputTree, (std::io::Error, String)> {
     let mut walk = Walk {
         limits,
         files: 0,
@@ -417,25 +445,28 @@ pub fn check_output(path: &Path, limits: OutputLimits) -> OutputTree {
         Ok(_) => Err(Verdict::Refused(
             "the output directory is not a directory".to_owned(),
         )),
-        Err(e) => Err(Verdict::Refused(format!(
-            "the output directory cannot be read: {e}"
-        ))),
+        Err(e) => Err(Verdict::Fault(
+            e,
+            "the output directory cannot be read".to_owned(),
+        )),
     };
     match top.and_then(|()| walk.directory(path, path, 0)) {
         Ok(()) => {
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
-            OutputTree::Accepted {
+            Ok(OutputTree::Accepted {
                 path: path.to_path_buf(),
                 size: walk.bytes,
                 files: walk.files,
-            }
+            })
         }
+        Err(Verdict::Fault(e, what)) => Err((e, what)),
         Err(verdict) => {
             let _ = remove_tree(path);
-            match verdict {
+            Ok(match verdict {
                 Verdict::Refused(reason) => OutputTree::Refused { reason },
                 Verdict::TooLarge(reason) => OutputTree::TooLarge { reason },
-            }
+                Verdict::Fault(..) => unreachable!("answered above"),
+            })
         }
     }
 }
@@ -669,6 +700,39 @@ mod tests {
         remove_tree(&top).unwrap();
         assert!(!top.exists());
         remove_tree(&top).unwrap();
+    }
+
+    /// [R4] An error of reading the Hub's own copy is the Hub's fault: it
+    /// is answered as an error and the tree is kept, never refused.
+    /// Mutation caught: a read error mapped to `Refused`.
+    #[test]
+    fn a_fault_of_reading_the_hubs_copy_is_no_refusal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("out");
+        std::fs::create_dir_all(top.join("sub")).unwrap();
+        std::fs::write(top.join("sub/f"), "x").unwrap();
+        std::fs::set_permissions(top.join("sub"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(top.join("sub")).is_ok() {
+            // Root reads it anyway: nothing to try here.
+            std::fs::set_permissions(top.join("sub"), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            return;
+        }
+        let e = check_hub_copy(&top, OutputLimits::default()).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+        assert!(e.to_string().contains("cannot read `sub`"), "{e}");
+        assert!(top.join("sub").exists(), "the tree is kept");
+        // Gone altogether: the same.
+        std::fs::set_permissions(top.join("sub"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        remove_tree(&top).unwrap();
+        assert!(check_hub_copy(&top, OutputLimits::default()).is_err());
+        // The process kind's check, of a tree its content made, refuses.
+        std::fs::create_dir_all(top.join("sub")).unwrap();
+        std::fs::set_permissions(top.join("sub"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(matches!(
+            check_output(&top, OutputLimits::default()),
+            OutputTree::Refused { .. }
+        ));
     }
 
     #[test]

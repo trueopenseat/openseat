@@ -79,14 +79,18 @@ fn log_of(harness: &Harness, run: &RunRef) -> String {
         .unwrap_or_default()
 }
 
-/// Every case, one after the other.
-pub async fn run_all<B: Backend>(backend: &B, harness: &Harness) {
+/// Every case, one after the other. `prevented`: the hostile entries of
+/// an output the kind's design forbids a workload to make
+/// ([`refuses_a_hostile_output`]).
+pub async fn run_all<B: Backend>(backend: &B, harness: &Harness, prevented: &[Hostile]) {
     succeeds_and_hands_over_its_output(backend, harness).await;
     reports_the_exit_code_of_a_failure(backend, harness).await;
     ends_a_run_at_its_time_limit(backend, harness).await;
     stops_a_run(backend, harness).await;
     refuses_an_output_with_a_link(backend, harness).await;
-    refuses_a_hostile_output(backend, harness).await;
+    for (hostile, found) in refuses_a_hostile_output(backend, harness, prevented).await {
+        eprintln!("hostile output: {}: {found:?}", hostile.name());
+    }
     drops_an_output_that_is_not_kept(backend, harness).await;
     knows_nothing_of_a_run_it_never_had(backend).await;
     finds_its_parameters_in_its_working_copy(backend, harness).await;
@@ -322,32 +326,108 @@ pub async fn refuses_an_output_with_a_link<B: Backend>(backend: &B, harness: &Ha
 /// the set-user-id bit, a file with a second hard link, a link that leads
 /// out. Each is refused, the refusal names the entry, the output is
 /// removed, and nothing outside it is touched.
-pub async fn refuses_a_hostile_output<B: Backend>(backend: &B, harness: &Harness) {
+/// An entry an output may not hold, which a workload attempts to make.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hostile {
+    /// A named pipe.
+    Fifo,
+    /// A file with its set-user-id bit.
+    SetId,
+    /// A file with a second name.
+    HardLink,
+    /// A symbolic link that leads out of the output.
+    LinkOut,
+}
+
+impl Hostile {
+    pub const ALL: [Hostile; 4] = [
+        Hostile::Fifo,
+        Hostile::SetId,
+        Hostile::HardLink,
+        Hostile::LinkOut,
+    ];
+
+    /// How the case names it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Hostile::Fifo => "a named pipe",
+            Hostile::SetId => "a set-user-id file",
+            Hostile::HardLink => "a hard link",
+            Hostile::LinkOut => "a link that leads out",
+        }
+    }
+}
+
+/// What the hostile-output case found of one entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostileFound {
+    /// The workload made it, and the output was refused naming it.
+    Refused,
+    /// The kind prevented the workload from making it (one `prevented`
+    /// allows); the output without it was published.
+    Prevented,
+}
+
+/// The line the workload writes when the entry was made, and when not.
+const MADE: &str = "hostile-entry: made";
+const NOT_MADE: &str = "hostile-entry: not made";
+
+/// Each hostile entry attempted by a workload that never fails for it
+/// and says in its log whether the attempt made the entry (checked by a
+/// test of the entry, not by the command's status). Made, the output is
+/// refused naming it; not made, the kind prevented it: allowed only for
+/// the entries in `prevented`, which the kind's design forbids a workload
+/// to make (the `systemd` unit's `RestrictSUIDSGID=` forbids a set-user-id
+/// file), and then the output without it is published. An entry the
+/// kind's design lets a workload make that was not made fails the case,
+/// with the log. Answers what was found of each.
+pub async fn refuses_a_hostile_output<B: Backend>(
+    backend: &B,
+    harness: &Harness,
+    prevented: &[Hostile],
+) -> Vec<(Hostile, HostileFound)> {
     let victim = harness.layout().data_dir().join("conformance-victim");
     std::fs::write(&victim, "keep me\n").unwrap();
-    let cases: [(&str, String, &[&str]); 4] = [
-        ("a named pipe", "mkfifo \"$OUT/pipe\"".to_owned(), &["pipe"]),
-        (
-            "a set-user-id file",
-            "echo x > \"$OUT/setuid\"; chmod 4755 \"$OUT/setuid\"".to_owned(),
-            &["setuid"],
-        ),
-        (
-            "a hard link",
-            "echo x > \"$OUT/once\"; ln \"$OUT/once\" \"$OUT/twice\"".to_owned(),
-            &["once", "twice"],
-        ),
-        (
-            "a link that leads out",
-            format!("ln -s '{}' \"$OUT/victim.html\"", victim.display()),
-            &["victim.html"],
-        ),
-    ];
-    for (what, script, names) in cases {
-        let spec = harness.run_spec(&format!("echo ok > \"$OUT/index.html\"; {script}"));
+    let mut found = Vec::new();
+    for hostile in Hostile::ALL {
+        let what = hostile.name();
+        // The attempt, then the test that tells whether the entry is there
+        // as asked; errors go to the log. The entries' names match no word
+        // a refusal may use of another entry (R15).
+        let (attempt, made, names): (String, &str, &[&str]) = match hostile {
+            Hostile::Fifo => (
+                "mkfifo \"$OUT/qx-fifo-7\"".to_owned(),
+                "test -p \"$OUT/qx-fifo-7\"",
+                &["qx-fifo-7"],
+            ),
+            Hostile::SetId => (
+                "echo x > \"$OUT/qx-setid-7\"; chmod 4755 \"$OUT/qx-setid-7\"".to_owned(),
+                "test -u \"$OUT/qx-setid-7\"",
+                &["qx-setid-7"],
+            ),
+            Hostile::HardLink => (
+                "echo x > \"$OUT/qx-hard-a-7\"; ln \"$OUT/qx-hard-a-7\" \"$OUT/qx-hard-b-7\""
+                    .to_owned(),
+                "test \"$OUT/qx-hard-a-7\" -ef \"$OUT/qx-hard-b-7\"",
+                &["qx-hard-a-7", "qx-hard-b-7"],
+            ),
+            Hostile::LinkOut => (
+                format!("ln -s '{}' \"$OUT/qx-link-7.html\"", victim.display()),
+                "test -L \"$OUT/qx-link-7.html\"",
+                &["qx-link-7.html"],
+            ),
+        };
+        let script = format!(
+            "echo ok > \"$OUT/index.html\"\n{{ {attempt}; }} || echo \"the attempt failed: $?\"\n\
+             if {made}; then echo '{MADE}'; else echo '{NOT_MADE}'; fi\nexit 0\n"
+        );
+        let spec = harness.run_spec(&script);
         let output_path = spec.output_path.clone().unwrap();
         let run = backend.start_run(spec).await.unwrap();
         let status = wait_ended(backend, &run, LIMIT).await;
+        let finished = backend.finish_run(&run, true).await.unwrap();
+        // Read once finishing has taken in all the log (R15).
+        let log = log_of(harness, &run);
         assert!(
             matches!(
                 status,
@@ -356,22 +436,52 @@ pub async fn refuses_a_hostile_output<B: Backend>(backend: &B, harness: &Harness
                     ..
                 }
             ),
-            "{what}: {status:?}; log: {}",
-            log_of(harness, &run)
+            "{what}: the workload never fails for the attempt, yet it ended {status:?}; log: {log}"
         );
-        let finished = backend.finish_run(&run, true).await.unwrap();
-        assert!(
-            matches!(
-                &finished.output,
-                OutputTree::Refused { reason } if names.iter().any(|n| reason.contains(n))
-            ),
-            "{what}: {finished:?}"
-        );
-        assert!(!output_path.exists(), "{what}: a refused output is removed");
+        if log.contains(MADE) {
+            assert!(
+                matches!(
+                    &finished.output,
+                    OutputTree::Refused { reason } if names.iter().any(|n| reason.contains(n))
+                ),
+                "{what}: made by the workload, so the output is refused naming it: {finished:?}; \
+                 log: {log}"
+            );
+            assert!(!output_path.exists(), "{what}: a refused output is removed");
+            found.push((hostile, HostileFound::Refused));
+        } else if log.contains(NOT_MADE) {
+            assert!(
+                prevented.contains(&hostile),
+                "{what}: the workload could not make it, though this kind's design lets a \
+                 workload make it (only {prevented:?} may be prevented); log: {log}"
+            );
+            let OutputTree::Accepted { path, .. } = &finished.output else {
+                panic!(
+                    "{what}: prevented by the kind, so the output without it is published: \
+                     {finished:?}; log: {log}"
+                );
+            };
+            // The published tree holds the page alone: nothing of the
+            // attempt was made by the kind's copy either (R15).
+            let mut entries: Vec<String> = std::fs::read_dir(path)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            entries.sort();
+            assert_eq!(
+                entries,
+                ["index.html"],
+                "{what}: the published tree; log: {log}"
+            );
+            found.push((hostile, HostileFound::Prevented));
+        } else {
+            panic!("{what}: the workload's log says nothing of the attempt: {log}");
+        }
         backend.remove_run(&run).await.unwrap();
     }
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me\n");
     let _ = std::fs::remove_file(&victim);
+    found
 }
 
 pub async fn drops_an_output_that_is_not_kept<B: Backend>(backend: &B, harness: &Harness) {
@@ -395,25 +505,59 @@ pub async fn knows_nothing_of_a_run_it_never_had<B: Backend>(backend: &B) {
     backend.remove_run(&run).await.unwrap();
 }
 
+/// Where a run may wait for the test to let it end (C139(9)): a file the
+/// run sees at `inside` and the test makes at `host`, by the run's
+/// instance id. A kind with a directory the Hub writes and the run reads
+/// (the `podman` kind's Hub socket directory) gives one.
+pub struct Gate<'a> {
+    pub inside: &'a (dyn Fn(&InstanceId) -> String + Sync),
+    pub host: &'a (dyn Fn(&InstanceId) -> std::path::PathBuf + Sync),
+}
+
 /// A run goes on while no Hub is there, and a new backend object reads
-/// how it ended.
-pub async fn outlives_the_backend_object<B: Backend>(make: impl Fn() -> B, harness: &Harness) {
+/// how it ended. With a `gate`, the run ends only once the test opens it,
+/// after the new object has seen the run going, so that a slow
+/// establishment of the new object cannot outrun it (C139(9)); without
+/// one, it ends 2 s after it starts.
+pub async fn outlives_the_backend_object<B: Backend>(
+    make: impl Fn() -> B,
+    harness: &Harness,
+    gate: Option<&Gate<'_>>,
+) {
     let first = make();
-    let run = first
-        .start_run(harness.run_spec("sleep 2; echo late > \"$OUT/index.html\""))
-        .await
-        .unwrap();
+    let mut spec = harness.run_spec("");
+    let script = match gate {
+        None => "sleep 2; echo late > \"$OUT/index.html\"".to_owned(),
+        Some(gate) => format!(
+            "i=0; while [ ! -e '{at}' ] && [ $i -lt 500 ]; do sleep 0.2; i=$((i+1)); done; \
+             [ -e '{at}' ] || {{ echo 'the gate was never opened'; exit 9; }}; \
+             echo late > \"$OUT/index.html\"",
+            at = (gate.inside)(&spec.instance_id)
+        ),
+    };
+    spec.command[2] = script;
+    let run = first.start_run(spec).await.unwrap();
     assert_eq!(first.run_status(&run).await.unwrap(), RunStatus::Running);
     drop(first);
     let second = make();
     assert_eq!(second.run_status(&run).await.unwrap(), RunStatus::Running);
+    let opened = gate.map(|gate| {
+        let at = (gate.host)(&run.instance_id);
+        std::fs::write(&at, b"").unwrap_or_else(|e| panic!("the gate {}: {e}", at.display()));
+        at
+    });
     let status = wait_ended(&second, &run, LIMIT).await;
+    if let Some(at) = opened {
+        let _ = std::fs::remove_file(at);
+    }
     assert_eq!(
         status,
         RunStatus::Ended {
             end: RunEnd::Success,
             exit_code: Some(0)
-        }
+        },
+        "{}",
+        std::fs::read_to_string(run_log(harness.layout(), run.run_id)).unwrap_or_default()
     );
     let finished = second.finish_run(&run, true).await.unwrap();
     assert!(matches!(
