@@ -287,6 +287,12 @@ impl Backend for Scripted {
     async fn take_space(&self, space: SpaceId) -> Result<PathBuf> {
         Backend::take_space(&self.fake, space).await
     }
+    async fn space_data_size(&self, space: SpaceId) -> Result<Option<u64>> {
+        Backend::space_data_size(&self.fake, space).await
+    }
+    async fn room_for_move(&self, bytes: u64) -> Result<()> {
+        Backend::room_for_move(&self.fake, bytes).await
+    }
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
         self.starts_asked.lock().unwrap().insert(spec.run_id);
         Backend::start_run(&self.fake, spec).await

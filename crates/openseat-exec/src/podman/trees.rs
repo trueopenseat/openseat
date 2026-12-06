@@ -387,7 +387,7 @@ pub struct SpaceRemoved {
 /// all, read-only, waiting at most `limit`. `Ok(true)` yes, `Ok(false)`
 /// nothing there, and [`MaintError::NotOwned`] when something else is
 /// there.
-async fn owned(
+pub(crate) async fn owned(
     maint: &Maint,
     tree: &Tree,
     name: &str,

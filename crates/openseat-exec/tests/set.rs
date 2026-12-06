@@ -824,6 +824,8 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         // By the backend a move names.
         "hand_over_space" => answer(set.hand_over_space(route.named, route.space).await),
         "take_space" => answer(set.take_space(route.named, route.space).await),
+        "space_data_size" => answer(set.space_data_size_on(route.named, route.space).await),
+        "room_for_move" => answer(set.room_for_move_on(route.named, 1).await),
         "refused_on_image" => answer(set.refused_on_image(route.named, &uv_plan(), &[])),
         // By the version, as the unit it is for.
         "hub_socket_dir" => answer(
@@ -975,7 +977,8 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
                 assert_eq!(got, Answer::Nothing, "{op}")
             }
             // A move names its backend, not a record.
-            "hand_over_space" | "take_space" | "refused_on_image" => assert_eq!(
+            "hand_over_space" | "take_space" | "refused_on_image" | "space_data_size"
+            | "room_for_move" => assert_eq!(
                 got,
                 Answer::Refused(BackendError::Missing("gone".into())),
                 "{op}"

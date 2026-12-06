@@ -711,6 +711,23 @@ impl Backend for SystemdBackend {
         Ok(data)
     }
 
+    /// Not counted: the space's data is the space's user's, which the Hub
+    /// cannot read, and the helper has no operation that counts it (4.3-K,
+    /// K-15). A move from this kind goes on without the check of free
+    /// space; the kind it goes to checks its own room when it takes.
+    async fn space_data_size(&self, space: SpaceId) -> Result<Option<u64>> {
+        let _ = space;
+        Ok(None)
+    }
+
+    /// Always room: the helper hands over and takes by renaming within one
+    /// file system (the data directory and `moving` are on it), so a move
+    /// makes no copy here.
+    async fn room_for_move(&self, bytes: u64) -> Result<()> {
+        let _ = bytes;
+        Ok(())
+    }
+
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
         let run = RunRef {
             run_id: spec.run_id,

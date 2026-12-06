@@ -8,7 +8,10 @@
 #
 #   sudo scripts/podman-tests.sh [SECTION...]
 #
-# The sections are those of tests/research/podman-43f.sh. Without Podman
+# The sections are those of tests/research/podman-43f.sh; MOVE (piece
+# 4.3-K) also builds the helper and the Hub's test `e2e_move`, starts the
+# helper as a transient unit and moves a space with data between a
+# `systemd` and the `podman` backend of one Hub and back. Without Podman
 # the exec crate's `podman_conformance` test skips, saying so, and
 # `podman_fake` covers what a fake runtime can.
 set -eu

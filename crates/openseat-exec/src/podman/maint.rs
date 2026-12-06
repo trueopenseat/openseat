@@ -365,6 +365,13 @@ pub enum MaintOp {
     /// be empty, giving every entry to `uid` and `gid`. The operation
     /// directory is mounted read-only.
     Unpack { uid: u32, gid: u32, limits: Limits },
+    /// Measures the tree by the tree rules of the archive, changing
+    /// nothing, and writes its bytes and entries into the operation
+    /// directory ([`transfer::SIZE`]); a tree those rules refuse is
+    /// answered 1, its refusal written there as [`MaintOp::Pack`] writes
+    /// it. The tree is mounted read-only, the operation directory
+    /// read-write (4.3-K, K-15).
+    Measure { limits: Limits },
 }
 
 impl MaintOp {
@@ -382,6 +389,7 @@ impl MaintOp {
             MaintOp::FinishBuild => "finish-build",
             MaintOp::Pack { .. } => "pack",
             MaintOp::Unpack { .. } => "unpack",
+            MaintOp::Measure { .. } => "measure",
         }
     }
 
@@ -389,7 +397,11 @@ impl MaintOp {
     pub fn writes_tree(&self) -> bool {
         !matches!(
             self,
-            MaintOp::HasDir { .. } | MaintOp::Owns { .. } | MaintOp::IsEmpty | MaintOp::Pack { .. }
+            MaintOp::HasDir { .. }
+                | MaintOp::Owns { .. }
+                | MaintOp::IsEmpty
+                | MaintOp::Pack { .. }
+                | MaintOp::Measure { .. }
         )
     }
 
@@ -409,6 +421,7 @@ impl MaintOp {
                 | MaintOp::FinishBuild
                 | MaintOp::Pack { .. }
                 | MaintOp::Unpack { .. }
+                | MaintOp::Measure { .. }
         )
     }
 
@@ -428,7 +441,7 @@ impl MaintOp {
     /// writes there: `Some(true)` for `Pack`, `Some(false)` for `Unpack`.
     pub fn op_dir(&self) -> Option<bool> {
         match self {
-            MaintOp::Pack { .. } => Some(true),
+            MaintOp::Pack { .. } | MaintOp::Measure { .. } => Some(true),
             MaintOp::Unpack { .. } => Some(false),
             _ => None,
         }
@@ -530,6 +543,15 @@ pub fn shim_args(
         }
         MaintOp::Unpack { uid, gid, limits } => {
             args.extend([archive()?, tree_path, uid.to_string(), gid.to_string()]);
+            args.extend(limit_args(limits));
+        }
+        MaintOp::Measure { limits } => {
+            let size = op_dir
+                .map(|op| op.size_path().to_string_lossy().into_owned())
+                .ok_or_else(|| {
+                    MaintError::Plan("`maint measure` needs an operation directory".to_owned())
+                })?;
+            args.extend([tree_path, size]);
             args.extend(limit_args(limits));
         }
     }
@@ -652,11 +674,11 @@ impl fmt::Display for MaintError {
                 match status {
                     1 => "refused or failed",
                     2 => "not understood, or the tree could not be opened",
-                    6 if *op == "pack" => {
+                    6 if *op == "pack" || *op == "measure" => {
                         "reading the tree or writing the archive failed, not for the tree's \
                          content; it may be tried again"
                     }
-                    7 if *op == "pack" => "the disk or a quota was full",
+                    7 if *op == "pack" || *op == "measure" => "the disk or a quota was full",
                     _ => "not the shim's own status",
                 }
             ),
@@ -1449,6 +1471,43 @@ impl Maint {
         finish(op_dir, done).await
     }
 
+    /// What the runtime's tree holds by the tree rules of the archive, in
+    /// bytes of its regular files and entries, changing nothing: measured by
+    /// maintenance ([`MaintOp::Measure`]) into a new operation directory,
+    /// which is removed afterwards whatever the outcome. A tree those rules
+    /// refuse is [`TransferError::Refused`], naming the entry, as for
+    /// [`Maint::cross_out`] (4.3-K, K-15).
+    pub async fn measure(
+        &self,
+        tree: &Tree,
+        limits: Limits,
+        limit: Duration,
+    ) -> Result<(u64, u64), MaintError> {
+        let op_dir = self.op_dir().await?;
+        let done = match self
+            .run_ok(&MaintOp::Measure { limits }, tree, Some(&op_dir), limit)
+            .await
+        {
+            Ok(()) => op_dir
+                .read_size()
+                .map_err(|e| MaintError::Transfer(TransferError::Io(e))),
+            Err(MaintError::Failed {
+                op,
+                tree,
+                status: 1,
+            }) => match op_dir.read_refusal() {
+                Some(refusal) => Err(MaintError::Transfer(TransferError::Refused(refusal))),
+                None => Err(MaintError::Failed {
+                    op,
+                    tree,
+                    status: 1,
+                }),
+            },
+            Err(e) => Err(e),
+        };
+        finish(op_dir, done).await
+    }
+
     /// Removes every maintenance container of this Hub's (by the labels
     /// [`HUB_LABEL`] and `openseat.role`) that this object made or whose
     /// maker is gone ([`MAKER_LABEL`], C134(4)), but those of operations
@@ -1622,7 +1681,7 @@ fn busy_of_listed(command: &[String], mounts: &[String]) -> Vec<PathBuf> {
                 (Some(tree), Some(name)) if is_name(name) => Some(vec![tree.join(name)]),
                 _ => None,
             },
-            "pack" => path(2).zip(parent(3)).map(|(t, a)| vec![t, a]),
+            "pack" | "measure" => path(2).zip(parent(3)).map(|(t, a)| vec![t, a]),
             "unpack" => path(3).zip(parent(2)).map(|(t, a)| vec![t, a]),
             _ => None,
         },

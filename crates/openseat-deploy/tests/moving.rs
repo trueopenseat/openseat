@@ -835,6 +835,249 @@ async fn a_target_closed_while_the_move_builds_is_refused_before_anything_stops(
     assert_back(&hub, &b, space.id, &["notes.txt"]).await;
 }
 
+/// [4.3-K] K-15: free space for twice the data is checked before anything
+/// stops. The source counts the space's data while it runs; a target
+/// without room for the copies ends the move with `storage.no_space`'s
+/// words, before any phase is stored or anything of the space stops. With
+/// room, it moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_without_room_for_twice_its_data_is_refused_before_anything_stops() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    hub.fake
+        .write_space_file(space.id, "notes.txt", "kept data");
+    // Nine bytes need eighteen.
+    b.fake.set_room_for_move(Some(17));
+    let stops_before = hub
+        .fake
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, Call::Stop { .. }))
+        .count();
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    let done = ended(&hub, rebuild.id).await;
+    let row = &done.spaces[0];
+    assert_eq!(row.state, RebuildSpaceState::Failed, "{row:?}");
+    let reason = row.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("needs 18 bytes"), "{row:?}");
+    assert!(reason.contains("the move does not begin"), "{row:?}");
+    assert_eq!(phase_of(&hub, rebuild.id).await, None);
+    let calls = hub.fake.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| matches!(c, Call::SpaceDataSize { space: s } if *s == space.id))
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| matches!(c, Call::Stop { .. }))
+            .count(),
+        stops_before,
+        "nothing stopped"
+    );
+    assert!(!calls.iter().any(|c| matches!(
+        c,
+        Call::SpaceDataEmpty { space: s } | Call::HandOverSpace { space: s } if *s == space.id
+    )));
+    assert!(
+        b.fake.calls().contains(&Call::RoomForMove { bytes: 9 }),
+        "{:?}",
+        b.fake.calls()
+    );
+    assert_back(&hub, &b, space.id, &["notes.txt"]).await;
+
+    // With room for the copies, it moves.
+    b.fake.set_room_for_move(Some(18));
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    let done = ended(&hub, rebuild.id).await;
+    assert_eq!(
+        done.spaces[0].state,
+        RebuildSpaceState::Succeeded,
+        "{done:?}"
+    );
+    assert_moved(&hub, &b, space.id, Some(&["notes.txt"])).await;
+}
+
+/// [4.3-K] A source that cannot count its data (the `systemd` kind) moves
+/// without the check of free space, and the log says that the target
+/// checks its own room when it takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_that_cannot_count_its_data_moves_without_the_check_and_says_so() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    hub.fake
+        .write_space_file(space.id, "notes.txt", "kept data");
+    hub.fake.set_counts_data(false);
+    b.fake.set_room_for_move(Some(0));
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    let done = ended(&hub, rebuild.id).await;
+    assert_eq!(
+        done.spaces[0].state,
+        RebuildSpaceState::Succeeded,
+        "{done:?}"
+    );
+    assert_moved(&hub, &b, space.id, Some(&["notes.txt"])).await;
+    assert!(
+        !b.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::RoomForMove { .. }))
+    );
+    let lines = hub.log_lines(done.spaces[0].deployment_id.unwrap());
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("cannot count the space's data")),
+        "{lines:?}"
+    );
+}
+
+/// [4.3-K] A move onto a backend whose kind has images (the `podman`
+/// kind) records that backend and the chosen image together in the new
+/// version, and the instances there carry the image; the move back to a
+/// backend without images records neither the image nor the old backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_records_the_target_backend_and_its_image_together() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    assert_eq!(hub.active_version(space.id).await.image_id, None);
+    let image_id = "e".repeat(64);
+    b.fake.set_images(vec![openseat_exec::FoundImage {
+        name: "slim".into(),
+        reference: "localhost/slim:1".into(),
+        id: Some(image_id.clone()),
+        platform: Some(openseat_exec::env::Platform {
+            os: "debian".into(),
+            os_version: "12".into(),
+            arch: "x86_64".into(),
+        }),
+        state: openseat_types::api::images::ImageState::Usable,
+        reason: None,
+        interpreters: openseat_types::config::InterpretersConfig {
+            python: ["3.11", "3.12", "3.13"]
+                .iter()
+                .map(|v| openseat_types::config::Interpreter {
+                    version: (*v).into(),
+                    path: format!("/usr/bin/python{v}").into(),
+                })
+                .collect(),
+            r: Vec::new(),
+        },
+        tools: std::collections::BTreeMap::from([(
+            "uv".to_owned(),
+            find_uv().parent().unwrap().to_path_buf(),
+        )]),
+        r_platform: None,
+        undecided: false,
+        notes: Vec::new(),
+    }]);
+    hub.fake
+        .write_space_file(space.id, "notes.txt", "kept data");
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    let done = ended(&hub, rebuild.id).await;
+    assert_eq!(
+        done.spaces[0].state,
+        RebuildSpaceState::Succeeded,
+        "{done:?}"
+    );
+    assert_moved(&hub, &b, space.id, Some(&["notes.txt"])).await;
+    let version = hub.active_version(space.id).await;
+    assert_eq!(version.backend.as_deref(), Some("b"));
+    assert_eq!(version.image_id.as_deref(), Some(image_id.as_str()));
+    let instance = hub.instances(space.id, InstanceState::Ready).pop().unwrap();
+    let spec = b
+        .fake
+        .specs()
+        .into_iter()
+        .find(|s| s.instance_id == instance)
+        .expect("the instance runs on `b`");
+    assert_eq!(spec.image.as_deref(), Some(image_id.as_str()));
+
+    // And back to `a`, which has no images.
+    let back = RebuildRequest {
+        spaces: vec!["sales".parse().unwrap()],
+        to_backend: Some("a".into()),
+        ..RebuildRequest::default()
+    };
+    let rebuild = hub.deployer.start_rebuild(admin, back).await.unwrap();
+    let done = ended(&hub, rebuild.id).await;
+    assert_eq!(
+        done.spaces[0].state,
+        RebuildSpaceState::Succeeded,
+        "{done:?}"
+    );
+    assert_back(&hub, &b, space.id, &["notes.txt"]).await;
+    let version = hub.active_version(space.id).await;
+    assert_eq!(version.backend.as_deref(), Some("a"));
+    assert_eq!(version.image_id, None);
+}
+
+/// [4.3-K] An answer of the source's count other than a number (here a
+/// refusal of the space's content, as the `podman` kind gives for an
+/// entry a move cannot carry) ends the move before anything stops, with
+/// the source's words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_count_refused_by_the_source_ends_the_move_before_anything_stops() {
+    let Moving {
+        hub,
+        b,
+        admin,
+        space,
+    } = moving().await;
+    hub.fake
+        .write_space_file(space.id, "notes.txt", "kept data");
+    hub.fake.set_move_error_of(
+        "space_data_size",
+        Some(openseat_exec::error::refused(
+            "the measure of the space's data",
+            "`fifo` is a socket, a pipe or a device",
+        )),
+    );
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]))
+        .await
+        .unwrap();
+    let done = ended(&hub, rebuild.id).await;
+    let row = &done.spaces[0];
+    assert_eq!(row.state, RebuildSpaceState::Failed, "{row:?}");
+    assert!(
+        row.reason.as_deref().unwrap_or("").contains("`fifo`"),
+        "{row:?}"
+    );
+    assert_eq!(phase_of(&hub, rebuild.id).await, None);
+    assert_back(&hub, &b, space.id, &["notes.txt"]).await;
+}
+
 /// C114(8): after a move, a project file that names the backend the space
 /// left is told so in one line of the deployment's log; the deployment
 /// goes on, on the space's backend.

@@ -713,11 +713,12 @@ openseat admin rebuild --image python
 ```
 
 **Moving.** `openseat admin rebuild <SPACE>... --to-backend <BACKEND>`
-moves spaces to another backend. No kind of this release supports moves:
-with `systemd` and `process` backends the request is refused with `400`
-`request.invalid` ("moves need a kind that supports them"). Only test
-builds have a kind that moves. What follows is how a move works once a
-kind supports it.
+moves spaces to another backend. The `systemd` and `podman` kinds move
+spaces, between each other (piece 4.3-K); with a `process` backend on
+either side the request is refused with `400` `request.invalid` ("moves
+need a kind that supports them"). How the data crosses between the two
+kinds, and what a move cannot carry, is in
+[podman.md](./podman.md#moving-between-the-two-kinds).
 
 *   A move is a rebuild: each space's active version is deployed again on
     the target, with the space's settings, one space after another. With
@@ -737,7 +738,15 @@ kind supports it.
     `--allow-weaker` does not change this.
 *   The environment is built on the target while the space still serves,
     and its runs go on as before. Then the checks are made again, and
-    the space stops. The command prints a notice before that. Its
+    the free space is checked: the backend the space leaves counts its
+    data, and each of the two backends must have room for the copies a
+    move of that much data makes, about twice the data, in either
+    direction (an undo moves it back). Without room the move ends with
+    the words of `storage.no_space`, before anything stops. A `podman`
+    backend counts; a `systemd` backend cannot (its helper renames the
+    data and does not count it), and then the check is skipped, the
+    deployment's log says so, and a `podman` target checks its own room
+    when it takes the data. Then the space stops. The command prints a notice before that. Its
     instances drain, and a run that is going is waited for. Requests
     wait meanwhile, and no instance or run of the space starts on either
     backend. A deployment of the space waits until the move has ended.

@@ -1022,6 +1022,111 @@ crossing may take at most 10 minutes. Leave room on the disk for about
 three times the largest output you allow, for each run that finishes at
 once.
 
+## Moving between the two kinds
+
+`openseat admin rebuild <SPACE> --to-backend <BACKEND>` moves a space
+between a `systemd` backend and a `podman` backend, in either direction
+(piece 4.3-K). How a move goes, phase by phase, is in
+[cli.md](./cli.md); this part says what the `podman` kind does with the
+data, and what crosses.
+
+**Where the data is.** On `systemd` a space's data directory belongs to
+the space's user, under the Hub's data directory. On `podman` it is
+`data/spaces/<space>` under the kind's tree, owned by the space's
+container-side id, mode 0700. Between the two, the data is the *neutral
+form* `<data dir>/moving/<space>`, which belongs to the Hub's user. The
+helper hands the data over by renaming it there and giving it to the
+Hub's user; it takes it back the same way. The `podman` kind copies it
+through an archive:
+
+*   **Hand-over** (the space leaves `podman`): a maintenance container
+    packs the space's tree by the archive's rules into an operation
+    directory; the Hub unpacks it, as its own, into
+    `moving/.<space>.partial`, checks it again, and renames it to
+    `moving/<space>`. Maintenance then removes the space's tree.
+*   **Take** (the space comes to `podman`): the neutral form must be a
+    directory of the Hub's user (one the helper handed over), and the
+    space's tree here must be absent or empty. The Hub counts the
+    neutral form by the archive's rules and checks the room, then makes
+    the space's tree (mode 0700, the space's container-side id) and packs
+    the neutral form; maintenance unpacks it there, giving every entry to
+    the space's container-side id. The Hub then removes the neutral form.
+
+**What crosses, and how.** The archive's rules hold in both directions:
+
+| What | Rule |
+|---|---|
+| Permission bits | Kept |
+| Set-user-id and set-group-id bits | Refused, naming the entry |
+| Sticky bit | Dropped |
+| Owners and groups | Not carried: every entry becomes the receiver's, the Hub's user in the neutral form, the space's container-side id on `podman`, the space's user on `systemd` (the helper) |
+| Symbolic links | Kept as links, their targets untouched and never followed; a target of more than 100 bytes is refused |
+| Names | At most 255 bytes from the top; a control character is refused |
+| Hard links (a file with two names) | Refused by the `podman` kind. The helper accepts names within the tree, so a space that has them moves to `podman` only once each file has one name: the take refuses it, and the move is undone |
+| Pipes, sockets and devices | Refused by the `podman` kind; the helper refuses pipes and devices and accepts sockets, which the take then refuses |
+| Sparse files | The holes are written out as zeros; more than 64 MiB of holes in all is refused |
+| Modification times | Kept for files |
+| Extended attributes and ACLs | Not carried by the archive. The helper, giving the data to the Hub's user, removes POSIX ACLs and refuses attributes of the `user` and `trusted` namespaces |
+| Size | At most 64 GiB of file content, 1,000,000 entries and 128 levels; more is refused, as a limit |
+
+A refusal names the entry and says whether the content or a limit
+refused it; the Hub decides by the archive's typed answer, never by the
+words. A refusal changes nothing: what the operation made is removed,
+the data stays where it was, and the move is undone. An entry the Hub's
+user cannot read in the neutral form (a file or a directory without read
+permission for its owner) is refused too: give it that permission first.
+
+**A repeat finishes.** Each operation writes a note,
+`<data dir>/podman-moves/<space>` (`hand-over` or `take`), before its
+first change, and removes it after its last. Asked again, after a lost
+answer, an error or a stop of the Hub, an operation reads its note and
+finishes: a hand-over whose neutral form is in place removes the
+space's tree; a take whose unpacking was cut off removes what it made
+and starts again from the neutral form, which is whole until the take
+ends. A hand-over asked while a take is noted gives the neutral form
+back by removing what the take made. Without a note, data here and a
+neutral form together are refused, as the helper refuses them. While a
+note is there, the space's emptiness is not answered: its move is not
+finished. A note that cannot be read is named, and nothing is decided
+from it.
+
+**What holds a move.** A container of this Hub's that names the space
+(a stopped instance's container is deleted by its stop), a note of a run
+or a build of the space (one that cannot be read counts as the space's,
+C139(5)), or a removal of the space under way makes the data `busy`:
+the move asks again, and is held while it stays so. A container that
+is not this Hub's and names the space or runs as its id is never
+touched, and the move is refused while it is there. Ids and slots are
+let go only once containers are confirmed gone; a container not seen
+is not taken for gone.
+
+**The cost of the copies (K-15).** On `podman` a moved space exists twice
+for a while: as the archive in `/var/lib/openseat-podman/transfer` and as
+the unpacked copy (in the kind's `data` tree for a take, in the Hub's
+`moving` directory for a hand-over). Before anything stops, the backend
+the space leaves counts its data, and each backend checks room for those
+copies in both directions (an undo moves the data back): the free space
+of each file system, the places on one file system counted together. A
+`podman` backend counts by a maintenance container that walks the tree
+by the archive's rules and changes nothing; it also refuses, before
+anything stops, a tree that would not cross. A `systemd` backend does
+not count (the helper renames within one file system and has no
+operation that counts); a move from it then skips the check, and the
+take on `podman` checks its own room from the neutral form. A move
+without room ends with the words of `storage.no_space`, naming the file
+system and what it lacks. Leave room for about twice the largest space
+you move on the file systems of `transfer`, `data` and the Hub's data
+directory.
+
+**After a move.** The space starts on its new backend as any new
+version does: on `podman` with the image its version was deployed on
+(the version records its backend and its image together). Its keep
+tag is the backend's, as for any version (C141(1)); a move adds none of
+its own. Nothing of the move stays: the operation
+directories, the neutral form and the note are removed. What a move
+could not remove on the backend it left is named by `openseat admin
+status` and removed later.
+
 ## When Podman refuses to work after a restart
 
 A restart of the runtime user's manager (`systemctl restart
@@ -1121,6 +1226,13 @@ package as it was before the set-up (ZU1).
     fake Podman only. `tests/research/podman-43f.sh` holds the real
     checks (section `LIVE`, `CUJ-*` lines). `detect-interpreters
     --image` was not run on any image.
+
+*   Moves (piece 4.3-K) on a real host: a space with data moved from
+    `systemd` to `podman` and back, the refusals of each side, and the
+    count and room before the stop. They were tried against the fake
+    Podman and the fake backends only. `tests/research/podman-43f.sh`
+    holds the real checks (section `MOVE`, `MOVE-*` lines, from the
+    Hub's test `e2e_move`).
 
 *   Runs (piece 4.3-H) on a real Podman: a run's end as Podman reports
     it (its exit status, its times and its word on a kill for memory),

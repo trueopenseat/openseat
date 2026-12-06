@@ -92,7 +92,7 @@ enum AdminCommand {
         include_owner_integrations: bool,
         /// Move the spaces to this backend. A space whose data directory
         /// is not empty stops while its data moves. Needs two backends of
-        /// a kind that moves spaces; no kind of this release does.
+        /// kinds that move spaces: `systemd` and `podman`.
         #[arg(long, value_name = "BACKEND")]
         to_backend: Option<String>,
         /// With --to-backend: move even to a backend that lacks a

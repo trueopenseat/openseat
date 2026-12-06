@@ -11,6 +11,7 @@
 //! shim maint finish-build <tree>
 //! shim maint pack <tree> <archive> [<limits>]
 //! shim maint unpack <archive> <tree> <uid> <gid> [<limits>]
+//! shim maint measure <tree> <answer> [<limits>]
 //! ```
 //!
 //! `<limits>` are `--max-bytes <n>`, `--max-entries <n>` and
@@ -61,6 +62,13 @@
 //! `output` that is a directory of `<uid>`: the runs of a space whose
 //! records are gone, found by ownership (4.3-F). Every other entry is
 //! left; each one removed is named on standard error.
+//!
+//! `measure` walks the tree by the archive's rules and changes nothing: it
+//! writes `<bytes> <entries>` (the bytes of its regular files, its entries
+//! but the top) into the new file `<answer>`, for the Hub, which checks
+//! the free space a move needs before anything stops (4.3-K, K-15). A tree
+//! the archive would refuse is answered 1, its refusal written into
+//! `refusal` beside `<answer>` as `pack` writes it.
 
 use openseat_shim::{Limits, archive, walk};
 use rustix::fs::{FileType, Gid, Mode, OFlags, Uid};
@@ -80,7 +88,7 @@ const USAGE: &str = "`maint` takes `empty <tree>`, `clear <tree> [<uid>]`, \
     `mkdir <path> <uid> <gid> <mode>`, `check-dir <path> <uid> <gid> <mode>`, \
     `owns <path> <uid> <gid> [<name> <uid> <gid>]...`, \
     `remove <parent> <name>`, `finish-build <tree>`, `pack <tree> <archive>` or \
-    `unpack <archive> <tree> <uid> <gid>`";
+    `unpack <archive> <tree> <uid> <gid>` or `measure <tree> <answer>`";
 
 /// A check's answer: there, as asked.
 pub const AS_ASKED: u8 = 0;
@@ -216,6 +224,12 @@ pub fn run(args: &[OsString]) -> u8 {
         }
         (Some("unpack"), [archive, tree, uid, gid, limits @ ..]) => {
             unpack(Path::new(archive), Path::new(tree), uid, gid, limits)
+        }
+        (Some("measure"), [tree, out, limits @ ..]) => {
+            return match measure(Path::new(tree), Path::new(out), limits) {
+                Ok(()) => 0,
+                Err((status, why)) => answer(status, why),
+            };
         }
         _ => return usage("the operation or its arguments are not understood"),
     };
@@ -539,9 +553,16 @@ fn pack(tree: &Path, archive_path: &Path, rest: &[OsString]) -> Result<(), (u8, 
         RefusalKind::NoSpace => return Err((PACK_NO_SPACE, refusal.to_string())),
     };
     // Beside the archive, for the Hub: maintenance has no log.
+    write_refusal(&parent, field, &refusal);
+    Err((1, refusal.to_string()))
+}
+
+/// Writes a refusal of the tree into [`archive::REFUSAL`] in `parent`, its
+/// first field `field`, for the Hub: maintenance has no log.
+fn write_refusal(parent: &OwnedFd, field: &str, refusal: &openseat_shim::Refusal) {
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     if let Ok(fd) = rustix::fs::openat(
-        &parent,
+        parent,
         archive::REFUSAL,
         flags,
         Mode::from_bits_truncate(0o644),
@@ -553,7 +574,52 @@ fn pack(tree: &Path, archive_path: &Path, rest: &[OsString]) -> Result<(), (u8, 
             .collect();
         let _ = std::io::Write::write_all(&mut std::fs::File::from(fd), line.as_bytes());
     }
-    Err((1, refusal.to_string()))
+}
+
+/// Measures the tree by the archive's rules, changing nothing, and writes
+/// `<bytes> <entries>` into the new file `answer`. A refusal of the tree is
+/// answered 1 and written beside `answer`, as [`pack`] writes it; a fault
+/// of reading or writing is answered [`PACK_FAULT`] or [`PACK_NO_SPACE`].
+fn measure(tree: &Path, answer_path: &Path, rest: &[OsString]) -> Result<(), (u8, String)> {
+    use openseat_shim::RefusalKind;
+    let failed = |why: String| (1, why);
+    let limits = limits(rest).map_err(failed)?;
+    let dir = open_dir(tree).map_err(failed)?;
+    let (parent, name) = parent_of(answer_path).map_err(failed)?;
+    let summary = match walk::check(dir.as_fd(), limits) {
+        Ok(summary) => summary,
+        Err(refusal) => {
+            let field = match refusal.kind {
+                RefusalKind::Content => archive::REFUSED_CONTENT,
+                RefusalKind::Limit => archive::REFUSED_LIMIT,
+                RefusalKind::Io => return Err((PACK_FAULT, refusal.to_string())),
+                RefusalKind::NoSpace => return Err((PACK_NO_SPACE, refusal.to_string())),
+            };
+            write_refusal(&parent, field, &refusal);
+            return Err((1, refusal.to_string()));
+        }
+    };
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fault = |e: rustix::io::Errno| {
+        let status = match RefusalKind::of_errno(e) {
+            RefusalKind::NoSpace => PACK_NO_SPACE,
+            _ => PACK_FAULT,
+        };
+        (
+            status,
+            format!("cannot write the answer {}: {e}", answer_path.display()),
+        )
+    };
+    let fd =
+        rustix::fs::openat(&parent, name, flags, Mode::from_bits_truncate(0o644)).map_err(fault)?;
+    rustix::fs::fchmod(&fd, Mode::from_bits_truncate(0o644)).map_err(fault)?;
+    let line = format!("{} {}\n", summary.bytes, summary.entries);
+    std::io::Write::write_all(&mut std::fs::File::from(fd), line.as_bytes()).map_err(|e| {
+        (
+            PACK_FAULT,
+            format!("cannot write the answer {}: {e}", answer_path.display()),
+        )
+    })
 }
 
 fn unpack(

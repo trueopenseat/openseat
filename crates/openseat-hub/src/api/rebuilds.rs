@@ -80,7 +80,7 @@ pub async fn create(
 
 /// `400` `request.invalid` unless the target and the backend of every
 /// space the request names, or of every space for `all`, implement the
-/// three operations of a move (C57). Only test builds have such a kind.
+/// three operations of a move (C57): `systemd` and `podman` do (4.3-K).
 async fn refuse_unless_both_move(app: &App, body: &RebuildRequest, to: &str) -> ApiResult<()> {
     let mut names: BTreeSet<String> = if body.all {
         app.store.space_counts().await?.into_keys().collect()
@@ -108,9 +108,9 @@ async fn refuse_unless_both_move(app: &App, body: &RebuildRequest, to: &str) -> 
                 format!("The backend `{name}` is of a kind that cannot move spaces.")
             };
             return Err(invalid(format!(
-                "{what} The move is refused: moves need a kind that supports them, and no \
-                 kind of this release does. Leave out `to_backend` and `allow_weaker` to \
-                 rebuild the spaces where they are."
+                "{what} The move is refused: moves need a kind that supports them, \
+                 `systemd` or `podman`. Leave out `to_backend` and `allow_weaker` to rebuild \
+                 the spaces where they are."
             )));
         }
     }
