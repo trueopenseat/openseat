@@ -1588,7 +1588,11 @@ impl PodmanBackend {
                     let _ = live.client.delete(&plan.name).await;
                 }
                 lock(&self.builds.running).remove(&plan.name);
-                return Err(self.api_error("the build's container was not made", &e));
+                // A `404` is asked of the image, as for starts and runs
+                // (C141(3), IF2).
+                return Err(self
+                    .create_error(&live.client, "the build's container was not made", plan, &e)
+                    .await);
             }
         };
         let outcome = async {

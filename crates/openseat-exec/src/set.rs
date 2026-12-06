@@ -121,8 +121,8 @@ pub trait Records: Send + Sync + 'static {
     }
 
     /// Every image id a stored version or environment needs (piece 4.3-I,
-    /// §5): the kinds with images keep a tag `localhost/openseat/keep:<id>`
-    /// on each, so that `podman image prune` leaves it, and remove the
+    /// §5): the kinds with images keep a tag
+    /// `localhost/openseat/keep/<installation>:<id>` on each (C144), so that `podman image prune` leaves it, and remove the
     /// tags of the ids no longer needed.
     ///
     /// The default is `Unsupported`, not an empty list: records that do

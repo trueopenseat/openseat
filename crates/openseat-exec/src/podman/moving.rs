@@ -141,6 +141,14 @@ const NOTE_MAX: u64 = 64;
 /// a link) of the Hub's user's, closed to others (C142(7)). `Ok(false)`
 /// when it is not there.
 fn moves_dir_checked(dir: &Path) -> std::io::Result<bool> {
+    dir_checked(dir, "the notes of moves in it are not read")
+}
+
+/// A directory of the Hub's own for moves (`podman-moves`, `moving`), when
+/// it is there: a directory (not a link) of the Hub's user's, closed to
+/// others (C142(7), KF9). `Ok(false)` when it is not there; `refused` says
+/// what is not done while it is open.
+fn dir_checked(dir: &Path, refused: &str) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let found = match std::fs::symlink_metadata(dir) {
         Ok(found) => found,
@@ -151,7 +159,7 @@ fn moves_dir_checked(dir: &Path) -> std::io::Result<bool> {
     if !found.file_type().is_dir() || found.uid() != me || found.mode() & 0o077 != 0 {
         return Err(std::io::Error::other(format!(
             "{} is not a directory of the Hub's user's with mode 0700 (it has mode {:o}, owner \
-             {}); the notes of moves in it are not read. Give it mode 0700 and the Hub's user",
+             {}); {refused}. Give it mode 0700 and the Hub's user",
             dir.display(),
             found.mode() & 0o7777,
             found.uid()
@@ -464,6 +472,20 @@ impl PodmanBackend {
                 "the space is being removed on this backend",
             ));
         }
+        if lifetimes.counting.contains(&space) {
+            return Err(crate::error::busy(
+                "space",
+                "the space's data is being counted for its move on this backend",
+            ));
+        }
+        // A start that is making its container now (KF3): the move waits
+        // for it, and sees its container once it is made.
+        if lifetimes.starting.values().any(|s| *s == space) {
+            return Err(crate::error::busy(
+                "space",
+                "an instance of the space is being started on this backend",
+            ));
+        }
         if !lifetimes.moving.insert(space) {
             return Err(crate::error::busy(
                 "space",
@@ -471,6 +493,32 @@ impl PodmanBackend {
             ));
         }
         Ok(MoveHold(self, space))
+    }
+
+    /// The hold of the count before a move (C144(1)). The space still
+    /// serves: its starts, runs and builds go on, and only the move's own
+    /// operations wait for the count. One count of a space at a time.
+    fn hold_count(&self, space: SpaceId) -> Result<CountHold<'_>> {
+        let mut lifetimes = lock(&self.lifetimes);
+        if lifetimes.removing.contains_key(&space) {
+            return Err(crate::error::busy(
+                "space",
+                "the space is being removed on this backend",
+            ));
+        }
+        if lifetimes.moving.contains(&space) {
+            return Err(crate::error::busy(
+                "space",
+                "an operation of the space's move runs on this backend",
+            ));
+        }
+        if !lifetimes.counting.insert(space) {
+            return Err(crate::error::busy(
+                "space",
+                "the space's data is being counted already on this backend",
+            ));
+        }
+        Ok(CountHold(self, space))
     }
 
     /// The space's note of a move. One that cannot be read is an error
@@ -584,10 +632,17 @@ impl PodmanBackend {
     /// for blocking work.
     async fn hub_has(&self, path: PathBuf) -> Result<bool> {
         let shown = path.display().to_string();
-        maint::blocking(move || match std::fs::symlink_metadata(&path) {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
+        maint::blocking(move || {
+            // The neutral forms' directory is checked before a hand-over
+            // writes into it and before a take reads from it (KF9).
+            if let Some(dir) = path.parent() {
+                dir_checked(dir, "no neutral form in it is written or read")?;
+            }
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
         })
         .await
         .map_err(|e| self.maint_error("the neutral form", e))?
@@ -878,8 +933,8 @@ impl PodmanBackend {
                 self.set_move_note(space, None).await
             }
             Some(Noted::HandOver) => {
-                self.remove_hub(partial.clone()).await?;
-                self.set_move_note(space, None).await?;
+                // A state the note cannot explain keeps its note and the
+                // partial copy, for the operator (C144(4)).
                 if !there {
                     return Err(self.noted_but(
                         space,
@@ -887,6 +942,8 @@ impl PodmanBackend {
                         "neither the space's data directory nor its neutral form is there",
                     ));
                 }
+                self.remove_hub(partial.clone()).await?;
+                self.set_move_note(space, None).await?;
                 self.hand_over_fresh(&live, space, uid, &neutral, &partial)
                     .await
             }
@@ -1074,6 +1131,16 @@ impl PodmanBackend {
                 self.set_move_note(space, None).await?;
                 return Ok(Tree::Space(space).path());
             }
+            // A hand-over that renamed its whole copy into place and had
+            // not yet said so: both copies are whole, and the space's data
+            // here was never touched (its removal begins only under
+            // `handed-over`). The undo removes the neutral form and keeps
+            // the data, as `taken` does on the other side (KF5).
+            Some(Noted::HandOver) if has_neutral && self.here(&live, space).await?.1 => {
+                self.remove_hub(neutral).await?;
+                self.set_move_note(space, None).await?;
+                return Ok(Tree::Space(space).path());
+            }
             Some(Noted::HandOver | Noted::HandedOver | Noted::Take) if has_neutral => {
                 let (uid, there) = self.here(&live, space).await?;
                 if there {
@@ -1083,17 +1150,18 @@ impl PodmanBackend {
             }
             Some(Noted::HandOver) => {
                 let (_, there) = self.here(&live, space).await?;
-                self.remove_hub(partial).await?;
-                self.set_move_note(space, None).await?;
-                return if there {
-                    Ok(Tree::Space(space).path())
-                } else {
-                    Err(self.noted_but(
+                // A state the note cannot explain keeps its note and the
+                // partial copy, for the operator (C144(4)).
+                if !there {
+                    return Err(self.noted_but(
                         space,
                         Noted::HandOver,
                         "neither the space's data directory nor its neutral form is there",
-                    ))
-                };
+                    ));
+                }
+                self.remove_hub(partial).await?;
+                self.set_move_note(space, None).await?;
+                return Ok(Tree::Space(space).path());
             }
             Some(Noted::HandedOver) => {
                 // The other side took the neutral form since.
@@ -1246,7 +1314,7 @@ impl PodmanBackend {
     /// too while a move of the space is not finished here.
     pub(super) async fn space_data_size_kind(&self, space: SpaceId) -> Result<Option<u64>> {
         let live = self.live()?;
-        let _hold = self.hold_move(space)?;
+        let _hold = self.hold_count(space)?;
         if let Some(noted) = self.move_note(space).await? {
             return Err(crate::error::refused(
                 "the space's data",
@@ -1302,6 +1370,15 @@ struct MoveHold<'a>(&'a PodmanBackend, SpaceId);
 impl Drop for MoveHold<'_> {
     fn drop(&mut self) {
         lock(&self.0.lifetimes).moving.remove(&self.1);
+    }
+}
+
+/// The hold of a count before a move, let go when dropped.
+struct CountHold<'a>(&'a PodmanBackend, SpaceId);
+
+impl Drop for CountHold<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.lifetimes).counting.remove(&self.1);
     }
 }
 

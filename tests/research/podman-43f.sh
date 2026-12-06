@@ -126,15 +126,22 @@
 #            space moves to `pod` with its files, modes, times and links
 #            unchanged (MOVE-TO-PODMAN) and its instance writes there
 #            (MOVE-PODMAN-WRITES); a pipe on `pod` is refused by the count
-#            before anything stops (MOVE-FAIL-COUNT); the deployment on
+#            before anything stops (MOVE-FAIL-COUNT); a pipe the instance
+#            makes as it stops is refused by the hand-over on `pod`, past
+#            the count (MOVE-FAIL-HANDOVER-PODMAN); a directory under
+#            `spaces/` the helper did not make makes it refuse its take,
+#            and the undo gives the data back to `pod` once the test
+#            removes it (MOVE-FAIL-TAKE-SYSTEMD); the deployment on
 #            `sys` fails after the helper took the data, and the undo
 #            gives it back to `pod` (MOVE-FAIL-DEPLOY-SYSTEMD); it moves
 #            back (MOVE-TO-SYSTEMD) and its instance reads and writes
 #            (MOVE-SYSTEMD-WRITES); the deployment on `pod` fails after
 #            the take, and the `podman` kind's hand-over gives it back
-#            (MOVE-FAIL-DEPLOY-PODMAN); the Hub is stopped in the middle
-#            of a move with a file of 300 MiB and started again, and the
-#            move ends with the whole tree (MOVE-RESTART); nothing of the
+#            (MOVE-FAIL-DEPLOY-PODMAN); the Hub is killed while the take
+#            on `pod` of a file of 300 MiB is under way (its note says
+#            `take`, the neutral form is there) and started again; it
+#            says it repeated that take, undoes the move, and the space
+#            serves on `sys` with the whole tree (MOVE-RESTART); nothing of the
 #            moves is left in the Hub's data directory (MOVE-NOTHING-LEFT).
 #            After each move the test asks what is left on the `podman`
 #            side through files in a directory of gates, and this section
@@ -858,6 +865,10 @@ s_RUNS() {
 CUJ_IMAGE=localhost/openseat-cuj-43i:1
 CUJ_NEXT=localhost/openseat-cuj-43i:next
 KEEP_REPO=localhost/openseat/keep
+# The kind's keep tags name the installation (C144): the new form, and
+# any form (the old one included) for the checks that no tag is left.
+KEEP_OWN="$KEEP_REPO/hub-[0-9a-f]+"
+KEEP_ANY="$KEEP_REPO(/hub-[0-9a-f]+)?"
 
 # Waits until the test opens the gate $1 or ends (its process $2 is
 # gone): 0 when the gate is open. A poll, bounded by ten minutes; nothing
@@ -925,7 +936,7 @@ s_LIVE() {
     seen=$(cat "$GATES/kept")
     if [ "$seen" != "$old" ]; then
       res CUJ-KEEP FAIL "the test found the id '$seen', the image is $old"
-    elif tags_of "$old" | grep -q "$KEEP_REPO:$old"; then
+    elif tags_of "$old" | grep -qE "$KEEP_OWN:$old"; then
       res CUJ-KEEP PASS "$old has the tags $(tags_of "$old")"
     else
       res CUJ-KEEP FAIL "$old has no keep tag: its tags are $(tags_of "$old")"
@@ -959,9 +970,9 @@ s_LIVE() {
   # Step 4: the keep tag moved; the old id goes.
   if ! gate_wait rebuilt "$pid"; then
     res CUJ-UNKEPT FAIL "the test did not open the gate rebuilt: $(panics live)"
-  elif tags_of "$old" | grep -q "$KEEP_REPO:"; then
+  elif tags_of "$old" | grep -qE "$KEEP_ANY:"; then
     res CUJ-UNKEPT FAIL "the old id keeps a keep tag after the rebuild: $(tags_of "$old")"
-  elif ! tags_of "$new" | grep -q "$KEEP_REPO:$new"; then
+  elif ! tags_of "$new" | grep -qE "$KEEP_OWN:$new"; then
     res CUJ-UNKEPT FAIL "the new id has no keep tag: $(tags_of "$new")"
   else
     res CUJ-UNKEPT PASS "the old id's tags: '$(tags_of "$old")'; the new id's: $(tags_of "$new")"
@@ -1263,7 +1274,8 @@ s_MOVE() {
   res MOVE-TIME INFO "the test took $((SECONDS - began)) s (bound $MOVE_BOUND s)"
   local check line failed passed=1
   for check in MOVE-SETUP MOVE-FAIL-HANDOVER MOVE-FAIL-TAKE MOVE-TO-PODMAN MOVE-PODMAN-WRITES \
-    MOVE-FAIL-COUNT MOVE-FAIL-DEPLOY-SYSTEMD MOVE-TO-SYSTEMD MOVE-SYSTEMD-WRITES \
+    MOVE-FAIL-COUNT MOVE-FAIL-HANDOVER-PODMAN MOVE-FAIL-TAKE-SYSTEMD \
+    MOVE-FAIL-DEPLOY-SYSTEMD MOVE-TO-SYSTEMD MOVE-SYSTEMD-WRITES \
     MOVE-FAIL-DEPLOY-PODMAN MOVE-RESTART MOVE-NOTHING-LEFT; do
     line=$(grep -m1 -o "F43-CHECK|$check|.*" "$WORK/move.log" | cut -d'|' -f3-)
     failed=$(grep -m1 -o "F43-FAILED|$check|.*" "$WORK/move.log" | cut -d'|' -f3-)
@@ -1604,7 +1616,7 @@ s_CUJ() {
   # reference moves to the new id.
   if ! gate_wait t-deployed "$pid"; then
     res CUJ-HUB-KEEP FAIL "the test did not open the gate t-deployed: $(panics cuj)"
-  elif tags_of "$old" | grep -q "$KEEP_REPO:$old"; then
+  elif tags_of "$old" | grep -qE "$KEEP_OWN:$old"; then
     res CUJ-HUB-KEEP PASS "right after the deployments $old has the tags $(tags_of "$old")"
   else
     res CUJ-HUB-KEEP FAIL "$old has no keep tag after the deployments chose it: its tags are $(tags_of "$old")"
@@ -1646,7 +1658,7 @@ s_CUJ() {
     res CUJ-HUB-OLD-CONTAINER FAIL "the test did not open the gate t-restarted: $(panics cuj)"
   elif [ -z "$(on_image "$old" | tr -d ' ')" ]; then
     res CUJ-HUB-OLD-CONTAINER FAIL "no container runs on $old after the test started an instance of the old version ($(cat "$GATES/t-restarted"))"
-  elif ! tags_of "$old" | grep -q "$KEEP_REPO:$old"; then
+  elif ! tags_of "$old" | grep -qE "$KEEP_OWN:$old"; then
     res CUJ-HUB-OLD-CONTAINER FAIL "$old has lost its keep tag: $(tags_of "$old")"
   else
     res CUJ-HUB-OLD-CONTAINER PASS "on $old: $(on_image "$old"); its tags: $(tags_of "$old")"
@@ -1658,16 +1670,16 @@ s_CUJ() {
   # needs the id: up to five minutes.
   local waited=0
   if gate_wait t-unneeded "$pid"; then
-    while tags_of "$old" | grep -q "$KEEP_REPO:" && [ "$waited" -lt 300 ]; do
+    while tags_of "$old" | grep -qE "$KEEP_ANY:" && [ "$waited" -lt 300 ]; do
       sleep 5
       waited=$((waited + 5))
     done
   fi
   if [ ! -e "$GATES/t-unneeded" ]; then
     res CUJ-HUB-UNKEPT FAIL "the test did not open the gate t-unneeded: $(panics cuj)"
-  elif tags_of "$old" | grep -q "$KEEP_REPO:"; then
+  elif tags_of "$old" | grep -qE "$KEEP_ANY:"; then
     res CUJ-HUB-UNKEPT FAIL "$old keeps a keep tag $waited s after nothing needs it: $(tags_of "$old")"
-  elif ! tags_of "$new" | grep -q "$KEEP_REPO:$new"; then
+  elif ! tags_of "$new" | grep -qE "$KEEP_OWN:$new"; then
     res CUJ-HUB-UNKEPT FAIL "the new id has no keep tag: $(tags_of "$new")"
   else
     res CUJ-HUB-UNKEPT PASS "after $waited s the old id's tags: '$(tags_of "$old")'; the new id's: $(tags_of "$new")"

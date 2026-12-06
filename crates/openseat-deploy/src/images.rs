@@ -330,9 +330,9 @@ impl<S: openseat_store::repo::Store + 'static> crate::Deployer<S> {
     /// state, and each older id recorded under its name that a stored
     /// version or an environment still refers to, oldest first: the ids
     /// the kind keeps with a keep tag. Each id with the spaces whose
-    /// active version is on it, the retained versions on it and the
-    /// environments built on it. Ids recorded under a name no longer
-    /// configured follow, under that name, marked as not configured. The
+    /// active version is on it, apart from those the retained versions
+    /// on it, and the environments built on it. Ids recorded under a
+    /// name no longer configured follow, under that name, marked as not configured. The
     /// list starts no container: an id not examined yet is shown as such.
     /// A backend that cannot list its images fails the answer: what is
     /// not seen is never shown as gone.
@@ -352,7 +352,7 @@ impl<S: openseat_store::repo::Store + 'static> crate::Deployer<S> {
             os_version: row.os_version.clone(),
             arch: row.arch.clone(),
             spaces: used.active_spaces,
-            versions: used.versions,
+            versions: used.versions.saturating_sub(used.active_spaces),
             environments: used.environments,
         };
         let referred = |used: &openseat_store::model::ImageUseCount| {
@@ -400,7 +400,7 @@ impl<S: openseat_store::repo::Store + 'static> crate::Deployer<S> {
                                         .as_ref()
                                         .map_or_else(unknown, |p| p.arch.clone()),
                                     spaces: used.active_spaces,
-                                    versions: used.versions,
+                                    versions: used.versions.saturating_sub(used.active_spaces),
                                     environments: used.environments,
                                 }
                             }

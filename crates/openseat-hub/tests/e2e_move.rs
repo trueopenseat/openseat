@@ -4,13 +4,15 @@
 //! writes the data and reads it after each move: its files, their modes
 //! and times, its links, an empty directory and a nested file are
 //! unchanged, and every entry is the instance's own. Failures are made on
-//! purpose in both directions: at the hand-over (a pipe), at the take (a
-//! second hard link, refused by name), at the count (a pipe on `podman`),
-//! and after the take, when the deployment on the target fails (`fail-at`)
-//! and the undo gives the data back, from `systemd` and from `podman`.
-//! Each leaves the space on its source, serving, with its data. The Hub
-//! is stopped in the middle of a move and started again; the step that
-//! was cut off is repeated. After each move nothing of it is left: in the
+//! purpose in both directions: at the helper's hand-over (a pipe), at the
+//! `podman` take (a second hard link, refused by name), at the `podman`
+//! count (a pipe), at the `podman` hand-over past the count (a pipe the
+//! instance makes as it stops), at the helper's take (a directory it did
+//! not make), and after the take, when the deployment on the target fails
+//! (`fail-at`) and the undo gives the data back, from `systemd` and from
+//! `podman`. Each leaves the space on its source, serving, with its data.
+//! The Hub is killed while the `podman` take is cut off (its note says
+//! `take`) and started again; that take is repeated, then undone (C144(3)). After each move nothing of it is left: in the
 //! Hub's data directory, on the `systemd` side, and on the `podman` side
 //! (which only root can see: the script answers the test's questions).
 //! Every move and every request has a bound of time.
@@ -80,6 +82,18 @@ if os.path.exists(_marker):
             raise RuntimeError("fail-at: this instance refuses to start on this side, as the test asked")
 
 app = FastAPI()
+
+
+@app.on_event("shutdown")
+def at_stop():
+    # `pipe-at-stop`: the instance makes a pipe in the data as it stops,
+    # once. A count before the stop sees no pipe; the hand-over after it
+    # does.
+    marker = os.path.join(data(), "pipe-at-stop")
+    if os.path.lexists(marker):
+        os.unlink(marker)
+        if not os.path.lexists(at("a-pipe")):
+            os.mkfifo(at("a-pipe"), 0o600)
 
 
 def data():
@@ -207,6 +221,9 @@ def special(kind: str):
         os.mkfifo(at("a-pipe"), 0o600)
     elif kind == "hardlink":
         os.link(at("private.txt"), at("second-name"))
+    elif kind == "fifo-at-stop":
+        with open(at("pipe-at-stop"), "w") as f:
+            f.write("a pipe is made as the instance stops\n")
     elif kind == "socket":
         s = socket.socket(socket.AF_UNIX)
         s.bind(at("a-socket"))
@@ -218,7 +235,12 @@ def special(kind: str):
 
 @app.delete("/special/{kind}")
 def unspecial(kind: str):
-    name = {"fifo": "a-pipe", "hardlink": "second-name", "socket": "a-socket"}.get(kind)
+    name = {
+        "fifo": "a-pipe",
+        "fifo-at-stop": "pipe-at-stop",
+        "hardlink": "second-name",
+        "socket": "a-socket",
+    }.get(kind)
     if name is None:
         raise HTTPException(404)
     if os.path.lexists(at(name)):
@@ -789,18 +811,12 @@ fn rebuild(hub: &Hub, path: &str) -> serde_json::Value {
     }
 }
 
-/// MOVE-RESTART: a move from `sys` to `pod` with a large file, started
-/// through the API; the Hub is stopped once the move is past the hand-over
-/// (the take under way, or later), and started again. The restarted Hub
-/// takes up the move where its record says, repeating the step that was
-/// cut off. Wherever the move ends, the space serves there with its whole
-/// tree, and nothing of the move is left anywhere.
-fn restart_mid_move(hub: &mut Hub, data: &Path, id: &str) -> Result<String, String> {
-    let wrote = ask(hub, "POST", &format!("/big/{BIG_MIB}"))?;
-    let wanted = tree_without(hub, &[])?;
+/// Starts a move of the space to `to` through the API, as `admin
+/// rebuild` does; the path of its rebuild.
+fn start_move(hub: &Hub, to: &str) -> Result<String, String> {
     let body = serde_json::json!({
         "spaces": [SPACE],
-        "to_backend": "pod",
+        "to_backend": to,
         "allow_weaker": true,
     })
     .to_string();
@@ -817,69 +833,260 @@ fn restart_mid_move(hub: &mut Hub, data: &Path, id: &str) -> Result<String, Stri
             started.text()
         ));
     }
-    let rebuild_id = started.json()["id"].as_str().unwrap_or_default().to_owned();
-    let path = format!("/api/v1/admin/rebuilds/{rebuild_id}");
+    let id = started.json()["id"].as_str().unwrap_or_default().to_owned();
+    Ok(format!("/api/v1/admin/rebuilds/{id}"))
+}
+
+/// Whether the rebuild `now` has ended for its space: the rebuild runs
+/// no more, and the space's row is neither waiting nor deploying and has
+/// no phase of a move.
+fn move_ended(now: &serde_json::Value) -> bool {
+    let space = &now["spaces"][0];
+    let state = space["state"].as_str().unwrap_or_default();
+    now["state"] != "running"
+        && !matches!(state, "waiting" | "deploying")
+        && space["phase"].is_null()
+}
+
+/// The rebuild `path`, asked every `every` until its space's move has
+/// ended ([`move_ended`]), at most [`MOVE_BOUND`]; `look` sees each state
+/// on the way, and ends the wait with its error.
+fn until_moved(
+    hub: &Hub,
+    path: &str,
+    every: Duration,
+    mut look: impl FnMut(&serde_json::Value) -> Result<(), String>,
+) -> Result<serde_json::Value, String> {
     let deadline = Instant::now() + MOVE_BOUND;
-    let phase = loop {
-        let now = rebuild(hub, &path);
-        let space = &now["spaces"][0];
-        if let Some(phase @ ("handed_over" | "taken" | "deploying" | "giving_back")) =
-            space["phase"].as_str()
-        {
-            break phase.to_owned();
-        }
-        if now["state"] != "running"
-            || matches!(space["state"].as_str(), Some("succeeded" | "failed"))
-        {
-            return Err(format!(
-                "the move ended before the Hub could be stopped in the middle of it: {now}"
-            ));
+    loop {
+        let now = rebuild(hub, path);
+        look(&now)?;
+        if move_ended(&now) {
+            return Ok(now);
         }
         if Instant::now() > deadline {
             return Err(format!(
-                "the move did not reach its hand-over within {} s: {now}",
-                MOVE_BOUND.as_secs()
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    hub.stop();
-    hub.start();
-    let deadline = Instant::now() + MOVE_BOUND;
-    let done = loop {
-        let now = rebuild(hub, &path);
-        let state = now["spaces"][0]["state"].as_str().unwrap_or_default();
-        if now["state"] != "running" && !matches!(state, "waiting" | "deploying") {
-            break now;
-        }
-        if Instant::now() > deadline {
-            return Err(format!(
-                "the move did not end within {} s of the restart: {now} / the Hub's log: {}",
+                "the move did not end within {} s: {now} / the Hub's log: {}",
                 MOVE_BOUND.as_secs(),
                 hub.log()
             ));
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(every);
+    }
+}
+
+/// The word of the `podman` kind's note of the space's move, if there is
+/// a note.
+fn note_of(data: &Path, id: &str) -> Option<String> {
+    std::fs::read_to_string(data.join("podman-moves").join(id))
+        .ok()
+        .map(|word| word.trim().to_owned())
+}
+
+/// Whether `path` is there (a link not followed).
+fn there(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// MOVE-FAIL-HANDOVER-PODMAN: a failure of the `podman` kind's own
+/// hand-over, past the count (C144(3)). The instance makes a pipe in the
+/// data as it stops (`pipe-at-stop`): the count before the stop finds
+/// nothing to refuse, the hand-over of the stopped space refuses the pipe
+/// by name, and the undo starts the space on `pod` again, a new instance.
+fn failed_hand_over_podman(
+    hub: &Hub,
+    (data, id): (&Path, &str),
+    wanted: &serde_json::Value,
+) -> Result<String, String> {
+    let before = ask(hub, "GET", "/")?;
+    ask(hub, "POST", "/special/fifo-at-stop")?;
+    let moved = move_to(hub, "sys")?;
+    let said = moved.all();
+    let failed = said.contains(&format!("{SPACE}: failed"));
+    let named = said.contains("a-pipe");
+    let back = on(hub, "pod");
+    let after = ask(hub, "GET", "/")?;
+    let stopped = before["instance"] != after["instance"];
+    let made = tree_without(hub, &[])?["entries"]
+        .as_array()
+        .is_some_and(|e| e.iter().any(|e| e[0] == "a-pipe"));
+    let tree = same_tree(hub, wanted, &["a-pipe"]);
+    ask(hub, "DELETE", "/special/fifo")?;
+    ask(hub, "DELETE", "/special/fifo-at-stop")?;
+    let whole = same_tree(hub, wanted, &[]);
+    let left = left_nowhere(data, id, "pod");
+    match (failed && named && stopped && made, back, tree, whole, left) {
+        (true, Ok(back), Ok(_), Ok(whole), Ok(left)) => Ok(format!(
+            "the count passed, the instance made `a-pipe` as it stopped, and the hand-over of \
+             `pod` refused it by name; the space is {back}, a new instance; {whole}; {left}. \
+             The CLI said: {said}"
+        )),
+        (_, back, tree, whole, left) => Err(format!(
+            "failed: {failed}; named `a-pipe`: {named}; the instance stopped: {stopped}; the pipe \
+             made at the stop: {made}; on the source: {back:?}; tree: {tree:?}; after the pipe \
+             was removed: {whole:?}; left: {left:?}. The CLI said (status {}): {said} / the \
+             Hub's log: {}",
+            moved.code,
+            hub.log()
+        )),
+    }
+}
+
+/// MOVE-FAIL-TAKE-SYSTEMD: a failure of the helper's take (C144(3)). The
+/// test, as the Hub's user, makes the space's directory under `spaces/`
+/// on the `systemd` side, which the helper refuses because it did not
+/// make it. `pod` hands the data over (its neutral form is seen), the
+/// helper refuses to take it, and the undo gives it back to `pod`. The
+/// helper refuses its hand-over of the undo too while the directory is
+/// there; once the undo has tried, the test removes it, as an operator
+/// would, and the Hub's next try ends the undo.
+fn failed_take_systemd(
+    hub: &Hub,
+    (data, id): (&Path, &str),
+    wanted: &serde_json::Value,
+) -> Result<String, String> {
+    let home = data.join("spaces").join(id);
+    let neutral = data.join("moving").join(id);
+    std::fs::create_dir(&home).map_err(|e| format!("{}: {e}", home.display()))?;
+    let path = match start_move(hub, "sys") {
+        Ok(path) => path,
+        Err(e) => {
+            let _ = std::fs::remove_dir(&home);
+            return Err(e);
+        }
     };
+    let (mut phases, mut saw_neutral, mut removed) = (Vec::<String>::new(), false, None);
+    let done = until_moved(hub, &path, Duration::from_millis(20), |now| {
+        let space = &now["spaces"][0];
+        if let Some(phase) = space["phase"].as_str()
+            && phases.last().is_none_or(|p| p != phase)
+        {
+            phases.push(phase.to_owned());
+        }
+        saw_neutral |= there(&neutral);
+        let reason = space["reason"].as_str().unwrap_or_default();
+        let undoing = matches!(space["phase"].as_str(), Some("giving_back" | "given_back"));
+        if removed.is_none() && (undoing || reason.contains("tried")) {
+            std::fs::remove_dir(&home).map_err(|e| format!("{}: {e}", home.display()))?;
+            removed = Some(format!("{} (phase {})", one_line(reason), space["phase"]));
+        }
+        Ok(())
+    });
+    if removed.is_none() {
+        let _ = std::fs::remove_dir(&home);
+    }
+    let done = done?;
+    let log = hub.log();
+    let said = format!("{done}");
+    // The neutral form is there only once `pod`'s hand-over has ended;
+    // the refusal is the helper's own words.
+    let by_helper =
+        said.contains("not made by the helper") || log.contains("not made by the helper");
+    let back = on(hub, "pod");
+    let tree = same_tree(hub, wanted, &[]);
+    let left = left_nowhere(data, id, "pod");
+    match (saw_neutral && by_helper, back, tree, left) {
+        (true, Ok(back), Ok(tree), Ok(left)) => Ok(format!(
+            "`pod` handed the data over (phases {phases:?}), the helper refused to take it; the \
+             directory was removed at {}; the space is {back}; {tree}; {left}. The rebuild: {}",
+            removed.unwrap_or_else(|| "the end".to_owned()),
+            done["spaces"][0]
+        )),
+        (_, back, tree, left) => Err(format!(
+            "the neutral form seen: {saw_neutral}; refused by the helper's take: {by_helper} \
+             (phases {phases:?}); on the source: {back:?}; tree: {tree:?}; left: {left:?}. The \
+             rebuild: {done} / the Hub's log: {log}"
+        )),
+    }
+}
+
+/// MOVE-RESTART (C144(3)): a move from `sys` to `pod` with a large file,
+/// started through the API. The Hub is killed while `pod`'s take is cut
+/// off at a named phase: its note says `take` (the take began) and the
+/// neutral form is still there; after the kill the note still says
+/// `take`, so the take did not end in this process. The restarted Hub
+/// repeats exactly that take to its end (its log says so for the space),
+/// then undoes the move, since neither the space's record nor its active
+/// version names `pod`. The space serves on `sys` with its whole tree,
+/// and nothing of the move is left anywhere.
+fn restart_mid_move(hub: &mut Hub, data: &Path, id: &str) -> Result<String, String> {
+    let wrote = ask(hub, "POST", &format!("/big/{BIG_MIB}"))?;
+    let wanted = tree_without(hub, &[])?;
+    let path = start_move(hub, "pod")?;
+    let neutral = data.join("moving").join(id);
+    let deadline = Instant::now() + MOVE_BOUND;
+    let mut asked = Instant::now();
+    let mut words = Vec::<String>::new();
+    loop {
+        let word = note_of(data, id);
+        if let Some(word) = &word
+            && words.last() != Some(word)
+        {
+            words.push(word.clone());
+        }
+        if word.as_deref() == Some("take") && there(&neutral) {
+            break;
+        }
+        if asked.elapsed() > Duration::from_millis(200) {
+            let now = rebuild(hub, &path);
+            if move_ended(&now) {
+                return Err(format!(
+                    "the move ended before `pod`'s take could be cut off (notes seen: {words:?}): \
+                     {now}"
+                ));
+            }
+            asked = Instant::now();
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "`pod`'s take did not begin within {} s (notes seen: {words:?})",
+                MOVE_BOUND.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    hub.kill();
+    let cut = (note_of(data, id), there(&neutral));
+    if cut != (Some("take".to_owned()), true) {
+        return Err(format!(
+            "the kill came after the take ended: the note says {:?} and the neutral form is \
+             there: {}",
+            cut.0, cut.1
+        ));
+    }
+    let before = hub.log().len();
+    hub.start();
+    let done = until_moved(hub, &path, Duration::from_millis(500), |_| Ok(()))?;
+    let log = hub.log();
+    let since = log.get(before..).unwrap_or_default();
+    let repeated = since.lines().any(|line| {
+        line.contains(id)
+            && line.contains("the take this process did not see end was repeated to its end")
+    });
     let ended = space_record(hub)["backend"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    let result = on(hub, &ended)
-        .and_then(|where_| Ok((where_, same_tree(hub, &wanted, &[])?)))
-        .and_then(|(where_, same)| Ok((where_, same, left_nowhere(data, id, &ended)?)));
+    let result = if ended == "sys" {
+        on(hub, "sys")
+            .and_then(|where_| Ok((where_, same_tree(hub, &wanted, &[])?)))
+            .and_then(|(where_, same)| Ok((where_, same, left_nowhere(data, id, "sys")?)))
+    } else {
+        Err(format!("the space is on `{ended}`, not back on `sys`"))
+    };
     let removed = ask(hub, "DELETE", "/big");
-    match (result, removed) {
-        (Ok((where_, same, left)), Ok(_)) => Ok(format!(
-            "the Hub was stopped in the phase `{phase}` and started again; the move ended {} ({}): \
-             the space is {where_}; {same}, a file of {} bytes among them; {left}",
+    match (repeated, result, removed) {
+        (true, Ok((where_, same, left)), Ok(_)) => Ok(format!(
+            "the Hub was killed with the note `take` and the neutral form there (notes seen: \
+             {words:?}); the restarted Hub repeated the take to its end and undid the move ({}, \
+             {}): the space is {where_}; {same}, a file of {} bytes among them; {left}",
             done["spaces"][0]["state"], done["spaces"][0]["reason"], wrote["bytes"]
         )),
-        (result, removed) => Err(format!(
-            "stopped in the phase `{phase}`; the move ended: {done}; after it: {result:?}; the \
-             large file removed: {:?} / the Hub's log: {}",
-            removed.map(|_| ()),
-            hub.log()
+        (repeated, result, removed) => Err(format!(
+            "killed with the note `take`; the restarted Hub said the take was repeated: \
+             {repeated}; the move ended: {done}; after it: {result:?}; the large file removed: \
+             {:?} / the Hub's log since the restart: {since}",
+            removed.map(|_| ())
         )),
     }
 }
@@ -1011,6 +1218,16 @@ fn a_space_with_data_moves_from_systemd_to_podman_and_back_unchanged() {
             }
             Ok(result)
         });
+        // MOVE-FAIL-HANDOVER-PODMAN: past the count, the `podman` kind's
+        // own hand-over refuses; the undo starts the space on `pod` again.
+        checks.check("MOVE-FAIL-HANDOVER-PODMAN", || {
+            failed_hand_over_podman(&hub, at, &wanted)
+        });
+        // MOVE-FAIL-TAKE-SYSTEMD: the helper refuses its take; the undo
+        // gives the data back to `pod`.
+        checks.check("MOVE-FAIL-TAKE-SYSTEMD", || {
+            failed_take_systemd(&hub, at, &wanted)
+        });
         // MOVE-FAIL-DEPLOY-SYSTEMD: the helper takes the data, the
         // deployment on `sys` fails; the undo hands it over again and
         // `pod` takes it back.
@@ -1061,11 +1278,11 @@ fn a_space_with_data_moves_from_systemd_to_podman_and_back_unchanged() {
             sides.clone()?;
             failed_deployment(&hub, at, "pod", "sys", "container", &wanted)
         });
-        // MOVE-RESTART: the Hub stopped in the middle of a move and
-        // started again; the step that was cut off is repeated.
+        // MOVE-RESTART: the Hub killed while `pod`'s take is cut off, and
+        // started again; that take is repeated, then the move undone.
         checks.check("MOVE-RESTART", || restart_mid_move(&mut hub, &data, &id));
     } else {
-        for name in &LATER[3..10] {
+        for name in &LATER[3..12] {
             checks.not_reached(name, "MOVE-TO-PODMAN failed");
         }
     }
@@ -1089,12 +1306,14 @@ fn a_space_with_data_moves_from_systemd_to_podman_and_back_unchanged() {
 
 /// The checks after MOVE-SETUP, in order; from the fourth on they need
 /// MOVE-TO-PODMAN. MOVE-NOTHING-LEFT runs in any case.
-const LATER: [&str; 11] = [
+const LATER: [&str; 13] = [
     "MOVE-FAIL-HANDOVER",
     "MOVE-FAIL-TAKE",
     "MOVE-TO-PODMAN",
     "MOVE-PODMAN-WRITES",
     "MOVE-FAIL-COUNT",
+    "MOVE-FAIL-HANDOVER-PODMAN",
+    "MOVE-FAIL-TAKE-SYSTEMD",
     "MOVE-FAIL-DEPLOY-SYSTEMD",
     "MOVE-TO-SYSTEMD",
     "MOVE-SYSTEMD-WRITES",

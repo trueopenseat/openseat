@@ -158,7 +158,10 @@ pub const SUBID_COUNT: u32 = 65536;
 /// Where the set-up starts to look for a free subordinate range: the
 /// range starts at this number plus a multiple of [`SUBID_COUNT`] (C70).
 pub const SUBID_FLOOR: u32 = 1_000_000;
-/// The tag that keeps an image a stored version needs (C81).
+/// The old form of the tag that keeps an image a stored version needs
+/// (C81). Since C144 the tag also names the installation:
+/// `localhost/openseat/keep/<installation>:<id>`; a recorded tag of this
+/// form is replaced at the next start.
 pub const KEEP_TAG_PREFIX: &str = "localhost/openseat/keep:";
 /// The Podman version every experiment ran on (C100). The 4.9 series is
 /// accepted.

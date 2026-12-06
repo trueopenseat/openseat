@@ -318,6 +318,7 @@ struct Inner {
     cut: std::collections::BTreeSet<SpaceId>,
     /// Hand-overs refused at their last check, after the walk (C119).
     refused_at_the_end: std::collections::BTreeSet<SpaceId>,
+    unmovable: BTreeMap<SpaceId, String>,
     /// The spaces whose next take is cut off after its rename, once.
     cut_takes: std::collections::BTreeSet<SpaceId>,
     /// The spaces taken part-way here: the tree is the space's data
@@ -434,6 +435,7 @@ impl FakeBackend {
                 moving: Arc::new(Mutex::new(Neutral::default())),
                 cut: std::collections::BTreeSet::new(),
                 refused_at_the_end: std::collections::BTreeSet::new(),
+                unmovable: BTreeMap::new(),
                 cut_takes: std::collections::BTreeSet::new(),
                 taking: std::collections::BTreeSet::new(),
                 busy: BTreeMap::new(),
@@ -636,6 +638,19 @@ impl FakeBackend {
         self.lock().refused_at_the_end.insert(space);
     }
 
+    /// Puts an entry the move's rules refuse (such as a pipe) in the
+    /// space's tree here, until cleared with `None`: as the helper's walk,
+    /// the hand-over refuses it before anything changes, and so does a
+    /// take that would confirm the data here, since it walks the same tree
+    /// by the same rules.
+    pub fn set_unmovable(&self, space: SpaceId, entry: Option<&str>) {
+        let mut inner = self.lock();
+        match entry {
+            Some(entry) => inner.unmovable.insert(space, entry.to_owned()),
+            None => inner.unmovable.remove(&space),
+        };
+    }
+
     /// Cuts the next take of the space here off after its rename, as a
     /// helper whose walk was stopped (C121): the tree is the space's data
     /// directory, its top still the space's user's, the mark `taking` is
@@ -762,8 +777,14 @@ impl FakeBackend {
                 Ok(fake_space_data(space))
             }
             // Taken before, or cut off after the rename: finished, or
-            // confirmed.
+            // confirmed, by a walk of the tree here.
             (false, true) => {
+                if let Some(entry) = inner.unmovable.get(&space) {
+                    return Err(crate::error::refused(
+                        "`take_space`",
+                        format!("`{entry}` is a pipe, which a move does not carry"),
+                    ));
+                }
                 inner.taking.remove(&space);
                 Ok(fake_space_data(space))
             }
@@ -1731,6 +1752,15 @@ impl Backend for FakeBackend {
             let mut inner = self.lock();
             let here = inner.spaces.contains(&space);
             match (here, moving.files.contains_key(&space)) {
+                (true, false) if inner.unmovable.contains_key(&space) => {
+                    return Err(crate::error::refused(
+                        "`hand_over_space`",
+                        format!(
+                            "`{}` is a pipe, which a move does not carry",
+                            inner.unmovable[&space]
+                        ),
+                    ));
+                }
                 (true, false) => {
                     let files = inner.space_files.remove(&space).unwrap_or_default();
                     inner.spaces.retain(|s| *s != space);

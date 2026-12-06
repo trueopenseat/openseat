@@ -382,24 +382,46 @@ pub fn judge(
     })
 }
 
-/// The repository of the keep tags (§5, C81): `localhost/openseat/keep:<id>`
-/// for each image id a stored version or environment needs, so that the
-/// operator's `podman image prune`, which removes only images without a
-/// tag and without a container, leaves it.
+/// The root of the keep tags' repositories (§5, C81, C144(2)). Each
+/// installation keeps an image id `<id>` that a stored version or
+/// environment needs with the tag `localhost/openseat/keep/<installation>:<id>`
+/// (its own repository, [`keep_repo`]), so that the operator's
+/// `podman image prune`, which removes only images without a tag and
+/// without a container, leaves it. Two installations that share a runtime
+/// user each keep and remove only their own tag, also for the same id.
+///
+/// `localhost/openseat/keep:<id>` itself is the old form, from before
+/// C144: an installation replaces each one it recorded (see
+/// [`KEEP_RECORD`]) by its own form, adding the new tag before it removes
+/// the old one.
 pub const KEEP_REPO: &str = "localhost/openseat/keep";
 
-/// The keep tag of `id`, as Podman lists it among an image's names.
-pub fn keep_tag(id: &str) -> String {
+/// The repository of the keep tags of the installation `installation`
+/// (its label, `hub-<32 hexadecimal digits>`).
+pub fn keep_repo(installation: &str) -> String {
+    format!("{KEEP_REPO}/{installation}")
+}
+
+/// The keep tag of `id` for `installation`, as Podman lists it among an
+/// image's names.
+pub fn keep_tag(installation: &str, id: &str) -> String {
+    format!("{}:{id}", keep_repo(installation))
+}
+
+/// The keep tag of `id` in the old form, from before C144(2).
+pub fn old_keep_tag(id: &str) -> String {
     format!("{KEEP_REPO}:{id}")
 }
 
 /// The file, in the images' directory of the backend, that lists the ids
-/// this installation gave a keep tag (C141(2)). Only those tags are ever
-/// removed: a keep tag of another installation, or of an earlier
-/// database, is left.
+/// this installation gave a keep tag of the old form (C141(2)), before
+/// the tags carried the installation (C144(2)). Only those old tags are
+/// ever removed, each once its id has the new tag or is no longer needed:
+/// an old tag of another installation, or of an earlier database, is
+/// left. Nothing is added to it any more.
 pub const KEEP_RECORD: &str = "keep-tags.json";
 
-/// The record of the keep tags this installation added.
+/// The record of the keep tags of the old form this installation added.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeepRecord {
     /// The ids, each once, in order.
@@ -438,20 +460,33 @@ pub fn write_keep_record(dir: &Path, record: &KeepRecord) -> std::io::Result<()>
     )
 }
 
-/// What one pass of the keep tags does (piece 4.3-I, C141), from the ids
-/// the records say are needed, the ids this installation tagged, and the
-/// runtime's list of images.
+/// One keep tag to remove: the image it is on, its repository and its
+/// tag (an image id).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Untag {
+    pub image: String,
+    pub repo: String,
+    pub tag: String,
+}
+
+/// What one pass of the keep tags does (piece 4.3-I, C141, C144), from
+/// the ids the records say are needed, the ids this installation tagged
+/// in the old form, and the runtime's list of images.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeepPass {
-    /// Needed ids in the list without their keep tag: tagged (a repair:
-    /// the tag is added when the id is chosen).
+    /// Needed ids in the list without this installation's keep tag:
+    /// tagged (a repair: the tag is added when the id is chosen).
     pub tag: Vec<String>,
-    /// `(image id, tag)` of each keep tag this installation added that
-    /// names an id no longer needed, or another id than the image's own:
-    /// removed.
-    pub untag: Vec<(String, String)>,
-    /// `(image id, tag)` of each keep tag this installation did not add
-    /// and that names no needed id: left as it is, and named.
+    /// Needed ids whose recorded old-form tag is replaced: removed only
+    /// once the id has this installation's tag (C144(2)).
+    pub migrate: Vec<String>,
+    /// Keep tags of this installation (and recorded old-form ones) that
+    /// name an id no longer needed, or another id than the image's own:
+    /// removed. Never while the records need no id at all (IF4).
+    pub untag: Vec<Untag>,
+    /// `(image id, tag)` of each old-form keep tag this installation did
+    /// not record: left as it is, and named. Tags of other installations'
+    /// own repositories are theirs and not looked at.
     pub foreign: Vec<(String, String)>,
     /// Needed ids in the list.
     pub present: Vec<String>,
@@ -460,14 +495,18 @@ pub struct KeepPass {
     pub unlisted: Vec<String>,
 }
 
-/// The pass for `needed` ids, the `recorded` ids this installation
-/// tagged, and the runtime's `listed` images. `needed` is `None` when the
-/// records cannot tell: then nothing is removed, and nothing is tagged.
-/// Ids that are not image ids are left out: they cannot name a tag.
+/// The pass for `needed` ids, the ids `recorded` with an old-form tag,
+/// the runtime's `listed` images and the `installation`'s label. `needed`
+/// is `None` when the records cannot tell: then nothing is removed, and
+/// nothing is tagged. An empty `needed` removes nothing either: a Hub
+/// opened on an empty or another database must not remove the tags its
+/// data directory's installation added (IF4). Ids that are not image ids
+/// are left out: they cannot name a tag.
 pub fn keep_pass(
     needed: Option<&[String]>,
     recorded: &BTreeSet<String>,
     listed: &[api::ImageSummary],
+    installation: &str,
 ) -> KeepPass {
     let told = needed.is_some();
     let needed: BTreeSet<&str> = needed
@@ -476,7 +515,10 @@ pub fn keep_pass(
         .map(String::as_str)
         .filter(|id| is_image_id(id))
         .collect();
-    let prefix = format!("{KEEP_REPO}:");
+    let removes = told && !needed.is_empty();
+    let own_repo = keep_repo(installation);
+    let own = format!("{own_repo}:");
+    let old = format!("{KEEP_REPO}:");
     let mut pass = KeepPass::default();
     let mut seen = BTreeSet::new();
     for image in listed {
@@ -486,23 +528,40 @@ pub fn keep_pass(
             .chain(&image.names)
             .map(String::as_str)
             .collect();
+        let wanted = needed.contains(image.id.as_str());
         for name in &names {
-            let Some(kept) = name.strip_prefix(&prefix) else {
-                continue;
-            };
-            if kept == image.id && needed.contains(kept) {
-                continue;
-            }
-            let pair = (image.id.clone(), kept.to_owned());
-            if told && recorded.contains(kept) {
-                pass.untag.push(pair);
-            } else if !recorded.contains(kept) {
-                pass.foreign.push(pair);
+            if let Some(kept) = name.strip_prefix(&own) {
+                if kept == image.id && wanted {
+                    continue;
+                }
+                if removes {
+                    pass.untag.push(Untag {
+                        image: image.id.clone(),
+                        repo: own_repo.clone(),
+                        tag: kept.to_owned(),
+                    });
+                }
+            } else if let Some(kept) = name.strip_prefix(&old) {
+                if !recorded.contains(kept) {
+                    if !wanted || kept != image.id {
+                        pass.foreign.push((image.id.clone(), kept.to_owned()));
+                    }
+                } else if kept == image.id && wanted {
+                    if told {
+                        pass.migrate.push(image.id.clone());
+                    }
+                } else if removes {
+                    pass.untag.push(Untag {
+                        image: image.id.clone(),
+                        repo: KEEP_REPO.to_owned(),
+                        tag: kept.to_owned(),
+                    });
+                }
             }
         }
-        if needed.contains(image.id.as_str()) && seen.insert(image.id.clone()) {
+        if wanted && seen.insert(image.id.clone()) {
             pass.present.push(image.id.clone());
-            if !names.contains(keep_tag(&image.id).as_str()) {
+            if !names.contains(keep_tag(installation, &image.id).as_str()) {
                 pass.tag.push(image.id.clone());
             }
         }
@@ -1019,10 +1078,14 @@ mod tests {
         assert!(differs(&record, &now).unwrap().contains("tools"));
     }
 
-    /// [4.3-I] The keep tags' pass: a needed id without its tag is
-    /// tagged; a keep tag of an id no longer needed, or naming another id
-    /// than its image's, is removed; a needed id the list does not show is
-    /// looked up by itself; what is not an image id names no tag.
+    /// [4.3-I, C144(2)] The keep tags' pass: a needed id without this
+    /// installation's tag is tagged; its tag of an id no longer needed, or
+    /// naming another id than its image's, is removed; another
+    /// installation's tag on the same id is not looked at; a recorded tag
+    /// of the old form is replaced (tagged anew, then removed) or removed;
+    /// an old-form tag not recorded is left and named; a needed id the list
+    /// does not show is looked up by itself; what is not an image id names
+    /// no tag; an empty list of ids removes nothing (IF4).
     #[test]
     fn the_keep_tags_follow_the_ids_needed() {
         let (a, b, c, d) = (
@@ -1031,15 +1094,20 @@ mod tests {
             "c".repeat(64),
             "d".repeat(64),
         );
+        let me = "hub-0123456789abcdef0123456789abcdef";
+        let other = "hub-fedcba9876543210fedcba9876543210";
         let image = |id: &str, names: &[String]| api::ImageSummary {
             id: id.to_owned(),
             repo_tags: names.to_vec(),
             ..api::ImageSummary::default()
         };
         let listed = vec![
-            image(&a, &["localhost/py:1".to_owned()]),
-            image(&b, &[keep_tag(&b)]),
-            image(&c, &[keep_tag(&c), keep_tag(&a)]),
+            image(&a, &["localhost/py:1".to_owned(), keep_tag(other, &a)]),
+            image(&b, &[keep_tag(me, &b), keep_tag(other, &b)]),
+            image(
+                &c,
+                &[keep_tag(me, &c), keep_tag(me, &a), keep_tag(other, &c)],
+            ),
         ];
         let needed = vec![
             a.clone(),
@@ -1047,37 +1115,59 @@ mod tests {
             d.clone(),
             "sha256:nonsense".to_owned(),
         ];
-        // `a`'s tag on `c` and `c`'s own were added here; `b`'s too.
-        let recorded: BTreeSet<String> = [a.clone(), b.clone(), c.clone()].into();
-        let pass = keep_pass(Some(&needed), &recorded, &listed);
+        let none = BTreeSet::new();
+        let pass = keep_pass(Some(&needed), &none, &listed, me);
         assert_eq!(pass.tag, std::slice::from_ref(&a));
         assert_eq!(pass.present, [a.clone(), b.clone()]);
         assert_eq!(pass.unlisted, std::slice::from_ref(&d));
-        assert_eq!(pass.untag, [(c.clone(), a.clone()), (c.clone(), c.clone())]);
-        assert!(pass.foreign.is_empty());
-        // Nothing needed: every recorded keep tag goes, and nothing is
-        // tagged.
-        let none = keep_pass(Some(&[]), &recorded, &listed);
-        assert!(none.tag.is_empty() && none.present.is_empty());
-        assert_eq!(none.untag.len(), 3);
-        // C141(2): a keep tag this installation did not add is left and
-        // named, needed or not; one it added stays while needed.
-        let only_b: BTreeSet<String> = [b.clone()].into();
-        let pass = keep_pass(Some(std::slice::from_ref(&b)), &only_b, &listed);
-        assert!(pass.untag.is_empty(), "{pass:?}");
+        let untag = |image: &str, tag: &str| Untag {
+            image: image.to_owned(),
+            repo: keep_repo(me),
+            tag: tag.to_owned(),
+        };
+        assert_eq!(pass.untag, [untag(&c, &a), untag(&c, &c)]);
+        assert!(pass.foreign.is_empty() && pass.migrate.is_empty());
+        // The other installation's pass, with the same ids: its own tags
+        // only.
+        let theirs = keep_pass(Some(std::slice::from_ref(&b)), &none, &listed, other);
+        assert!(theirs.untag.iter().all(|u| u.repo == keep_repo(other)));
+        assert_eq!(theirs.untag.len(), 2, "{theirs:?}");
+        // Nothing needed, or records that cannot tell: nothing is removed
+        // or added.
+        for unsure in [
+            keep_pass(Some(&[]), &none, &listed, me),
+            keep_pass(None, &none, &listed, me),
+        ] {
+            assert!(
+                unsure.untag.is_empty() && unsure.tag.is_empty() && unsure.migrate.is_empty(),
+                "{unsure:?}"
+            );
+        }
+        // The old form: recorded and needed, replaced; recorded and not
+        // needed, removed; not recorded, left and named.
+        let old = vec![
+            image(&a, &[old_keep_tag(&a)]),
+            image(&b, &[old_keep_tag(&b)]),
+            image(&c, &[old_keep_tag(&c)]),
+        ];
+        let recorded: BTreeSet<String> = [a.clone(), b.clone()].into();
+        let pass = keep_pass(Some(std::slice::from_ref(&a)), &recorded, &old, me);
+        assert_eq!(pass.migrate, std::slice::from_ref(&a));
+        assert_eq!(pass.tag, std::slice::from_ref(&a));
         assert_eq!(
-            pass.foreign,
-            [(c.clone(), a.clone()), (c.clone(), c.clone())]
+            pass.untag,
+            [Untag {
+                image: b.clone(),
+                repo: KEEP_REPO.to_owned(),
+                tag: b.clone()
+            }]
         );
-        let pass = keep_pass(Some(&[]), &only_b, &listed);
-        assert_eq!(pass.untag, [(b.clone(), b.clone())]);
-        // The records cannot tell: nothing is removed or added.
-        let unsure = keep_pass(None, &recorded, &listed);
-        assert!(
-            unsure.untag.is_empty() && unsure.tag.is_empty(),
-            "{unsure:?}"
+        assert_eq!(pass.foreign, [(c.clone(), c.clone())]);
+        assert_eq!(
+            keep_tag(me, &a),
+            format!("localhost/openseat/keep/{me}:{a}")
         );
-        assert_eq!(keep_tag(&a), format!("localhost/openseat/keep:{a}"));
+        assert_eq!(old_keep_tag(&a), format!("localhost/openseat/keep:{a}"));
     }
 
     /// [4.3-I] `detect-interpreters --image`: each interpreter that ran,

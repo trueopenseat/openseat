@@ -47,7 +47,10 @@
 //! first repeated to its end when this process did not see it succeed,
 //! then `giving_back` is stored and the target hands the data over, then
 //! `given_back` is stored and the source takes it. A repeated undo starts
-//! from the phase stored last.
+//! from the phase stored last. A hand-over the source refuses again
+//! changed nothing: the source only confirms its data, and when it refuses
+//! that too by the same rules, its data directory there and not empty
+//! ends the undo.
 //!
 //! An operation counts as ended only when it succeeded (C119). The undo
 //! goes on past a repeat that failed only when the error says that the
@@ -1178,12 +1181,22 @@ impl<S: Store + 'static> Deployer<S> {
         let backends = &inner.backends;
         match phase.as_deref() {
             Some(HANDED_OVER) => {
+                // A hand-over the source refuses again changed nothing:
+                // the data is with the source, which only confirms it. The
+                // phase stays, so that a repeated undo asks again.
+                let mut kept = false;
                 if repeat {
                     let repeated = backends.hand_over_space(from, space).await;
+                    kept = matches!(&repeated, Err(e) if matches!(
+                        openseat_exec::error::Error::of(e),
+                        Some(openseat_exec::error::Error::Refused(_))
+                    ));
                     self.repeated(space, "hand-over", repeated)?;
                 }
-                self.undo_phase(space, GIVEN_BACK).await?;
-                self.take_back(from, space).await?;
+                if !kept {
+                    self.undo_phase(space, GIVEN_BACK).await?;
+                }
+                self.take_back(from, space, kept).await?;
             }
             Some(TAKEN | DEPLOYING | GIVING_BACK) => {
                 if repeat && phase.as_deref() == Some(TAKEN) {
@@ -1195,10 +1208,10 @@ impl<S: Store + 'static> Deployer<S> {
                 }
                 backends.hand_over_space(to, space).await?;
                 self.undo_phase(space, GIVEN_BACK).await?;
-                self.take_back(from, space).await?;
+                self.take_back(from, space, false).await?;
             }
             Some(GIVEN_BACK) => {
-                self.take_back(from, space).await?;
+                self.take_back(from, space, false).await?;
             }
             _ => {}
         }
@@ -1272,15 +1285,35 @@ impl<S: Store + 'static> Deployer<S> {
     /// refuses and a hand-over finishes. In every other case of a refused
     /// take the hand-over confirms, or refuses, and changes nothing
     /// (C119, piece 4.3-J).
-    async fn take_back(&self, from: &str, space: SpaceId) -> Result<()> {
+    ///
+    /// `own`: the undo of a hand-over the source refused again, so the
+    /// data never left it. A source whose take (which confirms the data in place by
+    /// walking it) and hand-over both refuse the tree, and whose data
+    /// directory is there and not empty, holds its data where it was: the
+    /// refused hand-over changed nothing, and the entry it refuses (such
+    /// as a pipe) stays the space's. Without this the undo of a hand-over
+    /// refused by the move's rules was tried again without end.
+    async fn take_back(&self, from: &str, space: SpaceId, own: bool) -> Result<()> {
         use openseat_exec::error::Error as Kind;
         let backends = &self.inner.backends;
+        let refused = |e: &Error| matches!(Kind::of(e), Some(Kind::Refused(_)));
         match backends.take_space(from, space).await {
             Ok(_) => Ok(()),
-            Err(e) if matches!(Kind::of(&e), Some(Kind::Refused(_))) => {
+            Err(e) if refused(&e) => {
                 tracing::info!(space = %space, backend = %from, "the source refused to take the data back: {}; its hand-over is asked first", e.message);
-                backends.hand_over_space(from, space).await?;
-                backends.take_space(from, space).await.map(|_| ())
+                match backends.hand_over_space(from, space).await {
+                    Ok(()) => backends.take_space(from, space).await.map(|_| ()),
+                    Err(h) if own && refused(&h) => {
+                        match backends.space_data_empty_on(from, space).await {
+                            Ok(false) => {
+                                tracing::info!(space = %space, backend = %from, "the source refuses to hand over its data as it refuses to take it: {}; its data directory is there and not empty, so the data never left it", h.message);
+                                Ok(())
+                            }
+                            _ => Err(h),
+                        }
+                    }
+                    Err(h) => Err(h),
+                }
             }
             Err(e) => Err(e),
         }
@@ -1292,6 +1325,9 @@ impl<S: Store + 'static> Deployer<S> {
     fn repeated(&self, space: SpaceId, what: &str, result: Result<()>) -> Result<()> {
         match result {
             Ok(()) => {
+                // Said, so that the operator (and the real test, C144(3))
+                // sees which step was finished again.
+                tracing::info!(space = %space, "the {what} this process did not see end was repeated to its end before the undo");
                 self.set_op_ended(space, true);
                 Ok(())
             }

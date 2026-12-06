@@ -2054,10 +2054,12 @@ this code: the backend asks about the image itself after such an answer,
 and only the image's own "not found" makes it `backend.image_missing`.
 
 The backend keeps each id with a tag of its own,
-`localhost/openseat/keep:<id>`, from the moment a deployment chooses it
-and at every start on it, so that `podman image prune` leaves it. It
-removes only the keep tags it recorded in `<data dir>/podman-images/keep-tags.json`;
-`openseat-hub check` names keep tags it did not add, which stay.
+`localhost/openseat/keep/<installation>:<id>`, from the moment a
+deployment chooses it and at every start on it, so that
+`podman image prune` leaves it. It removes only tags in its own
+installation's name, and old-form tags (`localhost/openseat/keep:<id>`)
+it recorded in `<data dir>/podman-images/keep-tags.json`;
+`openseat-hub check` names old-form keep tags it did not add, which stay.
 At each housekeeping (at the start, then every hour) it says in its log
 which needed ids are gone. A space whose active version is on such an id
 shows `platform_changed` with the detail `image_missing`.
