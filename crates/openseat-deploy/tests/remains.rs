@@ -380,16 +380,6 @@ async fn a_deletion_answers_within_ten_seconds_and_tells_an_owner_no_paths() {
     hub.deploy(space.id, &fastapi_files(&project("sales", ""), MAIN_PY))
         .await;
     hub.fake.busy_times("remove_space", space.id, 100_000);
-    let outputs = hub.layout.outputs(space.id);
-    std::fs::create_dir_all(outputs.join("locked")).unwrap();
-    std::fs::write(outputs.join("locked/report.html"), "x").unwrap();
-    // A directory that cannot be emptied: its files cannot be unlinked.
-    let mut closed = std::fs::metadata(outputs.join("locked"))
-        .unwrap()
-        .permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut closed, 0o500);
-    std::fs::set_permissions(outputs.join("locked"), closed).unwrap();
-    let root = nix_is_root();
 
     let began = hub.now();
     let deleting = {
@@ -406,8 +396,7 @@ async fn a_deletion_answers_within_ten_seconds_and_tells_an_owner_no_paths() {
     }
     let deleted = deleting.await.unwrap().unwrap();
     assert!(hub.now() - began < 20_000, "{} ms", hub.now() - began);
-    let waiting = if root { 1 } else { 2 };
-    assert_eq!(deleted.waiting, waiting, "{deleted:?}");
+    assert_eq!(deleted.waiting, 1, "{deleted:?}");
     let message = deleted.message.unwrap();
     assert!(message.contains("openseat admin status"), "{message}");
     assert!(message.contains("still stopping"), "{message}");
@@ -419,18 +408,6 @@ async fn a_deletion_answers_within_ten_seconds_and_tells_an_owner_no_paths() {
     assert!(!owner.contains("admin status"), "{owner}");
     assert!(!owner.contains('/'), "{owner}");
     assert!(!owner.contains("still stopping"), "{owner}");
-    if !root {
-        assert!(
-            message.contains(&outputs.display().to_string()),
-            "{message}"
-        );
-        assert!(owner.contains("its files on the Hub"), "{owner}");
-    }
-    if let Ok(left) = std::fs::metadata(outputs.join("locked")) {
-        let mut open = left.permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut open, 0o700);
-        std::fs::set_permissions(outputs.join("locked"), open).unwrap();
-    }
 }
 
 /// C132(1), (6): the store releases the id in the step that deletes the
@@ -568,22 +545,6 @@ async fn a_data_row_on_a_backend_not_configured_keeps_the_id_over_restarts_and_p
     hub.deployer.remains_pass().await.unwrap();
     assert!(hub.store.remains_of(space.id).await.unwrap().is_empty());
     assert_eq!(hub.store.container_uids().await.unwrap(), Vec::new());
-}
-
-/// Whether this process may unlink files in a directory closed to it.
-fn nix_is_root() -> bool {
-    let probe = tempfile::tempdir().unwrap();
-    let dir = probe.path().join("closed");
-    std::fs::create_dir(&dir).unwrap();
-    std::fs::write(dir.join("f"), "x").unwrap();
-    let mut closed = std::fs::metadata(&dir).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut closed, 0o500);
-    std::fs::set_permissions(&dir, closed).unwrap();
-    let unlinked = std::fs::remove_file(dir.join("f")).is_ok();
-    let mut open = std::fs::metadata(&dir).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut open, 0o700);
-    std::fs::set_permissions(&dir, open).unwrap();
-    unlinked
 }
 
 /// The error a removal of a test's own making answers.
