@@ -15,7 +15,7 @@ use openseat_exec::set::{BackendState, Backends, Budget, MemoryRecords, Named, R
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId, VersionId};
 use openseat_types::plan::EnvironmentPlan;
-use openseat_types::spec::{InstanceSpec, RunSpec};
+use openseat_types::spec::{InstanceSpec, RunEnd, RunSpec, RunStatus};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -1162,14 +1162,113 @@ async fn a_backend_stopped_while_a_start_is_under_way_has_it_stopped_at_once() {
             fake.push_run_behaviour(RunBehaviour::Hangs);
             let spec = run_spec(space, version);
             inner.set_run(spec.run_id, version);
-            assert_eq!(refusal(set.start_run(spec.clone()).await), stopped);
+            // A run that started is stopped, and answered as one that
+            // started: its caller stores the end before anything removes
+            // it (C136(1), C128(5)).
+            let err = set.start_run(spec.clone()).await.unwrap_err();
+            assert_eq!(err.code, Error::from(stopped).code, "{err}");
+            assert!(openseat_exec::error::started_and_stopped(&err), "{err}");
+            assert!(!openseat_exec::error::refused_before_start(&err), "{err}");
             assert!(fake.running_runs().is_empty(), "{:?}", fake.calls());
+            assert!(
+                fake.removed_runs().is_empty(),
+                "nothing is removed before the end is stored: {:?}",
+                fake.calls()
+            );
         } else {
             let spec = instance_spec(space, version);
             assert_eq!(refusal(set.start(spec).await), stopped);
             assert_eq!(fake.instance_count(), 0, "{:?}", fake.calls());
         }
     }
+}
+
+/// Records whose backend state cannot be read from the second look on:
+/// a store that fails, or closes as the Hub stops, right after a start.
+struct UnreadableAfterStart {
+    inner: Arc<MemoryRecords>,
+    looks: std::sync::atomic::AtomicUsize,
+}
+
+impl Records for UnreadableAfterStart {
+    fn space(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<String>, Error>> {
+        self.inner.space(space)
+    }
+    fn record_space<'a>(
+        &'a self,
+        space: SpaceId,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<String, Error>> {
+        self.inner.record_space(space, name)
+    }
+    fn version(&self, version: VersionId) -> BoxFuture<'_, Result<Option<String>, Error>> {
+        self.inner.version(version)
+    }
+    fn run(&self, run: RunId) -> BoxFuture<'_, Result<Option<String>, Error>> {
+        self.inner.run(run)
+    }
+    fn environment<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<String>, Error>> {
+        self.inner.environment(key)
+    }
+    fn state<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<BackendState>, Error>> {
+        let look = self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if look > 0 {
+            return Box::pin(async {
+                Err(Error::new(
+                    ErrorCode::StorageDatabaseUnavailable,
+                    "the test's store is closed",
+                ))
+            });
+        }
+        self.inner.state(name)
+    }
+}
+
+/// A store error right after a run started does not stop or remove the
+/// run: it goes on, and ends by itself with its own result (C136(1)).
+#[tokio::test]
+async fn a_run_that_started_goes_on_when_the_state_cannot_be_read_after_its_start() {
+    let fake = FakeBackend::new();
+    let inner = Arc::new(MemoryRecords::new());
+    let space = SpaceId::new();
+    let version = VersionId::new();
+    inner.set_space(space, "b");
+    inner.set_version(version, "b");
+    let set = Backends::new(
+        vec![Named {
+            name: "b".into(),
+            required: Vec::new(),
+            backend: Arc::new(fake.clone()),
+        }],
+        "b",
+        Arc::new(UnreadableAfterStart {
+            inner: inner.clone(),
+            looks: Default::default(),
+        }),
+    )
+    .unwrap();
+    fake.push_run_behaviour(RunBehaviour::Hangs);
+    let spec = run_spec(space, version);
+    inner.set_run(spec.run_id, version);
+    let run = set.start_run(spec.clone()).await.expect("the run started");
+    assert_eq!(fake.running_runs(), vec![spec.run_id], "{:?}", fake.calls());
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::StopRun { .. } | Call::RemoveRun { .. })),
+        "{:?}",
+        fake.calls()
+    );
+    // It ends by itself, and its own result is read through the set.
+    assert!(fake.end_run(spec.run_id, RunEnd::Failed, Some(3)));
+    assert_eq!(
+        set.run_status(&run).await.unwrap(),
+        RunStatus::Ended {
+            end: RunEnd::Failed,
+            exit_code: Some(3)
+        }
+    );
 }
 
 /// Open point of 4.1-A: a backend stopped between the check of its state
@@ -1372,11 +1471,13 @@ async fn a_start_refused_by_the_set_leaves_nothing_to_stop() {
 }
 
 /// [4.1-B] A run that started just before its backend was found stopped is
-/// stopped and removed at once, and the start answers the refusal. When it
-/// cannot be stopped, the answer is not a refusal made before the start:
-/// the caller must stop it, and this node still knows where it runs.
+/// stopped at once, and not removed: the start answers `Stopped` marked as
+/// a run that started, never as a refusal made before the start, so that
+/// its caller stores the run's end and only then removes it (C136(1),
+/// C128(5)). When it cannot be stopped, the answer is not marked either:
+/// the caller must stop it. Either way this node still knows where it is.
 #[tokio::test]
-async fn a_run_found_stopped_after_its_start_is_removed_or_left_to_the_caller() {
+async fn a_run_found_stopped_after_its_start_is_stopped_and_left_to_the_caller() {
     for stoppable in [true, false] {
         let fake = FakeBackend::new();
         let inner = Arc::new(MemoryRecords::new());
@@ -1406,13 +1507,20 @@ async fn a_run_found_stopped_after_its_start_is_removed_or_left_to_the_caller() 
         }
         let error = set.start_run(spec.clone()).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::BackendStopped);
+        assert!(
+            !openseat_exec::error::refused_before_start(&error),
+            "{error}"
+        );
         if stoppable {
-            assert!(openseat_exec::error::refused_before_start(&error));
+            assert!(openseat_exec::error::started_and_stopped(&error), "{error}");
             assert!(fake.running_runs().is_empty());
+            assert!(!fake.removed_runs().contains(&spec.run_id));
+            // The caller removes it once it has stored the end.
+            set.remove_run(&run_ref(&spec)).await.unwrap();
             assert!(fake.removed_runs().contains(&spec.run_id));
         } else {
             assert!(
-                !openseat_exec::error::refused_before_start(&error),
+                !openseat_exec::error::started_and_stopped(&error),
                 "{error}"
             );
             assert_eq!(fake.running_runs(), [spec.run_id]);

@@ -218,6 +218,34 @@ pub fn refused_before_start(error: &CodedError) -> bool {
     )
 }
 
+/// The mark of a run that started and was then stopped by the set of
+/// backends, because the store said its backend was stopped (C59): it is
+/// not a refusal before the start, so its caller stores the run's end and
+/// only then removes it (C136(1), C128(5)).
+const STARTED_STOPPED: &str = "started_stopped";
+
+/// Marks `error` as the answer of a run that started and was stopped.
+pub(crate) fn mark_started_stopped(mut error: CodedError, backend: &str) -> CodedError {
+    error.internal = serde_json::to_value(Detail {
+        backend_error: STARTED_STOPPED.to_owned(),
+        backend: Some(backend.to_owned()),
+        chosen: None,
+    })
+    .ok();
+    error
+}
+
+/// Whether `error` is the answer of a run that started, found its backend
+/// stopped, and was stopped: nothing of it runs, and nothing of it was
+/// removed.
+pub fn started_and_stopped(error: &CodedError) -> bool {
+    let Some(internal) = error.internal.clone() else {
+        return false;
+    };
+    serde_json::from_value::<Detail>(internal)
+        .is_ok_and(|detail| detail.backend_error == STARTED_STOPPED)
+}
+
 /// The error of an operation that this backend cannot do as it is set up,
 /// with the reason and what to change: a kind whose part on the host is of
 /// an earlier release, for one (the `systemd` kind with an older

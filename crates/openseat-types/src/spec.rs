@@ -118,10 +118,15 @@ pub struct RunSpec {
 pub enum RunEnd {
     /// It exited with code 0.
     Success,
-    /// It exited with another code, or was ended by a signal.
+    /// It exited with another code, or was ended by a signal that no
+    /// stop request explains.
     Failed,
     TimedOut,
     OomKilled,
+    /// A stop request ended it: its service manager recorded a clean end
+    /// with the signal of the stop (C136(3)). It says nothing about the
+    /// program; who asked for the stop decides what the run's end is.
+    Stopped,
 }
 
 /// What a backend knows about a run. The four answers of S2A-15.
