@@ -1679,6 +1679,11 @@ impl Backend for FakeBackend {
         "fake".to_owned()
     }
 
+    /// It probes nothing: nothing is kept.
+    async fn establish_needed(&self, _last: Option<crate::LastEstablished>) -> bool {
+        true
+    }
+
     /// It probes nothing.
     fn attempts(&self) -> Option<Vec<openseat_types::helper_protocol::ProbeCheck>> {
         None

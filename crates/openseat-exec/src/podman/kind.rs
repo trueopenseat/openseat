@@ -1098,7 +1098,7 @@ impl PodmanBackend {
             let _ = live.client.delete(id).await;
         }
         let run = self.host.trees.run_i.join(spec.instance_id.as_str());
-        rundir::remove_env(&run);
+        let _ = maint::blocking(move || rundir::remove_env(&run)).await;
         self.remove_run_dir(live, spec.instance_id.as_str()).await;
         let _ = live
             .maint
@@ -1263,44 +1263,62 @@ impl PodmanBackend {
         }
         // The runtime directory, the environment file and the log.
         let pairs = self.pairs(spec);
-        let made = (|| -> std::io::Result<()> {
-            let dir = rundir::make_run_dir(
-                &self.host.trees.run_i,
-                &id,
-                live.runtime.0,
-                host,
-                self.host.hub.0,
-            )?;
-            let env: BTreeMap<String, String> = spec
-                .env
-                .iter()
-                .map(|(k, v)| (k.clone(), translate(&pairs, v)))
-                .collect();
+        let env: BTreeMap<String, String> = spec
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), translate(&pairs, v)))
+            .collect();
+        let name = container_name(&spec.instance_id);
+        let log = self.host.trees.logs.join(log_name(&name));
+        let link = logs::instance_log(&self.settings.layout, &spec.instance_id);
+        let (run_i, runtime_uid, hub_uid) = (
+            self.host.trees.run_i.clone(),
+            live.runtime.0,
+            self.host.hub.0,
+        );
+        let id_made = id.clone();
+        // The file work off the runtime's threads (C120(3)).
+        let made = maint::blocking(move || -> std::io::Result<()> {
+            let dir = rundir::make_run_dir(&run_i, &id_made, runtime_uid, host, hub_uid)?;
             rundir::write_env(dir.as_fd(), &env, host)?;
-            let name = container_name(&spec.instance_id);
-            let log = self.host.trees.logs.join(log_name(&name));
             establish::make_log(&log)?;
-            let link = logs::instance_log(&self.settings.layout, &spec.instance_id);
             if let Some(parent) = link.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(&log, &link)?;
             Ok(())
-        })();
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
         if let Err(e) = made {
             self.undo_start(live, spec, None).await;
             return Err(self.owner_io_error("cannot make the instance's runtime directory", &e));
         }
-        // The Hub's socket, bound by the Hub before the start.
+        // The Hub's socket, bound by the Hub before the start: given to
+        // the space alone (C91, C134(7)), adoption included.
         let socket_dir = self.host.trees.run_h.join(&id);
-        let has_socket_dir = socket_dir.is_dir();
-        if socket_dir.join(HUB_SOCKET_NAME).exists()
-            && let Err(e) = rundir::open_socket_to(&socket_dir, HUB_SOCKET_NAME, host)
-        {
-            self.undo_start(live, spec, None).await;
-            return Err(self.owner_io_error("cannot give the Hub socket to the space", &e));
-        }
+        let given = {
+            let socket_dir = socket_dir.clone();
+            maint::blocking(move || -> std::io::Result<bool> {
+                if !socket_dir.is_dir() {
+                    return Ok(false);
+                }
+                if socket_dir.join(HUB_SOCKET_NAME).exists() {
+                    rundir::open_socket_to(&socket_dir, HUB_SOCKET_NAME, host)?;
+                }
+                Ok(true)
+            })
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+        };
+        let has_socket_dir = match given {
+            Ok(has) => has,
+            Err(e) => {
+                self.undo_start(live, spec, None).await;
+                return Err(self.owner_io_error("cannot give the Hub socket to the space", &e));
+            }
+        };
         let image_env = image_env(&found_image.config.env);
         let plan = self.instance_plan(
             spec,
@@ -1914,6 +1932,21 @@ impl PodmanBackend {
                 self.remove_run_dir(live, &dir).await;
             }
         }
+        // The directories and logs of probes a crash left (F20): those of
+        // no probe this entry counts, older than any probe runs, so that a
+        // probe of `check` under way keeps its own.
+        let (run_i, logs_dir) = (self.host.trees.run_i.clone(), self.host.trees.logs.clone());
+        let held: BTreeSet<String> = establish_book(&self.probes).running.clone();
+        let left = maint::blocking(move || probe_leftovers(&run_i, &logs_dir, &held))
+            .await
+            .unwrap_or_default();
+        for (dir, is_dir) in left {
+            if is_dir {
+                self.remove_run_dir(live, &dir).await;
+            } else {
+                let _ = std::fs::remove_file(self.host.trees.logs.join(&dir));
+            }
+        }
         // Log files no container and no link of the Hub's names.
         for file in crate::hub_dir::list(&self.host.trees.logs).unwrap_or_default() {
             let Some(id) = file
@@ -1991,6 +2024,41 @@ impl PodmanBackend {
         }
         Ok(())
     }
+}
+
+/// How old a probe's directory or log is before the housekeeping takes it
+/// for one a crash left: longer than any probe container runs.
+const PROBE_LEFT_AGE: Duration = Duration::from_secs(15 * 60);
+
+/// The runtime directories (`true`) and logs (`false`) of probes that are
+/// older than [`PROBE_LEFT_AGE`] and not of a probe in `held`.
+fn probe_leftovers(run_i: &Path, logs: &Path, held: &BTreeSet<String>) -> Vec<(String, bool)> {
+    let old = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > PROBE_LEFT_AGE)
+    };
+    let probe = |name: &str| {
+        (name.starts_with("openseat-probe-") || name.starts_with("openseat-peer-"))
+            && !held.contains(name)
+    };
+    let mut out = Vec::new();
+    for name in crate::hub_dir::list(run_i).unwrap_or_default() {
+        if probe(&name) && old(&run_i.join(&name)) {
+            out.push((name, true));
+        }
+    }
+    for file in crate::hub_dir::list(logs).unwrap_or_default() {
+        if file
+            .strip_suffix(".log")
+            .is_some_and(|name| probe(name) && old(&logs.join(&file)))
+        {
+            out.push((file, false));
+        }
+    }
+    out
 }
 
 /// The probe book, locked.
@@ -2312,13 +2380,15 @@ impl Backend for PodmanBackend {
     ) -> Result<HubSocketPlace> {
         let live = self.live()?;
         let (_, host) = self.space_ids(&live, space).await?;
-        rundir::make_socket_dir(
-            &self.host.trees.run_h,
-            instance.as_str(),
+        let (run_h, name, runtime_uid) = (
+            self.host.trees.run_h.clone(),
+            instance.as_str().to_owned(),
             live.runtime.0,
-            host,
-        )
-        .map_err(|e| io_error("cannot create the unit's Hub socket directory", &e))?;
+        );
+        maint::blocking(move || rundir::make_socket_dir(&run_h, &name, runtime_uid, host))
+            .await
+            .map_err(|e| self.maint_error("the unit's Hub socket directory", e))?
+            .map_err(|e| io_error("cannot create the unit's Hub socket directory", &e))?;
         Ok(HubSocketPlace {
             dir: self.host.trees.run_h.join(instance.as_str()),
             peer_uid: host,
@@ -2326,7 +2396,10 @@ impl Backend for PodmanBackend {
     }
 
     async fn remove_hub_socket_dir(&self, instance: &InstanceId) -> Result<()> {
-        rundir::remove(&self.host.trees.run_h, instance.as_str())
+        let (run_h, name) = (self.host.trees.run_h.clone(), instance.as_str().to_owned());
+        maint::blocking(move || rundir::remove(&run_h, &name))
+            .await
+            .map_err(|e| self.maint_error("the unit's Hub socket directory", e))?
             .map_err(|e| io_error("cannot remove the unit's Hub socket directory", &e))
     }
 
@@ -2587,5 +2660,57 @@ mod tests {
         .unwrap();
         assert!(installation_label(dir.path(), true).is_err());
         assert!(!other.path().join("target").exists());
+    }
+
+    /// [F20] What a crash left of probes: their runtime directories and
+    /// logs, once older than any probe runs and of no probe under way;
+    /// instances' are never taken.
+    #[test]
+    fn the_leftovers_of_probes_are_found_by_name_and_age() {
+        let run = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let aged = |path: &Path| {
+            let then = rustix::fs::Timespec {
+                tv_sec: 1_000_000,
+                tv_nsec: 0,
+            };
+            rustix::fs::utimensat(
+                rustix::fs::CWD,
+                path,
+                &rustix::fs::Timestamps {
+                    last_access: then,
+                    last_modification: then,
+                },
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .unwrap();
+        };
+        let instance = InstanceId::new().to_string();
+        for name in [
+            "openseat-probe-old",
+            "openseat-peer-old",
+            "openseat-probe-held",
+            "openseat-probe-new",
+            instance.as_str(),
+        ] {
+            std::fs::create_dir(run.path().join(name)).unwrap();
+            std::fs::write(logs.path().join(format!("{name}.log")), "").unwrap();
+            if name != "openseat-probe-new" {
+                aged(&run.path().join(name));
+                aged(&logs.path().join(format!("{name}.log")));
+            }
+        }
+        let held = BTreeSet::from(["openseat-probe-held".to_owned()]);
+        let mut found = probe_leftovers(run.path(), logs.path(), &held);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                ("openseat-peer-old".to_owned(), true),
+                ("openseat-peer-old.log".to_owned(), false),
+                ("openseat-probe-old".to_owned(), true),
+                ("openseat-probe-old.log".to_owned(), false),
+            ]
+        );
     }
 }

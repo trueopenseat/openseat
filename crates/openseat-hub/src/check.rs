@@ -1650,9 +1650,22 @@ mod tests {
                 .any(|n| n.ends_with("-wal") || n.ends_with("-shm")),
             "{closed:?}"
         );
+        // Deviation 10 of the review: a read-write open would make both
+        // side files and remove them again at its close, which the list
+        // of files cannot see. With the directory not writable it cannot
+        // make them, and the database's inode and time stay.
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let stamp = || {
+            let m = std::fs::metadata(&database).unwrap();
+            (m.ino(), m.mtime(), m.mtime_nsec(), m.len())
+        };
+        let before = stamp();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
         let (_, out, ok) = records_for_check(&config).await;
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(ok && out.contains("containers: 1 stored"), "{out}");
         assert_eq!(files(), closed);
+        assert_eq!(stamp(), before);
         // One side file alone: nothing read, and said.
         let mut shm = database.as_os_str().to_owned();
         shm.push("-shm");

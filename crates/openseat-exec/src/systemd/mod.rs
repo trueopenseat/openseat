@@ -468,6 +468,11 @@ impl Backend for SystemdBackend {
         Ok(Vec::new())
     }
 
+    /// The helper probes at every establishment: no record is taken.
+    async fn establish_needed(&self, _last: Option<crate::LastEstablished>) -> bool {
+        true
+    }
+
     fn attempts(&self) -> Option<Vec<ProbeCheck>> {
         self.attempts
             .read()

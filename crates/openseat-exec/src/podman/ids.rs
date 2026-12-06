@@ -42,15 +42,16 @@ pub fn covers(map: &[IdMap], first: u32, last: u32) -> bool {
 }
 
 /// The container id the probes of establishment run as: one in neither
-/// range, below 65,534 (`nobody`) and from 1000, the highest such. `None`
-/// when the two ranges leave none.
+/// range, below 65,534 (`nobody`) and from 1000, the highest such whose
+/// id below (the peer probe's "other space", C134(6), F20) is in neither
+/// range either. `None` when the two ranges leave no such pair.
 pub fn probe_id(space_uids: (u32, u32), build_uids: (u32, u32)) -> Option<u32> {
     let held = |id: u32| {
         (space_uids.0..=space_uids.1).contains(&id) || (build_uids.0..=build_uids.1).contains(&id)
     };
-    (openseat_types::podman::RESERVED_UIDS_BELOW..openseat_types::podman::NOBODY_UID)
+    (openseat_types::podman::RESERVED_UIDS_BELOW + 1..openseat_types::podman::NOBODY_UID)
         .rev()
-        .find(|id| !held(*id))
+        .find(|id| !held(*id) && !held(*id - 1))
 }
 
 /// The space's container-side id: its own, or the lowest free one of
@@ -108,5 +109,8 @@ mod tests {
         assert_eq!(probe_id((10_000, 60_000), (9000, 9999)), Some(65_533));
         assert_eq!(probe_id((1000, 65_533), (9000, 9999)), None);
         assert_eq!(probe_id((60_000, 65_533), (1000, 59_999)), None);
+        // The peer's id, one below, is a space's: not this pair.
+        assert_eq!(probe_id((60_000, 65_532), (1000, 59_999)), None);
+        assert_eq!(probe_id((60_000, 65_531), (1000, 59_999)), Some(65_533));
     }
 }
