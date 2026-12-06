@@ -6188,7 +6188,10 @@ The `podman` kind after its first review (C134).
   runs only. `establish_needed` has no default body: every implementor
   states it.
 - Conformance (F19): no new privileges, CPU and process limits, no Hub
-  labels in the container, the whole log after an exit; on `podman`, the
+  labels in the container, the whole log after an exit. The CPU quota is
+  measured (four spinning processes may get at most 0.8 of a CPU under a
+  quota of half of one); `cpu.max` is compared only where the instance
+  can read it, since content of the systemd kind cannot; on `podman`, the
   environment file gone, the workload's mask 0007 and a set-user-id
   program that gains nothing.
 - Scripts (C134(8), F17): `tests/research/podman-43f.sh` builds the Hub,
