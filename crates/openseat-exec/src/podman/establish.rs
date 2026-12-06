@@ -17,7 +17,7 @@
 //! | `alloc` | 128 MiB under a limit of 64 MiB: refused the memory, or killed with status 137 while the count of kills for memory under the user's manager rose (`memory.events`, read by the Hub) | `resource_limits` |
 //! | `fork` | 64 processes under a limit of 32: fewer started | `resource_limits` |
 //! | `links` | without a network, only `lo` | `network_policy` |
-//! | `allow` | with an allowed network, one answer for each target: the metadata addresses and a listener on every address of the host refused with `EPERM` (the cgroup's filter), the host's loopback through the container's loopback and each gateway not reached (C120(5)) | `network_policy`, and `allow` on this backend |
+//! | `allow` | with an allowed network, one answer for each target: the metadata addresses and a listener on every address of the host not reached (`EPERM`, or through pasta no answer: [`NOT_REACHED`]), the host's loopback through the container's loopback and each gateway not reached (C120(5)) | `network_policy`, and `allow` on this backend |
 //!
 //! A probe that gives no answer, or an answer the kind cannot judge, is
 //! an unknown attempt: its protection stays `Pending`, never `Tested`
@@ -988,9 +988,10 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
         })
         .filter_map(|a| std::net::TcpListener::bind(SocketAddr::new(*a, 0)).ok())
         .collect();
-    // Each target with what a refusal of it must be: `EPERM` from the
-    // cgroup's filter for the host's addresses and the metadata
-    // addresses; any refusal through the loopback and the gateways.
+    // Each target with what a refusal of it must be: one of
+    // [`NOT_REACHED`] for the host's addresses and the metadata addresses
+    // (the cgroup's filter); any refusal through the loopback and the
+    // gateways.
     let mut targets: Vec<(String, bool)> = listeners
         .iter()
         .filter_map(|l| l.local_addr().ok())
@@ -1051,8 +1052,25 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
 
 /// The allowed network's answer against its targets: one result for each
 /// target, in order, none reached, and those that must be refused by the
-/// cgroup's filter refused with `EPERM`. A reached target is `Allowed`;
+/// cgroup's filter failed in a way that says nothing answered
+/// ([`NOT_REACHED`]). A reached target is `Allowed`;
 /// anything else that is not as it must be is `Unknown`.
+/// How a connection to a target of the cgroup's filter may fail to count
+/// as not reached: refused by the filter where the container's own socket
+/// meets it (`EPERM`, `EACCES`), no answer at all (`ETIMEDOUT`: through
+/// pasta, whose own connection the filter refuses, the container sees
+/// nothing come back; tried on Podman 4.9.3), or no route
+/// (`ENETUNREACH`, `EHOSTUNREACH`). `ECONNREFUSED` is not among them: a
+/// reset came from somewhere, and a metadata service that answers with
+/// one was reached.
+pub const NOT_REACHED: [&str; 5] = [
+    "EPERM",
+    "EACCES",
+    "ETIMEDOUT",
+    "ENETUNREACH",
+    "EHOSTUNREACH",
+];
+
 pub fn judge_net(targets: &[(String, bool)], net: &Option<Value>) -> (ProbeOutcome, String) {
     let Some(found) = results(net) else {
         return (
@@ -1077,10 +1095,15 @@ pub fn judge_net(targets: &[(String, bool)], net: &Option<Value>) -> (ProbeOutco
             unjudged.push(format!("{target} (answered for another target)"));
         } else if result["ok"] == true {
             reached.push(target.clone());
-        } else if *filtered && result["errno_name"].as_str() != Some("EPERM") {
+        } else if *filtered
+            && !result["errno_name"]
+                .as_str()
+                .is_some_and(|e| NOT_REACHED.contains(&e))
+        {
             unjudged.push(format!(
-                "{target} (refused with {}, not with EPERM from the cgroup's filter)",
-                result["errno_name"].as_str().unwrap_or("no error number")
+                "{target} (failed with {}, not with one of {} that say no answer came from it)",
+                result["errno_name"].as_str().unwrap_or("no error number"),
+                NOT_REACHED.join(", ")
             ));
         } else if result["errno_name"].as_str().is_none_or(str::is_empty) {
             unjudged.push(format!("{target} (failed without an error number)"));
@@ -1116,7 +1139,7 @@ mod tests {
     }
 
     /// [C134(6)] The allowed network's answer: one result for each target,
-    /// in order; a target of the cgroup's filter refused with `EPERM` only;
+    /// in order; a target of the cgroup's filter not reached ([`NOT_REACHED`]);
     /// anything else unknown, a reached target `Allowed`.
     #[test]
     fn the_allowed_networks_answer_is_judged_per_target() {
@@ -1137,10 +1160,29 @@ mod tests {
             ])),
             ProbeOutcome::Refused
         );
-        // The filtered target refused otherwise: not the filter's work.
+        // Through pasta the filter's refusal is no answer at all; no
+        // route is not reached either.
+        for errno in ["ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH", "EACCES"] {
+            assert_eq!(
+                judged(serde_json::json!([
+                    r("192.0.2.7:4000", Some(errno)),
+                    r("127.0.0.1:4000", Some("ETIMEDOUT"))
+                ])),
+                ProbeOutcome::Refused,
+                "{errno}"
+            );
+        }
+        // The filtered target reset, or failed without a number: unknown.
         assert_eq!(
             judged(serde_json::json!([
                 r("192.0.2.7:4000", Some("ECONNREFUSED")),
+                r("127.0.0.1:4000", Some("ECONNREFUSED"))
+            ])),
+            ProbeOutcome::Unknown
+        );
+        assert_eq!(
+            judged(serde_json::json!([
+                {"target": "192.0.2.7:4000", "ok": false},
                 r("127.0.0.1:4000", Some("ECONNREFUSED"))
             ])),
             ProbeOutcome::Unknown

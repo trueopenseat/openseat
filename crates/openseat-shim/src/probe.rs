@@ -452,7 +452,18 @@ fn net(target: &str) -> std::io::Result<String> {
     let address: std::net::SocketAddr = target.parse().map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "not an address and port")
     })?;
-    std::net::TcpStream::connect_timeout(&address, Duration::from_secs(3)).map(|_| String::new())
+    // A connection that times out is named by its error number: through
+    // pasta a refusal of the host's filter reaches the container as no
+    // answer at all (4.3-F, first real runs).
+    std::net::TcpStream::connect_timeout(&address, Duration::from_secs(3))
+        .map(|_| String::new())
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut && e.raw_os_error().is_none() {
+                Errno::TIMEDOUT.into()
+            } else {
+                e
+            }
+        })
 }
 
 /// `unshare(0)`, which only a filter that refuses `unshare` whatever its
