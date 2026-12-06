@@ -6390,3 +6390,37 @@ The `podman` kind after its first review (C134).
     test has the stop and the set-up range.
   - The end-to-end test of a Hub stopped during a run asserts the message
     of `timed_out` too.
+
+### Run states: changed after their fourth review (C137(8), (9))
+
+- **Nothing started ends for a read that failed (C137(8)).**
+  - A run taken up at the Hub's start whose space or version cannot be
+    read is kept and watched; it is read again at each poll. Only a
+    definite answer (the space is gone, the version is no longer kept)
+    ends it.
+  - A waiting run whose space or version cannot be read waits for a
+    later pass, and is no longer failed.
+  - An instance the backend reported started is not stopped or forgotten,
+    and a build that ended is not treated as stopped after it, when the
+    backend's state cannot be read; only a stopped or missing backend
+    does that.
+- **A stop gives one answer (C137(9)).**
+  - systemd's record with the word `success` and a signal is read as a
+    stop, as the result file is.
+  - The message of such a run says "stopped by a signal, and the Hub did
+    not stop it" and no longer says who sent the signal: a signal from
+    inside the unit looks the same.
+  - An end word this release does not know is read, not refused: the run
+    is recorded `lost` and its message names the word.
+- Tests:
+  - New in `crates/openseat-deploy/tests/jobs.rs`:
+    `a_run_taken_up_whose_space_or_version_cannot_be_read_is_kept_and_read_again`,
+    `a_waiting_run_whose_version_cannot_be_read_waits_and_is_not_failed`,
+    `an_end_this_hub_does_not_know_is_recorded_lost_with_its_word`.
+  - New in `crates/openseat-exec/tests/set.rs`:
+    `an_instance_that_started_goes_on_when_the_state_cannot_be_read_after_its_start`,
+    `a_build_that_ended_stands_when_the_state_cannot_be_read_after_it`.
+  - New in `crates/openseat-types`: `an_end_of_a_later_release_is_read_with_its_word`.
+  - `the_result_file_and_systemds_record_give_one_answer` has three stops.
+  - `a_run_stopped_from_outside_is_lost_and_not_failed_by_a_signal` now
+    expects "stopped by a signal".

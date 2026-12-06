@@ -1271,6 +1271,79 @@ async fn a_run_that_started_goes_on_when_the_state_cannot_be_read_after_its_star
     );
 }
 
+/// A set on one fake backend `b`, whose state can be read once and then
+/// no more, with a space and a version recorded there.
+fn unreadable_after_one_look() -> (FakeBackend, Backends, SpaceId, VersionId) {
+    let fake = FakeBackend::new();
+    let inner = Arc::new(MemoryRecords::new());
+    let space = SpaceId::new();
+    let version = VersionId::new();
+    inner.set_space(space, "b");
+    inner.set_version(version, "b");
+    let set = Backends::new(
+        vec![Named {
+            name: "b".into(),
+            required: Vec::new(),
+            backend: Arc::new(fake.clone()),
+        }],
+        "b",
+        Arc::new(UnreadableAfterStart {
+            inner,
+            looks: Default::default(),
+        }),
+    )
+    .unwrap();
+    (fake, set, space, version)
+}
+
+/// An instance the backend reported started is not stopped or forgotten
+/// because the state cannot be read after its start (C137(8)): the start
+/// answers it, and a stop later still reaches it.
+#[tokio::test]
+async fn an_instance_that_started_goes_on_when_the_state_cannot_be_read_after_its_start() {
+    let (fake, set, space, version) = unreadable_after_one_look();
+    let spec = instance_spec(space, version);
+    let started = set.start(spec.clone()).await.expect("the instance started");
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Stop { .. })),
+        "{:?}",
+        fake.calls()
+    );
+    // Not forgotten: this node still knows where it is.
+    set.stop(&started, Duration::ZERO).await.unwrap();
+    assert!(
+        fake.calls().iter().any(
+            |call| matches!(call, Call::Stop { instance, .. } if *instance == spec.instance_id)
+        ),
+        "{:?}",
+        fake.calls()
+    );
+}
+
+/// A build that ended is not treated as stopped after it because the
+/// state cannot be read once it ended (C137(8)): what it built stands and
+/// is not removed.
+#[tokio::test]
+async fn a_build_that_ended_stands_when_the_state_cannot_be_read_after_it() {
+    let (fake, set, space, _) = unreadable_after_one_look();
+    let built = set
+        .prepare(env_spec(space), LogSink::discard())
+        .await
+        .expect("the build stands");
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::RemoveEnvironment { .. })),
+        "{:?}",
+        fake.calls()
+    );
+    assert_eq!(built.key, env_spec(space).key);
+}
+
 /// Open point of 4.1-A: a backend stopped between the check of its state
 /// and a start. The state is written while nothing starts on the backend:
 /// a start under way ends first and is found by the stop's listing, and a

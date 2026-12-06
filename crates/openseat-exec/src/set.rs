@@ -622,7 +622,20 @@ impl Backends {
         }
         match self.check_starting(named).await {
             Ok(()) => Build::Done(built),
-            Err(e) => Build::StoppedAfter(built, e),
+            // The store says the backend was stopped meanwhile, or its
+            // entry is missing: what was built is not recorded as ready.
+            Err(e) if BackendError::of(&e).is_some() => Build::StoppedAfter(built, e),
+            // The state could not be read. That says nothing of the
+            // backend, and what was built stands (C137(8)).
+            Err(e) => {
+                tracing::warn!(
+                    backend = %named.name,
+                    "the backend's state could not be read after a build ended; what was built \
+                     stands: {}",
+                    e.message
+                );
+                Build::Done(built)
+            }
         }
     }
 
@@ -833,18 +846,33 @@ impl Backends {
                 return Err(e);
             }
         };
-        if let Err(e) = self.check_starting(named).await {
-            return match named.backend.stop(&started, Duration::ZERO).await {
-                // Stopped and forgotten: nothing is left of it.
-                Ok(()) => {
-                    self.node().forget(&id);
-                    Err(e)
-                }
-                // It may still run: the answer is not a refusal made before
-                // the start, so the caller stops it again, here, until it
-                // is gone.
-                Err(stop) => Err(started_then_refused(&e, &stop)),
-            };
+        match self.check_starting(named).await {
+            Ok(()) => {}
+            // The state could not be read. The backend answered that the
+            // instance started, and a store that cannot be read is no
+            // reason to stop it or forget it (C137(8)): it goes on.
+            Err(e) if BackendError::of(&e).is_none() => {
+                tracing::warn!(
+                    instance = %id,
+                    backend = %named.name,
+                    "the backend's state could not be read after the instance started; it goes \
+                     on: {}",
+                    e.message
+                );
+            }
+            Err(e) => {
+                return match named.backend.stop(&started, Duration::ZERO).await {
+                    // Stopped and forgotten: nothing is left of it.
+                    Ok(()) => {
+                        self.node().forget(&id);
+                        Err(e)
+                    }
+                    // It may still run: the answer is not a refusal made before
+                    // the start, so the caller stops it again, here, until it
+                    // is gone.
+                    Err(stop) => Err(started_then_refused(&e, &stop)),
+                };
+            }
         }
         Ok(started)
     }

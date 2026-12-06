@@ -193,6 +193,24 @@ struct Context {
     settings: EffectiveSettings,
 }
 
+/// Why a run's context could not be had.
+enum ContextError {
+    /// The store answered: the space or the version is not there, or what
+    /// is there makes no run. The run cannot go on.
+    Definite(Error),
+    /// The store could not be read. That says nothing about the run, which
+    /// is not ended for it (C137(8)): its context is read again later.
+    Unread(Error),
+}
+
+impl ContextError {
+    fn into_error(self) -> Error {
+        match self {
+            ContextError::Definite(error) | ContextError::Unread(error) => error,
+        }
+    }
+}
+
 /// The backend a version's runs start on. A version recorded on none has
 /// its runs refused: nothing falls to another backend.
 fn backend_of(version: &Version) -> Result<&str> {
@@ -459,7 +477,32 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     async fn context(&self, run: &Run) -> Result<Context> {
-        let space = self.space(run.space_id).await?;
+        self.read_context(run)
+            .await
+            .map_err(ContextError::into_error)
+    }
+
+    /// The run's context, or why it cannot be had: a definite answer of
+    /// the store (the space or the version is not there, or what is there
+    /// makes no run), or a read that failed and says nothing about the run
+    /// (C137(8)).
+    async fn read_context(&self, run: &Run) -> std::result::Result<Context, ContextError> {
+        let unread = |e: StoreError| ContextError::Unread(Error::from(e));
+        let space = self
+            .inner
+            .store
+            .space(run.space_id)
+            .await
+            .map_err(unread)?
+            .ok_or_else(|| {
+                ContextError::Definite(Error::new(
+                    ErrorCode::RequestNotFound,
+                    format!(
+                        "there is no space `{}`; it may have been deleted",
+                        run.space_id
+                    ),
+                ))
+            })?;
         let pending = locked(&self.inner.jobs.versions).get(&run.id).cloned();
         let version = match pending {
             Some(version) => version,
@@ -467,23 +510,26 @@ impl<S: Store + 'static> Deployer<S> {
                 .inner
                 .store
                 .version(run.version_id)
-                .await?
+                .await
+                .map_err(unread)?
                 .ok_or_else(|| {
-                    Error::new(
+                    ContextError::Definite(Error::new(
                         ErrorCode::RunLost,
                         format!(
                             "version {} is no longer kept, so the run cannot start",
                             run.version_number
                         ),
-                    )
+                    ))
                 })?,
         };
         let job = version
             .plan
             .job()
             .cloned()
-            .ok_or_else(|| not_a_job(&space))?;
-        let mut settings = self.job_settings(&space, &version, &job)?;
+            .ok_or_else(|| ContextError::Definite(not_a_job(&space)))?;
+        let mut settings = self
+            .job_settings(&space, &version, &job)
+            .map_err(ContextError::Definite)?;
         // A run that started keeps the time limit it started with (L3 of
         // the third review): a later change of `run_timeout` neither moves
         // its unit's limit nor the Hub's bound on that unit.
@@ -1533,9 +1579,22 @@ impl<S: Store + 'static> Deployer<S> {
                     let context = match contexts.get(&run.id) {
                         Some(known) => known.clone(),
                         None => {
-                            let context = match self.context(run).await {
+                            let context = match self.read_context(run).await {
                                 Ok(context) => Some(context),
-                                Err(error) => {
+                                // A store that cannot be read says nothing
+                                // about the run (C137(8)): it waits, and its
+                                // variant behind it, for a later pass.
+                                Err(ContextError::Unread(error)) => {
+                                    tracing::warn!(
+                                        run = %run.id,
+                                        "a waiting run's space or version cannot be read; it \
+                                         waits for a later pass: {}",
+                                        error.message
+                                    );
+                                    held.insert(run.variant.clone());
+                                    continue;
+                                }
+                                Err(ContextError::Definite(error)) => {
                                     // It can never start: say why and move on.
                                     let reason = if error.code == ErrorCode::RunLost {
                                         ErrorCode::RunLost
@@ -1699,11 +1758,37 @@ impl<S: Store + 'static> Deployer<S> {
             run_id: run.id,
             instance_id,
         };
-        let context = match self.context(&run).await {
+        // A store that cannot be read says nothing about the run (C137(8)):
+        // a run taken up at the start may be going, and is neither stopped
+        // nor ended for it. It stays watched, and its space and version are
+        // read again at each poll until the store answers.
+        let mut said = false;
+        let context = loop {
+            match self.read_context(&run).await {
+                Ok(context) => break Ok(context),
+                // A store that closes as the Hub stops is no reason to end
+                // the run: the next Hub takes it up (C136(2)).
+                Err(_) if inner.jobs.released() => return,
+                Err(ContextError::Unread(error)) => {
+                    if !said {
+                        said = true;
+                        tracing::warn!(
+                            run = %run.id,
+                            "the space or the version of a run cannot be read; the run is kept \
+                             and read again at the next poll: {}",
+                            error.message
+                        );
+                    }
+                    inner.clock.sleep(inner.config.runs.poll).await;
+                    if inner.jobs.released() {
+                        return;
+                    }
+                }
+                Err(ContextError::Definite(error)) => break Err(error),
+            }
+        };
+        let context = match context {
             Ok(context) => context,
-            // A store that closes as the Hub stops is no reason to end the
-            // run: the next Hub takes it up (C136(2)).
-            Err(_) if inner.jobs.released() => return,
             Err(error) => {
                 if inner
                     .backends
@@ -2369,6 +2454,23 @@ impl<S: Store + 'static> Deployer<S> {
                 ),
                 None,
             ),
+            // A helper of another release answered an end this Hub does
+            // not know (C137(9)): the run is lost, and the word is named.
+            RunStatus::EndedUnknown { end, exit_code } => (
+                Ending {
+                    exit_code: *exit_code,
+                    ..Ending::failed(
+                        ErrorCode::RunLost,
+                        format!(
+                            "the backend said that the run ended with `{}`, an end this Hub \
+                             does not know; the helper and the Hub may be of different \
+                             releases. Run it again",
+                            end.chars().take(64).collect::<String>().escape_debug()
+                        ),
+                    )
+                },
+                None,
+            ),
             RunStatus::Ended { end, exit_code } => {
                 let code = *exit_code;
                 let with_code = |ending: Ending| Ending {
@@ -2408,15 +2510,17 @@ impl<S: Store + 'static> Deployer<S> {
                         )),
                         None,
                     ),
-                    // A stop request ended the unit, and no one in this Hub
-                    // asked: a cancel or a log over the limit is decided
-                    // before this (C136(3)). It is not the program's
-                    // failure.
+                    // A stop ended the unit, and no one in this Hub asked:
+                    // a cancel or a log over the limit is decided before
+                    // this (C136(3)). It is not the program's failure. The
+                    // signal may come from a stop request or from inside
+                    // the unit itself, so the message does not say who sent
+                    // it (C137(9)).
                     RunEnd::Stopped => (
                         with_code(Ending::failed(
                             ErrorCode::RunLost,
-                            "the run was stopped from outside the Hub: its unit was asked to \
-                             stop, and the Hub did not ask. Run it again",
+                            "the run was stopped by a signal, and the Hub did not stop it. Run \
+                             it again",
                         )),
                         None,
                     ),
@@ -2898,7 +3002,9 @@ fn cut_log(path: &std::path::Path, limit: u64) {
 
 fn exit_code_of(status: &RunStatus) -> Option<i32> {
     match status {
-        RunStatus::Ended { exit_code, .. } => *exit_code,
+        RunStatus::Ended { exit_code, .. } | RunStatus::EndedUnknown { exit_code, .. } => {
+            *exit_code
+        }
         _ => None,
     }
 }

@@ -979,6 +979,18 @@ impl FakeBackend {
         }
     }
 
+    /// Ends a running run with the status given, as a backend of another
+    /// release may answer it. `false` if it is not running.
+    pub fn end_run_as(&self, run: RunId, status: RunStatus) -> bool {
+        match self.lock().runs.get_mut(&run) {
+            Some(held) if held.status == RunStatus::Running => {
+                held.status = status;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Makes a run vanish as a restart of the host does: no result and
     /// no unit.
     pub fn lose_run(&self, run: RunId) -> bool {
