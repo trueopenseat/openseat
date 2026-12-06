@@ -138,6 +138,9 @@ fn shiny_and_streamlit_serve_sessions_and_a_session_survives_a_hub_restart() {
     // The build put the launch script into every Python environment,
     // whatever the type of the space that built it: environments are
     // shared by their lockfile.
+    if common::trees_in_hub_data_only("the environments are read in the Hub's data directory") {
+        return;
+    }
     let environments: Vec<_> = std::fs::read_dir(hub.data_dir().join("envs"))
         .unwrap()
         .flatten()

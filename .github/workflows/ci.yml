@@ -225,12 +225,12 @@ jobs:
         run: |
           bin=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'e2e_sessions-*' | head -n 1)
           [ -n "$bin" ] || { echo "the test program e2e_sessions was not built"; exit 1; }
-          if OPENSEAT_TEST_BACKEND=podman "$bin" > "$RUNNER_TEMP/unknown-backend.log" 2>&1; then
+          if OPENSEAT_TEST_BACKEND=nonesuch "$bin" > "$RUNNER_TEMP/unknown-backend.log" 2>&1; then
             cat "$RUNNER_TEMP/unknown-backend.log"
             echo "the neutral test passed on an unknown backend"
             exit 1
           fi
-          grep -q 'OPENSEAT_TEST_BACKEND is `podman`' "$RUNNER_TEMP/unknown-backend.log" \
+          grep -q 'OPENSEAT_TEST_BACKEND is `nonesuch`' "$RUNNER_TEMP/unknown-backend.log" \
             || { cat "$RUNNER_TEMP/unknown-backend.log"; exit 1; }
       # The tests of every crate but the helper's run as the runner's own
       # user. A Hub with the testing backend (`process`) refuses to start

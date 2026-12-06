@@ -7703,3 +7703,58 @@ point; these are the ones of the lease and the work gate.
   `a_rebuild_by_image_checks_only_the_backends_of_its_spaces` (Hub).
 - No migration, error code, route or table was added: 139 error codes,
   91 routes, 51 tables, 19 migrations.
+
+### Stage 4, piece 4.3-L: the neutral suite on `podman`, and CUJ-C3 through a running Hub
+
+- The neutral suite (C46) knows a third backend: `OPENSEAT_TEST_BACKEND=podman`
+  (`TestBackend::Podman` in `crates/openseat-hub/tests/common/mod.rs`). Its
+  Hub takes its whole configuration from `OPENSEAT_HOST_CONFIG` (the
+  `podman` backend and the test image), on the test's port and with the
+  test's `[content]` table (`common::fresh_podman_config`). Each test
+  empties the shared data directory first, but keeps the entries whose
+  names begin with `podman-`: the kind's records of images and
+  environments, its notes and the installation's id, which name what
+  outlives a Hub on the host. A test checks that it runs as the owner of
+  that directory. `mechanism_only` skips on `podman` as on `systemd`.
+  `common::trees_in_hub_data_only` skips, by name, a part that reads the
+  environments in the Hub's data directory, which this kind keeps in its
+  own trees. `common::left_out_on_podman(what, row)` prints
+  `LEFT OUT on podman (<row>): <what>` for a part a decision keeps off the
+  kind. A Hub on `podman` has three minutes to answer at its start (it
+  establishes its protections before it listens). A failed test on
+  `podman` prints the end of its Hub's log.
+- Left out on `podman`, by name: the R tests of `e2e_jobs` (C108), its
+  Quarto and Pandoc tests (C138(4): a run's tools come from the image's
+  record, and the test image has neither), and the build step of a
+  content type in `e2e_unstable_parts` (C138(10)). `e2e_scheduler` writes
+  the `podman` configuration too and deletes its spaces at its end on
+  every backend but `process`. The test image gains bash, for the
+  scripts of the suite.
+- The value of an unknown test backend in the `check` job's step is now
+  `nonesuch`; the message names `process`, `systemd` and `podman`.
+- CUJ-C3 through a running Hub (C141(5)): the new test
+  `crates/openseat-hub/tests/e2e_images.rs` deploys two spaces on an
+  image, and with the section `CUJ` of `tests/research/podman-43f.sh`,
+  which does the operator's Podman commands, checks each step: the keep
+  tag from the moment the image was chosen, the reference moved, the
+  instance that goes on across the Hub's restart, `admin images` with the
+  new id current and the old one older with both spaces, a prune with no
+  container on the old id that leaves it, a new instance of the old
+  version on the old id, `admin rebuild --image`, `admin images` with no
+  space on the old id but its retained versions, and once each space
+  keeps one version and the unused environment is removed, the old id
+  neither listed nor in the store's ids needed, its keep tag gone and a
+  prune that removes it. Without the host the test fails, unless
+  `OPENSEAT_SKIP_HOST_TESTS=1` skips it aloud.
+- `tests/research/podman-43f.sh` has the sections `NEUTRAL` and `CUJ`
+  (default, before `MOVE`): each test of the nine files runs alone, as the
+  Hub's user, under a time limit, and prints a `NEUTRAL-<file>::<test>`
+  line; what a test left out is printed as a `NEUTRAL-LEFT` line with its
+  decision; a failure prints its panics, its output's end, the runtime's
+  containers and events of its time, and the suite's containers are then
+  removed. Both sections print the runtime's containers before they
+  begin and bound every step with `timeout`.
+- The `podman` job of `platforms.yml` installs uv and Python 3.13 and
+  lets the Hub's user into the checkout, as the `aarch64` job does, and
+  may take four hours.
+- No product code, migration, error code, route or table was changed.
