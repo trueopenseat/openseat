@@ -1938,7 +1938,10 @@ HTTP 503. Fault: operator.
 The Podman socket of a `podman` backend does not answer. Running
 instances are not affected; new starts wait and are tried again.
 Check that the runtime user's `podman.socket` is active and that its
-socket is at the configured `socket` path. If the runtime user's manager
+socket is at the configured `socket` path. While it does not answer at
+the Hub's start, every protection of the backend stays `Pending` and
+nothing starts on it; an instance whose state cannot be read is never
+counted lost for that alone. If the runtime user's manager
 restarted, Podman's state may need repair: run the commands that
 `openseat-hub containers recover --print` prints, as root.
 
@@ -1954,9 +1957,20 @@ owner or mode, the socket is served by another uid, Podman is older than
 `[backends.podman]` to accept exactly that version), the runtime is not
 rootless, the host is not on cgroup v2 with the systemd cgroup manager,
 a controller is missing, SELinux is enforcing, a tree of the set-up has
-the wrong owner or mode, or a host address is missing from the network
-rules. `openseat-hub containers setup --print` prints what the set-up
-should be.
+the wrong owner or mode, a stored container-side id lies outside
+`space_uids` or inside `build_uids`, or a host address is missing from
+the network rules. `openseat-hub containers setup --print` prints what the
+set-up should be.
+
+At the start of an instance with an allowed network, the same code
+refuses the start when the address rules in force miss an address of the
+host or a metadata address, when an allow list on the way opens what
+they deny, or when the last establishment's probe reached something
+(the backend's note says "`allow` is refused on this backend"). Print
+and run the rules again (`openseat-hub containers setup --print
+--network-rules`), then run `openseat-hub check --again`. It also refuses
+a container that Podman made other than asked (the message names each
+difference); the container is deleted before it starts.
 
 ### `backend.uids_exhausted`
 

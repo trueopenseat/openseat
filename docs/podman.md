@@ -8,10 +8,13 @@ and what to do when something goes wrong.
 **Status.** The host set-up exists, and `hub.toml` can describe the
 backend: a `[[backends]]` entry of kind `podman` with its
 `[backends.podman]` table and `[[images]]` (see
-[configuration.md](./configuration.md#backendspodman)). The backend that
-uses them does not exist yet: a Hub with such an entry refuses to start,
-and starts no container. The set-up takes the socket, the runtime user
-and `accept_version` from the entry, and the defaults below without one.
+[configuration.md](./configuration.md#backendspodman)). The set-up takes
+the socket, the runtime user and `accept_version` from the entry, and the
+defaults below without one. Since piece 4.3-F the backend itself exists:
+it checks the host, establishes its protections and runs instances (see
+"The backend at work" below). Until piece 4.3-G chooses an image for a
+deployment, nothing the Hub deploys runs on it yet; builds and runs
+answer "not supported" until 4.3-G and 4.3-H.
 
 An installation without a `podman` backend does not need any of this.
 The package is the same with or without it: the set-up is a separate,
@@ -364,23 +367,25 @@ bash podman-rules.sh
 ```
 
 It applies at once to new connections; nothing restarts (tried: N6-b).
-Planned: before it starts a container with network access, the Hub
-compares the host's addresses with the rules, and refuses the start while
-one is missing, naming the address and this command. Containers that run
-keep running.
+Before it starts a container with network access, the Hub reads the
+rules in force (`systemctl show`, no privilege needed) and compares them
+with the host's addresses and the metadata addresses; it refuses the
+start while one is missing, or while an allow list on the way opens what
+the rules deny, naming the address or the entry and this command
+(`backend.runtime_refused`). Containers that run keep running.
 
 The rules for IPv6 addresses were not tried: the runners had no IPv6
-route. On a host with IPv6, the Hub's own test of the network decides
-(planned).
+route. On a host with IPv6, the establishment's probe of the allowed
+network decides: it tries each address of the host, IPv6 ones included.
 
 **A limit: addresses that change by themselves.** IPv6 temporary
 addresses (privacy extensions) rotate, often daily, and an address from
 a provider's DHCP may change. The rules hold the addresses at the time
 they were printed, so a new address is reachable from containers until
 the rules are printed and run again. The Hub cannot change the host's
-rules itself. Planned (4.3-F): the Hub compares the rules in force with
-the host's addresses before each start of a container with network
-access. On a host with rotating addresses, switch temporary addresses
+rules itself. The Hub compares the rules in force with the host's
+addresses before each start of a container with network access. On a
+host with rotating addresses, switch temporary addresses
 off for this purpose (`net.ipv6.conf.*.use_tempaddr = 0`) or expect such
 refusals.
 
@@ -400,6 +405,70 @@ can: its home with Podman's storage and its configuration, its runtime
 directory `/run/user/<uid>` with its bus, the kind's trees as that user,
 and what the host lets every user read. It can reach Unix sockets that
 user may open. It reaches no address, loopback included.
+
+## The backend at work
+
+What the backend does on a host with the set-up (piece 4.3-F). Planned:
+none of it has run on a real host yet. The tests run it against a fake
+Podman (`crates/openseat-exec/tests/podman_fake.rs`); the checks that
+need a real one are in `scripts/podman-tests.sh`.
+
+**At the Hub's start and in `openseat-hub check`**, in this order. Any
+refusal is `backend.runtime_refused`, and a socket that does not answer
+`backend.runtime_unavailable`; either way every protection stays
+`Pending` and the backend starts nothing.
+
+1.  The socket's directory (named `openseat-…`, the runtime user's and the
+    Hub's group, nothing for others, no access-control list), the socket
+    and the user that serves it: the runtime user, never root and never
+    the Hub's own user.
+2.  The runtime root, the kind's trees and their modes, the set-up's
+    files and version, the runtime user's groups.
+3.  Podman's answers: rootless, cgroup v2 with the systemd manager, the
+    `cpu`, `memory` and `pids` controllers, an id mapping that covers 1 to
+    65,536, no enforcing SELinux, and Podman 4.9.x (another version only
+    when `accept_version` names it exactly, with a warning).
+4.  The seccomp filter; the stored container-side ids against
+    `space_uids` and `build_uids`.
+5.  The protections, each tried from inside a probe container: no user
+    namespace and the Hub's filter, the Hub's paths not there, the image
+    read-only, the container's own id, another space's runtime directory
+    closed, the CPU quota, memory and process limits, only `lo` without a
+    network. With an allowed network the probe tries a listener the Hub
+    opens on the host (its addresses and loopback, through the container's
+    loopback and the gateway) and the metadata addresses: if anything is
+    reached, `allow` is refused on this backend until the address rules
+    are in force, and the note says so.
+
+**The record.** At a Hub start the backend compares the record of its
+last establishment with the host: the same Hub version and the same
+`podman <version>; setup <version>` take the record's protections, and
+no probe container is started (one is made, inspected and deleted to
+read the service's limits). `openseat-hub check` takes the record too;
+`openseat-hub check --again` probes again.
+
+**Instances.** Each instance is one container, `openseat-<instance id>`,
+labelled with the Hub's label and the instance's metadata, run as its
+space's own container-side id. Its bundle is copied into the kind's
+`data` tree for this instance alone, read-only, and removed when it
+stops. The Hub's paths in the command, the environment and the working
+directory are put in the container's paths. The secrets go in the
+environment file of its runtime directory, which the shim reads and
+removes; they are not in the container's configuration.
+
+**Gone only on evidence.** An instance is gone when Podman says it
+exited or does not know it. When its conmon process is gone, the Hub
+deletes the container and counts the instance lost only once its scope
+has no process left; until then it is "not decided", and nothing replaces
+it. An API that does not answer loses nothing. When the runtime user's
+manager restarted (the socket is served by another process than before),
+every instance is replaced in the same way, and the note says so with
+the command below.
+
+**A space's removal** finds what is the space's by ownership: its
+containers by its label (this Hub's only), the runtime and socket
+directories that give its host id an entry, and its files in the kind's
+trees by their owner.
 
 ## When Podman refuses to work after a restart
 
@@ -478,7 +547,7 @@ to make the user again over an old home.
 Then check `/etc/subuid` and `/etc/subgid`.
 
 The Hub's own directories are not touched. Links the Hub made from its log
-directory into `/var/lib/openseat-podman/logs` (planned) are left behind,
+directory into `/var/lib/openseat-podman/logs` are left behind,
 pointing nowhere.
 
 In the research runs the undo, done by hand, left every path of the
@@ -486,6 +555,10 @@ package as it was before the set-up (ZU1).
 
 ## What was not tried
 
+*   The backend of piece 4.3-F on any host with Podman: everything in
+    "The backend at work" was tried only against a fake Podman.
+    `scripts/podman-tests.sh` (and `tests/research/podman-43f.sh`) holds
+    the checks that need a real one; neither has run yet.
 *   This script, as printed, on any host. The research script runs it
     (section Z, twice, and ZU), but has not yet been run since. Until
     the CI job `podman` of piece 4.3-F exists, the set-up runs only in
