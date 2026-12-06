@@ -107,6 +107,12 @@ pub const ALLOW_REFUSED: &str = "`allow` is refused on this backend";
 /// (C134(2)).
 pub const INSTALLATION_FILE: &str = "podman-installation-id";
 
+/// The value of [`HUB_LABEL`] on the probe containers of an
+/// `openseat-hub check` run before the Hub's first start, when there is no
+/// installation id yet (C137(5)): never foreign, and removed by the
+/// housekeeping of every Hub once their maker is gone.
+pub const CHECK_LABEL: &str = "hub-check";
+
 /// What the kind is built from.
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -164,17 +170,28 @@ pub fn installation_label(data_dir: &Path, make: bool) -> std::result::Result<St
     }
     let id = crate::podman::transfer::random_hex()
         .map_err(|e| format!("cannot make an installation id: {e}"))?;
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(&path)
-    {
-        Ok(mut file) => {
-            file.write_all(format!("{id}\n").as_bytes())
-                .and_then(|()| file.sync_all())
-                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    // Made whole beside its place, synced, and linked into place without
+    // replacing one there (C137(4)): a partial or empty file is never at
+    // the place, and a second start in the same moment reads the first's.
+    let beside = data_dir.join(format!(".{INSTALLATION_FILE}.{id}"));
+    let made = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&beside)?;
+        file.write_all(format!("{id}\n").as_bytes())?;
+        file.sync_all()
+    })();
+    let linked = made.and_then(|()| std::fs::hard_link(&beside, &path));
+    let _ = std::fs::remove_file(&beside);
+    match linked {
+        Ok(()) => {
+            // The directory's entry too.
+            if let Ok(dir) = std::fs::File::open(data_dir) {
+                let _ = dir.sync_all();
+            }
             Ok(format!("hub-{id}"))
         }
         // Made meanwhile: that one holds.
@@ -285,6 +302,14 @@ impl Drop for PodmanBackend {
             task.abort();
         }
     }
+}
+
+/// The refusal of a start whose instance id is held already.
+fn id_in_use(id: &InstanceId) -> Error {
+    Error::new(
+        ErrorCode::BackendRuntimeRefused,
+        format!("the instance id `{id}` is in use on this backend: an id is used once"),
+    )
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -835,6 +860,9 @@ impl PodmanBackend {
             .iter()
             .filter(|c| c.labels.keys().any(|k| k.starts_with(spec::LABEL_PREFIX)))
             .filter(|c| c.labels.get(HUB_LABEL).map(String::as_str) != Some(hub_label))
+            // A probe of `check` before the first start is no other
+            // installation's (C137(5)).
+            .filter(|c| c.labels.get(HUB_LABEL).map(String::as_str) != Some(CHECK_LABEL))
             .map(|c| {
                 (
                     shown_name(c),
@@ -888,12 +916,12 @@ impl PodmanBackend {
         let hub_label =
             match installation_label(self.settings.layout.data_dir(), !self.settings.observe) {
                 Ok(label) => label,
+                // No id yet: `check` makes none, and its probes carry the
+                // kind's fixed label, which every Hub's housekeeping
+                // cleans (C137(5)).
                 Err(why) if self.settings.observe => {
                     tracing::info!(backend = %self.name(), "{why}");
-                    format!(
-                        "hub-check-{}",
-                        crate::podman::transfer::random_hex().unwrap_or_default()
-                    )
+                    CHECK_LABEL.to_owned()
                 }
                 Err(why) => return Err(refusal(Refusal::Refused(why))),
             };
@@ -937,7 +965,7 @@ impl PodmanBackend {
                 .await
                 .ok()
                 .filter(|c| c.starts_with('/'));
-        let addresses = (self.host.addresses)().unwrap_or_default();
+        let addresses = (self.host.addresses)();
         let probing = Probing {
             client: &checked.client,
             info: &checked.info,
@@ -949,6 +977,7 @@ impl PodmanBackend {
             probe_id,
             setup: true,
             addresses,
+            listen: self.host.listen.clone(),
             hidden: vec![
                 self.settings.layout.data_dir().to_path_buf(),
                 self.settings.podman.socket.clone(),
@@ -1202,6 +1231,25 @@ impl PodmanBackend {
         Ok(())
     }
 
+    /// An id is used once (A2 of the sixth run on a real Podman): a start
+    /// whose id names a container or a runtime directory is refused before
+    /// it makes anything, so that its clean-up never touches what is the
+    /// other's. What cannot be looked at counts as in use.
+    async fn id_unused(&self, live: &Live, spec: &InstanceSpec) -> Result<()> {
+        let name = container_name(&spec.instance_id);
+        match live.client.inspect(&name).await {
+            Err(ApiError::Status { code: 404, .. }) => {}
+            Ok(_) => return Err(id_in_use(&spec.instance_id)),
+            Err(e) => return Err(self.api_error("the instance's id cannot be looked up", &e)),
+        }
+        let run = self.host.trees.run_i.join(spec.instance_id.as_str());
+        match std::fs::symlink_metadata(&run) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => Err(id_in_use(&spec.instance_id)),
+            Err(e) => Err(self.owner_io_error("the instance's runtime directory", &e)),
+        }
+    }
+
     fn not_removing(&self, space: SpaceId) -> Result<()> {
         if lock(&self.lifetimes).removing.contains_key(&space) {
             return Err(Error::new(
@@ -1223,6 +1271,7 @@ impl PodmanBackend {
             ));
         }
         self.may_start(live, spec.space_id).await?;
+        self.id_unused(live, spec).await?;
         if spec.command.is_empty() {
             return Err(Error::new(
                 ErrorCode::InstanceExitedAtStart,
@@ -1555,7 +1604,22 @@ impl PodmanBackend {
                 .entry(name.clone())
                 .or_insert(start);
         }
-        if marked || conmon == Conmon::Gone {
+        // A restart of the manager makes the kind look again; only a
+        // monitor seen gone is deleted with force, one whose state is
+        // unknown stays busy (C137(2)).
+        if marked && conmon == Conmon::Unknown {
+            return Err(crate::error::busy(
+                "instance",
+                format!(
+                    "the user manager of instance `{instance}` restarted and the state of its \
+                     conmon cannot be told: nothing is decided until it can"
+                ),
+            ));
+        }
+        if marked && conmon == Conmon::Alive {
+            lock(&self.lifetimes).replace.remove(&name);
+        }
+        if conmon == Conmon::Gone {
             if !sources.cgroup {
                 // Its scope cannot be read: deleting it would leave a loss
                 // that is never decided, and a writer that may live.
@@ -1565,6 +1629,31 @@ impl PodmanBackend {
                         "the conmon of instance `{instance}` is gone, or its user manager \
                          restarted, and the Hub cannot read the container's cgroup: nothing is \
                          decided and nothing is replaced"
+                    ),
+                ));
+            }
+            // Noted with its scope before the delete, so that a Hub that
+            // restarts meanwhile still decides by the scope (C137(2)).
+            let noted = lock(&self.lifetimes).cgroups.get(&name).cloned();
+            let Some((path, seen)) = noted else {
+                return Err(crate::error::busy(
+                    "instance",
+                    format!(
+                        "the conmon of instance `{instance}` is gone and the Hub has not noted \
+                         its container's cgroup: nothing is decided and nothing is replaced"
+                    ),
+                ));
+            };
+            let run = self.host.trees.run_i.join(instance.instance_id.as_str());
+            let note = maint::blocking(move || rundir::note_deleted(&run, &path, seen))
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+            if let Err(e) = note {
+                return Err(crate::error::busy(
+                    "instance",
+                    format!(
+                        "the conmon of instance `{instance}` is gone and the Hub could not note \
+                         its scope before deleting it ({e}): nothing is decided"
                     ),
                 ));
             }
@@ -1668,14 +1757,50 @@ impl PodmanBackend {
             Ok(found) => self.judge(live, instance, &found).await,
             Err(ApiError::Status { code: 404, .. }) => {
                 let run = self.host.trees.run_i.join(instance.instance_id.as_str());
-                if std::fs::symlink_metadata(&run).is_ok() {
-                    // Podman does not know it: gone.
-                    Ok(Status::Exited {
+                if std::fs::symlink_metadata(&run).is_err() {
+                    return Err(unknown_instance(instance));
+                }
+                // One the kind deleted with force, before a restart of the
+                // Hub: still decided by its scope (C137(2)).
+                let noted = maint::blocking(move || rundir::read_deleted(&run))
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+                match noted {
+                    Ok(None) => Ok(Status::Exited {
                         code: None,
+                        // Podman does not know it, and the Hub did not
+                        // delete it: gone.
                         reason: ExitReason::Lost,
-                    })
-                } else {
-                    Err(unknown_instance(instance))
+                    }),
+                    Ok(Some((path, seen)))
+                        if live
+                            .manager_cgroup
+                            .as_deref()
+                            .is_some_and(|m| lifetime::cgroup_below(&path, m)) =>
+                    {
+                        lock(&self.lifetimes)
+                            .cgroups
+                            .insert(name.clone(), (path, seen));
+                        lock(&self.lifetimes)
+                            .ending
+                            .insert(name.clone(), String::new());
+                        self.ending(instance, &name)
+                    }
+                    Ok(Some((path, _))) => Err(crate::error::busy(
+                        "instance",
+                        format!(
+                            "instance `{instance}` was deleted with force by the Hub, and the \
+                             scope it noted ({path}) is not below the runtime user's manager: \
+                             nothing is decided"
+                        ),
+                    )),
+                    Err(e) => Err(crate::error::busy(
+                        "instance",
+                        format!(
+                            "instance `{instance}` is not known to Podman and the note of its \
+                             delete cannot be read ({e}): nothing is decided"
+                        ),
+                    )),
                 }
             }
             // An API that does not answer is never loss (C97).
@@ -1698,23 +1823,68 @@ impl PodmanBackend {
         })
     }
 
-    async fn stop_inner(&self, live: &Live, instance: &InstanceRef, grace: Duration) -> Result<()> {
-        let name = container_name(&instance.instance_id);
-        let space = match live.client.inspect(&name).await {
-            Ok(found) => found
-                .config
-                .labels
-                .get(SPACE_LABEL)
-                .and_then(|s| s.parse::<SpaceId>().ok()),
-            Err(ApiError::Status { code: 404, .. }) => None,
-            Err(e) => return Err(self.api_error("the instance cannot be looked up", &e)),
-        };
-        match live.client.stop(&name, grace).await {
+    /// Ends a running container as a stop asks: `TERM`, then `KILL` once
+    /// `grace` has passed, measured from `asked`, the stop request; never
+    /// before (A1 of the sixth run on a real Podman). The kind keeps the
+    /// time itself: Podman's own stop takes whole seconds and is not
+    /// trusted to keep a grace shorter than one.
+    async fn end_within(
+        &self,
+        live: &Live,
+        name: &str,
+        grace: Duration,
+        asked: tokio::time::Instant,
+    ) -> Result<()> {
+        let grace = grace.min(api::MAX_STOP_GRACE);
+        match live.client.kill(name, 15).await {
+            Ok(()) => {}
+            // Gone, or not running: nothing to end.
+            Err(ApiError::Status {
+                code: 404 | 409, ..
+            }) => return Ok(()),
+            Err(e) => return Err(self.api_error("the instance was not asked to stop", &e)),
+        }
+        let left = grace.saturating_sub(asked.elapsed());
+        if !left.is_zero() {
+            match live.client.wait(name, left).await {
+                Ok(_) | Err(ApiError::Status { code: 404, .. }) => return Ok(()),
+                // Not ended within the grace, or no word on it: the force
+                // waits for the grace all the same.
+                Err(_) => tokio::time::sleep_until(asked + grace).await,
+            }
+        }
+        match live.client.kill(name, 9).await {
             Ok(())
             | Err(ApiError::Status {
-                code: 404 | 304, ..
+                code: 404 | 409, ..
             }) => {}
-            Err(e) => return Err(self.api_error("the instance was not stopped", &e)),
+            Err(e) => return Err(self.api_error("the instance was not ended by force", &e)),
+        }
+        let limit = live.client.time_limit(api::Call::Wait);
+        let _ = live.client.wait(name, limit).await;
+        Ok(())
+    }
+
+    async fn stop_inner(&self, live: &Live, instance: &InstanceRef, grace: Duration) -> Result<()> {
+        let asked = tokio::time::Instant::now();
+        let name = container_name(&instance.instance_id);
+        let (space, running) = match live.client.inspect(&name).await {
+            Ok(found) => (
+                found
+                    .config
+                    .labels
+                    .get(SPACE_LABEL)
+                    .and_then(|s| s.parse::<SpaceId>().ok()),
+                !matches!(
+                    found.state.status.as_deref(),
+                    Some("exited" | "stopped" | "created" | "configured" | "initialized")
+                ),
+            ),
+            Err(ApiError::Status { code: 404, .. }) => (None, false),
+            Err(e) => return Err(self.api_error("the instance cannot be looked up", &e)),
+        };
+        if running {
+            self.end_within(live, &name, grace, asked).await?;
         }
         match live.client.delete(&name).await {
             Ok(()) | Err(ApiError::Status { code: 404, .. }) => {}
@@ -1878,6 +2048,18 @@ impl PodmanBackend {
                 ),
             ));
         }
+        if let Some((uid, _)) = ids {
+            // Its data directory too (C137(3)).
+            let there = trees::space_dir_there(&live.maint, space, uid)
+                .await
+                .map_err(|e| self.maint_error("the space's data directory", e))?;
+            if there {
+                return Err(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    "the space is not removed: its data directory is still there",
+                ));
+            }
+        }
         if let Some((_, host)) = ids {
             let (run_i, run_h) = (self.host.trees.run_i.clone(), self.host.trees.run_h.clone());
             let found = maint::blocking(move || -> std::io::Result<Vec<String>> {
@@ -1957,6 +2139,32 @@ impl PodmanBackend {
                 }
             }
         }
+        // The probes of a `check` before the first start (C137(5)), once
+        // their maker is gone.
+        if live.hub_label != CHECK_LABEL {
+            match live.client.list(HUB_LABEL, CHECK_LABEL).await {
+                Ok(checks) => {
+                    for container in checks
+                        .iter()
+                        .filter(|c| c.labels.get(ROLE_LABEL).map(String::as_str) == Some("probe"))
+                    {
+                        let maker = container.labels.get(spec::MAKER_LABEL).map(String::as_str);
+                        if !maint::maker_gone(maker, Path::new("/proc"), &lifetime::kill_zero()) {
+                            continue;
+                        }
+                        match live.client.delete(&container.id).await {
+                            Ok(()) | Err(ApiError::Status { code: 404, .. }) => {}
+                            Err(e) => {
+                                first.get_or_insert(self.api_error("a probe of `check`", &e));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    first.get_or_insert(self.api_error("the probes of `check`", &e));
+                }
+            }
+        }
         // Counted probes the list no longer shows are gone.
         establish_book(&self.probes)
             .left
@@ -1973,7 +2181,11 @@ impl PodmanBackend {
                 continue;
             };
             let name = container_name(&id);
-            if !names.contains(&name) && !starting(&name) && self.gone(live, &name).await {
+            if !names.contains(&name)
+                && !starting(&name)
+                && self.gone(live, &name).await
+                && self.noted_scope_ended(live, &dir).await
+            {
                 self.remove_run_dir(live, &dir).await;
             }
         }
@@ -2022,6 +2234,27 @@ impl PodmanBackend {
     }
 
     /// Whether Podman does not know the container `name`, looked up now.
+    /// Whether the runtime directory `dir` holds no note of a delete with
+    /// force whose scope may still hold a process (C137(2)): such a
+    /// directory is kept until the scope is empty.
+    async fn noted_scope_ended(&self, live: &Live, dir: &str) -> bool {
+        let run = self.host.trees.run_i.join(dir);
+        let noted = maint::blocking(move || rundir::read_deleted(&run))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+        match noted {
+            Ok(None) => true,
+            Ok(Some((path, seen))) => {
+                live.manager_cgroup
+                    .as_deref()
+                    .is_some_and(|m| lifetime::cgroup_below(&path, m))
+                    && lifetime::scope_state(&self.host.cgroup_root, &path, seen)
+                        == lifetime::Scope::Empty
+            }
+            Err(_) => false,
+        }
+    }
+
     async fn gone(&self, live: &Live, name: &str) -> bool {
         matches!(
             live.client.inspect(name).await,
@@ -2137,12 +2370,36 @@ fn env_key(path: &Path) -> Option<String> {
 
 /// The entries of `root` whose access-control list names `host`.
 fn given_to(root: &Path, host: u32) -> std::io::Result<Vec<String>> {
+    given_to_read(root, host, |path| {
+        rundir::read_acl(path, "system.posix_acl_access")
+    })
+}
+
+fn given_to_read(
+    root: &Path,
+    host: u32,
+    read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
+) -> std::io::Result<Vec<String>> {
     let mut found = Vec::new();
     for name in crate::hub_dir::list(root)? {
-        let Ok(list) = rundir::read_acl(&root.join(&name), "system.posix_acl_access") else {
-            continue;
+        // Only a missing list or a missing path is absence; any other
+        // error fails the listing (C137(2)): not seen is not gone.
+        let list = match read(&root.join(&name)) {
+            Ok(list) => list,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(rustix::io::Errno::NODATA.raw_os_error()) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
         };
-        if rundir::named_users(&list).is_some_and(|users| users.iter().any(|(id, _)| *id == host)) {
+        let Some(users) = rundir::named_users(&list) else {
+            return Err(std::io::Error::other(format!(
+                "the access-control list of `{name}` cannot be read as one"
+            )));
+        };
+        if users.iter().any(|(id, _)| *id == host) {
             found.push(name);
         }
     }
@@ -2239,6 +2496,14 @@ impl Backend for PodmanBackend {
                     ErrorCode::BackendRuntimeRefused,
                     "the space is being removed: nothing of it starts",
                 ));
+            }
+            // An id is used once: a start of an id that another start is
+            // making is refused here, and touches nothing of it (A2 of
+            // the sixth run on a real Podman).
+            if lifetimes.starting.contains_key(&name)
+                || lifetimes.owners.contains_key(&spec.instance_id)
+            {
+                return Err(id_in_use(&spec.instance_id));
             }
             lifetimes.starting.insert(name.clone(), spec.space_id);
         }
@@ -2357,7 +2622,10 @@ impl Backend for PodmanBackend {
 
     async fn prepare_space(&self, space: SpaceId) -> Result<PathBuf> {
         let live = self.live()?;
+        // A removal is whole (C137(3)).
+        self.not_removing(space)?;
         let (uid, _) = self.space_ids(&live, space).await?;
+        self.not_removing(space)?;
         trees::prepare_space(&live.maint, space, uid)
             .await
             .map_err(|e| self.maint_error("the space's data directory", e))
@@ -2424,7 +2692,9 @@ impl Backend for PodmanBackend {
         instance: &InstanceId,
     ) -> Result<HubSocketPlace> {
         let live = self.live()?;
+        self.not_removing(space)?;
         let (_, host) = self.space_ids(&live, space).await?;
+        self.not_removing(space)?;
         let (run_h, name, runtime_uid) = (
             self.host.trees.run_h.clone(),
             instance.as_str().to_owned(),
@@ -2620,6 +2890,46 @@ impl crate::backend::Environments for PodmanBackend {
 mod tests {
     use super::*;
 
+    /// [C137(2), F4 of the second review of 4.3-F] The removal's second
+    /// look: an access-control list that is missing, or a path that is
+    /// gone, is absence; any other error fails the listing and is never
+    /// "not given to the space". Mutation caught: every error skipped.
+    #[test]
+    fn an_access_list_that_cannot_be_read_fails_the_second_look() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            std::fs::create_dir(root.path().join(name)).unwrap();
+        }
+        let given = rundir::acl(rundir::R | rundir::W | rundir::X, &[(4343, rundir::X)]);
+        let with = |errno: rustix::io::Errno| {
+            let given = given.clone();
+            given_to_read(root.path(), 4343, move |path| {
+                if path.ends_with("a") {
+                    Err(std::io::Error::from_raw_os_error(errno.raw_os_error()))
+                } else {
+                    Ok(given.clone())
+                }
+            })
+        };
+        assert_eq!(
+            with(rustix::io::Errno::NODATA).unwrap(),
+            vec!["b".to_owned()]
+        );
+        assert_eq!(
+            with(rustix::io::Errno::NOENT).unwrap(),
+            vec!["b".to_owned()]
+        );
+        for errno in [
+            rustix::io::Errno::ACCESS,
+            rustix::io::Errno::IO,
+            rustix::io::Errno::NOMEM,
+        ] {
+            assert!(with(errno).is_err(), "{errno:?}");
+        }
+        // A list that is not one: an error too.
+        assert!(given_to_read(root.path(), 4343, |_| Ok(vec![1, 2, 3])).is_err());
+    }
+
     #[test]
     fn the_hubs_paths_become_the_containers() {
         let pairs = vec![
@@ -2705,6 +3015,42 @@ mod tests {
         .unwrap();
         assert!(installation_label(dir.path(), true).is_err());
         assert!(!other.path().join("target").exists());
+    }
+
+    /// [C137(4), F7 of the second review of 4.3-F] The installation id is
+    /// written whole: starts in the same moment all read one id, none
+    /// meets an empty or partial file, and nothing is left beside it; what
+    /// a crash left beside it is not taken for it. Mutation caught: the
+    /// file made at its place and written afterwards (a start then reads
+    /// it empty).
+    #[test]
+    fn the_installation_id_is_written_whole() {
+        for _ in 0..40 {
+            let dir = tempfile::tempdir().unwrap();
+            // Left by a crash before the link.
+            std::fs::write(dir.path().join(format!(".{INSTALLATION_FILE}.0")), "").unwrap();
+            let barrier = std::sync::Barrier::new(8);
+            let labels: Vec<std::result::Result<String, String>> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..8)
+                    .map(|_| {
+                        s.spawn(|| {
+                            barrier.wait();
+                            installation_label(dir.path(), true)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let first = labels[0].clone().unwrap();
+            for label in &labels {
+                assert_eq!(label.as_ref().unwrap(), &first);
+            }
+            let names: Vec<String> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names.len(), 2, "{names:?}");
+        }
     }
 
     /// [F20] What a crash left of probes: their runtime directories and

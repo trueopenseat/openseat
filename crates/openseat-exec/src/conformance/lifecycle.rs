@@ -125,7 +125,7 @@ pub async fn gives_only_the_specs_environment<B: Backend>(backend: &B, harness: 
     for (name, hub) in std::env::vars() {
         if name != "CONFORMANCE_MARK" && name != "SECOND" {
             let inherited = env.get(&name).is_some_and(|value| {
-                !is_harmless(&name) && !set_by_the_runtime(&name, value, &hub)
+                !is_harmless(&name) && !harness.set_by_the_runtime(&name, value, &hub)
             });
             assert!(!inherited, "the instance inherited `{name}` from the Hub");
         }
@@ -142,20 +142,6 @@ fn is_harmless(name: &str) -> bool {
         name,
         "LC_CTYPE" | "PWD" | "SHLVL" | "_" | "INVOCATION_ID" | "SYSTEMD_EXEC_PID"
     )
-}
-
-/// Variables an image or a container runtime sets itself (the `podman`
-/// kind: `PATH` and `LANG` from the image, `HOME` the working directory,
-/// C93, C127(6); Podman's `container` and `HOSTNAME`): present with a
-/// value of their own they are not the Hub's; with the Hub's very value
-/// they are inherited. `LANG` and `TERM` take common values, which say
-/// nothing.
-fn set_by_the_runtime(name: &str, value: &str, hub: &str) -> bool {
-    match name {
-        "LANG" | "TERM" | "container" => true,
-        "PATH" | "HOME" | "HOSTNAME" => value != hub,
-        _ => false,
-    }
 }
 
 /// Standard output and standard error reach the log, which can be read
@@ -264,10 +250,19 @@ pub async fn kills_after_the_grace_period<B: Backend>(backend: &B, harness: &Har
     let started = Instant::now();
     backend.stop(&instance, grace).await.expect("stop");
     let took = started.elapsed();
-    assert!(
-        took >= grace,
-        "it was ended after {took:?}, before the grace period"
-    );
+    if took < grace {
+        // How it ended tells a kill before the grace from a workload that
+        // ended by itself: its log, and the status the backend reports.
+        let status = backend.status(&instance).await;
+        let lines: Vec<String> = match backend.logs(&instance, 0, false).await {
+            Ok(stream) => stream.collect().await.into_iter().map(|l| l.text).collect(),
+            Err(e) => vec![format!("no log: {e}")],
+        };
+        panic!(
+            "it was ended after {took:?}, before the grace period {grace:?}; status {status:?}; \
+             its log: {lines:?}"
+        );
+    }
     assert!(took < grace + Duration::from_secs(10), "it took {took:?}");
     assert_gone(backend, harness, &instance).await;
     let lines = backend

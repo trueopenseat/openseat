@@ -66,6 +66,11 @@ pub fn test_spec(command: Vec<String>, env: BTreeMap<String, String>) -> Instanc
 /// (the `podman` kind: `PodmanBackend::path_in_instance`).
 pub type InstancePaths = Arc<dyn Fn(&InstanceSpec, &Path) -> PathBuf + Send + Sync>;
 
+/// Which variables a kind's runtime sets itself (C134(9), C137(7)):
+/// `(name, value in the instance, value in the Hub's process)` is `true`
+/// for one the runtime set. Only a kind's own test gives such a rule.
+pub type RuntimeEnv = Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>;
+
 /// How the suite makes instance specs for the test server.
 #[derive(Clone)]
 pub struct Harness {
@@ -75,6 +80,7 @@ pub struct Harness {
     space: SpaceId,
     env_path: PathBuf,
     paths: Option<InstancePaths>,
+    runtime_env: Option<RuntimeEnv>,
     /// The specs this harness made, by instance id, for [`Harness::instance_path`].
     specs: Arc<Mutex<HashMap<InstanceId, InstanceSpec>>>,
 }
@@ -88,6 +94,10 @@ impl std::fmt::Debug for Harness {
             .field("space", &self.space)
             .field("env_path", &self.env_path)
             .field("paths", &self.paths.as_ref().map(|_| "the kind's rule"))
+            .field(
+                "runtime_env",
+                &self.runtime_env.as_ref().map(|_| "the kind's rule"),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -107,6 +117,7 @@ impl Harness {
             space,
             env_path: PathBuf::from("/"),
             paths: None,
+            runtime_env: None,
             specs: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -117,6 +128,24 @@ impl Harness {
     pub fn with_instance_paths(mut self, paths: InstancePaths) -> Self {
         self.paths = Some(paths);
         self
+    }
+
+    /// The rule of a kind whose runtime sets variables of its own (see
+    /// [`RuntimeEnv`]); without one an instance has exactly the variables
+    /// of its spec (C137(7)).
+    #[must_use]
+    pub fn with_runtime_env(mut self, rule: RuntimeEnv) -> Self {
+        self.runtime_env = Some(rule);
+        self
+    }
+
+    /// Whether the variable `name` with `value`, where the Hub's own
+    /// process has `hub`, is one the kind's runtime set itself, by the
+    /// rule the kind's test gave; never without one.
+    pub fn set_by_the_runtime(&self, name: &str, value: &str, hub: &str) -> bool {
+        self.runtime_env
+            .as_ref()
+            .is_some_and(|rule| rule(name, value, hub))
     }
 
     /// `path`, a path the Hub named for the instance (its bundle, its
@@ -267,4 +296,32 @@ pub async fn http_get<B: Backend>(
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| format!("no status in {head:?}"))?;
     Ok((status, body.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [C137(7), F10 of the second review of 4.3-F] The suite is as strict
+    /// as the kind: without a rule of the kind's own test, no variable
+    /// counts as the runtime's, so an instance of the `systemd` or
+    /// `process` kind that has the Hub's `LANG`, `TERM` or another `PATH`
+    /// fails the environment check. Mutation caught: a rule by default.
+    #[test]
+    fn only_a_kinds_own_rule_lets_its_runtime_set_variables() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout::new(root.path().join("data"), root.path().join("run"));
+        let strict = Harness::new(&layout, "/usr/bin/python3").unwrap();
+        for (name, value, hub) in [
+            ("LANG", "C.UTF-8", "C.UTF-8"),
+            ("TERM", "xterm", "xterm"),
+            ("PATH", "/usr/bin", "/usr/local/bin:/usr/bin"),
+            ("HOME", "/x", "/y"),
+        ] {
+            assert!(!strict.set_by_the_runtime(name, value, hub), "{name}");
+        }
+        let given = strict.with_runtime_env(Arc::new(|name, _, _| name == "LANG"));
+        assert!(given.set_by_the_runtime("LANG", "C.UTF-8", "C.UTF-8"));
+        assert!(!given.set_by_the_runtime("TERM", "xterm", "xterm"));
+    }
 }

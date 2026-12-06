@@ -332,7 +332,19 @@ pub fn test_sources(p: &Probe<'_>) -> (Sources, Vec<String>) {
                 )),
                 None => why.push("conmon's entry under /proc cannot be read".into()),
             }
+            // Under a private pid namespace (`PrivatePIDs=`) the pid may
+            // name another process where the Hub looks; signal 0 would then
+            // pass here and later read every conmon gone (D1 of the second
+            // review of 4.3-F). An entry of that pid with another name than
+            // conmon's, visible as the Hub's own, rules the signal out.
+            let other = read_process(p.proc_root, pid, None).is_some()
+                && read_process(p.proc_root, pid, Some("conmon")).is_none();
             match i32::try_from(pid).map(|raw| (p.signal)(raw)) {
+                Ok(Presence::There) if other => why.push(
+                    "kill(pid, 0) of conmon answers, but another process than conmon has its pid \
+                     where the Hub looks (a pid namespace of its own?)"
+                        .into(),
+                ),
                 Ok(Presence::There) => sources.signal = true,
                 Ok(other) => why.push(format!("kill(pid, 0) of conmon answers {other:?}")),
                 Err(_) => why.push("conmon's pid is out of range".into()),
@@ -508,6 +520,14 @@ mod tests {
                 cgroup: true
             }
         );
+        // D1 of the second review of 4.3-F: where the Hub looks, another
+        // process than conmon has the pid (a pid namespace of its own):
+        // signal 0 is not taken. Mutation caught: the signal taken
+        // whatever has the pid.
+        stat(proc.path(), 20, "openseat-hub", 1);
+        let (sources, why) = test_sources(&probe(20));
+        assert!(!sources.signal, "{sources:?}");
+        assert!(why.iter().any(|w| w.contains("another process")), "{why:?}");
     }
 
     #[test]

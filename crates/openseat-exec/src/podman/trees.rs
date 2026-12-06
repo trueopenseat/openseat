@@ -426,6 +426,26 @@ async fn owned(
     }
 }
 
+/// Whether anything is at the space's data directory `data/spaces/<S>`:
+/// the second look of its removal (C137(3)). A directory of the space's
+/// `uid`, or something else there, counts; only nothing there does not.
+pub async fn space_dir_there(maint: &Maint, space: SpaceId, uid: u32) -> Result<bool, MaintError> {
+    match owned(
+        maint,
+        &Tree::Category(Category::Spaces),
+        &space.to_string(),
+        uid,
+        &[],
+        SHORT_LIMIT,
+    )
+    .await
+    {
+        Ok(there) => Ok(there),
+        Err(MaintError::NotOwned { .. }) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 /// The end of a call with a time limit for the whole (C127(7)).
 struct Deadline {
     /// `None` when the limit reaches past what the clock can say: no end.

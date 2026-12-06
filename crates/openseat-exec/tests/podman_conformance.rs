@@ -210,6 +210,7 @@ impl Real {
             .with_instance_paths(Arc::new(move |spec, path| {
                 kind.path_in_instance(spec, path)
             }))
+            .with_runtime_env(Arc::new(set_by_podman))
     }
 
     fn backend(&self) -> WithImage {
@@ -376,6 +377,20 @@ async fn the_environment_file_is_gone_and_the_mask_is_the_workloads() {
         ids.0 == 200 && found.len() == 2 && found[0] == found[1] && found[1] != "0",
         "the set-user-id program changed its effective id: {ids:?}"
     );
+}
+
+/// The variables the `podman` kind's runtime sets itself (C134(9),
+/// C137(7)): `PATH` and `LANG` from the image, `HOME` the working
+/// directory (C93, C127(6)), Podman's `container` and `HOSTNAME`. Present
+/// with a value of their own they are not the Hub's; with the Hub's very
+/// value they are inherited. `LANG` and `TERM` take common values, which
+/// say nothing.
+fn set_by_podman(name: &str, value: &str, hub: &str) -> bool {
+    match name {
+        "LANG" | "TERM" | "container" => true,
+        "PATH" | "HOME" | "HOSTNAME" => value != hub,
+        _ => false,
+    }
 }
 
 /// Runs a future to its end on a thread of its own: the second backend

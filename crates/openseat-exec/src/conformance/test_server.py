@@ -12,7 +12,9 @@ GET /relink?target=<path> replaces the socket's name with a symbolic link
 to <path>, as hostile content may; the server goes on listening.
 
 GET /nnp answers the process's NoNewPrivs flag (1: a set-user-id program
-gains nothing); /cgroup?file=<name> a file of its own control group;
+gains nothing); /cgroup?file=<name> a file of its own control group (with &up=1, of
+each control group above it too, one "<cgroup>\t<content>" per line, its
+own first, "!" for one it cannot read);
 /fork?n=<n> how many of n child processes could be started; /umask the
 process's file mode mask, in octal; /exec?path=<program> what the
 program prints; /spin?n=<n>&ms=<ms> the CPU time, in seconds, that n
@@ -104,6 +106,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     raise ValueError("a file name, not a path")
                 with open("/proc/self/cgroup") as f:
                     own = [l.strip().split(":", 2)[2] for l in f if l.startswith("0::")][0]
+                if query.get("up") == "1":
+                    # The file at its own cgroup and each one above:
+                    # "<cgroup>\t<content>" per line, "<cgroup>\t!" where it
+                    # cannot be read; its own first.
+                    lines = []
+                    at = own.rstrip("/") or "/"
+                    while True:
+                        try:
+                            with open(os.path.join("/sys/fs/cgroup" + at.rstrip("/"), name)) as f:
+                                lines.append(f"{at}\t{f.read().strip()}")
+                        except OSError:
+                            lines.append(f"{at}\t!")
+                        if at == "/":
+                            break
+                        at = os.path.dirname(at) or "/"
+                    self.answer(200, "\n".join(lines))
+                    return
                 with open(os.path.join("/sys/fs/cgroup" + own.rstrip("/"), name)) as f:
                     self.answer(200, f.read().strip())
             elif url.path == "/fork":

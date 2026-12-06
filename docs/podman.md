@@ -445,7 +445,16 @@ refusal is `backend.runtime_refused`, and a socket that does not answer
     pasta's own connection, and the container sees no answer at all, never
     `EPERM` (Podman 4.9.3, both architectures). A reset
     (`ECONNREFUSED`) or a failure without an error number is not judged:
-    the protection stays pending and `allow` refused.
+    the protection stays pending and `allow` refused. Without a listener
+    of the Hub (the host's addresses cannot be read, or none can be
+    bound) nothing is judged either: the metadata addresses alone do not
+    show that the host is closed. The memory probe counts as limited only
+    when Podman says its own container was killed for memory (exit 137
+    and `OOMKilled`); any other end leaves the protection pending.
+    The fs probes and the conformance suite's placed paths show that
+    another space's files are not mounted in a container, not that the
+    kernel would refuse them; the refusal is shown only by the probe
+    that tries to write into another space's runtime directory.
 
 **The record.** At a Hub start the backend compares the record of its
 last establishment with the host. Its key is
@@ -477,7 +486,9 @@ either is not writable. A container is deleted by force only when the cgroup sou
 is in use.
 
 **The installation's label.** The first start makes the file
-`podman-installation-id` in the Hub's data directory; the containers of
+`podman-installation-id` in the Hub's data directory, written whole (a
+temporary file linked to its place, so two starts at once read the same
+id); the containers of
 this Hub carry the label `hub-<id>` from it. A change of the data
 directory's spelling keeps every container. A container with the
 `openseat.` labels but another installation's label is foreign: the
@@ -485,7 +496,14 @@ note names it, its space is not started, and its space's removal fails
 until it is removed by hand.
 
 **Probe containers** carry a label naming the process that made them
-(its id, its start time and a random part). Housekeeping removes the
+(its id, its start time and a random part). The probes of
+`openseat-hub check` before the first start carry the fixed
+installation label `hub-check`, never one of their own, and the Hub's
+housekeeping removes those whose maker is gone. The reserve of probe
+containers is counted per process, so a `check` beside a running Hub
+can have up to twice that many at once. A service started later
+without the set-up's flags is not seen until the record's key changes:
+the drift check reads files, not the running service's options. Housekeeping removes the
 probes of a maker that is gone, and the probe directories and logs that
 are older than 15 minutes and not held by a running probe.
 
@@ -494,7 +512,12 @@ labelled with the Hub's label and the instance's metadata, run as its
 space's own container-side id. Its bundle is copied into the kind's
 `data` tree for this instance alone, read-only, and removed when it
 stops. The Hub's paths in the command, the environment and the working
-directory are put in the container's paths. The secrets go in the
+directory are put in the container's paths. A start with an id that
+a running instance or a container of this Hub already holds is refused
+before anything is made, and touches nothing of that instance. A stop
+sends TERM, waits for the rest of the grace period counted from the
+request, then sends KILL; the container is deleted after it ended.
+The secrets go in the
 environment file of its runtime directory, which the shim reads and
 removes; they are not in the container's configuration.
 
@@ -502,10 +525,14 @@ removes; they are not in the container's configuration.
 exited or does not know it. When its conmon process is gone, the Hub
 deletes the container and counts the instance lost only once its scope
 has no process left; until then it is "not decided", and nothing replaces
-it. An API that does not answer loses nothing. When the runtime user's
+it. Before such a delete a note of its scope goes into the instance's
+runtime directory, so that a Hub started later still waits for that
+scope instead of taking the missing container as gone; an access list
+or a note that cannot be read is "not decided" too. An API that does not answer loses nothing. When the runtime user's
 manager restarted (the socket is served by another process than before),
-every instance is replaced in the same way, and the note says so with
-the command below.
+the backend looks at every instance again in the same way, and the note
+says so with the command below: one whose conmon still runs is kept,
+one that cannot be told is "not decided".
 
 **A space's removal** finds what is the space's by ownership: its
 containers by its label (this Hub's only), the runtime and socket
