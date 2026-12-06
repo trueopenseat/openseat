@@ -313,6 +313,16 @@ impl Backend for ProcessBackend {
         Err(crate::error::unsupported("take_space"))
     }
 
+    async fn space_data_size(&self, space: SpaceId) -> Result<Option<u64>> {
+        let _ = space;
+        Err(crate::error::unsupported("space_data_size"))
+    }
+
+    async fn room_for_move(&self, bytes: u64) -> Result<()> {
+        let _ = bytes;
+        Err(crate::error::unsupported("room_for_move"))
+    }
+
     /// Nothing to probe: the declarations as they are.
     async fn establish(&self) -> Result<Capabilities> {
         Ok(Backend::capabilities(self))

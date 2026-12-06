@@ -107,6 +107,26 @@
 #            `F43-CHECK` or `F43-FAILED|<check>|<detail>` line per check;
 #            each check of this section prints what it saw. A gate not
 #            opened in time is a FAIL that says which
+#   MOVE     piece 4.3-K, C78: real moves between the two kinds. The
+#            helper (built here) runs as a transient unit on a
+#            configuration with a `systemd` backend `sys` (the default) and
+#            the `podman` backend `pod`, in a data directory of its own;
+#            the Hub's test `e2e_move` runs as the Hub's user: a FastAPI
+#            space writes a tree under its data directory on `sys`
+#            (MOVE-SETUP); a pipe makes the helper refuse the hand-over and
+#            the space stays on `sys` with its data (MOVE-FAIL-HANDOVER); a
+#            second hard link is handed over and refused by the take on
+#            `pod`, and the undo gives it back (MOVE-FAIL-TAKE); the space
+#            moves to `pod` with its files, modes and links unchanged
+#            (MOVE-TO-PODMAN) and its instance writes there
+#            (MOVE-PODMAN-WRITES); a pipe on `pod` is refused by the count
+#            before anything stops (MOVE-FAIL-COUNT); it moves back
+#            (MOVE-TO-SYSTEMD), its instance reads and writes
+#            (MOVE-SYSTEMD-WRITES), and nothing of the moves is left
+#            (MOVE-NOTHING-LEFT). Needs uv on the PATH, a Python 3 under
+#            /usr or /opt and `pasta` (package passt), as
+#            scripts/host-tests.sh does. The test prints one `F43-CHECK` or
+#            `F43-FAILED|<check>|<detail>` line per check
 
 # The sections are called by name ("s_$s").
 # shellcheck disable=SC2317
@@ -876,9 +896,148 @@ s_LIVE() {
   pm rmi -f "$CUJ_IMAGE" "$CUJ_NEXT" "$old" "$new" > /dev/null 2>&1
 }
 
+# The configuration of MOVE: the helper's and the Hub's, with both
+# backends on one data directory of its own. The helper reads it as root;
+# the test gives the Hub its own port.
+MOVE_DATA=$WORK/move-data
+MOVE_CONFIG=$WORK/move.toml
+write_move_config() { # python version, python path, uv
+  install -d -m 0700 -o "$HUB" -g "$HUB" "$MOVE_DATA" "$KEYS" "$WORK/move-home"
+  local d
+  for d in bundles envs builds spaces moving runs logs logs/instances logs/builds logs/deployments logs/runs; do
+    install -d -m 0700 -o "$HUB" -g "$HUB" "$MOVE_DATA/$d"
+  done
+  cat > "$MOVE_CONFIG" <<EOF
+[server]
+hub_host = "localhost"
+listen = "127.0.0.1:18090"
+data_dir = "$MOVE_DATA"
+keys_dir = "$KEYS"
+allow_insecure_cookies = true
+
+[content]
+mode = "subdomain"
+domain = "apps.test"
+
+[isolation]
+uid_range = [61184, 63999]
+
+[repositories]
+allowed_hosts = ["pypi.org", "files.pythonhosted.org"]
+
+[tools]
+uv = "$3"
+
+[[interpreters.python]]
+version = "$1"
+path = "$2"
+
+[[backends]]
+name = "sys"
+kind = "systemd"
+default = true
+
+[[backends]]
+name = "pod"
+kind = "podman"
+
+[[images]]
+name = "default"
+reference = "$IMAGE"
+python = [{ version = "3.13", path = "/usr/local/bin/python3.13" }]
+tools = { uv = "/opt/uv" }
+EOF
+  chown "root:$HUB" "$MOVE_CONFIG"
+  chmod 0640 "$MOVE_CONFIG"
+}
+
+# The units of MOVE: the helper and what it started.
+stop_move_units() {
+  systemctl stop openseat-move-helper.service 2> /dev/null
+  systemctl stop 'openseat-i-*.service' 'openseat-b-*.service' 'openseat-p-*.service' \
+    'openseat-r-*.service' 'openseat-n-*.service' 2> /dev/null
+  systemctl reset-failed 'openseat-*' 2> /dev/null
+}
+
+s_MOVE() {
+  sec "MOVE: a space with data moves between systemd and podman (piece 4.3-K)"
+  local why="" python uv version
+  python=$(command -v python3.13 || command -v python3.12 || command -v python3 || true)
+  [ -n "$python" ] && python=$(readlink -f "$python")
+  uv=$(command -v uv || true)
+  [ -d /run/systemd/system ] || why="systemd is not the service manager here"
+  [ -x /usr/bin/pasta ] || why="${why:+$why; }/usr/bin/pasta is missing (package passt)"
+  [ -n "$uv" ] || why="${why:+$why; }uv is not on the PATH"
+  case "$python" in /usr/* | /opt/*/*/*) ;; *) why="${why:+$why; }no Python 3 under /usr or /opt (found '$python')" ;; esac
+  [ -S "$SOCKDIR/podman.sock" ] || why="${why:+$why; }the runtime user's socket $SOCKDIR/podman.sock is not there"
+  pm image exists "$IMAGE" || why="${why:+$why; }the test image $IMAGE is not there (the section IMAGE builds it)"
+  if [ -n "$why" ]; then
+    res MOVE FAIL "cannot run: $why"
+    return
+  fi
+  version=$("$python" -c 'import platform; print(platform.python_version())')
+  # The helper, the CLI and the test, from this checkout.
+  local bin=""
+  if as_builder cargo build -q --locked -p openseat-helper -p openseat-cli \
+    --manifest-path "$ROOT/Cargo.toml" > "$WORK/move-build.log" 2>&1 \
+    && as_builder cargo test -q --locked -p openseat-hub --test e2e_move --no-run \
+      --message-format=json --manifest-path "$ROOT/Cargo.toml" > "$WORK/move-build.json" 2>> "$WORK/move-build.log"; then
+    bin=$(grep -o '"executable":"[^"]*e2e_move[^"]*"' "$WORK/move-build.json" | tail -n 1 | cut -d'"' -f4)
+  fi
+  if [ -z "$bin" ] || [ ! -x "$bin" ]; then
+    res MOVE FAIL "the helper, the CLI or the test was not built: $(tail -n 5 "$WORK/move-build.log" | tr '\n' ' ')"
+    return
+  fi
+  install -d -m 0755 "$WORK/bin"
+  install -m 0755 "$uv" "$WORK/bin/uv"
+  write_move_config "$version" "$python" "$WORK/bin/uv"
+  stop_move_units
+  install -d -o "$HUB" -g "$HUB" -m 0711 /run/openseat /run/openseat/i
+  install -d -o root -g "$HUB" -m 0750 /run/openseat-helper
+  if ! systemd-run --quiet --unit=openseat-move-helper --collect \
+    -p StandardOutput="append:$WORK/move-helper.log" -p StandardError="append:$WORK/move-helper.log" \
+    "$ROOT/target/debug/openseat-helper" --config "$MOVE_CONFIG" \
+    --socket /run/openseat-helper/helper.sock; then
+    res MOVE FAIL "the helper's unit did not start"
+    return
+  fi
+  # A poll for the socket, bounded by thirty seconds.
+  for _ in $(seq 1 300); do [ -S /run/openseat-helper/helper.sock ] && break; sleep 0.1; done
+  if [ ! -S /run/openseat-helper/helper.sock ]; then
+    res MOVE FAIL "the helper does not listen: $(tail -n 5 "$WORK/move-helper.log" 2> /dev/null | tr '\n' ' ')"
+    stop_move_units
+    return
+  fi
+  ashub env HOME="$WORK/move-home" OPENSEAT_HOST_CONFIG="$MOVE_CONFIG" \
+    OPENSEAT_CLI_BINARY="$ROOT/target/debug/openseat" \
+    "$bin" --test-threads=1 --nocapture > "$WORK/move.log" 2>&1
+  local check line failed
+  for check in MOVE-SETUP MOVE-FAIL-HANDOVER MOVE-FAIL-TAKE MOVE-TO-PODMAN MOVE-PODMAN-WRITES \
+    MOVE-FAIL-COUNT MOVE-TO-SYSTEMD MOVE-SYSTEMD-WRITES MOVE-NOTHING-LEFT; do
+    line=$(grep -m1 -o "F43-CHECK|$check|.*" "$WORK/move.log" | cut -d'|' -f3-)
+    failed=$(grep -m1 -o "F43-FAILED|$check|.*" "$WORK/move.log" | cut -d'|' -f3-)
+    if [ -n "$line" ]; then
+      res "$check" PASS "$line"
+    elif [ -n "$failed" ]; then
+      res "$check" FAIL "$failed"
+    elif grep -q '^SKIPPED' "$WORK/move.log"; then
+      res "$check" FAIL "the test was skipped: $(grep -m1 '^SKIPPED' "$WORK/move.log")"
+    else
+      res "$check" FAIL "not reached: $(panics move)"
+    fi
+  done
+  if grep -q 'test result: FAILED' "$WORK/move.log"; then
+    panic_lines MOVE move
+    show move 120
+    echo "  | the helper's log:"
+    show move-helper 40
+  fi
+  stop_move_units
+}
+
 sections=("$@")
 if [ ${#sections[@]} = 0 ]; then
-  sections=(IMAGE SUITE RECORD RESTART NET DELEGATE READ ENV RUNS LIVE)
+  sections=(IMAGE SUITE RECORD RESTART NET DELEGATE READ ENV RUNS LIVE MOVE)
 fi
 s_BUILD
 s_SETUP

@@ -365,8 +365,8 @@ impl<S: Store + 'static> Deployer<S> {
                         ErrorCode::RequestInvalid,
                         format!(
                             "moves need a kind that supports them, and the backend `{name}` is \
-                             of a kind that does not; no kind of this release does. Leave out \
-                             `--to-backend` to rebuild the space where it is"
+                             of a kind that does not; `systemd` and `podman` move spaces, between \
+                             each other. Leave out `--to-backend` to rebuild the space where it is"
                         ),
                     )
                     .with_detail(json!({ "backend": name })),
@@ -755,6 +755,57 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(())
     }
 
+    /// The check of free space before anything of a move stops (K-15): the
+    /// source counts the space's data while it still runs, and each of the
+    /// two backends answers whether it has the room its copies of that
+    /// much data need, in either direction (an undo moves the data back).
+    /// A source that cannot count (the `systemd` kind: its data is the
+    /// space's user's, and its helper renames) skips the check, and says
+    /// so; the target then checks its own room when it takes, and a take
+    /// refused for room is undone like any refusal. An answer other than
+    /// a count or room, a refusal included, is returned: the move does not
+    /// begin, and the space stays where it is.
+    async fn room_checked(
+        &self,
+        space: &Space,
+        from: &str,
+        to: &str,
+        log: &crate::DeployLog,
+    ) -> Result<()> {
+        let backends = &self.inner.backends;
+        let ended = |e: Error| {
+            Error::new(
+                e.code,
+                format!(
+                    "{}; the move does not begin, and the space stays on `{from}` as it was",
+                    e.message
+                ),
+            )
+            .with_detail(json!({ "backend": from }))
+        };
+        let Some(bytes) = backends
+            .space_data_size_on(from, space.id)
+            .await
+            .map_err(ended)?
+        else {
+            log.hub(&format!(
+                "`{from}` cannot count the space's data before the move, so the free space \
+                 for it is checked by `{to}` when it takes the data"
+            ));
+            return Ok(());
+        };
+        for name in [from, to] {
+            backends
+                .room_for_move_on(name, bytes)
+                .await
+                .map_err(|e| ended(e).with_detail(json!({ "backend": name })))?;
+        }
+        log.hub(&format!(
+            "the space's data holds {bytes} bytes; `{from}` and `{to}` have room for its copies"
+        ));
+        Ok(())
+    }
+
     /// The phases from `stopping` to `deploying`, under the space's gate,
     /// which this takes over and keeps to the end of the move. A cancel,
     /// and the time limit of the drain, are seen only between operations:
@@ -794,6 +845,9 @@ impl<S: Store + 'static> Deployer<S> {
         // Data an earlier move left on the target is never taken for the
         // space's data (C131(3)).
         self.clear_target(space.id, to).await?;
+        go_on()?;
+        // Room for the copies before anything stops (K-15).
+        self.room_checked(space, from, to, log).await?;
         go_on()?;
 
         self.enter_phase(space.id, deployment, STOPPING).await?;

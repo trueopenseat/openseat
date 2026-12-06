@@ -1240,6 +1240,24 @@ pub trait Backend: Send + Sync + 'static {
     /// `Unsupported` unless the kind moves spaces.
     fn take_space(&self, space: SpaceId) -> impl Future<Output = Result<PathBuf>> + Send;
 
+    /// What the space's data directory holds, in bytes of its regular
+    /// files, when the kind can count it without changing anything and
+    /// while the space still runs: the size a move checks free space for
+    /// before anything stops (4.3-K, K-15). `None` when the kind cannot
+    /// count it, and the move then goes on without the check; `Some(0)`
+    /// when there is no data directory. Kinds that do not move spaces
+    /// answer `Unsupported`.
+    fn space_data_size(&self, space: SpaceId) -> impl Future<Output = Result<Option<u64>>> + Send;
+
+    /// Whether this backend has the room a move of `bytes` of data needs,
+    /// in either direction (an undo moves the data back): the copies the
+    /// kind makes on the way, in the places it makes them. Answers
+    /// `storage.no_space`, naming the place and what it lacks, when not;
+    /// checked before anything of the move stops (4.3-K, K-15). Kinds that
+    /// make no copy answer `Ok(())`; kinds that do not move spaces answer
+    /// `Unsupported`.
+    fn room_for_move(&self, bytes: u64) -> impl Future<Output = Result<()>> + Send;
+
     /// Establishes which protections are in effect, as the kind does it,
     /// and returns the declarations that follow. A kind that probes
     /// nothing returns its declarations.
@@ -1328,6 +1346,8 @@ pub trait DynBackend: Send + Sync + 'static {
     fn space_data_empty(&self, space: SpaceId) -> BoxFuture<'_, Result<bool>>;
     fn hand_over_space(&self, space: SpaceId) -> BoxFuture<'_, Result<()>>;
     fn take_space(&self, space: SpaceId) -> BoxFuture<'_, Result<PathBuf>>;
+    fn space_data_size(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<u64>>>;
+    fn room_for_move(&self, bytes: u64) -> BoxFuture<'_, Result<()>>;
     fn establish(&self) -> BoxFuture<'_, Result<Capabilities>>;
     fn housekeeping(&self) -> BoxFuture<'_, Result<()>>;
     fn kind_version(&self) -> String;
@@ -1427,6 +1447,12 @@ impl<T: Backend> DynBackend for T {
     }
     fn take_space(&self, space: SpaceId) -> BoxFuture<'_, Result<PathBuf>> {
         Box::pin(Backend::take_space(self, space))
+    }
+    fn space_data_size(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<u64>>> {
+        Box::pin(Backend::space_data_size(self, space))
+    }
+    fn room_for_move(&self, bytes: u64) -> BoxFuture<'_, Result<()>> {
+        Box::pin(Backend::room_for_move(self, bytes))
     }
     fn establish(&self) -> BoxFuture<'_, Result<Capabilities>> {
         Box::pin(Backend::establish(self))

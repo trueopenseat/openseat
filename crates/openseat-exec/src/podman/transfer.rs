@@ -72,6 +72,10 @@ pub const OP_PREFIX: &str = "op-";
 /// The name of the one archive in an operation directory.
 pub const ARCHIVE: &str = "archive.tar";
 
+/// The answer `maint measure` writes into an operation directory: the
+/// bytes and entries of a tree (4.3-K, K-15).
+pub const SIZE: &str = "size";
+
 /// An operation directory's mode (C90).
 pub const OP_MODE: u32 = 0o770;
 
@@ -681,6 +685,48 @@ impl OpDir {
         self.path().join(ARCHIVE)
     }
 
+    /// The path of `maint measure`'s answer, as maintenance sees it.
+    pub fn size_path(&self) -> PathBuf {
+        self.path().join(SIZE)
+    }
+
+    /// The answer `maint measure` wrote ([`SIZE`]): read as an archive is,
+    /// only a regular file with one name, of the runtime user, of at most
+    /// 64 bytes, holding two numbers, the bytes and the entries of the
+    /// tree. Anything else is an error that names the file.
+    pub fn read_size(&self) -> io::Result<(u64, u64)> {
+        let shown = self.host_path().join(SIZE);
+        let fd = open_beneath(
+            self.dir.as_fd(),
+            SIZE,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY,
+            Mode::empty(),
+        )
+        .map_err(|e| context(format_args!("cannot open {}", shown.display()), e))?;
+        let stat = rustix::fs::fstat(&fd)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            || stat.st_nlink != 1
+            || stat.st_uid != self.runtime_uid
+        {
+            return Err(wrong(format!(
+                "{} is not a regular file with one name of the runtime user",
+                shown.display()
+            )));
+        }
+        let mut text = Vec::new();
+        std::fs::File::from(fd).take(64).read_to_end(&mut text)?;
+        let text = String::from_utf8_lossy(&text);
+        let mut fields = text.split_whitespace().map(str::parse::<u64>);
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some(Ok(bytes)), Some(Ok(entries)), None) => Ok((bytes, entries)),
+            _ => Err(wrong(format!(
+                "{} does not hold two numbers: `{}`",
+                shown.display(),
+                text.escape_debug()
+            ))),
+        }
+    }
+
     /// The directory's descriptor.
     pub fn fd(&self) -> BorrowedFd<'_> {
         self.dir.as_fd()
@@ -944,6 +990,47 @@ fn open_up(dir: BorrowedFd<'_>, depth: u64) -> io::Result<()> {
         open_up(child.as_fd(), depth - 1)?;
     }
     Ok(())
+}
+
+/// Removes the Hub's own directory `path` and everything beneath it,
+/// without following a link: each directory beneath it is first given mode
+/// 0700 (an archive may leave one 0500 or 0000), then the entries are
+/// removed within the bounds of `limits` and [`UNPACKED_REMOVE_TIME`], and
+/// the directory itself. A `path` not there is not an error. For the neutral
+/// form of a space a move left in the Hub's `moving` directory (4.3-K).
+pub fn remove_hub_tree(path: &Path, limits: Limits) -> io::Result<()> {
+    let target = match open_dir_no_links(path) {
+        Ok(target) => target,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    rustix::fs::fchmod(&target, Mode::from_bits_truncate(0o700))
+        .map_err(|e| context(format_args!("cannot open {} up", path.display()), e))?;
+    open_up(
+        target.as_fd(),
+        u64::from(limits.max_depth).saturating_add(1),
+    )
+    .map_err(|e| context(format_args!("cannot open {} up", path.display()), e))?;
+    let entries = limits.max_entries.saturating_add(1);
+    walk::empty_dir_within(
+        target.as_fd(),
+        walk::Bound::within(entries / 4096 + 2, entries, UNPACKED_REMOVE_TIME),
+    )
+    .map_err(|e| context(format_args!("cannot empty {}", path.display()), e))?;
+    drop(target);
+    match std::fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(context(format_args!("cannot remove {}", path.display()), e)),
+    }
+}
+
+/// What the Hub's own tree `path` holds, by the archive's rules and within
+/// `limits`, changing nothing: what [`from_hub`] would write, or its
+/// refusal, which names the entry.
+pub fn measure_hub_tree(path: &Path, limits: Limits) -> Result<Summary, TransferError> {
+    let source = open_dir_no_links(path)?;
+    walk::check(source.as_fd(), limits).map_err(TransferError::Refused)
 }
 
 /// Into the runtime's tree (C90): writes the Hub's tree `tree` as the one

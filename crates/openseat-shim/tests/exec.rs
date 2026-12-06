@@ -1091,6 +1091,57 @@ fn maint_packs_unpacks_empties_makes_and_removes() {
 /// [C120(6)] `check-dir` says whether a directory has exactly the owner
 /// and mode asked; a `mkdir` that cannot give them leaves no directory.
 #[test]
+fn maint_measure_counts_a_tree_and_names_what_it_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("a/empty")).unwrap();
+    std::fs::write(tree.join("a/f"), b"content").unwrap();
+    std::fs::write(tree.join("g"), vec![7u8; 1000]).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", tree.join("a/l")).unwrap();
+    let op = dir.path().join("op");
+    std::fs::create_dir(&op).unwrap();
+    let answer = op.join("size");
+    let measured = maint(&[s("measure"), &tree, &answer]);
+    assert!(measured.status.success(), "{measured:?}");
+    // 7 + 1000 bytes; a, a/empty, a/f, a/l and g.
+    assert_eq!(std::fs::read_to_string(&answer).unwrap(), "1007 5\n");
+    // Nothing of the tree changed, and an answer already there is not
+    // written over.
+    assert_eq!(std::fs::read(tree.join("a/f")).unwrap(), b"content");
+    let again = maint(&[s("measure"), &tree, &answer]);
+    assert_eq!(again.status.code(), Some(6), "{again:?}");
+    assert_eq!(std::fs::read_to_string(&answer).unwrap(), "1007 5\n");
+    // A tree the archive refuses is answered 1, its refusal named beside
+    // the answer, as `pack` writes it.
+    std::fs::hard_link(tree.join("g"), tree.join("a/second")).unwrap();
+    let op2 = dir.path().join("op2");
+    std::fs::create_dir(&op2).unwrap();
+    let refused = maint(&[s("measure"), &tree, &op2.join("size")]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(!op2.join("size").exists());
+    let refusal = std::fs::read_to_string(op2.join("refusal")).unwrap();
+    assert!(refusal.starts_with("content: "), "{refusal}");
+    assert!(
+        refusal.contains("second") || refusal.contains("`g`"),
+        "{refusal}"
+    );
+    // A limit is a refusal of its own kind.
+    let op3 = dir.path().join("op3");
+    std::fs::create_dir(&op3).unwrap();
+    std::fs::remove_file(tree.join("a/second")).unwrap();
+    let limited = Command::new(&*SHIM)
+        .args(["maint", "measure"])
+        .args([&tree, &op3.join("size")])
+        .args(["--max-bytes", "10"])
+        .output()
+        .unwrap();
+    assert_eq!(limited.status.code(), Some(1), "{limited:?}");
+    let refusal = std::fs::read_to_string(op3.join("refusal")).unwrap();
+    assert!(refusal.starts_with("limit: "), "{refusal}");
+    assert_eq!(maint(&[s("measure"), &tree]).status.code(), Some(2));
+}
+
+#[test]
 fn maint_check_dir_and_a_failed_mkdir_leaves_nothing() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();

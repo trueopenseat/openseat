@@ -283,6 +283,14 @@ impl DynBackend for SocketBackend {
         self.inner.take_space(space)
     }
 
+    fn space_data_size(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<u64>>> {
+        self.inner.space_data_size(space)
+    }
+
+    fn room_for_move(&self, bytes: u64) -> BoxFuture<'_, Result<()>> {
+        self.inner.room_for_move(bytes)
+    }
+
     fn establish(&self) -> BoxFuture<'_, Result<Capabilities>> {
         self.inner.establish()
     }

@@ -162,6 +162,12 @@ pub enum Call {
     TakeSpace {
         space: SpaceId,
     },
+    SpaceDataSize {
+        space: SpaceId,
+    },
+    RoomForMove {
+        bytes: u64,
+    },
     Establish,
     Housekeeping,
     /// `Environments::remove`.
@@ -287,6 +293,12 @@ struct Inner {
     hub_root: HubRoot,
     /// Whether the three operations of a move are implemented.
     moves: bool,
+    /// Whether `space_data_size` counts the space's files (`false`: it
+    /// answers `None`, as the `systemd` kind does).
+    counts_data: bool,
+    /// The room this fake has for a move's copies, in bytes; `None`: no
+    /// end.
+    room: Option<u64>,
     /// What the three operations of a move fail with, while set.
     move_error: Option<Error>,
     /// What one operation of a move fails with, by its name, while set.
@@ -412,6 +424,8 @@ impl FakeBackend {
                 started_runs: Vec::new(),
                 hub_root: HubRoot::new(),
                 moves: true,
+                counts_data: true,
+                room: None,
                 move_error: None,
                 move_errors: BTreeMap::new(),
                 paused: std::collections::BTreeSet::new(),
@@ -509,6 +523,19 @@ impl FakeBackend {
     /// by default). Without, they answer `Unsupported` as a real kind does.
     pub fn set_moves(&self, supported: bool) {
         self.lock().moves = supported;
+    }
+
+    /// Whether `space_data_size` counts the space's files (it does by
+    /// default); without, it answers `None`, as a kind that cannot count
+    /// does (4.3-K).
+    pub fn set_counts_data(&self, counts: bool) {
+        self.lock().counts_data = counts;
+    }
+
+    /// The room this fake has for a move's copies: a move of `bytes` needs
+    /// twice that (the archive and the copy, K-15). `None`: no end.
+    pub fn set_room_for_move(&self, room: Option<u64>) {
+        self.lock().room = room;
     }
 
     /// Makes the three operations of a move fail with this error until
@@ -1780,6 +1807,51 @@ impl Backend for FakeBackend {
             self.pause_point("take_space_cut", space).await;
         }
         taken
+    }
+
+    /// The bytes of the space's files here, when it counts them; 0 for a
+    /// space with no data directory.
+    /// Asked while the space runs: only [`FakeBackend::set_moves`] and an
+    /// error set for `space_data_size` by name change its answer.
+    async fn space_data_size(&self, space: SpaceId) -> Result<Option<u64>> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::SpaceDataSize { space });
+        if !inner.moves {
+            return Err(unsupported("space_data_size"));
+        }
+        if let Some(error) = inner.move_errors.get("space_data_size").cloned() {
+            return Err(error);
+        }
+        if !inner.counts_data {
+            return Ok(None);
+        }
+        Ok(Some(inner.space_files.get(&space).map_or(0, |files| {
+            files.values().map(|f| f.len() as u64).sum()
+        })))
+    }
+
+    /// Room for twice `bytes`, unless [`FakeBackend::set_room_for_move`]
+    /// set less.
+    async fn room_for_move(&self, bytes: u64) -> Result<()> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::RoomForMove { bytes });
+        if !inner.moves {
+            return Err(unsupported("room_for_move"));
+        }
+        if let Some(error) = inner.move_errors.get("room_for_move").cloned() {
+            return Err(error);
+        }
+        match inner.room {
+            Some(room) if bytes.saturating_mul(2) > room => Err(Error::new(
+                ErrorCode::StorageNoSpace,
+                format!(
+                    "a move of {bytes} bytes needs {} bytes free for its copies, and the fake \
+                     has {room}",
+                    bytes.saturating_mul(2)
+                ),
+            )),
+            _ => Ok(()),
+        }
     }
 
     async fn establish(&self) -> Result<Capabilities> {

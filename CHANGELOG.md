@@ -7534,3 +7534,86 @@ point; these are the ones of the lease and the work gate.
   check of 5 seconds is gone from the test of a Hub started during a
   copy.
 - Docs: `postgres.md`, `upgrade.md`, `cli.md`, `troubleshooting.md`.
+
+### Stage 4, piece 4.3-K: real moves between `systemd` and `podman` (C78)
+
+- The `podman` kind moves spaces (`src/podman/moving.rs`):
+  `space_data_empty`, `hand_over_space` and `take_space` answered
+  `Unsupported` and now work, so `Backends::moves` is true for it and a
+  rebuild with `to_backend` between a `systemd` and a `podman` backend
+  is accepted. A hand-over packs the space's tree with maintenance and
+  unpacks it, as the Hub's own, into `moving/.<space>.partial`, renamed
+  to `moving/<space>` (the neutral form the helper hands over and
+  takes); maintenance then removes the tree. A take counts the neutral
+  form by the archive's rules, checks the room, makes the space's tree
+  (0700, its container-side id), and has maintenance unpack the Hub's
+  archive of it there; the neutral form is then removed.
+- Each operation writes a note `<data dir>/podman-moves/<space>`
+  (`hand-over` or `take`) whole before its first change and removes it
+  after its last. Asked again, it finishes or confirms from the note. A
+  refusal by the archive's rules (by the typed `RefusalKind`, naming the
+  entry) or for room removes what the operation made and answers
+  `refused`: nothing changed, and the frame undoes the move. While a
+  note is there, `space_data_empty` refuses: the move is not finished.
+  One operation of a space runs at a time in the kind (`busy` else), and
+  none while the space is being removed.
+- What holds a move on `podman`: a container of this Hub's that names the
+  space (`busy`; a stop deletes it), a note of a run or a build of the
+  space, an unreadable one included and named (`busy`, C139(5)); a
+  container of another installation or none that names the space or
+  runs as its id is refused and never touched.
+- K-15: the free space for the copies is checked before anything stops.
+  Two operations are added to `Backend` (and to `DynBackend`, every kind
+  and every test backend): `space_data_size(space) -> Option<u64>` and
+  `room_for_move(bytes)`. `Backends::space_data_size_on` and
+  `Backends::room_for_move_on` call them by name. The frame of a move
+  (`Deployer::move_out`) asks the source's count after the target is
+  cleared and before `stopping`; with a count, each of the two backends
+  must answer room, else the move ends there with the backend's error
+  (`storage.no_space`, or a refusal naming an entry) and the space stays
+  where it was. A source that cannot count skips the check and the
+  deployment's log says so. `podman` counts with a new maintenance
+  operation, `shim maint measure <tree> <answer>` (`MaintOp::Measure`,
+  `Maint::measure`), which walks the tree by the archive's rules,
+  changes nothing and writes `<bytes> <entries>` into its operation
+  directory, read by the Hub with a bound (`OpDir::read_size`); its
+  room is the free space of `transfer`, its `data` tree and the Hub's
+  data directory, counted per file system, for the archive and the copy
+  in each direction. `systemd` answers `None` and room (its helper
+  renames, and has no operation that counts). `process` and the test
+  backends that do not move answer `Unsupported`; the fake counts its
+  files and has knobs for both answers.
+- `transfer` has `remove_hub_tree` (the Hub's own tree removed, its
+  directories opened first), `measure_hub_tree`, `SIZE` and
+  `OpDir::size_path`; `trees::owned` is visible in the crate.
+- The refusal of a kind that does not move names `systemd` and `podman`
+  (the deployer, the API's `refuse_unless_both_move`, the CLI's help).
+- Documents: docs/podman.md has "Moving between the two kinds", with a
+  rule for each of modes, set-id bits, the sticky bit, owners, links,
+  names, hard links, special files, sparse and very large files, times
+  and attributes, the cost of the copies and what holds a move;
+  docs/cli.md says that `systemd` and `podman` move and describes the
+  check of free space.
+- Real-host checks: the Hub's new test `tests/e2e_move.rs`, run by the new
+  section `MOVE` of `tests/research/podman-43f.sh` (default; also through
+  `scripts/podman-tests.sh`), which builds the helper, the CLI and the
+  test, starts the helper as a transient unit on a configuration with a
+  `systemd` backend `sys` and the `podman` backend `pod`, and reads one
+  `F43-CHECK` or `F43-FAILED|<check>|<detail>` line per check:
+  MOVE-SETUP, MOVE-FAIL-HANDOVER, MOVE-FAIL-TAKE, MOVE-TO-PODMAN,
+  MOVE-PODMAN-WRITES, MOVE-FAIL-COUNT, MOVE-TO-SYSTEMD,
+  MOVE-SYSTEMD-WRITES and MOVE-NOTHING-LEFT. Without both backends the
+  test fails, unless `OPENSEAT_SKIP_HOST_TESTS=1` skips it aloud.
+- New tests: on the fake Podman, a space handed over and taken with its
+  modes and links, repeats confirming, the count and the room; a
+  hand-over cut off before its removal finished when asked again; a take
+  that fails leaving the neutral form whole, and one cut off given back or
+  done again; what a move cannot carry refused by name on both sides (a
+  pipe, a second hard link, a long link, a neutral form that is a link, a
+  data directory that is not empty); a container or a noted run holding
+  the move. In the deployer: a move without room refused before anything
+  stops, a source that cannot count moving without the check, a count
+  refused by the source ending the move before anything stops. In the
+  shim: `maint measure`. Unit tests of the note and of the room.
+- No migration, error code, route or table was added: 139 error codes,
+  91 routes, 51 tables, 19 migrations.

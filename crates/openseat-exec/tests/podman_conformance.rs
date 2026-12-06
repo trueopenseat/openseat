@@ -128,6 +128,12 @@ impl Backend for WithImage {
     async fn take_space(&self, space: SpaceId) -> Result<PathBuf> {
         self.inner.take_space(space).await
     }
+    async fn space_data_size(&self, space: SpaceId) -> Result<Option<u64>> {
+        self.inner.space_data_size(space).await
+    }
+    async fn room_for_move(&self, bytes: u64) -> Result<()> {
+        self.inner.room_for_move(bytes).await
+    }
     async fn establish(&self) -> Result<Capabilities> {
         self.inner.establish().await
     }

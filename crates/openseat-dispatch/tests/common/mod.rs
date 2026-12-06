@@ -141,6 +141,14 @@ impl Backend for Scripted {
         let _ = space;
         Err(openseat_exec::error::unsupported("take_space"))
     }
+    async fn space_data_size(&self, space: SpaceId) -> Result<Option<u64>> {
+        let _ = space;
+        Err(openseat_exec::error::unsupported("space_data_size"))
+    }
+    async fn room_for_move(&self, bytes: u64) -> Result<()> {
+        let _ = bytes;
+        Err(openseat_exec::error::unsupported("room_for_move"))
+    }
     async fn establish(&self) -> Result<Capabilities> {
         Ok(Backend::capabilities(self))
     }

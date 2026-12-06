@@ -41,6 +41,8 @@
 
 #[path = "build.rs"]
 pub mod build;
+#[path = "moving.rs"]
+pub mod moving;
 #[path = "runs.rs"]
 pub mod runs;
 
@@ -300,6 +302,8 @@ struct Lifetimes {
     /// space may come back (a move to this backend after its remains were
     /// removed), so the mark ends with the removal.
     removing: BTreeMap<SpaceId, usize>,
+    /// Spaces an operation of a move works on now (4.3-K): one at a time.
+    moving: BTreeSet<SpaceId>,
     /// The host id each instance's socket belongs to.
     owners: HashMap<InstanceId, u32>,
     /// Each container's cgroup as Podman reported it, checked below the
@@ -3080,16 +3084,24 @@ impl Backend for PodmanBackend {
             .collect())
     }
 
-    async fn space_data_empty(&self, _space: SpaceId) -> Result<bool> {
-        Err(crate::error::unsupported("space_data_empty"))
+    async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {
+        self.space_data_empty_kind(space).await
     }
 
-    async fn hand_over_space(&self, _space: SpaceId) -> Result<()> {
-        Err(crate::error::unsupported("hand_over_space"))
+    async fn hand_over_space(&self, space: SpaceId) -> Result<()> {
+        self.hand_over_space_kind(space).await
     }
 
-    async fn take_space(&self, _space: SpaceId) -> Result<PathBuf> {
-        Err(crate::error::unsupported("take_space"))
+    async fn take_space(&self, space: SpaceId) -> Result<PathBuf> {
+        self.take_space_kind(space).await
+    }
+
+    async fn space_data_size(&self, space: SpaceId) -> Result<Option<u64>> {
+        self.space_data_size_kind(space).await
+    }
+
+    async fn room_for_move(&self, bytes: u64) -> Result<()> {
+        self.room_for_move_kind(bytes).await
     }
 
     async fn establish(&self) -> Result<Capabilities> {

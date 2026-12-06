@@ -632,6 +632,124 @@ fn fake_pack(args: &[String], knobs: &Knobs, logs: &Path, gone: bool) -> i64 {
     }
 }
 
+/// The host path of a path under the kind's data root, as maintenance
+/// sees it.
+fn host_of(data_root: &Path, path: &str) -> PathBuf {
+    data_root.join(path.strip_prefix(&format!("{DATA_ROOT}/")).unwrap_or(path))
+}
+
+/// The limits a maintenance command gives, from its `index`th argument.
+fn limits_of(args: &[String], index: usize) -> openseat_shim::Limits {
+    let mut limits = openseat_shim::Limits {
+        max_bytes: u64::MAX,
+        max_entries: u64::MAX,
+        max_depth: openseat_shim::DEPTH_CEILING,
+    };
+    let mut rest = args.get(index..).unwrap_or(&[]).iter();
+    while let (Some(flag), Some(value)) = (rest.next(), rest.next()) {
+        match flag.as_str() {
+            "--max-bytes" => limits.max_bytes = value.parse().unwrap(),
+            "--max-entries" => limits.max_entries = value.parse().unwrap(),
+            "--max-depth" => limits.max_depth = value.parse().unwrap(),
+            _ => {}
+        }
+    }
+    limits
+}
+
+/// A refusal of a space's tree written beside `beside`, as the shim's
+/// `maint pack` and `measure` write it; the status they answer.
+fn fake_refusal(beside: &Path, refusal: &openseat_shim::Refusal) -> i64 {
+    use openseat_shim::{RefusalKind, archive};
+    let field = match refusal.kind {
+        RefusalKind::Content => archive::REFUSED_CONTENT,
+        RefusalKind::Limit => archive::REFUSED_LIMIT,
+        RefusalKind::Io => return i64::from(archive::PACK_FAULT),
+        RefusalKind::NoSpace => return i64::from(archive::PACK_NO_SPACE),
+    };
+    std::fs::write(
+        beside.with_file_name(archive::REFUSAL),
+        format!("{field}{refusal}"),
+    )
+    .unwrap();
+    1
+}
+
+/// Maintenance of a space's data tree (4.3-K), on the real host tree
+/// under the kind's data root, as the shim would do it (owners aside: the
+/// test's user owns every entry): `empty`, `pack`, `measure` and
+/// `unpack`. `None` for any other command.
+fn fake_space_tree(args: &[String], data_root: &Path) -> Option<i64> {
+    let spaces = format!("{DATA_ROOT}/data/spaces/");
+    let in_spaces = |a: &str| a.starts_with(&spaces);
+    let open = |p: &Path| std::fs::File::open(p);
+    match (args.get(1).map(String::as_str), args.get(2), args.get(3)) {
+        (Some("empty"), Some(tree), _) if in_spaces(tree) => {
+            let dir = host_of(data_root, tree);
+            Some(match std::fs::read_dir(&dir) {
+                Ok(mut entries) => i64::from(entries.next().is_some()),
+                Err(_) => 2,
+            })
+        }
+        (Some("pack"), Some(tree), Some(archive)) if in_spaces(tree) => {
+            let archive = host_of(data_root, archive);
+            let Ok(dir) = open(&host_of(data_root, tree)) else {
+                return Some(1);
+            };
+            let mut out = std::fs::File::create(&archive).unwrap();
+            Some(
+                match openseat_shim::archive::pack(
+                    std::os::fd::AsFd::as_fd(&dir),
+                    &mut out,
+                    limits_of(args, 4),
+                ) {
+                    Ok(_) => 0,
+                    Err(refusal) => {
+                        drop(out);
+                        std::fs::remove_file(&archive).unwrap();
+                        fake_refusal(&archive, &refusal)
+                    }
+                },
+            )
+        }
+        (Some("measure"), Some(tree), Some(answer)) if in_spaces(tree) => {
+            let answer = host_of(data_root, answer);
+            let Ok(dir) = open(&host_of(data_root, tree)) else {
+                return Some(1);
+            };
+            Some(
+                match openseat_shim::walk::check(std::os::fd::AsFd::as_fd(&dir), limits_of(args, 4))
+                {
+                    Ok(summary) => {
+                        std::fs::write(&answer, format!("{} {}\n", summary.bytes, summary.entries))
+                            .unwrap();
+                        0
+                    }
+                    Err(refusal) => fake_refusal(&answer, &refusal),
+                },
+            )
+        }
+        (Some("unpack"), Some(archive), Some(tree)) if in_spaces(tree) => {
+            let archive = host_of(data_root, archive);
+            let Ok(dir) = open(&host_of(data_root, tree)) else {
+                return Some(1);
+            };
+            let mut input = std::io::BufReader::new(std::fs::File::open(&archive).unwrap());
+            Some(
+                match openseat_shim::archive::unpack(
+                    &mut input,
+                    std::os::fd::AsFd::as_fd(&dir),
+                    limits_of(args, 6),
+                ) {
+                    Ok(_) => 0,
+                    Err(_) => 1,
+                },
+            )
+        }
+        _ => None,
+    }
+}
+
 impl Fake {
     fn start(socket: &Path, logs: PathBuf, cgroup_root: PathBuf, run_b: PathBuf) -> Fake {
         let listener = UnixListener::bind(socket).unwrap();
@@ -1142,10 +1260,16 @@ impl Fake {
                                         let under = |a: &str| {
                                             a.strip_prefix(&format!("{spaces}/")).map(str::to_owned)
                                         };
+                                        let data_root = logs.parent().unwrap();
+                                        let tree_code = fake_space_tree(&args, data_root);
                                         let code = match (args[1].as_str(), args.get(2)) {
+                                            _ if tree_code.is_some() => tree_code.unwrap_or(0),
                                             ("mkdir", Some(at)) => {
                                                 if let Some(name) = under(at) {
                                                     world.spaces.insert(name);
+                                                    let _ = std::fs::create_dir_all(host_of(
+                                                        data_root, at,
+                                                    ));
                                                 }
                                                 0
                                             }
@@ -1197,6 +1321,9 @@ impl Fake {
                                             ("remove", Some(tree)) if *tree == spaces => {
                                                 if !knobs_now.space_dirs_stay {
                                                     world.spaces.remove(&args[3]);
+                                                    let _ = std::fs::remove_dir_all(
+                                                        host_of(data_root, tree).join(&args[3]),
+                                                    );
                                                 }
                                                 0
                                             }
@@ -6391,4 +6518,429 @@ async fn a_gone_image_versions_need_is_said_absent_and_image_missing() {
         !place.fake.calls().iter().any(|c| c.contains("pull")),
         "nothing is pulled"
     );
+}
+
+// ------------------------------------------------------------------ moves
+
+/// What a tree holds, for comparing two: each entry's path, its kind, its
+/// permission bits, a link's target and a file's content.
+fn shape(root: &Path) -> BTreeMap<String, (char, u32, String)> {
+    use std::os::unix::fs::MetadataExt;
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, (char, u32, String)>) {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .collect();
+        names.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in names {
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let rel = path.strip_prefix(root).unwrap().display().to_string();
+            let mode = meta.mode() & 0o7777;
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&path).unwrap().display().to_string();
+                out.insert(rel, ('l', 0, target));
+            } else if meta.is_dir() {
+                out.insert(rel, ('d', mode, String::new()));
+                walk(root, &path, out);
+            } else if !meta.is_file() {
+                // A pipe is never opened: it would wait for a writer.
+                out.insert(rel, ('o', mode, String::new()));
+            } else {
+                let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+                out.insert(rel, ('f', mode, text));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// Fills a space's tree with what a move must carry: files of two modes,
+/// a directory of its own mode with a nested file, an empty directory, and
+/// links (one leading out, never followed).
+fn fill_for_a_move(dir: &Path) {
+    std::fs::create_dir_all(dir.join("sub/deeper")).unwrap();
+    std::fs::create_dir_all(dir.join("empty")).unwrap();
+    std::fs::write(dir.join("private.txt"), "only mine").unwrap();
+    mode(&dir.join("private.txt"), 0o600);
+    std::fs::write(dir.join("run.sh"), "#!/bin/sh\n").unwrap();
+    mode(&dir.join("run.sh"), 0o755);
+    std::fs::write(dir.join("sub/deeper/nested.txt"), "nested").unwrap();
+    mode(&dir.join("sub"), 0o750);
+    std::os::unix::fs::symlink("/etc/passwd", dir.join("out-link")).unwrap();
+    std::os::unix::fs::symlink("sub/deeper/nested.txt", dir.join("in-link")).unwrap();
+}
+
+/// The space's data directory on the host, under the kind's data tree.
+fn space_tree(place: &Place, space: SpaceId) -> PathBuf {
+    place.trees.data.join("spaces").join(space.to_string())
+}
+
+/// A space the records know, with no container-side id yet.
+fn known_space(place: &Place) -> SpaceId {
+    let space = SpaceId::new();
+    place.records.add_space(space);
+    space
+}
+
+fn neutral(place: &Place, space: SpaceId) -> PathBuf {
+    place.settings.layout.moving(space)
+}
+
+fn move_note(place: &Place, space: SpaceId) -> PathBuf {
+    place
+        .settings
+        .layout
+        .data_dir()
+        .join("podman-moves")
+        .join(space.to_string())
+}
+
+fn backend_error(e: &openseat_types::error::Error) -> Option<openseat_exec::error::Error> {
+    openseat_exec::error::Error::of(e)
+}
+
+/// [4.3-K] `[4.3-K]` on the fake runtime: a space with data is handed over
+/// out of `podman` (maintenance packs, the Hub unpacks as its own) and
+/// taken back (the Hub packs, maintenance unpacks): files, modes, links,
+/// the empty directory and the nested file are unchanged; each operation
+/// asked again confirms; the count and the room of K-15 answer.
+#[tokio::test]
+async fn a_space_with_data_is_handed_over_and_taken_with_its_modes_and_links() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let space = known_space(&place);
+    // A space this kind never held is empty, with no maintenance.
+    let before = place.fake.world.lock().unwrap().maint_started.len();
+    assert!(backend.space_data_empty(space).await.unwrap());
+    assert_eq!(backend.space_data_size(space).await.unwrap(), Some(0));
+    assert_eq!(place.fake.world.lock().unwrap().maint_started.len(), before);
+
+    backend.prepare_space(space).await.unwrap();
+    let tree = space_tree(&place, space);
+    assert!(backend.space_data_empty(space).await.unwrap());
+    fill_for_a_move(&tree);
+    let wanted = shape(&tree);
+    assert!(!backend.space_data_empty(space).await.unwrap());
+    let bytes = backend.space_data_size(space).await.unwrap().unwrap();
+    assert_eq!(bytes, "only mine#!/bin/sh\nnested".len() as u64);
+    backend.room_for_move(bytes).await.unwrap();
+    let no_room = backend.room_for_move(u64::MAX / 4).await.unwrap_err();
+    assert_eq!(no_room.code, ErrorCode::StorageNoSpace, "{no_room}");
+    assert!(no_room.message.contains("no room"), "{no_room}");
+
+    backend.hand_over_space(space).await.unwrap();
+    assert!(!tree.exists(), "the space's tree is removed");
+    assert_eq!(shape(&neutral(&place, space)), wanted);
+    assert!(!move_note(&place, space).exists());
+    // Asked again, it confirms.
+    backend.hand_over_space(space).await.unwrap();
+    assert_eq!(shape(&neutral(&place, space)), wanted);
+
+    let taken = backend.take_space(space).await.unwrap();
+    assert_eq!(
+        taken,
+        PathBuf::from(format!("{DATA_ROOT}/data/spaces/{space}"))
+    );
+    assert!(
+        !neutral(&place, space).exists(),
+        "the neutral form is removed"
+    );
+    assert_eq!(shape(&tree), wanted);
+    assert!(!move_note(&place, space).exists());
+    // The unpacking gave every entry to the space's container-side id.
+    let uid = place.records.container_uid(space).await.unwrap().unwrap();
+    let unpacked = place
+        .fake
+        .world
+        .lock()
+        .unwrap()
+        .maint_started
+        .iter()
+        .rev()
+        .find(|c| c.starts_with("maint unpack"))
+        .cloned()
+        .unwrap();
+    assert!(unpacked.contains(&format!(" {uid} {uid} ")), "{unpacked}");
+    // Asked again, it confirms.
+    backend.take_space(space).await.unwrap();
+    assert_eq!(shape(&tree), wanted);
+    // Nothing to hand over or take is `not_found`.
+    let other = known_space(&place);
+    for e in [
+        backend.hand_over_space(other).await.unwrap_err(),
+        backend.take_space(other).await.map(|_| ()).unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                backend_error(&e),
+                Some(openseat_exec::error::Error::NotFound(_))
+            ),
+            "{e}"
+        );
+    }
+}
+
+/// [4.3-K] A hand-over cut off after the neutral form was put in place
+/// (maintenance did not remove the space's tree) keeps its note: the
+/// space's move is not finished (`space_data_empty` refuses), and asked
+/// again, the hand-over finishes. Data here and a neutral form with no
+/// note are refused, as the helper refuses them.
+#[tokio::test]
+async fn a_hand_over_cut_off_before_its_removal_finishes_when_asked_again() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let space = known_space(&place);
+    backend.prepare_space(space).await.unwrap();
+    let tree = space_tree(&place, space);
+    fill_for_a_move(&tree);
+    let wanted = shape(&tree);
+    place.fake.set(|k| {
+        k.space_dirs_stay = true;
+        k.maint_status.insert("remove".into(), 1);
+    });
+    let e = backend.hand_over_space(space).await.unwrap_err();
+    assert!(
+        !matches!(
+            backend_error(&e),
+            Some(openseat_exec::error::Error::Refused(_))
+        ),
+        "a hand-over that renamed is never `refused`: {e}"
+    );
+    assert!(move_note(&place, space).exists());
+    assert_eq!(shape(&neutral(&place, space)), wanted);
+    let unfinished = backend.space_data_empty(space).await.unwrap_err();
+    assert!(unfinished.message.contains("not finished"), "{unfinished}");
+    place.fake.set(|k| {
+        k.space_dirs_stay = false;
+        k.maint_status.clear();
+    });
+    backend.hand_over_space(space).await.unwrap();
+    assert!(!tree.exists());
+    assert!(!move_note(&place, space).exists());
+    assert_eq!(shape(&neutral(&place, space)), wanted);
+
+    // Both, with no note: refused, and nothing changes.
+    let both = known_space(&place);
+    backend.prepare_space(both).await.unwrap();
+    std::fs::write(space_tree(&place, both).join("here.txt"), "here").unwrap();
+    std::fs::create_dir_all(neutral(&place, both)).unwrap();
+    std::fs::write(neutral(&place, both).join("there.txt"), "there").unwrap();
+    let e = backend.hand_over_space(both).await.unwrap_err();
+    assert!(
+        matches!(
+            backend_error(&e),
+            Some(openseat_exec::error::Error::Refused(_))
+        ),
+        "{e}"
+    );
+    assert!(space_tree(&place, both).join("here.txt").exists());
+    assert!(neutral(&place, both).join("there.txt").exists());
+}
+
+/// [4.3-K] A take whose unpacking fails removes what it unpacked and its
+/// note; the neutral form is whole, and the take asked again succeeds. A
+/// hand-over asked while a take is noted gives the neutral form back: what
+/// the take made goes.
+#[tokio::test]
+async fn a_take_that_fails_leaves_the_neutral_form_whole_and_is_done_again() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let space = known_space(&place);
+    let form = neutral(&place, space);
+    fill_for_a_move(&form);
+    let wanted = shape(&form);
+    place.fake.set(|k| {
+        k.maint_status.insert("unpack".into(), 1);
+    });
+    backend.take_space(space).await.unwrap_err();
+    assert_eq!(shape(&form), wanted, "the neutral form is whole");
+    assert!(!space_tree(&place, space).exists(), "what was made goes");
+    assert!(!move_note(&place, space).exists());
+    place.fake.set(|k| k.maint_status.clear());
+
+    // A take cut off with its note kept (a crash): the partial tree here,
+    // the neutral form whole. A hand-over gives the neutral form back.
+    backend.prepare_space(space).await.unwrap();
+    std::fs::write(space_tree(&place, space).join("half.txt"), "half").unwrap();
+    std::fs::create_dir_all(move_note(&place, space).parent().unwrap()).unwrap();
+    std::fs::write(move_note(&place, space), "take").unwrap();
+    backend.hand_over_space(space).await.unwrap();
+    assert!(!space_tree(&place, space).exists());
+    assert!(!move_note(&place, space).exists());
+    assert_eq!(shape(&form), wanted);
+
+    // And the take, asked again with its note, starts again from the
+    // neutral form.
+    backend.prepare_space(space).await.unwrap();
+    std::fs::write(space_tree(&place, space).join("half.txt"), "half").unwrap();
+    std::fs::write(move_note(&place, space), "take").unwrap();
+    backend.take_space(space).await.unwrap();
+    assert_eq!(shape(&space_tree(&place, space)), wanted);
+    assert!(!form.exists());
+    assert!(!move_note(&place, space).exists());
+}
+
+/// [4.3-K] What a move cannot carry is refused by name on both sides, by
+/// the archive's typed refusals, and nothing changes: a pipe in the
+/// space's tree (refused by the count before anything stops, and by the
+/// hand-over); in a neutral form, a pipe, a second hard link, and a link
+/// whose target is longer than an archive holds (refused by the take's
+/// own count, or by the Hub's packing, after which what it made goes). A
+/// neutral form that is not the Hub's user's directory was not handed
+/// over. A data directory here that is not empty refuses a take.
+#[tokio::test]
+async fn what_a_move_cannot_carry_is_refused_by_name_and_nothing_changes() {
+    if as_root() {
+        return;
+    }
+    let refused = |e: &openseat_types::error::Error| {
+        matches!(
+            backend_error(e),
+            Some(openseat_exec::error::Error::Refused(_))
+        )
+    };
+    let fifo = |at: &Path| {
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            at,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o644),
+            0,
+        )
+        .unwrap();
+    };
+    let place = Place::new();
+    let backend = established(&place).await;
+
+    // Out of `podman`.
+    let space = known_space(&place);
+    backend.prepare_space(space).await.unwrap();
+    let tree = space_tree(&place, space);
+    fill_for_a_move(&tree);
+    fifo(&tree.join("sub/a-pipe"));
+    let wanted = shape(&tree);
+    let e = backend.space_data_size(space).await.unwrap_err();
+    assert!(refused(&e) && e.message.contains("a-pipe"), "{e}");
+    let e = backend.hand_over_space(space).await.unwrap_err();
+    assert!(refused(&e) && e.message.contains("a-pipe"), "{e}");
+    assert_eq!(shape(&tree), wanted);
+    assert!(!neutral(&place, space).exists());
+    let moving = place.settings.layout.moving_dir();
+    assert_eq!(
+        std::fs::read_dir(&moving).unwrap().count(),
+        0,
+        "no partial form left"
+    );
+    assert!(!move_note(&place, space).exists());
+
+    // Into `podman`.
+    for (what, make) in [
+        (
+            "a-pipe",
+            &(|d: &Path| fifo(&d.join("a-pipe"))) as &dyn Fn(&Path),
+        ),
+        ("more than one hard link", &|d: &Path| {
+            std::fs::hard_link(d.join("private.txt"), d.join("second-name")).unwrap();
+        }),
+        ("long-link", &|d: &Path| {
+            std::os::unix::fs::symlink("x".repeat(150), d.join("long-link")).unwrap();
+        }),
+    ] {
+        let space = known_space(&place);
+        let form = neutral(&place, space);
+        fill_for_a_move(&form);
+        make(&form);
+        let before = shape(&form);
+        let e = backend.take_space(space).await.unwrap_err();
+        assert!(refused(&e) && e.message.contains(what), "{what}: {e}");
+        assert_eq!(shape(&form), before, "{what}");
+        assert!(!space_tree(&place, space).exists(), "{what}");
+        assert!(!move_note(&place, space).exists(), "{what}");
+    }
+
+    // A neutral form that is a link is not a handed-over directory.
+    let linked = known_space(&place);
+    std::os::unix::fs::symlink(&tree, neutral(&place, linked)).unwrap();
+    let e = backend.take_space(linked).await.unwrap_err();
+    assert!(refused(&e) && e.message.contains("not handed over"), "{e}");
+
+    // A data directory here that is not empty refuses a take.
+    let full = known_space(&place);
+    backend.prepare_space(full).await.unwrap();
+    std::fs::write(space_tree(&place, full).join("mine.txt"), "mine").unwrap();
+    fill_for_a_move(&neutral(&place, full));
+    let e = backend.take_space(full).await.unwrap_err();
+    assert!(refused(&e) && e.message.contains("not empty"), "{e}");
+    assert!(neutral(&place, full).join("private.txt").exists());
+}
+
+/// [4.3-K] C139(5), C134(1): a container of the space this Hub still has
+/// (a stop deletes it) makes the data `busy`; a note of a run of the space
+/// holds the move too, `busy`, naming the run.
+#[tokio::test]
+async fn a_container_or_a_noted_run_of_the_space_holds_its_move() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let space = spec.space_id;
+    let instance = backend.start(spec.clone()).await.unwrap();
+    std::fs::write(space_tree(&place, space).join("kept.txt"), "kept").unwrap();
+    for e in [
+        backend.space_data_empty(space).await.unwrap_err(),
+        backend.hand_over_space(space).await.unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                backend_error(&e),
+                Some(openseat_exec::error::Error::Busy(_))
+            ),
+            "{e}"
+        );
+        assert!(e.message.contains("containers of the space"), "{e}");
+    }
+    assert!(space_tree(&place, space).join("kept.txt").exists());
+    assert!(!neutral(&place, space).exists());
+    backend
+        .stop(&instance, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(!backend.space_data_empty(space).await.unwrap());
+
+    // A note of a run of the space.
+    let run = openseat_types::id::RunId::new();
+    let note = place
+        .settings
+        .layout
+        .data_dir()
+        .join("podman-runs")
+        .join(run.to_string());
+    std::fs::create_dir_all(&note).unwrap();
+    std::fs::write(note.join("run.json"), "not json").unwrap();
+    let e = backend.hand_over_space(space).await.unwrap_err();
+    assert!(
+        matches!(
+            backend_error(&e),
+            Some(openseat_exec::error::Error::Busy(_))
+        ),
+        "{e}"
+    );
+    assert!(e.message.contains(&run.to_string()), "{e}");
+    std::fs::remove_dir_all(&note).unwrap();
+    backend.hand_over_space(space).await.unwrap();
+    assert!(neutral(&place, space).join("kept.txt").exists());
 }
