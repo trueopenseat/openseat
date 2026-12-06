@@ -776,6 +776,22 @@ impl Observer {
         }
     }
 
+    /// What the backend `name` recorded at its last establishment, for
+    /// its kind to compare (C83): `None` without a record, with one that
+    /// cannot be read, or with one of another kind.
+    pub async fn last_established(&self, name: &str) -> Option<openseat_exec::LastEstablished> {
+        let check = self.store.protections(name).await.ok()??;
+        if self.kinds.get(name).is_some_and(|kind| *kind != check.kind) {
+            return None;
+        }
+        let (capabilities, _) = read_record(&check).ok()?;
+        Some(openseat_exec::LastEstablished {
+            hub_version: check.hub_version,
+            kind_version: check.kind_version,
+            capabilities,
+        })
+    }
+
     fn start_untrusted(&self, name: &str, kind: &str, why: &str) {
         tracing::error!(
             backend = %name,

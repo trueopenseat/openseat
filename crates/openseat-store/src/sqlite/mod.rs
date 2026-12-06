@@ -38,6 +38,34 @@ use sqlx::sqlite::{
 };
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
+
+/// How `check` opens the database at `path` without leaving a file beside
+/// it (C132(4)): run by root on a stopped Hub, it must not make the
+/// database's side files, which the Hub's user could then not write.
+/// Without `-wal` and `-shm` the file is opened immutable (SQLite makes
+/// neither); with both it is opened read-only (it reads them and makes
+/// nothing). One of the two alone is a database a Hub has open or left
+/// half closed: then nothing is read, and the answer says why.
+pub fn options_for_check(path: &Path) -> Result<SqliteConnectOptions, String> {
+    let side = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        std::path::PathBuf::from(name).exists()
+    };
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .busy_timeout(std::time::Duration::from_secs(5));
+    match (side("-wal"), side("-shm")) {
+        (false, false) => Ok(options.immutable(true)),
+        (true, true) => Ok(options),
+        _ => Err(format!(
+            "{} has one of its side files (-wal, -shm) without the other: a Hub has it open, or \
+             one stopped half way; it is read when both or neither are there",
+            path.display()
+        )),
+    }
+}
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;

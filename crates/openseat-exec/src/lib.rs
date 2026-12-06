@@ -40,8 +40,8 @@ pub mod systemd;
 pub use backend::{
     Backend, BoxFuture, Capabilities, Capacity, Check, DynBackend, EnvKind, EnvironmentHold,
     EnvironmentRef, EnvironmentSpec, Environments, Established, ExitReason, FileWork, FoundImage,
-    HubSocketPlace, ImageUse, InstanceRef, Interpreter, ListedInstance, ListenMode, Location,
-    LogSink, Output, ProbeResult, Protection, ProtectionReport, ReplaceCheck, RunRef, Status,
-    Storage,
+    HubSocketPlace, ImageUse, InstanceRef, Interpreter, LastEstablished, ListedInstance,
+    ListenMode, Location, LogSink, Output, ProbeResult, Protection, ProtectionReport, ReplaceCheck,
+    RunRef, Status, Storage,
 };
 pub use logs::{LogLine, LogStream};

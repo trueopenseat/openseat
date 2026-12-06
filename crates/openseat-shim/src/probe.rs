@@ -11,7 +11,16 @@
 //! shim probe connect <socket>...   each Unix socket connected to
 //! shim probe net <addr:port>...    each address connected to, 3 s at most
 //! shim probe links                 the network interfaces the container has
+//! shim probe userns                unshare(0), then unshare(CLONE_NEWUSER)
+//! shim probe limits                the soft and hard limits of open files and processes
 //! ```
+//!
+//! `--out <file>` before the mode appends the object to that file instead
+//! (opened with `O_WRONLY | O_APPEND | O_NOFOLLOW`): a probe container's
+//! log driver is `none`, so the Hub reads the answer from a file of its
+//! own that the container has mounted (4.3-F). `userns` tells the kind's
+//! seccomp filter from Podman's default: the kind's refuses `unshare`
+//! whatever its flags, Podman's allows `unshare(0)`.
 //!
 //! Each prints one JSON object on standard output and ends with 0; an
 //! attempt that is refused is a result, not a failure. Arguments it does
@@ -42,8 +51,12 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-const USAGE: &str = "`probe` takes `ids <dir>`, `open <path>...`, `write <dir>...`, \
-    `alloc <MiB>`, `fork <n>`, `cpu`, `connect <socket>...`, `net <addr:port>...` or `links`";
+const USAGE: &str = "`probe` takes [--out <file>] and `ids <dir>`, `open <path>...`, \
+    `write <dir>...`, `alloc <MiB>`, `fork <n>`, `cpu`, `connect <socket>...`, \
+    `net <addr:port>...`, `links`, `userns` or `limits`";
+
+/// Where the answer goes when `--out` names a file.
+static OUT: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 
 /// The most memory `alloc` takes: 64 GiB.
 const MAX_ALLOC_MIB: usize = 64 * 1024;
@@ -98,8 +111,28 @@ fn kind(mode: u32) -> &'static str {
 }
 
 fn print(mode: &str, fields: &str) -> u8 {
-    println!("{{\"probe\":{}{fields}}}", json::string(mode));
+    let line = format!("{{\"probe\":{}{fields}}}\n", json::string(mode));
+    match OUT.get() {
+        Some(mut file) => {
+            use std::io::Write;
+            if let Err(e) = file.write_all(line.as_bytes()) {
+                eprintln!("openseat-shim: cannot write the probe's answer: {e}");
+                return 1;
+            }
+        }
+        None => print!("{line}"),
+    }
     0
+}
+
+/// Opens `--out`'s file for appending, never following a link.
+fn open_out(path: &OsString) -> std::io::Result<std::fs::File> {
+    let fd = rustix::fs::open(
+        path.as_os_str(),
+        OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(std::fs::File::from(fd))
 }
 
 fn each(mode: &str, targets: &[OsString], attempt: impl Fn(&str) -> std::io::Result<String>) -> u8 {
@@ -119,6 +152,24 @@ fn each(mode: &str, targets: &[OsString], attempt: impl Fn(&str) -> std::io::Res
 
 /// Runs `probe`.
 pub fn run(args: &[OsString]) -> u8 {
+    let args = match args {
+        [flag, file, rest @ ..] if flag == "--out" => {
+            match open_out(file) {
+                Ok(out) => {
+                    let _ = OUT.set(out);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "openseat-shim: cannot open {} for the probe's answer: {e}",
+                        file.to_string_lossy()
+                    );
+                    return 1;
+                }
+            }
+            rest
+        }
+        _ => args,
+    };
     let Some((mode, rest)) = args.split_first() else {
         eprintln!("openseat-shim: `probe` needs a mode; {USAGE}");
         return 2;
@@ -147,6 +198,8 @@ pub fn run(args: &[OsString]) -> u8 {
         }),
         (Some("net"), targets) => each("net", targets, net),
         (Some("links"), []) => links(),
+        (Some("userns"), []) => userns(),
+        (Some("limits"), []) => limits(),
         // Held by `fork`: waits until its standard input closes.
         (Some("hold"), []) => {
             let _ = std::io::stdin().read(&mut [0u8; 1]);
@@ -381,6 +434,63 @@ fn net(target: &str) -> std::io::Result<String> {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "not an address and port")
     })?;
     std::net::TcpStream::connect_timeout(&address, Duration::from_secs(3)).map(|_| String::new())
+}
+
+/// `unshare(0)`, which only a filter that refuses `unshare` whatever its
+/// flags refuses, then `unshare(CLONE_NEWUSER)`, which must fail with
+/// `EPERM` in every container of the kind.
+fn userns() -> u8 {
+    #[allow(deprecated)]
+    let attempt = |flags| {
+        rustix::thread::unshare(flags)
+            .map(|()| String::new())
+            .map_err(std::io::Error::from)
+    };
+    let none = result("unshare(0)", attempt(rustix::thread::UnshareFlags::empty()));
+    let user = result(
+        "unshare(CLONE_NEWUSER)",
+        attempt(rustix::thread::UnshareFlags::NEWUSER),
+    );
+    print("userns", &format!(",\"results\":[{none},{user}]"))
+}
+
+/// The limits of open files and of processes, from `/proc/self/limits`:
+/// what the runtime's service let the container have.
+fn limits() -> u8 {
+    match std::fs::read_to_string("/proc/self/limits") {
+        Ok(text) => {
+            let field = |name: &str| -> String {
+                text.lines()
+                    .find(|l| l.starts_with(name))
+                    .map(|l| {
+                        let parts: Vec<&str> = l[name.len()..].split_whitespace().collect();
+                        let n = |s: Option<&&str>| match s {
+                            Some(&"unlimited") => "null".to_owned(),
+                            Some(v) if v.bytes().all(|b| b.is_ascii_digit()) => (*v).to_owned(),
+                            _ => "null".to_owned(),
+                        };
+                        format!(
+                            "{{\"soft\":{},\"hard\":{}}}",
+                            n(parts.first()),
+                            n(parts.get(1))
+                        )
+                    })
+                    .unwrap_or_else(|| "null".to_owned())
+            };
+            print(
+                "limits",
+                &format!(
+                    ",\"open_files\":{},\"processes\":{}",
+                    field("Max open files"),
+                    field("Max processes")
+                ),
+            )
+        }
+        Err(e) => print(
+            "limits",
+            &format!(",\"error\":{}", json::string(&e.to_string())),
+        ),
+    }
 }
 
 fn links() -> u8 {

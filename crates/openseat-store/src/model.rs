@@ -1576,4 +1576,7 @@ pub struct BackendFacts {
     /// Whether the database has the table of container-side ids: one an
     /// older release left has none until the Hub migrates it.
     pub has_container_uids: bool,
+    /// Why nothing was read, when the database could not be opened
+    /// without leaving a file beside it (C132(4)).
+    pub unread: Option<String>,
 }

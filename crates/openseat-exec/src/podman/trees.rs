@@ -486,10 +486,12 @@ async fn remove_spaces_run(
 /// a link (the shim's removal), each step with one maintenance container
 /// that mounts only the category or the directory (C104 as amended by
 /// C120(4), C122(7) and C127(2), C127(7)). `uid` is the space's
-/// container-side id. `limit` bounds the whole call: each container waits
-/// at most what is left of it, and once nothing is left, what is not done
-/// stays and the call is [`MaintError::OutOfTime`]. Any duration is
-/// accepted; one longer than the clock can count is no limit.
+/// container-side id. `limit` bounds the whole call but one delete: each
+/// container's calls get at most what is left of it, and once nothing is
+/// left, what is not done stays and the call is [`MaintError::OutOfTime`];
+/// the container under way when time runs out is then deleted within the
+/// entry's `api_timeout` ([`Maint::run`], A1 of the review of 4.3-M). Any
+/// duration is accepted; one longer than the clock can count is no limit.
 ///
 /// 1.  `data/spaces/<space>` is checked first: when something else is
 ///     there (another id's directory, a link, not a directory), the call
@@ -521,12 +523,15 @@ async fn remove_spaces_run(
 /// A tree that is not there is not an error.
 ///
 /// Returns `Ok` only when all are gone, saying what it covered
-/// ([`SpaceRemoved`]): a run the caller did not name is not in it. Only
-/// then may the caller free the space's container-side id
-/// (`spaces.container_uid`, C104): until then the id stays the space's,
-/// the row kept as deleted, so that no later space gets that host id over
-/// what is left. A run whose removal failed keeps the id. The caller holds
-/// the space, and none of its containers runs.
+/// ([`SpaceRemoved`]): a run the caller did not name is not in it. The
+/// kind frees nothing itself: the Deployer releases the space's
+/// container-side id (the store's `container_uids`, C104) once the kind's
+/// `Backend::remove_space` answers `Ok`, so that answer must come only
+/// when this call answered `Ok`; until then the id stays the space's, so
+/// that no later space gets that host id over what is left. A run whose
+/// removal failed keeps the id. The caller holds the space, and none of
+/// its containers runs. [`remove_space_owned`] finds the runs by
+/// ownership, for a space whose records are gone.
 pub async fn remove_space(
     maint: &Maint,
     space: SpaceId,
@@ -633,6 +638,45 @@ pub async fn remove_space(
         None => Ok(covered),
         Some(e) => Err(e),
     }
+}
+
+/// [`remove_space`] for a space whose run records are gone with its row
+/// (B2 of the review of 4.3-M and 4.3-D): first every run directory under
+/// `data/runs` that holds a `work` or `output` of `uid` is removed, by one
+/// maintenance container that mounts only the category
+/// ([`MaintOp::RemoveOwned`]); then [`remove_space`] with the runtime
+/// directories `run_dirs` the caller found by their entries for the
+/// space's host id. `limit` bounds the whole as there.
+pub async fn remove_space_owned(
+    maint: &Maint,
+    space: SpaceId,
+    uid: u32,
+    run_dirs: &[String],
+    limit: Duration,
+) -> Result<SpaceRemoved, MaintError> {
+    if uid == RUNTIME_ID {
+        return Err(MaintError::Plan(
+            "a space never has the container-side id 0".to_owned(),
+        ));
+    }
+    let deadline = Deadline::new(limit);
+    maint
+        .run_ok(
+            &MaintOp::RemoveOwned { uid },
+            &Tree::Category(Category::Runs),
+            None,
+            deadline.left(Duration::MAX)?,
+        )
+        .await?;
+    remove_space(
+        maint,
+        space,
+        uid,
+        &[],
+        run_dirs,
+        deadline.left(Duration::MAX)?,
+    )
+    .await
 }
 
 /// Empties the runtime directory `<RUN_ROOT>/i/<id>` of a space being

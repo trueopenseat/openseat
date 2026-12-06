@@ -117,15 +117,24 @@ pub fn make(
             builds,
             slots.clone(),
         )),
-        // Configured and checked since piece 4.3-D; the backend itself is
-        // built in piece 4.3-F.
+        // The kind's settings, its images and the Hub's limits of a
+        // bundle; the host as installed (piece 4.3-F).
         BackendKind::Podman => {
-            let _ = records;
-            return Err(format!(
-                "the backend `{}` is of kind `podman`, which this build configures but cannot \
-                 run yet (built in 4.3-F)",
-                entry.name
-            ));
+            let _ = slots;
+            Arc::new(crate::podman::PodmanBackend::installed(
+                crate::podman::kind::Settings {
+                    name: entry.name.clone(),
+                    podman: entry.podman_settings().unwrap_or_default(),
+                    images: config.images.clone(),
+                    layout: layout.clone(),
+                    bundle_limits: openseat_shim::Limits {
+                        max_bytes: config.limits.bundle_size.as_bytes(),
+                        max_entries: u64::from(config.limits.bundle_files),
+                        max_depth: openseat_shim::DEPTH_CEILING,
+                    },
+                },
+                records,
+            ))
         }
         // The kind that only test builds have is never built here: the
         // test gives its fake (`startup::build_with_backends`).
@@ -261,8 +270,9 @@ mod tests {
         assert_eq!(caps.kind, "systemd");
         assert!(!caps.testing_only);
         assert!(!systemd.kind_version().is_empty());
-        // `podman` is configured, and refused here until piece 4.3-F.
-        let refused = make(
+        // `podman` is built since piece 4.3-F: its declarations before it
+        // is established, every protection pending.
+        let podman = make(
             &config,
             &entry("podman"),
             &layout,
@@ -270,10 +280,16 @@ mod tests {
             &BuildSlots::new(2),
             records(),
         )
-        .err()
         .unwrap();
-        assert!(refused.contains("built in 4.3-F"), "{refused}");
-        assert!(refused.contains("`here`"), "{refused}");
+        let caps = podman.capabilities();
+        assert_eq!(caps.kind, "podman");
+        assert!(!caps.testing_only);
+        assert_eq!(caps.file_work, crate::backend::FileWork::Workload);
+        assert!(
+            caps.protections
+                .iter()
+                .all(|r| matches!(r.instances, crate::backend::Established::Pending { .. }))
+        );
     }
 
     #[test]

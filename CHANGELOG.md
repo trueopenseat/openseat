@@ -6038,3 +6038,105 @@ Builds in place, as decision C133 (1) and (2) says.
   `a_first_heal_cut_off_after_a_failed_build_in_place_leaves_the_key_held`,
   `a_cancelled_build_in_place_is_held_before_its_heal_runs` and
   `a_removal_whose_caller_is_dropped_keeps_the_lock_to_its_end`.
+
+### Stage 4, piece 4.3-F: the `podman` backend
+
+The kind `podman` now exists (`crates/openseat-exec/src/podman/kind.rs`).
+A `[[backends]]` entry of kind `podman` no longer stops the Hub. None of
+it has run against a real Podman yet: the tests use a fake one, and the
+checks that need a real one are in `scripts/podman-tests.sh`.
+
+- **Checks at the start** (`podman/check.rs`, C71, C100, C106, C115),
+  run at every establishment and by `openseat-hub check`, in order: the
+  socket's directory, the socket and its peer (the runtime user, never
+  root or the Hub's user), the runtime root, the kind's trees, the
+  set-up's files and version, the runtime user's groups, Podman's
+  answers (rootless, cgroup v2 with systemd, the three controllers, the id
+  mapping, no enforcing SELinux, 4.9.x or exactly `accept_version` with a
+  warning), `/proc`'s `hidepid` (a warning), the seccomp filter, and the
+  stored container-side ids against the ranges (C125(2)). A refusal is
+  `backend.runtime_refused`, a socket that does not answer
+  `backend.runtime_unavailable`; either leaves every protection `Pending`.
+- **Establishment** (`podman/establish.rs`): the service's limits, then
+  one probe container per attempt: no user namespace, the Hub's paths
+  hidden, the image read-only, the probe's own id, another space's
+  runtime directory, the CPU quota, memory beyond the limit, processes
+  beyond the limit, only `lo` without a network, and, with an allowed
+  network, a listener the Hub opens on the host's addresses and loopback,
+  tried through the container's loopback and each gateway (C120(5)), and
+  the metadata addresses. Anything reached makes `network_policy`
+  `Missing` and refuses `allow` on the backend until the next
+  establishment, and the backend's note says so.
+- **The record** (C83): a new `Backend::establish_needed`, called at the
+  Hub's start with the last record (`Safeguards::last_established`):
+  the same Hub version and `kind_version` (`podman <version>; setup
+  <version>`) take the record's protections, and no probe container is
+  started (one is made, inspected and deleted for the service's limits).
+  `openseat-hub check` takes the record too; `check --again` probes.
+- **Instances**: one container each, `openseat-<instance id>`, with the
+  Hub's label and the instance's metadata as labels (read back by
+  `list`), the space's own container-side id, its own read-only copy of
+  the bundle (removed at the stop), the runtime directory, environment
+  file and Hub socket with C91's entries, a log in the kind's `logs` with
+  a link from the Hub's own place. The Hub's paths in the command, the
+  environment and the working directory are put in the container's. The
+  container is compared with its plan before it starts (C118(2)).
+- **Status by C97** (`podman/lifetime.rs`): gone only on evidence. A
+  container whose conmon is gone is deleted with force and lost only once
+  its scope is empty or gone; an API that does not answer loses nothing; a
+  changed peer of the socket (the user manager restarted) marks every
+  instance for replacement, with a warning that names
+  `containers recover --print`. An exit record is a claim only.
+- **The address rules before an allowed start** (`podman/netrules.rs`,
+  C92): an address of the host or a metadata address the rules do not
+  deny, or an allow list on the way that opens what they deny, refuses
+  the start with `backend.runtime_refused`, naming it.
+- **A space's removal by ownership** (C132(3), B2 of the review of 4.3-M
+  and 4.3-D): `remove_space` is called with no list; it removes the
+  space's containers by its label (this Hub's only), then the runtime and
+  socket directories that give the space's host id an entry, then the run
+  trees owned by its id (`shim maint remove-owned`, one maintenance
+  container on the `runs` category), then the bundles and the data
+  directory. It answers `Ok` only when nothing is left.
+- **`check` and the stored ids** (C132(4), B3, B4): `check` opens the
+  SQLite database read-only and immutable when it has no side files, so it
+  makes no file in the data directory; with one side file alone it does
+  not read and says the ids were not checked. With PostgreSQL it reads
+  nothing and says so, naming the database.
+- **Logs** (C96): every two seconds a log over 16 MiB keeps its last
+  16 MiB of data in a first generation, three at most; a hole is never
+  copied (`logs::rotate_tail`).
+- **Masks for every role** (C116(1)): an instance's and a probe's
+  container now have the two roots masked, as maintenance had.
+- **A1 to A3 of the review of 4.3-M**: each Podman call inside a
+  maintenance operation gets no more than what is left of its limit, and
+  the documentation of `remove_space` says what the limit bounds: the
+  whole call but the delete of the container under way when time runs
+  out. The fake's head start stays below the client's create limit. The
+  doc of `remove_space` no longer tells the caller to free the id.
+- Builds, runs and moves on the kind answer "not supported" until 4.3-G
+  and 4.3-H; an instance spec without an image is refused the same way.
+- Tests:
+  - `crates/openseat-exec/tests/podman_fake.rs` (new): the kind on a fake
+    Podman, one test per line of the plan's list for 4.3-F, and the
+    record, the create body, housekeeping, `uids_exhausted`,
+    `image_missing`, C125(2) and the removal by ownership. The socket's
+    peer is the test process, so it runs as a user other than root; as
+    root each test says so and stops.
+  - `crates/openseat-exec/tests/podman_conformance.rs` (new): the
+    conformance suite with a real Podman; skipped, saying so, unless
+    `OPENSEAT_PODMAN_CONFIG` names a configuration.
+  - `reading_the_stored_ids_leaves_no_file_in_the_data_directory`
+    (`crates/openseat-hub/src/check.rs`).
+  - Changed: `podman_maint.rs` expected only maintenance to mask the
+    roots; it now expects every role. `podman_api.rs` takes the recorded
+    instance creates and inspects, made before the masks, with the masks
+    added as the maintenance container's were recorded (C122(8)); they are
+    to be recorded again. `create-instance.json` holds the masks.
+    `set.rs` drives `establish_needed` as an operation of every backend.
+    The kinds test expects a `podman` backend, not a refusal.
+- `scripts/podman-tests.sh` and `tests/research/podman-43f.sh` (new):
+  the set-up, a test image (`tests/images/podman-test.Containerfile`),
+  the conformance suite as the Hub's user, a start with nothing changed,
+  the user manager restarted, the address rules removed and the
+  `Delegate=` drop-in removed. Not run yet.

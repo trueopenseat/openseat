@@ -266,9 +266,14 @@ fn hard_limit() -> std::sync::mpsc::Sender<()> {
 const WRITE_TIME: Duration = Duration::from_secs(120);
 
 /// How many files the writers make before the Hub begins, so that the
-/// directory is already full, and how long that may take at most.
+/// directory is already full, and how long that may take at most: less
+/// than the client's create limit (`api::CREATE_TIMEOUT`, 30 s), which
+/// the head start runs inside, so that a slow file system fails with the
+/// head start's own message, not with a lost create (A2 of the review of
+/// 4.3-M).
 const HEAD_START: u64 = 20_000;
-const HEAD_START_TIME: Duration = Duration::from_secs(60);
+const HEAD_START_TIME: Duration = Duration::from_secs(20);
+const _: () = assert!(HEAD_START_TIME.as_secs() < api::CREATE_TIMEOUT.as_secs());
 
 /// Four threads that keep adding files to a directory through descriptors
 /// of it, as the runtime user could, until `stop` and for at most
@@ -2912,12 +2917,9 @@ fn categories_are_mounted_by_maintenance_only() {
     let err = spec::check(&nested).unwrap_err();
     assert_eq!(err.field, "mounts");
     assert!(err.reason.contains("one inside the other"), "{err}");
-    // Only maintenance has the roots masked.
-    assert!(spec::masks_roots(spec::Role::Maint));
+    // Every role has the roots masked since piece 4.3-F (C116(1)).
     for role in spec::Role::ALL {
-        if role != spec::Role::Maint {
-            assert!(!spec::masks_roots(role));
-        }
+        assert!(spec::masks_roots(role), "{role:?}");
     }
 }
 

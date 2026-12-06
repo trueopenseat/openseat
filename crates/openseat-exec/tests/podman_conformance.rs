@@ -1,0 +1,279 @@
+//! The conformance suite on the `podman` kind, with a real Podman (piece
+//! 4.3-F, the job `podman`). Skipped, saying so, unless
+//! `OPENSEAT_PODMAN_CONFIG` names a Hub configuration with a `podman`
+//! entry whose host has the set-up (`scripts/podman-tests.sh` makes one).
+//! It runs as the Hub's user, which may reach the runtime's socket.
+//!
+//! *   `OPENSEAT_PODMAN_CONFIG`: the `hub.toml`; its first `podman` entry
+//!     and its `[[images]]` are used, and its data directory.
+//! *   `OPENSEAT_PODMAN_PYTHON`: the Python 3 inside the first image
+//!     (default `/usr/local/bin/python3`).
+//!
+//! Until 4.3-G chooses an instance's image, the test names the first
+//! image in each spec ([`WithImage`]).
+//!
+//! What must hold: the lifecycle cases, adoption by a second backend
+//! object, and every protection `Tested` (`survives_hub_restart`
+//! `Derived`) and not violated by the suite's own attempts.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use openseat_exec::backend::{
+    Backend, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Established, FoundImage,
+    HubSocketPlace, InstanceRef, LastEstablished, ListedInstance, LogSink, ProbeResult, Protection,
+    RunRef, Status,
+};
+use openseat_exec::conformance::protections::{self, Outcome};
+use openseat_exec::conformance::{Harness, lifecycle};
+use openseat_exec::logs::LogStream;
+use openseat_exec::podman::PodmanBackend;
+use openseat_exec::podman::kind::Settings;
+use openseat_exec::set::MemoryRecords;
+use openseat_types::config::{BackendKind, HubConfig};
+use openseat_types::error::Result;
+use openseat_types::helper_protocol::ProbeCheck;
+use openseat_types::id::{InstanceId, SpaceId};
+use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
+use tokio::net::UnixStream;
+
+/// The kind, with the first image named in every instance's spec.
+struct WithImage {
+    inner: PodmanBackend,
+    image: String,
+}
+
+impl Backend for WithImage {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+    async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
+        self.inner.prepare(spec, log).await
+    }
+    async fn start(&self, mut spec: InstanceSpec) -> Result<InstanceRef> {
+        spec.image.get_or_insert_with(|| self.image.clone());
+        self.inner.start(spec).await
+    }
+    async fn stop(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
+        self.inner.stop(instance, grace).await
+    }
+    async fn list(&self) -> Result<Vec<ListedInstance>> {
+        self.inner.list().await
+    }
+    async fn status(&self, instance: &InstanceRef) -> Result<Status> {
+        self.inner.status(instance).await
+    }
+    async fn probe(&self, instance: &InstanceRef, check: &Check) -> ProbeResult {
+        self.inner.probe(instance, check).await
+    }
+    async fn connect(&self, instance: &InstanceRef) -> Result<UnixStream> {
+        self.inner.connect(instance).await
+    }
+    async fn logs(&self, instance: &InstanceRef, from: u64, follow: bool) -> Result<LogStream> {
+        self.inner.logs(instance, from, follow).await
+    }
+    async fn prepare_space(&self, space: SpaceId) -> Result<PathBuf> {
+        self.inner.prepare_space(space).await
+    }
+    async fn remove_space(&self, space: SpaceId) -> Result<()> {
+        self.inner.remove_space(space).await
+    }
+    async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
+        self.inner.start_run(spec).await
+    }
+    async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
+        self.inner.run_status(run).await
+    }
+    async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
+        self.inner.run_was_started(run).await
+    }
+    async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
+        self.inner.stop_run(run, grace).await
+    }
+    async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
+        self.inner.finish_run(run, keep_output).await
+    }
+    async fn remove_run(&self, run: &RunRef) -> Result<()> {
+        self.inner.remove_run(run).await
+    }
+    async fn hub_socket_dir(
+        &self,
+        space: SpaceId,
+        instance: &InstanceId,
+    ) -> Result<HubSocketPlace> {
+        self.inner.hub_socket_dir(space, instance).await
+    }
+    async fn remove_hub_socket_dir(&self, instance: &InstanceId) -> Result<()> {
+        self.inner.remove_hub_socket_dir(instance).await
+    }
+    async fn hub_socket_dirs(&self) -> Result<Vec<InstanceId>> {
+        self.inner.hub_socket_dirs().await
+    }
+    async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {
+        self.inner.space_data_empty(space).await
+    }
+    async fn hand_over_space(&self, space: SpaceId) -> Result<()> {
+        self.inner.hand_over_space(space).await
+    }
+    async fn take_space(&self, space: SpaceId) -> Result<PathBuf> {
+        self.inner.take_space(space).await
+    }
+    async fn establish(&self) -> Result<Capabilities> {
+        self.inner.establish().await
+    }
+    async fn housekeeping(&self) -> Result<()> {
+        self.inner.housekeeping().await
+    }
+    fn kind_version(&self) -> String {
+        self.inner.kind_version()
+    }
+    async fn establish_needed(&self, last: Option<LastEstablished>) -> bool {
+        self.inner.establish_needed(last).await
+    }
+    fn attempts(&self) -> Option<Vec<ProbeCheck>> {
+        self.inner.attempts()
+    }
+    async fn images(&self) -> Result<Vec<FoundImage>> {
+        self.inner.images().await
+    }
+}
+
+struct Real {
+    settings: Settings,
+    records: Arc<MemoryRecords>,
+    python: String,
+}
+
+impl Real {
+    /// The configuration `OPENSEAT_PODMAN_CONFIG` names, or `None` (and
+    /// a line saying the test is skipped).
+    fn read() -> Option<Real> {
+        let Some(path) = std::env::var_os("OPENSEAT_PODMAN_CONFIG") else {
+            eprintln!(
+                "skipped: OPENSEAT_PODMAN_CONFIG names no configuration with a `podman` entry \
+                 (scripts/podman-tests.sh runs this test with one)"
+            );
+            return None;
+        };
+        let text = std::fs::read_to_string(&path).expect("OPENSEAT_PODMAN_CONFIG is readable");
+        let config =
+            HubConfig::parse(&text).expect("OPENSEAT_PODMAN_CONFIG is a valid configuration");
+        let entry = config
+            .backends
+            .iter()
+            .find(|b| b.kind == BackendKind::Podman)
+            .expect("the configuration has a `podman` entry");
+        let settings = Settings {
+            name: entry.name.clone(),
+            podman: entry.podman_settings().unwrap_or_default(),
+            images: config.images.clone(),
+            layout: openseat_exec::kinds::layout(&config),
+            bundle_limits: openseat_shim::Limits {
+                max_bytes: config.limits.bundle_size.as_bytes(),
+                max_entries: u64::from(config.limits.bundle_files),
+                max_depth: openseat_shim::DEPTH_CEILING,
+            },
+        };
+        assert!(
+            !settings.images.is_empty(),
+            "the configuration has no [[images]] entry"
+        );
+        Some(Real {
+            settings,
+            records: Arc::new(MemoryRecords::new()),
+            python: std::env::var("OPENSEAT_PODMAN_PYTHON")
+                .unwrap_or_else(|_| "/usr/local/bin/python3".to_owned()),
+        })
+    }
+
+    fn backend(&self) -> WithImage {
+        WithImage {
+            inner: PodmanBackend::installed(self.settings.clone(), self.records.clone()),
+            image: self.settings.images[0].reference.clone(),
+        }
+    }
+}
+
+/// [4.3-F] The conformance suite passes, `protections` included: every
+/// protection `Tested` but `survives_hub_restart`, which is `Derived`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_podman_backend_passes_the_conformance_suite() {
+    let Some(real) = Real::read() else {
+        return;
+    };
+    let backend = real.backend();
+    let caps = backend
+        .establish()
+        .await
+        .expect("the backend is established");
+    for report in &caps.protections {
+        if report.protection == Protection::SurvivesHubRestart {
+            assert!(
+                matches!(report.instances, Established::Derived { .. }),
+                "{report:?}"
+            );
+        } else {
+            assert_eq!(report.instances, Established::Tested, "{report:?}");
+        }
+    }
+    let harness = Harness::new(&real.settings.layout, &real.python)
+        .expect("the Hub's data directory is writable");
+    lifecycle::run_all(&backend, &harness).await;
+    let second = || {
+        let b = real.backend();
+        // Adoption needs no probe: established from the same host.
+        futures_lite_block_on(b.establish()).expect("the second backend object is established");
+        b
+    };
+    for (protection, outcome) in protections::check_all(&backend, second, &harness).await {
+        assert!(
+            !matches!(outcome, Outcome::Violated(_)),
+            "`{protection}`: {outcome:?}"
+        );
+        assert_eq!(outcome, Outcome::Verified, "`{protection}`");
+    }
+}
+
+/// [4.3-F] A Hub start with nothing changed launches no probe container:
+/// the record is taken and the protections are the record's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_with_nothing_changed_takes_the_record() {
+    let Some(real) = Real::read() else {
+        return;
+    };
+    let first = real.backend();
+    let caps = first.establish().await.expect("the backend is established");
+    let last = LastEstablished {
+        hub_version: openseat_types::VERSION.to_owned(),
+        kind_version: first.kind_version(),
+        capabilities: caps.clone(),
+    };
+    let second = real.backend();
+    assert!(!second.establish_needed(Some(last)).await);
+    let again = second
+        .establish()
+        .await
+        .expect("established from the record");
+    assert_eq!(again.protections, caps.protections);
+    assert!(second.attempts().is_none(), "no probe ran");
+}
+
+/// Runs a future to its end on a thread of its own: the second backend
+/// object of the protection cases is made inside the suite's runtime.
+fn futures_lite_block_on<F: std::future::Future + Send>(future: F) -> F::Output
+where
+    F::Output: Send,
+{
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime")
+                .block_on(future)
+        })
+        .join()
+        .expect("the establishment's thread")
+    })
+}

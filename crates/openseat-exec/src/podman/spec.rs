@@ -89,8 +89,8 @@
 //!     `docs/security-review.md`, "The `podman` mount check is lexical",
 //!     for what would close it.
 //!
-//! A container of a role for which [`masks_roots`] holds (maintenance,
-//! since piece 4.3-M) has each root of [`ROOTS`] covered first by a fresh,
+//! A container of a role for which [`masks_roots`] holds (every role,
+//! since piece 4.3-F) has each root of [`ROOTS`] covered first by a fresh,
 //! empty, read-only memory file system ([`root_mask`], C116(1)): a link
 //! the image holds below a root is then hidden before any bind beneath it
 //! is made. A link at a root's own place or at one of its parents is not.
@@ -891,13 +891,12 @@ pub const ROOTS: [&str; 2] = [DATA_ROOT, RUN_ROOT];
 /// points of the binds beneath it.
 pub const ROOT_MASK_BYTES: u64 = 65_536;
 
-/// Whether a container of `role` has the roots masked (C116(1)). Only
-/// maintenance so far: piece 4.3-M is the rule's first user. Piece 4.3-F
-/// extends it to every role, with the instance's reference fixture and
-/// `drift`'s comparison of mounts, which today knows `/tmp` as the only
-/// memory file system.
+/// Whether a container of `role` has the roots masked (C116(1)): every
+/// role since piece 4.3-F (piece 4.3-M masked maintenance alone). The
+/// role is kept as an argument so that the rule stays one place.
 pub fn masks_roots(role: Role) -> bool {
-    role == Role::Maint
+    let _ = role;
+    true
 }
 
 /// The mask of one root: a memory file system mounted read-only, with

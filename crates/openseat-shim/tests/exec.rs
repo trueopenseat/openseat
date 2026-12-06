@@ -1840,3 +1840,68 @@ fn selftest_does_not_wait_on_a_pipe_at_os_release() {
     let text = std::fs::read_to_string(&out).unwrap();
     assert!(text.starts_with(r#"{"os_release":{}"#), "{text}");
 }
+
+/// [4.3-F] `remove-owned`: a run's directory holding a tree of the id is
+/// removed; one without, a file and a link are left (B2: a deleted
+/// space's runs found by ownership).
+#[test]
+fn maint_remove_owned_removes_only_the_runs_holding_a_tree_of_the_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    std::fs::create_dir_all(runs.join("r1/work")).unwrap();
+    std::fs::create_dir_all(runs.join("r2/output")).unwrap();
+    std::fs::create_dir_all(runs.join("r3/other")).unwrap();
+    std::fs::write(runs.join("file"), b"x").unwrap();
+    std::os::unix::fs::symlink(dir.path(), runs.join("link")).unwrap();
+    let me = rustix::process::geteuid().as_raw().to_string();
+    let other = (rustix::process::geteuid().as_raw() + 1).to_string();
+    let left = |runs: &Path| {
+        let mut names: Vec<String> = std::fs::read_dir(runs)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let out = maint(&[s("remove-owned"), &runs, s(&other)]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(left(&runs), ["file", "link", "r1", "r2", "r3"]);
+    let out = maint(&[s("remove-owned"), &runs, s(&me)]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(left(&runs), ["file", "link", "r3"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("r1"));
+    assert_eq!(maint(&[s("remove-owned"), &runs]).status.code(), Some(2));
+}
+
+/// [4.3-F] `probe --out` appends the answer to a file, and `userns` and
+/// `limits` answer.
+#[test]
+fn a_probe_writes_its_answer_to_the_file_it_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("probe.log");
+    std::fs::write(&out, b"").unwrap();
+    for mode in ["userns", "limits"] {
+        let status = Command::new(&*SHIM)
+            .args(["probe", "--out", out.to_str().unwrap(), mode])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+        assert!(status.stdout.is_empty());
+    }
+    let text = std::fs::read_to_string(&out).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(
+        lines[0].starts_with(r#"{"probe":"userns","results":[{"target":"unshare(0)""#),
+        "{text}"
+    );
+    assert!(lines[1].contains(r#""open_files":{"soft":"#), "{text}");
+    let link = dir.path().join("link.log");
+    std::os::unix::fs::symlink(&out, &link).unwrap();
+    let refused = Command::new(&*SHIM)
+        .args(["probe", "--out", link.to_str().unwrap(), "limits"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1), "a link is not followed");
+}

@@ -273,6 +273,65 @@ pub fn rotate(path: &Path, max_bytes: u64, keep: u32) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Rotates a log that a container appends to (C96): above `max_bytes`,
+/// the generations are moved up (at most `keep`), at most the last
+/// `max_bytes` of the file that hold data are copied into the first,
+/// starting from the first data at or after that point (`SEEK_DATA`, so
+/// that a hole a writer without `O_APPEND` left is never copied), and the
+/// file is emptied in place. Output written between the copy and the
+/// emptying is lost. Returns whether a rotation happened. A link in the
+/// file's place is not followed.
+pub fn rotate_tail(path: &Path, max_bytes: u64, keep: u32) -> io::Result<bool> {
+    use rustix::fs::{Mode, OFlags, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match rustix::fs::open(
+        path,
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() <= max_bytes {
+        return Ok(false);
+    }
+    let len = meta.len();
+    if keep > 0 {
+        for n in (1..keep).rev() {
+            match std::fs::rename(rotated(path, n), rotated(path, n + 1)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let from = len - max_bytes;
+        let start = match rustix::fs::seek(&file, SeekFrom::Data(from)) {
+            Ok(at) => at,
+            // No data after `from`: nothing to keep.
+            Err(rustix::io::Errno::NXIO) => len,
+            Err(e) => return Err(e.into()),
+        };
+        let first = rotated(path, 1);
+        let _ = std::fs::remove_file(&first);
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .mode(0o600)
+            .open(&first)?;
+        let mut source = &file;
+        io::Seek::seek(&mut source, io::SeekFrom::Start(start))?;
+        io::copy(
+            &mut io::Read::take(source, len.saturating_sub(start)),
+            &mut out,
+        )?;
+    }
+    file.set_len(0)?;
+    Ok(true)
+}
+
 /// Appends one line to a log file, creating it if needed. Used for what the
 /// Hub itself has to say in an instance's or a build's log.
 pub fn append_line(path: &Path, text: &str) -> io::Result<()> {
@@ -476,6 +535,42 @@ mod tests {
         assert!(!rotated(&path, 3).exists());
         std::fs::write(&path, "small\n").unwrap();
         assert!(!rotate(&path, 10, 2).unwrap(), "a small file is left alone");
+    }
+
+    /// [4.3-F] C96: the tail of the data is kept, never a hole, three
+    /// generations, and a link in the file's place is not followed.
+    #[test]
+    fn a_tail_rotation_copies_the_last_data_and_never_a_hole() {
+        use std::io::{Seek, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("instance-a.log");
+        assert!(!rotate_tail(&path, 10, 3).unwrap());
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(b"head line\n").unwrap();
+        // A writer without O_APPEND after a truncation: a hole, then data.
+        f.seek(std::io::SeekFrom::Start(1 << 30)).unwrap();
+        f.write_all(b"after the hole\n").unwrap();
+        drop(f);
+        assert!(rotate_tail(&path, 64, 3).unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        let kept = std::fs::read(rotated(&path, 1)).unwrap();
+        assert!(kept.len() <= 64, "{}", kept.len());
+        assert!(kept.ends_with(b"after the hole\n"));
+        assert!(!kept.contains(&0), "no zero byte of the hole is copied");
+        for n in 0..4 {
+            std::fs::write(&path, format!("{} generation {n}\n", "x".repeat(80))).unwrap();
+            assert!(rotate_tail(&path, 64, 3).unwrap());
+        }
+        assert!(rotated(&path, 3).exists());
+        assert!(!rotated(&path, 4).exists());
+        assert!(
+            std::fs::read_to_string(rotated(&path, 1))
+                .unwrap()
+                .ends_with("generation 3\n")
+        );
+        let link = dir.path().join("link.log");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(rotate_tail(&link, 1, 3).is_err(), "a link is not followed");
     }
 
     #[test]

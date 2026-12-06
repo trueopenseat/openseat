@@ -30,7 +30,14 @@ enum Command {
     /// Run the server.
     Serve(ConfigArg),
     /// Validate the configuration and test the host, without starting.
-    Check(ConfigArg),
+    Check {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// Probe every protection again, also where the Hub's record of
+        /// the last probe holds for this Hub and runtime.
+        #[arg(long)]
+        again: bool,
+    },
     /// Create the first administrator and print its one-time password.
     InitAdmin {
         #[command(flatten)]
@@ -171,7 +178,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             load_to_open(&config)?;
             startup::serve(&config.config).await?;
         }
-        Command::Check(config) => {
+        Command::Check { config, again } => {
             // A configuration that cannot be read is `check`'s to report.
             if let Ok(loaded) = config::load(&config.config)
                 && let Err(problem) = environment::before_opening(&loaded)
@@ -179,7 +186,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 print!("database: REFUSED\n  {problem}\n");
                 return Ok(ExitCode::FAILURE);
             }
-            let (text, ok) = check::run(&config.config).await;
+            let (text, ok) = check::run_again(&config.config, again).await;
             print!("{text}");
             if !ok {
                 return Ok(ExitCode::FAILURE);

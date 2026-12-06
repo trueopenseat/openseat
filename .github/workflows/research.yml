@@ -16,6 +16,7 @@ on:
         options:
           - podman-step0b.sh
           - record-podman-fixtures.sh
+          - podman-43f.sh
 
 permissions:
   contents: read
