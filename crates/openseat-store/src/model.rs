@@ -1385,6 +1385,17 @@ impl From<StoredImageState> for ImageState {
     }
 }
 
+/// What refers to an image id (C141(4)): what `admin images` shows of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageUseCount {
+    /// The stored versions on the id, retained ones included.
+    pub versions: u64,
+    /// The spaces whose active version is on the id.
+    pub active_spaces: u64,
+    /// The environment rows built on the id.
+    pub environments: u64,
+}
+
 /// `images`: one row per backend and image id (C125(6)). The first record
 /// of an id on a backend is kept: a later record of it changes only
 /// `checked_at`, `state` and `reason`.

@@ -1120,9 +1120,14 @@ struct Gates {
 }
 
 impl Gates {
-    /// Says that the test reached `step`, with what the script needs.
+    /// Says that the test reached `step`, with what the script needs:
+    /// written whole under another name and renamed, so the script never
+    /// reads half of it (C141(6)).
     fn open(&self, step: &str, text: &str) {
-        if let Err(e) = std::fs::write(self.dir.join(step), text) {
+        let part = self.dir.join(format!("{step}.tmp"));
+        if let Err(e) =
+            std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, self.dir.join(step)))
+        {
             println!("\nF43-GATE-ERROR|{step}|{e}");
         }
     }
@@ -1155,17 +1160,22 @@ impl Gates {
 /// same repository, and takes the steps an operator takes between the
 /// test's gates (`OPENSEAT_PODMAN_GATES`):
 ///
-/// 1.  The test: the image's id now is the first (CUJ-OLD-ID). A version
-///     on it is needed (the records say so): housekeeping adds its keep
-///     tag. An instance starts on it. Gate `kept`, with the id.
+/// 1.  The test: the image's id now is the first (CUJ-OLD-ID). An
+///     instance starts on it, answers, and is stopped (CUJ-STARTED): the
+///     start alone kept the id with a keep tag (C141(1)); no
+///     housekeeping ran, and no container holds the image any more.
+///     Gate `kept`, with the id.
 /// 2.  The script: the keep tag is on that id (CUJ-KEEP); the reference
-///     moves to the second id; `podman image prune` removes nothing a
-///     version needs (CUJ-PRUNE). Gate `moved`.
-/// 3.  The test: the instance goes on answering (CUJ-CONTINUE); the
-///     image's id now is the second (CUJ-NEWID); a new instance of the
-///     old version starts on the old id (CUJ-OLD-START). As after
-///     `rebuild --image`, only the second id is needed: housekeeping
-///     moves the keep tag (CUJ-REBUILD). Gate `rebuilt`, with both ids.
+///     moves to the second id; no container holds the old id, and
+///     `podman image prune` removes nothing a version needs
+///     (CUJ-PRUNE): the keep tag alone holds it, so the check fails
+///     without the tag. Gate `moved`.
+/// 3.  The test: the image's id now is the second (CUJ-NEWID); a new
+///     instance of the old version starts on the old id (CUJ-OLD-START).
+///     As after `rebuild --image`, only the second id is needed:
+///     housekeeping removes the old id's keep tag, which this
+///     installation recorded (CUJ-REBUILD). Gate `rebuilt`, with both
+///     ids.
 /// 4.  The script: the old id's keep tag is gone and the new id has one
 ///     (CUJ-UNKEPT); the old id is removed. Gate `gone`.
 /// 5.  The test: with a version that still needs the old id, housekeeping
@@ -1222,7 +1232,6 @@ async fn living_with_images_on_the_real_podman() {
 
     // Step 1.
     let mut old_id = None;
-    let mut first = None;
     match backend.establish().await {
         Err(e) => fail(
             "CUJ-OLD-ID",
@@ -1248,55 +1257,57 @@ async fn living_with_images_on_the_real_podman() {
             },
         },
     }
-    if let Some(old) = &old_id {
-        records.set_images_needed(&[old.as_str()]);
-        if let Err(e) = backend.housekeeping().await {
-            println!("\nF43-INFO|CUJ-KEEP|housekeeping said: {e}");
-        }
-        let mut spec = harness.spec(&[]);
-        spec.image = Some(old.clone());
-        match backend.start(spec).await {
-            Ok(instance) => {
-                openseat_exec::conformance::wait_ready(
-                    &backend,
-                    &instance,
-                    Duration::from_secs(60),
-                )
-                .await;
-                first = Some(instance);
+    // No housekeeping before the gate: the start alone keeps the id.
+    match &old_id {
+        Some(old) => {
+            let mut spec = harness.spec(&[]);
+            spec.image = Some(old.clone());
+            match backend.start(spec).await {
+                Ok(instance) => {
+                    openseat_exec::conformance::wait_ready(
+                        &backend,
+                        &instance,
+                        Duration::from_secs(60),
+                    )
+                    .await;
+                    let answer =
+                        openseat_exec::conformance::http_get(&backend, &instance, "/").await;
+                    // Stopped, so that only the keep tag holds the image
+                    // in the prune (C141(1)).
+                    let stopped = backend.stop(&instance, Duration::from_secs(5)).await;
+                    match (answer, stopped) {
+                        (Ok((200, _)), Ok(_)) => check_line(
+                            "CUJ-STARTED",
+                            &format!("an instance on {old} answered and was stopped"),
+                        ),
+                        (answer, stopped) => fail(
+                            "CUJ-STARTED",
+                            format!(
+                                "the instance on {old} answers {answer:?}; its stop: {:?}",
+                                stopped.map(|_| ())
+                            ),
+                            &mut failed,
+                        ),
+                    }
+                }
+                Err(e) => fail(
+                    "CUJ-STARTED",
+                    format!("the first instance did not start on {old}: {e}"),
+                    &mut failed,
+                ),
             }
-            Err(e) => fail(
-                "CUJ-CONTINUE",
-                format!("the first instance did not start on {old}: {e}"),
-                &mut failed,
-            ),
         }
+        None => fail(
+            "CUJ-STARTED",
+            "not reached: CUJ-OLD-ID failed".into(),
+            &mut failed,
+        ),
     }
     gates.open("kept", old_id.as_deref().unwrap_or(""));
 
     // Step 3.
     if let Err(e) = gates.wait("moved").await {
         fail("CUJ-NEWID", e, &mut failed);
-    }
-    match &first {
-        Some(instance) => match openseat_exec::conformance::http_get(&backend, instance, "/").await
-        {
-            Ok((200, _)) => check_line(
-                "CUJ-CONTINUE",
-                "the instance started on the old id answers after the reference moved and the prune",
-            ),
-            other => fail(
-                "CUJ-CONTINUE",
-                format!("the instance on the old id answers {other:?}"),
-                &mut failed,
-            ),
-        },
-        None if old_id.is_some() => {}
-        None => fail(
-            "CUJ-CONTINUE",
-            "not reached: CUJ-OLD-ID failed".into(),
-            &mut failed,
-        ),
     }
     let mut new_id = None;
     match backend.images().await {
@@ -1361,9 +1372,6 @@ async fn living_with_images_on_the_real_podman() {
     }
     // As after `rebuild --image cuj`: the space runs on the new id and no
     // version needs the old one.
-    if let Some(instance) = first.take() {
-        let _ = backend.stop(&instance, Duration::from_secs(5)).await;
-    }
     match &new_id {
         Some(new) => {
             let mut spec = harness.spec(&[]);

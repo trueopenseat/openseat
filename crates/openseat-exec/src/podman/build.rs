@@ -1062,16 +1062,18 @@ impl PodmanBackend {
             .image_inspect(&image)
             .await
             .map_err(|e| match e {
-                ApiError::Status { code: 404, .. } => Error::new(
-                    ErrorCode::BackendImageMissing,
-                    format!(
-                        "the image {image} of this environment is not in the runtime user's \
-                         storage any more; nothing is pulled. Load it again as the runtime user \
-                         (`podman load` keeps the id), or rebuild the space onto a current image"
-                    ),
-                ),
+                // Said absent like a start's (C141(3)).
+                ApiError::Status { code: 404, .. } => {
+                    let mut gone = self.image_gone(&image);
+                    gone.message = format!("this environment's image: {}", gone.message);
+                    gone
+                }
                 e => self.api_error("cannot inspect the environment's image", &e),
             })?;
+        self.image_here(&found.id);
+        // The id is kept from the moment it is chosen, before the build
+        // starts (C141(1)).
+        self.keep_now(&live, &found.id).await?;
         let path = self.settings.layout.environment(&key);
         if self.env_record(&key)?.is_some() {
             let finished = self

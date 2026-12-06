@@ -22,11 +22,11 @@ use openseat_hub::api::{self, Ctx};
 use openseat_hub::state::App;
 use openseat_hub::{listener, startup};
 use openseat_store::conformance;
-use openseat_store::repo::{BackendRepo, DeploymentRepo, ImageRepo, SpaceRepo};
+use openseat_store::repo::{BackendRepo, DeploymentRepo, EnvironmentRepo, ImageRepo, SpaceRepo};
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::api::images::{ImageInfo, ImageState};
 use openseat_types::config::{HubConfig, Interpreter, InterpretersConfig};
-use openseat_types::id::UserId;
+use openseat_types::id::{SpaceId, UserId, VersionId};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::Path;
@@ -63,16 +63,24 @@ fn current() -> FoundImage {
         r_platform: None,
         undecided: false,
         notes: Vec::new(),
+        examined: true,
     }
 }
 
-fn config(dir: &Path) -> HubConfig {
+/// The configuration: the fake `a` with images, and with `with_b` a
+/// second fake `b`, without images, that requires `fs_isolation`.
+fn config(dir: &Path, with_b: bool) -> HubConfig {
+    let b = if with_b {
+        "[[backends]]\nname = \"b\"\nkind = \"test\"\nrequire = [\"fs_isolation\"]\n"
+    } else {
+        ""
+    };
     let text = format!(
         "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8443\"\n\
          data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
          [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
-         [[backends]]\nname = \"a\"\nkind = \"test\"\ndefault = true\n",
+         [[backends]]\nname = \"a\"\nkind = \"test\"\ndefault = true\n{b}",
         dir.display()
     );
     HubConfig::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
@@ -116,15 +124,22 @@ struct Fixture {
 
 impl Fixture {
     async fn start(fake: &FakeBackend) -> Self {
+        Self::start_with(fake, None).await
+    }
+
+    async fn start_with(fake: &FakeBackend, b: Option<&FakeBackend>) -> Self {
         listener::install_crypto_provider();
         let dir = tempfile::Builder::new()
             .prefix("osh")
             .tempdir_in("/tmp")
             .unwrap();
-        let given: Vec<(String, Arc<dyn KindBackend>)> =
+        let mut given: Vec<(String, Arc<dyn KindBackend>)> =
             vec![("a".to_owned(), Arc::new(fake.clone()))];
+        if let Some(b) = b {
+            given.push(("b".to_owned(), Arc::new(b.clone())));
+        }
         let app = startup::build_with_backends(
-            config(dir.path()),
+            config(dir.path(), b.is_some()),
             None,
             Arc::new(openseat_auth::SystemClock),
             openseat_hub::eval_child::Checker::new(env!("CARGO_BIN_EXE_openseat-hub")),
@@ -147,7 +162,17 @@ impl Fixture {
 
     /// A space with one active version on the image id `image` of the
     /// backend `a`, as a deployment on that image leaves it.
-    async fn space_on(&self, name: &str, image: &str) {
+    async fn space_on(&self, name: &str, image: &str) -> (SpaceId, VersionId) {
+        self.space_at(name, "a", Some(image)).await
+    }
+
+    /// A space on `backend` with one active version, on `image` if given.
+    async fn space_at(
+        &self,
+        name: &str,
+        backend: &str,
+        image: Option<&str>,
+    ) -> (SpaceId, VersionId) {
         let store = &self.app.store;
         let space = self
             .app
@@ -156,17 +181,37 @@ impl Fixture {
             .await
             .unwrap()
             .0;
-        store.record_space_backend(space.id, "a").await.unwrap();
+        store.record_space_backend(space.id, backend).await.unwrap();
         let space = store.space(space.id).await.unwrap().unwrap();
         let files = conformance::bundle(&space, &format!("sha256:{name}"));
         store.insert_bundle(&files).await.unwrap();
-        let mut version = conformance::version(&files);
-        version.backend = Some("a".to_owned());
-        version.image_id = Some(image.to_owned());
-        let version = store.insert_version(&version).await.unwrap();
+        let version = self.version_of(&space, &files, backend, image).await;
         let mut active = space;
-        active.active_version_id = Some(version.id);
+        active.active_version_id = Some(version);
         store.update_space(&active).await.unwrap();
+        (active.id, version)
+    }
+
+    async fn version_of(
+        &self,
+        space: &openseat_store::model::Space,
+        files: &openseat_store::model::Bundle,
+        backend: &str,
+        image: Option<&str>,
+    ) -> VersionId {
+        let _ = space;
+        let mut version = conformance::version(files);
+        version.backend = Some(backend.to_owned());
+        version.image_id = image.map(str::to_owned);
+        self.app.store.insert_version(&version).await.unwrap().id
+    }
+
+    async fn list(&self) -> Vec<ImageInfo> {
+        let (status, list) = self
+            .send("GET", openseat_types::api::images::LIST.path, None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        serde_json::from_value(list).unwrap()
     }
 
     async fn send(
@@ -290,4 +335,106 @@ async fn the_images_their_older_ids_and_the_spaces_on_them() {
         .map(|s| s["space"].as_str().unwrap())
         .collect();
     assert_eq!(chosen, ["old"], "{rebuild}");
+}
+
+/// [4.3-I, C141(4)] An older id is listed while a version or an
+/// environment refers to it, with the spaces whose active version is on
+/// it apart from the versions kept; it leaves the list once nothing
+/// refers to it. Ids recorded under a name no longer configured are
+/// listed under it, marked not configured.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_id_is_listed_while_anything_refers_to_it() {
+    let fake = FakeBackend::new();
+    fake.set_images(vec![current()]);
+    let fixture = Fixture::start(&fake).await;
+    let store = &fixture.app.store;
+    store
+        .record_image(&conformance::images::image("a", &id('a'), "py"))
+        .await
+        .unwrap();
+    store
+        .record_image(&conformance::images::image("a", &id('b'), "retired"))
+        .await
+        .unwrap();
+    let (old, on_a) = fixture.space_on("old", &id('a')).await;
+    let (_, _) = fixture.space_on("gone", &id('b')).await;
+    let older = |list: &[ImageInfo]| -> Vec<(String, u64, u64, u64)> {
+        list.iter()
+            .find(|i| i.name == "py")
+            .unwrap()
+            .older
+            .iter()
+            .map(|o| (o.id.clone(), o.spaces, o.versions, o.environments))
+            .collect()
+    };
+    assert_eq!(older(&fixture.list().await), [(id('a'), 1, 1, 0)]);
+    let retired = fixture.list().await;
+    let retired = retired.iter().find(|i| i.name == "retired").unwrap();
+    assert!(
+        !retired.configured && retired.current.is_none(),
+        "{retired:?}"
+    );
+    assert_eq!(retired.older[0].id, id('b'));
+
+    // As after `rebuild --image`: the space runs a new version on the
+    // current id; the old version is kept. No space is on the old id.
+    let space = store.space(old).await.unwrap().unwrap();
+    let files = conformance::bundle(&space, "sha256:old-2");
+    store.insert_bundle(&files).await.unwrap();
+    let on_c = fixture
+        .version_of(&space, &files, "a", Some(&id('c')))
+        .await;
+    let mut active = space;
+    active.active_version_id = Some(on_c);
+    store.update_space(&active).await.unwrap();
+    assert_eq!(older(&fixture.list().await), [(id('a'), 0, 1, 0)]);
+    // An environment alone keeps it listed.
+    let mut built = conformance::environment("k-on-a");
+    built.image_id = Some(id('a'));
+    store.insert_environment(&built).await.unwrap();
+    store.delete_version(on_a, 0).await.unwrap();
+    assert_eq!(older(&fixture.list().await), [(id('a'), 0, 0, 1)]);
+    // Nothing refers to it: it leaves the list.
+    store
+        .delete_environment(built.id, built.revision)
+        .await
+        .unwrap();
+    assert_eq!(older(&fixture.list().await), []);
+}
+
+/// [4.3-I, C141(6)] `rebuild --image` checks the protections of the
+/// backends that hold a chosen space only: a backend lacking one it
+/// requires does not refuse a rebuild that takes none of its spaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_by_image_checks_only_the_backends_of_its_spaces() {
+    let fake = FakeBackend::new();
+    fake.set_images(vec![current()]);
+    let b = FakeBackend::new();
+    b.set_protection(
+        openseat_exec::Protection::FsIsolation,
+        openseat_exec::Established::missing("not on this fake"),
+        openseat_exec::Established::missing("not on this fake"),
+    );
+    let fixture = Fixture::start_with(&fake, Some(&b)).await;
+    fixture
+        .app
+        .store
+        .record_image(&conformance::images::image("a", &id('a'), "py"))
+        .await
+        .unwrap();
+    fixture.space_on("old", &id('a')).await;
+    fixture.space_at("on-b", "b", None).await;
+    let create = openseat_types::api::rebuilds::CREATE.path;
+    // A rebuild of all spaces takes `b`'s, and is refused.
+    let (status, all) = fixture
+        .send("POST", create, Some(serde_json::json!({"all": true})))
+        .await;
+    assert_eq!(
+        all["code"], "isolation.protection_missing",
+        "{status} {all}"
+    );
+    let (status, rebuild) = fixture
+        .send("POST", create, Some(serde_json::json!({"image": "py"})))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{rebuild}");
 }

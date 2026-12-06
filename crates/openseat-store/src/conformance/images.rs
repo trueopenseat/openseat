@@ -3,7 +3,7 @@
 //! backend (C81, C125(6)).
 
 use super::{T0, bundle, environment, space, user, version};
-use crate::model::{ImageRow, Remain, RemainKind, StoredImageState, StoredUid};
+use crate::model::{ImageRow, ImageUseCount, Remain, RemainKind, StoredImageState, StoredUid};
 use crate::repo::{Store, StoreError};
 use openseat_types::event::Event;
 use openseat_types::id::SpaceId;
@@ -381,8 +381,15 @@ pub async fn images_are_recorded_and_counted<S: Store>(store: &S) {
     second.reason = Some("python3.12 reports 3.12.4".to_owned());
     assert_eq!(store.image("containers", &b).await.unwrap(), Some(second));
 
-    // Counted by versions, and by the spaces those are of.
-    assert_eq!(store.image_use(&a).await.unwrap(), (0, 0));
+    // Counted by versions, by the spaces whose active version is on the
+    // id, and by environments (C141(4)).
+    let counted = |versions, active_spaces, environments| ImageUseCount {
+        versions,
+        active_spaces,
+        environments,
+    };
+    assert_eq!(store.image_use(&a).await.unwrap(), counted(0, 0, 0));
+    assert!(!store.versions_stored().await.unwrap());
     let owner = user("ada");
     store.insert_user(&owner).await.unwrap();
     let one = space("one", &owner);
@@ -394,6 +401,7 @@ pub async fn images_are_recorded_and_counted<S: Store>(store: &S) {
     let two_files = bundle(&two, "two");
     store.insert_bundle(&one_files).await.unwrap();
     store.insert_bundle(&two_files).await.unwrap();
+    let mut made_versions = Vec::new();
     for (files, on) in [
         (&one_files, Some(&a)),
         (&one_files, Some(&a)),
@@ -409,10 +417,24 @@ pub async fn images_are_recorded_and_counted<S: Store>(store: &S) {
             store.version(stored.id).await.unwrap().unwrap().image_id,
             made.image_id
         );
+        made_versions.push(stored);
     }
-    assert_eq!(store.image_use(&a).await.unwrap(), (3, 2));
-    assert_eq!(store.image_use(&b).await.unwrap(), (1, 1));
-    assert_eq!(store.image_use("unknown").await.unwrap(), (0, 0));
+    assert!(store.versions_stored().await.unwrap());
+    // No space has an active version yet.
+    assert_eq!(store.image_use(&a).await.unwrap(), counted(3, 0, 0));
+    assert_eq!(store.image_use(&b).await.unwrap(), counted(1, 0, 0));
+    // `one` runs its third version (on `b`), `two` its first (on `a`).
+    for (space, active) in [(&one, &made_versions[2]), (&two, &made_versions[3])] {
+        let mut row = store.space(space.id).await.unwrap().unwrap();
+        row.active_version_id = Some(active.id);
+        store.update_space(&row).await.unwrap();
+    }
+    let mut built = environment("k-on-a");
+    built.image_id = Some(a.clone());
+    store.insert_environment(&built).await.unwrap();
+    assert_eq!(store.image_use(&a).await.unwrap(), counted(3, 1, 1));
+    assert_eq!(store.image_use(&b).await.unwrap(), counted(1, 1, 0));
+    assert_eq!(store.image_use("unknown").await.unwrap(), counted(0, 0, 0));
 }
 
 /// A row goes once its image is gone from the host and nothing refers to

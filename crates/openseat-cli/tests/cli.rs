@@ -3663,24 +3663,47 @@ fn admin_images_lists_the_ids_and_rebuild_takes_an_image() {
         id: c.to_string().repeat(64),
         state: ImageState::Usable,
         reason: None,
+        examined: true,
         os: "debian".into(),
         os_version: "12".into(),
         arch: "x86_64".into(),
         versions,
         spaces,
+        environments: 1,
     };
+    let mut fresh = id('e', 0, 0);
+    fresh.examined = false;
+    fresh.state = ImageState::Unusable;
+    fresh.reason = Some("not examined yet".into());
+    fresh.os = "unknown".into();
     let images = vec![
         ImageInfo {
             name: "py".into(),
             reference: "localhost/py:1".into(),
+            configured: true,
             current: Some(id('c', 2, 2)),
             older: vec![id('a', 3, 1)],
         },
         ImageInfo {
             name: "gone".into(),
             reference: "localhost/gone:1".into(),
+            configured: true,
             current: None,
             older: Vec::new(),
+        },
+        ImageInfo {
+            name: "fresh".into(),
+            reference: "localhost/fresh:1".into(),
+            configured: true,
+            current: Some(fresh),
+            older: Vec::new(),
+        },
+        ImageInfo {
+            name: "retired".into(),
+            reference: String::new(),
+            configured: false,
+            current: None,
+            older: vec![id('b', 1, 0)],
         },
     ];
     let finished = rebuild_of(RebuildState::Finished, &[("old", S::Succeeded, None)]);
@@ -3717,7 +3740,8 @@ fn admin_images_lists_the_ids_and_rebuild_takes_an_image() {
             "12",
             "x86_64",
             "2",
-            "2"
+            "2",
+            "1"
         ]),
         "{ran:#?}"
     );
@@ -3730,9 +3754,33 @@ fn admin_images_lists_the_ids_and_rebuild_takes_an_image() {
             "debian",
             "12",
             "x86_64",
+            "1",
             "3",
             "1"
         ]),
+        "{ran:#?}"
+    );
+    assert!(
+        lines.contains(&vec![
+            "retired",
+            "older,",
+            "not",
+            "configured",
+            "bbbbbbbbbbbb",
+            "usable",
+            "debian",
+            "12",
+            "x86_64",
+            "0",
+            "1",
+            "1"
+        ]),
+        "{ran:#?}"
+    );
+    assert!(
+        ran.stdout
+            .lines()
+            .any(|l| l.starts_with("fresh") && l.contains("not examined")),
         "{ran:#?}"
     );
     assert!(

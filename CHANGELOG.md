@@ -7615,5 +7615,91 @@ point; these are the ones of the lease and the work gate.
   stops, a source that cannot count moving without the check, a count
   refused by the source ending the move before anything stops. In the
   shim: `maint measure`. Unit tests of the note and of the room.
+
+### Stage 4, piece 4.3-I: changed after its review (C141)
+
+- An id is kept from the moment it is chosen (C141(1)). The `podman`
+  kind adds the keep tag when a deployment chooses the image of an
+  environment, before the build starts, and at every start of an
+  instance and of a run on that id. The hourly pass only adds a tag
+  that went missing and removes tags. Before, only the pass added
+  tags, so `podman image prune` between a choice and the next pass
+  could remove the image.
+- Only this installation's keep tags are removed (C141(2)). The kind
+  records each id it tagged in `<data dir>/podman-images/keep-tags.json`
+  (written whole, then renamed), and the pass removes only recorded
+  tags of ids nothing needs. A keep tag it did not record is left, said
+  once in the log, and named by `openseat-hub check`. The pass and the
+  tag at a choice take one lock, and the pass reads the needed ids
+  after it lists the images, so a deployment's tag is never removed by a
+  pass that read the needed ids before it (the race of the review's
+  I13; the environment's row is stored before its build, and a
+  container holds its image while it exists). The store's records
+  answer `Unsupported` when no id is needed while versions are stored
+  (`ImageRepo::versions_stored`, new): nothing is removed then.
+- Missing is decided by asking about the image (C141(3)). After a
+  create that answers `404`, the kind inspects the image; only the
+  image's own `404` is `backend.image_missing` and marks the id absent.
+  A build whose image's inspect answers `404` marks it too. A
+  successful inspect or start clears the mark at once, and a backend
+  opened again asks again (`Deployer::platform_changed_with`, used by
+  `resume_space` without the mark).
+- `admin images` and the keep tags say the same (C141(4)). An id is
+  listed while a version or an environment refers to it. `ImageIdInfo`
+  has `spaces` (now the spaces whose active version is on the id),
+  `versions`, the new `environments`, and `examined`; `ImageInfo` has
+  `configured`. An id under a name no longer configured is listed,
+  marked not configured. The listing never starts a container
+  (`Backend::images_listed`, new, with a default that calls `images`;
+  `Backends::images_listed`): an image not examined yet is shown as
+  such. `ImageRepo::image_use` answers `ImageUseCount`. The CLI's
+  columns are `IMAGE WHICH ID STATE PLATFORM SPACES VERSIONS
+  ENVIRONMENTS`.
+- Smaller points (C141(6)):
+  - `rebuild --image` compares the protections of the backends that hold
+    the chosen spaces only (`Deployer::backends_of_image_rebuild`).
+  - A rebuild by image looks at each space again before its turn, and
+    skips one no longer on an older id, with the reason. The image is
+    kept in memory, not stored (no migration): after a restart of the
+    Hub, a rebuild under way goes on with the spaces it chose.
+  - `detect-interpreters --image` waits as long as every candidate may
+    take (54 candidates of 11 s and a minute) and reads an answer as
+    large as every candidate's whole output can be; meeting either is
+    `backend.image_unusable` naming the bound
+    (`SelfTest::run_bounded`, `images::detect_bounds`,
+    `PodmanBackend::detect_in_image_within`,
+    `establish::run_once_within`).
+  - The real check's gate files are written whole and renamed.
+- The real check (C141(5)). `living_with_images_on_the_real_podman`
+  and the section `LIVE` now stop the first instance before the gate
+  `kept`, check that no container is on the old id, and prune with only
+  the keep tag holding it: CUJ-PRUNE fails without the tag. A dangling
+  control image shows that the prune removes what nothing holds. The
+  keep tag comes from the start alone. CUJ-CONTINUE is replaced by
+  CUJ-STARTED (the instance answered and was stopped). The check covers
+  the backend, not a whole Hub: `admin images`, `rebuild --image`, a
+  deployment's build and the store's needed ids through a Hub are piece
+  4.3-L's.
+- Changed statements of tests:
+  - `podman_fake.rs`, `a_gone_image_versions_need_is_said_absent_and_image_missing`:
+    a create `404` while the image is there is not
+    `backend.image_missing` and marks nothing; only one whose image's
+    inspect also answers `404` is.
+  - the store's conformance (`image_use`): it counts versions, spaces
+    whose active version is on the id, and environments, and checks
+    `versions_stored`.
+  - `sqlite_pins.rs`: the pin of `src/sqlite/images.rs` counts the
+    statements of `image_use` and `versions_stored`.
+  - the CLI's `admin_images_lists_the_ids_and_rebuild_takes_an_image`:
+    the new columns, an image not examined, and a retired name.
+- New tests: `an_id_is_kept_from_the_moment_it_is_chosen`,
+  `only_the_keep_tags_this_hub_added_are_removed`,
+  `a_build_says_its_image_absent_and_a_start_clears_the_mark` and
+  `detection_says_which_bound_it_met` (fake Podman);
+  `the_bounds_of_detection_hold_every_candidate` (unit);
+  `an_empty_list_while_versions_exist_says_nothing` (deployer's
+  records); `a_space_moved_onto_the_current_id_before_its_turn_is_skipped`
+  (deployer); `an_older_id_is_listed_while_anything_refers_to_it` and
+  `a_rebuild_by_image_checks_only_the_backends_of_its_spaces` (Hub).
 - No migration, error code, route or table was added: 139 error codes,
   91 routes, 51 tables, 19 migrations.

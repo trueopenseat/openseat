@@ -2,7 +2,7 @@
 //! C81, C125(6)).
 
 use super::{SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, map_error, word};
-use crate::model::{ImageRow, StoredImageState};
+use crate::model::{ImageRow, ImageUseCount, StoredImageState};
 use crate::repo::{ImageRepo, StoreResult};
 use sqlx::sqlite::SqliteRow;
 
@@ -74,16 +74,18 @@ impl ImageRepo for SqliteStore {
         .await
     }
 
-    async fn image_use(&self, image_id: &str) -> StoreResult<(u64, u64)> {
-        let (versions, spaces): (i64, i64) = sqlx::query_as(
-            "SELECT COUNT(*), COUNT(DISTINCT space_id) FROM versions WHERE image_id = ?",
-        )
-        .bind(image_id)
-        .fetch_one(&self.readers)
-        .await
-        .map_err(map_error)?;
+    async fn image_use(&self, image_id: &str) -> StoreResult<ImageUseCount> {
+        let (versions, active_spaces, environments): (i64, i64, i64) = sqlx::query_as(USE)
+            .bind(image_id)
+            .fetch_one(&self.readers)
+            .await
+            .map_err(map_error)?;
         let count = |n: i64| u64::try_from(n).map_err(|_| corrupt("versions", &n.to_string()));
-        Ok((count(versions)?, count(spaces)?))
+        Ok(ImageUseCount {
+            versions: count(versions)?,
+            active_spaces: count(active_spaces)?,
+            environments: count(environments)?,
+        })
     }
 
     async fn images_needed(&self) -> StoreResult<Vec<String>> {
@@ -91,6 +93,14 @@ impl ImageRepo for SqliteStore {
             .fetch_all(&self.readers)
             .await
             .map_err(map_error)
+    }
+
+    async fn versions_stored(&self) -> StoreResult<bool> {
+        let any: i64 = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM versions)")
+            .fetch_one(&self.readers)
+            .await
+            .map_err(map_error)?;
+        Ok(any != 0)
     }
 
     async fn forget_images(&self, backend: &str, on_host: &[String]) -> StoreResult<u64> {
@@ -115,6 +125,13 @@ impl ImageRepo for SqliteStore {
         Ok(gone)
     }
 }
+
+/// What refers to one image id (`?1`).
+pub(super) const USE: &str =
+    "SELECT (SELECT COUNT(*) FROM versions WHERE image_id = ?1) AS versions,
+       (SELECT COUNT(*) FROM spaces JOIN versions ON versions.id = spaces.active_version_id
+         WHERE versions.image_id = ?1) AS active_spaces,
+       (SELECT COUNT(*) FROM environments WHERE image_id = ?1) AS environments";
 
 /// The image ids versions and environments refer to.
 pub(super) const NEEDED: &str = "SELECT image_id FROM versions WHERE image_id IS NOT NULL

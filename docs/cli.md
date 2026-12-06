@@ -636,7 +636,7 @@ Administration. Needs the admin role and a token from `openseat login
 | `admin integrations update <NAME> [--display-name <TEXT>] [--client-secret-file <FILE>] [--scope <SCOPE>]... [--no-scopes]` | Change what may be changed. New scopes make every user connect again. |
 | `admin integrations delete <NAME> [--yes]` | Remove an integration with its connections and sources; the service is asked to revoke each token. |
 | `admin integrations disconnect <USER> <INTEGRATION>` | Remove a user's connection. |
-| `admin images` | The images of the backends that run content in images (`podman`): for each configured image, the id its reference resolves to now and its state, and each older id that stored versions still need, with its platform and how many versions and spaces are on it. See [podman.md](./podman.md#living-with-images). |
+| `admin images` | The images of the backends that run content in images (`podman`): for each configured image, the id its reference resolves to now and its state, and each older id while a stored version or an environment refers to it. Columns: `IMAGE WHICH ID STATE PLATFORM SPACES VERSIONS ENVIRONMENTS`. `SPACES` counts the spaces whose active version runs on the id; `VERSIONS` and `ENVIRONMENTS` the versions kept and the environments built on it. An id under a name no longer configured is listed as `older, not configured`. It never starts a container: an image not self-tested yet shows `not examined`. See [podman.md](./podman.md#living-with-images). |
 | `admin rebuild <SPACE>... \| --all \| --image <NAME> [--include-owner-integrations] [--to-backend <BACKEND> [--allow-weaker]] [--no-wait]` | Rebuild spaces against the platform the server has now, such as after an upgrade of its host or of an image, or move them to another backend. Below. |
 | `admin rebuilds <ID> [--cancel]` | Show a rebuild, or cancel it after the deployment under way. |
 
@@ -700,7 +700,10 @@ openseat admin rebuild sales-report forecasts --no-wait
 the configured image `<NAME>`: after its reference was built again and
 now resolves to a new id, each such space is deployed again, as above,
 and its new version is built on the new id. The spaces are those `admin
-images` counts under the image's older ids. It is refused with `400`
+images` counts under `SPACES` for the image's older ids, and each is
+looked at again before its turn: one already on the current id is
+skipped, with the reason. Only the protections of the backends that
+hold those spaces are compared. It is refused with `400`
 `backend.image_unknown` when no backend has an image of that name, and
 with `409` `backend.image_unusable` or `503` `backend.image_missing` when the
 image's current id cannot be used. It does not go with space names,
@@ -943,8 +946,10 @@ looks inside the image of the `[[images]]` entry `<NAME>` of the `podman`
 backend instead, and prints that entry's `python` and `tools` lines for
 what ran in it. An R it finds is said in a comment and not listed: the
 Hub does not run R on a `podman` backend in this release. Run it as the
-Hub's user. It stores nothing and pulls nothing. See
-[podman.md](./podman.md#images).
+Hub's user. It stores nothing and pulls nothing. Its container is
+waited for, and its answer read, within bounds that every program it
+tries fits in; a container that meets one is `backend.image_unusable`,
+and the message names the bound. See [podman.md](./podman.md#images).
 
 ### `openseat-hub rotate-keys`
 

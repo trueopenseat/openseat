@@ -24,8 +24,8 @@ use crate::model::{
 };
 use crate::model::{Activated, GoneVariant, PurgedVariant, Remain};
 use crate::model::{
-    AtStart, BackendRow, BackendsAtStart, ImageRow, KindClash, ProtectionCheck, RebuildRow,
-    RebuildSpaceRow, StoredUid,
+    AtStart, BackendRow, BackendsAtStart, ImageRow, ImageUseCount, KindClash, ProtectionCheck,
+    RebuildRow, RebuildSpaceRow, StoredUid,
 };
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
@@ -2051,13 +2051,17 @@ pub trait ImageRepo: Send + Sync {
         backend: &str,
         image_id: &str,
     ) -> impl Future<Output = StoreResult<Option<ImageRow>>> + Send;
-    /// How many versions are on the image id, and how many spaces those
-    /// versions belong to.
-    fn image_use(&self, image_id: &str) -> impl Future<Output = StoreResult<(u64, u64)>> + Send;
+    /// What refers to the image id (C141(4)): the stored versions on it,
+    /// the spaces whose active version is on it, and the environment rows
+    /// built on it.
+    fn image_use(&self, image_id: &str) -> impl Future<Output = StoreResult<ImageUseCount>> + Send;
     /// Every image id a stored version or an environment row refers to,
     /// once each, in order (piece 4.3-I): the ids whose keep tag the kind
     /// keeps (§5).
     fn images_needed(&self) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
+    /// Whether any version is stored (C141(2)): an empty list of ids
+    /// needed while versions exist is not taken as "nothing is needed".
+    fn versions_stored(&self) -> impl Future<Output = StoreResult<bool>> + Send;
     /// Removes the rows of `backend` whose image is gone from the host
     /// (its id is not in `on_host`) and that no version and no
     /// environment refers to, in one step; answers how many went

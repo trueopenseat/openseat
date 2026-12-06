@@ -393,15 +393,66 @@ pub fn keep_tag(id: &str) -> String {
     format!("{KEEP_REPO}:{id}")
 }
 
-/// What one pass of the keep tags does (piece 4.3-I), from the ids the
-/// records say are needed and the runtime's list of images.
+/// The file, in the images' directory of the backend, that lists the ids
+/// this installation gave a keep tag (C141(2)). Only those tags are ever
+/// removed: a keep tag of another installation, or of an earlier
+/// database, is left.
+pub const KEEP_RECORD: &str = "keep-tags.json";
+
+/// The record of the keep tags this installation added.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeepRecord {
+    /// The ids, each once, in order.
+    pub ids: BTreeSet<String>,
+}
+
+/// The record in `dir`: empty when there is none; an error when it is
+/// there and cannot be read. An id that is not an image id is left out.
+pub fn read_keep_record(dir: &Path) -> Result<KeepRecord, String> {
+    let path = dir.join(KEEP_RECORD);
+    let mut text = String::new();
+    match std::fs::File::open(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(KeepRecord::default()),
+        Err(e) => return Err(format!("{} cannot be read: {e}", path.display())),
+        Ok(file) => {
+            // 64 digits and some punctuation per id: far more ids than any
+            // host holds.
+            file.take(64 * 1024 * 1024)
+                .read_to_string(&mut text)
+                .map_err(|e| format!("{} cannot be read: {e}", path.display()))?;
+        }
+    }
+    let mut record: KeepRecord = serde_json::from_str(&text)
+        .map_err(|e| format!("{} cannot be read: {e}", path.display()))?;
+    record.ids.retain(|id| is_image_id(id));
+    Ok(record)
+}
+
+/// Writes the record whole (a new file renamed over the old), and to the
+/// disk.
+pub fn write_keep_record(dir: &Path, record: &KeepRecord) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    crate::podman::kind::build::write_whole(
+        &dir.join(KEEP_RECORD),
+        &serde_json::to_vec(record).map_err(std::io::Error::other)?,
+    )
+}
+
+/// What one pass of the keep tags does (piece 4.3-I, C141), from the ids
+/// the records say are needed, the ids this installation tagged, and the
+/// runtime's list of images.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeepPass {
-    /// Needed ids in the list without their keep tag: tagged.
+    /// Needed ids in the list without their keep tag: tagged (a repair:
+    /// the tag is added when the id is chosen).
     pub tag: Vec<String>,
-    /// `(image id, tag)` of each keep tag that names an id no longer
-    /// needed, or another id than the image's own: removed.
+    /// `(image id, tag)` of each keep tag this installation added that
+    /// names an id no longer needed, or another id than the image's own:
+    /// removed.
     pub untag: Vec<(String, String)>,
+    /// `(image id, tag)` of each keep tag this installation did not add
+    /// and that names no needed id: left as it is, and named.
+    pub foreign: Vec<(String, String)>,
     /// Needed ids in the list.
     pub present: Vec<String>,
     /// Needed ids the list does not show: looked up one by one before
@@ -409,10 +460,18 @@ pub struct KeepPass {
     pub unlisted: Vec<String>,
 }
 
-/// The pass for `needed` ids and the runtime's `listed` images. Ids that
-/// are not image ids are left out: they cannot name a tag.
-pub fn keep_pass(needed: &[String], listed: &[api::ImageSummary]) -> KeepPass {
+/// The pass for `needed` ids, the `recorded` ids this installation
+/// tagged, and the runtime's `listed` images. `needed` is `None` when the
+/// records cannot tell: then nothing is removed, and nothing is tagged.
+/// Ids that are not image ids are left out: they cannot name a tag.
+pub fn keep_pass(
+    needed: Option<&[String]>,
+    recorded: &BTreeSet<String>,
+    listed: &[api::ImageSummary],
+) -> KeepPass {
+    let told = needed.is_some();
     let needed: BTreeSet<&str> = needed
+        .unwrap_or_default()
         .iter()
         .map(String::as_str)
         .filter(|id| is_image_id(id))
@@ -428,10 +487,17 @@ pub fn keep_pass(needed: &[String], listed: &[api::ImageSummary]) -> KeepPass {
             .map(String::as_str)
             .collect();
         for name in &names {
-            if let Some(kept) = name.strip_prefix(&prefix)
-                && (kept != image.id || !needed.contains(kept))
-            {
-                pass.untag.push((image.id.clone(), kept.to_owned()));
+            let Some(kept) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            if kept == image.id && needed.contains(kept) {
+                continue;
+            }
+            let pair = (image.id.clone(), kept.to_owned());
+            if told && recorded.contains(kept) {
+                pass.untag.push(pair);
+            } else if !recorded.contains(kept) {
+                pass.foreign.push(pair);
             }
         }
         if needed.contains(image.id.as_str()) && seen.insert(image.id.clone()) {
@@ -660,13 +726,37 @@ impl SelfTest<'_> {
 
     /// Runs a self-test container in the id `image_id` whose shim takes
     /// the arguments `args` makes of the log's path inside: its answer, or
-    /// why it could not run.
+    /// why it could not run. Waited for [`establish::PROBE_LIMIT`], its
+    /// answer read up to [`MAX_ANSWER_BYTES`]; an answer beyond is none.
     pub async fn run_with(
         &self,
         image_id: &str,
         image_env: ImageEnv,
         args: impl FnOnce(&str) -> Vec<String>,
     ) -> Result<Option<Value>, Undecided> {
+        let bounds = Bounds {
+            wait: establish::PROBE_LIMIT,
+            answer_bytes: MAX_ANSWER_BYTES,
+        };
+        match self.run_bounded(image_id, image_env, args, bounds).await? {
+            Bounded::Answer(answer) => Ok(answer),
+            Bounded::TooLarge => Ok(None),
+            Bounded::WaitEnded => Err(Undecided::Unavailable(format!(
+                "the self-test did not end within {} s",
+                bounds.wait.as_secs()
+            ))),
+        }
+    }
+
+    /// [`Self::run_with`] within `bounds`, saying which bound was met
+    /// (C141(6)).
+    pub async fn run_bounded(
+        &self,
+        image_id: &str,
+        image_env: ImageEnv,
+        args: impl FnOnce(&str) -> Vec<String>,
+        bounds: Bounds,
+    ) -> Result<Bounded, Undecided> {
         let host =
             crate::podman::ids::host_id(&self.info.host.id_mappings.uidmap, self.probe_id)
                 .ok_or_else(|| Undecided::Failed("the probe's id is outside the mapping".into()))?;
@@ -688,27 +778,80 @@ impl SelfTest<'_> {
             .map_err(|e| Undecided::Failed(format!("cannot make the self-test's log: {e}")))?;
         let log_in = format!("{DATA_ROOT}/logs/{name}.log");
         let plan = self.plan_with(image_id, image_env, &name, args(&log_in));
-        establish::run_once(
+        let (_, status, _) = establish::run_once_within(
             self.client,
             &plan,
             self.info,
             Some(self.service),
             self.setup,
             self.book,
+            bounds.wait,
         )
         .await?;
+        if status.is_none() {
+            return Ok(Bounded::WaitEnded);
+        }
         // Read with a bound: the image is the operator's, still its
-        // answer is never read whole (C138(1)).
+        // answer is never read whole (C138(1)). One byte more than the
+        // bound says whether it was met.
         let mut bytes = Vec::new();
         std::fs::File::open(&log)
-            .and_then(|f| f.take(MAX_ANSWER_BYTES).read_to_end(&mut bytes))
+            .and_then(|f| f.take(bounds.answer_bytes + 1).read_to_end(&mut bytes))
             .map_err(|e| Undecided::Failed(format!("cannot read the self-test's answer: {e}")))?;
-        let text = String::from_utf8_lossy(&bytes);
         drop(place);
-        Ok(text
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .find(|v| v.get("arch").is_some()))
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > bounds.answer_bytes {
+            return Ok(Bounded::TooLarge);
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        Ok(Bounded::Answer(
+            text.lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|v| v.get("arch").is_some()),
+        ))
+    }
+}
+
+/// The bounds of a self-test container (C141(6)): how long it is waited
+/// for, and how much of its answer is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    pub wait: Duration,
+    pub answer_bytes: u64,
+}
+
+/// What a self-test container within [`Bounds`] gave.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Bounded {
+    /// It ended within the wait and its answer within the bound: the
+    /// answer, `None` when it gave none.
+    Answer(Option<Value>),
+    /// Its answer is longer than the bound.
+    TooLarge,
+    /// The wait ended before the container did.
+    WaitEnded,
+}
+
+/// How long the shim gives one `--version` of a self-test, with the
+/// second it takes to read what was left and end what it started.
+pub const VERSION_SECONDS: u64 = 11;
+
+/// How much one `--version` result of a self-test can take in its answer:
+/// 4 KiB of output, each byte escaped in JSON as at most six, with its
+/// path and fields.
+pub const VERSION_ANSWER_BYTES: u64 = 6 * 4096 + 1024;
+
+/// The bounds of `detect-interpreters --image` (C141(6)): every candidate
+/// may take its whole time and print its whole output. The wait is each
+/// candidate's time and a minute for the rest; the answer each
+/// candidate's share and [`MAX_ANSWER_BYTES`] for the rest. A container
+/// that meets either is said to have met it, never as an image without
+/// the shim.
+pub fn detect_bounds() -> Bounds {
+    let (python, r) = detect_candidates();
+    let candidates = u64::try_from(python.len() + r.len() + DETECT_TOOLS.len()).unwrap_or(64);
+    Bounds {
+        wait: Duration::from_secs(candidates * VERSION_SECONDS + 60),
+        answer_bytes: candidates * VERSION_ANSWER_BYTES + MAX_ANSWER_BYTES,
     }
 }
 
@@ -904,15 +1047,36 @@ mod tests {
             d.clone(),
             "sha256:nonsense".to_owned(),
         ];
-        let pass = keep_pass(&needed, &listed);
+        // `a`'s tag on `c` and `c`'s own were added here; `b`'s too.
+        let recorded: BTreeSet<String> = [a.clone(), b.clone(), c.clone()].into();
+        let pass = keep_pass(Some(&needed), &recorded, &listed);
         assert_eq!(pass.tag, std::slice::from_ref(&a));
         assert_eq!(pass.present, [a.clone(), b.clone()]);
         assert_eq!(pass.unlisted, std::slice::from_ref(&d));
         assert_eq!(pass.untag, [(c.clone(), a.clone()), (c.clone(), c.clone())]);
-        // Nothing needed: every keep tag goes, and nothing is tagged.
-        let none = keep_pass(&[], &listed);
+        assert!(pass.foreign.is_empty());
+        // Nothing needed: every recorded keep tag goes, and nothing is
+        // tagged.
+        let none = keep_pass(Some(&[]), &recorded, &listed);
         assert!(none.tag.is_empty() && none.present.is_empty());
         assert_eq!(none.untag.len(), 3);
+        // C141(2): a keep tag this installation did not add is left and
+        // named, needed or not; one it added stays while needed.
+        let only_b: BTreeSet<String> = [b.clone()].into();
+        let pass = keep_pass(Some(std::slice::from_ref(&b)), &only_b, &listed);
+        assert!(pass.untag.is_empty(), "{pass:?}");
+        assert_eq!(
+            pass.foreign,
+            [(c.clone(), a.clone()), (c.clone(), c.clone())]
+        );
+        let pass = keep_pass(Some(&[]), &only_b, &listed);
+        assert_eq!(pass.untag, [(b.clone(), b.clone())]);
+        // The records cannot tell: nothing is removed or added.
+        let unsure = keep_pass(None, &recorded, &listed);
+        assert!(
+            unsure.untag.is_empty() && unsure.tag.is_empty(),
+            "{unsure:?}"
+        );
         assert_eq!(keep_tag(&a), format!("localhost/openseat/keep:{a}"));
     }
 
@@ -920,6 +1084,18 @@ mod tests {
     /// one per `major.minor`, the first found; R is found too (the Hub
     /// then says it does not run it on this kind); a tool by its
     /// directory; what did not run is left out.
+    /// C141(6): the bounds of detection hold every candidate's whole
+    /// time and whole output, as the shim gives them (10 s and 4 KiB each).
+    #[test]
+    fn the_bounds_of_detection_hold_every_candidate() {
+        let candidates = u64::try_from(detect_args("/l").len() - 3).unwrap() / 2;
+        assert_eq!(candidates, 54, "45 Pythons, 5 Rs and 4 tools");
+        let bounds = detect_bounds();
+        assert!(bounds.wait >= Duration::from_secs(candidates * 10 + 30));
+        assert!(bounds.answer_bytes >= candidates * 6 * 4096);
+        assert!(bounds.wait > establish::PROBE_LIMIT);
+    }
+
     #[test]
     fn detection_lists_what_ran_in_the_image() {
         let args = detect_args("/l");

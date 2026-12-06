@@ -2335,6 +2335,7 @@ mod tests {
             r_platform: None,
             undecided: false,
             notes: Vec::new(),
+            examined: true,
         };
         let mut good = image("good", ImageState::Usable, Some(&"a".repeat(64)));
         good.notes = vec!["the entry now gives its tools otherwise".into()];
