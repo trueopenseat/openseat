@@ -15,8 +15,9 @@ use openseat_types::paths::Layout;
 use openseat_types::settings::Network;
 use openseat_types::spec::{InstanceMetadata, InstanceSpec, Limits};
 use openseat_types::units::ByteSize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -58,14 +59,37 @@ pub fn test_spec(command: Vec<String>, env: BTreeMap<String, String>) -> Instanc
     }
 }
 
+/// Where a path the Hub names in an instance's spec is for that instance:
+/// what the workload sees there, which is also where the Hub finds it on
+/// the host. The identity for a kind that runs the workload on the Hub's
+/// own paths; a kind that runs it on its own copies answers by its own rule
+/// (the `podman` kind: `PodmanBackend::path_in_instance`).
+pub type InstancePaths = Arc<dyn Fn(&InstanceSpec, &Path) -> PathBuf + Send + Sync>;
+
 /// How the suite makes instance specs for the test server.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Harness {
     layout: Layout,
     python: PathBuf,
     bundle: PathBuf,
     space: SpaceId,
     env_path: PathBuf,
+    paths: Option<InstancePaths>,
+    /// The specs this harness made, by instance id, for [`Harness::instance_path`].
+    specs: Arc<Mutex<HashMap<InstanceId, InstanceSpec>>>,
+}
+
+impl std::fmt::Debug for Harness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Harness")
+            .field("layout", &self.layout)
+            .field("python", &self.python)
+            .field("bundle", &self.bundle)
+            .field("space", &self.space)
+            .field("env_path", &self.env_path)
+            .field("paths", &self.paths.as_ref().map(|_| "the kind's rule"))
+            .finish_non_exhaustive()
+    }
 }
 
 impl Harness {
@@ -82,7 +106,47 @@ impl Harness {
             bundle,
             space,
             env_path: PathBuf::from("/"),
+            paths: None,
+            specs: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// The rule of a kind that runs an instance on paths of its own (see
+    /// [`InstancePaths`]).
+    #[must_use]
+    pub fn with_instance_paths(mut self, paths: InstancePaths) -> Self {
+        self.paths = Some(paths);
+        self
+    }
+
+    /// `path`, a path the Hub named for the instance (its bundle, its
+    /// runtime directory, its socket), where it is for the instance: as
+    /// the workload sees it, and where the Hub finds it on the host. The
+    /// path itself for an instance this harness did not make.
+    pub fn instance_path(&self, instance: &InstanceId, path: &Path) -> PathBuf {
+        let spec = self
+            .specs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(instance)
+            .cloned();
+        match (&self.paths, spec) {
+            (Some(paths), Some(spec)) => paths(&spec, path),
+            _ => path.to_path_buf(),
+        }
+    }
+
+    /// The working directory the instance's workload has: the spec's, as
+    /// [`Harness::instance_path`] places it.
+    pub fn working_directory(&self, instance: &InstanceId) -> Option<PathBuf> {
+        let workdir = self
+            .specs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(instance)?
+            .workdir
+            .clone();
+        Some(self.instance_path(instance, &workdir))
     }
 
     /// Names the environment directory of every spec. The test server
@@ -141,6 +205,10 @@ impl Harness {
         spec.space_data_path = self.layout.space_data(space);
         spec.space_id = space;
         spec.metadata.space_id = space;
+        self.specs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(spec.instance_id.clone(), spec.clone());
         spec
     }
 }

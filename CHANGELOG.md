@@ -6261,6 +6261,21 @@ The `podman` kind after its first review (C134).
   network's verdict names each target and what it got. The real-Podman
   test's backend tells its records of each space before a start, as the
   Hub's store holds a space before anything of it starts.
+- After the fourth run on a real Podman: the conformance suite asserted that
+  an instance's working directory is the Hub's bundle path, which only a
+  kind running instances on the host can promise. A podman instance has its
+  bundle copy at the kind's own place. The harness now takes an optional rule
+  for where an instance has a Hub path (`Harness::with_instance_paths`,
+  default: the same path), and the podman kind exposes its rule as
+  `PodmanBackend::path_in_instance`. The suite checks the working directory
+  by that rule and, for every kind, reads a file of the bundle by its
+  relative path at that directory. Leftovers in the run directory are looked
+  for where the instance has it, peer isolation tries the victim's socket at
+  the Hub's path and at the instance's, and the environment check lets the
+  runtime set `PATH`, `HOME` and `HOSTNAME` when their values differ from the
+  Hub's. The real-Podman suite now also checks adoption by a second backend
+  object built from the first one's record. The research script prints a
+  failed suite's whole panic message, `left` and `right` included.
 
 ### Run states: changed after their third review and a hosted CI failure (C136)
 

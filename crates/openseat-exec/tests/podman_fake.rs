@@ -2308,3 +2308,42 @@ async fn an_allowed_network_that_gets_no_answer_through_pasta_is_not_reached() {
         }
     }
 }
+
+/// [4.3-F, the conformance suite] `path_in_instance` answers what the
+/// kind made: the working directory of the create body (the instance's
+/// own copy of the bundle), the runtime directory and the socket where the
+/// container has them, and a path the spec does not name unchanged.
+/// Mutation caught: an answer by another rule than the create body's.
+#[tokio::test]
+async fn the_paths_of_an_instance_are_where_its_container_has_them() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let id = spec.instance_id.clone();
+    backend.start(spec.clone()).await.unwrap();
+    let body = instance_body(&place, &container_name(&id));
+    let workdir = backend.path_in_instance(&spec, &spec.workdir);
+    assert_eq!(body["work_dir"], workdir.to_string_lossy().as_ref());
+    assert_eq!(
+        workdir,
+        Path::new(&format!("{DATA_ROOT}/data/bundles/{}/{id}", spec.space_id))
+    );
+    let layout = &place.settings.layout;
+    assert_eq!(
+        backend.path_in_instance(&spec, &layout.instance_run_dir(&id)),
+        Path::new(&format!("{RUN_ROOT}/i/{id}"))
+    );
+    let socket = backend.path_in_instance(&spec, &layout.instance_socket(&id));
+    assert!(
+        socket.starts_with(format!("{RUN_ROOT}/i/{id}")),
+        "{}",
+        socket.display()
+    );
+    assert_eq!(
+        backend.path_in_instance(&spec, Path::new("/etc/hostname")),
+        Path::new("/etc/hostname")
+    );
+}

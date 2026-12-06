@@ -75,11 +75,27 @@ pub async fn starts_and_serves<B: Backend>(backend: &B, harness: &Harness) {
         .await
         .expect("a response");
     assert_eq!(status, 404);
-    // The working directory is the one the spec names.
+    // The working directory is the one the spec names, where the kind
+    // places it for the instance (the Hub's own path, or the kind's copy),
+    // and it holds the bundle: a file of the bundle is read there.
     let (_, cwd) = http_get(backend, &instance, "/cwd")
         .await
         .expect("a response");
-    assert_eq!(cwd, harness.bundle().to_string_lossy());
+    let workdir = harness
+        .working_directory(&id)
+        .expect("the harness made the spec");
+    assert_eq!(cwd, workdir.to_string_lossy());
+    let (status, body) = http_get(backend, &instance, "/read?path=test_server.py")
+        .await
+        .expect("a response");
+    assert_eq!(
+        status, 200,
+        "the bundle's file at the working directory: {body}"
+    );
+    assert!(
+        body.contains("A tiny HTTP server"),
+        "the working directory holds the bundle: {body}"
+    );
 
     backend
         .stop(&instance, Duration::from_secs(5))
@@ -106,12 +122,12 @@ pub async fn gives_only_the_specs_environment<B: Backend>(backend: &B, harness: 
     assert_eq!(env.get("SECOND").map(String::as_str), Some("two words"));
     // Everything the Hub's own process has, by name, must be absent unless
     // the spec set it. A backend may add variables of its own making.
-    for (name, _) in std::env::vars() {
+    for (name, hub) in std::env::vars() {
         if name != "CONFORMANCE_MARK" && name != "SECOND" {
-            assert!(
-                !env.contains_key(&name) || is_harmless(&name),
-                "the instance inherited `{name}` from the Hub"
-            );
+            let inherited = env.get(&name).is_some_and(|value| {
+                !is_harmless(&name) && !set_by_the_runtime(&name, value, &hub)
+            });
+            assert!(!inherited, "the instance inherited `{name}` from the Hub");
         }
     }
     backend
@@ -126,6 +142,20 @@ fn is_harmless(name: &str) -> bool {
         name,
         "LC_CTYPE" | "PWD" | "SHLVL" | "_" | "INVOCATION_ID" | "SYSTEMD_EXEC_PID"
     )
+}
+
+/// Variables an image or a container runtime sets itself (the `podman`
+/// kind: `PATH` and `LANG` from the image, `HOME` the working directory,
+/// C93, C127(6); Podman's `container` and `HOSTNAME`): present with a
+/// value of their own they are not the Hub's; with the Hub's very value
+/// they are inherited. `LANG` and `TERM` take common values, which say
+/// nothing.
+fn set_by_the_runtime(name: &str, value: &str, hub: &str) -> bool {
+    match name {
+        "LANG" | "TERM" | "container" => true,
+        "PATH" | "HOME" | "HOSTNAME" => value != hub,
+        _ => false,
+    }
 }
 
 /// Standard output and standard error reach the log, which can be read
@@ -195,8 +225,10 @@ pub async fn stops_within_the_grace_period<B: Backend>(backend: &B, harness: &Ha
         .expect("start");
     wait_ready(backend, &instance, READY).await;
     let litter = harness
-        .layout()
-        .instance_run_dir(&instance.instance_id)
+        .instance_path(
+            &instance.instance_id,
+            &harness.layout().instance_run_dir(&instance.instance_id),
+        )
         .join("litter");
     assert!(
         litter.is_dir(),
@@ -258,7 +290,10 @@ async fn assert_gone<B: Backend>(backend: &B, harness: &Harness, instance: &Inst
     );
     // Nothing is left behind: not the runtime directory, and so nothing
     // the instance wrote into it.
-    let run_dir = harness.layout().instance_run_dir(&instance.instance_id);
+    let run_dir = harness.instance_path(
+        &instance.instance_id,
+        &harness.layout().instance_run_dir(&instance.instance_id),
+    );
     assert!(
         !run_dir.exists(),
         "stopping left the runtime directory {} behind",

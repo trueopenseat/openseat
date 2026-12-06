@@ -197,6 +197,21 @@ impl Real {
         })
     }
 
+    /// The suite's harness, with the kind's rule for where an instance's
+    /// paths are (its own copy of the bundle, its runtime directory under
+    /// the kind's runtime root).
+    fn harness(&self) -> Harness {
+        let kind = Arc::new(PodmanBackend::installed(
+            self.settings.clone(),
+            self.records.clone(),
+        ));
+        Harness::new(&self.settings.layout, &self.python)
+            .expect("the Hub's data directory is writable")
+            .with_instance_paths(Arc::new(move |spec, path| {
+                kind.path_in_instance(spec, path)
+            }))
+    }
+
     fn backend(&self) -> WithImage {
         WithImage {
             inner: PodmanBackend::installed(self.settings.clone(), self.records.clone()),
@@ -228,15 +243,27 @@ async fn the_podman_backend_passes_the_conformance_suite() {
             assert_eq!(report.instances, Established::Tested, "{report:?}");
         }
     }
-    let harness = Harness::new(&real.settings.layout, &real.python)
-        .expect("the Hub's data directory is writable");
+    let harness = real.harness();
     lifecycle::run_all(&backend, &harness).await;
+    // A second backend object, as after a Hub restart: established from
+    // the first one's record (C83), as a Hub's next start is, so that it
+    // starts no probe.
+    let last = LastEstablished {
+        hub_version: openseat_types::VERSION.to_owned(),
+        kind_version: backend.kind_version(),
+        capabilities: caps.clone(),
+    };
     let second = || {
         let b = real.backend();
-        // Adoption needs no probe: established from the same host.
+        let needed = futures_lite_block_on(b.establish_needed(Some(last.clone())));
         futures_lite_block_on(b.establish()).expect("the second backend object is established");
+        assert!(
+            !needed,
+            "a second object with nothing changed takes the record"
+        );
         b
     };
+    lifecycle::adopts_after_restart(second, &harness).await;
     for (protection, outcome) in protections::check_all(&backend, second, &harness).await {
         assert!(
             !matches!(outcome, Outcome::Violated(_)),
@@ -311,8 +338,7 @@ async fn the_environment_file_is_gone_and_the_mask_is_the_workloads() {
         .establish()
         .await
         .expect("the backend is established");
-    let harness = Harness::new(&real.settings.layout, &real.python)
-        .expect("the Hub's data directory is writable");
+    let harness = real.harness();
     let instance = backend.start(harness.spec(&[])).await.expect("start");
     openseat_exec::conformance::wait_ready(&backend, &instance, Duration::from_secs(30)).await;
     let env = format!(

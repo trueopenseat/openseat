@@ -270,22 +270,40 @@ async fn resource_limits<B: Backend>(backend: &B, harness: &Harness) -> Outcome 
 async fn peer_isolation<B: Backend>(backend: &B, harness: &Harness) -> Outcome {
     let victim = started(backend, harness, SpaceId::new()).await;
     let attacker = started(backend, harness, SpaceId::new()).await;
-    let socket = harness.layout().instance_socket(&victim.instance_id);
-    let result = http_get(
-        backend,
-        &attacker,
-        &format!("/unix?path={}", encode(&socket)),
-    )
-    .await;
+    // The victim's socket where the Hub names it, and where its kind
+    // places it (the same path for a kind on the Hub's own paths).
+    let named = harness.layout().instance_socket(&victim.instance_id);
+    let placed = harness.instance_path(&victim.instance_id, &named);
+    let mut results = Vec::new();
+    for socket in [&named, &placed] {
+        results.push((
+            socket.clone(),
+            http_get(
+                backend,
+                &attacker,
+                &format!("/unix?path={}", encode(socket)),
+            )
+            .await,
+        ));
+        if named == placed {
+            break;
+        }
+    }
     stop(backend, &victim).await;
     stop(backend, &attacker).await;
-    match result {
-        Ok((200, _)) => Outcome::Violated(
-            "an instance connected to the socket of an instance of another space".into(),
-        ),
-        Ok(_) => Outcome::Verified,
-        Err(e) => panic!("the attempt could not be made: {e}"),
+    for (socket, result) in results {
+        match result {
+            Ok((200, _)) => {
+                return Outcome::Violated(format!(
+                    "an instance connected to the socket of an instance of another space at {}",
+                    socket.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => panic!("the attempt could not be made: {e}"),
+        }
     }
+    Outcome::Verified
 }
 
 /// An instance whose network is denied tries to connect to a listener on
