@@ -3283,13 +3283,16 @@ fn a_run_that_left_no_result_is_answered_from_systemds_record_of_its_program() {
 }
 
 /// Whether a run's time limit ended a program that left no result is read
-/// from systemd's own times of the unit: when it became active, when its
-/// program exited, and the run-time limit the helper set. An exit at or
-/// after the limit is `timed_out` whatever its status or signal, a status
-/// of systemd's set-up range included (C128(1)); before it, an exit status
-/// of 0 is `succeeded` and any other a failure with it. systemd's `Result`
-/// word decides nothing. Times systemd does not give make an exit 0 a
-/// failure with no status, and the log says which time is missing.
+/// from systemd's own times of the unit (when it became active, when its
+/// program exited, and the run-time limit the helper set) together with
+/// systemd's word for the end. An exit at or after the limit with the word
+/// `timeout` is `timed_out` whatever its status or signal, a status of
+/// systemd's set-up range included (C128(1)); that is the end systemd made
+/// for the limit, and the word `run-ended` writes for it. Any other end is
+/// read as `run-ended` would have written it (C136(4)): before the limit,
+/// or after it with another word, an exit status of 0 is `succeeded` and
+/// any other a failure with it. Times systemd does not give make an exit 0
+/// a failure with no status, and the log says which time is missing.
 #[test]
 fn the_time_limit_of_a_run_that_left_no_result_is_read_from_systemds_times() {
     let world = run_world();
@@ -3332,10 +3335,30 @@ fn the_time_limit_of_a_run_that_left_no_result_is_read_from_systemds_times() {
             .unwrap()
     };
     const LIMIT: u64 = 2_000_000;
-    // Exit 0 at the limit and after it: the limit ended the program.
-    assert_eq!(ended(Some(0), None, "success", 3_000_000, LIMIT), timed_out);
+    // Exit 0 at the limit and after it, with systemd's word for the
+    // limit: the limit ended the program.
+    assert_eq!(ended(Some(0), None, "timeout", 3_000_000, LIMIT), timed_out);
     assert!(last_note().contains("time limit ended it"));
-    assert_eq!(ended(Some(0), None, "success", 4_000_000, LIMIT), timed_out);
+    assert_eq!(ended(Some(0), None, "timeout", 4_000_000, LIMIT), timed_out);
+    // After the limit with another word: the program ended by itself
+    // before systemd's timer fired, and `run-ended` would have written
+    // `success` (C136(4)).
+    assert_eq!(
+        ended(Some(0), None, "success", 3_000_001, LIMIT),
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0),
+        }
+    );
+    assert!(
+        last_note().contains("so not by the limit"),
+        "{}",
+        last_note()
+    );
+    assert_eq!(
+        ended(Some(1), None, "exit-code", 3_000_001, LIMIT),
+        failed(Some(1))
+    );
     // Exit 0 before the limit is the program's success, also when
     // systemd's word is `timeout`, and with no limit at all.
     let succeeded = RunStatus::Ended {
@@ -3355,26 +3378,26 @@ fn the_time_limit_of_a_run_that_left_no_result_is_read_from_systemds_times() {
         failed(None)
     );
     assert!(last_note().contains("before its time limit"));
-    assert_eq!(ended(None, Some(15), "signal", 3_000_000, LIMIT), timed_out);
-    // Any status at the limit is the limit's: a program that turns the
-    // limit's SIGTERM into an exit with a status of its own, or one of
-    // systemd's set-up range (C128(1)). Before the limit, a non-zero status
-    // is a failure with it.
     assert_eq!(
-        ended(Some(1), None, "exit-code", 3_000_000, LIMIT),
+        ended(None, Some(15), "timeout", 3_000_000, LIMIT),
         timed_out
     );
+    // Any status at the limit's end is the limit's: a program that turns
+    // the limit's SIGTERM into an exit with a status of its own, or one of
+    // systemd's set-up range (C128(1)). systemd keeps its first word,
+    // `timeout`. Before the limit, a non-zero status is a failure with it.
+    assert_eq!(ended(Some(1), None, "timeout", 3_000_000, LIMIT), timed_out);
     assert!(
         last_note().contains("time limit ended it (exit status 1 at the limit)"),
         "{}",
         last_note()
     );
     assert_eq!(
-        ended(Some(143), None, "exit-code", 3_500_000, LIMIT),
+        ended(Some(143), None, "timeout", 3_500_000, LIMIT),
         timed_out
     );
     assert_eq!(
-        ended(Some(203), None, "exit-code", 3_000_000, LIMIT),
+        ended(Some(203), None, "timeout", 3_000_000, LIMIT),
         timed_out
     );
     assert_eq!(

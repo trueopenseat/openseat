@@ -627,6 +627,17 @@ fn a_script_that_exits_3_makes_the_command_exit_3() {
     assert!(!waited.stdout.contains("before the end"));
 }
 
+/// The message of a run that its time limit ended names the limit and
+/// the setting.
+fn assert_timed_out_message(run: &Value, limit: &str) {
+    let message = run["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains(&format!("took longer than {limit}"))
+            && message.contains("`[job] run_timeout`"),
+        "{run}"
+    );
+}
+
 #[test]
 fn a_run_longer_than_its_time_limit_is_ended_also_when_the_hub_is_stopped_during_it() {
     let mut hub = started(Hub::new());
@@ -641,6 +652,7 @@ fn a_run_longer_than_its_time_limit_is_ended_also_when_the_hub_is_stopped_during
     let ended = wait_state(&hub, &id_of(&run), "timed_out");
     assert_eq!(ended["reason"], "run.timed_out");
     assert!(ended["exit_code"].is_null(), "{ended}");
+    assert_timed_out_message(&ended, "3s");
 
     // The Hub is away while the limit passes. This run has a longer
     // limit: the test must see it running and stop the Hub before the
@@ -671,6 +683,10 @@ fn a_run_longer_than_its_time_limit_is_ended_also_when_the_hub_is_stopped_during
     hub.start();
     let ended = wait_state(&hub, &id_of(&run), "timed_out");
     assert_eq!(ended["reason"], "run.timed_out");
+    // Its own limit ended it, not a stop of the Hub that went away: a
+    // stopping Hub stops no run (C136(2)), and a stop is never read as the
+    // program's failure (C136(3)).
+    assert_timed_out_message(&ended, "20s");
     // The script's process is gone.
     if common::mechanism_only("the run is a process that names the test's directory") {
         return;

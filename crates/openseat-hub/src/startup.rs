@@ -1068,6 +1068,7 @@ pub async fn recover(app: &App) -> Result<(), String> {
             abandoned = runs.abandoned.len(),
             waiting = runs.waiting,
             stopped = runs.stopped.len(),
+            unknown = runs.unknown.len(),
             "runs of the last Hub were taken up"
         );
     }
@@ -1570,6 +1571,11 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
 
     let signal = shutdown::requested().await;
     tracing::info!("{signal} received: finishing open requests; instances keep running");
+    // The runs are let go of first, before anything else stops and long
+    // before the store closes: from now on this Hub stops, records and
+    // removes no run, whatever a start under way answers. The runs go on
+    // under the service manager, and the next Hub takes them up (C136(2)).
+    app.deployer.release_runs();
     let _ = stop.send(true);
     let _ = serving.await;
     cleaner.abort();

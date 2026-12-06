@@ -60,7 +60,17 @@ pub const ACCOUNTS_LOCK_WAIT: Duration = Duration::from_secs(10);
 /// Holds the lock on the accounts until dropped.
 #[derive(Debug)]
 pub struct AccountsLock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for AccountsLock {
+    /// The holder's note is cleared while the lock is still held, so that
+    /// a writer that waits in vain later is never told of a holder that
+    /// is gone (C136(6)): a holder that writes no note, such as the early
+    /// unit of an earlier release, is then named by no one.
+    fn drop(&mut self) {
+        let _ = self.file.set_len(0);
+    }
 }
 
 /// Why the lock on the accounts was not taken.
@@ -123,7 +133,7 @@ pub fn lock_accounts(dir: &Path, wait: Duration, holder: &str) -> Result<Account
                 // A note that cannot be written is no reason to fail.
                 let _ = file.set_len(0);
                 let _ = std::os::unix::fs::FileExt::write_all_at(&file, holder.as_bytes(), 0);
-                return Ok(AccountsLock { _file: file });
+                return Ok(AccountsLock { file });
             }
             Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR) => {
                 if Instant::now() >= deadline {
@@ -381,6 +391,27 @@ mod tests {
         assert!(took < Duration::from_secs(5), "{took:?}");
         drop(held);
         lock_accounts(&db, Duration::from_millis(300), "a test").unwrap();
+    }
+
+    /// A holder's note goes with its lock (C136(6)): a writer that later
+    /// waits in vain for a holder that writes no note, such as the early
+    /// unit of an earlier release, is not told of the holder before it.
+    #[test]
+    fn the_note_of_a_holder_that_let_go_names_no_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("userdb");
+        drop(lock_accounts(&db, ACCOUNTS_LOCK_WAIT, "a test (gone since)").unwrap());
+        // Another writer takes the lock and writes no note.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(db.join(LOCK_NAME))
+            .unwrap();
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let error =
+            lock_accounts(&db, Duration::from_millis(100), "a test").expect_err("the lock is held");
+        assert!(matches!(error, LockError::Held(_, None)), "{error}");
+        assert!(!error.to_string().contains("gone since"), "{error}");
     }
 
     #[test]

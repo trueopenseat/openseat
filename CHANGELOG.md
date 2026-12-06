@@ -6249,3 +6249,94 @@ The `podman` kind after its first review (C134).
   Tested with the rules before NET, names what NET reached, and narrows
   the delegation to `pids` for DELEGATE (systemd 252 and later delegate
   the three controllers by default).
+
+### Run states: changed after their third review and a hosted CI failure (C136)
+
+- **The CI failure.** On a Debian 13 runner, `a_run_longer_than_its_time_limit_is_ended_also_when_the_hub_is_stopped_during_it`
+  recorded a run `failed`, "the run was ended by a signal", where its time
+  limit should have ended it. A stop request, not the limit, ended its unit:
+  systemd counts the stop's SIGTERM as a clean end of a unit of
+  `Type=exec`, and the result step wrote `success` with a killed process,
+  which the helper read as a failure by a signal. The Hub that was asked to
+  stop issued that stop itself. It never let go of its runs at shutdown, and
+  its store closed while the answer to the run's start was on its way; the
+  set of backends then failed to read the backend's state after the start
+  and stopped the run it had just started (`start_run_with`). The process
+  exited before anything was recorded or removed, so the next Hub read the
+  stop's result.
+- **A started run is never stopped for a read error (C136(1)).** Once the
+  backend has answered that a run started, an error of the store when the
+  backend's state is read again does not stop or remove the run: the start
+  answers that it started, and the Hub looks again. A backend the store
+  says was stopped meanwhile still has the run stopped (C59), but no longer
+  removed: the answer is marked as a run that started
+  (`openseat_exec::error::started_and_stopped`), and the runner stores the
+  end before it removes the run. The test
+  `a_run_found_stopped_after_its_start_is_removed_or_left_to_the_caller`
+  stated the removal; it is now
+  `a_run_found_stopped_after_its_start_is_stopped_and_left_to_the_caller`
+  and states this. The second look at the state of an instance's start,
+  and of a build, is as before.
+- **Shutdown lets go of the runs first (C136(2)).** The Hub calls
+  `release_runs` as soon as it gets SIGINT or SIGTERM, before it finishes
+  open requests and long before its store closes. From then on the runner
+  stops, records and removes no run: not after a start that answers
+  meanwhile, whatever it answers; not in the looks at a run; not for a run
+  given up, without its context, or cancelled by a request still being
+  answered (the row says cancelled, and the next Hub stops the unit); and
+  the first removal is not tried either.
+- **A stop is a stop (C136(3)).** New end `RunEnd::Stopped`: a unit ended
+  by a stop request (systemd's `success` with a killed process). The Hub
+  records it by who asked: a cancel is `cancelled`, a log over its limit
+  keeps its message, and when no one in the Hub asked, the run is `lost`,
+  "the run was stopped from outside the Hub". A failure "ended by a signal"
+  is now only a signal no stop explains. The `fake` backend's stop gives
+  `Stopped` too. The host test of a stopped run now expects `Stopped`.
+- **The result file and the limit give one answer (C136(4)).** Where the
+  helper answers from systemd's record, the time limit ended the run only
+  when systemd's word is `timeout` and its times show an exit at or after
+  the limit: that is the end systemd makes for the limit, and the word the
+  result step writes for it. A program that ends by itself just after the
+  limit, before systemd's timer fires, keeps its own exit in both. Before,
+  the record said `timed_out` from the times alone, and the result file said
+  the program's exit. The lines of
+  `the_time_limit_of_a_run_that_left_no_result_is_read_from_systemds_times`
+  and of the table test that set another word at the limit now set
+  `timeout`, and new lines state the other case.
+- **An unknown state decides nothing (C136(4)).** A Hub that starts and
+  finds a run going on a backend whose state the set of backends gives as
+  not known watches the run and does not cancel it. `ResumeReport.unknown`
+  lists it, `admin status` names it, and each pass of the scheduler reads
+  the state again: the run is cancelled only once the backend is found
+  stopped. A state the store cannot read still fails the start, as before.
+- **The stops at a start are asked together (C136(5)).** The units of
+  interrupted deployments are stopped all at once, and the start waits for
+  them 20 seconds at most in all; a unit not stopped by then counts for its
+  space as one whose stop failed. The removals go on after the start.
+- **Smaller points (C136(6)).**
+  - An exit status from 200 to 243 in the result file is "not set up", as
+    the record answers it.
+  - A start the helper answers busy made nothing: the runner asks again,
+    after twice the wait each time, up to 30 seconds between tries and 10
+    minutes in all, and it is no longer recorded as lost at once.
+  - The holder's note in the accounts' lock file is cleared before the
+    lock is let go (J2).
+  - The host test of dynamic users takes only an id that has no account
+    (J1), so it never removes an account it did not write.
+- Tests:
+  - New in `crates/openseat-deploy/tests/jobs.rs`:
+    `a_store_error_right_after_a_start_neither_stops_nor_removes_the_run`,
+    `a_hub_stopped_right_after_a_start_leaves_the_run_to_its_time_limit`,
+    `a_hub_that_let_go_of_its_runs_stops_nothing_for_a_start_that_failed`,
+    `a_cancel_after_the_hub_let_go_of_its_runs_is_carried_out_by_the_next_hub`,
+    `a_run_stopped_from_outside_is_lost_and_not_failed_by_a_signal`,
+    `a_run_of_a_backend_whose_state_is_not_known_is_not_cancelled_at_a_start`,
+    `a_start_answered_busy_is_asked_again_and_the_run_is_not_lost`,
+    `the_stops_of_interrupted_deployments_are_asked_together_and_bounded`.
+  - New in `crates/openseat-exec/tests/set.rs`:
+    `a_run_that_started_goes_on_when_the_state_cannot_be_read_after_its_start`.
+  - New in the helper: `the_result_file_and_systemds_record_give_one_answer`
+    and `the_note_of_a_holder_that_let_go_names_no_one`; the result file's
+    test has the stop and the set-up range.
+  - The end-to-end test of a Hub stopped during a run asserts the message
+    of `timed_out` too.

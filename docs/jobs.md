@@ -69,10 +69,10 @@ A run is one execution. It has an id, a state, and a log.
 | `queued` | It waits for its turn. |
 | `running` | Its program runs. |
 | `succeeded` | The program exited with code 0, and its output, if the type has one, was accepted. |
-| `failed` | The program exited with another code, was ended by a signal, or its output was refused. `reason` says which. |
+| `failed` | The program exited with another code, was ended by a signal that no stop explains, or its output was refused. `reason` says which. |
 | `timed_out` | It ran longer than `run_timeout` and was ended. |
 | `cancelled` | Someone cancelled it. |
-| `lost` | The Hub found neither a result nor a running program, or gave the run up because the helper could not say how it was doing. |
+| `lost` | The Hub found neither a result nor a running program, its unit was stopped from outside the Hub, or the Hub gave the run up because the helper could not say how it was doing. |
 
 A run that did not succeed has a `reason`, one of the `run.*` codes of
 [troubleshooting.md](./troubleshooting.md#runs).
@@ -312,6 +312,44 @@ A run is recorded as `running` just before the Hub starts its unit. If the
 Hub stops in that moment, no unit is started, and the run ends as `lost`
 when the Hub is back.
 
+A Hub that is asked to stop first lets go of its runs. From then on it
+stops no run, records no end and removes nothing of a run, also when the
+answer to a start it asked for arrives while it stops, and also when a
+request cancels a run then: the row says cancelled, and the next Hub stops
+the unit. A run whose start was answered goes on, and its own time limit
+ends it. Once the backend has answered that a run started, the Hub never
+stops it because it could not read something from its database, such as
+the backend's state: the run goes on, and the Hub looks again.
+
+A run's unit that is ended by a stop request, by `systemctl stop` or by
+anything else that asks systemd to stop it, ends cleanly for systemd, with
+the signal of the stop. That is not the program's failure. The Hub reads it
+as stopped. When the Hub asked for the stop, the run ends as the Hub asked:
+`cancelled` for a cancel, `failed` for a log over its limit. When nobody in
+the Hub asked, the run ends as `lost`, and its message says that it was
+stopped from outside the Hub. A program that catches SIGTERM and exits
+with a status of its own looks to systemd like its own exit, and is read
+as one.
+
+The result the run's unit writes when it ends and the record that systemd
+keeps of a unit give one answer. A run that the time limit ended is
+`timed_out` whichever of the two the helper reads: systemd's word for that
+end is `timeout`, and the program exited at or after the limit. A program
+that exits by itself just after the limit, before systemd's timer fires,
+keeps its own exit. An exit status from 200 to 243 is a unit that systemd
+could not set up, in both.
+
+A start that the helper answers as busy (another request holds the space,
+its account or the run) made nothing. The Hub asks again, after half a
+second and then after twice as long each time, up to 30 seconds between two
+tries and 10 minutes in all. Only then does the run end as `lost`, and
+`retries` applies.
+
+A Hub that starts and finds a run going on a backend that is `stopped`
+cancels the run. One on a backend whose state it cannot tell is watched
+and not cancelled: its end is its own. `admin status` names it, and the Hub
+cancels it only if it later finds the backend stopped.
+
 After a restart of the host there are no units and no results. A run that
 was going then ends as `lost` when the Hub is back, and its working copy
 and unfinished output are removed. The helper can do that because it wrote
@@ -414,7 +452,10 @@ not reset it.
 
 The render of a deployment is different. A deployment does not survive a
 restart of the Hub, so a Hub that starts stops such a render and records it
-as cancelled.
+as cancelled. It asks for the stops of all such renders at once, and waits
+for them 20 seconds at most in all. A unit not stopped by then counts as a
+unit of its space whose state the Hub does not know, and the Hub stops it
+again from time to time.
 
 ## Published output
 

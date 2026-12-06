@@ -157,8 +157,19 @@ pub fn parse_result(text: &str) -> RunStatus {
         // at one of systemd's own set-up steps, the step's status kept.
         SETUP_FAILED => setup_failed(exited),
         "success" if exited == Some(0) => ended(RunEnd::Success, Some(0)),
-        // A unit that was stopped ends with `success` and a killed
-        // process: that is not a success of the run.
+        // A stop request: systemd counts the stop's signal as a clean end
+        // of a unit of `Type=exec`, so the unit ends with `success` and a
+        // killed process. That is neither a success nor a failure of the
+        // program (C136(3)).
+        "success" if code == "killed" => ended(RunEnd::Stopped, None),
+        // An exit with a status of systemd's own set-up range is a unit
+        // that was not set up, as systemd's record answers it
+        // ([`from_record`]): one answer, whichever is read (C136(6)).
+        "exit-code"
+            if exited.is_some_and(|status| crate::systemd::setup_failure(status).is_some()) =>
+        {
+            setup_failed(exited)
+        }
         "success" | "exit-code" | "signal" | "core-dump" => ended(RunEnd::Failed, exited),
         "timeout" => ended(RunEnd::TimedOut, None),
         "oom-kill" => ended(RunEnd::OomKilled, None),
@@ -310,6 +321,7 @@ fn result_of(status: &RunStatus) -> Option<String> {
         (RunEnd::Failed, None) => result_text("signal", "", ""),
         (RunEnd::TimedOut, _) => result_text("timeout", "", ""),
         (RunEnd::OomKilled, _) => result_text("oom-kill", "", ""),
+        (RunEnd::Stopped, _) => result_text("success", "killed", "TERM"),
     };
     // The file must say what was answered.
     (parse_result(&text) == *status).then_some(text)
@@ -347,17 +359,23 @@ struct FromRecord {
 /// 2. no exit status and no signal: not set up;
 /// 3. an exit, whatever its status (a status of systemd's set-up range
 ///    included), or a signal, at or after the unit's run-time limit by
-///    systemd's own times: the limit ended it, `timed_out`. A program may
-///    catch the limit's signal and exit with any status; `run-ended`
-///    would have written `timeout`, and the answer must not depend on
-///    whether that step was cut off;
-/// 4. before the limit, or when the times cannot tell: a status of
-///    systemd's set-up range (200 to 243) is a unit that was not set up,
-///    0 a success (only when the times say it came before the limit),
-///    any other status a failure with it, a signal a failure.
+///    systemd's own times, with systemd's word `timeout`: the limit ended
+///    it, `timed_out`. A program may catch the limit's signal and exit
+///    with any status; systemd keeps the first failure, so its word stays
+///    `timeout`, and `run-ended` writes that word;
+/// 4. otherwise, or when the times cannot tell: a status of systemd's
+///    set-up range (200 to 243) is a unit that was not set up, 0 a success
+///    (only when the times can be read), any other status a failure with
+///    it, a signal a failure.
 ///
-/// systemd's `Result` word decides nothing: `timeout` there is also what a
-/// stop-post step that ran out of time leaves.
+/// Both are needed for the limit (C136(4)). The word alone is not enough:
+/// `timeout` is also what a stop-post step that ran out of time leaves, for
+/// a program that ended before the limit. The times alone are not enough:
+/// a program that ends by itself, or by a stop, just after the limit and
+/// before systemd's timer fires, has another word, and `run-ended` writes
+/// that word. With both, an end systemd made for the limit is `timed_out`,
+/// and any other end is what `run-ended` would have written, whichever of
+/// the two is read.
 fn from_record(record: &UnitRecord) -> FromRecord {
     let ended = |end, exit_code| RunStatus::Ended { end, exit_code };
     let answer = |status: RunStatus, what: String, text: String| FromRecord { status, what, text };
@@ -371,18 +389,29 @@ fn from_record(record: &UnitRecord) -> FromRecord {
             "that it was killed for its memory".to_owned(),
         );
     }
-    let at_limit = record.times.ended_at_limit();
+    let times = record.times.ended_at_limit();
+    // The limit's own end: systemd's word, and its times agree.
+    let by_limit = record.result == "timeout" && times == Ok(true);
+    // Not the limit's end, for the note: before the limit, or after it
+    // with another word than systemd's for the limit.
+    let not_limit = match times {
+        Ok(true) => format!(
+            "after its time limit, with systemd's word `{}`, so not by the limit",
+            record.result.escape_debug()
+        ),
+        _ => "before its time limit".to_owned(),
+    };
     match (record.info.exit_code, record.info.signal) {
         (None, None) => answer(
             setup_failed(None),
             "that it was not set up (no exit status, no signal)".to_owned(),
             setup_result(None),
         ),
-        (Some(status), _) if at_limit == Ok(true) => end(
+        (Some(status), _) if by_limit => end(
             ended(RunEnd::TimedOut, None),
             format!("that its time limit ended it (exit status {status} at the limit)"),
         ),
-        (None, Some(signal)) if at_limit == Ok(true) => end(
+        (None, Some(signal)) if by_limit => end(
             ended(RunEnd::TimedOut, None),
             format!("that its time limit ended it (signal {signal} at the limit)"),
         ),
@@ -391,7 +420,7 @@ fn from_record(record: &UnitRecord) -> FromRecord {
             format!("that it was not set up (exit status {status})"),
             setup_result(Some(status)),
         ),
-        (Some(0), _) => match at_limit {
+        (Some(0), _) => match times {
             Err(why) => end(
                 ended(RunEnd::Failed, None),
                 format!(
@@ -401,27 +430,27 @@ fn from_record(record: &UnitRecord) -> FromRecord {
             ),
             Ok(_) => end(
                 ended(RunEnd::Success, Some(0)),
-                "that it succeeded (exit status 0 before its time limit)".to_owned(),
+                format!("that it succeeded (exit status 0 {not_limit})"),
             ),
         },
         (Some(status), _) => end(
             ended(RunEnd::Failed, Some(status)),
-            match at_limit {
+            match times {
                 Err(why) => format!(
                     "that it failed with exit status {status}; whether its time limit ended \
                      it cannot be told: {why}"
                 ),
-                Ok(_) => format!("that it failed with exit status {status}"),
+                Ok(_) => format!("that it failed with exit status {status} {not_limit}"),
             },
         ),
         (None, Some(signal)) => end(
             ended(RunEnd::Failed, None),
-            match at_limit {
+            match times {
                 Err(why) => format!(
                     "that it failed, ended by signal {signal}; whether its time limit ended \
                      it cannot be told: {why}"
                 ),
-                Ok(_) => format!("that it failed, ended by signal {signal} before its time limit"),
+                Ok(_) => format!("that it failed, ended by signal {signal} {not_limit}"),
             },
         ),
     }
@@ -1262,8 +1291,23 @@ mod tests {
                 ("oom-kill", "killed", "KILL"),
                 ended(RunEnd::OomKilled, None),
             ),
-            // Stopped from outside: systemd calls that a success.
-            (("success", "killed", "TERM"), ended(RunEnd::Failed, None)),
+            // A stop request: systemd calls that a success. It is a stop,
+            // not the program's failure (C136(3)).
+            (("success", "killed", "TERM"), ended(RunEnd::Stopped, None)),
+            (("success", "killed", "INT"), ended(RunEnd::Stopped, None)),
+            // A status of systemd's set-up range is a unit that was not
+            // set up, as systemd's record answers it (C136(6)).
+            (("exit-code", "exited", "226"), setup_failed(Some(226))),
+            (("exit-code", "exited", "200"), setup_failed(Some(200))),
+            (("exit-code", "exited", "243"), setup_failed(Some(243))),
+            (
+                ("exit-code", "exited", "199"),
+                ended(RunEnd::Failed, Some(199)),
+            ),
+            (
+                ("exit-code", "exited", "244"),
+                ended(RunEnd::Failed, Some(244)),
+            ),
         ];
         for ((result, code, status), expected) in cases {
             let text = result_text(result, code, status);
@@ -1384,15 +1428,15 @@ mod tests {
         }
     }
 
-    /// Every answer read from systemd's record, the limit decided first
-    /// (C128(1)), with the result written for it reading back as the same
-    /// answer: "not set up" included, with its step (C128(2)).
-    #[test]
-    fn each_answer_from_systemds_record_is_written_as_itself() {
+    fn unit_record(
+        result: &str,
+        status: Option<i32>,
+        signal: Option<i32>,
+        main_exit: u64,
+    ) -> UnitRecord {
         use crate::systemd::UnitTimes;
         use openseat_types::helper_protocol::UnitInfo;
-        const LIMIT: u64 = 2_000_000;
-        let record = |status: Option<i32>, signal: Option<i32>, main_exit: u64| UnitRecord {
+        UnitRecord {
             info: UnitInfo {
                 unit: "openseat-r-abcdefghijkl.service".to_owned(),
                 state: UnitState::Failed,
@@ -1402,46 +1446,95 @@ mod tests {
             },
             uid: None,
             settling: false,
-            result: "exit-code".to_owned(),
+            result: result.to_owned(),
             stop_post: None,
+            // Active at 1 s, a limit of 2 s: the limit is at 3 s.
             times: UnitTimes {
                 active_enter: 1_000_000,
                 main_exit,
-                runtime_max: LIMIT,
+                runtime_max: 2_000_000,
             },
-        };
+        }
+    }
+
+    const BEFORE: u64 = 2_999_999;
+    const AT: u64 = 3_000_000;
+
+    /// Every answer read from systemd's record, with the result written for
+    /// it reading back as the same answer: "not set up" included, with its
+    /// step (C128(2)). The limit's end is systemd's word `timeout` with an
+    /// exit at or after the limit (C136(4)).
+    #[test]
+    fn each_answer_from_systemds_record_is_written_as_itself() {
+        let record = unit_record;
         let ended = |end, exit_code| RunStatus::Ended { end, exit_code };
         let timed_out = ended(RunEnd::TimedOut, None);
-        let (before, at) = (2_999_999, 3_000_000);
         let cases = [
-            // At the limit, whatever the status or signal.
-            (record(Some(0), None, at), timed_out.clone()),
-            (record(Some(1), None, at), timed_out.clone()),
-            (record(Some(143), None, at), timed_out.clone()),
-            (record(Some(203), None, at), timed_out.clone()),
-            (record(Some(226), None, at + 1), timed_out.clone()),
-            (record(None, Some(9), at), timed_out.clone()),
-            // Before it.
+            // The limit's end, whatever the status or signal.
+            (record("timeout", Some(0), None, AT), timed_out.clone()),
+            (record("timeout", Some(1), None, AT), timed_out.clone()),
+            (record("timeout", Some(143), None, AT), timed_out.clone()),
+            (record("timeout", Some(203), None, AT), timed_out.clone()),
             (
-                record(Some(0), None, before),
+                record("timeout", Some(226), None, AT + 1),
+                timed_out.clone(),
+            ),
+            (record("timeout", None, Some(9), AT), timed_out.clone()),
+            // An end after the limit that systemd did not make for it: the
+            // program ended before systemd's timer fired.
+            (
+                record("success", Some(0), None, AT),
                 ended(RunEnd::Success, Some(0)),
             ),
             (
-                record(Some(1), None, before),
+                record("exit-code", Some(1), None, AT + 5),
                 ended(RunEnd::Failed, Some(1)),
             ),
             (
-                record(Some(244), None, before),
+                record("signal", None, Some(9), AT),
+                ended(RunEnd::Failed, None),
+            ),
+            // Before it, also with the word `timeout`, which a stop-post
+            // step that ran out of time leaves.
+            (
+                record("exit-code", Some(0), None, BEFORE),
+                ended(RunEnd::Success, Some(0)),
+            ),
+            (
+                record("timeout", Some(0), None, BEFORE),
+                ended(RunEnd::Success, Some(0)),
+            ),
+            (
+                record("exit-code", Some(1), None, BEFORE),
+                ended(RunEnd::Failed, Some(1)),
+            ),
+            (
+                record("exit-code", Some(244), None, BEFORE),
                 ended(RunEnd::Failed, Some(244)),
             ),
-            (record(None, Some(15), before), ended(RunEnd::Failed, None)),
-            (record(Some(226), None, before), setup_failed(Some(226))),
+            (
+                record("signal", None, Some(15), BEFORE),
+                ended(RunEnd::Failed, None),
+            ),
+            (
+                record("exit-code", Some(226), None, BEFORE),
+                setup_failed(Some(226)),
+            ),
             // Times that cannot tell.
-            (record(Some(0), None, 0), ended(RunEnd::Failed, None)),
-            (record(Some(1), None, 0), ended(RunEnd::Failed, Some(1))),
-            (record(Some(203), None, 0), setup_failed(Some(203))),
+            (
+                record("timeout", Some(0), None, 0),
+                ended(RunEnd::Failed, None),
+            ),
+            (
+                record("exit-code", Some(1), None, 0),
+                ended(RunEnd::Failed, Some(1)),
+            ),
+            (
+                record("exit-code", Some(203), None, 0),
+                setup_failed(Some(203)),
+            ),
             // No status and no signal, even at the limit.
-            (record(None, None, at), setup_failed(None)),
+            (record("timeout", None, None, AT), setup_failed(None)),
         ];
         for (record, expected) in cases {
             let answer = from_record(&record);
@@ -1456,9 +1549,62 @@ mod tests {
             "{message}"
         );
         // Killed for its memory, also at the limit.
-        let mut killed = record(None, Some(9), at);
+        let mut killed = record("timeout", None, Some(9), AT);
         killed.info.oom_killed = true;
         assert_eq!(from_record(&killed).status, ended(RunEnd::OomKilled, None));
+    }
+
+    /// One end, two readers (C136(4)): what `run-ended` writes from the
+    /// variables systemd gives it, and what the helper answers from
+    /// systemd's record when that step was cut off, are the same answer,
+    /// whichever is read first. Each case is one end as systemd records
+    /// it: its word, the code and status `run-ended` is given, and the
+    /// record's status or signal and time.
+    /// One end as systemd records it, for the test below: its word, the
+    /// code and status `run-ended` is given, the record's status and
+    /// signal, and the time it ended.
+    type OneEnd = (
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<i32>,
+        Option<i32>,
+        u64,
+    );
+
+    #[test]
+    fn the_result_file_and_systemds_record_give_one_answer() {
+        let cases: [OneEnd; 16] = [
+            // The limit ended it: before or at systemd's timer, whatever
+            // the program did with the signal.
+            ("timeout", "killed", "TERM", None, Some(15), AT),
+            ("timeout", "killed", "KILL", None, Some(9), AT + 9_000_000),
+            ("timeout", "exited", "143", Some(143), None, AT),
+            ("timeout", "exited", "0", Some(0), None, AT + 1),
+            ("timeout", "exited", "1", Some(1), None, AT),
+            ("timeout", "exited", "203", Some(203), None, AT),
+            // The program ended by itself after the limit, before the
+            // timer fired.
+            ("success", "exited", "0", Some(0), None, AT + 1),
+            ("exit-code", "exited", "1", Some(1), None, AT + 1),
+            ("exit-code", "exited", "226", Some(226), None, AT + 1),
+            ("signal", "killed", "SEGV", None, Some(11), AT + 1),
+            // Before the limit.
+            ("success", "exited", "0", Some(0), None, BEFORE),
+            ("exit-code", "exited", "3", Some(3), None, BEFORE),
+            ("exit-code", "exited", "226", Some(226), None, BEFORE),
+            ("exit-code", "exited", "244", Some(244), None, BEFORE),
+            ("signal", "killed", "KILL", None, Some(9), BEFORE),
+            ("core-dump", "dumped", "SEGV", None, Some(11), BEFORE),
+        ];
+        for (word, code, status, exit, signal, main_exit) in cases {
+            let file = parse_result(&result_text(word, code, status));
+            let record = unit_record(word, exit, signal, main_exit);
+            let answered = from_record(&record);
+            assert_eq!(file, answered.status, "{word} {code} {status}: {record:?}");
+            // And what the helper writes for it reads back the same.
+            assert_eq!(parse_result(&answered.text), file, "{record:?}");
+        }
     }
 
     /// Every end the helper answers from systemd's record is written as
@@ -1473,6 +1619,7 @@ mod tests {
             ended(RunEnd::Failed, None),
             ended(RunEnd::TimedOut, None),
             ended(RunEnd::OomKilled, None),
+            ended(RunEnd::Stopped, None),
         ] {
             let text = result_of(&status).unwrap_or_else(|| panic!("{status:?}"));
             assert_eq!(parse_result(&text), status);
