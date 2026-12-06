@@ -394,8 +394,9 @@ fn refused_config(dir: &Path) -> (HubConfig, PathBuf) {
 
 /// The public `build*` functions of `startup`, each of which this file
 /// tries below. A new one must be added here and tried too.
-const BUILD_FUNCTIONS: [&str; 5] = [
+const BUILD_FUNCTIONS: [&str; 6] = [
     "build",
+    "build_for_command",
     "build_with_clock",
     "build_with",
     "build_with_clocks",
@@ -443,6 +444,7 @@ fn every_build_function_refuses_a_file_at_the_socket_of_a_configured_pam_provide
         let built = runtime.block_on(async {
             match name {
                 "build" => startup::build(config, None).await,
+                "build_for_command" => startup::build_for_command(config).await,
                 "build_with_clock" => startup::build_with_clock(config, None, clock()).await,
                 "build_with" => startup::build_with(config, None, clock(), checker()).await,
                 "build_with_clocks" => {

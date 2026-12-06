@@ -3078,13 +3078,33 @@ impl<S: Store + 'static> Deployer<S> {
     /// then `platform_changed` until it is deployed again. So is a space
     /// on a backend that is no longer configured (C32), with the detail
     /// `backend_missing` ([`Deployer::backend_missing`]).
+    /// Whether the runtime no longer holds the image id the space's active
+    /// version runs on (§5, piece 4.3-I): `platform_changed` with the detail
+    /// `image_missing`. Its backend said so at its last keep tags' pass (at
+    /// start and in each housekeeping) or when a start or a run of that id
+    /// was refused for it; it is said present again once found.
+    pub async fn image_missing(&self, space: SpaceId) -> Result<bool> {
+        let inner = &self.inner;
+        let space = self.space(space).await?;
+        let Some(version_id) = space.active_version_id else {
+            return Ok(false);
+        };
+        let Some(version) = inner.store.version(version_id).await? else {
+            return Ok(false);
+        };
+        let (Some(backend), Some(image)) = (version.backend, version.image_id) else {
+            return Ok(false);
+        };
+        Ok(inner.backends.images_absent(&backend).contains(&image))
+    }
+
     pub async fn platform_changed(&self, space: SpaceId) -> Result<bool> {
         let inner = &self.inner;
         let space = self.space(space).await?;
         let Some(version_id) = space.active_version_id else {
             return Ok(false);
         };
-        if self.backend_missing(space.id).await? {
+        if self.backend_missing(space.id).await? || self.image_missing(space.id).await? {
             return Ok(true);
         }
         let environment_id = inner

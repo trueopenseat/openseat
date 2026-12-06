@@ -2008,6 +2008,8 @@ configuration of the space's backend has no `[[images]]` entry for. Use
 one of the names `openseat admin images` lists, or leave the key out and
 let the Hub choose the first usable image whose interpreters match the
 lockfile. Raised once the `podman` kind deploys (stage 4.3).
+`openseat admin rebuild --image <name>` is refused with this code, with
+the names the backends have, when no backend has an image of that name.
 
 ### `backend.image_unusable`
 
@@ -2041,6 +2043,17 @@ and never removes images. A build or a start that needs the id is
 refused with this code, also for an environment that was built before.
 Load the image again with the same id (`podman load` keeps the id), or
 deploy again so that a current image is chosen.
+
+The backend keeps each id a version needs with a tag of its own,
+`localhost/openseat/keep:<id>`, so that `podman image prune` leaves it.
+At each housekeeping (at the start, then every hour) it says in its log
+which needed ids are gone. A space whose active version is on such an id
+shows `platform_changed` with the detail `image_missing`.
+`openseat admin images` lists the ids and the spaces on them, and
+`openseat admin rebuild --image <name>` moves the spaces onto the
+image's current id. `openseat admin rebuild --image` is refused with
+this code when the image's current reference is not in the runtime's
+storage.
 
 ### `backend.runtime_unavailable`
 

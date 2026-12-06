@@ -593,10 +593,9 @@ impl Client {
     }
 
     /// `GET /admin/images` (stage 4.3): the images each backend found, one
-    /// per configured image. A Hub of piece 4.3-D answers `501` with
-    /// `request.not_built` until the route's handler is built (4.3-I),
-    /// which also gives it its command.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// per configured image, with the older ids versions still need
+    /// (`openseat admin images`, piece 4.3-I). A Hub of piece 4.3-D
+    /// answers `501` with `request.not_built`.
     pub fn images(&self) -> Result<Vec<api::images::ImageInfo>> {
         self.get(api::images::LIST.path)
     }

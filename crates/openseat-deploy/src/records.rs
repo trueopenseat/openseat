@@ -5,8 +5,8 @@
 //! call; nothing is kept here.
 
 use openseat_exec::BoxFuture;
-use openseat_exec::set::{BackendState, Records, StoredUid};
-use openseat_store::repo::{BackendRepo, DeploymentRepo, RunRepo, SpaceRepo};
+use openseat_exec::set::{AbsentImages, BackendState, Records, StoredUid};
+use openseat_store::repo::{BackendRepo, DeploymentRepo, ImageRepo, RunRepo, SpaceRepo};
 use openseat_types::error::Result;
 use openseat_types::id::{RunId, SpaceId, VersionId};
 use std::sync::Arc;
@@ -14,15 +14,23 @@ use std::sync::Arc;
 /// [`Records`] over the store.
 pub struct StoreRecords<S> {
     store: Arc<S>,
+    /// The image ids backends last found absent (piece 4.3-I): in memory,
+    /// as found at the housekeeping and at a start; never stored.
+    absent: AbsentImages,
 }
 
 impl<S> StoreRecords<S> {
     pub fn new(store: Arc<S>) -> Self {
-        Self { store }
+        Self {
+            store,
+            absent: AbsentImages::default(),
+        }
     }
 }
 
-impl<S: BackendRepo + DeploymentRepo + RunRepo + SpaceRepo + 'static> Records for StoreRecords<S> {
+impl<S: BackendRepo + DeploymentRepo + ImageRepo + RunRepo + SpaceRepo + 'static> Records
+    for StoreRecords<S>
+{
     fn space(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async move { Ok(self.store.space_backend(space).await?) })
     }
@@ -96,6 +104,21 @@ impl<S: BackendRepo + DeploymentRepo + RunRepo + SpaceRepo + 'static> Records fo
     /// Every id the store holds, in use or being released.
     fn container_uids(&self) -> BoxFuture<'_, Result<Vec<StoredUid>>> {
         Box::pin(async move { Ok(self.store.container_uids().await?) })
+    }
+
+    /// Every image id a stored version or an environment row refers to
+    /// (piece 4.3-I): a version that can still run an instance or a job
+    /// keeps its image's keep tag.
+    fn images_needed(&self) -> BoxFuture<'_, Result<Vec<String>>> {
+        Box::pin(async move { Ok(self.store.images_needed().await?) })
+    }
+
+    fn note_images(&self, backend: &str, absent: &[String], present: &[String]) {
+        self.absent.note(backend, absent, present);
+    }
+
+    fn images_absent(&self, backend: &str) -> Vec<String> {
+        self.absent.of(backend)
     }
 }
 

@@ -119,6 +119,63 @@ pub trait Records: Send + Sync + 'static {
             ))
         })
     }
+
+    /// Every image id a stored version or environment needs (piece 4.3-I,
+    /// §5): the kinds with images keep a tag `localhost/openseat/keep:<id>`
+    /// on each, so that `podman image prune` leaves it, and remove the
+    /// tags of the ids no longer needed.
+    ///
+    /// The default is `Unsupported`, not an empty list: records that do
+    /// not know which ids are needed must never make a kind remove every
+    /// keep tag. A kind leaves its tags as they are on that answer.
+    fn images_needed(&self) -> BoxFuture<'_, Result<Vec<String>>> {
+        Box::pin(async {
+            Err(crate::error::unsupported_here(
+                "these records do not say which images are needed",
+            ))
+        })
+    }
+
+    /// What the backend `backend` found of image ids in its runtime's
+    /// storage (§5, piece 4.3-I): `absent` are ids versions need that the
+    /// runtime does not hold, `present` ids it holds. An id in neither
+    /// keeps what was said of it. Kept in memory, for the state
+    /// `platform_changed` with the detail `image_missing`; records that
+    /// keep nothing ignore it.
+    fn note_images(&self, backend: &str, absent: &[String], present: &[String]) {
+        let _ = (backend, absent, present);
+    }
+
+    /// The image ids the backend `backend` last said absent.
+    fn images_absent(&self, backend: &str) -> Vec<String> {
+        let _ = backend;
+        Vec::new()
+    }
+}
+
+/// What backends said of image ids, in memory (piece 4.3-I): for
+/// [`Records::note_images`] and [`Records::images_absent`].
+#[derive(Debug, Default)]
+pub struct AbsentImages {
+    absent: Mutex<HashMap<String, std::collections::BTreeSet<String>>>,
+}
+
+impl AbsentImages {
+    pub fn note(&self, backend: &str, absent: &[String], present: &[String]) {
+        let mut all = self.absent.lock().unwrap_or_else(|e| e.into_inner());
+        let ids = all.entry(backend.to_owned()).or_default();
+        for id in present {
+            ids.remove(id);
+        }
+        ids.extend(absent.iter().cloned());
+    }
+
+    pub fn of(&self, backend: &str) -> Vec<String> {
+        let all = self.absent.lock().unwrap_or_else(|e| e.into_inner());
+        all.get(backend)
+            .map(|ids| ids.iter().cloned().collect())
+            .unwrap_or_default()
+    }
 }
 
 /// A backend of a kind: the interface and the environments it plans.
@@ -895,10 +952,18 @@ impl Backends {
             return Err(self.refused(&id, protection_missing(named, &refused)));
         }
         self.node().decide(&id, &named.name);
+        let image = spec.image.clone();
         let started = match named.backend.start(spec).await {
             Ok(started) => started,
             Err(e) => {
                 self.node().forget(&id);
+                // An image its runtime does not hold (§5, piece 4.3-I): its
+                // spaces show `platform_changed` with `image_missing`.
+                if e.code == ErrorCode::BackendImageMissing
+                    && let Some(image) = image
+                {
+                    self.records.note_images(&named.name, &[image], &[]);
+                }
                 return Err(e);
             }
         };
@@ -1512,6 +1577,19 @@ impl Backends {
         all
     }
 
+    /// The image ids versions need that the backend `name` last found
+    /// absent from its runtime's storage (§5, piece 4.3-I).
+    pub fn images_absent(&self, name: &str) -> Vec<String> {
+        self.records.images_absent(name)
+    }
+
+    /// Notes, for the backend `name`, image ids found absent from its
+    /// runtime's storage and ids found present again: what a kind learns
+    /// in its housekeeping, said by whoever learnt it (§5, piece 4.3-I).
+    pub fn note_images(&self, name: &str, absent: &[String], present: &[String]) {
+        self.records.note_images(name, absent, present);
+    }
+
     /// The notes each backend keeps of its own that cannot be read
     /// (C139(5)), each said with the backend's name.
     pub async fn unreadable_notes(&self) -> Vec<String> {
@@ -1743,6 +1821,7 @@ fn started_then_refused(refusal: &Error, stop: &Error) -> Error {
 #[derive(Debug, Default)]
 pub struct MemoryRecords {
     inner: Mutex<MemoryInner>,
+    absent: AbsentImages,
 }
 
 #[derive(Debug, Default)]
@@ -1756,6 +1835,8 @@ struct MemoryInner {
     existing: std::collections::HashSet<SpaceId>,
     /// Each space's id and whether it is being released.
     container_uids: HashMap<SpaceId, (u32, bool)>,
+    /// The image ids needed, once a test said them; `None`: not known.
+    images_needed: Option<Vec<String>>,
 }
 
 impl MemoryRecords {
@@ -1894,9 +1975,32 @@ impl Records for MemoryRecords {
         held.sort_by_key(|stored| stored.uid);
         Box::pin(async move { Ok(held) })
     }
+
+    fn images_needed(&self) -> BoxFuture<'_, Result<Vec<String>>> {
+        let needed = self.lock().images_needed.clone();
+        Box::pin(async move {
+            needed.ok_or_else(|| {
+                crate::error::unsupported_here("these records were told of no images needed")
+            })
+        })
+    }
+
+    fn note_images(&self, backend: &str, absent: &[String], present: &[String]) {
+        self.absent.note(backend, absent, present);
+    }
+
+    fn images_absent(&self, backend: &str) -> Vec<String> {
+        self.absent.of(backend)
+    }
 }
 
 impl MemoryRecords {
+    /// The image ids stored versions need, as the store would answer
+    /// [`Records::images_needed`] (piece 4.3-I).
+    pub fn set_images_needed(&self, ids: &[&str]) {
+        self.lock().images_needed = Some(ids.iter().map(|id| (*id).to_owned()).collect());
+    }
+
     /// What the store does when the last row of remains for a deleted
     /// space's data ends (C132(1)): an id being released is released and
     /// may be given again. Nothing for a space that exists, or one whose id

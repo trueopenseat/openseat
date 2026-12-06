@@ -575,6 +575,7 @@ forward! {
         fn image(backend: &str, image_id: &str) -> StoreResult<Option<ImageRow>>;
         fn image_use(image_id: &str) -> StoreResult<(u64, u64)>;
         fn forget_images(backend: &str, on_host: &[String]) -> StoreResult<u64>;
+        fn images_needed() -> StoreResult<Vec<String>>;
     }
     RemainsRepo {
         fn delete_space_leaving(id: SpaceId, revision: i64, remains: &[Remain], event: &Event) -> StoreResult<bool>;

@@ -3652,6 +3652,132 @@ fn admin_rebuild_follows_the_rebuild_and_exits_1_when_a_space_failed() {
     assert_eq!(mock.calls("POST", &format!("{path}/cancel")).len(), 1);
 }
 
+/// [4.3-I] `openseat admin images` shows each image's current id and the
+/// older ids versions still need, with their counts; `admin rebuild
+/// --image` sends the name, alone.
+#[test]
+fn admin_images_lists_the_ids_and_rebuild_takes_an_image() {
+    use openseat_types::api::images::{ImageIdInfo, ImageInfo, ImageState};
+    use openseat_types::api::rebuilds::{RebuildRequest, RebuildSpaceState as S, RebuildState};
+    let id = |c: char, versions: u64, spaces: u64| ImageIdInfo {
+        id: c.to_string().repeat(64),
+        state: ImageState::Usable,
+        reason: None,
+        os: "debian".into(),
+        os_version: "12".into(),
+        arch: "x86_64".into(),
+        versions,
+        spaces,
+    };
+    let images = vec![
+        ImageInfo {
+            name: "py".into(),
+            reference: "localhost/py:1".into(),
+            current: Some(id('c', 2, 2)),
+            older: vec![id('a', 3, 1)],
+        },
+        ImageInfo {
+            name: "gone".into(),
+            reference: "localhost/gone:1".into(),
+            current: None,
+            older: Vec::new(),
+        },
+    ];
+    let finished = rebuild_of(RebuildState::Finished, &[("old", S::Succeeded, None)]);
+    let path = format!("/api/v1/admin/rebuilds/{}", finished.id);
+    let mock = {
+        let (images, finished) = (images.clone(), finished.clone());
+        Mock::start(move |r| {
+            if r.is("GET", "/api/v1/admin/images") {
+                return json(200, &images);
+            }
+            if r.is("POST", "/api/v1/admin/rebuilds") {
+                return json(202, &finished);
+            }
+            if r.is("GET", &path) {
+                return json(200, &finished);
+            }
+            None
+        })
+    };
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).args(["admin", "images"]), "").expect(0);
+    let lines: Vec<Vec<&str>> = ran
+        .stdout
+        .lines()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert!(
+        lines.contains(&vec![
+            "py",
+            "current",
+            "cccccccccccc",
+            "usable",
+            "debian",
+            "12",
+            "x86_64",
+            "2",
+            "2"
+        ]),
+        "{ran:#?}"
+    );
+    assert!(
+        lines.contains(&vec![
+            "py",
+            "older",
+            "aaaaaaaaaaaa",
+            "usable",
+            "debian",
+            "12",
+            "x86_64",
+            "3",
+            "1"
+        ]),
+        "{ran:#?}"
+    );
+    assert!(
+        ran.stdout
+            .contains("absent: the runtime has no image `localhost/gone:1`"),
+        "{ran:#?}"
+    );
+    assert!(
+        ran.stdout.contains("openseat admin rebuild --image"),
+        "{ran:#?}"
+    );
+    let ran = run(
+        home.signed_in(&mock).args(["admin", "images", "--json"]),
+        "",
+    )
+    .expect(0);
+    let read: Vec<ImageInfo> = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(read, images);
+
+    run(
+        home.signed_in(&mock)
+            .args(["admin", "rebuild", "--image", "py"]),
+        "",
+    )
+    .expect(0);
+    let sent: RebuildRequest = mock.calls("POST", "/api/v1/admin/rebuilds")[0].json();
+    assert_eq!(
+        sent,
+        RebuildRequest {
+            image: Some("py".into()),
+            ..RebuildRequest::default()
+        }
+    );
+    // An image does not go with spaces, `--all` or `--to-backend`.
+    for args in [
+        &["admin", "rebuild", "a", "--image", "py"][..],
+        &["admin", "rebuild", "--all", "--image", "py"][..],
+        &["admin", "rebuild", "--image", "py", "--to-backend", "b"][..],
+        &["admin", "rebuild"][..],
+    ] {
+        run(home.signed_in(&mock).args(args), "").expect(2);
+    }
+    assert_eq!(mock.calls("POST", "/api/v1/admin/rebuilds").len(), 1);
+}
+
 fn backend_info(
     name: &str,
     state: openseat_types::api::backends::BackendState,

@@ -2054,6 +2054,10 @@ pub trait ImageRepo: Send + Sync {
     /// How many versions are on the image id, and how many spaces those
     /// versions belong to.
     fn image_use(&self, image_id: &str) -> impl Future<Output = StoreResult<(u64, u64)>> + Send;
+    /// Every image id a stored version or an environment row refers to,
+    /// once each, in order (piece 4.3-I): the ids whose keep tag the kind
+    /// keeps (§5).
+    fn images_needed(&self) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
     /// Removes the rows of `backend` whose image is gone from the host
     /// (its id is not in `on_host`) and that no version and no
     /// environment refers to, in one step; answers how many went

@@ -48,8 +48,16 @@ enum Command {
         #[arg(long)]
         email: Option<String>,
     },
-    /// Find installed Python and R and print them as configuration.
-    DetectInterpreters,
+    /// Find installed Python and R and print them as configuration. With
+    /// `--image`, look inside an image of the `podman` backend instead.
+    DetectInterpreters {
+        /// The `[[images]]` entry to look inside, by name: a container of
+        /// the Hub tries the usual paths in it. Nothing is pulled.
+        #[arg(long, value_name = "NAME")]
+        image: Option<String>,
+        #[command(flatten)]
+        config: ConfigArg,
+    },
     /// Write a consistent copy of the database and the keys into DIR.
     Backup {
         #[command(flatten)]
@@ -220,7 +228,10 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             username,
             email,
         } => init_admin(config, &username, email.as_deref()).await?,
-        Command::DetectInterpreters => print!("{}", interpreters::run_command()),
+        Command::DetectInterpreters { image, config } => match image {
+            None => print!("{}", interpreters::run_command()),
+            Some(name) => print!("{}", interpreters::in_image(&config.config, &name).await?),
+        },
         Command::Backup { config, dir } => {
             let config = load_to_open(&config)?;
             print!("{}", backup::run(&config, &dir).await?);

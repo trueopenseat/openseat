@@ -36,7 +36,7 @@ use openseat_types::config::ImageConfig;
 use openseat_types::podman::Trees;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -382,6 +382,183 @@ pub fn judge(
     })
 }
 
+/// The repository of the keep tags (§5, C81): `localhost/openseat/keep:<id>`
+/// for each image id a stored version or environment needs, so that the
+/// operator's `podman image prune`, which removes only images without a
+/// tag and without a container, leaves it.
+pub const KEEP_REPO: &str = "localhost/openseat/keep";
+
+/// The keep tag of `id`, as Podman lists it among an image's names.
+pub fn keep_tag(id: &str) -> String {
+    format!("{KEEP_REPO}:{id}")
+}
+
+/// What one pass of the keep tags does (piece 4.3-I), from the ids the
+/// records say are needed and the runtime's list of images.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeepPass {
+    /// Needed ids in the list without their keep tag: tagged.
+    pub tag: Vec<String>,
+    /// `(image id, tag)` of each keep tag that names an id no longer
+    /// needed, or another id than the image's own: removed.
+    pub untag: Vec<(String, String)>,
+    /// Needed ids in the list.
+    pub present: Vec<String>,
+    /// Needed ids the list does not show: looked up one by one before
+    /// they are said absent (the list leaves out some images).
+    pub unlisted: Vec<String>,
+}
+
+/// The pass for `needed` ids and the runtime's `listed` images. Ids that
+/// are not image ids are left out: they cannot name a tag.
+pub fn keep_pass(needed: &[String], listed: &[api::ImageSummary]) -> KeepPass {
+    let needed: BTreeSet<&str> = needed
+        .iter()
+        .map(String::as_str)
+        .filter(|id| is_image_id(id))
+        .collect();
+    let prefix = format!("{KEEP_REPO}:");
+    let mut pass = KeepPass::default();
+    let mut seen = BTreeSet::new();
+    for image in listed {
+        let names: BTreeSet<&str> = image
+            .repo_tags
+            .iter()
+            .chain(&image.names)
+            .map(String::as_str)
+            .collect();
+        for name in &names {
+            if let Some(kept) = name.strip_prefix(&prefix)
+                && (kept != image.id || !needed.contains(kept))
+            {
+                pass.untag.push((image.id.clone(), kept.to_owned()));
+            }
+        }
+        if needed.contains(image.id.as_str()) && seen.insert(image.id.clone()) {
+            pass.present.push(image.id.clone());
+            if !names.contains(keep_tag(&image.id).as_str()) {
+                pass.tag.push(image.id.clone());
+            }
+        }
+    }
+    pass.unlisted = needed
+        .into_iter()
+        .filter(|id| !seen.contains(*id))
+        .map(str::to_owned)
+        .collect();
+    pass
+}
+
+/// Where `openseat-hub detect-interpreters --image` looks inside an image
+/// (§4, piece 4.3-I): the usual directories of a system and of the
+/// official Python and R images.
+pub const DETECT_DIRS: [&str; 5] = [
+    "/usr/local/bin",
+    "/usr/bin",
+    "/opt/python/bin",
+    "/opt/conda/bin",
+    "/opt/R/bin",
+];
+
+/// The tools it looks for, each as `(name, directory)`.
+pub const DETECT_TOOLS: [(&str, &str); 4] = [
+    ("uv", "/opt/uv"),
+    ("uv", "/usr/local/bin"),
+    ("uv", "/usr/bin"),
+    ("uv", "/root/.local/bin"),
+];
+
+/// The interpreters' programs it tries: `python3.8` to `python3.15`,
+/// then `python3`, and `R`, in each of [`DETECT_DIRS`]: a name with its
+/// version is listed before `python3` of the same version.
+pub fn detect_candidates() -> (Vec<String>, Vec<String>) {
+    let mut python = Vec::new();
+    let mut r = Vec::new();
+    for dir in DETECT_DIRS {
+        for minor in 8..=15 {
+            python.push(format!("{dir}/python3.{minor}"));
+        }
+        python.push(format!("{dir}/python3"));
+        r.push(format!("{dir}/R"));
+    }
+    (python, r)
+}
+
+/// The arguments of the self-test that detects (`selftest --out <log>`,
+/// each candidate as an interpreter or a tool).
+pub fn detect_args(out_in: &str) -> Vec<String> {
+    let (python, r) = detect_candidates();
+    let mut args = vec!["selftest".to_owned(), "--out".to_owned(), out_in.to_owned()];
+    for path in python.iter().chain(&r) {
+        args.push("--interpreter".to_owned());
+        args.push(path.clone());
+    }
+    for (name, dir) in DETECT_TOOLS {
+        args.push("--tool".to_owned());
+        args.push(format!("{dir}/{name}"));
+    }
+    args
+}
+
+/// What `detect-interpreters --image` found in an image.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Detected {
+    /// `(version, path)`, one per version (`major.minor`), the first found.
+    pub python: Vec<(String, String)>,
+    pub r: Vec<(String, String)>,
+    /// Each tool's directory, the first found.
+    pub tools: BTreeMap<String, PathBuf>,
+}
+
+/// What a detecting self-test's answer shows: each candidate that ran and
+/// ended with status 0, with the version it reported.
+pub fn detected(answer: &Value) -> Detected {
+    let ran = |result: &Value| {
+        result["ran"].as_bool() == Some(true) && result["status"].as_i64() == Some(0)
+    };
+    let mut out = Detected::default();
+    let (python, r) = detect_candidates();
+    let interpreters = answer["interpreters"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for (list, candidates) in [(&mut out.python, &python), (&mut out.r, &r)] {
+        for candidate in candidates {
+            let Some(result) = interpreters
+                .iter()
+                .find(|i| i["path"].as_str() == Some(candidate.as_str()))
+            else {
+                continue;
+            };
+            if !ran(result) {
+                continue;
+            }
+            let Some(version) = reported_version(result["output"].as_str().unwrap_or_default())
+            else {
+                continue;
+            };
+            let short: String = version.split('.').take(2).collect::<Vec<_>>().join(".");
+            if !list.iter().any(|(v, _)| *v == short) {
+                list.push((short, candidate.clone()));
+            }
+        }
+    }
+    let tools = answer["tools"].as_array().cloned().unwrap_or_default();
+    for (name, dir) in DETECT_TOOLS {
+        let program = format!("{dir}/{name}");
+        if out.tools.contains_key(name) {
+            continue;
+        }
+        if tools
+            .iter()
+            .any(|t| t["path"].as_str() == Some(program.as_str()) && ran(t))
+        {
+            out.tools.insert(name.to_owned(), PathBuf::from(dir));
+        }
+    }
+    out
+}
+
 /// What the self-test of one image needs.
 pub struct SelfTest<'a> {
     pub client: &'a api::Client,
@@ -429,6 +606,19 @@ impl SelfTest<'_> {
         image: &ImageConfig,
     ) -> ContainerPlan {
         let log_in = format!("{DATA_ROOT}/logs/{name}.log");
+        self.plan_with(image_id, image_env, name, selftest_args(&log_in, image))
+    }
+
+    /// The plan of a self-test container whose shim takes `shim_args`
+    /// (`selftest --out <log> …`, the log at `<data root>/logs/<name>.log`).
+    pub fn plan_with(
+        &self,
+        image_id: &str,
+        image_env: ImageEnv,
+        name: &str,
+        shim_args: Vec<String>,
+    ) -> ContainerPlan {
+        let log_in = format!("{DATA_ROOT}/logs/{name}.log");
         let run_in = format!("{RUN_ROOT}/i/{name}");
         let same = |path: &str| Mount {
             source: path.into(),
@@ -450,7 +640,7 @@ impl SelfTest<'_> {
                 (HUB_LABEL.to_owned(), self.hub_label.to_owned()),
                 (MAKER_LABEL.to_owned(), self.maker.to_owned()),
             ]),
-            shim_args: selftest_args(&log_in, image),
+            shim_args,
             stop_timeout: Duration::from_secs(5),
             capabilities: Vec::new(),
         }
@@ -463,6 +653,19 @@ impl SelfTest<'_> {
         image_id: &str,
         image_env: ImageEnv,
         image: &ImageConfig,
+    ) -> Result<Option<Value>, Undecided> {
+        self.run_with(image_id, image_env, |log_in| selftest_args(log_in, image))
+            .await
+    }
+
+    /// Runs a self-test container in the id `image_id` whose shim takes
+    /// the arguments `args` makes of the log's path inside: its answer, or
+    /// why it could not run.
+    pub async fn run_with(
+        &self,
+        image_id: &str,
+        image_env: ImageEnv,
+        args: impl FnOnce(&str) -> Vec<String>,
     ) -> Result<Option<Value>, Undecided> {
         let host =
             crate::podman::ids::host_id(&self.info.host.id_mappings.uidmap, self.probe_id)
@@ -483,7 +686,8 @@ impl SelfTest<'_> {
         let log = self.trees.logs.join(format!("{name}.log"));
         establish::make_log(&log)
             .map_err(|e| Undecided::Failed(format!("cannot make the self-test's log: {e}")))?;
-        let plan = self.plan(image_id, image_env, &name, image);
+        let log_in = format!("{DATA_ROOT}/logs/{name}.log");
+        let plan = self.plan_with(image_id, image_env, &name, args(&log_in));
         establish::run_once(
             self.client,
             &plan,
@@ -670,6 +874,85 @@ mod tests {
         let mut now = image();
         now.tools.insert("uv".into(), "/elsewhere".into());
         assert!(differs(&record, &now).unwrap().contains("tools"));
+    }
+
+    /// [4.3-I] The keep tags' pass: a needed id without its tag is
+    /// tagged; a keep tag of an id no longer needed, or naming another id
+    /// than its image's, is removed; a needed id the list does not show is
+    /// looked up by itself; what is not an image id names no tag.
+    #[test]
+    fn the_keep_tags_follow_the_ids_needed() {
+        let (a, b, c, d) = (
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64),
+            "d".repeat(64),
+        );
+        let image = |id: &str, names: &[String]| api::ImageSummary {
+            id: id.to_owned(),
+            repo_tags: names.to_vec(),
+            ..api::ImageSummary::default()
+        };
+        let listed = vec![
+            image(&a, &["localhost/py:1".to_owned()]),
+            image(&b, &[keep_tag(&b)]),
+            image(&c, &[keep_tag(&c), keep_tag(&a)]),
+        ];
+        let needed = vec![
+            a.clone(),
+            b.clone(),
+            d.clone(),
+            "sha256:nonsense".to_owned(),
+        ];
+        let pass = keep_pass(&needed, &listed);
+        assert_eq!(pass.tag, std::slice::from_ref(&a));
+        assert_eq!(pass.present, [a.clone(), b.clone()]);
+        assert_eq!(pass.unlisted, std::slice::from_ref(&d));
+        assert_eq!(pass.untag, [(c.clone(), a.clone()), (c.clone(), c.clone())]);
+        // Nothing needed: every keep tag goes, and nothing is tagged.
+        let none = keep_pass(&[], &listed);
+        assert!(none.tag.is_empty() && none.present.is_empty());
+        assert_eq!(none.untag.len(), 3);
+        assert_eq!(keep_tag(&a), format!("localhost/openseat/keep:{a}"));
+    }
+
+    /// [4.3-I] `detect-interpreters --image`: each interpreter that ran,
+    /// one per `major.minor`, the first found; R is found too (the Hub
+    /// then says it does not run it on this kind); a tool by its
+    /// directory; what did not run is left out.
+    #[test]
+    fn detection_lists_what_ran_in_the_image() {
+        let args = detect_args("/l");
+        assert!(args.contains(&"/usr/local/bin/python3.12".to_owned()));
+        assert!(args.contains(&"/opt/uv/uv".to_owned()));
+        let answer = json!({
+            "arch": "x86_64",
+            "interpreters": [
+                {"path": "/usr/local/bin/python3", "ran": true, "status": 0, "output": "Python 3.12.3"},
+                {"path": "/usr/local/bin/python3.12", "ran": true, "status": 0, "output": "Python 3.12.3"},
+                {"path": "/usr/bin/python3.11", "ran": true, "status": 0, "output": "Python 3.11.2"},
+                {"path": "/usr/bin/python3.13", "ran": true, "status": 1, "output": ""},
+                {"path": "/usr/bin/python3.9", "ran": false, "error": "No such file"},
+                {"path": "/usr/bin/R", "ran": true, "status": 0, "output": "R version 4.4.1 (2024-06-14)"}
+            ],
+            "tools": [
+                {"path": "/opt/uv/uv", "ran": false, "error": "No such file"},
+                {"path": "/usr/local/bin/uv", "ran": true, "status": 0, "output": "uv 0.8.0"}
+            ]
+        });
+        let found = detected(&answer);
+        assert_eq!(
+            found.python,
+            [
+                ("3.12".to_owned(), "/usr/local/bin/python3.12".to_owned()),
+                ("3.11".to_owned(), "/usr/bin/python3.11".to_owned())
+            ]
+        );
+        assert_eq!(found.r, [("4.4".to_owned(), "/usr/bin/R".to_owned())]);
+        assert_eq!(
+            found.tools,
+            BTreeMap::from([("uv".to_owned(), PathBuf::from("/usr/local/bin"))])
+        );
     }
 
     #[test]

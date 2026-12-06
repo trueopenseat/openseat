@@ -7310,7 +7310,28 @@ The lease follows C58 (1) to (6).
     run's trees holds no end of the log: its line is written once the
     command has ended. RUN-LIMIT now fails past 2 s, the 5 s grace and
     3 s of margin.
+- After the hosted checks of 69da634:
+  - The hostile-output case read a plain file left by a prevented
+    attempt (the `systemd` unit refuses the set-user-id bit after the
+    workload wrote the file) as the hostile entry. Where the kind
+    prevented the entry, the case now checks what was published by its
+    property: only files and directories, no set-user-id, set-group-id
+    or sticky bit, no file of two names, and no name but the page's and
+    the attempt's own. Where the entry was made, the refusal must still
+    name it.
+  - A file of two names is refused by the name the walk meets first, in
+    the directory's order; ext4 orders a directory by a hash seeded for
+    each filesystem, so the stand-in Podman's test accepts either name.
+  - The conformance server wrote its line with `print`, which writes the
+    text and its end apart, from a handler of `SIGTERM` that a second
+    `SIGTERM` can enter (the shim passes a stop to the group, the first
+    process and, as init, every process): two lines were joined. Each
+    line is now one write.
 - Changed statements of tests:
+  - `refuses_a_hostile_output` checks a prevented entry's published
+    tree by its entries' properties, not by their names alone;
+    `a_hostile_output_is_refused_and_names_its_entry` accepts either
+    name of a file of two names.
   - RUN-REMOVED and RUN-RETENTION check the output moved to its place,
     not the one handed over; RUN-LIMIT has an upper bound.
   - `the_runs_have_probes_of_their_own` expects the runs'
@@ -7334,6 +7355,72 @@ The lease follows C58 (1) to (6).
   R12, RUN-TREE-WATCH among the real Podman checks, and
   `a_run_with_a_log_socket_ends_with_its_workload` (shim).
 
+### Stage 4, piece 4.3-I: living with images (§5, C81)
+
+- `GET /api/v1/admin/images` answers (it answered `501` since piece
+  4.3-D). For each configured image of each backend with images: the id
+  its reference resolves to now with its state and platform, and each
+  older id recorded under the same name that stored versions still need,
+  each with how many versions and spaces are on it
+  (`Deployer::image_list`). A backend that cannot list its images fails
+  the answer. The CLI has `openseat admin images`.
+- `RebuildRequest.image` is accepted (it was refused with `400`). The
+  rebuild of piece 4.0-C takes, as its spaces, those whose active
+  version runs on an older id of the named image, sorted by name. It is
+  refused with `backend.image_unknown` when no backend has the name,
+  with `backend.image_unusable` or `backend.image_missing` when the
+  current id cannot be used, and with `request.invalid` together with
+  `spaces`, `all` or `to_backend`. The event `rebuild.started` names the
+  image. The CLI has `openseat admin rebuild --image <NAME>`.
+- Keep tags. The `podman` kind tags each image id a stored version or an
+  environment needs `localhost/openseat/keep:<id>`, and removes the keep
+  tags of ids no longer needed, in its housekeeping (at the start, then
+  every hour). It never removes an image. The store has
+  `ImageRepo::images_needed`, and the kinds read it through
+  `Records::images_needed`. Records that do not know it (the default,
+  `MemoryRecords` until told, and `check`) leave every tag as it is.
+- A missing image. The kind says which needed ids are gone, in its
+  housekeeping and when a start, a run or a create finds the image
+  absent (`404`). It tells the records (`Records::note_images`); the Hub
+  keeps this in memory (`AbsentImages`, read through
+  `Backends::images_absent`). A space whose active version is on such an
+  id shows `platform_changed` with the detail `image_missing`
+  (`Deployer::image_missing`). A start refused with
+  `backend.image_missing` by any kind is noted the same way.
+- `openseat-hub detect-interpreters --image <NAME>` starts a self-test
+  container from the image of that `[[images]]` entry, tries the usual
+  paths, and prints the entry's `python` and `tools` lines for what ran.
+  An R it finds is said in a comment and not listed (C108). It stores
+  and pulls nothing. `kinds::podman_settings` builds the kind's settings
+  for it and for `kinds::make`.
+- Documents: docs/podman.md has "Living with images" with the steps of
+  updating an image (CUJ-C3), and the command; docs/cli.md has `admin
+  images`, `admin rebuild --image` and `detect-interpreters --image`;
+  docs/troubleshooting.md says more under `backend.image_missing` and
+  `backend.image_unknown`.
+- Real-Podman checks: `tests/research/podman-43f.sh` has a section
+  `LIVE`, run by default. It builds two images in the job, both `FROM`
+  the test image, and takes turns with the new test
+  `living_with_images_on_the_real_podman` through gate files: CUJ-OLD-ID,
+  CUJ-KEEP, CUJ-PRUNE, CUJ-CONTINUE, CUJ-NEWID, CUJ-OLD-START,
+  CUJ-REBUILD, CUJ-UNKEPT and CUJ-GONE, each on a line of its own.
+- Changed statements of tests:
+  - `in_process.rs`: the image list answers an administrator with `200`
+    (an empty list on a `process` backend), not `501`; a rebuild by an
+    image no backend has is `backend.image_unknown`, not a `400` about
+    the field.
+  - `sqlite_pins.rs`: the pin of `src/sqlite/images.rs` counts the new
+    statement of `images_needed` (the Postgres store has the same).
+- New tests: the store's conformance (`images_needed`), the kind's keep
+  pass and detection (unit tests), two on the fake Podman (keep tags;
+  a gone image said absent and `backend.image_missing`), two in the
+  deployer (`a_rebuild_by_image_takes_the_spaces_on_an_older_id_of_it`,
+  `a_start_refused_for_a_missing_image_marks_its_spaces`), the Hub's
+  `tests/images.rs`, the CLI's
+  `admin_images_lists_the_ids_and_rebuild_takes_an_image`, and the
+  output of `detect-interpreters --image`.
+- No migration, error code, route or table was added: 139 error codes,
+  91 routes, 51 tables, 19 migrations.
 ### Stage 5, piece 5.1-D1: joined with the main line of stage 4 (4.3-H)
 
 The main line's pieces 4.3-G and 4.3-H, with their fix rounds, are

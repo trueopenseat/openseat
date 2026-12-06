@@ -86,6 +86,13 @@ impl ImageRepo for SqliteStore {
         Ok((count(versions)?, count(spaces)?))
     }
 
+    async fn images_needed(&self) -> StoreResult<Vec<String>> {
+        sqlx::query_scalar(NEEDED)
+            .fetch_all(&self.readers)
+            .await
+            .map_err(map_error)
+    }
+
     async fn forget_images(&self, backend: &str, on_host: &[String]) -> StoreResult<u64> {
         // One writer: the rows read and the rows deleted are one step.
         let mut tx = self.writer.begin().await.map_err(map_error)?;
@@ -108,6 +115,11 @@ impl ImageRepo for SqliteStore {
         Ok(gone)
     }
 }
+
+/// The image ids versions and environments refer to.
+pub(super) const NEEDED: &str = "SELECT image_id FROM versions WHERE image_id IS NOT NULL
+    UNION SELECT image_id FROM environments WHERE image_id IS NOT NULL
+    ORDER BY image_id";
 
 /// The ids of a backend's rows that no version and no environment refers
 /// to.
