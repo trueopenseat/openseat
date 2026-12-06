@@ -649,6 +649,10 @@ pub struct FoundImage {
     /// What the operator should know: the configuration now says
     /// otherwise than the id's record (C138(4)).
     pub notes: Vec<String>,
+    /// Whether the id was examined (it has a verdict). A listing that
+    /// starts no container (`images_listed`, C141(4)) shows an id not yet
+    /// examined with `false`, `undecided` and why.
+    pub examined: bool,
 }
 
 /// What a plan on an image needs of it (stage 4.3): its id, which enters
@@ -1271,6 +1275,13 @@ pub trait Backend: Send + Sync + 'static {
     /// for a kind without images.
     fn images(&self) -> impl Future<Output = Result<Vec<FoundImage>>> + Send;
 
+    /// The images as [`Backend::images`] gives them, without starting
+    /// anything (C141(4)): an id not examined yet is shown as such. The
+    /// default is `images`, for kinds whose look starts nothing.
+    fn images_listed(&self) -> impl Future<Output = Result<Vec<FoundImage>>> + Send {
+        self.images()
+    }
+
     /// The kind's own notes (of runs, of builds) that cannot be read, each
     /// named with its path and what the operator may do (C139(5)), for
     /// `admin status` and `check`. Empty for a kind that keeps none.
@@ -1334,6 +1345,7 @@ pub trait DynBackend: Send + Sync + 'static {
     fn establish_needed(&self, last: Option<LastEstablished>) -> BoxFuture<'_, bool>;
     fn attempts(&self) -> Option<Vec<ProbeCheck>>;
     fn images(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>>;
+    fn images_listed(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>>;
     fn unreadable_notes(&self) -> BoxFuture<'_, Vec<String>>;
 }
 
@@ -1445,6 +1457,9 @@ impl<T: Backend> DynBackend for T {
     }
     fn images(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>> {
         Box::pin(Backend::images(self))
+    }
+    fn images_listed(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>> {
+        Box::pin(Backend::images_listed(self))
     }
     fn unreadable_notes(&self) -> BoxFuture<'_, Vec<String>> {
         Box::pin(Backend::unreadable_notes(self))

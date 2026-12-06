@@ -310,6 +310,10 @@ impl DynBackend for SocketBackend {
         self.inner.images()
     }
 
+    fn images_listed(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>> {
+        self.inner.images_listed()
+    }
+
     fn unreadable_notes(&self) -> BoxFuture<'_, Vec<String>> {
         self.inner.unreadable_notes()
     }

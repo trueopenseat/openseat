@@ -50,6 +50,7 @@ fn image(name: &str, c: char, python: &[&str]) -> FoundImage {
         r_platform: None,
         undecided: false,
         notes: Vec::new(),
+        examined: true,
     }
 }
 
@@ -552,6 +553,49 @@ async fn a_rebuild_by_image_takes_the_spaces_on_an_older_id_of_it() {
         .unwrap();
     assert!(again.spaces.is_empty(), "{again:?}");
     rebuilt(&hub, again.id).await;
+}
+
+/// [4.3-I, C141(6)] A rebuild by image looks at each space again before
+/// its turn: a space a person deployed onto the current id while the
+/// rebuild waited for that deployment is skipped, saying why, and not
+/// deployed again. Mutation caught: the selection taken as it was at the
+/// start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_moved_onto_the_current_id_before_its_turn_is_skipped() {
+    use openseat_types::api::rebuilds::RebuildSpaceState;
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    hub.fake.set_images(vec![image("default", 'a', &["3.12"])]);
+    let space = hub.space("old").await;
+    hub.deploy(space.id, &files_with(&project("old", ""))).await;
+    assert_eq!(hub.active_version(space.id).await.image_id, Some(id('a')));
+    hub.fake.set_images(vec![image("default", 'c', &["3.12"])]);
+    // A person's deployment is under way, onto the current id.
+    hub.backend.hold_prepare(true);
+    let mine = hub.begin(space.id, &files_with(&project("old", ""))).await;
+    hub.until("the build to begin", || async {
+        hub.backend.prepares_begun() == 1
+    })
+    .await;
+    let started = hub
+        .deployer
+        .start_rebuild(admin, by_image("default"))
+        .await
+        .unwrap();
+    let names: Vec<&str> = started.spaces.iter().map(|s| s.space.as_str()).collect();
+    assert_eq!(names, ["old"]);
+    hub.backend.hold_prepare(false);
+    assert_eq!(hub.finish(mine.id).await.state, DeploymentState::Succeeded);
+    assert_eq!(hub.active_version(space.id).await.image_id, Some(id('c')));
+    let ended = rebuilt(&hub, started.id).await;
+    assert_eq!(
+        ended.spaces[0].state,
+        RebuildSpaceState::Skipped,
+        "{ended:?}"
+    );
+    let reason = ended.spaces[0].reason.clone().unwrap_or_default();
+    assert!(reason.contains("no longer runs on an older id"), "{reason}");
+    assert_eq!(hub.active_version(space.id).await.number, 2);
 }
 
 /// [4.3-I, §5] A start refused with `backend.image_missing` says the

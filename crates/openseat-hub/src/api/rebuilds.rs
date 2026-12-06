@@ -36,10 +36,16 @@ pub async fn create(
     }
     let backends: BTreeSet<String> = if let Some(to) = &body.to_backend {
         BTreeSet::from([to.clone()])
-    } else if body.all || body.image.is_some() {
-        // The spaces of an image are chosen by the deployer from each
-        // backend's images (piece 4.3-I); every backend with spaces is
-        // checked, as for a rebuild of all spaces.
+    } else if let Some(image) = body
+        .image
+        .as_deref()
+        .filter(|_| !body.all && body.spaces.is_empty())
+    {
+        // The backends that hold a space the rebuild by image takes, and
+        // no other (C141(6)). Its refusals (`backend.image_unknown`, …)
+        // come from the deployer's choice itself.
+        app.deployer.backends_of_image_rebuild(image).await?
+    } else if body.all {
         app.store.space_counts().await?.into_keys().collect()
     } else {
         let mut on = BTreeSet::new();

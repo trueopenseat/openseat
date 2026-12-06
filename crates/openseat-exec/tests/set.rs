@@ -764,12 +764,15 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
             names(set.names().iter().map(|n| (*n).to_owned()).collect())
         }
         // Each entry comes with a configured backend's name.
-        "list" | "hub_socket_dirs" | "images" => {
+        "list" | "hub_socket_dirs" | "images" | "images_listed" => {
             let found: Vec<String> = if op == "list" {
                 let listed = set.list().await;
                 listed.into_iter().map(|(n, _)| n).collect()
             } else if op == "images" {
                 let found = set.images().await;
+                found.into_iter().map(|(n, _)| n).collect()
+            } else if op == "images_listed" {
+                let found = set.images_listed().await;
                 found.into_iter().map(|(n, _)| n).collect()
             } else {
                 let dirs = set.hub_socket_dirs().await;
@@ -890,6 +893,8 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         "list",
         "hub_socket_dirs",
         "images",
+        // `admin images`: of every backend, never starting a container.
+        "images_listed",
         "establish",
         // Asked of each backend at the Hub's start, before `establish`.
         "establish_needed",

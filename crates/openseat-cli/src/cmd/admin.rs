@@ -936,12 +936,17 @@ fn rebuild_outcome(rebuild: &Rebuild) -> Result<String> {
 }
 
 /// The rows of `admin images`: one per id, the current one first, then
-/// the older ones stored versions still need.
+/// the older ones a version or an environment still refers to. A name no
+/// longer configured has only older ids, marked so.
 fn image_rows(images: &[ImageInfo]) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
     let row = |name: &str, which: &str, id: &ImageIdInfo| {
-        let mut state = id.state.to_string();
-        if let Some(reason) = &id.reason {
+        let mut state = if id.examined {
+            id.state.to_string()
+        } else {
+            "not examined".to_owned()
+        };
+        if let Some(reason) = id.reason.as_ref().filter(|_| id.examined) {
             state = format!("{state}: {reason}");
         }
         vec![
@@ -950,11 +955,18 @@ fn image_rows(images: &[ImageInfo]) -> Vec<Vec<String>> {
             id.id.chars().take(12).collect(),
             state,
             format!("{} {} {}", id.os, id.os_version, id.arch),
-            id.versions.to_string(),
             id.spaces.to_string(),
+            id.versions.to_string(),
+            id.environments.to_string(),
         ]
     };
     for image in images {
+        if !image.configured {
+            for id in &image.older {
+                rows.push(row(&image.name, "older, not configured", id));
+            }
+            continue;
+        }
         match &image.current {
             Some(id) => rows.push(row(&image.name, "current", id)),
             None => rows.push(vec![
@@ -962,6 +974,7 @@ fn image_rows(images: &[ImageInfo]) -> Vec<Vec<String>> {
                 "current".to_owned(),
                 "-".to_owned(),
                 format!("absent: the runtime has no image `{}`", image.reference),
+                "-".to_owned(),
                 "-".to_owned(),
                 "-".to_owned(),
                 "-".to_owned(),
@@ -985,14 +998,26 @@ fn images(ctx: &Ctx) -> Result<()> {
         }
         table(
             &[
-                "IMAGE", "WHICH", "ID", "STATE", "PLATFORM", "VERSIONS", "SPACES",
+                "IMAGE",
+                "WHICH",
+                "ID",
+                "STATE",
+                "PLATFORM",
+                "SPACES",
+                "VERSIONS",
+                "ENVIRONMENTS",
             ],
             &image_rows(&images),
         );
-        if images.iter().any(|i| !i.older.is_empty()) {
+        println!(
+            "SPACES: spaces whose active version is on the id. VERSIONS: stored versions on \
+             it, kept ones included. An id stays on the host, with its keep tag, while a \
+             version or an environment refers to it."
+        );
+        if images.iter().any(|i| i.configured && !i.older.is_empty()) {
             println!(
-                "An older id stays on the host while versions need it. \
-                 `openseat admin rebuild --image <IMAGE>` builds its spaces on the current id."
+                "`openseat admin rebuild --image <IMAGE>` builds the spaces on an older id on \
+                 the current one."
             );
         }
     });

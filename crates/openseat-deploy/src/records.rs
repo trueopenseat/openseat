@@ -109,8 +109,21 @@ impl<S: BackendRepo + DeploymentRepo + ImageRepo + RunRepo + SpaceRepo + 'static
     /// Every image id a stored version or an environment row refers to
     /// (piece 4.3-I): a version that can still run an instance or a job
     /// keeps its image's keep tag.
+    ///
+    /// An empty list while versions are stored is not taken as "nothing is
+    /// needed" (C141(2)): it is answered as records that cannot tell, and
+    /// the kind removes no keep tag.
     fn images_needed(&self) -> BoxFuture<'_, Result<Vec<String>>> {
-        Box::pin(async move { Ok(self.store.images_needed().await?) })
+        Box::pin(async move {
+            let needed = self.store.images_needed().await?;
+            if needed.is_empty() && self.store.versions_stored().await? {
+                return Err(openseat_exec::error::unsupported_here(
+                    "no stored version refers to an image while versions are stored: the keep \
+                     tags are left as they are",
+                ));
+            }
+            Ok(needed)
+        })
     }
 
     fn note_images(&self, backend: &str, absent: &[String], present: &[String]) {
@@ -209,5 +222,46 @@ mod tests {
                 .unwrap(),
             Some(7)
         );
+    }
+
+    /// C141(2): an empty list of ids while versions are stored is not
+    /// "nothing is needed": it is answered `Unsupported`, and the kind
+    /// removes no keep tag. Mutation caught: the empty list passed on.
+    #[tokio::test]
+    async fn an_empty_list_while_versions_exist_says_nothing() {
+        use openseat_exec::set::Records;
+        use openseat_store::conformance::{bundle, version};
+        use openseat_store::repo::DeploymentRepo;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            SqliteStore::open(&dir.path().join("hub.db"), 1)
+                .await
+                .unwrap(),
+        );
+        let records = StoreRecords::new(store.clone());
+        // Nothing stored: nothing needed, said as such.
+        assert!(records.images_needed().await.unwrap().is_empty());
+        let owner = user("ada");
+        store.insert_user(&owner).await.unwrap();
+        let one = space("one", &owner);
+        store.insert_space(&one).await.unwrap();
+        let files = bundle(&one, "one");
+        store.insert_bundle(&files).await.unwrap();
+        // A version on no image: the list is empty, and that is not
+        // taken as an answer.
+        let mut made = version(&files);
+        made.image_id = None;
+        store.insert_version(&made).await.unwrap();
+        let e = records.images_needed().await.unwrap_err();
+        assert_eq!(
+            openseat_exec::error::Error::of(&e),
+            Some(openseat_exec::error::Error::Unsupported),
+            "{e}"
+        );
+        // A version on an id: the list.
+        let mut on = version(&files);
+        on.image_id = Some("a".repeat(64));
+        store.insert_version(&on).await.unwrap();
+        assert_eq!(records.images_needed().await.unwrap(), ["a".repeat(64)]);
     }
 }

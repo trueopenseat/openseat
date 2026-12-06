@@ -1964,6 +1964,12 @@ too in this release, when the deployment is planned: no R image has been
 tried with the backend yet. Deploy R content on a backend of another
 kind.
 
+`openseat-hub detect-interpreters --image` gives this code when its
+container did not end within its wait, or answered more than its bound
+allows; the message names the bound. A program of the image that does
+not answer to `--version`, or prints a great deal, is the cause: list
+the image's interpreters in its `[[images]]` entry by hand.
+
 ### `backend.image_missing`
 
 HTTP 503. Fault: operator.
@@ -1974,10 +1980,16 @@ user, or someone removed it (`podman rmi`, `podman image prune -a`). The Hub nev
 and never removes images. A build or a start that needs the id is
 refused with this code, also for an environment that was built before.
 Load the image again with the same id (`podman load` keeps the id), or
-deploy again so that a current image is chosen.
+deploy again so that a current image is chosen. A container that could
+not be made for another reason that the runtime calls "not found" is not
+this code: the backend asks about the image itself after such an answer,
+and only the image's own "not found" makes it `backend.image_missing`.
 
-The backend keeps each id a version needs with a tag of its own,
-`localhost/openseat/keep:<id>`, so that `podman image prune` leaves it.
+The backend keeps each id with a tag of its own,
+`localhost/openseat/keep:<id>`, from the moment a deployment chooses it
+and at every start on it, so that `podman image prune` leaves it. It
+removes only the keep tags it recorded in `<data dir>/podman-images/keep-tags.json`;
+`openseat-hub check` names keep tags it did not add, which stay.
 At each housekeeping (at the start, then every hour) it says in its log
 which needed ids are gone. A space whose active version is on such an id
 shows `platform_changed` with the detail `image_missing`.

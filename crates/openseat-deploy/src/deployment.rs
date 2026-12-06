@@ -2941,12 +2941,26 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     pub async fn platform_changed(&self, space: SpaceId) -> Result<bool> {
+        self.platform_changed_with(space, true).await
+    }
+
+    /// As [`Self::platform_changed`]; with `image_mark` false the mark of
+    /// an image found absent is not trusted (C141(3)): reopening a backend
+    /// asks the backend again, at the start of the space, which says the
+    /// image missing if it still is.
+    pub(crate) async fn platform_changed_with(
+        &self,
+        space: SpaceId,
+        image_mark: bool,
+    ) -> Result<bool> {
         let inner = &self.inner;
         let space = self.space(space).await?;
         let Some(version_id) = space.active_version_id else {
             return Ok(false);
         };
-        if self.backend_missing(space.id).await? || self.image_missing(space.id).await? {
+        if self.backend_missing(space.id).await?
+            || (image_mark && self.image_missing(space.id).await?)
+        {
             return Ok(true);
         }
         let environment_id = inner

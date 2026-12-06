@@ -320,6 +320,13 @@ pub struct PodmanBackend {
     lifetimes: Mutex<Lifetimes>,
     establishing: tokio::sync::Mutex<()>,
     housekeeping: tokio::sync::Mutex<()>,
+    /// Held by the pass of the keep tags and by each keep tag added when
+    /// an id is chosen (C141(1)), so that the pass never removes a tag
+    /// added after it read the ids needed.
+    keeping: tokio::sync::Mutex<()>,
+    /// Whether the keep tags this installation did not add were named in
+    /// the log (once).
+    foreign_tags_said: std::sync::atomic::AtomicBool,
     watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The probe containers counted (C134(6)).
     probes: Mutex<establish::ProbeBook>,
@@ -463,6 +470,8 @@ impl PodmanBackend {
             lifetimes: Mutex::new(Lifetimes::default()),
             establishing: tokio::sync::Mutex::new(()),
             housekeeping: tokio::sync::Mutex::new(()),
+            keeping: tokio::sync::Mutex::new(()),
+            foreign_tags_said: std::sync::atomic::AtomicBool::new(false),
             watcher: Mutex::new(None),
             probes: Mutex::new(establish::ProbeBook::default()),
             maker: maint::new_maker(),
@@ -515,9 +524,10 @@ impl PodmanBackend {
     }
 
     /// `backend.image_missing` for an image the runtime does not hold
-    /// (§5, piece 4.3-I): nothing is pulled. An image id is said absent to
-    /// the records, so that its spaces show `platform_changed` with
-    /// `image_missing` until the keep tags' pass finds it again.
+    /// (§5, piece 4.3-I): nothing is pulled. Said only on the image's own
+    /// "not found" (C141(3)). An image id is said absent to the records,
+    /// so that its spaces show `platform_changed` with `image_missing`
+    /// until an inspect or a start finds it again.
     pub(super) fn image_gone(&self, image: &str) -> Error {
         if super::images::is_image_id(image) {
             self.records
@@ -528,27 +538,82 @@ impl PodmanBackend {
             format!(
                 "the image {image} is not in the runtime user's storage, and nothing is pulled. \
                  Load it again as the runtime user, or rebuild the space onto a current image \
-                 with `openseat admin rebuild`"
+                 with `openseat admin rebuild --image <name>`"
             ),
         )
     }
 
-    /// The error of a create that failed: libpod's `404` to a create names
-    /// an image it does not hold (piece 4.3-I).
-    pub(super) fn create_error(
+    /// The image id was found: a mark of it absent is cleared at once
+    /// (C141(3)).
+    pub(super) fn image_here(&self, image: &str) {
+        if super::images::is_image_id(image) {
+            self.records
+                .note_images(&self.settings.name, &[], &[image.to_owned()]);
+        }
+    }
+
+    /// Adds the keep tag of the image id `image` now (C141(1)): when an
+    /// environment is built on it, and at each start of an instance or a
+    /// run on it, so that `podman image prune` leaves it from the moment
+    /// it is chosen. The id goes into the record of the tags this
+    /// installation added before the tag is added. `check` adds nothing.
+    /// An image that is gone is `backend.image_missing`; a tag that
+    /// cannot be added or recorded fails the start: an id that is not
+    /// kept could be pruned under a version.
+    async fn keep_now(&self, live: &Live, image: &str) -> Result<()> {
+        use super::images::{self as img, KEEP_REPO};
+        if self.settings.observe || !img::is_image_id(image) {
+            return Ok(());
+        }
+        let _keeping = self.keeping.lock().await;
+        let dir = self.settings.layout.data_dir().join(img::IMAGES_DIR);
+        let mut record = img::read_keep_record(&dir).map_err(|why| {
+            Error::new(
+                ErrorCode::BackendRuntimeRefused,
+                format!("the image {image} was not kept with a tag: {why}"),
+            )
+        })?;
+        if record.ids.insert(image.to_owned()) {
+            img::write_keep_record(&dir, &record).map_err(|e| {
+                io_error(
+                    &format!(
+                        "the image {image} was not kept with a tag: the record of the keep \
+                         tags"
+                    ),
+                    &e,
+                )
+            })?;
+        }
+        match live.client.tag(image, KEEP_REPO, image).await {
+            Ok(()) => Ok(()),
+            Err(ApiError::Status { code: 404, .. }) => Err(self.image_gone(image)),
+            Err(e) => Err(self.api_error("the image's keep tag was not added", &e)),
+        }
+    }
+
+    /// The error of a create that failed. A `404` is not taken as the
+    /// image's (libpod answers it for other things a create names too):
+    /// the image is inspected, and only its own "not found" makes it
+    /// missing (C141(3)).
+    pub(super) async fn create_error(
         &self,
+        client: &api::Client,
         what: &str,
         plan: &crate::podman::spec::ContainerPlan,
         e: &ApiError,
     ) -> Error {
-        match e {
-            ApiError::Status { code: 404, .. } => {
-                let mut gone = self.image_gone(&plan.image_id);
-                gone.message = format!("{what}: {}", gone.message);
-                gone
+        if let ApiError::Status { code: 404, .. } = e {
+            match client.image_inspect(&plan.image_id).await {
+                Err(ApiError::Status { code: 404, .. }) => {
+                    let mut gone = self.image_gone(&plan.image_id);
+                    gone.message = format!("{what}: {}", gone.message);
+                    return gone;
+                }
+                Ok(_) => self.image_here(&plan.image_id),
+                Err(_) => {}
             }
-            e => self.api_error(what, e),
         }
+        self.api_error(what, e)
     }
 
     fn maint_error(&self, what: &str, e: MaintError) -> Error {
@@ -576,7 +641,20 @@ impl PodmanBackend {
     /// id, its own runtime directory and log. Nothing is pulled: an image
     /// the runtime does not hold is `backend.image_missing`; a name no
     /// entry has is `backend.image_unknown`. Needs an established backend.
+    /// Within [`super::images::detect_bounds`]: a container that meets the
+    /// wait or the bound of its answer is `backend.image_unusable` naming
+    /// that bound (C141(6)).
     pub async fn detect_in_image(&self, name: &str) -> Result<(String, super::images::Detected)> {
+        self.detect_in_image_within(name, super::images::detect_bounds())
+            .await
+    }
+
+    /// [`Self::detect_in_image`] within `bounds`.
+    pub async fn detect_in_image_within(
+        &self,
+        name: &str,
+        bounds: super::images::Bounds,
+    ) -> Result<(String, super::images::Detected)> {
         use super::images as img;
         let live = self.live()?;
         let Some(entry) = self.settings.images.iter().find(|i| i.name == name) else {
@@ -625,10 +703,37 @@ impl PodmanBackend {
             book: &self.probes,
         };
         let answer = match test
-            .run_with(&found.id, image_env(&found.config.env), img::detect_args)
+            .run_bounded(
+                &found.id,
+                image_env(&found.config.env),
+                img::detect_args,
+                bounds,
+            )
             .await
         {
-            Ok(answer) => answer,
+            Ok(img::Bounded::Answer(answer)) => answer,
+            Ok(img::Bounded::WaitEnded) => {
+                return Err(Error::new(
+                    ErrorCode::BackendImageUnusable,
+                    format!(
+                        "the container that looks in the image did not end within its wait of \
+                         {} s: a program it tried did not answer, or the image is slow to \
+                         start; nothing was found",
+                        bounds.wait.as_secs()
+                    ),
+                ));
+            }
+            Ok(img::Bounded::TooLarge) => {
+                return Err(Error::new(
+                    ErrorCode::BackendImageUnusable,
+                    format!(
+                        "the answer of the container that looks in the image is larger than \
+                         its bound of {} bytes: the programs it tried print too much; nothing \
+                         was found",
+                        bounds.answer_bytes
+                    ),
+                ));
+            }
             Err(Undecided::Unavailable(why)) => {
                 return Err(Error::new(ErrorCode::BackendRuntimeUnavailable, why));
             }
@@ -1499,7 +1604,10 @@ impl PodmanBackend {
                 ApiError::Status { code: 404, .. } => self.image_gone(&image),
                 e => self.api_error("cannot inspect the instance's image", &e),
             })?;
+        self.image_here(&found_image.id);
         api::check_image(&found_image).map_err(|e| self.api_error("the instance's image", &e))?;
+        // Kept from now on, whatever the hourly pass last saw (C141(1)).
+        self.keep_now(live, &found_image.id).await?;
         let (uid, host) = self.space_ids(live, spec.space_id).await?;
         trees::prepare_space(&live.maint, spec.space_id, uid)
             .await
@@ -1613,7 +1721,14 @@ impl PodmanBackend {
             Err(e) => {
                 let left = matches!(e, ApiError::LeftOver { .. }).then_some(plan.name.as_str());
                 self.undo_start(live, spec, left).await;
-                return Err(self.create_error("the instance's container was not made", &plan, &e));
+                return Err(self
+                    .create_error(
+                        &live.client,
+                        "the instance's container was not made",
+                        &plan,
+                        &e,
+                    )
+                    .await);
             }
         };
         let compared = async {
@@ -2317,28 +2432,42 @@ impl PodmanBackend {
         Ok(())
     }
 
-    /// One pass of the keep tags (piece 4.3-I, §5, C81): each image id the
-    /// records say stored versions or environments need gets the tag
-    /// `localhost/openseat/keep:<id>`, and a keep tag of an id no longer
-    /// needed is removed. The Hub never removes an image; only its own
-    /// tags. What the pass found absent, and present, is told to the
-    /// records (`platform_changed` with `image_missing`).
+    /// The pass of the keep tags, in each housekeeping (§5, C81, C141):
+    /// it repairs and removes; the tag is added when an id is chosen
+    /// ([`Self::keep_now`]). Each needed id present without its tag
+    /// `localhost/openseat/keep:<id>` gets it. A keep tag this
+    /// installation added (its record) of an id nothing needs any more is
+    /// removed; one it did not add is left, and named once in the log.
+    /// The Hub never removes an image. What the pass found absent, and
+    /// present, is told to the records (`platform_changed` with
+    /// `image_missing`).
     ///
-    /// An unsure read changes nothing: when the records cannot say which
-    /// ids are needed, or the runtime's list of images fails, no tag is
-    /// added or removed. Records that do not know the needed ids at all
-    /// (`Unsupported`) leave the tags as they are, silently. `check`
-    /// (`observe`) changes nothing.
+    /// The ids needed are read after the runtime's list, under the lock
+    /// [`Self::keep_now`] takes: a tag added while the pass runs is never
+    /// removed by it (I13). An unsure read removes nothing: records that
+    /// cannot tell (`Unsupported`, which the Hub's records also answer for
+    /// an empty list while versions exist), an error, an unreadable record
+    /// of the tags, or a failed list. `check` (`observe`) changes nothing.
     async fn keep_images(&self, live: &Live) -> Option<Error> {
         use super::images::{self as img, KEEP_REPO};
         if self.settings.observe {
             return None;
         }
-        let needed = match self.records.images_needed().await {
-            Ok(needed) => needed,
-            Err(e) if crate::error::Error::of(&e) == Some(crate::error::Error::Unsupported) => {
-                return None;
+        let _keeping = self.keeping.lock().await;
+        let listed = match live.client.images().await {
+            Ok(listed) => listed,
+            Err(e) => {
+                return Some(self.api_error(
+                    "the keep tags of images were left as they are: the runtime's images \
+                     cannot be listed",
+                    &e,
+                ));
             }
+        };
+        let mut first = None;
+        let needed = match self.records.images_needed().await {
+            Ok(needed) => Some(needed),
+            Err(e) if crate::error::Error::of(&e) == Some(crate::error::Error::Unsupported) => None,
             Err(e) => {
                 return Some(Error::new(
                     e.code,
@@ -2350,18 +2479,36 @@ impl PodmanBackend {
                 ));
             }
         };
-        let listed = match live.client.images().await {
-            Ok(listed) => listed,
-            Err(e) => {
-                return Some(self.api_error(
-                    "the keep tags of images were left as they are: the runtime's images \
-                     cannot be listed",
-                    &e,
+        let dir = self.settings.layout.data_dir().join(img::IMAGES_DIR);
+        let mut record = match img::read_keep_record(&dir) {
+            Ok(record) => record,
+            Err(why) => {
+                return Some(Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    format!("the keep tags of images were left as they are: {why}"),
                 ));
             }
         };
-        let pass = img::keep_pass(&needed, &listed);
-        let mut first = None;
+        let pass = img::keep_pass(needed.as_deref(), &record.ids, &listed);
+        if !pass.foreign.is_empty()
+            && !self
+                .foreign_tags_said
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::warn!(
+                backend = %self.settings.name,
+                "keep tags this Hub did not add are left as they are: {}. Another installation, \
+                 or an earlier database of this one, added them; remove them with `podman \
+                 untag` once nothing needs those images",
+                pass.foreign
+                    .iter()
+                    .map(|(_, kept)| img::keep_tag(kept))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        // Records that cannot say: nothing is added or removed.
+        needed.as_ref()?;
         let mut present = pass.present.clone();
         let mut absent = Vec::new();
         let mut tag = pass.tag.clone();
@@ -2382,6 +2529,17 @@ impl PodmanBackend {
                 }
             }
         }
+        // Recorded before tagged: a tag is never left unrecorded.
+        let before = record.clone();
+        record.ids.extend(tag.iter().cloned());
+        if record != before
+            && let Err(e) = img::write_keep_record(&dir, &record)
+        {
+            return Some(io_error(
+                "the keep tags of images were left as they are: the record of the keep tags",
+                &e,
+            ));
+        }
         for id in &tag {
             match live.client.tag(id, KEEP_REPO, id).await {
                 Ok(()) => {}
@@ -2395,13 +2553,39 @@ impl PodmanBackend {
                 }
             }
         }
+        let mut removed = BTreeSet::new();
         for (image, kept) in &pass.untag {
             match live.client.untag(image, KEEP_REPO, kept).await {
-                Ok(()) | Err(ApiError::Status { code: 404, .. }) => {}
+                Ok(()) | Err(ApiError::Status { code: 404, .. }) => {
+                    removed.insert(kept.clone());
+                }
                 Err(e) => {
                     first.get_or_insert(self.api_error("an image's keep tag was not removed", &e));
                 }
             }
+        }
+        // An id whose last tag of this installation went leaves the
+        // record; one still needed stays.
+        let still: BTreeSet<&str> = pass
+            .untag
+            .iter()
+            .filter(|(_, kept)| !removed.contains(kept))
+            .map(|(_, kept)| kept.as_str())
+            .collect();
+        let needed_now: BTreeSet<&str> = needed
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let before = record.clone();
+        record.ids.retain(|id| {
+            !removed.contains(id) || still.contains(id.as_str()) || needed_now.contains(id.as_str())
+        });
+        if record != before
+            && let Err(e) = img::write_keep_record(&dir, &record)
+        {
+            first.get_or_insert(io_error("the record of the keep tags", &e));
         }
         if !absent.is_empty() {
             tracing::warn!(
@@ -3209,6 +3393,21 @@ impl Backend for PodmanBackend {
     /// seen is not gone (C134(1)). Two entries that resolve to one id are
     /// refused, naming both. `check` stores nothing.
     async fn images(&self) -> Result<Vec<FoundImage>> {
+        self.images_with(true).await
+    }
+
+    /// As [`Self::images`], and starts no container: an id not examined is
+    /// shown as such (`examined` false), for `admin images` (C141(4)).
+    async fn images_listed(&self) -> Result<Vec<FoundImage>> {
+        self.images_with(false).await
+    }
+}
+
+impl PodmanBackend {
+    /// The images; `examine`: a self-test for an id not yet examined.
+    /// Under `check` the keep tags this installation did not add are named
+    /// on the first image (C141(2)).
+    async fn images_with(&self, examine: bool) -> Result<Vec<FoundImage>> {
         use super::images::{self as img, ImageRecord, Verdict};
         use openseat_types::api::images::ImageState;
         let live = self.live()?;
@@ -3242,6 +3441,7 @@ impl Backend for PodmanBackend {
                 r_platform: entry.r_platform.clone(),
                 undecided: false,
                 notes: Vec::new(),
+                examined: true,
             };
             let found = match live.client.image_inspect(&image.reference).await {
                 Ok(found) => found,
@@ -3308,6 +3508,24 @@ impl Backend for PodmanBackend {
                 .map(|r| r.verdict.clone());
             let verdict = match kept {
                 Some(verdict) => verdict,
+                None if !examine => {
+                    let mut not_yet = found_image(
+                        &entry,
+                        Some(found.id.clone()),
+                        None,
+                        Some(
+                            "not examined yet: its self-test runs at the next deployment to \
+                             this backend, at the next start of the Hub, or under \
+                             `openseat-hub check`"
+                                .to_owned(),
+                        ),
+                    );
+                    not_yet.undecided = true;
+                    not_yet.examined = false;
+                    not_yet.notes = notes;
+                    out.push(not_yet);
+                    continue;
+                }
                 None => {
                     let test = super::images::SelfTest {
                         client: &live.client,
@@ -3383,6 +3601,25 @@ impl Backend for PodmanBackend {
             };
             reported.notes = notes;
             out.push(reported);
+        }
+        if self.settings.observe
+            && let Some(first) = out.first_mut()
+            && let Ok(listed) = live.client.images().await
+            && let Ok(record) = img::read_keep_record(&dir)
+        {
+            let foreign = img::keep_pass(None, &record.ids, &listed).foreign;
+            if !foreign.is_empty() {
+                let tags: BTreeSet<String> = foreign
+                    .iter()
+                    .map(|(_, kept)| img::keep_tag(kept))
+                    .collect();
+                first.notes.push(format!(
+                    "keep tags this Hub did not add are left as they are: {}. Another \
+                     installation, or an earlier database of this one, added them; remove \
+                     them with `podman untag` once nothing needs those images",
+                    tags.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
         }
         Ok(out)
     }

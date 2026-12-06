@@ -92,11 +92,14 @@
 #            image: the first under $CUJ_IMAGE, the second under its tag
 #            `next`. The test `living_with_images_on_the_real_podman` and
 #            this section take turns through gate files: the test finds
-#            the first id (CUJ-OLD-ID), keeps it with a keep tag and starts
-#            an instance on it; here the keep tag is seen on that id
-#            (CUJ-KEEP), the reference moves to the second id and `podman
-#            image prune` removes nothing a version needs (CUJ-PRUNE); the
-#            test's instance goes on answering (CUJ-CONTINUE), the image's
+#            the first id (CUJ-OLD-ID), starts an instance on it, which
+#            alone keeps the id with a keep tag, and stops it
+#            (CUJ-STARTED); here the keep tag is seen on that id
+#            (CUJ-KEEP), the reference moves to the second id, no
+#            container holds the old id, and `podman image prune` removes
+#            a dangling control image but nothing a version needs
+#            (CUJ-PRUNE: without the keep tag the old id is dangling and
+#            the check fails); the image's
 #            id is the second (CUJ-NEWID), a new instance of the old
 #            version starts on the old id (CUJ-OLD-START), and once only
 #            the new id is needed, as after `rebuild --image`, the keep tag
@@ -833,9 +836,22 @@ s_LIVE() {
   if [ "$(pm image inspect -f '{{.Id}}' "$CUJ_IMAGE" 2>&1)" != "$new" ]; then
     res CUJ-MOVE FAIL "the reference did not move: $(tr '\n' ' ' < "$WORK/cuj-move.log")"
   fi
+  # C141(1): only the keep tag may hold the old id in the prune. No
+  # container is on it (the test stopped its instance before the gate),
+  # and its only name is the keep tag; without the tag it is dangling and
+  # the prune removes it. A third image, dangling on purpose, shows that
+  # this prune removes what nothing holds.
+  local holders control
+  holders=$(pm ps -a --filter "ancestor=$old" --format '{{.Names}}' 2>&1 | tr '\n' ' ')
+  printf 'FROM %s\nLABEL cuj43i="control"\n' "$IMAGE" > "$WORK/cuj/Containerfile.3"
+  control=$(pm build -q --pull=never -f "$WORK/cuj/Containerfile.3" "$WORK/cuj" 2> "$WORK/cuj-control.log" | tail -n 1)
   pm image prune -f > "$WORK/cuj-prune.log" 2>&1
-  if pm image exists "$old"; then
-    res CUJ-PRUNE PASS "the old id is still there after the prune; it removed: $(tr '\n' ' ' < "$WORK/cuj-prune.log" | cut -c1-200)"
+  if [ -n "${holders// /}" ]; then
+    res CUJ-PRUNE FAIL "containers still hold the old id, so the prune proves nothing about the keep tag: $holders"
+  elif [ -z "$control" ] || pm image exists "$control"; then
+    res CUJ-PRUNE FAIL "the prune did not remove a dangling image ('$control'), so it proves nothing: $(tr '\n' ' ' < "$WORK/cuj-prune.log" | cut -c1-200)"
+  elif pm image exists "$old"; then
+    res CUJ-PRUNE PASS "no container on the old id, and it is still there after the prune, which removed the dangling control image; the prune removed: $(tr '\n' ' ' < "$WORK/cuj-prune.log" | cut -c1-200)"
   else
     res CUJ-PRUNE FAIL "the prune removed the old id a version needs; its output: $(tr '\n' ' ' < "$WORK/cuj-prune.log" | cut -c1-300); the old id's tags before: see CUJ-KEEP"
   fi
@@ -856,7 +872,7 @@ s_LIVE() {
   gate_open gone
   wait "$pid"
   local check line failed
-  for check in CUJ-OLD-ID CUJ-CONTINUE CUJ-NEWID CUJ-OLD-START CUJ-REBUILD CUJ-GONE; do
+  for check in CUJ-OLD-ID CUJ-STARTED CUJ-NEWID CUJ-OLD-START CUJ-REBUILD CUJ-GONE; do
     line=$(grep -m1 -o "F43-CHECK|$check|.*" "$WORK/live.log" | cut -d'|' -f3-)
     failed=$(grep -m1 -o "F43-FAILED|$check|.*" "$WORK/live.log" | cut -d'|' -f3-)
     if [ -n "$line" ]; then
@@ -873,7 +889,7 @@ s_LIVE() {
     panic_lines LIVE live
     show live 80
   fi
-  pm rmi -f "$CUJ_IMAGE" "$CUJ_NEXT" "$old" "$new" > /dev/null 2>&1
+  pm rmi -f "$CUJ_IMAGE" "$CUJ_NEXT" "$old" "$new" ${control:+"$control"} > /dev/null 2>&1
 }
 
 sections=("$@")

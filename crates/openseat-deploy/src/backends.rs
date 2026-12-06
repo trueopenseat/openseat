@@ -487,7 +487,9 @@ impl<S: Store + 'static> Deployer<S> {
         let Some(row) = self.inner.store.space(space).await? else {
             return Ok(());
         };
-        if row.active_version_id.is_none() || self.platform_changed(space).await? {
+        // The mark of an image found absent is not trusted here: the
+        // start asks the backend again (C141(3)).
+        if row.active_version_id.is_none() || self.platform_changed_with(space, false).await? {
             return Ok(());
         }
         if let Some(spec) = self.wanted_spec(space).await? {
