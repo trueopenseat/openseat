@@ -64,9 +64,11 @@
 #            read-only, recorded and reused (ENV-RECORD) and removed
 #            (ENV-REMOVE); an image the runtime does not hold has no id
 #            and a build naming it fails with `backend.image_missing`
-#            (IMG-MISSING), and no pull happened (IMG-NOPULL: Podman's events
-#            of the test's window, after a control that a pull of an archive
-#            is seen there); the builds have probes of their own
+#            (IMG-MISSING), and no pull happened (IMG-NOPULL: the runtime
+#            user's image store lists the same ids and references before and
+#            after the test and the absent reference resolves to nothing,
+#            after a control that loading a second tag changes the listing;
+#            Podman's events only as an INFO line); the builds have probes of their own
 #            (BUILD-PROBES). The suite's
 #            test `images_and_a_python_build_on_the_real_podman` prints
 #            one `F43-CHECK|<check>|<detail>` line per check that passed;
@@ -597,25 +599,42 @@ s_READ() {
   fi
 }
 
-# The control of IMG-NOPULL: a pull from an archive of the test image, as
-# the runtime user, is seen in Podman's events of its window. Prints
-# `seen`, or why not.
-pull_control() {
-  local dir start stop seen
+# The runtime user's image store: one line per image id and reference,
+# sorted. The evidence of IMG-NOPULL (C138(7)): it is the same before and
+# after the test, whatever Podman's events backend records.
+store_listing() {
+  pm images --all --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}' 2>&1 | sort
+}
+
+# The control of IMG-NOPULL: the listing does change when an image is
+# loaded on purpose (a second tag of the test image, from an archive),
+# and is as before once that tag is removed. Prints `changed`, or why
+# not.
+CONTROL_TAG=localhost/openseat-control-43g:1
+store_control() {
+  local dir before loaded after
   dir=$(asrt mktemp -d) || { echo "no directory for the archive"; return; }
-  if ! pm save -q -o "$dir/image.tar" "$IMAGE" > /dev/null 2>&1; then
+  if ! pm tag "$IMAGE" "$CONTROL_TAG" > /dev/null 2>&1 \
+    || ! pm save -q -o "$dir/control.tar" "$CONTROL_TAG" > /dev/null 2>&1 \
+    || ! pm rmi "$CONTROL_TAG" > /dev/null 2>&1; then
+    pm rmi "$CONTROL_TAG" > /dev/null 2>&1
     asrt rm -rf "$dir"
-    echo "the image could not be saved"
+    echo "the control's archive could not be made"
     return
   fi
-  start=$(date +%s)
-  pm pull -q "docker-archive:$dir/image.tar" > /dev/null 2>&1
-  sleep 1
-  stop=$(( $(date +%s) + 1 ))
-  seen=$(pm events --stream=false --since "$start" --until "$stop" --filter event=pull \
-    --format '{{.Name}}' 2>&1 | head -n 1)
+  before=$(store_listing)
+  pm load -q -i "$dir/control.tar" > /dev/null 2>&1
+  loaded=$(store_listing)
+  pm rmi "$CONTROL_TAG" > /dev/null 2>&1
+  after=$(store_listing)
   asrt rm -rf "$dir"
-  if [ -n "$seen" ]; then echo seen; else echo "no event between $start and $stop"; fi
+  if [ "$before" = "$loaded" ]; then
+    echo "the listing did not change when the control was loaded ($(echo "$before" | wc -l) lines)"
+  elif [ "$before" != "$after" ]; then
+    echo "the listing is not as before once the control was removed: $(diff <(echo "$before") <(echo "$after") | grep '^[<>]' | head -n 3 | tr '\n' ' ')"
+  else
+    echo changed
+  fi
 }
 
 s_ENV() {
@@ -625,9 +644,12 @@ s_ENV() {
     res ENV FAIL "the test was not built"
     return
   fi
-  local since until check line failed
+  local since until check line failed control before after
+  control=$(store_control)
+  before=$(store_listing)
   since=$(date +%s)
   suite env images_and_a_python_build_on_the_real_podman --nocapture || true
+  after=$(store_listing)
   if grep -q '^skipped' "$WORK/env.log"; then
     res ENV FAIL "the test was skipped: $(grep -m1 '^skipped' "$WORK/env.log")"
     return
@@ -645,21 +667,20 @@ s_ENV() {
       res "$check" FAIL "not reached: $(panics env)"
     fi
   done
-  # No pull in the test's window, as Podman's events say; the control
-  # first shows that a pull would be seen there (C138(7)).
-  local control pulls
-  control=$(pull_control)
-  if [ "$control" != seen ]; then
-    res IMG-NOPULL FAIL "the control: a pull is not seen in Podman's events ($control)"
+  # Nothing pulled: the image store is the same before and after the test
+  # and the absent reference resolves to nothing; the control shows the
+  # same listing changes when an image is loaded on purpose (C138(7)).
+  if [ "$control" != changed ]; then
+    res IMG-NOPULL FAIL "the control: $control"
+  elif [ "$before" != "$after" ]; then
+    res IMG-NOPULL FAIL "the image store changed in the test ($(echo "$before" | wc -l) lines before, $(echo "$after" | wc -l) after): $(diff <(echo "$before") <(echo "$after") | grep '^[<>]' | head -n 5 | tr '\n' ' ')"
+  elif pm image exists localhost/openseat-absent-43g:1; then
+    res IMG-NOPULL FAIL "the absent reference resolves to an image after the test"
   else
-    pulls=$(pm events --stream=false --since "$since" --until "$until" --filter event=pull \
-      --format '{{.Name}}' 2>&1)
-    if [ -n "$pulls" ]; then
-      res IMG-NOPULL FAIL "Podman's events show a pull in the test: $(echo "$pulls" | head -n 3 | tr '\n' ' ')"
-    else
-      res IMG-NOPULL PASS "no pull in Podman's events of the test; a pull of the control was seen"
-    fi
+    res IMG-NOPULL PASS "the image store is as before ($(echo "$after" | wc -l) lines) and the absent reference resolves to nothing; loading the control changed it"
   fi
+  # Podman's events, for the record only.
+  res IMG-NOPULL-EVENTS INFO "pull events in the test's window: $(pm events --stream=false --since "$since" --until "$until" --filter event=pull --format '{{.Name}}' 2>&1 | head -n 3 | tr '\n' ' ')"
   if grep -q 'test result: FAILED' "$WORK/env.log"; then
     panic_lines ENV env
     show env 80

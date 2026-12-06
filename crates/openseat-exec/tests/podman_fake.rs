@@ -174,7 +174,12 @@ struct Knobs {
     delete_fails: Option<String>,
     /// A maintenance operation (by its word) answers only after so many
     /// milliseconds.
+    /// The word may be followed by a text the command must hold too.
     maint_delay: Option<(String, u64)>,
+    /// The delay holds from the n-th matching operation on (1: all).
+    maint_delay_from: usize,
+    /// A list of containers by this label value fails (500).
+    list_fails_for: Option<String>,
 }
 
 /// The host's architecture in the runtime's words.
@@ -213,6 +218,8 @@ impl Default for Knobs {
             relay_unreached: false,
             delete_fails: None,
             maint_delay: None,
+            maint_delay_from: 1,
+            list_fails_for: None,
         }
     }
 }
@@ -265,6 +272,8 @@ struct World {
     builds_started: Vec<String>,
     /// The spaces' data directories maintenance made (`data/spaces/<S>`).
     spaces: BTreeSet<String>,
+    /// The commands of maintenance containers, as each was started.
+    maint_started: Vec<String>,
 }
 
 impl World {
@@ -622,6 +631,12 @@ impl Fake {
                             201,
                             serde_json::to_vec(&json!({"Id": id, "Warnings": []})).unwrap(),
                         )
+                    } else if path == "/containers/json"
+                        && knobs_now.list_fails_for.as_ref().is_some_and(|v| {
+                            label_filter(&target).is_some_and(|(_, value)| value == *v)
+                        })
+                    {
+                        (500, br#"{"message":"the list failed"}"#.to_vec())
                     } else if path == "/containers/json" {
                         let filter = label_filter(&target);
                         let world = world.lock().unwrap();
@@ -865,6 +880,9 @@ impl Fake {
                                     }
                                     world.probes_started.extend(started);
                                     world.builds_started.extend(built);
+                                    if let Some(args) = &maint {
+                                        world.maint_started.push(args.join(" "));
+                                    }
                                     // Maintenance of the spaces' data
                                     // directories, as the shim would answer.
                                     if let Some(args) = maint {
@@ -908,10 +926,22 @@ impl Fake {
                                             .copied()
                                             .unwrap_or(code);
                                         world.alive.get_mut(&id).unwrap().exit_code = code;
-                                        if let Some((word, ms)) = &knobs_now.maint_delay
-                                            && *word == args[1]
-                                        {
-                                            delay = *ms;
+                                        if let Some((word, ms)) = &knobs_now.maint_delay {
+                                            let (op, holds) =
+                                                word.split_once(' ').unwrap_or((word, ""));
+                                            let matching = |c: &String| {
+                                                c.split(' ').nth(1) == Some(op) && c.contains(holds)
+                                            };
+                                            let line = args.join(" ");
+                                            let nth = world
+                                                .maint_started
+                                                .iter()
+                                                .filter(|c| matching(c))
+                                                .count();
+                                            if matching(&line) && nth >= knobs_now.maint_delay_from
+                                            {
+                                                delay = *ms;
+                                            }
                                         }
                                     }
 
@@ -4336,4 +4366,176 @@ async fn build_steps_are_refused_at_plan() {
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
     assert!(e.message.contains("podman"), "{e}");
+}
+
+/// [4.3-G, C138(7), C138(8)] On a fresh start the ids builds before it
+/// left are reserved before any is lent, also to the probes shaped as a
+/// build; a listing of build containers that fails leaves the
+/// establishment undecided. Mutation caught: the probe's id lent before
+/// the leftovers are read, or a failed listing taken as "none left".
+#[tokio::test]
+async fn the_probes_never_take_the_id_of_a_build_left_from_before() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let (first, _) = place.settings.podman.build_uids;
+    place.fake.plant(
+        "openseat-build-0123456789abcdef-0",
+        json!({
+            HUB_LABEL: "hub-of-before",
+            ROLE_LABEL: "build",
+            "openseat.build": "0123456789abcdef",
+            "openseat.build-uid": first.to_string(),
+            "openseat.maker": "99999999-1-0badc0de",
+        }),
+        "running",
+    );
+    place.backend().establish().await.unwrap();
+    let shaped: Vec<Value> = place
+        .fake
+        .bodies()
+        .into_iter()
+        .filter(|b| b["labels"][ROLE_LABEL] == "probe")
+        .filter(|b| {
+            b["mounts"].as_array().is_some_and(|m| {
+                m.iter().any(|m| {
+                    m["destination"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with(&format!("{RUN_ROOT}/b/"))
+                })
+            })
+        })
+        .collect();
+    assert!(!shaped.is_empty());
+    let next = format!("{}:{}", first + 1, first + 1);
+    for body in &shaped {
+        assert_eq!(body["user"], next.as_str(), "{body}");
+    }
+
+    // The leftovers cannot be listed: undecided, no probe started.
+    let place = Place::new();
+    place.fake.set(|k| k.list_fails_for = Some("build".into()));
+    let e = place.backend().establish().await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeUnavailable, "{e}");
+    assert!(place.fake.probes_started().is_empty());
+}
+
+/// Runs `prepare` of `spec` on a backend of its own, in a runtime of its
+/// own, until `inside` says the fake is in the maintenance operation the
+/// test waits for; then the runtime is shut down with every task of it,
+/// as a killed Hub's: no clean-up runs.
+async fn killed_inside(
+    place: &Place,
+    spec: openseat_exec::backend::EnvironmentSpec,
+    inside: impl Fn(&[String]) -> bool + Send + 'static,
+) {
+    let (settings, host, records) = (
+        place.settings.clone(),
+        place.host.clone(),
+        place.records.clone(),
+    );
+    let world = place.fake.world.clone();
+    tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            // Leaked, as a killed process drops nothing.
+            let backend: &'static PodmanBackend =
+                Box::leak(Box::new(PodmanBackend::new(settings, host, records)));
+            backend.establish().await.unwrap();
+            let mut build =
+                Box::pin(backend.prepare(spec, openseat_exec::backend::LogSink::discard()));
+            loop {
+                tokio::select! {
+                    ended = &mut build => panic!(
+                        "the build ended before the kill: {ended:?} {:?}",
+                        world.lock().unwrap().maint_started
+                    ),
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {
+                        if inside(&world.lock().unwrap().maint_started) {
+                            break;
+                        }
+                    }
+                }
+            }
+            std::mem::forget(build);
+        });
+        rt.shutdown_background();
+    })
+    .await
+    .unwrap();
+}
+
+/// [4.3-G, C138(8)] A build's scratch tree never outlives its note: the
+/// note is written before the scratch tree is made, and removed only once
+/// the scratch tree's removal answered. A Hub killed inside either step
+/// leaves the note, and the next Hub's housekeeping removes the scratch
+/// tree by it and then the note. So no scratch tree without a note is
+/// left by construction, which is why the housekeeping finds them by
+/// their notes. Mutation caught: the note removed before its scratch
+/// tree, or written after it was made.
+#[tokio::test]
+async fn a_scratch_tree_never_outlives_its_note() {
+    if as_root() {
+        return;
+    }
+    // Killed while the scratch tree is made, and while it is removed after
+    // the build (the second `remove` of it: the first is the clean-up
+    // before the build).
+    let scratch_removes = |started: &[String]| {
+        started
+            .iter()
+            .filter(|c| c.contains(" remove ") && c.contains(" build-"))
+            .count()
+    };
+    for (op, from, at) in [
+        (
+            "mkdir /build-",
+            1,
+            Box::new(|s: &[String]| {
+                s.iter()
+                    .any(|c| c.contains(" mkdir ") && c.contains("/build-"))
+            }) as Box<dyn Fn(&[String]) -> bool + Send>,
+        ),
+        (
+            "remove build-",
+            2,
+            Box::new(move |s: &[String]| scratch_removes(s) >= 2),
+        ),
+    ] {
+        let mut place = Place::new();
+        with_python_image(&mut place);
+        let backend = established(&place).await;
+        let space = SpaceId::new();
+        place.records.add_space(space);
+        let spec = planned(&place, &backend, space).await;
+        drop(backend);
+        place.fake.set(|k| {
+            k.maint_delay = Some((op.to_owned(), 60_000));
+            k.maint_delay_from = from;
+        });
+        killed_inside(&place, spec.clone(), at).await;
+        let (note, _) = env_files(&place, &spec.key);
+        assert!(note.is_file(), "killed inside `{op}`: the note is there");
+        let noted: Value = serde_json::from_slice(&std::fs::read(&note).unwrap()).unwrap();
+        let scratch = format!("build-{}", noted["build"].as_str().unwrap());
+        // The next Hub: its housekeeping removes the scratch tree by the
+        // note, then the note.
+        place.fake.set(|k| k.maint_delay = None);
+        let before = place.fake.world.lock().unwrap().maint_started.len();
+        let backend = established(&place).await;
+        backend.housekeeping().await.unwrap();
+        let started = place.fake.world.lock().unwrap().maint_started[before..].to_vec();
+        assert!(
+            started
+                .iter()
+                .any(|c| c.contains(" remove ") && c.contains(&scratch)),
+            "killed inside `{op}`: {started:?}"
+        );
+        assert!(!note.exists(), "killed inside `{op}`");
+    }
 }

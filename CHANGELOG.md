@@ -6601,8 +6601,12 @@ The `podman` kind after its first review (C134).
   a check that fails prints what it found (`F43-FAILED`); `IMG-MISSING`
   uses a second entry (the first is also the maintenance image) and
   checks that a build naming it fails with `backend.image_missing`;
-  `IMG-NOPULL` reads Podman's events after a control that a pull of an
-  archive is seen there; new `BUILD-PROBES`.
+  `IMG-NOPULL` compares the image store (its ids and references) before
+  and after the test and checks that the absent reference still resolves
+  to nothing; its control is that loading an archive of a second tag
+  changes that listing. Podman's events are only an `INFO` line
+  (`IMG-NOPULL-EVENTS`): on Podman 4.9 a pull of an archive was not seen
+  there. New `BUILD-PROBES`.
 - Tests:
   - New in `crates/openseat-exec/tests/podman_fake.rs`:
     `the_builds_have_probes_of_their_own`,
@@ -6640,3 +6644,16 @@ The `podman` kind after its first review (C134).
     finished the build within the 300 ms.
   - `no_operation_of_the_interface_falls_through_to_another_backend`
     drives the new `Backends::refused_on_image`, by the backend's name.
+- Second round (C138(7), (8)): on a start the ids of build containers
+  left from before are read and reserved before any id is lent, also to
+  the probes shaped as a build; a listing of them that fails leaves the
+  establishment undecided (`backend.runtime_unavailable`). A scratch tree
+  is made only after its note is written and the note is removed only
+  after the scratch tree's removal answered, so no scratch tree without a
+  note is left; the housekeeping removes the scratch tree by its note.
+  New tests in `crates/openseat-exec/tests/podman_fake.rs`:
+  `the_probes_never_take_the_id_of_a_build_left_from_before`,
+  `a_scratch_tree_never_outlives_its_note` (the Hub killed inside the
+  scratch tree's making and inside its removal). The tests of the bounded
+  log, the unsure read and the architecture from the inspect fail when
+  their fix is undone (checked by hand).
