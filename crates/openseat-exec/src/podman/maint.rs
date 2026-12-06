@@ -359,18 +359,28 @@ pub enum MaintOp {
     /// user's and read-only; on a refusal removes it.
     FinishBuild,
     /// Writes the tree as the operation directory's archive. The tree is
-    /// mounted read-only, the operation directory read-write.
-    Pack { limits: Limits },
+    /// mounted read-only, the operation directory read-write. `moving`:
+    /// by the rules of a move of a space's data (`--move`, C142(3)).
+    Pack { limits: Limits, moving: bool },
     /// Unpacks the operation directory's archive into the tree, which must
     /// be empty, giving every entry to `uid` and `gid`. The operation
-    /// directory is mounted read-only.
-    Unpack { uid: u32, gid: u32, limits: Limits },
-    /// Measures the tree by the tree rules of the archive, changing
+    /// directory is mounted read-only. A refused archive is answered 1,
+    /// its refusal written into the operation directory as
+    /// [`MaintOp::Pack`] writes it. `moving`: the tree's file system is
+    /// synced before it answers (`--move`, C142(2)).
+    Unpack {
+        uid: u32,
+        gid: u32,
+        limits: Limits,
+        moving: bool,
+    },
+    /// Measures the tree by every rule of the archive of a move, changing
     /// nothing, and writes its bytes and entries into the operation
     /// directory ([`transfer::SIZE`]); a tree those rules refuse is
     /// answered 1, its refusal written there as [`MaintOp::Pack`] writes
-    /// it. The tree is mounted read-only, the operation directory
-    /// read-write (4.3-K, K-15).
+    /// it; an entry gone while it is counted is left out. The tree is
+    /// mounted read-only, the operation directory read-write (4.3-K,
+    /// C142(3), (6)).
     Measure { limits: Limits },
 }
 
@@ -442,7 +452,8 @@ impl MaintOp {
     pub fn op_dir(&self) -> Option<bool> {
         match self {
             MaintOp::Pack { .. } | MaintOp::Measure { .. } => Some(true),
-            MaintOp::Unpack { .. } => Some(false),
+            // Read-write: a refusal is written beside the archive (C142(5)).
+            MaintOp::Unpack { .. } => Some(true),
             _ => None,
         }
     }
@@ -537,12 +548,23 @@ pub fn shim_args(
             args.extend([tree_path, uid.to_string()]);
         }
         MaintOp::IsEmpty | MaintOp::Clear | MaintOp::FinishBuild => args.push(tree_path),
-        MaintOp::Pack { limits } => {
+        MaintOp::Pack { limits, moving } => {
             args.extend([tree_path, archive()?]);
+            if *moving {
+                args.push("--move".to_owned());
+            }
             args.extend(limit_args(limits));
         }
-        MaintOp::Unpack { uid, gid, limits } => {
+        MaintOp::Unpack {
+            uid,
+            gid,
+            limits,
+            moving,
+        } => {
             args.extend([archive()?, tree_path, uid.to_string(), gid.to_string()]);
+            if *moving {
+                args.push("--move".to_owned());
+            }
             args.extend(limit_args(limits));
         }
         MaintOp::Measure { limits } => {
@@ -678,7 +700,13 @@ impl fmt::Display for MaintError {
                         "reading the tree or writing the archive failed, not for the tree's \
                          content; it may be tried again"
                     }
-                    7 if *op == "pack" || *op == "measure" => "the disk or a quota was full",
+                    6 if *op == "unpack" => {
+                        "writing the tree or syncing it failed, not for the archive's content; \
+                         it may be tried again"
+                    }
+                    7 if *op == "pack" || *op == "measure" || *op == "unpack" => {
+                        "the disk or a quota was full"
+                    }
                     _ => "not the shim's own status",
                 }
             ),
@@ -1379,27 +1407,57 @@ impl Maint {
         &self,
         from: &Path,
         tree: &Tree,
-        (uid, gid): (u32, u32),
+        ids: (u32, u32),
         limits: Limits,
         limit: Duration,
     ) -> Result<openseat_shim::Summary, MaintError> {
+        self.cross_in_by(from, tree, ids, limits, limit, false)
+            .await
+    }
+
+    /// As [`Maint::cross_in`]; `moving`: by the rules of a move of a
+    /// space's data (C142): the Hub's archive refuses extended attributes
+    /// and ACLs by name, and maintenance syncs the tree's file system
+    /// before it answers. A refused archive is
+    /// [`TransferError::Refused`]; a full disk is an
+    /// [`std::io::ErrorKind::StorageFull`] error (C142(5)).
+    pub async fn cross_in_by(
+        &self,
+        from: &Path,
+        tree: &Tree,
+        (uid, gid): (u32, u32),
+        limits: Limits,
+        limit: Duration,
+        moving: bool,
+    ) -> Result<openseat_shim::Summary, MaintError> {
         let op_dir = self.op_dir().await?;
         let from = from.to_path_buf();
+        let rules = if moving {
+            openseat_shim::archive::Rules::MOVE
+        } else {
+            openseat_shim::archive::Rules::TREE
+        };
         let (op_dir, packed) = blocking(move || {
-            let packed = transfer::from_hub(&op_dir, &from, limits);
+            let packed = transfer::from_hub_by(&op_dir, &from, limits, rules);
             (op_dir, packed)
         })
         .await?;
         let done = match packed {
             Ok(summary) => self
                 .run_ok(
-                    &MaintOp::Unpack { uid, gid, limits },
+                    &MaintOp::Unpack {
+                        uid,
+                        gid,
+                        limits,
+                        moving,
+                    },
                     tree,
                     Some(&op_dir),
                     limit,
                 )
                 .await
-                .map(|()| summary),
+                .map(|()| summary)
+                .map_err(|e| typed(&op_dir, e)),
             Err(e) => Err(e.into()),
         };
         finish(op_dir, done).await
@@ -1426,9 +1484,28 @@ impl Maint {
         limits: Limits,
         limit: Duration,
     ) -> Result<openseat_shim::Summary, MaintError> {
+        self.cross_out_by(tree, into, limits, limit, false).await
+    }
+
+    /// As [`Maint::cross_out`]; `moving`: by the rules of a move of a
+    /// space's data (C142(3)): maintenance refuses extended attributes and
+    /// ACLs by name.
+    pub async fn cross_out_by(
+        &self,
+        tree: &Tree,
+        into: &Path,
+        limits: Limits,
+        limit: Duration,
+        moving: bool,
+    ) -> Result<openseat_shim::Summary, MaintError> {
         let op_dir = self.op_dir().await?;
         let done = match self
-            .run_ok(&MaintOp::Pack { limits }, tree, Some(&op_dir), limit)
+            .run_ok(
+                &MaintOp::Pack { limits, moving },
+                tree,
+                Some(&op_dir),
+                limit,
+            )
             .await
         {
             Ok(()) => {
@@ -1440,33 +1517,7 @@ impl Maint {
                 .await?;
                 return finish(back, unpacked.map_err(MaintError::from)).await;
             }
-            // A refusal of the tree by the archive's rules, as maintenance
-            // wrote it beside the archive: the entry is named.
-            Err(MaintError::Failed {
-                op,
-                tree,
-                status: 1,
-            }) => match op_dir.read_refusal() {
-                Some(refusal) => Err(MaintError::Transfer(TransferError::Refused(refusal))),
-                None => Err(MaintError::Failed {
-                    op,
-                    tree,
-                    status: 1,
-                }),
-            },
-            // A full disk while the archive was written (C139(4)): the
-            // Hub's side, never the tree's refusal.
-            Err(MaintError::Failed { status, .. })
-                if status == i32::from(openseat_shim::archive::PACK_NO_SPACE) =>
-            {
-                Err(MaintError::Transfer(TransferError::Io(
-                    std::io::Error::new(
-                        std::io::ErrorKind::StorageFull,
-                        "maintenance found the disk or a quota full while it wrote the archive",
-                    ),
-                )))
-            }
-            Err(e) => Err(e),
+            Err(e) => Err(typed(&op_dir, e)),
         };
         finish(op_dir, done).await
     }
@@ -1491,19 +1542,7 @@ impl Maint {
             Ok(()) => op_dir
                 .read_size()
                 .map_err(|e| MaintError::Transfer(TransferError::Io(e))),
-            Err(MaintError::Failed {
-                op,
-                tree,
-                status: 1,
-            }) => match op_dir.read_refusal() {
-                Some(refusal) => Err(MaintError::Transfer(TransferError::Refused(refusal))),
-                None => Err(MaintError::Failed {
-                    op,
-                    tree,
-                    status: 1,
-                }),
-            },
-            Err(e) => Err(e),
+            Err(e) => Err(typed(&op_dir, e)),
         };
         finish(op_dir, done).await
     }
@@ -1783,6 +1822,36 @@ pub fn describe_end(
         oom_killed,
         deadline: claims.is_some_and(|c| c.deadline) && deadline_passed,
         claims,
+    }
+}
+
+/// A failure of `pack`, `unpack` or `measure` as its type: a refusal of
+/// the tree or the archive by the archive's rules, as maintenance wrote it
+/// into the operation directory, names the entry; a full disk is the
+/// writing side's, never the tree's refusal (C139(4), C142(5)).
+fn typed(op_dir: &OpDir, e: MaintError) -> MaintError {
+    match e {
+        MaintError::Failed {
+            op,
+            tree,
+            status: 1,
+        } => match op_dir.read_refusal() {
+            Some(refusal) => MaintError::Transfer(TransferError::Refused(refusal)),
+            None => MaintError::Failed {
+                op,
+                tree,
+                status: 1,
+            },
+        },
+        MaintError::Failed { status, .. }
+            if status == i32::from(openseat_shim::archive::PACK_NO_SPACE) =>
+        {
+            MaintError::Transfer(TransferError::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "maintenance found the disk or a quota full",
+            )))
+        }
+        e => e,
     }
 }
 

@@ -1,35 +1,61 @@
-//! The three operations of a move on the `podman` kind (piece 4.3-K, C78):
-//! a space's data crosses between the runtime's tree `data/spaces/<space>`,
-//! owned by the space's container-side id, and the neutral form
-//! `<data dir>/moving/<space>`, the Hub's user's, which the `systemd` kind
-//! hands over and takes through its helper.
+//! The three operations of a move on the `podman` kind (piece 4.3-K, C78,
+//! C142): a space's data crosses between the runtime's tree
+//! `data/spaces/<space>`, owned by the space's container-side id, and the
+//! neutral form `<data dir>/moving/<space>`, the Hub's user's, which the
+//! `systemd` kind hands over and takes through its helper.
 //!
 //! *   **Hand-over**: maintenance packs `data/spaces/<space>` by the
-//!     archive's rules ([`Maint::cross_out`]); the Hub unpacks it, as its
-//!     own, into `moving/.<space>.partial`, checks it again, and renames it
-//!     to `moving/<space>`; maintenance then removes the space's tree.
+//!     archive's rules of a move ([`Maint::cross_out_by`]); the Hub
+//!     unpacks it, as its own, into `moving/.<space>.partial`, checks it
+//!     again, syncs its file system, and renames it to `moving/<space>`;
+//!     the note then says `handed-over`, and maintenance removes the
+//!     space's tree.
 //! *   **Take**: the Hub archives `moving/<space>` by the same rules
-//!     ([`Maint::cross_in`]); maintenance unpacks it into the space's new,
-//!     empty tree, giving every entry to the space's container-side id; the
-//!     Hub then removes `moving/<space>`.
+//!     ([`Maint::cross_in_by`]); maintenance unpacks it into the space's
+//!     new, empty tree, giving every entry to the space's container-side
+//!     id, and syncs its file system; the note then says `taken`, and the
+//!     Hub removes `moving/<space>`.
 //!
-//! Each operation keeps a note of its own, `<data dir>/podman-moves/<space>`
-//! (`hand-over` or `take`), written whole before its first change and
-//! removed after its last: what it finds when it is asked again (after a
-//! crash, a lost answer or an error) is then always read one way, and a
-//! repeat finishes or confirms (C78, C119). Without a note, data here and a
+//! **One whole copy at every instant, and the note says which (C142(1)).**
+//! Each operation keeps a note, `<data dir>/podman-moves/<space>`, written
+//! whole before its first change and removed after its last. While it
+//! says `hand-over` or `take`, the copy being made may be partial and the
+//! other one is whole. Before a side removes the copy it no longer needs,
+//! the note says that the other copy is whole (`handed-over`, `taken`),
+//! and the new copy is synced to its file system before the note is
+//! written (C142(2)). In that state a repeat, or the reverse operation of
+//! an undo, only goes on with the removal: it never reads or removes the
+//! whole copy. A removal cut off, by a stop of the Hub or by its own
+//! bound, is continued from the note. Without a note, data here and a
 //! neutral form together are refused, as the helper refuses them.
 //!
-//! The archive's rules (`openseat_shim::archive`) are the rules of the
-//! crossing in both directions: permission bits are kept, set-id bits are
-//! refused, the sticky bit is dropped; links are kept as links, their
-//! targets untouched, at most 100 bytes; names at most 255 bytes; hard
-//! links, pipes, sockets and devices are refused, naming the entry; owners
-//! are not carried, every entry becomes the receiver's (the Hub's user, or
-//! the space's container-side id); holes of sparse files are written out,
-//! at most 64 MiB of them in all; file modification times are kept;
-//! [`MOVE_LIMITS`] bound bytes, entries and depth. A refusal is the
-//! archive's typed [`openseat_shim::Refusal`], never read from words.
+//! **A step that cleaned up says so (C142(5)).** A hand-over or a take
+//! that failed and removed what it made, and its note, answers a typed
+//! refusal (the archive's rules, no space, a limit of time): the frame
+//! then gives the space back. Only a failure that left something is
+//! answered as one that may have changed something, and is asked again.
+//! A note that cannot be read is such an error, naming its path (C139(5)).
+//!
+//! **The kind holds what the frame holds (C142(7)).** While a note of a
+//! move of a space exists, this kind refuses starts, runs, builds and the
+//! preparation of the space, and its removal while the space still
+//! exists, across a restart of the Hub ([`PodmanBackend::not_moving`]).
+//!
+//! The archive's rules (`openseat_shim::archive`, with
+//! `openseat_shim::archive::Rules::MOVE`) are the rules of the crossing in
+//! both directions: permission bits and the set-group-id bit of
+//! directories are kept, set-user-id bits and the set-group-id bit of
+//! files are refused, the sticky bit is dropped; links are kept as links,
+//! their targets untouched, at most 100 bytes; names at most 255 bytes; a
+//! file of 8 GiB or more is refused (Q74); hard links, pipes, sockets and
+//! devices, extended attributes of the `user` and `trusted` namespaces and
+//! POSIX ACLs are refused, naming the entry; owners are not carried, every
+//! entry becomes the receiver's (the Hub's user, or the space's
+//! container-side id); holes of sparse files are written out, at most
+//! 64 MiB of them in all; modification times of files, directories and
+//! links are kept to the second, from 1970; [`MOVE_LIMITS`] bound bytes,
+//! entries and depth. A refusal is the archive's typed
+//! [`openseat_shim::Refusal`], never read from words.
 
 use super::{Live, PodmanBackend, SPACE_LABEL, lock, shown_name};
 use crate::backend::io_error;
@@ -54,22 +80,51 @@ pub const MOVE_LIMITS: Limits = Limits {
     max_depth: 128,
 };
 
-/// The time limit of each maintenance container of a move: a pack, an
-/// unpack or a measure of up to [`MOVE_LIMITS`].
+/// The least time limit of each maintenance container of a move: a pack,
+/// an unpack or a count. [`move_limit`] adds time for the data's size.
 pub const MOVE_LIMIT: Duration = Duration::from_secs(30 * 60);
 
-/// What an operation of a move noted before its first change.
+/// The bytes counted for each entry beyond its content: its header and
+/// padding in the archive (1 KiB at most), and the block a copy of it
+/// takes on a file system (4 KiB) (C142(6)).
+pub const ENTRY_OVERHEAD: u64 = 1024 + 4096;
+
+/// The bytes of a move's copy of a tree of `bytes` in its regular files
+/// and `entries` entries: an estimate of what an archive of it, and a copy
+/// of it on a file system, each need (C142(6)).
+pub fn estimate(bytes: u64, entries: u64) -> u64 {
+    bytes.saturating_add(entries.saturating_mul(ENTRY_OVERHEAD))
+}
+
+/// The time limit of a maintenance container that packs, unpacks or
+/// counts `estimate` bytes: [`MOVE_LIMIT`] and one second for each 8 MiB.
+pub fn move_limit(estimate: u64) -> Duration {
+    MOVE_LIMIT.saturating_add(Duration::from_secs(estimate / (8 * 1024 * 1024)))
+}
+
+/// What an operation of a move noted (C142(1)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Noted {
+    /// A hand-over began: the data here is whole; the neutral form is not
+    /// there, or (once renamed into place) whole.
     HandOver,
+    /// The neutral form is whole and synced: what is left here goes.
+    HandedOver,
+    /// A take began: the neutral form is whole; the data here is partial.
     Take,
+    /// The data here is whole and synced: what is left of the neutral
+    /// form goes.
+    Taken,
 }
 
 impl Noted {
-    fn word(self) -> &'static str {
+    /// The note's word, as it is written.
+    pub fn word(self) -> &'static str {
         match self {
             Noted::HandOver => "hand-over",
+            Noted::HandedOver => "handed-over",
             Noted::Take => "take",
+            Noted::Taken => "taken",
         }
     }
 }
@@ -79,42 +134,93 @@ pub fn note_path(data_dir: &Path, space: SpaceId) -> PathBuf {
     data_dir.join(MOVES_DIR).join(space.to_string())
 }
 
-/// Reads a space's note of a move: `None` when there is none. A note that
-/// cannot be read, or holds another word, is an error that names it
-/// (C139(5)): nothing is decided from it.
-pub fn read_note(data_dir: &Path, space: SpaceId) -> std::io::Result<Option<Noted>> {
-    let path = note_path(data_dir, space);
-    let text = match std::fs::read(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(std::io::Error::new(
-                e.kind(),
-                format!("the note {} of a move cannot be read: {e}", path.display()),
-            ));
-        }
+/// The most bytes of a note read: its word and a newline fit.
+const NOTE_MAX: u64 = 64;
+
+/// The directory of the notes, when it is there, must be a directory (not
+/// a link) of the Hub's user's, closed to others (C142(7)). `Ok(false)`
+/// when it is not there.
+fn moves_dir_checked(dir: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let found = match std::fs::symlink_metadata(dir) {
+        Ok(found) => found,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
     };
-    match text.get(..64).unwrap_or(&text).trim_ascii() {
+    let me = rustix::process::geteuid().as_raw();
+    if !found.file_type().is_dir() || found.uid() != me || found.mode() & 0o077 != 0 {
+        return Err(std::io::Error::other(format!(
+            "{} is not a directory of the Hub's user's with mode 0700 (it has mode {:o}, owner \
+             {}); the notes of moves in it are not read. Give it mode 0700 and the Hub's user",
+            dir.display(),
+            found.mode() & 0o7777,
+            found.uid()
+        )));
+    }
+    Ok(true)
+}
+
+/// Reads a space's note of a move: `None` when there is none. A note that
+/// cannot be read, holds another word, or lies in a directory open to
+/// others, is an error that names it (C139(5), C142(5)): nothing is
+/// decided from it. At most [`NOTE_MAX`] bytes are read.
+pub fn read_note(data_dir: &Path, space: SpaceId) -> std::io::Result<Option<Noted>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = note_path(data_dir, space);
+    let named = |e: std::io::Error| {
+        std::io::Error::new(
+            e.kind(),
+            format!("the note {} of a move cannot be read: {e}", path.display()),
+        )
+    };
+    if !moves_dir_checked(&data_dir.join(MOVES_DIR)).map_err(named)? {
+        return Ok(None);
+    }
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc_nofollow())
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(named(e)),
+    };
+    let mut text = Vec::new();
+    file.take(NOTE_MAX).read_to_end(&mut text).map_err(named)?;
+    match text.trim_ascii() {
         b"hand-over" => Ok(Some(Noted::HandOver)),
+        b"handed-over" => Ok(Some(Noted::HandedOver)),
         b"take" => Ok(Some(Noted::Take)),
+        b"taken" => Ok(Some(Noted::Taken)),
         _ => Err(std::io::Error::other(format!(
-            "the note {} of a move holds neither `hand-over` nor `take`; nothing is decided \
-             from it. Look at the file; once the space's move is settled, remove it by hand",
+            "the note {} of a move holds none of `hand-over`, `handed-over`, `take` or \
+             `taken`; nothing is decided from it. Look at the file; once the space's move is \
+             settled, remove it by hand",
             path.display()
         ))),
     }
 }
 
+/// `O_NOFOLLOW`, as `std` takes it: a note that is a link is not read.
+fn libc_nofollow() -> i32 {
+    i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits()).unwrap_or(0)
+}
+
 /// Writes a space's note of a move whole (a new file, synced, renamed
-/// into place, its directory synced), making the directory, mode 0700.
+/// into place, its directory synced), making the directory, mode 0700,
+/// or checking the one there.
 pub fn write_note(data_dir: &Path, space: SpaceId, noted: Noted) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = data_dir.join(MOVES_DIR);
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(&dir)?;
+    if !moves_dir_checked(&dir)? {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&dir)?;
+        moves_dir_checked(&dir)?;
+    }
     let path = note_path(data_dir, space);
     let new = dir.join(format!(".{space}.new"));
     let _ = std::fs::remove_file(&new);
@@ -142,6 +248,94 @@ pub fn remove_note(data_dir: &Path, space: SpaceId) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// The spaces with a note of a move, by the names in the notes'
+/// directory; files being written (`.<space>.new`) are left out.
+pub fn noted_spaces(data_dir: &Path) -> std::io::Result<Vec<SpaceId>> {
+    let dir = data_dir.join(MOVES_DIR);
+    if !moves_dir_checked(&dir)? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        if let Ok(space) = entry?.file_name().to_string_lossy().parse() {
+            out.push(space);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// What `unreadable_notes` says of the notes of moves (C139(5),
+/// C142(7)): each note that cannot be read, named with its path; and,
+/// given the spaces of `gone` (noted spaces the records no longer know),
+/// each such note, which the space's removal removes.
+pub fn notes_to_name(data_dir: &Path, gone: &[SpaceId]) -> Vec<String> {
+    let spaces = match noted_spaces(data_dir) {
+        Ok(spaces) => spaces,
+        Err(e) => {
+            return vec![format!(
+                "the notes of moves in {} cannot be looked at: {e}",
+                data_dir.join(MOVES_DIR).display()
+            )];
+        }
+    };
+    let mut out = Vec::new();
+    for space in spaces {
+        if let Err(e) = read_note(data_dir, space) {
+            out.push(format!("{e}"));
+        } else if gone.contains(&space) {
+            out.push(format!(
+                "the note {} of a move names a space that no longer exists; the space's \
+                 removal removes it, or remove it by hand once nothing of the space is left",
+                note_path(data_dir, space).display()
+            ));
+        }
+    }
+    out
+}
+
+/// For tests ([`PodmanBackend::cut_hub_removals_after`]): removes at most
+/// `entries` entries of the Hub's tree `path`, deepest first, and fails
+/// as a removal cut off does. A `path` not there is not an error.
+fn remove_some(path: &Path, entries: u64) -> std::io::Result<()> {
+    fn walk(dir: &Path, left: &mut u64) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        let mut names: Vec<_> = std::fs::read_dir(dir)?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<std::io::Result<_>>()?;
+        names.sort();
+        for name in names {
+            if *left == 0 {
+                return Ok(());
+            }
+            if std::fs::symlink_metadata(&name)?.file_type().is_dir() {
+                walk(&name, left)?;
+                if *left == 0 {
+                    return Ok(());
+                }
+                std::fs::remove_dir(&name)?;
+            } else {
+                std::fs::remove_file(&name)?;
+            }
+            *left -= 1;
+        }
+        Ok(())
+    }
+    if std::fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    let mut left = entries;
+    walk(path, &mut left)?;
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!(
+            "the removal of {} was cut off after {entries} entries",
+            path.display()
+        ),
+    ))
 }
 
 /// The free bytes for an unprivileged user on the file system of `path`
@@ -198,6 +392,52 @@ fn refusal_error(what: &str, refusal: &Refusal) -> Error {
     )
 }
 
+/// An error of a step taken while a note of the move is there: one that
+/// would read as "nothing changed" (a refusal, nothing found) is answered
+/// as one that may have changed something, so that the frame asks again
+/// and never goes past a note (C142(5)).
+fn not_settled(e: Error) -> Error {
+    match crate::error::Error::of(&e) {
+        Some(crate::error::Error::Refused(_) | crate::error::Error::NotFound(_)) => Error::new(
+            ErrorCode::BackendRuntimeRefused,
+            format!(
+                "{}; a move of the space is noted on this backend, so the step is asked again",
+                e.message
+            ),
+        ),
+        _ => e,
+    }
+}
+
+/// The failure of a crossing whose operation removed what it made and its
+/// note, as a typed refusal (C142(5)): the archive's own refusal, a full
+/// disk, a limit of time, or else a fault that may be tried again.
+fn cleaned_up(what: &str, e: &MaintError) -> Error {
+    let refusal = match e {
+        MaintError::Transfer(TransferError::Refused(r)) => r.clone(),
+        MaintError::Transfer(TransferError::Io(io))
+            if io.kind() == std::io::ErrorKind::StorageFull =>
+        {
+            Refusal {
+                entry: String::new(),
+                reason: io.to_string(),
+                kind: RefusalKind::NoSpace,
+            }
+        }
+        MaintError::TimedOut { .. } | MaintError::OutOfTime { .. } => Refusal {
+            entry: String::new(),
+            reason: e.to_string(),
+            kind: RefusalKind::Limit,
+        },
+        other => Refusal {
+            entry: String::new(),
+            reason: other.to_string(),
+            kind: RefusalKind::Io,
+        },
+    };
+    refusal_error(what, &refusal)
+}
+
 impl PodmanBackend {
     fn moves_data_dir(&self) -> PathBuf {
         self.settings.layout.data_dir().to_path_buf()
@@ -233,17 +473,100 @@ impl PodmanBackend {
         Ok(MoveHold(self, space))
     }
 
+    /// The space's note of a move. One that cannot be read is an error
+    /// naming its path, never a refusal read as "nothing changed"
+    /// (C142(5)).
     async fn move_note(&self, space: SpaceId) -> Result<Option<Noted>> {
         let data = self.moves_data_dir();
         maint::blocking(move || read_note(&data, space))
             .await
             .map_err(|e| self.maint_error("the note of the space's move", e))?
             .map_err(|e| {
-                crate::error::refused(
-                    "the note of the space's move",
-                    format!("{e}; the move waits until it can be read"),
+                Error::new(
+                    ErrorCode::BackendRuntimeRefused,
+                    format!("{e}; nothing of the space's move goes on here until it can be read"),
                 )
             })
+    }
+
+    /// Refuses a step on the space (`what`: a start, a run, a build, its
+    /// preparation or its removal) while a move of the space runs here or
+    /// is noted here, across a restart of the Hub (C142(7)). A note that
+    /// cannot be read refuses it too, naming the note.
+    pub(super) async fn not_moving(&self, space: SpaceId, what: &str) -> Result<()> {
+        if lock(&self.lifetimes).moving.contains(&space) {
+            return Err(crate::error::busy(
+                "space",
+                format!("{what} waits: an operation of the space's move runs on this backend"),
+            ));
+        }
+        match self.move_note(space).await? {
+            None => Ok(()),
+            Some(noted) => Err(Error::new(
+                ErrorCode::BackendRuntimeRefused,
+                format!(
+                    "{what} is refused: a move of the space is not settled on this backend (its \
+                     note {} says `{}`); the move's next step settles it",
+                    note_path(&self.moves_data_dir(), space).display(),
+                    noted.word()
+                ),
+            )),
+        }
+    }
+
+    /// The removal of a space while a note of its move is there (C142(7)):
+    /// refused while the space exists (the move settles first); for a
+    /// space the records no longer know, `Ok(true)`: the removal goes on,
+    /// and removes the note after the data.
+    pub(super) async fn removal_with_note(&self, space: SpaceId) -> Result<bool> {
+        if lock(&self.lifetimes).moving.contains(&space) {
+            return Err(crate::error::busy(
+                "space",
+                "an operation of the space's move runs on this backend",
+            ));
+        }
+        let Some(noted) = self.move_note(space).await? else {
+            return Ok(false);
+        };
+        if self.records.space(space).await?.is_some() {
+            return Err(crate::error::busy(
+                "space",
+                format!(
+                    "a move of the space is not settled on this backend (its note {} says \
+                     `{}`); the removal waits for the move's next step",
+                    note_path(&self.moves_data_dir(), space).display(),
+                    noted.word()
+                ),
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Removes the space's note of a move after its removal.
+    pub(super) async fn forget_move_note(&self, space: SpaceId) -> Result<()> {
+        self.set_move_note(space, None).await
+    }
+
+    /// What `unreadable_notes` says of the notes of moves (C142(7)).
+    pub(super) async fn move_notes_to_name(&self) -> Vec<String> {
+        let data = self.moves_data_dir();
+        let spaces = {
+            let data = data.clone();
+            maint::blocking(move || noted_spaces(&data))
+                .await
+                .ok()
+                .and_then(std::result::Result::ok)
+                .unwrap_or_default()
+        };
+        let mut gone = Vec::new();
+        for space in spaces {
+            if matches!(self.records.space(space).await, Ok(None)) {
+                gone.push(space);
+            }
+        }
+        maint::blocking(move || notes_to_name(&data, &gone))
+            .await
+            .unwrap_or_else(|e| vec![format!("the notes of moves cannot be looked at: {e}")])
     }
 
     async fn set_move_note(&self, space: SpaceId, noted: Option<Noted>) -> Result<()> {
@@ -271,14 +594,26 @@ impl PodmanBackend {
         .map_err(|e| io_error(&format!("cannot look at {shown}"), &e))
     }
 
+    /// For tests: the Hub's removals of a move's neutral form stop after
+    /// `entries` entries with an error, as one cut off by a stop of the
+    /// Hub or by its own bound; `None` ends it.
+    #[doc(hidden)]
+    pub fn cut_hub_removals_after(&self, entries: Option<u64>) {
+        lock(&self.lifetimes).cut_hub_removal = entries;
+    }
+
     /// Removes the Hub's own tree `path` (a neutral form, or a partial
     /// one), opening its directories up first.
     async fn remove_hub(&self, path: PathBuf) -> Result<()> {
         let shown = path.display().to_string();
-        maint::blocking(move || transfer::remove_hub_tree(&path, MOVE_LIMITS))
-            .await
-            .map_err(|e| self.maint_error("the neutral form", e))?
-            .map_err(|e| io_error(&format!("cannot remove {shown}"), &e))
+        let cut = lock(&self.lifetimes).cut_hub_removal;
+        maint::blocking(move || match cut {
+            Some(entries) => remove_some(&path, entries),
+            None => transfer::remove_hub_tree(&path, MOVE_LIMITS),
+        })
+        .await
+        .map_err(|e| self.maint_error("the neutral form", e))?
+        .map_err(|e| io_error(&format!("cannot remove {shown}"), &e))
     }
 
     /// What holds the space's data now (C139(5), C134(1), C134(2)): a
@@ -408,9 +743,9 @@ impl PodmanBackend {
     }
 
     /// `space_data_empty` (C78): refused while a move of the space is not
-    /// finished here (a note, or a neutral form this kind made); `true`
-    /// for a space this kind never gave an id, or whose data directory is
-    /// not there, without maintenance; else maintenance looks.
+    /// finished here (a note); `true` for a space this kind never gave an
+    /// id, or whose data directory is not there, without maintenance;
+    /// else maintenance looks.
     pub(super) async fn space_data_empty_kind(&self, space: SpaceId) -> Result<bool> {
         let live = self.live()?;
         let _hold = self.hold_move(space)?;
@@ -418,7 +753,7 @@ impl PodmanBackend {
             return Err(crate::error::refused(
                 "the space's data",
                 format!(
-                    "a move of this space is not finished on this backend (its {} is noted)",
+                    "a move of this space is not finished on this backend (its note says `{}`)",
                     noted.word()
                 ),
             ));
@@ -430,6 +765,11 @@ impl PodmanBackend {
         if !self.data_there(&live, space, uid).await? {
             return Ok(true);
         }
+        self.data_empty(&live, space).await
+    }
+
+    /// Whether the space's data directory here, which is there, is empty.
+    async fn data_empty(&self, live: &Live, space: SpaceId) -> Result<bool> {
         let ended = live
             .maint
             .run(
@@ -453,12 +793,63 @@ impl PodmanBackend {
         }
     }
 
-    /// `hand_over_space` (C78): the space's data becomes the neutral form
-    /// `moving/<space>`, the Hub's user's. Repeatable: a hand-over noted
-    /// and cut off is finished; one done is confirmed. Data here with a
-    /// neutral form and no note is refused, as is nothing to hand over
-    /// (`not_found`). A take noted and cut off (its partial tree here, the
-    /// neutral form whole) is given back: what it unpacked is removed.
+    /// What is here of the space: its container-side id, and whether its
+    /// data directory is there.
+    async fn here(&self, live: &Live, space: SpaceId) -> Result<(Option<u32>, bool)> {
+        let uid = self.known_uid(space).await?;
+        let there = match uid {
+            Some(uid) => self.data_there(live, space, uid).await?,
+            None => false,
+        };
+        Ok((uid, there))
+    }
+
+    /// Removes what is left of the space's data here, which the note says
+    /// is not the whole copy, once nothing holds it; errors of a refusal's
+    /// kind are answered as not settled (C142(5)).
+    async fn remove_left_data(&self, live: &Live, space: SpaceId, uid: Option<u32>) -> Result<()> {
+        if let Some(uid) = uid {
+            self.nothing_holds(live, space, uid)
+                .await
+                .map_err(not_settled)?;
+        }
+        self.remove_data(live, space).await
+    }
+
+    /// The error of a note that does not match what is there: nothing is
+    /// decided, and an operator looks (C142(1)).
+    fn noted_but(&self, space: SpaceId, noted: Noted, what: &str) -> Error {
+        Error::new(
+            ErrorCode::BackendRuntimeRefused,
+            format!(
+                "the note {} says `{}`, but {what}; nothing is decided from it. Look at the \
+                 space's data directory and at {}; once the space's data is settled, remove \
+                 the note by hand",
+                note_path(&self.moves_data_dir(), space).display(),
+                noted.word(),
+                self.settings.layout.moving(space).display()
+            ),
+        )
+    }
+
+    /// `hand_over_space` (C78, C142): the space's data becomes the neutral
+    /// form `moving/<space>`, the Hub's user's. Repeatable, by the note
+    /// (C142(1)):
+    ///
+    /// *   `hand-over` with the neutral form there (renamed into place only
+    ///     once whole and synced): the note becomes `handed-over`, and what
+    ///     is here goes; without it, the partial form goes and the
+    ///     hand-over starts again from the data here, which is whole.
+    /// *   `handed-over`: only the removal of what is here goes on.
+    /// *   `take` (an undo of a take cut off): the neutral form is whole,
+    ///     and what was unpacked here goes.
+    /// *   `taken` (an undo of a take that finished): the data here is
+    ///     whole; what is left of the neutral form goes, and the hand-over
+    ///     is done from the data here.
+    ///
+    /// Without a note: data here with a neutral form is refused, as is
+    /// nothing to hand over (`not_found`); a neutral form alone is the
+    /// hand-over done.
     pub(super) async fn hand_over_space_kind(&self, space: SpaceId) -> Result<()> {
         let live = self.live()?;
         let _hold = self.hold_move(space)?;
@@ -466,57 +857,136 @@ impl PodmanBackend {
         let neutral = layout.moving(space);
         let partial = layout.moving_dir().join(format!(".{space}.partial"));
         let noted = self.move_note(space).await?;
-        let uid = self.known_uid(space).await?;
-        let there = match uid {
-            Some(uid) => self.data_there(&live, space, uid).await?,
-            None => false,
-        };
+        let (uid, there) = self.here(&live, space).await?;
         let has_neutral = self.hub_has(neutral.clone()).await?;
-        match (noted, there, has_neutral) {
-            // A hand-over renamed the neutral form into place and was cut
-            // off before the data here was removed; or a take was cut off
-            // with the neutral form whole: either way the neutral form is
-            // the space's data, and what is here goes.
-            (Some(_), true, true) => {
-                if let Some(uid) = uid {
-                    self.nothing_holds(&live, space, uid).await?;
+        match noted {
+            Some(Noted::HandOver | Noted::HandedOver) if has_neutral => {
+                if noted == Some(Noted::HandOver) {
+                    self.set_move_note(space, Some(Noted::HandedOver)).await?;
                 }
-                self.remove_data(&live, space).await?;
+                if there {
+                    self.remove_left_data(&live, space, uid).await?;
+                }
                 self.set_move_note(space, None).await
             }
-            (Some(_), false, true) | (None, false, true) => self.set_move_note(space, None).await,
-            (None, true, true) => Err(crate::error::refused(
-                "`hand_over_space`",
-                "the space has a data directory here and is handed over already",
-            )),
-            (_, true, false) => {
-                let uid = uid.unwrap_or_default();
-                self.nothing_holds(&live, space, uid).await?;
-                self.set_move_note(space, Some(Noted::HandOver)).await?;
-                self.hand_over_now(&live, space, &neutral, &partial).await
-            }
-            (noted, false, false) => {
-                if noted.is_some() {
-                    self.set_move_note(space, None).await?;
+            // The other side has taken the neutral form since: what is
+            // left here goes.
+            Some(Noted::HandedOver) => {
+                if there {
+                    self.remove_left_data(&live, space, uid).await?;
                 }
-                Err(crate::error::not_found(
+                self.set_move_note(space, None).await
+            }
+            Some(Noted::HandOver) => {
+                self.remove_hub(partial.clone()).await?;
+                self.set_move_note(space, None).await?;
+                if !there {
+                    return Err(self.noted_but(
+                        space,
+                        Noted::HandOver,
+                        "neither the space's data directory nor its neutral form is there",
+                    ));
+                }
+                self.hand_over_fresh(&live, space, uid, &neutral, &partial)
+                    .await
+            }
+            Some(Noted::Take) => {
+                if !has_neutral {
+                    return Err(self.noted_but(
+                        space,
+                        Noted::Take,
+                        "the neutral form, which a take only reads, is not there",
+                    ));
+                }
+                if there {
+                    self.remove_left_data(&live, space, uid).await?;
+                }
+                self.set_move_note(space, None).await
+            }
+            Some(Noted::Taken) => {
+                if !there {
+                    return Err(self.noted_but(
+                        space,
+                        Noted::Taken,
+                        "the space's data directory, which the take made whole, is not there",
+                    ));
+                }
+                self.remove_hub(neutral.clone()).await?;
+                self.set_move_note(space, None).await?;
+                self.hand_over_fresh(&live, space, uid, &neutral, &partial)
+                    .await
+            }
+            None => match (there, has_neutral) {
+                (true, true) => Err(crate::error::refused(
+                    "`hand_over_space`",
+                    "the space has a data directory here and is handed over already",
+                )),
+                (false, true) => Ok(()),
+                (true, false) => {
+                    self.hand_over_fresh(&live, space, uid, &neutral, &partial)
+                        .await
+                }
+                (false, false) => Err(crate::error::not_found(
                     "`hand_over_space`",
                     "the space has no data directory here to hand over",
-                ))
-            }
+                )),
+            },
         }
     }
 
-    /// The hand-over's work, noted: the neutral form made beside its
-    /// place, renamed into it, and the data here removed. A refusal of
-    /// the archive, or no room, removes the partial form and the note and
-    /// is `refused`: the data here is as it was.
+    /// A hand-over from the data here, which is whole, with no note: what
+    /// holds it and the room are looked at, the data counted, the note
+    /// written, and the work done.
+    async fn hand_over_fresh(
+        &self,
+        live: &Live,
+        space: SpaceId,
+        uid: Option<u32>,
+        neutral: &Path,
+        partial: &Path,
+    ) -> Result<()> {
+        let uid = uid.unwrap_or_default();
+        self.nothing_holds(live, space, uid).await?;
+        // The count by the rules of the archive: what does not cross is
+        // refused, naming the entry, with nothing changed (C142(3)).
+        let measured = match live
+            .maint
+            .measure(&Tree::Space(space), MOVE_LIMITS, MOVE_LIMIT)
+            .await
+        {
+            Ok((bytes, entries)) => estimate(bytes, entries),
+            Err(MaintError::Transfer(TransferError::Refused(r))) => {
+                return Err(refusal_error("`hand_over_space`", &r));
+            }
+            Err(e) => return Err(self.maint_error("the count of the space's data", e)),
+        };
+        if let Err(why) = self.room_for(measured, true).await? {
+            return Err(refusal_error(
+                "`hand_over_space`",
+                &Refusal {
+                    entry: String::new(),
+                    reason: why,
+                    kind: RefusalKind::NoSpace,
+                },
+            ));
+        }
+        self.set_move_note(space, Some(Noted::HandOver)).await?;
+        self.hand_over_now(live, space, neutral, partial, move_limit(measured))
+            .await
+    }
+
+    /// The hand-over's work, noted `hand-over`: the neutral form made
+    /// beside its place, synced, renamed into it; the note then says
+    /// `handed-over`, and the data here is removed (C142(1), (2)). A
+    /// failure of the crossing removes the partial form and the note and
+    /// is a typed refusal (C142(5)): the data here is as it was.
     async fn hand_over_now(
         &self,
         live: &Live,
         space: SpaceId,
         neutral: &Path,
         partial: &Path,
+        limit: Duration,
     ) -> Result<()> {
         let moving_dir = self.settings.layout.moving_dir();
         let made = partial.to_path_buf();
@@ -534,33 +1004,18 @@ impl PodmanBackend {
         .map_err(|e| io_error("cannot make the neutral form's directory", &e))?;
         let crossed = live
             .maint
-            .cross_out(&Tree::Space(space), partial, MOVE_LIMITS, MOVE_LIMIT)
+            .cross_out_by(&Tree::Space(space), partial, MOVE_LIMITS, limit, true)
             .await;
         if let Err(e) = crossed {
-            let refusal = match &e {
-                MaintError::Transfer(TransferError::Refused(r)) => Some(r.clone()),
-                MaintError::Transfer(TransferError::Io(io))
-                    if io.kind() == std::io::ErrorKind::StorageFull =>
-                {
-                    Some(Refusal {
-                        entry: String::new(),
-                        reason: io.to_string(),
-                        kind: RefusalKind::NoSpace,
-                    })
-                }
-                _ => None,
-            };
-            let error = match refusal {
-                Some(r) => refusal_error("`hand_over_space`", &r),
-                None => self.maint_error("the hand-over of the space's data", e),
-            };
             // What was made goes; the data here was only read.
             self.remove_hub(partial.to_path_buf()).await?;
             self.set_move_note(space, None).await?;
-            return Err(error);
+            return Err(cleaned_up("`hand_over_space`", &e));
         }
         let (from, to) = (partial.to_path_buf(), neutral.to_path_buf());
         maint::blocking(move || -> std::io::Result<()> {
+            // Whole and on the disk before it takes its place (C142(2)).
+            transfer::sync_hub_tree(&from)?;
             std::fs::rename(&from, &to)?;
             if let Some(dir) = to.parent() {
                 std::fs::File::open(dir)?.sync_all()?;
@@ -570,47 +1025,117 @@ impl PodmanBackend {
         .await
         .map_err(|e| self.maint_error("the neutral form", e))?
         .map_err(|e| io_error("cannot put the neutral form in its place", &e))?;
+        self.set_move_note(space, Some(Noted::HandedOver)).await?;
         self.remove_data(live, space).await?;
         self.set_move_note(space, None).await
     }
 
-    /// `take_space` (C78): the neutral form `moving/<space>` becomes the
-    /// space's data directory here, owned by its container-side id, mode
-    /// 0700; returns its path. The neutral form must be the Hub's user's
-    /// (handed over), and the data directory here absent or empty.
-    /// Repeatable: a take noted and cut off is done again from the
-    /// neutral form; one done is confirmed. A refusal of the archive, or
-    /// no room, removes what it made and is `refused`: the neutral form is
-    /// as it was.
+    /// `take_space` (C78, C142): the neutral form `moving/<space>` becomes
+    /// the space's data directory here, owned by its container-side id,
+    /// mode 0700; returns its path. The neutral form must be the Hub's
+    /// user's (handed over), and the data directory here absent or empty.
+    /// Repeatable, by the note (C142(1)):
+    ///
+    /// *   `take`: what was unpacked here goes, and the take starts again
+    ///     from the neutral form, which is whole.
+    /// *   `taken`: only the removal of what is left of the neutral form
+    ///     goes on; the data here is whole.
+    /// *   `handed-over`, or `hand-over` with the neutral form there (an
+    ///     undo of a hand-over): the neutral form is whole; what is left
+    ///     here goes, and the take is done from the neutral form.
+    /// *   `hand-over` without the neutral form: nothing was handed over;
+    ///     the partial form goes, and the data here, which is whole, is
+    ///     confirmed.
+    ///
+    /// The count of the neutral form by the archive's rules, and the room
+    /// for both directions (a give-back needs it too), come before the
+    /// note: a refusal changes nothing (C142(3), (6)). A failure of the
+    /// crossing removes what it made and the note and is a typed refusal
+    /// (C142(5)): the neutral form is as it was.
     pub(super) async fn take_space_kind(&self, space: SpaceId) -> Result<PathBuf> {
         let live = self.live()?;
         let _hold = self.hold_move(space)?;
-        let neutral = self.settings.layout.moving(space);
+        let layout = &self.settings.layout;
+        let neutral = layout.moving(space);
+        let partial = layout.moving_dir().join(format!(".{space}.partial"));
         let noted = self.move_note(space).await?;
         let has_neutral = self.hub_has(neutral.clone()).await?;
-        if !has_neutral {
-            let uid = self.known_uid(space).await?;
-            let there = match uid {
-                Some(uid) => self.data_there(&live, space, uid).await?,
-                None => false,
-            };
-            if noted.is_some() {
+        match noted {
+            Some(Noted::Taken) => {
+                let (_, there) = self.here(&live, space).await?;
+                if !there {
+                    return Err(self.noted_but(
+                        space,
+                        Noted::Taken,
+                        "the space's data directory, which the take made whole, is not there",
+                    ));
+                }
+                self.remove_hub(neutral).await?;
+                self.set_move_note(space, None).await?;
+                return Ok(Tree::Space(space).path());
+            }
+            Some(Noted::HandOver | Noted::HandedOver | Noted::Take) if has_neutral => {
+                let (uid, there) = self.here(&live, space).await?;
+                if there {
+                    self.remove_left_data(&live, space, uid).await?;
+                }
                 self.set_move_note(space, None).await?;
             }
-            return match (noted, there) {
-                // Taken, and the neutral form removed: confirmed.
-                (Some(Noted::Take), true) | (None, true) => Ok(Tree::Space(space).path()),
-                _ => Err(crate::error::not_found(
+            Some(Noted::HandOver) => {
+                let (_, there) = self.here(&live, space).await?;
+                self.remove_hub(partial).await?;
+                self.set_move_note(space, None).await?;
+                return if there {
+                    Ok(Tree::Space(space).path())
+                } else {
+                    Err(self.noted_but(
+                        space,
+                        Noted::HandOver,
+                        "neither the space's data directory nor its neutral form is there",
+                    ))
+                };
+            }
+            Some(Noted::HandedOver) => {
+                // The other side took the neutral form since.
+                let (uid, there) = self.here(&live, space).await?;
+                if there {
+                    self.remove_left_data(&live, space, uid).await?;
+                }
+                self.set_move_note(space, None).await?;
+                return Err(crate::error::not_found(
                     "`take_space`",
                     "there is no neutral form of the space to take",
-                )),
+                ));
+            }
+            Some(Noted::Take) => {
+                return Err(self.noted_but(
+                    space,
+                    Noted::Take,
+                    "the neutral form, which a take only reads, is not there",
+                ));
+            }
+            None => {}
+        }
+        if !has_neutral {
+            let (_, there) = self.here(&live, space).await?;
+            return if there {
+                // Taken, and the neutral form removed: confirmed.
+                Ok(Tree::Space(space).path())
+            } else {
+                Err(crate::error::not_found(
+                    "`take_space`",
+                    "there is no neutral form of the space to take",
+                ))
             };
         }
-        self.handed_over_to_hub(&neutral).await?;
-        // The neutral form's size, by the archive's rules, before anything
-        // is made: what does not cross is refused with nothing changed.
+        self.take_fresh(&live, space, &neutral).await
+    }
+
+    /// A take from the neutral form, which is whole, with no note.
+    async fn take_fresh(&self, live: &Live, space: SpaceId, neutral: &Path) -> Result<PathBuf> {
+        self.handed_over_to_hub(neutral).await?;
         let measured = {
-            let path = neutral.clone();
+            let path = neutral.to_path_buf();
             maint::blocking(move || transfer::measure_hub_tree(&path, MOVE_LIMITS))
                 .await
                 .map_err(|e| self.maint_error("the neutral form", e))?
@@ -622,66 +1147,52 @@ impl PodmanBackend {
                 return Err(io_error("cannot read the neutral form", &e));
             }
         };
-        let (uid, _) = self.space_ids(&live, space).await?;
-        if noted.is_none() && self.data_there(&live, space, uid).await? {
-            let ended = live
-                .maint
-                .run(
-                    &MaintOp::IsEmpty,
-                    &Tree::Space(space),
-                    None,
-                    trees::SHORT_LIMIT,
-                )
-                .await
-                .map_err(|e| self.maint_error("the space's data directory", e))?;
-            if ended.status != Some(0) {
-                return Err(crate::error::refused(
+        let needed = estimate(summary.bytes, summary.entries);
+        let (uid, _) = self.space_ids(live, space).await?;
+        if self.data_there(live, space, uid).await? && !self.data_empty(live, space).await? {
+            return Err(crate::error::refused(
+                "`take_space`",
+                "the space's data directory here is not empty",
+            ));
+        }
+        self.nothing_holds(live, space, uid).await?;
+        // Room for the take, and for a give-back from here (C142(6)).
+        for out in [false, true] {
+            if let Err(why) = self.room_for(needed, out).await? {
+                return Err(refusal_error(
                     "`take_space`",
-                    "the space's data directory here is not empty",
+                    &Refusal {
+                        entry: String::new(),
+                        reason: why,
+                        kind: RefusalKind::NoSpace,
+                    },
                 ));
             }
         }
-        self.nothing_holds(&live, space, uid).await?;
-        if let Err(why) = self.room_for(summary.bytes, false).await? {
-            return Err(refusal_error(
-                "`take_space`",
-                &Refusal {
-                    entry: String::new(),
-                    reason: why,
-                    kind: RefusalKind::NoSpace,
-                },
-            ));
-        }
         self.set_move_note(space, Some(Noted::Take)).await?;
-        // A take cut off left part of the tree: it goes, and the take
-        // starts again from the neutral form.
-        if noted.is_some() {
-            self.remove_data(&live, space).await?;
-        }
         trees::prepare_space(&live.maint, space, uid)
             .await
             .map_err(|e| self.maint_error("the space's data directory", e))?;
         let crossed = live
             .maint
-            .cross_in(
-                &neutral,
+            .cross_in_by(
+                neutral,
                 &Tree::Space(space),
                 (uid, uid),
                 MOVE_LIMITS,
-                MOVE_LIMIT,
+                move_limit(needed),
+                true,
             )
             .await;
         if let Err(e) = crossed {
-            let error = match &e {
-                MaintError::Transfer(TransferError::Refused(r)) => refusal_error("`take_space`", r),
-                _ => self.maint_error("the take of the space's data", e),
-            };
             // What was unpacked goes; the neutral form was only read.
-            self.remove_data(&live, space).await?;
+            self.remove_data(live, space).await?;
             self.set_move_note(space, None).await?;
-            return Err(error);
+            return Err(cleaned_up("`take_space`", &e));
         }
-        self.remove_hub(neutral).await?;
+        // Maintenance synced the data here before it answered (C142(2)).
+        self.set_move_note(space, Some(Noted::Taken)).await?;
+        self.remove_hub(neutral.to_path_buf()).await?;
         self.set_move_note(space, None).await?;
         Ok(Tree::Space(space).path())
     }
@@ -709,34 +1220,42 @@ impl PodmanBackend {
         Ok(())
     }
 
-    /// The room a move of `bytes` needs on this kind, in one direction
-    /// (`out`: a hand-over, the archive in `transfer` and the copy in the
-    /// Hub's `moving`; else a take, the archive in `transfer` and the copy
-    /// in `data`): `Ok(Err(why))` names the file system without room.
-    async fn room_for(&self, bytes: u64, out: bool) -> Result<std::result::Result<(), String>> {
-        let archive = transfer::archive_bound(Limits {
-            max_bytes: bytes,
-            max_entries: 0,
-            max_depth: 0,
-        });
+    /// The room a move of `needed` bytes (an [`estimate`]) needs on this
+    /// kind, in one direction (`out`: a hand-over, the archive in
+    /// `transfer` and the copy in the Hub's data directory; else a take,
+    /// the archive in `transfer` and the copy in `data`): `Ok(Err(why))`
+    /// names the file system without room.
+    async fn room_for(&self, needed: u64, out: bool) -> Result<std::result::Result<(), String>> {
         let transfer_dir = self.host.trees.transfer.clone();
         let copy = if out {
             self.settings.layout.data_dir().to_path_buf()
         } else {
             self.host.trees.data.clone()
         };
-        maint::blocking(move || room_in(&[(&transfer_dir, archive), (&copy, bytes)]))
+        maint::blocking(move || room_in(&[(&transfer_dir, needed), (&copy, needed)]))
             .await
             .map_err(|e| self.maint_error("the free space of a move", e))?
             .map_err(|e| io_error("cannot read the free space of a move", &e))
     }
 
-    /// `space_data_size` (4.3-K, K-15): measured by maintenance, by the
-    /// archive's rules, changing nothing; 0 for a space with no id or no
-    /// data directory here. A tree the rules refuse is refused before
-    /// anything stops, naming the entry.
+    /// `space_data_size` (4.3-K, C142(3), (6)): counted by maintenance by
+    /// every rule of the archive of a move, changing nothing, while the
+    /// space may still run: the [`estimate`] of its bytes and entries. 0
+    /// for a space with no id or no data directory here. A tree the rules
+    /// refuse is refused before anything stops, naming the entry; refused
+    /// too while a move of the space is not finished here.
     pub(super) async fn space_data_size_kind(&self, space: SpaceId) -> Result<Option<u64>> {
         let live = self.live()?;
+        let _hold = self.hold_move(space)?;
+        if let Some(noted) = self.move_note(space).await? {
+            return Err(crate::error::refused(
+                "the space's data",
+                format!(
+                    "a move of this space is not finished on this backend (its note says `{}`)",
+                    noted.word()
+                ),
+            ));
+        }
         let Some(uid) = self.known_uid(space).await? else {
             return Ok(Some(0));
         };
@@ -748,25 +1267,26 @@ impl PodmanBackend {
             .measure(&Tree::Space(space), MOVE_LIMITS, MOVE_LIMIT)
             .await
         {
-            Ok((bytes, _)) => Ok(Some(bytes)),
+            Ok((bytes, entries)) => Ok(Some(estimate(bytes, entries))),
             Err(MaintError::Transfer(TransferError::Refused(r))) => {
-                Err(refusal_error("the measure of the space's data", &r))
+                Err(refusal_error("the count of the space's data", &r))
             }
-            Err(e) => Err(self.maint_error("the measure of the space's data", e)),
+            Err(e) => Err(self.maint_error("the count of the space's data", e)),
         }
     }
 
-    /// `room_for_move` (4.3-K, K-15): room for the copies of `bytes` in
-    /// both directions, `storage.no_space` naming the file system when
-    /// not.
-    pub(super) async fn room_for_move_kind(&self, bytes: u64) -> Result<()> {
+    /// `room_for_move` (4.3-K, K-15): room for the copies of `needed`
+    /// bytes (an [`estimate`]) in both directions, `storage.no_space`
+    /// naming the file system when not.
+    pub(super) async fn room_for_move_kind(&self, needed: u64) -> Result<()> {
         for out in [false, true] {
-            if let Err(why) = self.room_for(bytes, out).await? {
+            if let Err(why) = self.room_for(needed, out).await? {
                 return Err(Error::new(
                     ErrorCode::StorageNoSpace,
                     format!(
-                        "the backend `{}` has no room for a move of {bytes} bytes of data: {why}. \
-                         Free space there, or move a smaller space",
+                        "the backend `{}` has no room for a move of {needed} bytes of data \
+                         (with the archive's and the file system's room for each entry): \
+                         {why}. Free space there, or move a smaller space",
                         self.settings.name
                     ),
                 ));

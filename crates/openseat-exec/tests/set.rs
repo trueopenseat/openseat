@@ -2626,6 +2626,8 @@ async fn while_the_hub_may_not_work_no_step_begins_on_any_backend() {
     unavailable(set.space_data_empty_on("b", space).await.map(drop));
     unavailable(set.hand_over_space("b", space).await);
     unavailable(set.take_space("b", space).await.map(drop));
+    unavailable(set.space_data_size_on("b", space).await.map(drop));
+    unavailable(set.room_for_move_on("b", 1).await);
     unavailable(set.remove_space(space).await);
     unavailable(set.remove_hub_socket_dir(&instance.instance_id).await);
     for (_, result) in set.housekeeping_all().await {

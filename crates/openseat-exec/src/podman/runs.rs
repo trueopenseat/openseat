@@ -950,6 +950,7 @@ impl PodmanBackend {
 
     pub(super) async fn start_run_kind(&self, spec: RunSpec) -> Result<RunRef> {
         let live = self.live()?;
+        self.not_moving(spec.space_id, "a run of the space").await?;
         let run = RunRef {
             run_id: spec.run_id,
             instance_id: spec.instance_id.clone(),

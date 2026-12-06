@@ -2,13 +2,22 @@
 //! runtime's (C77, C90).
 //!
 //! The format is a subset of POSIX `ustar`: directories, regular files and
-//! symbolic links kept as links, with their modes (set-user-id and
-//! set-group-id bits never; the sticky bit is dropped) and the modification
-//! time of files; every owner is 0 in the archive and the unpacking side
-//! decides. A name is at most 255 bytes (the `prefix` and `name` fields), a
-//! link's target at most 100. Nothing else is written or read: no hard
-//! link, device, pipe, extended header of `pax` or GNU, or number in
-//! base 256.
+//! symbolic links kept as links, with their modes (the set-group-id bit of
+//! a directory is kept; set-user-id bits and the set-group-id bit of a
+//! file never; the sticky bit is dropped) and the modification time of
+//! every entry, in whole seconds from 1970 (C142(4)); every owner is 0 in
+//! the archive and the unpacking side decides. A name is at most 255 bytes
+//! (the `prefix` and `name` fields), a link's target at most 100, a file
+//! less than 8 GiB ([`MAX_SIZE`]: a size the header cannot hold is refused,
+//! never cut, C142(3)). Nothing else is written or read: no hard link,
+//! device, pipe, extended header of `pax` or GNU, or number in base 256;
+//! after the end marker only zeros may follow.
+//!
+//! [`Rules::MOVE`], the rules of a move of a space's data, also refuse an
+//! entry with an extended attribute of the `user` or `trusted` namespace
+//! or a POSIX ACL, naming it: the archive cannot carry them (C142(3)).
+//! [`measure`] applies the same rules without writing, for the count that
+//! precedes a move.
 //!
 //! Both sides apply the tree rules of [`crate::walk`]: `pack` walks the
 //! tree by them, and refuses a tree whose sparse files hold more than
@@ -75,10 +84,38 @@ pub const MAX_LINK: usize = 100;
 pub const MAX_HOLES: u64 = 64 * 1024 * 1024;
 /// The largest modification time an 11-digit octal field holds.
 const MAX_TIME: i64 = 0o777_7777_7777;
+/// The largest size of a file an 11-digit octal field holds: one byte
+/// less than 8 GiB. A larger file is refused by name (C142(3), Q74).
+pub const MAX_SIZE: u64 = 0o777_7777_7777;
+/// The most bytes of zeros the input may hold after the end marker (a
+/// `tar` record's padding); anything else after it is refused.
+const MAX_TRAILER: u64 = 20 * BLOCK as u64;
 
-fn octal(field: &mut [u8], value: u64) {
+/// What `pack` refuses beyond the tree rules.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rules {
+    /// An entry with an extended attribute of the `user` or `trusted`
+    /// namespace, or a POSIX ACL, is refused by name: the archive cannot
+    /// carry them. Asked by a move of a space's data (C142(3)).
+    pub attributes: bool,
+}
+
+impl Rules {
+    /// The rules of every crossing.
+    pub const TREE: Rules = Rules { attributes: false };
+    /// The rules of a move of a space's data.
+    pub const MOVE: Rules = Rules { attributes: true };
+}
+
+/// Writes `value` as octal digits and a NUL into `field`; false, writing
+/// nothing, when it does not fit: a number is never cut.
+fn octal(field: &mut [u8], value: u64) -> bool {
     // Digits, then a NUL: an 8-byte field holds 7 digits.
     let width = field.len().saturating_sub(1);
+    let bits = u32::try_from(width.saturating_mul(3)).unwrap_or(u32::MAX);
+    if bits < 64 && value >> bits != 0 {
+        return false;
+    }
     let mut v = value;
     for at in (0..width).rev() {
         if let Some(byte) = field.get_mut(at) {
@@ -88,6 +125,17 @@ fn octal(field: &mut [u8], value: u64) {
     }
     if let Some(last) = field.last_mut() {
         *last = 0;
+    }
+    true
+}
+
+/// The mode bits an entry of `kind` keeps in the archive: the permission
+/// bits, and the set-group-id bit of a directory (C142(4)).
+fn kept_mode(kind: u8, mode: u32) -> u32 {
+    if kind == b'5' {
+        mode & 0o2777
+    } else {
+        mode & 0o777
     }
 }
 
@@ -104,14 +152,17 @@ fn header(
     let mut h = [0u8; BLOCK];
     let (prefix, rest) = split_name(name)?;
     h.get_mut(..rest.len())?.copy_from_slice(rest);
-    octal(h.get_mut(100..108)?, u64::from(mode & 0o777));
-    octal(h.get_mut(108..116)?, 0);
-    octal(h.get_mut(116..124)?, 0);
-    octal(h.get_mut(124..136)?, size);
-    octal(
-        h.get_mut(136..148)?,
-        u64::try_from(mtime.clamp(0, MAX_TIME)).unwrap_or(0),
-    );
+    let fits = octal(h.get_mut(100..108)?, u64::from(kept_mode(kind, mode)))
+        && octal(h.get_mut(108..116)?, 0)
+        && octal(h.get_mut(116..124)?, 0)
+        && octal(h.get_mut(124..136)?, size)
+        && octal(
+            h.get_mut(136..148)?,
+            u64::try_from(mtime.clamp(0, MAX_TIME)).unwrap_or(0),
+        );
+    if !fits {
+        return None;
+    }
     *h.get_mut(156)? = kind;
     h.get_mut(157..157 + link.len())?.copy_from_slice(link);
     h.get_mut(257..263)?.copy_from_slice(b"ustar\0");
@@ -120,7 +171,9 @@ fn header(
     h.get_mut(148..156)?.copy_from_slice(b"        ");
     let sum: u64 = h.iter().map(|b| u64::from(*b)).sum();
     let field = h.get_mut(148..156)?;
-    octal(field.get_mut(..7)?, sum);
+    if !octal(field.get_mut(..7)?, sum) {
+        return None;
+    }
     *field.get_mut(7)? = b' ';
     Some(h)
 }
@@ -164,74 +217,24 @@ pub fn pack(
     out: &mut impl Write,
     limits: Limits,
 ) -> Result<Summary, Refusal> {
+    pack_by(tree, out, limits, Rules::TREE)
+}
+
+/// As [`pack`], refusing also what `rules` name.
+pub fn pack_by(
+    tree: BorrowedFd<'_>,
+    out: &mut impl Write,
+    limits: Limits,
+    rules: Rules,
+) -> Result<Summary, Refusal> {
     let zeros = [0u8; BLOCK];
     let mut holes = 0u64;
     let summary = walk::visit(tree, limits, &mut |entry| {
         let shown = entry.shown();
-        let mut name = Vec::new();
-        for (n, part) in entry.path.iter().enumerate() {
-            if n > 0 {
-                name.push(b'/');
-            }
-            name.extend_from_slice(part);
-        }
-        if entry.kind == Kind::Enter {
-            name.push(b'/');
-        }
-        if name.len() > MAX_NAME {
-            return Err(entry.refuse(format!(
-                "has a name longer than the {MAX_NAME} bytes an archive holds"
-            )));
-        }
-        let mode = entry.stat.st_mode;
-        let mtime = entry.stat.st_mtime;
-        let too_long = || entry.refuse("has a name the archive cannot hold");
-        match entry.kind {
-            Kind::Leave => Ok(()),
-            Kind::Enter => {
-                let h = header(&name, b'5', mode, 0, mtime, &[]).ok_or_else(too_long)?;
-                write_all(out, &h, &shown)
-            }
-            // Never given by a walk with the archive's rules.
-            Kind::Socket => Err(entry.refuse("is a socket, a pipe or a device")),
-            Kind::Link => {
-                let target =
-                    rustix::fs::readlinkat(entry.parent, entry.name, Vec::new()).map_err(|e| {
-                        entry
-                            .refuse(format!("cannot be read: {e}"))
-                            .of(RefusalKind::of_errno(e))
-                    })?;
-                let target = target.as_bytes();
-                if target.len() > MAX_LINK {
-                    return Err(entry.refuse(format!(
-                        "is a link to a path longer than the {MAX_LINK} bytes an archive holds"
-                    )));
-                }
-                if names::has_control(target) {
-                    return Err(entry.refuse("is a link to a path with a control character"));
-                }
-                let h = header(&name, b'2', 0o777, 0, mtime, target).ok_or_else(too_long)?;
-                write_all(out, &h, &shown)
-            }
-            Kind::File => {
-                let file = walk::open_file(entry)?;
-                let size = walk::size_of(entry.stat);
-                let allowed = MAX_HOLES.saturating_sub(holes);
-                match holes_in(file.as_fd(), entry.stat, size, allowed) {
-                    Ok(Some(found)) => holes = holes.saturating_add(found),
-                    Ok(None) => {
-                        return Err(entry.refuse(format!(
-                            "is a sparse file: the tree's holes come to more than the \
-                             {MAX_HOLES} bytes an archive writes out"
-                        )));
-                    }
-                    Err(e) => {
-                        return Err(entry
-                            .refuse(format!("cannot be read: {e}"))
-                            .of(RefusalKind::of_io(&e)));
-                    }
-                }
-                let h = header(&name, b'0', mode, size, mtime, &[]).ok_or_else(too_long)?;
+        match prepare(entry, rules, &mut holes, false)? {
+            Prepared::Nothing => Ok(()),
+            Prepared::Header(h) => write_all(out, &h, &shown),
+            Prepared::File(h, file, size) => {
                 write_all(out, &h, &shown)?;
                 let mut source = std::fs::File::from(file).take(size);
                 let copied = io::copy(&mut source, out).map_err(|e| {
@@ -253,6 +256,134 @@ pub fn pack(
             .of(RefusalKind::of_write(&e))
     })?;
     Ok(summary)
+}
+
+/// What the tree holds by every rule [`pack_by`] applies with
+/// [`Rules::MOVE`], writing nothing and changing nothing: the count that
+/// precedes a move of a space's data (C142(3), (6)). It reads no content
+/// but where holes are, and it runs while the space may still run: an
+/// entry that disappears, or is swapped, while it is counted is left out,
+/// never refused. Its numbers are an estimate.
+pub fn measure(tree: BorrowedFd<'_>, limits: Limits) -> Result<Summary, Refusal> {
+    let mut holes = 0u64;
+    walk::visit_counting(tree, limits, &mut |entry| {
+        prepare(entry, Rules::MOVE, &mut holes, true).map(drop)
+    })
+}
+
+/// What one accepted entry becomes in the archive.
+enum Prepared {
+    /// Nothing: a directory's end, or an entry gone while it was counted.
+    Nothing,
+    Header([u8; BLOCK]),
+    /// A regular file: its header, the file open for reading, its size.
+    File([u8; BLOCK], OwnedFd, u64),
+}
+
+/// Applies every rule of the archive to one entry and makes its header.
+/// `counting`: an entry gone or swapped meanwhile is [`Prepared::Nothing`].
+fn prepare(
+    entry: &walk::Entry<'_>,
+    rules: Rules,
+    holes: &mut u64,
+    counting: bool,
+) -> Result<Prepared, Refusal> {
+    let mut name = Vec::new();
+    for (n, part) in entry.path.iter().enumerate() {
+        if n > 0 {
+            name.push(b'/');
+        }
+        name.extend_from_slice(part);
+    }
+    if entry.kind == Kind::Enter {
+        name.push(b'/');
+    }
+    if name.len() > MAX_NAME {
+        return Err(entry.refuse(format!(
+            "has a name longer than the {MAX_NAME} bytes an archive holds"
+        )));
+    }
+    let mode = entry.stat.st_mode;
+    let mtime = entry.stat.st_mtime;
+    let too_long = || entry.refuse("has a name the archive cannot hold");
+    let attributes = |fd: BorrowedFd<'_>| {
+        if rules.attributes {
+            walk::move_attributes(fd).map_err(|why| entry.refuse(why))
+        } else {
+            Ok(())
+        }
+    };
+    match entry.kind {
+        Kind::Leave => Ok(Prepared::Nothing),
+        Kind::Enter => {
+            if let Some(dir) = entry.dir {
+                attributes(dir)?;
+            }
+            let h = header(&name, b'5', mode, 0, mtime, &[]).ok_or_else(too_long)?;
+            Ok(Prepared::Header(h))
+        }
+        // Never given by a walk with the archive's rules.
+        Kind::Socket => Err(entry.refuse("is a socket, a pipe or a device")),
+        Kind::Link => {
+            let target = match rustix::fs::readlinkat(entry.parent, entry.name, Vec::new()) {
+                Ok(target) => target,
+                Err(Errno::NOENT | Errno::INVAL) if counting => return Ok(Prepared::Nothing),
+                Err(e) => {
+                    return Err(entry
+                        .refuse(format!("cannot be read: {e}"))
+                        .of(RefusalKind::of_errno(e)));
+                }
+            };
+            let target = target.as_bytes();
+            if target.len() > MAX_LINK {
+                return Err(entry.refuse(format!(
+                    "is a link to a path longer than the {MAX_LINK} bytes an archive holds"
+                )));
+            }
+            if names::has_control(target) {
+                return Err(entry.refuse("is a link to a path with a control character"));
+            }
+            let h = header(&name, b'2', 0o777, 0, mtime, target).ok_or_else(too_long)?;
+            Ok(Prepared::Header(h))
+        }
+        Kind::File => {
+            let size = walk::size_of(entry.stat);
+            if size > MAX_SIZE {
+                return Err(entry
+                    .refuse(format!(
+                        "is a file of {size} bytes: an archive holds files of at most \
+                         {MAX_SIZE} bytes (less than 8 GiB), and a larger one is not carried"
+                    ))
+                    .of(RefusalKind::Limit));
+            }
+            let file = if counting {
+                match walk::open_file_counting(entry)? {
+                    Some(file) => file,
+                    None => return Ok(Prepared::Nothing),
+                }
+            } else {
+                walk::open_file(entry)?
+            };
+            attributes(file.as_fd())?;
+            let allowed = MAX_HOLES.saturating_sub(*holes);
+            match holes_in(file.as_fd(), entry.stat, size, allowed) {
+                Ok(Some(found)) => *holes = holes.saturating_add(found),
+                Ok(None) => {
+                    return Err(entry.refuse(format!(
+                        "is a sparse file: the tree's holes come to more than the \
+                         {MAX_HOLES} bytes an archive writes out"
+                    )));
+                }
+                Err(e) => {
+                    return Err(entry
+                        .refuse(format!("cannot be read: {e}"))
+                        .of(RefusalKind::of_io(&e)));
+                }
+            }
+            let h = header(&name, b'0', mode, size, mtime, &[]).ok_or_else(too_long)?;
+            Ok(Prepared::File(h, file, size))
+        }
+    }
 }
 
 /// The bytes of holes in the open file of `size` bytes, found with
@@ -363,6 +494,12 @@ fn parse_header(h: &[u8; BLOCK]) -> Result<Header, Refusal> {
         parse_octal(field(100..108)).ok_or_else(|| refuse("has a mode that is not a number"))?;
     let size =
         parse_octal(field(124..136)).ok_or_else(|| refuse("has a size that is not a number"))?;
+    if size > MAX_SIZE {
+        return Err(refuse(
+            "has a size larger than an archive of the Hub's holds: this is not an archive of \
+             the Hub's",
+        ));
+    }
     let mtime =
         parse_octal(field(136..148)).ok_or_else(|| refuse("has a time that is not a number"))?;
     Ok(Header {
@@ -397,6 +534,32 @@ fn read_block(input: &mut impl Read) -> Result<Option<[u8; BLOCK]>, Refusal> {
     Ok(Some(block))
 }
 
+/// After the end marker only zeros may follow, at most [`MAX_TRAILER`]
+/// bytes of them: an archive that goes on is refused, never cut
+/// (C142(3)).
+fn nothing_after_the_end(input: &mut impl Read) -> Result<(), Refusal> {
+    let mut rest = [0u8; BLOCK];
+    let mut seen = 0u64;
+    loop {
+        let n = match input.read(&mut rest) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(Refusal::new("", format!("the archive cannot be read: {e}"))
+                    .of(RefusalKind::of_io(&e)));
+            }
+        };
+        seen = seen.saturating_add(n as u64);
+        if seen > MAX_TRAILER || rest.get(..n).is_some_and(|r| r.iter().any(|b| *b != 0)) {
+            return Err(Refusal::new(
+                "",
+                "the archive goes on after its end marker: this is not an archive of the Hub's",
+            ));
+        }
+    }
+}
+
 /// An open directory on the way to the next entry.
 struct Open {
     name: Vec<u8>,
@@ -404,6 +567,21 @@ struct Open {
     /// The mode to give it when the archive leaves it: `Some` for one
     /// this unpacking made.
     mode: Option<u32>,
+    /// Its modification time, given when the archive leaves it.
+    mtime: i64,
+}
+
+/// A modification time of the archive, in whole seconds, as the times to
+/// set: the access time is set to it too.
+fn times(mtime: i64) -> Timestamps {
+    let time = Timespec {
+        tv_sec: mtime,
+        tv_nsec: 0,
+    };
+    Timestamps {
+        last_access: time,
+        last_modification: time,
+    }
 }
 
 /// Leaves a directory: one this unpacking made gets its owner and its
@@ -423,6 +601,8 @@ fn close(
         rustix::fs::fchmod(&open.fd, Mode::from_bits_truncate(mode)).map_err(|e| {
             refuse(format!("cannot be given its mode: {e}")).of(RefusalKind::of_make(e))
         })?;
+        // Last: nothing is written into it after this (C142(4)).
+        let _ = rustix::fs::futimens(&open.fd, &times(open.mtime));
     }
     Ok(())
 }
@@ -472,7 +652,10 @@ pub fn unpack_as(
         if block.iter().all(|b| *b == 0) {
             // The end: a second block of zeros, or the input's end.
             match read_block(input)? {
-                Some(second) if second.iter().all(|b| *b == 0) => break,
+                Some(second) if second.iter().all(|b| *b == 0) => {
+                    nothing_after_the_end(input)?;
+                    break;
+                }
                 None => break,
                 Some(_) => {
                     return Err(Refusal::new(
@@ -501,7 +684,8 @@ pub fn unpack_as(
             b'6' => return Err(refuse("is a pipe".to_owned())),
             _ => return Err(refuse("is of a kind the archive may not hold".to_owned())),
         };
-        if h.mode & 0o6000 != 0 {
+        // The set-group-id bit of a directory is carried (C142(4)).
+        if h.mode & 0o4000 != 0 || (h.mode & 0o2000 != 0 && kind != Kind::Enter) {
             return Err(refuse("has a set-user-id or set-group-id bit".to_owned()));
         }
         if kind != Kind::File && h.size != 0 {
@@ -580,7 +764,11 @@ pub fn unpack_as(
             Errno::EXIST => refuse("is in the archive twice, or is in the tree already".to_owned()),
             e => refuse(format!("cannot be made: {e}")).of(RefusalKind::of_make(e)),
         };
-        let mode = h.mode & 0o777;
+        let mode = if kind == Kind::Enter {
+            h.mode & 0o2777
+        } else {
+            h.mode & 0o777
+        };
         match kind {
             Kind::Enter | Kind::Leave => {
                 rustix::fs::mkdirat(parent, *last, Mode::from_bits_truncate(0o700))
@@ -593,6 +781,7 @@ pub fn unpack_as(
                     name: last.to_vec(),
                     fd,
                     mode: Some(mode),
+                    mtime: h.mtime,
                 });
                 summary.directories += 1;
             }
@@ -611,6 +800,12 @@ pub fn unpack_as(
                 if let Some((uid, gid)) = owner {
                     walk::chown_link_at(parent, last, None, uid, gid).map_err(refuse)?;
                 }
+                let _ = rustix::fs::utimensat(
+                    parent,
+                    *last,
+                    &times(h.mtime),
+                    rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+                );
                 summary.links += 1;
             }
             Kind::File => {
@@ -644,17 +839,7 @@ pub fn unpack_as(
                 input
                     .read_exact(pad.get_mut(..padding(h.size)).unwrap_or(&mut []))
                     .map_err(|_| refuse("is cut short: the archive ends inside it".to_owned()))?;
-                let time = Timespec {
-                    tv_sec: h.mtime,
-                    tv_nsec: 0,
-                };
-                let _ = rustix::fs::futimens(
-                    &file,
-                    &Timestamps {
-                        last_access: time,
-                        last_modification: time,
-                    },
-                );
+                let _ = rustix::fs::futimens(&file, &times(h.mtime));
                 if let Some((uid, gid)) = owner {
                     rustix::fs::fchown(&file, Some(uid), Some(gid)).map_err(|e| {
                         refuse(format!("cannot be given its owner: {e}"))
@@ -813,6 +998,216 @@ mod tests {
         ] {
             assert_eq!(RefusalKind::of_make(errno), kind, "{errno}");
         }
+    }
+
+    /// C142(3), Q74: a file of 8 GiB or more (here a sparse one, no data
+    /// written) is refused by name, typed `Limit`, by the count and by the
+    /// packer; a header never holds a size it cannot hold, and an archive
+    /// whose header says more is refused. Mutation caught: the size cut to
+    /// its low 33 bits (the archive then ends early and "succeeds").
+    #[test]
+    fn a_file_of_eight_gib_is_refused_by_name_and_no_size_is_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("small.txt"), b"small").unwrap();
+        let big = std::fs::File::create(dir.path().join("big.db")).unwrap();
+        big.set_len(MAX_SIZE + 1).unwrap();
+        drop(big);
+        let fd = tree_dir(dir.path());
+        let r = measure(fd.as_fd(), WIDE).unwrap_err();
+        assert_eq!(r.kind, RefusalKind::Limit, "{r}");
+        assert!(r.to_string().contains("big.db"), "{r}");
+        assert!(r.to_string().contains("8 GiB"), "{r}");
+        let mut out = Vec::new();
+        let r = pack(fd.as_fd(), &mut out, WIDE).unwrap_err();
+        assert!(r.to_string().contains("big.db"), "{r}");
+        assert!(out.len() < 4 * BLOCK, "nothing of the file was written");
+        // A header cannot be made for it, and one that says more than a
+        // header holds is refused.
+        assert!(header(b"big.db", b'0', 0o644, MAX_SIZE + 1, 0, &[]).is_none());
+        let mut h = header(b"big.db", b'0', 0o644, MAX_SIZE, 0, &[]).unwrap();
+        h[124..136].copy_from_slice(b"777777777777");
+        h[148..156].copy_from_slice(b"        ");
+        let sum: u64 = h.iter().map(|b| u64::from(*b)).sum();
+        assert!(octal(&mut h[148..155], sum));
+        h[155] = b' ';
+        let r = parse_header(&h).err().unwrap();
+        assert!(r.to_string().contains("size larger"), "{r}");
+    }
+
+    /// C142(3): input after the archive's end marker is refused, never
+    /// left unread; the zeros of a record's padding are not.
+    #[test]
+    fn input_after_the_end_marker_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"data").unwrap();
+        let mut archive = Vec::new();
+        pack(tree_dir(dir.path()).as_fd(), &mut archive, WIDE).unwrap();
+        let into = |name: &str| {
+            let at = dir.path().join(name);
+            std::fs::create_dir(&at).unwrap();
+            tree_dir(&at)
+        };
+        let mut padded = archive.clone();
+        padded.extend_from_slice(&[0u8; 2 * BLOCK]);
+        unpack(&mut padded.as_slice(), into("padded").as_fd(), WIDE).unwrap();
+        let mut more = archive.clone();
+        more.extend_from_slice(&header(b"extra", b'0', 0o644, 0, 0, &[]).unwrap());
+        let r = unpack(&mut more.as_slice(), into("more").as_fd(), WIDE).unwrap_err();
+        assert!(r.to_string().contains("after its end marker"), "{r}");
+    }
+
+    /// C142(4): the set-group-id bit of a directory and the times of
+    /// files, directories and links (to the second) are carried; the
+    /// set-group-id bit of a file stays refused.
+    #[test]
+    fn a_directory_s_set_group_id_bit_and_every_entry_s_time_are_carried() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(src.join("shared")).unwrap();
+        std::fs::write(src.join("shared/file"), b"x").unwrap();
+        std::os::unix::fs::symlink("shared/file", src.join("link")).unwrap();
+        std::fs::set_permissions(src.join("shared"), std::fs::Permissions::from_mode(0o2750))
+            .unwrap();
+        let at = |secs: i64| Timestamps {
+            last_access: Timespec {
+                tv_sec: secs,
+                tv_nsec: 0,
+            },
+            last_modification: Timespec {
+                tv_sec: secs,
+                tv_nsec: 0,
+            },
+        };
+        let top = tree_dir(&src);
+        for (name, secs) in [
+            ("shared/file", 1_000_000_001),
+            ("link", 1_000_000_002),
+            ("shared", 1_000_000_003),
+        ] {
+            rustix::fs::utimensat(&top, name, &at(secs), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                .unwrap();
+        }
+        if std::fs::metadata(src.join("shared")).unwrap().mode() & 0o2000 == 0 {
+            // The file system dropped the bit (not a member of the group).
+            return;
+        }
+        let mut archive = Vec::new();
+        pack(top.as_fd(), &mut archive, WIDE).unwrap();
+        let into = tmp.path().join("into");
+        std::fs::create_dir(&into).unwrap();
+        unpack(&mut archive.as_slice(), tree_dir(&into).as_fd(), WIDE).unwrap();
+        let meta = |p: &str| std::fs::symlink_metadata(into.join(p)).unwrap();
+        assert_eq!(meta("shared").mode() & 0o7777, 0o2750);
+        assert_eq!(meta("shared/file").mtime(), 1_000_000_001);
+        assert_eq!(meta("link").mtime(), 1_000_000_002);
+        assert_eq!(meta("shared").mtime(), 1_000_000_003);
+        // A file's set-group-id bit in an archive is refused.
+        let h = {
+            let mut h = header(b"f", b'0', 0o644, 0, 0, &[]).unwrap();
+            h[100..108].copy_from_slice(b"0002644\0");
+            h[148..156].copy_from_slice(b"        ");
+            let sum: u64 = h.iter().map(|b| u64::from(*b)).sum();
+            assert!(octal(&mut h[148..155], sum));
+            h[155] = b' ';
+            h
+        };
+        let mut bad = h.to_vec();
+        bad.extend_from_slice(&[0u8; 2 * BLOCK]);
+        let again = tmp.path().join("again");
+        std::fs::create_dir(&again).unwrap();
+        let r = unpack(&mut bad.as_slice(), tree_dir(&again).as_fd(), WIDE).unwrap_err();
+        assert!(r.to_string().contains("set-group-id"), "{r}");
+    }
+
+    /// C142(3): a move refuses, by name, an extended attribute of the
+    /// `user` namespace and a POSIX ACL, which the archive cannot carry;
+    /// the count refuses them too, and other crossings do not ask.
+    #[test]
+    fn a_move_refuses_extended_attributes_and_acls_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tagged");
+        std::fs::write(&file, b"x").unwrap();
+        let fd = rustix::fs::open(&file, OFlags::RDONLY, Mode::empty()).unwrap();
+        let tagged =
+            rustix::fs::fsetxattr(&fd, "user.origin", b"x", rustix::fs::XattrFlags::empty());
+        if tagged.is_ok() {
+            let top = tree_dir(dir.path());
+            let r = pack_by(top.as_fd(), &mut Vec::new(), WIDE, Rules::MOVE).unwrap_err();
+            assert!(r.to_string().contains("tagged"), "{r}");
+            assert!(r.to_string().contains("user.origin"), "{r}");
+            let r = measure(top.as_fd(), WIDE).unwrap_err();
+            assert!(r.to_string().contains("user.origin"), "{r}");
+            pack(top.as_fd(), &mut Vec::new(), WIDE).unwrap();
+            rustix::fs::fremovexattr(&fd, "user.origin").unwrap();
+        } else {
+            eprintln!("NOT TRIED HERE: this file system takes no user attributes: {tagged:?}");
+        }
+        // An ACL with a named user: version 2, then (tag, perm, id).
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (0x01u16, 6u16, u32::MAX),
+            (0x02, 4, 4321),
+            (0x04, 4, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 4, u32::MAX),
+        ] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perm.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        if rustix::fs::fsetxattr(
+            &fd,
+            "system.posix_acl_access",
+            &acl,
+            rustix::fs::XattrFlags::empty(),
+        )
+        .is_ok()
+        {
+            let top = tree_dir(dir.path());
+            let r = measure(top.as_fd(), WIDE).unwrap_err();
+            assert!(r.to_string().contains("POSIX ACL"), "{r}");
+            let r = pack_by(top.as_fd(), &mut Vec::new(), WIDE, Rules::MOVE).unwrap_err();
+            assert!(r.to_string().contains("tagged"), "{r}");
+        }
+    }
+
+    /// C142(6): the count runs while the space may still run: an entry
+    /// that disappears while it is counted is left out, never refused; a
+    /// pack, which runs once the space has stopped, still refuses it.
+    #[test]
+    fn a_count_leaves_out_what_disappears_while_it_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c", "d"] {
+            std::fs::create_dir(dir.path().join(format!("{name}-dir"))).unwrap();
+            std::fs::write(dir.path().join(format!("{name}-dir/f")), b"data").unwrap();
+            std::fs::write(dir.path().join(name), b"data").unwrap();
+        }
+        let top = tree_dir(dir.path());
+        let mut removed = false;
+        let root = dir.path().to_path_buf();
+        let summary = walk::visit_counting(top.as_fd(), WIDE, &mut |entry| {
+            if !removed {
+                removed = true;
+                // Everything but what is being visited goes.
+                let seen = entry.path.first().cloned().unwrap_or_default();
+                for name in std::fs::read_dir(&root).unwrap() {
+                    let path = name.unwrap().path();
+                    if path.file_name().map(|n| n.as_encoded_bytes()) != Some(seen.as_slice()) {
+                        if path.is_dir() {
+                            std::fs::remove_dir_all(&path).unwrap();
+                        } else {
+                            std::fs::remove_file(&path).unwrap();
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(summary.entries < 12, "{summary:?}");
+        // What is left is counted by every rule.
+        measure(top.as_fd(), WIDE).unwrap();
     }
 
     /// [R12] Unpacking into a tree the unpacker cannot write is its own

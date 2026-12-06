@@ -746,7 +746,13 @@ kinds, and what a move cannot carry, is in
     backend counts; a `systemd` backend cannot (its helper renames the
     data and does not count it), and then the check is skipped, the
     deployment's log says so, and a `podman` target checks its own room
-    when it takes the data. Then the space stops. The command prints a notice before that. Its
+    when it takes the data; a take without room gives the space back to
+    `systemd`. This departs, for moves from `systemd`, from checking
+    before anything stops (K-15), until the helper counts. The count is
+    an estimate: the bytes of the files and about 5 KiB for each entry.
+    A file of 8 GiB or more, an extended attribute of the `user` or
+    `trusted` namespace and a POSIX ACL are refused by name by a
+    `podman` count, before anything stops. Then the space stops. The command prints a notice before that. Its
     instances drain, and a run that is going is waited for. Requests
     wait meanwhile, and no instance or run of the space starts on either
     backend. A deployment of the space waits until the move has ended.
@@ -764,7 +770,9 @@ kinds, and what a move cannot carry, is in
     active; then the move is finished. The Hub holds such a space at once
     when it starts, and does the work in the background: it does not
     wait for it before it serves the other spaces.
-*   A step on the data that failed in a way that may have changed
+*   A step on the data that failed and removed what it made (no room,
+    its time limit, a refusal of the archive) says so, and the move goes
+    back at once. A step that failed in a way that may have changed
     something is asked again before the move goes back; the same request
     finishes what the step left. Only a step refused before it changed
     anything is passed over. If a step cannot be done at once, the space

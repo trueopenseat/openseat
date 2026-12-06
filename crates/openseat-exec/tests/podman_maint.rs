@@ -1541,9 +1541,11 @@ async fn crossing_in_and_out_mount_one_tree_and_one_operation_directory() {
     let tree = data(&format!("bundles/{}/b1", space()));
     let mut command = vec!["maint", "unpack", &op, &tree, "0", "0"];
     command.extend(limits);
+    // The operation directory is writable: an unpacking that refuses
+    // writes its typed refusal there (C142(5)).
     assert_maint_body(
         &bodies[0],
-        &[bind(&tree, true), bind(&op_dir, false)],
+        &[bind(&tree, true), bind(&op_dir, true)],
         &command,
     );
     assert!(op_dirs(&layout.trees).is_empty(), "removed after");

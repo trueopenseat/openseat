@@ -9,13 +9,18 @@
 //! shim maint remove <parent> <name>
 //! shim maint remove-owned <tree> <uid>
 //! shim maint finish-build <tree>
-//! shim maint pack <tree> <archive> [<limits>]
-//! shim maint unpack <archive> <tree> <uid> <gid> [<limits>]
+//! shim maint pack <tree> <archive> [--move] [<limits>]
+//! shim maint unpack <archive> <tree> <uid> <gid> [--move] [<limits>]
 //! shim maint measure <tree> <answer> [<limits>]
 //! ```
 //!
 //! `<limits>` are `--max-bytes <n>`, `--max-entries <n>` and
 //! `--max-depth <n>`, each at most once; each left out is [`DEFAULT`]'s.
+//! `--move` asks for the rules of a move of a space's data (C142): `pack`
+//! also refuses extended attributes and ACLs by name
+//! (`openseat_shim::archive::Rules::MOVE`), and `unpack` syncs the tree's
+//! file system (`syncfs`) before it answers 0, so that what it made is on
+//! the disk before the Hub removes the other copy.
 //!
 //! The paths are the mounts the Hub gave the container. Each is opened
 //! with `O_NOFOLLOW` on its last part; everything beneath it is reached
@@ -28,6 +33,9 @@
 //! (`content:` or `limit:`). A `pack` whose reading or writing failed for
 //! a reason that is not the tree's answers [`PACK_FAULT`] 6, or
 //! [`PACK_NO_SPACE`] 7 for a full disk, and writes no refusal (C139(4)).
+//! `unpack` answers the same way (C142(5)): a refusal of the archive 1,
+//! with `refusal` beside the archive; a fault of its own writing 6; a full
+//! disk 7.
 //!
 //! The checks answer with statuses of their own (C122(7), C127(3)), each
 //! said on standard error but 0: [`AS_ASKED`] 0, [`NOTHING`] 3 (there is
@@ -63,12 +71,14 @@
 //! records are gone, found by ownership (4.3-F). Every other entry is
 //! left; each one removed is named on standard error.
 //!
-//! `measure` walks the tree by the archive's rules and changes nothing: it
-//! writes `<bytes> <entries>` (the bytes of its regular files, its entries
-//! but the top) into the new file `<answer>`, for the Hub, which checks
-//! the free space a move needs before anything stops (4.3-K, K-15). A tree
-//! the archive would refuse is answered 1, its refusal written into
-//! `refusal` beside `<answer>` as `pack` writes it.
+//! `measure` walks the tree by every rule `pack --move` applies and
+//! changes nothing (`openseat_shim::archive::measure`): it writes
+//! `<bytes> <entries>` (the bytes of its regular files, its entries but
+//! the top) into the new file `<answer>`, for the Hub, which checks the
+//! free space a move needs before anything stops (4.3-K, C142(3), (6)).
+//! The space may still run: an entry that disappears while it is counted
+//! is left out. A tree the archive would refuse is answered 1, its refusal
+//! written into `refusal` beside `<answer>` as `pack` writes it.
 
 use openseat_shim::{Limits, archive, walk};
 use rustix::fs::{FileType, Gid, Mode, OFlags, Uid};
@@ -87,8 +97,16 @@ pub const DEFAULT: Limits = Limits {
 const USAGE: &str = "`maint` takes `empty <tree>`, `clear <tree> [<uid>]`, \
     `mkdir <path> <uid> <gid> <mode>`, `check-dir <path> <uid> <gid> <mode>`, \
     `owns <path> <uid> <gid> [<name> <uid> <gid>]...`, \
-    `remove <parent> <name>`, `finish-build <tree>`, `pack <tree> <archive>` or \
-    `unpack <archive> <tree> <uid> <gid>` or `measure <tree> <answer>`";
+    `remove <parent> <name>`, `finish-build <tree>`, `pack <tree> <archive> [--move]` or \
+    `unpack <archive> <tree> <uid> <gid> [--move]` or `measure <tree> <answer>`";
+
+/// Splits `--move` off the front of the options.
+fn moving(rest: &[OsString]) -> (bool, &[OsString]) {
+    match rest.split_first() {
+        Some((first, rest)) if first == "--move" => (true, rest),
+        _ => (false, rest),
+    }
+}
 
 /// A check's answer: there, as asked.
 pub const AS_ASKED: u8 = 0;
@@ -223,7 +241,10 @@ pub fn run(args: &[OsString]) -> u8 {
             };
         }
         (Some("unpack"), [archive, tree, uid, gid, limits @ ..]) => {
-            unpack(Path::new(archive), Path::new(tree), uid, gid, limits)
+            return match unpack(Path::new(archive), Path::new(tree), uid, gid, limits) {
+                Ok(()) => 0,
+                Err((status, why)) => answer(status, why),
+            };
         }
         (Some("measure"), [tree, out, limits @ ..]) => {
             return match measure(Path::new(tree), Path::new(out), limits) {
@@ -522,6 +543,7 @@ fn finish_build(tree: &Path) -> Result<(), String> {
 fn pack(tree: &Path, archive_path: &Path, rest: &[OsString]) -> Result<(), (u8, String)> {
     use openseat_shim::RefusalKind;
     let failed = |why: String| (1, why);
+    let (moving, rest) = moving(rest);
     let limits = limits(rest).map_err(failed)?;
     let dir = open_dir(tree).map_err(failed)?;
     let (parent, name) = parent_of(archive_path).map_err(failed)?;
@@ -540,7 +562,12 @@ fn pack(tree: &Path, archive_path: &Path, rest: &[OsString]) -> Result<(), (u8, 
     rustix::fs::fchmod(&fd, Mode::from_bits_truncate(0o644))
         .map_err(|e| (PACK_FAULT, format!("cannot give the archive its mode: {e}")))?;
     let mut out = std::io::BufWriter::new(std::fs::File::from(fd));
-    let packed = archive::pack(dir.as_fd(), &mut out, limits);
+    let rules = if moving {
+        archive::Rules::MOVE
+    } else {
+        archive::Rules::TREE
+    };
+    let packed = archive::pack_by(dir.as_fd(), &mut out, limits, rules);
     drop(out);
     let Err(refusal) = packed else {
         return Ok(());
@@ -586,7 +613,7 @@ fn measure(tree: &Path, answer_path: &Path, rest: &[OsString]) -> Result<(), (u8
     let limits = limits(rest).map_err(failed)?;
     let dir = open_dir(tree).map_err(failed)?;
     let (parent, name) = parent_of(answer_path).map_err(failed)?;
-    let summary = match walk::check(dir.as_fd(), limits) {
+    let summary = match archive::measure(dir.as_fd(), limits) {
         Ok(summary) => summary,
         Err(refusal) => {
             let field = match refusal.kind {
@@ -622,32 +649,67 @@ fn measure(tree: &Path, answer_path: &Path, rest: &[OsString]) -> Result<(), (u8
     })
 }
 
+/// Unpacks the archive into the tree, giving every entry to `<uid>` and
+/// `<gid>`. A refusal of the archive is answered 1 and written beside the
+/// archive as `refusal`, as `pack` writes one; a fault of this side's
+/// writing is [`PACK_FAULT`], a full disk [`PACK_NO_SPACE`] (C142(5)).
+/// With `--move`, the tree's file system is synced before it answers 0.
 fn unpack(
     archive_path: &Path,
     tree: &Path,
     uid: &OsString,
     gid: &OsString,
     rest: &[OsString],
-) -> Result<(), String> {
-    let uid: u32 = number(uid, "the user")?;
-    let gid: u32 = number(gid, "the group")?;
-    let limits = limits(rest)?;
+) -> Result<(), (u8, String)> {
+    use openseat_shim::RefusalKind;
+    let failed = |why: String| (1, why);
+    let uid: u32 = number(uid, "the user").map_err(failed)?;
+    let gid: u32 = number(gid, "the group").map_err(failed)?;
+    let (moving, rest) = moving(rest);
+    let limits = limits(rest).map_err(failed)?;
     let flags =
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-    let fd = rustix::fs::open(archive_path, flags, Mode::empty())
-        .map_err(|e| format!("cannot open the archive {}: {e}", archive_path.display()))?;
-    let stat = rustix::fs::fstat(&fd).map_err(|e| format!("cannot look at the archive: {e}"))?;
+    let fd = rustix::fs::open(archive_path, flags, Mode::empty()).map_err(|e| {
+        failed(format!(
+            "cannot open the archive {}: {e}",
+            archive_path.display()
+        ))
+    })?;
+    let stat =
+        rustix::fs::fstat(&fd).map_err(|e| failed(format!("cannot look at the archive: {e}")))?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        return Err(format!(
+        return Err(failed(format!(
             "the archive {} is not a regular file",
             archive_path.display()
-        ));
+        )));
     }
-    let dir = open_dir(tree)?;
+    let dir = open_dir(tree).map_err(failed)?;
     let mut input = std::io::BufReader::new(std::fs::File::from(fd));
-    archive::unpack_as(&mut input, dir.as_fd(), limits, Some((uid, gid)))
-        .map(|_| ())
-        .map_err(|r| r.to_string())
+    if let Err(refusal) = archive::unpack_as(&mut input, dir.as_fd(), limits, Some((uid, gid))) {
+        let field = match refusal.kind {
+            RefusalKind::Content => archive::REFUSED_CONTENT,
+            RefusalKind::Limit => archive::REFUSED_LIMIT,
+            RefusalKind::Io => return Err((PACK_FAULT, refusal.to_string())),
+            RefusalKind::NoSpace => return Err((PACK_NO_SPACE, refusal.to_string())),
+        };
+        if let Ok((parent, _)) = parent_of(archive_path) {
+            write_refusal(&parent, field, &refusal);
+        }
+        return Err((1, refusal.to_string()));
+    }
+    if moving {
+        rustix::fs::syncfs(&dir).map_err(|e| {
+            let status = match RefusalKind::of_errno(e) {
+                RefusalKind::NoSpace => PACK_NO_SPACE,
+                _ => PACK_FAULT,
+            };
+            (
+                status,
+                format!("cannot sync what was unpacked into {}: {e}", tree.display()),
+            )
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

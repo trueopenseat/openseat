@@ -304,6 +304,9 @@ struct Lifetimes {
     removing: BTreeMap<SpaceId, usize>,
     /// Spaces an operation of a move works on now (4.3-K): one at a time.
     moving: BTreeSet<SpaceId>,
+    /// For tests: the Hub's next removals of a move's neutral form stop
+    /// after this many entries, as one cut off by a stop or its bound.
+    cut_hub_removal: Option<u64>,
     /// The host id each instance's socket belongs to.
     owners: HashMap<InstanceId, u32>,
     /// Each container's cgroup as Podman reported it, checked below the
@@ -2851,11 +2854,15 @@ impl Backend for PodmanBackend {
     }
 
     async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
+        self.not_moving(spec.space_id, "a build for the space")
+            .await?;
         self.prepare_env(spec, log).await
     }
 
     async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
         let live = self.live()?;
+        self.not_moving(spec.space_id, "a start of the space")
+            .await?;
         let name = container_name(&spec.instance_id);
         {
             let mut lifetimes = lock(&self.lifetimes);
@@ -2992,6 +2999,8 @@ impl Backend for PodmanBackend {
         let live = self.live()?;
         // A removal is whole (C137(3)).
         self.not_removing(space)?;
+        self.not_moving(space, "the preparation of the space's data")
+            .await?;
         let (uid, _) = self.space_ids(&live, space).await?;
         self.not_removing(space)?;
         trees::prepare_space(&live.maint, space, uid)
@@ -3017,7 +3026,14 @@ impl Backend for PodmanBackend {
         }
         *lock(&self.lifetimes).removing.entry(space).or_insert(0) += 1;
         let _mark = Removing(&self.lifetimes, space);
-        self.remove_space_inner(&live, space).await
+        // A move noted here settles first; a note of a space the records
+        // no longer know goes with its data (C142(7)).
+        let noted = self.removal_with_note(space).await?;
+        self.remove_space_inner(&live, space).await?;
+        if noted {
+            self.forget_move_note(space).await?;
+        }
+        Ok(())
     }
 
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
@@ -3209,6 +3225,7 @@ impl Backend for PodmanBackend {
         // The notes of builds are few small files, read as the housekeeping
         // reads them.
         out.extend(self.unreadable_build_notes());
+        out.extend(self.move_notes_to_name().await);
         out
     }
 

@@ -927,6 +927,7 @@ async fn a_source_that_cannot_count_its_data_moves_without_the_check_and_says_so
         .write_space_file(space.id, "notes.txt", "kept data");
     hub.fake.set_counts_data(false);
     b.fake.set_room_for_move(Some(0));
+    let calls_before = hub.fake.calls().len();
     let rebuild = hub
         .deployer
         .start_rebuild(admin, to_b(&["sales"]))
@@ -945,6 +946,18 @@ async fn a_source_that_cannot_count_its_data_moves_without_the_check_and_says_so
             .iter()
             .any(|c| matches!(c, Call::RoomForMove { .. }))
     );
+    // The source was asked to count before anything of the space stopped
+    // (K17): the check is the first step of the move, not a later one.
+    let calls = hub.fake.calls().split_off(calls_before);
+    let counted = calls
+        .iter()
+        .position(|c| matches!(c, Call::SpaceDataSize { space: s } if *s == space.id))
+        .expect("the source was asked to count");
+    let stopped = calls
+        .iter()
+        .position(|c| matches!(c, Call::Stop { .. }))
+        .expect("the space stopped");
+    assert!(counted < stopped, "{calls:?}");
     let lines = hub.log_lines(done.spaces[0].deployment_id.unwrap());
     assert!(
         lines

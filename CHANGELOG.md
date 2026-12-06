@@ -7617,3 +7617,88 @@ point; these are the ones of the lease and the work gate.
   shim: `maint measure`. Unit tests of the note and of the room.
 - No migration, error code, route or table was added: 139 error codes,
   91 routes, 51 tables, 19 migrations.
+
+### Stage 4, piece 4.3-K, after its first review (C142)
+
+- One whole copy at every moment (C142(1)). The note of a `podman` move
+  has two more words: `handed-over` (the neutral form is whole) and
+  `taken` (the space's tree here is whole). Each is written before the
+  side removes the copy it no longer needs; in that state a repeat or an
+  undo only continues the removal and never reads or removes the whole
+  copy. A removal cut off by a stop of the Hub or by its own time limit
+  is continued from the note. A state the note does not explain is an
+  error that names the note and the paths. Before, a take cut off during
+  the removal of the neutral form, then undone, could remove the only
+  copy.
+- Durable before the other copy goes (C142(2)). The hand-over syncs the
+  partial form's file system before the rename; the take's maintenance
+  container syncs the space's tree (`syncfs`) before it answers. The
+  note is written and synced after that, and before any removal.
+- What the archive cannot carry is refused by name (C142(3)). A file of
+  8 GiB or more (`archive::MAX_SIZE`, the most the header holds) is
+  refused, by the count before anything stops and again by the packer;
+  no size is cut any more (`octal` refuses a number that does not fit).
+  An archive with a size the header cannot hold, or that goes on after
+  its end marker, is refused. Moves pack and unpack by `Rules::MOVE`
+  (`shim maint pack|unpack ... --move`): attributes of the `user` and
+  `trusted` namespaces and POSIX ACLs are refused by name in both
+  directions. Other crossings keep `Rules::TREE`. The count
+  (`archive::measure`) applies every rule the packer applies.
+- What is carried (C142(4)): the set-group-id bit of directories, and the
+  times of files, directories and links to the second. Times before 1970
+  and parts of a second are not carried; docs/podman.md says so, and
+  that the helper does not keep a directory's set-group-id bit.
+- A step that cleaned up says so (C142(5)). A hand-over or a take that
+  failed and removed what it made answers a typed refusal (no space as
+  `storage.no_space`, a time limit, or the archive's reason), so that the
+  frame gives the space back at once. The shim's `unpack` writes its
+  refusal and exits 1, 6 for a fault and 7 for no space. An unreadable
+  note is an error naming its path (`backend.runtime_refused`), never
+  read as "nothing changed".
+- The count is an estimate (C142(6)): bytes plus 5 KiB for each entry
+  (`moving::estimate`, `ENTRY_OVERHEAD`), and a file or directory that
+  disappears while it is counted is left out. The time limit of a
+  crossing grows with it (`moving::move_limit`). From `systemd`, the take
+  checks its room and a refusal gives the space back: a stated departure
+  from K-15 until the helper counts (docs/podman.md, docs/cli.md).
+- The kind holds what the frame holds (C142(7)). While a note of a
+  space's move exists, the `podman` kind refuses a start, a run, a build,
+  the preparation of the data and the removal of that space, across a
+  restart of the Hub. `space_data_size` refuses too, as
+  `space_data_empty` does. A note of a space that no longer exists is
+  named by `check` and removed by the space's removal. The notes'
+  directory must be the Hub's user's with mode 0700, and a note is read
+  with a bound. `Backends::space_data_size_on` and `room_for_move_on`
+  wait behind the work gate as the other steps of a move do.
+- The removal's maintenance container still mounts the kind's whole
+  `data/spaces`: a tree cannot be removed through a mount of itself. This
+  is stated in docs/podman.md.
+- The real test (C142(8)). `tests/e2e_move.rs` adds a failure of the
+  deployment after the take in both directions (the application refuses
+  to start on the side a file `fail-at` names), so the give-back runs
+  from `podman` and from `systemd` (MOVE-FAIL-DEPLOY-PODMAN,
+  MOVE-FAIL-DEPLOY-SYSTEMD); a stop of the Hub in the middle of a move
+  with a file of 300 MiB, the cut step repeated after the start
+  (MOVE-RESTART); the times of entries in the compared tree; a check
+  after each move that nothing is left in the Hub's data directory, on
+  the `systemd` side and on the `podman` side (asked of the script, which
+  looks as root). MOVE-FAIL-TAKE must name `second-name`. Every move and
+  CLI call has a bound of time. The section `MOVE` of
+  `tests/research/podman-43f.sh` runs the helper as a unit named for the
+  run and fails if another process listens on the helper's socket, runs
+  the test in a scope of its own stopped at a bound, answers the test's
+  questions about the `podman` side, stops only this run's units, leaves
+  shared runtime directories as they are, and removes the containers of
+  its Hub and its spaces' data after the run (MOVE-CLEAN).
+- New tests: on the fake Podman, a removal cut off after each entry in
+  turn, then repeated and undone, keeps the whole copy; the crossings of
+  a move are asked with `--move`; a crossing that cleaned up answers a
+  typed refusal; an unreadable note is named and never read as nothing
+  changed; while a note is there nothing of the space starts or is
+  removed. In the shim: a sparse file of 8 GiB refused by name, input
+  after the end refused, a directory's set-group-id bit and every
+  entry's time carried, attributes and ACLs refused by name, a count
+  that leaves out what disappears. In the deployer: the count comes
+  before the first stop.
+- No migration, error code, route or table was added: 139 error codes,
+  91 routes, 51 tables, 19 migrations.

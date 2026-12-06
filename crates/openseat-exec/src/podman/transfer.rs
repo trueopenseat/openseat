@@ -1025,12 +1025,21 @@ pub fn remove_hub_tree(path: &Path, limits: Limits) -> io::Result<()> {
     }
 }
 
-/// What the Hub's own tree `path` holds, by the archive's rules and within
-/// `limits`, changing nothing: what [`from_hub`] would write, or its
-/// refusal, which names the entry.
+/// What the Hub's own tree `path` holds, by every rule of the archive of
+/// a move and within `limits`, changing nothing: what [`from_hub_by`]
+/// would write with [`archive::Rules::MOVE`], or its refusal, which names
+/// the entry (C142(3)).
 pub fn measure_hub_tree(path: &Path, limits: Limits) -> Result<Summary, TransferError> {
     let source = open_dir_no_links(path)?;
-    walk::check(source.as_fd(), limits).map_err(TransferError::Refused)
+    archive::measure(source.as_fd(), limits).map_err(TransferError::Refused)
+}
+
+/// Syncs the file system of the Hub's own directory `path` (`syncfs`):
+/// what was written into it is on the disk before another copy goes
+/// (C142(2)).
+pub fn sync_hub_tree(path: &Path) -> io::Result<()> {
+    let dir = open_dir_no_links(path)?;
+    rustix::fs::syncfs(&dir).map_err(|e| context(format_args!("cannot sync {}", path.display()), e))
 }
 
 /// Into the runtime's tree (C90): writes the Hub's tree `tree` as the one
@@ -1039,6 +1048,16 @@ pub fn measure_hub_tree(path: &Path, limits: Limits) -> Result<Summary, Transfer
 /// Hub's own, opened without following a link in any component. A refused
 /// tree leaves no archive.
 pub fn from_hub(op: &OpDir, tree: &Path, limits: Limits) -> Result<Summary, TransferError> {
+    from_hub_by(op, tree, limits, archive::Rules::TREE)
+}
+
+/// As [`from_hub`], refusing also what `rules` name.
+pub fn from_hub_by(
+    op: &OpDir,
+    tree: &Path,
+    limits: Limits,
+    rules: archive::Rules,
+) -> Result<Summary, TransferError> {
     let source = open_dir_no_links(tree)?;
     let fd = open_beneath(
         op.dir.as_fd(),
@@ -1055,8 +1074,8 @@ pub fn from_hub(op: &OpDir, tree: &Path, limits: Limits) -> Result<Summary, Tran
     let written = (|| {
         rustix::fs::fchmod(&fd, Mode::from_bits_truncate(ARCHIVE_MODE)).map_err(io::Error::from)?;
         let mut out = BufWriter::new(std::fs::File::from(fd));
-        let summary =
-            archive::pack(source.as_fd(), &mut out, limits).map_err(TransferError::Refused)?;
+        let summary = archive::pack_by(source.as_fd(), &mut out, limits, rules)
+            .map_err(TransferError::Refused)?;
         let file = out
             .into_inner()
             .map_err(|e| TransferError::Io(e.into_error()))?;

@@ -1193,16 +1193,22 @@ impl Backends {
 
     /// What the space's data holds on the backend `name`, in bytes, when
     /// that kind can count it while the space runs (4.3-K, K-15); `None`
-    /// when it cannot. Works on a stopped backend: it changes nothing.
+    /// when it cannot. Works on a stopped backend: it changes nothing. A
+    /// step of a move, it begins only while the Hub may work (C58(2)).
     pub async fn space_data_size_on(&self, name: &str, space: SpaceId) -> Result<Option<u64>> {
-        self.named(name)?.backend.space_data_size(space).await
+        let named = self.named(name)?;
+        self.may_begin("a move's count of a space's data", &named.name)?;
+        named.backend.space_data_size(space).await
     }
 
     /// Whether the backend `name` has the room a move of `bytes` of data
     /// needs for its copies: `storage.no_space` when not (4.3-K, K-15).
-    /// Changes nothing.
+    /// Changes nothing; a step of a move, it begins only while the Hub may
+    /// work (C58(2)).
     pub async fn room_for_move_on(&self, name: &str, bytes: u64) -> Result<()> {
-        self.named(name)?.backend.room_for_move(bytes).await
+        let named = self.named(name)?;
+        self.may_begin("a move's look at a backend's free space", &named.name)?;
+        named.backend.room_for_move(bytes).await
     }
 
     /// Has the backend `name` hand the space's data to the Hub's user. The

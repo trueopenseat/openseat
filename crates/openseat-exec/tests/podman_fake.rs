@@ -143,6 +143,10 @@ struct Knobs {
     ignores_term: bool,
     /// A maintenance `remove` of a space's data directory leaves it.
     space_dirs_stay: bool,
+    /// A maintenance `remove` of a space's data directory removes this
+    /// many entries of it, deepest first, and fails: one cut off by its
+    /// time limit or a stop (C142(1)).
+    space_removal_cut: Option<u64>,
     /// A socket directory `(run_h, name, runtime, host)` that appears,
     /// given to `host`, while a removal's `remove-owned` runs: after the
     /// removal's first look, before its second.
@@ -232,6 +236,7 @@ impl Default for Knobs {
             scopes_hidden: false,
             ignores_term: false,
             space_dirs_stay: false,
+            space_removal_cut: None,
             appears_during_removal: None,
             selftest_says: Some("Python 3.12.3".into()),
             image_arch: runtime_arch(),
@@ -645,7 +650,11 @@ fn limits_of(args: &[String], index: usize) -> openseat_shim::Limits {
         max_entries: u64::MAX,
         max_depth: openseat_shim::DEPTH_CEILING,
     };
-    let mut rest = args.get(index..).unwrap_or(&[]).iter();
+    let mut rest = args
+        .get(index..)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|a| *a != "--move");
     while let (Some(flag), Some(value)) = (rest.next(), rest.next()) {
         match flag.as_str() {
             "--max-bytes" => limits.max_bytes = value.parse().unwrap(),
@@ -675,6 +684,39 @@ fn fake_refusal(beside: &Path, refusal: &openseat_shim::Refusal) -> i64 {
     1
 }
 
+/// Removes at most `entries` entries of the tree `dir`, deepest first:
+/// a maintenance removal cut off (C142(1)).
+fn cut_removal(dir: &Path, entries: u64) {
+    fn walk(dir: &Path, left: &mut u64) {
+        let Ok(listed) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut names: Vec<_> = listed.map(|e| e.unwrap().path()).collect();
+        names.sort();
+        for name in names {
+            if *left == 0 {
+                return;
+            }
+            if std::fs::symlink_metadata(&name)
+                .unwrap()
+                .file_type()
+                .is_dir()
+            {
+                walk(&name, left);
+                if *left == 0 {
+                    return;
+                }
+                std::fs::remove_dir(&name).unwrap();
+            } else {
+                std::fs::remove_file(&name).unwrap();
+            }
+            *left -= 1;
+        }
+    }
+    let mut left = entries;
+    walk(dir, &mut left);
+}
+
 /// Maintenance of a space's data tree (4.3-K), on the real host tree
 /// under the kind's data root, as the shim would do it (owners aside: the
 /// test's user owns every entry): `empty`, `pack`, `measure` and
@@ -697,11 +739,17 @@ fn fake_space_tree(args: &[String], data_root: &Path) -> Option<i64> {
                 return Some(1);
             };
             let mut out = std::fs::File::create(&archive).unwrap();
+            let rules = if args.iter().any(|a| a == "--move") {
+                openseat_shim::archive::Rules::MOVE
+            } else {
+                openseat_shim::archive::Rules::TREE
+            };
             Some(
-                match openseat_shim::archive::pack(
+                match openseat_shim::archive::pack_by(
                     std::os::fd::AsFd::as_fd(&dir),
                     &mut out,
                     limits_of(args, 4),
+                    rules,
                 ) {
                     Ok(_) => 0,
                     Err(refusal) => {
@@ -718,8 +766,10 @@ fn fake_space_tree(args: &[String], data_root: &Path) -> Option<i64> {
                 return Some(1);
             };
             Some(
-                match openseat_shim::walk::check(std::os::fd::AsFd::as_fd(&dir), limits_of(args, 4))
-                {
+                match openseat_shim::archive::measure(
+                    std::os::fd::AsFd::as_fd(&dir),
+                    limits_of(args, 4),
+                ) {
                     Ok(summary) => {
                         std::fs::write(&answer, format!("{} {}\n", summary.bytes, summary.entries))
                             .unwrap();
@@ -742,7 +792,8 @@ fn fake_space_tree(args: &[String], data_root: &Path) -> Option<i64> {
                     limits_of(args, 6),
                 ) {
                     Ok(_) => 0,
-                    Err(_) => 1,
+                    // As the shim's `maint unpack` answers (C142(5)).
+                    Err(refusal) => fake_refusal(&archive, &refusal),
                 },
             )
         }
@@ -1317,6 +1368,16 @@ impl Fake {
                                             {
                                                 world.runs_removed.insert(args[3].clone());
                                                 0
+                                            }
+                                            ("remove", Some(tree))
+                                                if *tree == spaces
+                                                    && knobs_now.space_removal_cut.is_some() =>
+                                            {
+                                                cut_removal(
+                                                    &host_of(data_root, tree).join(&args[3]),
+                                                    knobs_now.space_removal_cut.unwrap_or(0),
+                                                );
+                                                1
                                             }
                                             ("remove", Some(tree)) if *tree == spaces => {
                                                 if !knobs_now.space_dirs_stay {
@@ -6628,7 +6689,12 @@ async fn a_space_with_data_is_handed_over_and_taken_with_its_modes_and_links() {
     let wanted = shape(&tree);
     assert!(!backend.space_data_empty(space).await.unwrap());
     let bytes = backend.space_data_size(space).await.unwrap().unwrap();
-    assert_eq!(bytes, "only mine#!/bin/sh\nnested".len() as u64);
+    // Its files' bytes, and the archive's and the file system's room for
+    // each of its 8 entries (C142(6)).
+    assert_eq!(
+        bytes,
+        "only mine#!/bin/sh\nnested".len() as u64 + 8 * (1024 + 4096)
+    );
     backend.room_for_move(bytes).await.unwrap();
     let no_room = backend.room_for_move(u64::MAX / 4).await.unwrap_err();
     assert_eq!(no_room.code, ErrorCode::StorageNoSpace, "{no_room}");
@@ -6838,9 +6904,9 @@ async fn what_a_move_cannot_carry_is_refused_by_name_and_nothing_changes() {
     assert_eq!(shape(&tree), wanted);
     assert!(!neutral(&place, space).exists());
     let moving = place.settings.layout.moving_dir();
-    assert_eq!(
-        std::fs::read_dir(&moving).unwrap().count(),
-        0,
+    // Refused by the count before anything was made: no partial form.
+    assert!(
+        !moving.exists() || std::fs::read_dir(&moving).unwrap().count() == 0,
         "no partial form left"
     );
     assert!(!move_note(&place, space).exists());
@@ -6868,6 +6934,30 @@ async fn what_a_move_cannot_carry_is_refused_by_name_and_nothing_changes() {
         assert_eq!(shape(&form), before, "{what}");
         assert!(!space_tree(&place, space).exists(), "{what}");
         assert!(!move_note(&place, space).exists(), "{what}");
+    }
+
+    // An extended attribute the archive cannot carry, in both directions
+    // (C142(3)), where the file system has them.
+    let tagged = |path: &Path| {
+        let file = std::fs::File::open(path).unwrap();
+        rustix::fs::fsetxattr(&file, "user.origin", b"x", rustix::fs::XattrFlags::empty()).is_ok()
+    };
+    let space = known_space(&place);
+    let form = neutral(&place, space);
+    fill_for_a_move(&form);
+    if tagged(&form.join("private.txt")) {
+        let e = backend.take_space(space).await.unwrap_err();
+        assert!(refused(&e) && e.message.contains("user.origin"), "{e}");
+        assert!(!space_tree(&place, space).exists());
+        let space = known_space(&place);
+        backend.prepare_space(space).await.unwrap();
+        fill_for_a_move(&space_tree(&place, space));
+        assert!(tagged(&space_tree(&place, space).join("private.txt")));
+        let e = backend.space_data_size(space).await.unwrap_err();
+        assert!(refused(&e) && e.message.contains("user.origin"), "{e}");
+        let e = backend.hand_over_space(space).await.unwrap_err();
+        assert!(refused(&e) && e.message.contains("user.origin"), "{e}");
+        assert!(!neutral(&place, space).exists());
     }
 
     // A neutral form that is a link is not a handed-over directory.
@@ -6943,4 +7033,306 @@ async fn a_container_or_a_noted_run_of_the_space_holds_its_move() {
     std::fs::remove_dir_all(&note).unwrap();
     backend.hand_over_space(space).await.unwrap();
     assert!(neutral(&place, space).join("kept.txt").exists());
+}
+
+/// Writes a note of a move by hand, as a crash would leave one: the
+/// notes' directory 0700, the word.
+fn noted(place: &Place, space: SpaceId, word: &str) {
+    use std::os::unix::fs::DirBuilderExt;
+    let note = move_note(place, space);
+    let dir = note.parent().unwrap();
+    if !dir.exists() {
+        std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+    }
+    std::fs::write(note, word).unwrap();
+}
+
+fn note_says(place: &Place, space: SpaceId) -> Option<String> {
+    std::fs::read_to_string(move_note(place, space)).ok()
+}
+
+/// [4.3-K] C142(1), K1: a removal of the copy a side no longer needs, cut
+/// off after any number of its entries (a stop of the Hub, or its own
+/// bound), never costs the whole copy. A take cut off while it removes
+/// the neutral form has noted `taken`: asked again it only finishes the
+/// removal, and an undo (a hand-over) gives back the whole data. A
+/// hand-over cut off while maintenance removes the space's tree has noted
+/// `handed-over`: asked again it finishes, and an undo (a take) takes the
+/// whole neutral form back. Mutation caught: the take's note left at
+/// `take` while the neutral form is removed (the repeat then removes the
+/// whole copy here and takes the half-removed form).
+#[tokio::test]
+async fn a_removal_cut_off_after_any_entry_keeps_the_whole_copy() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let wanted = {
+        let probe = tempfile::tempdir().unwrap();
+        fill_for_a_move(probe.path());
+        shape(probe.path())
+    };
+    let entries = wanted.len() as u64;
+    for cut in 0..=entries {
+        for undo in [false, true] {
+            // Into `podman`: the take's removal of the neutral form is cut.
+            let space = known_space(&place);
+            fill_for_a_move(&neutral(&place, space));
+            backend.cut_hub_removals_after(Some(cut));
+            let e = backend.take_space(space).await.unwrap_err();
+            backend.cut_hub_removals_after(None);
+            assert!(
+                !matches!(
+                    backend_error(&e),
+                    Some(
+                        openseat_exec::error::Error::Refused(_)
+                            | openseat_exec::error::Error::NotFound(_)
+                    )
+                ),
+                "cut at {cut}: a cut removal is never \"nothing changed\": {e}"
+            );
+            assert_eq!(
+                note_says(&place, space).as_deref(),
+                Some("taken"),
+                "cut at {cut}"
+            );
+            assert_eq!(shape(&space_tree(&place, space)), wanted, "cut at {cut}");
+            if undo {
+                backend.hand_over_space(space).await.unwrap();
+                assert_eq!(shape(&neutral(&place, space)), wanted, "undo, cut at {cut}");
+                assert!(!space_tree(&place, space).exists(), "undo, cut at {cut}");
+            } else {
+                backend.take_space(space).await.unwrap();
+                assert_eq!(shape(&space_tree(&place, space)), wanted, "cut at {cut}");
+                assert!(!neutral(&place, space).exists(), "cut at {cut}");
+            }
+            assert_eq!(note_says(&place, space), None, "cut at {cut}");
+
+            // Out of `podman`: maintenance's removal of the tree is cut.
+            let space = known_space(&place);
+            backend.prepare_space(space).await.unwrap();
+            fill_for_a_move(&space_tree(&place, space));
+            place.fake.set(|k| k.space_removal_cut = Some(cut));
+            backend.hand_over_space(space).await.unwrap_err();
+            place.fake.set(|k| k.space_removal_cut = None);
+            assert_eq!(
+                note_says(&place, space).as_deref(),
+                Some("handed-over"),
+                "cut at {cut}"
+            );
+            assert_eq!(shape(&neutral(&place, space)), wanted, "cut at {cut}");
+            if undo {
+                backend.take_space(space).await.unwrap();
+                assert_eq!(
+                    shape(&space_tree(&place, space)),
+                    wanted,
+                    "undo, cut at {cut}"
+                );
+                assert!(!neutral(&place, space).exists(), "undo, cut at {cut}");
+            } else {
+                backend.hand_over_space(space).await.unwrap();
+                assert_eq!(shape(&neutral(&place, space)), wanted, "cut at {cut}");
+                assert!(!space_tree(&place, space).exists(), "cut at {cut}");
+            }
+            assert_eq!(note_says(&place, space), None, "cut at {cut}");
+        }
+    }
+}
+
+/// [4.3-K] C142(2), K3: the take's unpacking is asked to sync what it made
+/// (`--move`) before the take notes `taken`, and the hand-over's packing
+/// is asked by the rules of a move.
+#[tokio::test]
+async fn a_move_s_crossings_are_asked_by_the_rules_of_a_move() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let space = known_space(&place);
+    fill_for_a_move(&neutral(&place, space));
+    backend.take_space(space).await.unwrap();
+    backend.hand_over_space(space).await.unwrap();
+    let started = place.fake.world.lock().unwrap().maint_started.clone();
+    let unpack = started
+        .iter()
+        .find(|c| c.starts_with("maint unpack"))
+        .unwrap();
+    assert!(unpack.contains(" --move"), "{unpack}");
+    let pack = started
+        .iter()
+        .find(|c| c.starts_with("maint pack"))
+        .unwrap();
+    assert!(pack.contains(" --move"), "{pack}");
+    let measured = started.iter().position(|c| c.starts_with("maint measure"));
+    let packed = started.iter().position(|c| c.starts_with("maint pack"));
+    assert!(measured < packed, "the count comes first: {started:?}");
+}
+
+/// [4.3-K] C142(5), K4: a crossing that failed and removed what it made
+/// answers a typed refusal, so that the frame gives the space back: a
+/// full disk in the take's unpacking or the hand-over's packing, and a
+/// fault of maintenance's own writing. Nothing is left: no note, no
+/// partial copy, the whole copy as it was.
+#[tokio::test]
+async fn a_crossing_that_cleaned_up_after_itself_is_a_typed_refusal() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let refused = |e: &openseat_types::error::Error| {
+        matches!(
+            backend_error(e),
+            Some(openseat_exec::error::Error::Refused(_))
+        )
+    };
+    for (status, words) in [
+        (
+            openseat_shim::archive::PACK_NO_SPACE,
+            "the disk or a quota is full",
+        ),
+        (
+            openseat_shim::archive::PACK_FAULT,
+            "could not be read or written",
+        ),
+    ] {
+        let space = known_space(&place);
+        let form = neutral(&place, space);
+        fill_for_a_move(&form);
+        let wanted = shape(&form);
+        place.fake.set(|k| {
+            k.maint_status.insert("unpack".into(), i64::from(status));
+        });
+        let e = backend.take_space(space).await.unwrap_err();
+        place.fake.set(|k| k.maint_status.clear());
+        assert!(refused(&e) && e.message.contains(words), "{status}: {e}");
+        assert_eq!(shape(&form), wanted);
+        assert!(!space_tree(&place, space).exists());
+        assert_eq!(note_says(&place, space), None);
+
+        let space = known_space(&place);
+        backend.prepare_space(space).await.unwrap();
+        let tree = space_tree(&place, space);
+        fill_for_a_move(&tree);
+        place.fake.set(|k| {
+            k.maint_status.insert("pack".into(), i64::from(status));
+        });
+        let e = backend.hand_over_space(space).await.unwrap_err();
+        place.fake.set(|k| k.maint_status.clear());
+        assert!(refused(&e) && e.message.contains(words), "{status}: {e}");
+        assert_eq!(shape(&tree), wanted);
+        assert!(!neutral(&place, space).exists());
+        assert_eq!(note_says(&place, space), None);
+    }
+}
+
+/// [4.3-K] C142(5), (7), K7, K13: a note that cannot be read is an error
+/// naming its path, never a refusal read as "nothing changed", and
+/// `unreadable_notes` names it; so is a notes' directory open to others.
+#[tokio::test]
+async fn an_unreadable_note_is_named_and_never_read_as_nothing_changed() {
+    if as_root() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let place = Place::new();
+    let backend = established(&place).await;
+    let space = known_space(&place);
+    fill_for_a_move(&neutral(&place, space));
+    noted(&place, space, "half-written");
+    let path = move_note(&place, space).display().to_string();
+    for e in [
+        backend.hand_over_space(space).await.unwrap_err(),
+        backend.take_space(space).await.map(drop).unwrap_err(),
+        backend.space_data_empty(space).await.map(drop).unwrap_err(),
+        backend.space_data_size(space).await.map(drop).unwrap_err(),
+    ] {
+        assert!(
+            !matches!(
+                backend_error(&e),
+                Some(
+                    openseat_exec::error::Error::Refused(_)
+                        | openseat_exec::error::Error::NotFound(_)
+                )
+            ),
+            "{e}"
+        );
+        assert!(e.message.contains(&path), "{e}");
+    }
+    let named = backend.unreadable_notes().await;
+    assert!(named.iter().any(|n| n.contains(&path)), "{named:?}");
+    // A directory of notes open to others is not read.
+    std::fs::write(move_note(&place, space), "take").unwrap();
+    let dir = move_note(&place, space).parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let e = backend.take_space(space).await.unwrap_err();
+    assert!(e.message.contains("mode 0700"), "{e}");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // A long note is read only to its bound, and is not a word.
+    std::fs::write(move_note(&place, space), "take".repeat(100)).unwrap();
+    let e = backend.take_space(space).await.unwrap_err();
+    assert!(e.message.contains("holds none of"), "{e}");
+}
+
+/// [4.3-K] C142(7), K11, K12, K16: while a note of a move of a space is
+/// there, the kind itself refuses its starts, the preparation of its data
+/// and its count, and its removal while the space exists, also after a
+/// restart (a new backend over the same directories). A note of a space
+/// that no longer exists is named, and the space's removal removes it.
+#[tokio::test]
+async fn while_a_move_is_noted_nothing_of_the_space_starts_or_is_removed() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let spec = place.spec(Network::Deny);
+    let space = spec.space_id;
+    place.records.set_space(space, "pod");
+    noted(&place, space, "taken");
+    // A restart: a new backend over the same directories.
+    drop(backend);
+    let backend = established(&place).await;
+    let e = backend.start(spec.clone()).await.unwrap_err();
+    assert!(e.message.contains("not settled"), "{e}");
+    let e = backend.prepare_space(space).await.unwrap_err();
+    assert!(e.message.contains("not settled"), "{e}");
+    let e = backend.space_data_size(space).await.unwrap_err();
+    assert!(e.message.contains("not finished"), "{e}");
+    let e = backend.remove_space(space).await.unwrap_err();
+    assert!(
+        matches!(
+            backend_error(&e),
+            Some(openseat_exec::error::Error::Busy(_))
+        ),
+        "{e}"
+    );
+    assert!(move_note(&place, space).exists());
+    assert!(
+        !place
+            .fake
+            .world
+            .lock()
+            .unwrap()
+            .maint_started
+            .iter()
+            .any(|c| c.contains(&space.to_string())),
+        "nothing of the space was begun"
+    );
+
+    // The space is deleted: its note is named, and its removal removes it.
+    place.records.delete_space(space);
+    let named = backend.unreadable_notes().await;
+    let path = move_note(&place, space).display().to_string();
+    assert!(
+        named
+            .iter()
+            .any(|n| n.contains(&path) && n.contains("no longer exists")),
+        "{named:?}"
+    );
+    backend.remove_space(space).await.unwrap();
+    assert!(!move_note(&place, space).exists());
+    assert!(backend.unreadable_notes().await.is_empty());
 }

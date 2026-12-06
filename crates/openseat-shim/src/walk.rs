@@ -199,6 +199,9 @@ impl Allow {
 
 struct Walk<'f> {
     allow: Allow,
+    /// A count while the tree may change: an entry gone, or swapped,
+    /// meanwhile is left out instead of refused.
+    counting: bool,
     limits: Limits,
     device: u64,
     path: Vec<Vec<u8>>,
@@ -216,11 +219,32 @@ pub(crate) fn visit(
     visit_allowing(tree, limits, Allow::NONE, visit)
 }
 
+/// As [`visit`], for a count while the tree may still change (a running
+/// space's data): an entry that disappears, or is swapped, while it is
+/// read is left out instead of refused (C142(6)).
+pub(crate) fn visit_counting(
+    tree: BorrowedFd<'_>,
+    limits: Limits,
+    visit: &mut dyn FnMut(&Entry<'_>) -> Result<(), Refusal>,
+) -> Result<Summary, Refusal> {
+    walk_tree(tree, limits, Allow::NONE, true, visit)
+}
+
 /// As [`visit`], accepting what `allow` names beyond the rules.
 fn visit_allowing(
     tree: BorrowedFd<'_>,
     limits: Limits,
     allow: Allow,
+    visit: &mut dyn FnMut(&Entry<'_>) -> Result<(), Refusal>,
+) -> Result<Summary, Refusal> {
+    walk_tree(tree, limits, allow, false, visit)
+}
+
+fn walk_tree(
+    tree: BorrowedFd<'_>,
+    limits: Limits,
+    allow: Allow,
+    counting: bool,
     visit: &mut dyn FnMut(&Entry<'_>) -> Result<(), Refusal>,
 ) -> Result<Summary, Refusal> {
     let top = rustix::fs::fstat(tree).map_err(|e| {
@@ -231,6 +255,7 @@ fn visit_allowing(
     }
     let mut walk = Walk {
         allow,
+        counting,
         limits,
         device: top.st_dev,
         path: Vec::new(),
@@ -247,7 +272,12 @@ impl Walk<'_> {
     }
 
     fn dir(&mut self, dir: BorrowedFd<'_>, depth: u32) -> Result<(), Refusal> {
-        let mut names = Dir::read_from(dir).map_err(|e| {
+        let mut names = match Dir::read_from(dir) {
+            // A directory removed while it is counted.
+            Err(Errno::NOENT) if self.counting => return Ok(()),
+            other => other,
+        }
+        .map_err(|e| {
             self.refuse(format!("cannot be read: {e}"))
                 .of(RefusalKind::of_errno(e))
         })?;
@@ -291,6 +321,7 @@ impl Walk<'_> {
         }
         let stat = match rustix::fs::statat(parent, name.as_slice(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => stat,
+            Err(Errno::NOENT) if self.counting => return Ok(()),
             Err(Errno::NOENT) => return Err(self.refuse("disappeared while the tree was read")),
             Err(e) => {
                 return Err(self
@@ -305,20 +336,29 @@ impl Walk<'_> {
                 if stat.st_dev != self.device || is_mount_root(parent, &name) {
                     return Err(self.refuse("is a mount point"));
                 }
-                let child = rustix::fs::openat(parent, name.as_slice(), DIR_FLAGS, Mode::empty())
-                    .map_err(|e| match e {
-                    Errno::LOOP | Errno::NOTDIR | Errno::NOENT => {
-                        self.refuse("was swapped for something else while the tree was read")
+                let child =
+                    match rustix::fs::openat(parent, name.as_slice(), DIR_FLAGS, Mode::empty()) {
+                        Err(Errno::LOOP | Errno::NOTDIR | Errno::NOENT) if self.counting => {
+                            return Ok(());
+                        }
+                        other => other,
                     }
-                    e => self
-                        .refuse(format!("cannot be opened: {e}"))
-                        .of(RefusalKind::of_errno(e)),
-                })?;
+                    .map_err(|e| match e {
+                        Errno::LOOP | Errno::NOTDIR | Errno::NOENT => {
+                            self.refuse("was swapped for something else while the tree was read")
+                        }
+                        e => self
+                            .refuse(format!("cannot be opened: {e}"))
+                            .of(RefusalKind::of_errno(e)),
+                    })?;
                 let opened = rustix::fs::fstat(&child).map_err(|e| {
                     self.refuse(format!("cannot be looked at: {e}"))
                         .of(RefusalKind::of_errno(e))
                 })?;
                 if !same_file(&stat, &opened) {
+                    if self.counting {
+                        return Ok(());
+                    }
                     return Err(
                         self.refuse("was swapped for something else while the tree was read")
                     );
@@ -408,6 +448,35 @@ pub(crate) fn open_file(entry: &Entry<'_>) -> Result<OwnedFd, Refusal> {
     open_file_allowing(entry, false)
 }
 
+/// As [`open_file`], for a count while the tree may change: `None` when
+/// the file is gone or was swapped for another meanwhile (C142(6)).
+pub(crate) fn open_file_counting(entry: &Entry<'_>) -> Result<Option<OwnedFd>, Refusal> {
+    let file = match rustix::fs::openat(entry.parent, entry.name, FILE_FLAGS, Mode::empty()) {
+        Ok(file) => file,
+        Err(Errno::LOOP | Errno::NOENT | Errno::NXIO) => return Ok(None),
+        Err(e) => {
+            return Err(entry
+                .refuse(format!("cannot be opened: {e}"))
+                .of(RefusalKind::of_errno(e)));
+        }
+    };
+    match rustix::fs::fstat(&file) {
+        Ok(stat) if file_type(&stat) == FileType::RegularFile && same_file(&stat, entry.stat) => {
+            if stat.st_mode & 0o6000 != 0 {
+                return Err(entry.refuse("has a set-user-id or set-group-id bit"));
+            }
+            if stat.st_nlink != 1 {
+                return Err(entry.refuse("has more than one hard link"));
+            }
+            Ok(Some(file))
+        }
+        Ok(_) => Ok(None),
+        Err(e) => Err(entry
+            .refuse(format!("cannot be looked at: {e}"))
+            .of(RefusalKind::of_errno(e))),
+    }
+}
+
 /// As [`open_file`]; with `hard_links`, a file with more than one name is
 /// opened too, and the caller judges its names.
 fn open_file_allowing(entry: &Entry<'_>, hard_links: bool) -> Result<OwnedFd, Refusal> {
@@ -493,6 +562,33 @@ fn strip_attributes(fd: BorrowedFd<'_>) -> Result<(), String> {
         }
     }
     foreign_attributes(fd)
+}
+
+/// Refuses an open file or directory with an extended attribute of the
+/// `user` or `trusted` namespace or a POSIX ACL: what an archive of a move
+/// cannot carry (C142(3)). The reason on failure, naming the attribute.
+pub(crate) fn move_attributes(fd: BorrowedFd<'_>) -> Result<(), String> {
+    let mut list = vec![0u8; 64 * 1024];
+    let length = match rustix::fs::flistxattr(fd, &mut list[..]) {
+        Ok(length) => length,
+        Err(Errno::OPNOTSUPP) => 0,
+        Err(e) => return Err(format!("cannot list its extended attributes: {e}")),
+    };
+    for name in list.get(..length).unwrap_or(&[]).split(|b| *b == 0) {
+        if name.starts_with(b"user.") || name.starts_with(b"trusted.") {
+            return Err(format!(
+                "has the extended attribute `{}`, which a move does not carry",
+                names::show(name)
+            ));
+        }
+        if ACLS.iter().any(|acl| acl.as_bytes() == name) {
+            return Err(format!(
+                "has a POSIX ACL (`{}`), which a move does not carry",
+                names::show(name)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses an open file or directory with an extended attribute of the

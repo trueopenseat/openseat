@@ -1,10 +1,19 @@
-//! A real move between the two kinds that move spaces (piece 4.3-K, C78):
-//! a FastAPI space with data moves from a `systemd` backend to a `podman`
-//! backend of the same Hub and back. The space's own instance writes the
-//! data and reads it after each move: its files, their modes, its links,
-//! an empty directory and a nested file are unchanged, and every entry is
-//! the instance's own. A failure made on purpose at a step of the move
-//! leaves the space on its source, serving, with its data.
+//! A real move between the two kinds that move spaces (piece 4.3-K, C78,
+//! C142): a FastAPI space with data moves from a `systemd` backend to a
+//! `podman` backend of the same Hub and back. The space's own instance
+//! writes the data and reads it after each move: its files, their modes
+//! and times, its links, an empty directory and a nested file are
+//! unchanged, and every entry is the instance's own. Failures are made on
+//! purpose in both directions: at the hand-over (a pipe), at the take (a
+//! second hard link, refused by name), at the count (a pipe on `podman`),
+//! and after the take, when the deployment on the target fails (`fail-at`)
+//! and the undo gives the data back, from `systemd` and from `podman`.
+//! Each leaves the space on its source, serving, with its data. The Hub
+//! is stopped in the middle of a move and started again; the step that
+//! was cut off is repeated. After each move nothing of it is left: in the
+//! Hub's data directory, on the `systemd` side, and on the `podman` side
+//! (which only root can see: the script answers the test's questions).
+//! Every move and every request has a bound of time.
 //!
 //! Host test, for a host with both backends: systemd as the service
 //! manager with the helper listening on its socket, and the `podman`
@@ -27,9 +36,12 @@ mod common;
 
 use common::{ADMIN_PASSWORD, Hub, host_config, missing_controllers, project};
 use openseat_types::helper_protocol::HELPER_SOCKET;
+use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 const SKIP_VARIABLE: &str = "OPENSEAT_SKIP_HOST_TESTS";
 const SPACE: &str = "moved-space";
@@ -37,12 +49,35 @@ const SPACE: &str = "moved-space";
 const PODMAN_SOCKET: &str = "/run/openseat-podman/podman.sock";
 
 /// The application: it writes the tree a move must carry under
-/// `OPENSEAT_DATA_DIR`, and shows what it sees there.
-const MAIN_PY: &str = r##"import os
+/// `OPENSEAT_DATA_DIR`, and shows what it sees there. A file `fail-at` in
+/// the data directory that holds `host` or `container` makes the
+/// application refuse to start on that side: a failure of the deployment
+/// after the data was taken, made on purpose.
+const MAIN_PY: &str = r##"import hashlib
+import os
 import socket
 import stat
 
 from fastapi import FastAPI, HTTPException
+
+
+def where():
+    if os.path.exists("/run/.containerenv") or os.environ.get("container"):
+        return "container"
+    try:
+        with open("/proc/1/comm") as f:
+            if f.read().strip() == "shim":
+                return "container"
+    except OSError:
+        pass
+    return "host"
+
+
+_marker = os.path.join(os.environ.get("OPENSEAT_DATA_DIR", "/nonexistent"), "fail-at")
+if os.path.exists(_marker):
+    with open(_marker) as f:
+        if f.read().strip() == where():
+            raise RuntimeError("fail-at: this instance refuses to start on this side, as the test asked")
 
 app = FastAPI()
 
@@ -62,6 +97,7 @@ def root():
         "data": data(),
         "uid": os.getuid(),
         "instance": os.environ.get("OPENSEAT_INSTANCE"),
+        "where": where(),
     }
 
 
@@ -81,6 +117,12 @@ def fill():
     for target, name in [("/etc/passwd", "out-link"), ("sub/deeper/nested.txt", "in-link")]:
         if not os.path.islink(at(name)):
             os.symlink(target, at(name))
+    # Times of a file, a directory and a link, set apart from now, so that
+    # a move that does not carry them is seen.
+    os.utime(at("private.txt"), (1500000000, 1500000000))
+    os.utime(at("in-link"), (1500000100, 1500000100), follow_symlinks=False)
+    os.utime(at("sub/deeper"), (1500000200, 1500000200))
+    os.utime(at("empty"), (1500000300, 1500000300))
     return tree()
 
 
@@ -97,15 +139,24 @@ def tree():
             if st.st_uid != me:
                 others.append(rel)
             mode = stat.S_IMODE(st.st_mode)
+            when = int(st.st_mtime)
             if stat.S_ISLNK(st.st_mode):
-                entries.append([rel, "link", 0, os.readlink(path)])
+                entries.append([rel, "link", 0, os.readlink(path), when])
             elif stat.S_ISDIR(st.st_mode):
-                entries.append([rel, "dir", mode, ""])
+                entries.append([rel, "dir", mode, "", when])
             elif stat.S_ISREG(st.st_mode):
-                with open(path) as f:
-                    entries.append([rel, "file", mode, f.read()])
+                if st.st_size <= 4096:
+                    with open(path) as f:
+                        content = f.read()
+                else:
+                    digest = hashlib.sha256()
+                    with open(path, "rb") as f:
+                        for block in iter(lambda: f.read(1 << 20), b""):
+                            digest.update(block)
+                    content = "%d bytes, sha256 %s" % (st.st_size, digest.hexdigest())
+                entries.append([rel, "file", mode, content, when])
             else:
-                entries.append([rel, "other", mode, ""])
+                entries.append([rel, "other", mode, "", when])
     entries.sort()
     return {"entries": entries, "not_mine": others, "uid": me}
 
@@ -116,6 +167,38 @@ def append():
         f.write("written by %d\n" % os.getuid())
     with open(at("log.txt")) as f:
         return {"lines": f.read().splitlines()}
+
+
+@app.post("/fail/{side}")
+def fail(side: str):
+    if side not in ("host", "container"):
+        raise HTTPException(404)
+    with open(at("fail-at"), "w") as f:
+        f.write(side)
+    return {"fail_at": side}
+
+
+@app.delete("/fail")
+def unfail():
+    if os.path.lexists(at("fail-at")):
+        os.unlink(at("fail-at"))
+    return tree()
+
+
+@app.post("/big/{mib}")
+def big(mib: int):
+    block = bytes(range(256)) * 4096
+    with open(at("big.bin"), "wb") as f:
+        for _ in range(mib):
+            f.write(block)
+    return {"bytes": os.path.getsize(at("big.bin"))}
+
+
+@app.delete("/big")
+def unbig():
+    if os.path.lexists(at("big.bin")):
+        os.unlink(at("big.bin"))
+    return tree()
 
 
 @app.post("/special/{kind}")
@@ -386,10 +469,72 @@ fn tree_without(hub: &Hub, leave_out: &[&str]) -> Result<serde_json::Value, Stri
     Ok(tree)
 }
 
-/// A move with the CLI, as an operator asks it: the CLI waits for its end.
-fn move_to(hub: &Hub, to: &str) -> common::Ran {
-    hub.cli(
-        "admin",
+/// How long one move may take before the test gives up on it. The CLI
+/// waits for the move's end; a move that hangs must not hang the run.
+const MOVE_BOUND: Duration = Duration::from_secs(20 * 60);
+
+/// How long a request of other kind to the CLI may take.
+const CLI_BOUND: Duration = Duration::from_secs(5 * 60);
+
+/// The size of the file that makes the take of MOVE-RESTART long enough
+/// to stop the Hub in the middle of it, in MiB.
+const BIG_MIB: u32 = 300;
+
+/// The CLI as the administrator, in `cwd` when given, killed at `limit`:
+/// what it printed, or why it was ended with what it had printed.
+fn cli_within(
+    hub: &Hub,
+    cwd: Option<&Path>,
+    args: &[&str],
+    limit: Duration,
+) -> Result<common::Ran, String> {
+    let out = tempfile::tempdir().map_err(|e| format!("a directory for the CLI's output: {e}"))?;
+    let (stdout, stderr) = (out.path().join("stdout"), out.path().join("stderr"));
+    let file = |p: &Path| File::create(p).map_err(|e| format!("{}: {e}", p.display()));
+    let mut command = common::cli_command(&hub.dir.path().join("cli").join("admin"), args);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(file(&stdout)?)
+        .stderr(file(&stderr)?);
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("the CLI did not start: {e}"))?;
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Ok(common::Ran {
+                    code: status.code().unwrap_or(-1),
+                    stdout: read(&stdout),
+                    stderr: read(&stderr),
+                });
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "`openseat {}` did not end within {} s and was killed; it printed: {} {}",
+                    args.join(" "),
+                    limit.as_secs(),
+                    read(&stdout),
+                    read(&stderr)
+                ));
+            }
+            Err(e) => return Err(format!("the CLI could not be waited for: {e}")),
+        }
+    }
+}
+
+/// A move with the CLI, as an operator asks it: the CLI waits for its
+/// end, here at most [`MOVE_BOUND`].
+fn move_to(hub: &Hub, to: &str) -> Result<common::Ran, String> {
+    cli_within(
+        hub,
         None,
         &[
             "admin",
@@ -399,8 +544,15 @@ fn move_to(hub: &Hub, to: &str) -> common::Ran {
             to,
             "--allow-weaker",
         ],
-        None,
+        MOVE_BOUND,
     )
+}
+
+/// Where the space's instance runs, as it sees it: `host` or
+/// `container`.
+fn side(hub: &Hub) -> Result<String, String> {
+    let root = ask(hub, "GET", "/")?;
+    Ok(root["where"].as_str().unwrap_or_default().to_owned())
 }
 
 /// The space is on `backend`, its active version too, and it serves.
@@ -415,18 +567,23 @@ fn on(hub: &Hub, backend: &str) -> Result<String, String> {
     }
     let root = ask(hub, "GET", "/")?;
     Ok(format!(
-        "on `{backend}`, version {} (image {}), serving as user {}",
-        version["number"], version["image"], root["uid"]
+        "on `{backend}`, version {} (image {}), serving as user {} ({})",
+        version["number"], version["image"], root["uid"], root["where"]
     ))
 }
 
-/// The tree is what it was, and every entry is the instance's own.
+/// The tree is what it was, times to the second included, and every
+/// entry is the instance's own.
 fn same_tree(hub: &Hub, wanted: &serde_json::Value, leave_out: &[&str]) -> Result<String, String> {
     let now = tree_without(hub, leave_out)?;
-    if now["entries"] != wanted["entries"] {
+    let mut wanted_entries = wanted["entries"].clone();
+    if let Some(entries) = wanted_entries.as_array_mut() {
+        entries.retain(|e| !leave_out.iter().any(|n| e[0] == *n));
+    }
+    if now["entries"] != wanted_entries {
         return Err(format!(
-            "the tree differs. Before: {}. Now: {}",
-            wanted["entries"], now["entries"]
+            "the tree differs. Before: {wanted_entries}. Now: {}",
+            now["entries"]
         ));
     }
     if now["not_mine"].as_array().is_none_or(|l| !l.is_empty()) {
@@ -436,8 +593,8 @@ fn same_tree(hub: &Hub, wanted: &serde_json::Value, leave_out: &[&str]) -> Resul
         ));
     }
     Ok(format!(
-        "{} entries unchanged, all of user {}",
-        wanted["entries"].as_array().map_or(0, Vec::len),
+        "{} entries unchanged with their modes and times, all of user {}",
+        wanted_entries.as_array().map_or(0, Vec::len),
         now["uid"]
     ))
 }
@@ -456,16 +613,101 @@ fn nothing_left(data: &Path, id: &str) -> Result<String, String> {
         }
     }
     if left.is_empty() {
-        Ok("no neutral form, partial form or note left".to_owned())
+        Ok("the Hub's data directory holds no neutral form, partial form or note".to_owned())
     } else {
-        Err(format!("left: {}", left.join(", ")))
+        Err(format!(
+            "left in the Hub's data directory: {}",
+            left.join(", ")
+        ))
     }
 }
 
+/// The `systemd` side holds no data of the space: the helper's
+/// `spaces/<id>/data` is gone.
+fn systemd_side_empty(data: &Path, id: &str) -> Result<String, String> {
+    let path = data.join("spaces").join(id).join("data");
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok("the `systemd` side holds no data of the space".to_owned())
+        }
+        Ok(_) => Err(format!("the `systemd` side still holds {}", path.display())),
+        Err(e) => Err(format!(
+            "the `systemd` side could not be looked at: {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+/// The `podman` side holds nothing of the space: no data directory, no
+/// operation directory of a crossing, no maintenance container. Only root
+/// can look there; the section MOVE of `tests/research/podman-43f.sh`
+/// answers each question asked in the directory `OPENSEAT_MOVE_GATES`:
+/// the test writes `look-<n>` with the space's id, the script writes
+/// `seen-<n>`, `nothing` or what it found.
+fn podman_side_empty(id: &str) -> Result<String, String> {
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    let Some(gates) = std::env::var_os("OPENSEAT_MOVE_GATES").map(PathBuf::from) else {
+        return Err(
+            "OPENSEAT_MOVE_GATES is not set, so the `podman` side was not looked at; the section \
+             MOVE of tests/research/podman-43f.sh sets it"
+                .to_owned(),
+        );
+    };
+    let n = ASKED.fetch_add(1, Ordering::SeqCst);
+    let (draft, asked) = (
+        gates.join(format!(".look-{n}")),
+        gates.join(format!("look-{n}")),
+    );
+    std::fs::write(&draft, id)
+        .and_then(|()| std::fs::rename(&draft, &asked))
+        .map_err(|e| format!("{}: {e}", asked.display()))?;
+    let seen = gates.join(format!("seen-{n}"));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&seen) {
+            return match text.trim() {
+                "nothing" => Ok("the `podman` side holds no data directory, operation \
+                                 directory or maintenance container of the space"
+                    .to_owned()),
+                found => Err(format!("the `podman` side holds: {found}")),
+            };
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "the script did not answer {} within 120 s",
+                asked.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Nothing of a move is left: not in the Hub's data directory, and not
+/// on the side that is not `backend`'s, where the space is.
+fn left_nowhere(data: &Path, id: &str, backend: &str) -> Result<String, String> {
+    let hub = nothing_left(data, id);
+    let other = if backend == "sys" {
+        podman_side_empty(id)
+    } else {
+        systemd_side_empty(data, id)
+    };
+    match (hub, other) {
+        (Ok(hub), Ok(other)) => Ok(format!("{hub}; {other}")),
+        (hub, other) => Err(format!("{}; {}", either(hub), either(other))),
+    }
+}
+
+fn either(result: Result<String, String>) -> String {
+    result.unwrap_or_else(|e| e)
+}
+
 /// A move that must fail at a step and leave the space on `source`, with
-/// its tree as `wanted` (and the special entry `special`, removed after).
+/// its tree as `wanted` (and the special entry `special`, removed after),
+/// and nothing of the move anywhere. The CLI's output must name the entry
+/// the move refused.
 fn failed_move(
     hub: &Hub,
+    (data, id): (&Path, &str),
     to: &str,
     source: &str,
     special: &str,
@@ -477,23 +719,166 @@ fn failed_move(
         _ => "a-socket",
     };
     ask(hub, "POST", &format!("/special/{special}"))?;
-    let moved = move_to(hub, to);
+    let moved = move_to(hub, to)?;
     let said = moved.all();
     let failed = said.contains(&format!("{SPACE}: failed"));
-    let named = said.contains(entry) || said.contains("hard link");
+    let named = said.contains(entry);
     let back = on(hub, source);
     let tree = same_tree(hub, wanted, &[entry]);
     ask(hub, "DELETE", &format!("/special/{special}"))?;
     let whole = same_tree(hub, wanted, &[]);
-    match (failed && named, back, tree, whole) {
-        (true, Ok(back), Ok(_), Ok(whole)) => Ok(format!(
-            "the move to `{to}` failed, naming `{entry}`; the space is {back}; {whole}. The CLI \
-             said: {said}"
+    let left = left_nowhere(data, id, source);
+    match (failed && named, back, tree, whole, left) {
+        (true, Ok(back), Ok(_), Ok(whole), Ok(left)) => Ok(format!(
+            "the move to `{to}` failed, naming `{entry}`; the space is {back}; {whole}; {left}. \
+             The CLI said: {said}"
         )),
-        (ok, back, tree, whole) => Err(format!(
-            "failed and named: {ok}; on the source: {back:?}; tree: {tree:?}; after the special \
-             entry was removed: {whole:?}. The CLI said (status {}): {said}",
+        (ok, back, tree, whole, left) => Err(format!(
+            "failed and named `{entry}`: {ok}; on the source: {back:?}; tree: {tree:?}; after the \
+             special entry was removed: {whole:?}; left: {left:?}. The CLI said (status {}): \
+             {said}",
             moved.code
+        )),
+    }
+}
+
+/// A move whose deployment on `to` fails after the data was taken: the
+/// application refuses to start on the side `at` (`fail-at`). The undo
+/// gives the data back, and the space serves on `source` with its tree;
+/// nothing of the move is left anywhere.
+fn failed_deployment(
+    hub: &Hub,
+    (data, id): (&Path, &str),
+    to: &str,
+    source: &str,
+    at: &str,
+    wanted: &serde_json::Value,
+) -> Result<String, String> {
+    ask(hub, "POST", &format!("/fail/{at}"))?;
+    let moved = move_to(hub, to)?;
+    let said = moved.all();
+    let failed = said.contains(&format!("{SPACE}: failed"));
+    let back = on(hub, source);
+    let tree = same_tree(hub, wanted, &["fail-at"]);
+    ask(hub, "DELETE", "/fail")?;
+    let whole = same_tree(hub, wanted, &[]);
+    let left = left_nowhere(data, id, source);
+    match (failed, back, tree, whole, left) {
+        (true, Ok(back), Ok(_), Ok(whole), Ok(left)) => Ok(format!(
+            "the deployment on `{to}` failed as asked (`fail-at` says {at}); the data was given \
+             back and the space is {back}; {whole}; {left}. The CLI said: {said}"
+        )),
+        (failed, back, tree, whole, left) => Err(format!(
+            "failed: {failed}; on the source: {back:?}; tree: {tree:?}; after `fail-at` was \
+             removed: {whole:?}; left: {left:?}. The CLI said (status {}): {said} / the Hub's \
+             log: {}",
+            moved.code,
+            hub.log()
+        )),
+    }
+}
+
+/// The rebuild `path`, as the API shows it.
+fn rebuild(hub: &Hub, path: &str) -> serde_json::Value {
+    let reply = hub.api("GET", path, Some(&hub.token("admin")), None);
+    if reply.status == 200 {
+        reply.json()
+    } else {
+        serde_json::json!({"status": reply.status, "body": reply.text()})
+    }
+}
+
+/// MOVE-RESTART: a move from `sys` to `pod` with a large file, started
+/// through the API; the Hub is stopped once the move is past the hand-over
+/// (the take under way, or later), and started again. The restarted Hub
+/// takes up the move where its record says, repeating the step that was
+/// cut off. Wherever the move ends, the space serves there with its whole
+/// tree, and nothing of the move is left anywhere.
+fn restart_mid_move(hub: &mut Hub, data: &Path, id: &str) -> Result<String, String> {
+    let wrote = ask(hub, "POST", &format!("/big/{BIG_MIB}"))?;
+    let wanted = tree_without(hub, &[])?;
+    let body = serde_json::json!({
+        "spaces": [SPACE],
+        "to_backend": "pod",
+        "allow_weaker": true,
+    })
+    .to_string();
+    let started = hub.api(
+        "POST",
+        "/api/v1/admin/rebuilds",
+        Some(&hub.token("admin")),
+        Some(&body),
+    );
+    if started.status != 202 {
+        return Err(format!(
+            "the move was not started: {} {}",
+            started.status,
+            started.text()
+        ));
+    }
+    let rebuild_id = started.json()["id"].as_str().unwrap_or_default().to_owned();
+    let path = format!("/api/v1/admin/rebuilds/{rebuild_id}");
+    let deadline = Instant::now() + MOVE_BOUND;
+    let phase = loop {
+        let now = rebuild(hub, &path);
+        let space = &now["spaces"][0];
+        if let Some(phase @ ("handed_over" | "taken" | "deploying" | "giving_back")) =
+            space["phase"].as_str()
+        {
+            break phase.to_owned();
+        }
+        if now["state"] != "running"
+            || matches!(space["state"].as_str(), Some("succeeded" | "failed"))
+        {
+            return Err(format!(
+                "the move ended before the Hub could be stopped in the middle of it: {now}"
+            ));
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "the move did not reach its hand-over within {} s: {now}",
+                MOVE_BOUND.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    hub.stop();
+    hub.start();
+    let deadline = Instant::now() + MOVE_BOUND;
+    let done = loop {
+        let now = rebuild(hub, &path);
+        let state = now["spaces"][0]["state"].as_str().unwrap_or_default();
+        if now["state"] != "running" && !matches!(state, "waiting" | "deploying") {
+            break now;
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "the move did not end within {} s of the restart: {now} / the Hub's log: {}",
+                MOVE_BOUND.as_secs(),
+                hub.log()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let ended = space_record(hub)["backend"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let result = on(hub, &ended)
+        .and_then(|where_| Ok((where_, same_tree(hub, &wanted, &[])?)))
+        .and_then(|(where_, same)| Ok((where_, same, left_nowhere(data, id, &ended)?)));
+    let removed = ask(hub, "DELETE", "/big");
+    match (result, removed) {
+        (Ok((where_, same, left)), Ok(_)) => Ok(format!(
+            "the Hub was stopped in the phase `{phase}` and started again; the move ended {} ({}): \
+             the space is {where_}; {same}, a file of {} bytes among them; {left}",
+            done["spaces"][0]["state"], done["spaces"][0]["reason"], wrote["bytes"]
+        )),
+        (result, removed) => Err(format!(
+            "stopped in the phase `{phase}`; the move ended: {done}; after it: {result:?}; the \
+             large file removed: {:?} / the Hub's log: {}",
+            removed.map(|_| ()),
+            hub.log()
         )),
     }
 }
@@ -522,6 +907,7 @@ fn a_space_with_data_moves_from_systemd_to_podman_and_back_unchanged() {
     let mut hub = None;
     let mut wanted = serde_json::Value::Null;
     let mut id = String::new();
+    let mut host_side = String::new();
     checks.check("MOVE-SETUP", || {
         let h = serving_hub()?;
         let dir = project(&h, "fastapi", SPACE);
@@ -530,54 +916,55 @@ fn a_space_with_data_moves_from_systemd_to_podman_and_back_unchanged() {
         if init.code != 0 {
             return Err(format!("`openseat init` failed: {}", init.all()));
         }
-        let deployed = h.cli("admin", Some(&dir), &["deploy"], None);
-        if deployed.code != 0 {
-            return Err(format!(
-                "the deployment on `sys` failed: {} / the Hub's log: {}",
-                deployed.all(),
-                h.log()
-            ));
+        match cli_within(&h, Some(&dir), &["deploy"], MOVE_BOUND) {
+            Ok(d) if d.code == 0 => {}
+            Ok(d) => {
+                return Err(format!(
+                    "the deployment on `sys` failed: {} / the Hub's log: {}",
+                    d.all(),
+                    h.log()
+                ));
+            }
+            Err(e) => return Err(format!("{e} / the Hub's log: {}", h.log())),
         }
         let where_ = on(&h, "sys")?;
+        host_side = side(&h)?;
         wanted = ask(&h, "POST", "/fill")?;
         id = space_record(&h)["id"]
             .as_str()
             .unwrap_or_default()
             .to_owned();
+        // For the script: the space whose remains it removes after a
+        // failed run.
+        println!("F43-INFO|space|{id}");
         let seen = format!("{where_}; tree written: {}", wanted["entries"]);
         hub = Some(h);
         Ok(seen)
     });
-    let Some(hub) = hub else {
-        for name in [
-            "MOVE-FAIL-HANDOVER",
-            "MOVE-FAIL-TAKE",
-            "MOVE-TO-PODMAN",
-            "MOVE-PODMAN-WRITES",
-            "MOVE-FAIL-COUNT",
-            "MOVE-TO-SYSTEMD",
-            "MOVE-SYSTEMD-WRITES",
-            "MOVE-NOTHING-LEFT",
-        ] {
+    let Some(mut hub) = hub else {
+        for name in LATER {
             checks.not_reached(name, "MOVE-SETUP failed");
         }
         panic!("the checks {:?} failed", checks.failed);
     };
+    let at = (data.as_path(), id.as_str());
 
     // MOVE-FAIL-HANDOVER: a pipe in the data; the helper refuses to hand it
     // over, and the undo starts the space on `sys` again.
     checks.check("MOVE-FAIL-HANDOVER", || {
-        failed_move(&hub, "pod", "sys", "fifo", &wanted)
+        failed_move(&hub, at, "pod", "sys", "fifo", &wanted)
     });
     // MOVE-FAIL-TAKE: a second hard link; the helper hands it over, the
-    // `podman` kind refuses to take it, and the undo gives it back to `sys`.
+    // `podman` kind refuses to take it by name, and the undo gives it back
+    // to `sys`.
     checks.check("MOVE-FAIL-TAKE", || {
-        failed_move(&hub, "pod", "sys", "hardlink", &wanted)
+        failed_move(&hub, at, "pod", "sys", "hardlink", &wanted)
     });
 
     // MOVE-TO-PODMAN.
+    let mut container_side = String::new();
     let to_podman = checks.check("MOVE-TO-PODMAN", || {
-        let moved = move_to(&hub, "pod");
+        let moved = move_to(&hub, "pod")?;
         if moved.code != 0 || !moved.stdout.contains(&format!("{SPACE}: succeeded")) {
             return Err(format!(
                 "the move did not succeed (status {}): {} / the Hub's log: {}",
@@ -587,13 +974,25 @@ fn a_space_with_data_moves_from_systemd_to_podman_and_back_unchanged() {
             ));
         }
         let where_ = on(&hub, "pod")?;
+        container_side = side(&hub)?;
         let version = active_version(&hub);
         if version["image"]["id"].as_str().is_none_or(str::is_empty) {
             return Err(format!("the version on `pod` has no image id: {version}"));
         }
         let same = same_tree(&hub, &wanted, &[])?;
-        Ok(format!("{where_}; {same}"))
+        let left = left_nowhere(&data, &id, "pod")?;
+        Ok(format!("{where_}; {same}; {left}"))
     });
+    // The failures of deployments need the application to tell the sides
+    // apart.
+    let sides = if host_side == "host" && container_side == "container" {
+        Ok(())
+    } else {
+        Err(format!(
+            "the application cannot tell the sides apart: on `sys` it says `{host_side}`, on \
+             `pod` `{container_side}`"
+        ))
+    };
     if to_podman {
         checks.check("MOVE-PODMAN-WRITES", || {
             let lines = ask(&hub, "POST", "/append")?;
@@ -604,15 +1003,22 @@ fn a_space_with_data_moves_from_systemd_to_podman_and_back_unchanged() {
         // it before anything stops; the same instance goes on serving.
         checks.check("MOVE-FAIL-COUNT", || {
             let before = ask(&hub, "GET", "/")?;
-            let result = failed_move(&hub, "sys", "pod", "fifo", &wanted)?;
+            let result = failed_move(&hub, at, "sys", "pod", "fifo", &wanted)?;
             let after = ask(&hub, "GET", "/")?;
             if before["instance"] != after["instance"] {
                 return Err(format!("the instance changed: {before} then {after}"));
             }
             Ok(result)
         });
+        // MOVE-FAIL-DEPLOY-SYSTEMD: the helper takes the data, the
+        // deployment on `sys` fails; the undo hands it over again and
+        // `pod` takes it back.
+        checks.check("MOVE-FAIL-DEPLOY-SYSTEMD", || {
+            sides.clone()?;
+            failed_deployment(&hub, at, "sys", "pod", "host", &wanted)
+        });
         checks.check("MOVE-TO-SYSTEMD", || {
-            let moved = move_to(&hub, "sys");
+            let moved = move_to(&hub, "sys")?;
             if moved.code != 0 || !moved.stdout.contains(&format!("{SPACE}: succeeded")) {
                 return Err(format!(
                     "the move back did not succeed (status {}): {} / the Hub's log: {}",
@@ -629,7 +1035,8 @@ fn a_space_with_data_moves_from_systemd_to_podman_and_back_unchanged() {
                 ));
             }
             let same = same_tree(&hub, &wanted, &[])?;
-            Ok(format!("{where_}; {same}"))
+            let left = left_nowhere(&data, &id, "sys")?;
+            Ok(format!("{where_}; {same}; {left}"))
         });
         checks.check("MOVE-SYSTEMD-WRITES", || {
             let lines = ask(&hub, "POST", "/append")?;
@@ -640,32 +1047,60 @@ fn a_space_with_data_moves_from_systemd_to_podman_and_back_unchanged() {
                     lines["lines"]
                 ));
             }
+            wanted = tree_without(&hub, &[])?;
             Ok(format!(
                 "the instance on `sys` read and wrote: {}",
                 lines["lines"]
             ))
         });
+        // MOVE-FAIL-DEPLOY-PODMAN: `pod` takes the data, the deployment
+        // there fails; the undo is the `podman` kind's hand-over (its
+        // give-back) and the helper's take.
+        checks.check("MOVE-FAIL-DEPLOY-PODMAN", || {
+            sides.clone()?;
+            failed_deployment(&hub, at, "pod", "sys", "container", &wanted)
+        });
+        // MOVE-RESTART: the Hub stopped in the middle of a move and
+        // started again; the step that was cut off is repeated.
+        checks.check("MOVE-RESTART", || restart_mid_move(&mut hub, &data, &id));
     } else {
-        for name in [
-            "MOVE-PODMAN-WRITES",
-            "MOVE-FAIL-COUNT",
-            "MOVE-TO-SYSTEMD",
-            "MOVE-SYSTEMD-WRITES",
-        ] {
+        for name in &LATER[3..10] {
             checks.not_reached(name, "MOVE-TO-PODMAN failed");
         }
     }
     checks.check("MOVE-NOTHING-LEFT", || nothing_left(&data, &id));
 
-    let deleted = hub.cli("admin", None, &["delete", "--space", SPACE, "--yes"], None);
-    if deleted.code != 0 {
-        println!("the space could not be deleted: {}", deleted.all());
+    match cli_within(
+        &hub,
+        None,
+        &["delete", "--space", SPACE, "--yes"],
+        CLI_BOUND,
+    ) {
+        Ok(deleted) if deleted.code == 0 => {}
+        Ok(deleted) => println!("the space could not be deleted: {}", deleted.all()),
+        Err(e) => println!("the space could not be deleted: {e}"),
     }
     if !checks.failed.is_empty() {
         println!("--- the Hub's log ---\n{}", hub.log());
         panic!("the checks {:?} failed", checks.failed);
     }
 }
+
+/// The checks after MOVE-SETUP, in order; from the fourth on they need
+/// MOVE-TO-PODMAN. MOVE-NOTHING-LEFT runs in any case.
+const LATER: [&str; 11] = [
+    "MOVE-FAIL-HANDOVER",
+    "MOVE-FAIL-TAKE",
+    "MOVE-TO-PODMAN",
+    "MOVE-PODMAN-WRITES",
+    "MOVE-FAIL-COUNT",
+    "MOVE-FAIL-DEPLOY-SYSTEMD",
+    "MOVE-TO-SYSTEMD",
+    "MOVE-SYSTEMD-WRITES",
+    "MOVE-FAIL-DEPLOY-PODMAN",
+    "MOVE-RESTART",
+    "MOVE-NOTHING-LEFT",
+];
 
 #[test]
 fn without_both_backends_the_test_fails_unless_the_skip_is_asked_for_by_name() {
