@@ -1011,3 +1011,12 @@ version, and a value PostgreSQL does not store, naming its table, column
 and row. Nothing secret is on the command line. See
 [postgres.md](./postgres.md#moving-from-sqlite) and
 [upgrade.md](./upgrade.md#moving-to-postgresql).
+
+With `--config` on PostgreSQL and `--to` on SQLite, with the same data
+directory, it copies the installation back into a new SQLite file at
+`<data_dir>/hub.db`, which must not exist: move the old file aside first.
+It reads PostgreSQL in one `REPEATABLE READ` transaction under the
+schema's `hub` lease, makes the new file beside its place, compares every
+table's count and digest, and renames the file into place. From then on
+the PostgreSQL configuration is refused with `storage.database_moved`. See
+[postgres.md](./postgres.md#back-to-sqlite).

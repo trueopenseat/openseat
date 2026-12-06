@@ -602,8 +602,11 @@ in the same way, until `db copy` or the Hub on PostgreSQL settles it.
 **The way back.** Until the Hub has started on PostgreSQL, go back by
 putting the old configuration in place again and removing
 `<data_dir>/database_moved`: the SQLite file is as it was. Once the Hub
-has written to PostgreSQL, going back to SQLite loses what was written
-since; the copy back to SQLite comes in a later part of stage 5. Back up
+has written to PostgreSQL, copy the installation back with `db copy`
+from the PostgreSQL configuration to the SQLite one, into a new SQLite
+file: move the old `hub.db` aside first, with its side files. Nothing
+written on PostgreSQL is lost. [postgres.md](./postgres.md#back-to-sqlite)
+gives the steps and what the copy back refuses. Back up
 a Hub on PostgreSQL as [postgres.md](./postgres.md#backup-and-restore)
 says.
 

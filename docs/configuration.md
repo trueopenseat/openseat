@@ -66,8 +66,9 @@ a database: [postgres.md](./postgres.md#two-hubs-on-one-database) says
 what a second Hub, and a command that writes while a Hub runs, do. An
 installation on SQLite moves with `db copy`, and `backup` on PostgreSQL
 prints the `pg_dump` command for the database
-([postgres.md](./postgres.md#moving-from-sqlite)); the copy back to
-SQLite comes in a later part of stage 5. [postgres.md](./postgres.md)
+([postgres.md](./postgres.md#moving-from-sqlite)); `db copy` also copies
+an installation back to SQLite
+([postgres.md](./postgres.md#back-to-sqlite)). [postgres.md](./postgres.md)
 says how to prepare a server.
 
 | Key | Type | Default | Meaning |

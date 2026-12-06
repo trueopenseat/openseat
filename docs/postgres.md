@@ -9,11 +9,15 @@ Hub requires of the connection.
 lease (below), and never uses SQLite in its place. An installation on
 SQLite moves with `openseat-hub db copy` ([below](#moving-from-sqlite)),
 and `backup` on PostgreSQL writes the keys and prints the `pg_dump`
-command ([below](#backup-and-restore)). The copy back to SQLite comes in a
-later part of stage 5. A data directory that holds an installation id is
-refused beside a database of another installation or a new one, and a
-data directory with a SQLite database and no installation id is refused
-on PostgreSQL (see [troubleshooting.md](./troubleshooting.md#storageinstallation_mismatch)).
+command ([below](#backup-and-restore)). `db copy` also copies an
+installation back to SQLite ([below](#back-to-sqlite)). A data directory
+that holds an installation id is refused beside a database of another
+installation or a new one, and a data directory with a SQLite database
+and no installation id is refused on PostgreSQL (see
+[troubleshooting.md](./troubleshooting.md#storageinstallation_mismatch)).
+A data directory with a SQLite database is refused on PostgreSQL unless
+`database_moved` names that PostgreSQL database (see
+[troubleshooting.md](./troubleshooting.md#storagedatabase_moved)).
 Without `[database]`, the Hub uses SQLite in `server.data_dir` as before.
 
 ## What the server must be
@@ -302,6 +306,74 @@ once it holds it.
 Runs and deployments in progress when the Hub stopped are copied as they
 are, and the first start on PostgreSQL treats them as any start treats
 work a restart interrupted.
+
+## Back to SQLite
+
+The same command copies the other way, with the Hub stopped:
+
+```bash
+sudo systemctl stop openseat-hub
+sudo -u openseat mv /var/lib/openseat/hub.db /var/lib/openseat/hub.db.before-postgres
+sudo -u openseat openseat-hub db copy --config /etc/openseat/hub.toml \
+    --to /etc/openseat/hub-sqlite.toml
+```
+
+`--config` is the configuration on PostgreSQL; `--to` is the same
+configuration on SQLite, with the same `server.data_dir`: the bundles and
+outputs the database refers to are there. The copy back goes into a new
+SQLite file only. The old one, from before the move, is no longer the
+installation's: move it aside with its side files (`hub.db-wal`,
+`hub.db-shm`) if they are there. The copy back:
+
+1.  takes the lock a Hub takes on the SQLite file's place, and the `hub`
+    lease of the PostgreSQL schema with the holder `db-copy`, without
+    waiting: it refuses with `storage.database_in_use` while a Hub holds
+    either;
+2.  refuses a schema at another version than the release's, a schema of
+    another installation than the data directory's
+    (`storage.installation_mismatch`), a marker that names another
+    PostgreSQL database, and a file or a side file at the SQLite
+    database's place;
+3.  reads every table but `leases` and `schema_migrations` in one
+    `REPEATABLE READ` transaction that writes nothing, so all of them are
+    read at one moment;
+4.  makes the new database beside its place (`hub.db.copying`) by the
+    release's migrations, and writes every table into it, by column name,
+    in one transaction. Every value of PostgreSQL can be stored in SQLite,
+    so no value is refused. Ids, revisions, times and sealed secrets are
+    kept as they are, so the same keys must be used;
+5.  reads every table back from both sides and compares the number of
+    rows and the same SHA-256 as the copy to PostgreSQL; then checks the
+    references and commits the new file;
+6.  writes `database_moved` with `state = "pending"` and `to = "sqlite"`,
+    naming the PostgreSQL database, renames the new file to `hub.db`, and
+    removes the marker. Only then does it give up the lock and the lease.
+
+From then on a Hub on SQLite with that data directory starts on the new
+file, and a Hub, `backup` and `rotate-keys` with the PostgreSQL
+configuration refuse with `storage.database_moved`; `check` reports it.
+A Hub on PostgreSQL refuses a data directory that holds a SQLite database
+unless `database_moved` names that PostgreSQL database as where the
+installation moved. The PostgreSQL schema is left as it was; drop it, or
+keep it as a copy of the installation at the moment of the copy back.
+
+A copy back that fails before the rename puts nothing in place, says
+why, and leaves the marker as it was: the installation stays on
+PostgreSQL. A pending marker with `to = "sqlite"` is left when the
+command stopped between the marker and its end. Until it is settled,
+both configurations refuse to start. It is settled by looking at the
+SQLite database's place:
+
+*   run the same command again: when the new database is in place and
+    holds the installation, the marker is removed and nothing is copied
+    again; when there is no database, the marker says again that the
+    installation is on PostgreSQL, and the copy back is made;
+*   or start the Hub with the PostgreSQL configuration: it settles the
+    marker the same way under its lease, and then starts, or refuses
+    because the installation is on SQLite.
+
+To move to PostgreSQL again later, copy into a new or emptied schema
+with `db copy`, as the first time.
 
 ## Backup and restore
 
