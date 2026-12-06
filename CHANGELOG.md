@@ -7545,3 +7545,12 @@ point; these are the ones of the lease and the work gate.
 - Docs that still said `backup` on PostgreSQL and moving from SQLite come
   later: `install.md`, `configuration.md`, `troubleshooting.md`
   (`storage.database_unsupported`).
+- `tests/e2e/upgrade.sh`, step 3b: the PostgreSQL server is started and
+  waited for. On the hosted runner the package's service was not active
+  after `apt-get install postgresql`, and the step stopped at the reload
+  of `pg_hba.conf`. The step now starts the cluster's unit (making the
+  cluster when there is none), waits up to 60 s for `pg_isready` on the
+  socket, reloads with `pg_ctlcluster`, uses the cluster's port, adds its
+  `pg_hba.conf` line once, and makes the role and an empty database so
+  that it can run again on the same host. A failure prints the clusters,
+  the units and journal of PostgreSQL, and the end of the cluster's log.

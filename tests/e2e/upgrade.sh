@@ -76,6 +76,7 @@ wait_for() {
 }
 
 client=
+pg_cluster=
 report() {
     local status=$?
     if [ -n "$client" ]; then kill "$client" 2>/dev/null || true; fi
@@ -86,6 +87,14 @@ report() {
             sudo systemctl list-units --all --no-pager 'openseat-*' || true
             echo "--- journal of the Hub and the helper (the last 150 lines)"
             sudo journalctl --no-pager --boot --lines=150 "${units[@]/#/--unit=}" || true
+            if [ -n "$pg_cluster" ]; then
+                # Step 3b: the PostgreSQL server's state and its own log.
+                echo "--- PostgreSQL: the clusters, their units and the last 80 lines of the log of $pg_cluster"
+                pg_lsclusters || true
+                sudo systemctl status --no-pager --lines=0 'postgresql*' || true
+                sudo journalctl --no-pager --boot --lines=40 --unit='postgresql*' || true
+                sudo tail -n 80 "/var/log/postgresql/postgresql-${pg_cluster/ /-}.log" || true
+            fi
             echo "--- the work directory is kept: ${work:-none yet}"
         } >&2
         echo "upgrade-e2e: FAILED in step \"$step_name\""
@@ -488,18 +497,43 @@ moved=0
 if [ "${OPENSEAT_E2E_POSTGRES:-1}" != 0 ] && openseat-hub db copy --help >/dev/null 2>&1; then
     step "3b. Move to PostgreSQL with db copy, and a Hub on PostgreSQL"
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql
-    pg_version=$(find /etc/postgresql -mindepth 1 -maxdepth 1 -printf '%f\n' | sort -n | tail -n 1)
+    # The package does not promise a running server: on a runner image the
+    # server is installed with its service stopped, and installing the
+    # package again starts nothing. The newest server version, its cluster
+    # `main` (made when there is none), started and waited for by state.
+    pg_version=$(find /usr/lib/postgresql -mindepth 1 -maxdepth 1 -printf '%f\n' | sort -n | tail -n 1)
     [ -n "$pg_version" ] || fail "no PostgreSQL server was installed"
+    pg_cluster="$pg_version main"
+    if ! sudo pg_lsclusters --no-header "$pg_version" main >/dev/null 2>&1; then
+        sudo pg_createcluster "$pg_version" main || fail "the cluster $pg_cluster could not be made"
+    fi
+    sudo systemctl start "postgresql@$pg_version-main.service" ||
+        fail "the cluster $pg_cluster did not start"
+    pg_port=$(sudo pg_lsclusters --no-header "$pg_version" main | awk '{print $3}')
+    [ -n "$pg_port" ] || fail "the cluster $pg_cluster has no port"
+    pg_ready() { pg_isready --quiet --host=/var/run/postgresql --port="$pg_port"; }
+    wait_for 60 "the cluster $pg_cluster accepts connections" pg_ready
+    say "PostgreSQL $pg_version, cluster main on port $pg_port"
     # The Hub signs in over the server's socket with a password: a line
-    # before the package's own `peer` lines.
-    sudo sed -i '1i local openseat openseat_hub scram-sha-256' "/etc/postgresql/$pg_version/main/pg_hba.conf"
-    sudo systemctl reload postgresql
+    # before the package's own `peer` lines, once.
+    hba="/etc/postgresql/$pg_version/main/pg_hba.conf"
+    hba_line='local openseat openseat_hub scram-sha-256'
+    if ! sudo grep -qxF "$hba_line" "$hba"; then
+        sudo sed -i "1i $hba_line" "$hba"
+    fi
+    sudo pg_ctlcluster "$pg_version" main reload || fail "the cluster $pg_cluster did not reload"
+    wait_for 60 "the cluster $pg_cluster accepts connections after the reload" pg_ready
     # A throwaway password, made here and never printed.
     db_password=$(openssl rand -hex 24)
-    # docs/postgres.md, "Preparing the server".
-    sudo -u postgres psql --quiet -v ON_ERROR_STOP=1 -v password="$db_password" <<'SQL' ||
-CREATE ROLE openseat_hub LOGIN PASSWORD :'password';
-CREATE DATABASE openseat ENCODING 'UTF8';
+    # docs/postgres.md, "Preparing the server", made so that the step can
+    # run again on the same host: the role is made once and gets the new
+    # password; the database is made anew, because `db copy` copies only
+    # into an empty schema.
+    sudo -u postgres psql --quiet --port="$pg_port" -v ON_ERROR_STOP=1 -v password="$db_password" <<'SQL' ||
+SELECT 'CREATE ROLE openseat_hub' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'openseat_hub')\gexec
+ALTER ROLE openseat_hub LOGIN PASSWORD :'password';
+DROP DATABASE IF EXISTS openseat WITH (FORCE);
+CREATE DATABASE openseat ENCODING 'UTF8' TEMPLATE template0;
 \c openseat
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 CREATE SCHEMA openseat AUTHORIZATION openseat_hub;
@@ -510,17 +544,10 @@ SQL
     sudo install -m 600 -o openseat -g openseat /dev/null /etc/openseat/database.password
     printf '%s\n' "$db_password" | sudo tee /etc/openseat/database.password >/dev/null
     sudo cp -a /etc/openseat/hub.toml /etc/openseat/hub-postgres.toml
-    sudo tee -a /etc/openseat/hub-postgres.toml >/dev/null <<'TOML'
-
-[database]
-kind = "postgres"
-host = "/var/run/postgresql"
-name = "openseat"
-user = "openseat_hub"
-schema = "openseat"
-password_file = "/etc/openseat/database.password"
-tls = "disable"
-TOML
+    printf '%s\n' '' '[database]' 'kind = "postgres"' 'host = "/var/run/postgresql"' "port = $pg_port" \
+        'name = "openseat"' 'user = "openseat_hub"' 'schema = "openseat"' \
+        'password_file = "/etc/openseat/database.password"' 'tls = "disable"' |
+        sudo tee -a /etc/openseat/hub-postgres.toml >/dev/null
 
     # The copy, with the Hub stopped.
     sudo systemctl stop openseat-hub.service
