@@ -7879,3 +7879,31 @@ point; these are the ones of the lease and the work gate.
   (an instance and a maintenance container: each tolerated shape passes; a
   wrong signal, a wrong or unreadable timeout and an unknown
   `org.systemd.property.*` key are refused).
+
+### Stage 5, piece 5.1-D1: changed after the hosted CI of the join
+
+- The neutral suite (`tests/e2e_fastapi.rs`) on PostgreSQL: `backup`
+  succeeds, writes the keys, `layout_version` and `database.toml` with
+  mode 0600 and without the password, prints the `pg_dump` command under
+  `umask 077` without the rows of `leases`, and refuses a second time into
+  the same directory. It said that `backup` refuses until 5.1-D1.
+- Docs that still said `backup` on PostgreSQL and moving from SQLite come
+  later: `install.md`, `configuration.md`, `troubleshooting.md`
+  (`storage.database_unsupported`); and the example configuration
+  (`packaging/hub.toml.example`, `crates/openseat-types/hub.example.toml`),
+  which still said that the Hub refuses to start on PostgreSQL.
+- `tests/e2e/upgrade.sh`, step 3b: the PostgreSQL server is started and
+  waited for. On the hosted runner the package's service was not active
+  after `apt-get install postgresql`, and the step stopped at the reload
+  of `pg_hba.conf`. The step now starts the cluster's unit (making the
+  cluster when there is none), waits up to 60 s for `pg_isready` on the
+  socket, reloads with `pg_ctlcluster`, uses the cluster's port, adds its
+  `pg_hba.conf` line once, and makes the role and an empty database so
+  that it can run again on the same host. A failure prints the clusters,
+  the units and journal of PostgreSQL, and the end of the cluster's log.
+- The Hub's library built without the feature `postgres` (CI's "Test the
+  Hub without the Connect extension"): the test
+  `sqlite_is_opened_as_before_and_postgres_after_its_checks` expected the
+  password file to be read before opening, which only a build with
+  PostgreSQL does; that part now runs only in such a build. The step had
+  not run in CI since the test changed, because the step before it failed.

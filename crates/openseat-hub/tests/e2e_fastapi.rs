@@ -693,14 +693,62 @@ fn a_fastapi_space_lives_through_deploys_failures_changes_and_a_hub_restart() {
     );
 
     // --- backup: a database another store can open, and the keys ---
-    // On Postgres `backup` refuses until 5.1-D1 gives it (C48).
+    // On Postgres (5.1-D1, C59(6)): the keys, `layout_version` and the
+    // `[database]` table, each for the Hub's user alone, and the printed
+    // `pg_dump` command; nothing secret in any of them. The dump itself and
+    // its restore are `tests/db_copy.rs`'s.
     if common::on_postgres() {
-        let refused = hub.operator(&["backup", hub.dir.path().join("backup").to_str().unwrap()]);
-        assert_ne!(refused.code, 0);
+        use std::os::unix::fs::PermissionsExt;
+        let backup_dir = hub.dir.path().join("backup");
+        let backup = hub.operator(&["backup", backup_dir.to_str().unwrap()]).ok();
+        let password = std::fs::read_to_string(hub.dir.path().join("test-database-password"))
+            .unwrap()
+            .trim()
+            .to_owned();
+        assert!(!password.is_empty());
+        assert!(!backup.all().contains(&password), "{}", backup.all());
+        let dump = backup
+            .stdout
+            .lines()
+            .find(|line| line.contains("pg_dump --format=custom"))
+            .unwrap_or_else(|| panic!("no pg_dump command: {}", backup.stdout));
+        assert!(dump.contains("umask 077"), "{dump}");
+        assert!(dump.contains("--exclude-table-data="), "{dump}");
+        assert!(backup.stdout.contains("To restore"), "{}", backup.stdout);
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let keys: Vec<_> = backup_dir
+            .join("keys")
+            .read_dir()
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert!(keys.len() >= 2, "{keys:?}");
+        for file in keys.iter().chain(
+            [
+                backup_dir.join("layout_version"),
+                backup_dir.join("database.toml"),
+            ]
+            .iter(),
+        ) {
+            assert_eq!(mode(file), 0o600, "{}", file.display());
+            let text = std::fs::read(file).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&text).contains(&password),
+                "{} holds the password",
+                file.display()
+            );
+        }
+        let table = std::fs::read_to_string(backup_dir.join("database.toml")).unwrap();
         assert!(
-            refused.all().contains("storage.database_unsupported"),
-            "{}",
-            refused.all()
+            table.contains("[database]") && table.contains("postgres"),
+            "{table}"
+        );
+        assert!(!backup_dir.join("hub.db").exists());
+        // A second backup does not overwrite the first.
+        assert_ne!(
+            hub.operator(&["backup", backup_dir.to_str().unwrap()]).code,
+            0
         );
     } else {
         let backup_dir = hub.dir.path().join("backup");

@@ -233,9 +233,15 @@ mod tests {
         // Only when no PG* variable is set does the check reach the rest.
         if PG_VARIABLES.iter().all(|v| std::env::var_os(v).is_none()) {
             before_opening_as(&postgres(dir.path(), None), uid).unwrap();
-            let message =
-                before_opening_as(&postgres(dir.path(), Some("absent")), uid).unwrap_err();
-            assert!(message.contains("database.password_file"), "{message}");
+            // The password file is read only by a build with PostgreSQL;
+            // one without it refuses the kind when it opens the database
+            // (`database::open`).
+            #[cfg(feature = "postgres")]
+            {
+                let message =
+                    before_opening_as(&postgres(dir.path(), Some("absent")), uid).unwrap_err();
+                assert!(message.contains("database.password_file"), "{message}");
+            }
         }
     }
 }

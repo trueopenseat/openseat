@@ -555,14 +555,16 @@ password_file = "/etc/openseat/database.password"
 tls_ca_file = "/etc/openseat/database-ca.crt"
 ```
 
-Do this on a new installation, before the first start: moving an existing
-installation from SQLite comes in a later release. `openseat-hub check`
+Do this on a new installation, before the first start. An existing
+installation on SQLite moves with `openseat-hub db copy`, as
+[upgrade.md](./upgrade.md#moving-to-postgresql) says. `openseat-hub check`
 then reports on the server, the role, the schema and the lease; the first
 start makes the tables. One Hub at a time uses a database (see
 [postgres.md](./postgres.md#two-hubs-on-one-database)). On PostgreSQL,
-`openseat-hub backup` of step 7 refuses in this release: back the
-database up with `pg_dump`, and copy `server.data_dir` and
-`server.keys_dir`.
+`openseat-hub backup` of step 7 writes the keys, `layout_version` and the
+`[database]` table, and prints the `pg_dump` command for the database
+itself; copy `server.data_dir` as on SQLite (see
+[postgres.md](./postgres.md#backup-and-restore)).
 
 ### A reverse proxy in front: Caddy
 
