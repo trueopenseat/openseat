@@ -382,6 +382,12 @@ pub struct RunInputs {
     pub params: ParamValues,
     /// The variant the run renders; empty for the default rendering.
     pub variant: String,
+    /// The image the version runs in, on a backend with images (C138(4)).
+    pub image: Option<String>,
+    /// The tools the image's record lists, each tool's directory by name:
+    /// on an image, the run's tools come from its record, never from the
+    /// host's `[tools]` (C138(4)). `None` without an image.
+    pub image_tools: Option<BTreeMap<String, PathBuf>>,
 }
 
 /// The spec of one run: the plan's command with its placeholders
@@ -408,8 +414,19 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
 
     let mut tools = BTreeMap::new();
     let mut tool_paths = Vec::new();
+    let listed = inputs.image_tools.as_ref().unwrap_or(&config.tools);
     for name in job.tools() {
-        let Some(path) = config.tools.get(&name) else {
+        let Some(path) = listed.get(&name) else {
+            if inputs.image_tools.is_some() {
+                return Err(Error::new(
+                    ErrorCode::PlanToolUnavailable,
+                    format!(
+                        "the content type `{}` needs the tool `{name}`, which the record of \
+                         the version's image does not list",
+                        inputs.content_type
+                    ),
+                ));
+            }
             return Err(Error::new(
                 ErrorCode::PlanToolUnavailable,
                 format!(
@@ -529,7 +546,7 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         timeout: inputs.settings.run_timeout,
         state: None,
         params_file: params_file.map(|(_, json)| json),
-        image: None,
+        image: inputs.image,
     })
 }
 

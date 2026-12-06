@@ -193,6 +193,7 @@ impl Real {
             },
             slots: openseat_exec::env::BuildSlots::new(2),
             build_limits: openseat_exec::podman::kind::build_limits(&config.builds),
+            output_limits: openseat_exec::runs::OutputLimits::default(),
         };
         assert!(
             !settings.images.is_empty(),

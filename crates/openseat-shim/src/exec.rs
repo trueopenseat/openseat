@@ -15,10 +15,17 @@
 //!     name is removed at the end.
 //! 1.  The log file, which the Hub made and mounted (C69, C96), is opened
 //!     with `O_WRONLY | O_APPEND | O_NOFOLLOW` and must be a regular file;
-//!     or, where `--log` names a Unix socket (a build's, C138(1)), the
-//!     socket is connected to and the Hub writes the log.
+//!     or, where `--log` names a Unix socket (a build's or a run's,
+//!     C138(1)), the socket is connected to and the Hub writes the log.
 //!     It becomes the workload's standard output and error, and the
-//!     shim's own messages go there too.
+//!     shim's own messages go there too. A socket is not given to the
+//!     workload itself: the workload writes into a pipe, and a thread of
+//!     the shim copies what comes to the socket ([`forward`]). When the
+//!     Hub goes away (it stopped, and a new Hub takes the run up, C136(2)),
+//!     the workload writes on: what comes while nothing listens is lost
+//!     and counted, the socket's path is connected to again about once a
+//!     second, and the first line through a new connection says how many
+//!     bytes were lost.
 //! 2.  `oom_kill` of the container's cgroup is read from `memory.events`
 //!     (OOM1).
 //! 3.  The environment file is read and removed (S8-7). Its variables go
@@ -198,6 +205,8 @@ fn open_dir(path: &Path) -> rustix::io::Result<OwnedFd> {
 /// error.
 struct Say {
     log: Option<File>,
+    /// The copy of a log socket's pipe, while it runs.
+    forward: Option<Forwarding>,
 }
 
 impl Say {
@@ -207,6 +216,75 @@ impl Say {
             let _ = writeln!(log, "openseat-shim: {message}");
         }
     }
+
+    /// Closes the shim's end of the log and, for a log socket, waits up
+    /// to [`FORWARD_END`] for what is in the pipe to reach the socket.
+    fn close(&mut self) {
+        self.log = None;
+        if let Some(forwarding) = self.forward.take() {
+            let _ = forwarding.done.recv_timeout(FORWARD_END);
+        }
+    }
+}
+
+/// How long the shim waits at its end for the log's copy to finish.
+pub const FORWARD_END: Duration = Duration::from_secs(10);
+
+/// How often a log socket that went away is connected to again, at most.
+pub const RECONNECT: Duration = Duration::from_secs(1);
+
+/// The thread that copies a log socket's pipe ([`forward`]); `done` says
+/// it has ended.
+struct Forwarding {
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+/// Copies what the workload writes into the pipe `from` to the log socket
+/// at `path`, through `conn` while it lasts. A write that fails drops the
+/// connection; what comes then is counted as lost, and `path` is
+/// connected to again at most once per [`RECONNECT`], when something is to
+/// be written and at the end. A new connection's first line says how
+/// many bytes were lost. Ends when every writer of the pipe has closed it.
+fn forward(from: std::io::PipeReader, conn: std::os::unix::net::UnixStream, path: PathBuf) {
+    use std::io::Read;
+    let mut from = from;
+    let mut conn = Some(conn);
+    let mut lost: u64 = 0;
+    let mut tried = std::time::Instant::now();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut again = |lost: &mut u64, tried: &mut std::time::Instant| {
+        *tried = std::time::Instant::now();
+        let mut stream = std::os::unix::net::UnixStream::connect(&path).ok()?;
+        let _ = stream.shutdown(std::net::Shutdown::Read);
+        let line = format!(
+            "openseat-shim: {lost} bytes of the log were lost while nothing listened\n",
+            lost = *lost
+        );
+        stream.write_all(line.as_bytes()).ok()?;
+        *lost = 0;
+        Some(stream)
+    };
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if conn.is_none() && tried.elapsed() >= RECONNECT {
+            conn = again(&mut lost, &mut tried);
+        }
+        let written = conn.as_mut().is_some_and(|c| c.write_all(&buf[..n]).is_ok());
+        if !written {
+            if conn.take().is_some() {
+                tried = std::time::Instant::now();
+            }
+            lost = lost.saturating_add(n as u64);
+        }
+    }
+    if conn.is_none() && lost > 0 {
+        let _ = again(&mut lost, &mut tried);
+    }
 }
 
 /// Opens the log file the Hub made: for appending, without following a
@@ -214,14 +292,25 @@ impl Say {
 /// socket at that path (a build's, C138(1)) is connected to instead: the
 /// Hub listens on it and keeps the log itself, so that no file of the
 /// Hub's is writable in the container.
-fn open_log(path: &Path) -> Result<File, String> {
+fn open_log(path: &Path) -> Result<(File, Option<Forwarding>), String> {
     if let Ok(meta) = rustix::fs::lstat(path)
         && rustix::fs::FileType::from_raw_mode(meta.st_mode) == rustix::fs::FileType::Socket
     {
         let stream = std::os::unix::net::UnixStream::connect(path)
             .map_err(|e| format!("cannot connect to the log socket {}: {e}", path.display()))?;
         let _ = stream.shutdown(std::net::Shutdown::Read);
-        return Ok(File::from(OwnedFd::from(stream)));
+        let (reader, writer) =
+            std::io::pipe().map_err(|e| format!("cannot make the log's pipe: {e}"))?;
+        let (tell, done) = std::sync::mpsc::channel();
+        let path = path.to_path_buf();
+        std::thread::Builder::new()
+            .name("log".to_owned())
+            .spawn(move || {
+                forward(reader, stream, path);
+                let _ = tell.send(());
+            })
+            .map_err(|e| format!("cannot copy the log to its socket: {e}"))?;
+        return Ok((File::from(OwnedFd::from(writer)), Some(Forwarding { done })));
     }
     let flags = OFlags::WRONLY
         | OFlags::APPEND
@@ -238,7 +327,7 @@ fn open_log(path: &Path) -> Result<File, String> {
             path.display()
         ));
     }
-    Ok(File::from(fd))
+    Ok((File::from(fd), None))
 }
 
 /// `oom_kill` of this process's cgroup, from `memory.events`; `None`
@@ -337,7 +426,10 @@ fn prepare(options: &Options, say: &mut Say) -> Result<(File, Vec<(OsString, OsS
             }),
     };
     let log = match open_log(&options.log) {
-        Ok(log) => log,
+        Ok((log, forward)) => {
+            say.forward = forward;
+            log
+        }
         Err(why) => {
             say.line(&why);
             return Err(Failure::Log);
@@ -422,12 +514,16 @@ fn failed(place: Place, say: &mut Say, failure: Failure, status: u8) -> u8 {
         ..ExitRecord::default()
     };
     write_record(place, &record, say);
+    say.close();
     status
 }
 
 /// Runs the workload as given and returns the status to end with.
 pub fn run(options: &Options) -> u8 {
-    let mut say = Say { log: None };
+    let mut say = Say {
+        log: None,
+        forward: None,
+    };
     let init = sweep::is_init();
     // Orphans of the workload become this process's children, so that it
     // reaps them as the first process of a container would.
@@ -546,6 +642,7 @@ pub fn run(options: &Options) -> u8 {
         say.line("a process of the command could not be ended");
     }
     write_record(place, &record, &mut say);
+    say.close();
     status
 }
 

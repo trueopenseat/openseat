@@ -21,7 +21,9 @@
 //! through open directories by the library's rules. The exit status
 //! answers: 0 done (for `empty`: the tree has no entry), 1 refused or
 //! failed (for `empty`: the tree has an entry), 2 not understood. A
-//! refusal names the entry on standard error, one line.
+//! refusal names the entry on standard error, one line; a refused `pack`
+//! also writes it into `refusal` beside the archive's name (the
+//! operation directory), where the Hub reads it.
 //!
 //! The checks answer with statuses of their own (C122(7), C127(3)), each
 //! said on standard error but 0: [`AS_ASKED`] 0, [`NOTHING`] 3 (there is
@@ -502,8 +504,18 @@ fn pack(tree: &Path, archive_path: &Path, rest: &[OsString]) -> Result<(), Strin
     let mut out = std::io::BufWriter::new(std::fs::File::from(fd));
     let packed = archive::pack(dir.as_fd(), &mut out, limits).map_err(|r| r.to_string());
     drop(out);
-    if packed.is_err() {
+    if let Err(why) = &packed {
         let _ = rustix::fs::unlinkat(&parent, name, rustix::fs::AtFlags::empty());
+        // Beside the archive, for the Hub: maintenance has no log.
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        if let Ok(fd) =
+            rustix::fs::openat(&parent, archive::REFUSAL, flags, Mode::from_bits_truncate(0o644))
+        {
+            let _ = rustix::fs::fchmod(&fd, Mode::from_bits_truncate(0o644));
+            let line: String = why.chars().take(archive::REFUSAL_MAX).collect();
+            let _ = std::io::Write::write_all(&mut std::fs::File::from(fd), line.as_bytes());
+        }
     }
     packed.map(|_| ())
 }

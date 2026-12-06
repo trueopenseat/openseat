@@ -2384,6 +2384,19 @@ impl<S: Store + 'static> Deployer<S> {
         };
         let secrets = self.open_secrets(context.space.id).await?;
         let address = self.primary_address(&context.space).await?;
+        // On a backend with images, the run's tools are those the record
+        // of its version's image lists (C138(4)).
+        let image_tools = match &context.version.image_id {
+            Some(id) => Some(
+                inner
+                    .store
+                    .image(on, id)
+                    .await?
+                    .map(|row| crate::images::tools_of(&row))
+                    .unwrap_or_default(),
+            ),
+            None => None,
+        };
         let mut spec = run_spec(
             crate::spec_builder::RunInputs {
                 address,
@@ -2408,6 +2421,8 @@ impl<S: Store + 'static> Deployer<S> {
                 secrets,
                 params,
                 variant: run.variant.clone(),
+                image: context.version.image_id.clone(),
+                image_tools,
             },
             &inner.config,
             &inner.layout,
