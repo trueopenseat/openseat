@@ -31,6 +31,7 @@ use openseat_exec::conformance::protections::{self, Outcome};
 use openseat_exec::conformance::{Harness, lifecycle};
 use openseat_exec::logs::LogStream;
 use openseat_exec::podman::PodmanBackend;
+use openseat_exec::podman::establish::Target;
 use openseat_exec::podman::kind::{ALLOW_REFUSED, Settings};
 use openseat_exec::set::MemoryRecords;
 use openseat_types::config::{BackendKind, HubConfig};
@@ -453,14 +454,9 @@ async fn the_allowed_network_is_judged_as_the_rules_say() {
         }
         Ok("reach") => {
             assert_eq!(attempt.outcome, ProbeOutcome::Allowed, "{}", attempt.detail);
-            // The Hub's listeners are on ports of the system's choice; the
-            // metadata addresses are tried on port 80.
-            let listener_reached = attempt
-                .detail
-                .split(", ")
-                .any(|t| t.ends_with(" connected (host or metadata)") && !t.contains(":80 "));
+            // Read by the kind of each target, as the kind wrote it.
             assert!(
-                listener_reached,
+                !Target::Listener.reached_in(&attempt.detail).is_empty(),
                 "a listener the Hub opened on an address of the host is reached: {}",
                 attempt.detail
             );

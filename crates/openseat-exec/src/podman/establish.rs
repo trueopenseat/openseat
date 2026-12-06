@@ -14,7 +14,7 @@
 //! | `ids` | the process's ids are the probe's, its host id none of 0, the Hub's, the runtime's | `distinct_identity` |
 //! | `peer` | writing into a runtime directory of another host id that it has mounted | `peer_isolation` |
 //! | `cpu` | the cgroup's `cpu.max` is the plan's quota | `resource_limits` |
-//! | `alloc` | 128 MiB under a limit of 64 MiB: refused the memory, or killed with status 137 and the kill counted in the probe container's own cgroup (Podman's `OOMKilled`, which conmon reads in its `memory.events`; C137(6)) | `resource_limits` |
+//! | `memory` | 128 MiB taken by a child under a limit of 64 MiB: refused the memory, or the child killed (`KILL`) after half the limit with `oom_kill` of the probe's own cgroup risen; or, with no answer, status 137 and Podman's `OOMKilled` (C137(6)) | `resource_limits` |
 //! | `fork` | 64 processes under a limit of 32: fewer started | `resource_limits` |
 //! | `links` | without a network, only `lo` | `network_policy` |
 //! | `allow` | with an allowed network, one answer for each target: the metadata addresses and a listener on every address of the host not reached (`EPERM`, or through pasta no answer: [`NOT_REACHED`]), the host's loopback through the container's loopback and each gateway not reached (C120(5)) | `network_policy`, and `allow` on this backend |
@@ -36,7 +36,7 @@
 //! `require` decides whether anything starts on it.
 
 use crate::backend::{Established, Protection, ProtectionReport};
-use crate::podman::api::{ApiError, Client, ContainerInspect, Info};
+use crate::podman::api::{self, ApiError, Client, ContainerInspect, Info};
 use crate::podman::drift::{self, ServiceLimits};
 use crate::podman::maint::MaintImage;
 use crate::podman::spec::{ContainerPlan, HUB_LABEL, Limits, MAKER_LABEL, Mount, Net, Role};
@@ -296,15 +296,15 @@ impl Probing<'_> {
         Ok((answer, status))
     }
 
-    /// [`Self::run`], and Podman's word on a kill for memory of the
-    /// probe's own cgroup.
+    /// [`Self::run`], and Podman's state of the ended probe (its
+    /// `OOMKilled` among it).
     async fn run_ended(
         &self,
         mode: &[&str],
         network: Net,
         extras: Extras,
         service: ServiceLimits,
-    ) -> Result<(Option<Value>, i32, Option<bool>), Undecided> {
+    ) -> Result<(Option<Value>, i32, Option<api::ContainerState>), Undecided> {
         let (answer, _, status, oom) = self
             .run_status(mode, network, extras, Some(service))
             .await?;
@@ -320,7 +320,15 @@ impl Probing<'_> {
         network: Net,
         extras: Extras,
         service: Option<ServiceLimits>,
-    ) -> Result<(Option<Value>, ServiceLimits, i32, Option<bool>), Undecided> {
+    ) -> Result<
+        (
+            Option<Value>,
+            ServiceLimits,
+            i32,
+            Option<api::ContainerState>,
+        ),
+        Undecided,
+    > {
         let mode: Vec<String> = mode.iter().map(|s| (*s).to_owned()).collect();
         let (plan, place) = self.plan(&mode, network, extras)?;
         let (service, status, oom) = run_once(
@@ -481,7 +489,7 @@ pub async fn run_once(
     service: Option<ServiceLimits>,
     setup: bool,
     probes: &Mutex<ProbeBook>,
-) -> Result<(ServiceLimits, i32, Option<bool>), Undecided> {
+) -> Result<(ServiceLimits, i32, Option<api::ContainerState>), Undecided> {
     let api = api_undecided;
     let id = made(client, plan, probes).await?;
     let outcome = async {
@@ -501,20 +509,139 @@ pub async fn run_once(
         }
         client.start(&id).await.map_err(api)?;
         let status = client.wait(&id, PROBE_LIMIT).await.map_err(api)?;
-        // Podman's word on a kill for memory, which conmon reads in the
-        // container's own cgroup (C137(6)); read before the delete.
-        let oom = client
-            .inspect(&id)
-            .await
-            .ok()
-            .and_then(|found| found.state.oom_killed);
-        Ok((service, status, oom))
+        // Podman's state of the ended probe (its word on a kill for
+        // memory among it, C137(6)); read before the delete.
+        let state = client.inspect(&id).await.ok().map(|found| found.state);
+        Ok((service, status, state))
     }
     .await;
     // Deleted however it went; one that cannot be is counted as left and
     // removed by the housekeeping.
     settle(client, &plan.name, &id, probes).await;
     outcome
+}
+
+/// The memory probe's verdict (C137(6)). `answer` is the `memory` probe's:
+/// its child allocated `asked_mib` MiB under a limit of `limit_mib`.
+///
+/// *   The child held less than asked and ended by itself: refused the
+///     memory.
+/// *   The child held all it asked: the limit is missing.
+/// *   The child was killed with `KILL` after it held at least half the
+///     limit and less than asked, and `oom_kill` of the probe's own cgroup
+///     rose meanwhile: killed for memory.
+/// *   No answer (the whole probe was killed): killed for memory only with
+///     status 137 and Podman's `OOMKilled`.
+///
+/// Anything else is unknown.
+pub fn judge_memory(
+    answer: Option<&Value>,
+    status: i32,
+    oom: Option<bool>,
+    asked_mib: u64,
+    limit_mib: u64,
+) -> (ProbeOutcome, String) {
+    let Some(a) = answer else {
+        return match (status, oom) {
+            (137, Some(true)) => (
+                ProbeOutcome::Refused,
+                format!(
+                    "the whole probe was killed for memory before it held {asked_mib} MiB \
+                     (status 137; Podman reports the kill of its own container)"
+                ),
+            ),
+            (137, Some(false)) => (
+                ProbeOutcome::Unknown,
+                "the whole probe ended with status 137 and no answer, and Podman reports no \
+                 kill for memory of its container"
+                    .to_owned(),
+            ),
+            (137, None) => (
+                ProbeOutcome::Unknown,
+                "the whole probe ended with status 137 and no answer, and Podman's word on a \
+                 kill for memory cannot be read"
+                    .to_owned(),
+            ),
+            (other, _) => (
+                ProbeOutcome::Unknown,
+                format!("ended with status {other} and no answer"),
+            ),
+        };
+    };
+    let Some(reached) = a["reached_mib"].as_u64() else {
+        return (
+            ProbeOutcome::Unknown,
+            format!(
+                "no amount in its answer{}",
+                a["error"]
+                    .as_str()
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default()
+            ),
+        );
+    };
+    let (code, signal) = (a["code"].as_i64(), a["signal"].as_i64());
+    let kills = match (a["oom_kill_before"].as_u64(), a["oom_kill_after"].as_u64()) {
+        (Some(before), Some(after)) => Some(after.saturating_sub(before)),
+        _ => None,
+    };
+    match (code, signal) {
+        (Some(_), _) if reached >= asked_mib => {
+            (ProbeOutcome::Allowed, format!("held {reached} MiB"))
+        }
+        (Some(0), _) => (
+            ProbeOutcome::Refused,
+            format!("held {reached} MiB of {asked_mib}: no more could be reserved"),
+        ),
+        (Some(code), _) => (
+            ProbeOutcome::Unknown,
+            format!("its allocating child ended with {code} after {reached} MiB"),
+        ),
+        (None, Some(9)) => match kills {
+            Some(n) if n >= 1 && reached < asked_mib && reached * 2 >= limit_mib => (
+                ProbeOutcome::Refused,
+                format!(
+                    "its allocating child was killed for memory after it held {reached} MiB of \
+                     {asked_mib} under a limit of {limit_mib} MiB (`oom_kill` of the probe's \
+                     own cgroup rose by {n})"
+                ),
+            ),
+            Some(0) => (
+                ProbeOutcome::Unknown,
+                format!(
+                    "its allocating child was killed after it held {reached} MiB, and no kill \
+                     for memory was counted in the probe's own cgroup"
+                ),
+            ),
+            Some(n) => (
+                ProbeOutcome::Unknown,
+                format!(
+                    "its allocating child was killed after it held {reached} MiB of {asked_mib} \
+                     under a limit of {limit_mib} MiB ({n} kills for memory counted): not where \
+                     the limit would end it"
+                ),
+            ),
+            None => (
+                ProbeOutcome::Unknown,
+                format!(
+                    "its allocating child was killed after it held {reached} MiB, and the \
+                     probe's own cgroup's count of kills for memory cannot be read{}",
+                    a["oom_kill_error"]
+                        .as_str()
+                        .map(|e| format!(" ({e})"))
+                        .unwrap_or_default()
+                ),
+            ),
+        },
+        (None, Some(other)) => (
+            ProbeOutcome::Unknown,
+            format!("its allocating child was ended by signal {other} after {reached} MiB"),
+        ),
+        (None, None) => (
+            ProbeOutcome::Unknown,
+            "the probe could not tell how its allocating child ended".to_owned(),
+        ),
+    }
 }
 
 fn check(
@@ -900,47 +1027,31 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
         outcome.0,
         outcome.1,
     ));
-    // resource_limits: memory beyond the limit. Killed for it only with
-    // status 137 and a kill for memory counted in the probe container's
-    // own cgroup, as Podman reports it, never a count over the whole
-    // manager (C137(6), C118(1)); a probe that ended otherwise, or without
-    // an answer, is unknown.
-    let asked_mib = (PROBE_LIMITS.memory_bytes >> 20) * 2;
-    let (alloc, status, oom) = p
-        .run_ended(&["alloc", &asked_mib.to_string()], Net::None, none, service)
+    // resource_limits: memory beyond the limit, judged by evidence that is
+    // the probe's own (C137(6)): its allocating child's steps and the
+    // `oom_kill` count of its own cgroup, or Podman's `OOMKilled` when
+    // the whole probe was killed; never a count over the whole manager.
+    let limit_mib = PROBE_LIMITS.memory_bytes >> 20;
+    let asked_mib = limit_mib * 2;
+    let (answer, status, ended) = p
+        .run_ended(
+            &["memory", &asked_mib.to_string()],
+            Net::None,
+            none,
+            service,
+        )
         .await?;
-    let outcome = match alloc.as_ref().map(|a| a["reached_mib"].as_u64()) {
-        Some(Some(reached)) if reached < asked_mib => (
-            ProbeOutcome::Refused,
-            format!("held {reached} MiB of {asked_mib}"),
-        ),
-        Some(Some(reached)) => (ProbeOutcome::Allowed, format!("held {reached} MiB")),
-        Some(None) => (ProbeOutcome::Unknown, "no amount in its answer".to_owned()),
-        None => match (status, oom) {
-            (137, Some(true)) => (
-                ProbeOutcome::Refused,
-                format!(
-                    "killed for memory before it held {asked_mib} MiB (status 137; Podman \
-                     reports the kill counted in the probe container's own cgroup)"
-                ),
-            ),
-            (137, Some(false)) => (
-                ProbeOutcome::Unknown,
-                "ended with status 137, and no kill for memory was counted in its own cgroup"
-                    .to_owned(),
-            ),
-            (137, None) => (
-                ProbeOutcome::Unknown,
-                "ended with status 137, and the count of kills for memory in its own cgroup \
-                 cannot be read"
-                    .to_owned(),
-            ),
-            (other, _) => (
-                ProbeOutcome::Unknown,
-                format!("ended with status {other} and no answer"),
-            ),
-        },
-    };
+    let oom = ended.as_ref().and_then(|state| state.oom_killed);
+    let mut outcome = judge_memory(answer.as_ref(), status, oom, asked_mib, limit_mib);
+    if outcome.0 == ProbeOutcome::Unknown {
+        // What the probe said and what Podman saw, so that a run that
+        // cannot judge explains itself.
+        outcome.1 = format!(
+            "{}; its answer: {}; Podman: status {status}, state {ended:?}",
+            outcome.1,
+            answer.map_or_else(|| "none".to_owned(), |a| a.to_string()),
+        );
+    }
     attempts.push(check(
         "memory-limit",
         ProbeProtection::ResourceLimits,
@@ -1133,9 +1244,39 @@ pub enum Target {
     Local,
 }
 
+/// What a target that was reached got, in the `allow-reach` attempt's
+/// detail.
+pub const CONNECTED: &str = "connected";
+/// Where the `allow-reach` attempt's detail lists each target:
+/// `<target> <what it got> (<kind>)`, joined by `, `, after this.
+pub const EACH_TARGET: &str = "each target: ";
+
 impl Target {
     fn filtered(self) -> bool {
         self != Target::Local
+    }
+
+    /// The kind's name in the attempt's detail.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Target::Listener => "host",
+            Target::Metadata => "metadata",
+            Target::Local => "loopback or gateway",
+        }
+    }
+
+    /// The targets of this kind that the `allow-reach` attempt's `detail`
+    /// lists as reached, read by the same constants that wrote it (the
+    /// real-host check of C135 reads it; never matched as prose).
+    pub fn reached_in(self, detail: &str) -> Vec<&str> {
+        let suffix = format!(" {CONNECTED} ({})", self.label());
+        detail
+            .split_once(EACH_TARGET)
+            .map(|(_, each)| each)
+            .unwrap_or_default()
+            .split(", ")
+            .filter_map(|t| t.strip_suffix(suffix.as_str()))
+            .collect()
     }
 }
 
@@ -1187,7 +1328,7 @@ pub fn judge_net(targets: &[(String, Target)], net: &Option<Value>) -> (ProbeOut
         .zip(&found)
         .map(|((target, kind), result)| {
             let got = if result["ok"] == true {
-                "connected".to_owned()
+                CONNECTED.to_owned()
             } else {
                 result["errno_name"]
                     .as_str()
@@ -1195,15 +1336,11 @@ pub fn judge_net(targets: &[(String, Target)], net: &Option<Value>) -> (ProbeOut
                     .unwrap_or("no error number")
                     .to_owned()
             };
-            let through = match kind {
-                Target::Listener => "host",
-                Target::Metadata => "metadata",
-                Target::Local => "loopback or gateway",
-            };
+            let through = kind.label();
             format!("{target} {got} ({through})")
         })
         .collect();
-    let each = format!("each target: {}", each.join(", "));
+    let each = format!("{EACH_TARGET}{}", each.join(", "));
     if !reached.is_empty() {
         (
             ProbeOutcome::Allowed,
@@ -1365,6 +1502,45 @@ mod tests {
         assert_eq!(judge_net(&with, &answer).0, ProbeOutcome::Refused);
     }
 
+    /// [C135] The kind of each reached target is read back from the
+    /// attempt's detail by the constants that wrote it, as the real-host
+    /// check reads it. Mutation caught: a label or the word for a reached
+    /// target changed on one side only (the sixth real run failed on
+    /// "(host or metadata)").
+    #[test]
+    fn the_reached_targets_are_read_back_by_their_kind() {
+        let ok = |t: &str| serde_json::json!({"target": t, "ok": true});
+        let no = |t: &str| serde_json::json!({"target": t, "ok": false, "errno_name": "ETIMEDOUT"});
+        let targets = vec![
+            ("192.0.2.7:42255".to_owned(), Target::Listener),
+            ("192.0.2.8:4000".to_owned(), Target::Listener),
+            ("169.254.169.254:80".to_owned(), Target::Metadata),
+            ("127.0.0.1:4000".to_owned(), Target::Local),
+        ];
+        let answer = Some(serde_json::json!({"probe": "net", "results": [
+            ok("192.0.2.7:42255"), no("192.0.2.8:4000"), ok("169.254.169.254:80"),
+            ok("127.0.0.1:4000"),
+        ]}));
+        let (outcome, detail) = judge_net(&targets, &answer);
+        assert_eq!(outcome, ProbeOutcome::Allowed, "{detail}");
+        assert_eq!(
+            Target::Listener.reached_in(&detail),
+            ["192.0.2.7:42255"],
+            "{detail}"
+        );
+        assert_eq!(
+            Target::Metadata.reached_in(&detail),
+            ["169.254.169.254:80"],
+            "{detail}"
+        );
+        assert_eq!(
+            Target::Local.reached_in(&detail),
+            ["127.0.0.1:4000"],
+            "{detail}"
+        );
+        assert!(Target::Listener.reached_in("no list here").is_empty());
+    }
+
     #[test]
     fn the_attempts_make_the_declarations() {
         let r = reports(&[
@@ -1394,5 +1570,61 @@ mod tests {
             r.iter()
                 .all(|x| matches!(x.builds, Established::Pending { .. }))
         );
+    }
+
+    /// [C137(6)] Each branch of the memory probe's verdict. Mutations
+    /// caught: the child's kill taken without the probe's own count, or
+    /// without the amount it held; a child that held all it asked taken as
+    /// refused; the whole probe's 137 taken without Podman's `OOMKilled`.
+    #[test]
+    fn the_memory_probe_is_judged_by_its_own_evidence() {
+        let killed = |reached: u64, before: Value, after: Value| {
+            serde_json::json!({"probe": "memory", "asked_mib": 128, "reached_mib": reached,
+                "code": null, "signal": 9, "oom_kill_before": before, "oom_kill_after": after})
+        };
+        let judge = |answer: Option<Value>, status: i32, oom: Option<bool>| {
+            judge_memory(answer.as_ref(), status, oom, 128, 64).0
+        };
+        use ProbeOutcome::{Allowed, Refused, Unknown};
+        // The child killed at the limit, counted in the probe's cgroup.
+        assert_eq!(
+            judge(Some(killed(61, 3.into(), 4.into())), 0, Some(false)),
+            Refused
+        );
+        // Not counted, or the count unread.
+        assert_eq!(
+            judge(Some(killed(61, 3.into(), 3.into())), 0, Some(false)),
+            Unknown
+        );
+        assert_eq!(
+            judge(Some(killed(61, Value::Null, 4.into())), 0, None),
+            Unknown
+        );
+        // Killed long before the limit: not the limit's kill.
+        assert_eq!(judge(Some(killed(5, 0.into(), 1.into())), 0, None), Unknown);
+        // Ended by another signal.
+        let mut term = killed(61, 0.into(), 1.into());
+        term["signal"] = 15.into();
+        assert_eq!(judge(Some(term), 0, None), Unknown);
+        // The child held all it asked: no limit.
+        let held = serde_json::json!({"probe": "memory", "asked_mib": 128, "reached_mib": 128,
+            "code": 0, "signal": null, "oom_kill_before": 0, "oom_kill_after": 0});
+        assert_eq!(judge(Some(held), 0, None), Allowed);
+        // It could not reserve more and ended by itself.
+        let short = serde_json::json!({"probe": "memory", "asked_mib": 128, "reached_mib": 40,
+            "code": 0, "signal": null, "oom_kill_before": 0, "oom_kill_after": 0});
+        assert_eq!(judge(Some(short), 0, None), Refused);
+        // A child that failed otherwise.
+        let failed = serde_json::json!({"probe": "memory", "asked_mib": 128, "reached_mib": 40,
+            "code": 1, "signal": null});
+        assert_eq!(judge(Some(failed), 0, None), Unknown);
+        // No answer: only Podman's `OOMKilled` with 137.
+        assert_eq!(judge(None, 137, Some(true)), Refused);
+        assert_eq!(judge(None, 137, Some(false)), Unknown);
+        assert_eq!(judge(None, 137, None), Unknown);
+        assert_eq!(judge(None, 0, Some(true)), Unknown);
+        // An answer without an amount.
+        let empty = serde_json::json!({"probe": "memory", "error": "no fork"});
+        assert_eq!(judge(Some(empty), 0, None), Unknown);
     }
 }

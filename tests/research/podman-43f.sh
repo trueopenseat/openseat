@@ -205,6 +205,26 @@ panic_lines() {
     done
 }
 
+# After an establishment that failed: the probe containers Podman still
+# has, and Podman's events of the probes since $2 (their ends and any
+# `oom` event), so that a run explains itself. A probe's raw answer and
+# Podman's state of it are in the pending reason, which the panic lines
+# print.
+probe_state() {
+  local check=$1 since=$2 line
+  {
+    pm ps -a --filter label=openseat.role=probe \
+      --format 'left: {{.Names}} {{.Status}}' 2>&1 | head -n 10
+    journalctl -q --since "@$since" _UID="$(ruid)" -o export 2>/dev/null \
+      | awk -F= '/^PODMAN_EVENT=/ { e = $2 } /^PODMAN_NAME=/ { n = $2 }
+          /^CONTAINER_EXIT_CODE=/ { c = $2 }
+          /^$/ { if (n ~ /^openseat-probe-/ && (e == "died" || e == "oom"))
+                   print "event: " e " " n " " c; e = n = c = "" }' | tail -n 30
+  } | while IFS= read -r line; do
+    echo "F43|$ARCH|$check-PROBES|INFO|$line"
+  done
+}
+
 s_BUILD() {
   sec "BUILD: the Hub, the conformance test and the shim from this checkout"
   if [ -n "${OPENSEAT_HUB:-}" ]; then
@@ -322,11 +342,14 @@ s_SUITE() {
     res SUITE FAIL "the test was not built"
     return
   fi
+  local since
+  since=$(date +%s)
   if suite suite && ! grep -q '^skipped' "$WORK/suite.log"; then
     res SUITE PASS "$(grep 'test result' "$WORK/suite.log" | tail -n 1)"
   else
     res SUITE FAIL "$(panics suite) $(grep 'test result' "$WORK/suite.log" | tail -n 1)"
     panic_lines SUITE suite
+    probe_state SUITE "$since"
     show suite 60
   fi
 }
@@ -343,6 +366,8 @@ probes_started() {
 s_RECORD() {
   sec "RECORD: a start with nothing changed takes the record"
   write_config
+  local started
+  started=$(date +%s)
   if [ ! -x "$SUITEBIN" ]; then
     res RECORD FAIL "the test was not built"
   elif suite record a_start_with_nothing_changed_takes_the_record --exact \
@@ -351,6 +376,7 @@ s_RECORD() {
   else
     res RECORD FAIL "$(panics record) $(grep 'test result' "$WORK/record.log" | tail -n 1)"
     panic_lines RECORD record
+    probe_state RECORD "$started"
     show record
   fi
   local since n

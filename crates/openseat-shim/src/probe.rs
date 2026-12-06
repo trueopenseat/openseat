@@ -6,6 +6,9 @@
 //! shim probe open <path>...        each path opened for reading, and what it is
 //! shim probe write <dir>...        in each directory, a new file of a random name made, then removed
 //! shim probe alloc <MiB>           that much memory allocated and touched
+//! shim probe memory <MiB>          `alloc` in a child, one byte to the parent per MiB held;
+//!                                  the parent allocates nothing, waits for it, and reads
+//!                                  `oom_kill` of its own cgroup's `memory.events` before and after
 //! shim probe fork <n>              n processes started and held
 //! shim probe cpu                   the cgroup's `cpu.max`
 //! shim probe connect <socket>...   each Unix socket connected to
@@ -55,7 +58,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const USAGE: &str = "`probe` takes [--out <file>] and `ids <dir>`, `open <path>...`, \
-    `write <dir>...`, `alloc <MiB>`, `fork <n>`, `cpu`, `connect <socket>...`, \
+    `write <dir>...`, `alloc <MiB>`, `memory <MiB>`, `fork <n>`, `cpu`, `connect <socket>...`, \
     `net <addr:port>...`, `links`, `userns`, `limits`, `sleep <s>` or `labels <socket>...`";
 
 /// Where the answer goes when `--out` names a file.
@@ -191,6 +194,18 @@ pub fn run(args: &[OsString]) -> u8 {
                 eprintln!("openseat-shim: `alloc` takes a number of MiB up to {MAX_ALLOC_MIB}");
                 2
             }
+        },
+        (Some("memory"), [mib]) => match mib.to_str().and_then(|t| t.parse::<usize>().ok()) {
+            Some(mib) if mib <= MAX_ALLOC_MIB => memory(mib),
+            _ => {
+                eprintln!("openseat-shim: `memory` takes a number of MiB up to {MAX_ALLOC_MIB}");
+                2
+            }
+        },
+        // The child of `memory`: one byte on standard output per MiB held.
+        (Some("steps"), [mib]) => match mib.to_str().and_then(|t| t.parse::<usize>().ok()) {
+            Some(mib) if mib <= MAX_ALLOC_MIB => steps(mib),
+            _ => 2,
         },
         (Some("fork"), [n]) => match n.to_str().and_then(|t| t.parse::<usize>().ok()) {
             Some(n) if n <= MAX_FORK => fork(n),
@@ -376,6 +391,111 @@ fn alloc(mib: usize) -> u8 {
         "alloc",
         &format!(",\"asked_mib\":{mib},\"reached_mib\":{reached}"),
     )
+}
+
+/// `memory`: the evidence of a kill for memory that is the probe's own
+/// (C137(6)). Podman's `OOMKilled` was not set for a probe killed at its
+/// limit on Podman 4.9.3 (4.3-F, sixth real run), so the probe counts it
+/// itself: this process allocates nothing and starts a child that does,
+/// with the highest `oom_score_adj`, so that the kernel picks the child.
+/// The child writes one byte per MiB it holds; this process then reports
+/// how the child ended and the `oom_kill` count of its own cgroup (which
+/// counts the processes of this cgroup, the child's included, killed for
+/// memory) before the child started and after it ended.
+fn memory(mib: usize) -> u8 {
+    let before = oom_kills();
+    let started = std::env::current_exe().and_then(|me| {
+        Command::new(me)
+            .args(["probe", "steps", &mib.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+    });
+    let mut child = match started {
+        Ok(child) => child,
+        Err(e) => {
+            return print(
+                "memory",
+                &format!(
+                    ",\"asked_mib\":{mib},\"error\":{}",
+                    json::string(&e.to_string())
+                ),
+            );
+        }
+    };
+    let mut reached = 0usize;
+    if let Some(mut out) = child.stdout.take() {
+        let mut buf = [0u8; 256];
+        while let Ok(n @ 1..) = out.read(&mut buf) {
+            reached += n;
+        }
+    }
+    let ended = child.wait();
+    let after = oom_kills();
+    let count = |c: &Result<u64, String>| match c {
+        Ok(n) => n.to_string(),
+        Err(_) => "null".to_owned(),
+    };
+    let how = match ended {
+        Ok(status) => {
+            use std::os::unix::process::ExitStatusExt;
+            match (status.code(), status.signal()) {
+                (Some(code), _) => format!(",\"code\":{code},\"signal\":null"),
+                (None, Some(signal)) => format!(",\"code\":null,\"signal\":{signal}"),
+                (None, None) => ",\"code\":null,\"signal\":null".to_owned(),
+            }
+        }
+        Err(e) => format!(
+            ",\"code\":null,\"signal\":null,\"error\":{}",
+            json::string(&e.to_string())
+        ),
+    };
+    let unread = match (&before, &after) {
+        (Err(e), _) | (_, Err(e)) => format!(",\"oom_kill_error\":{}", json::string(e)),
+        _ => String::new(),
+    };
+    print(
+        "memory",
+        &format!(
+            ",\"asked_mib\":{mib},\"reached_mib\":{reached}{how},\"oom_kill_before\":{},\
+             \"oom_kill_after\":{}{unread}",
+            count(&before),
+            count(&after)
+        ),
+    )
+}
+
+/// `oom_kill` of this process's own cgroup.
+fn oom_kills() -> Result<u64, String> {
+    let events = cgroup_file("memory.events")?;
+    events
+        .lines()
+        .find_map(|line| line.strip_prefix("oom_kill "))
+        .and_then(|n| n.trim().parse().ok())
+        .ok_or_else(|| "no `oom_kill` in memory.events".to_owned())
+}
+
+/// The child of `memory`: the first to be picked by the kernel, it takes
+/// `mib` MiB, writing one byte after each, and ends with 0 when it holds
+/// them all or cannot reserve more.
+fn steps(mib: usize) -> u8 {
+    use std::io::Write;
+    let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+    let mut out = std::io::stdout().lock();
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..mib {
+        let mut chunk = Vec::new();
+        if chunk.try_reserve_exact(1024 * 1024).is_err() {
+            break;
+        }
+        chunk.resize(1024 * 1024, 1u8);
+        held.push(chunk);
+        if out.write_all(b"+").and_then(|()| out.flush()).is_err() {
+            return 1;
+        }
+    }
+    0
 }
 
 fn fork(n: usize) -> u8 {

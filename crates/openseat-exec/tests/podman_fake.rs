@@ -130,10 +130,10 @@ struct Knobs {
     net_errno: &'static str,
     /// The probes (by mode) that end without writing an answer.
     silent: Vec<String>,
-    /// The kill of the memory probe is not counted in its own cgroup
-    /// (Podman's `OOMKilled` false), while the manager's count rises: a
-    /// kill of another container meanwhile.
-    alloc_uncounted: bool,
+    /// How the memory probe ends. Whichever way, the manager's count of
+    /// kills for memory rises (but when its child survives): a kill of
+    /// another container meanwhile, which is never the probe's evidence.
+    memory: MemoryEnd,
     /// A scope keeps a process after its container's delete with force.
     scope_outlives: bool,
     /// The scopes are not written where the Hub reads them (its view of
@@ -158,7 +158,7 @@ impl Default for Knobs {
             net_reaches: false,
             net_errno: "EPERM",
             silent: Vec::new(),
-            alloc_uncounted: false,
+            memory: MemoryEnd::ChildKilled,
             scope_outlives: false,
             scopes_hidden: false,
             ignores_term: false,
@@ -166,6 +166,22 @@ impl Default for Knobs {
             appears_during_removal: None,
         }
     }
+}
+
+/// How the `memory` probe ends in the fake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoryEnd {
+    /// Its child is killed at the limit and the kill is counted in the
+    /// probe's own cgroup; Podman's `OOMKilled` stays false, as a real
+    /// Podman 4.9.3 showed (4.3-F, sixth real run).
+    ChildKilled,
+    /// Its child is killed, and nothing is counted in its own cgroup.
+    ChildKilledUncounted,
+    /// Its child holds all it asked: no limit.
+    ChildSurvived,
+    /// The whole probe is killed (status 137, no answer); `true`: Podman
+    /// reports `OOMKilled`.
+    WholeKilled(bool),
 }
 
 #[derive(Clone, Debug)]
@@ -360,8 +376,25 @@ fn probe_answer(body: &Value, knobs: &Knobs, limits: (u64, u64)) -> (Option<Valu
             let cpu = &body["resource_limits"]["cpu"];
             json!({"probe": "cpu", "cpu_max": format!("{} {}", cpu["quota"], cpu["period"])})
         }
-        // Killed for memory before it answers.
-        "alloc" => return (None, 137),
+        "memory" => {
+            let asked: u64 = mode[1].parse().unwrap();
+            let limit = body["resource_limits"]["memory"]["limit"].as_u64().unwrap() >> 20;
+            let killed = |after: u64| {
+                json!({
+                    "probe": "memory", "asked_mib": asked, "reached_mib": limit - 4,
+                    "code": null, "signal": 9, "oom_kill_before": 0, "oom_kill_after": after,
+                })
+            };
+            match knobs.memory {
+                MemoryEnd::ChildKilled => killed(1),
+                MemoryEnd::ChildKilledUncounted => killed(0),
+                MemoryEnd::ChildSurvived => json!({
+                    "probe": "memory", "asked_mib": asked, "reached_mib": asked,
+                    "code": 0, "signal": null, "oom_kill_before": 0, "oom_kill_after": 0,
+                }),
+                MemoryEnd::WholeKilled(_) => return (None, 137),
+            }
+        }
         "fork" => json!({"probe": "fork", "started": 1}),
         "links" => json!({"probe": "links", "links": ["lo"]}),
         "net" => json!({
@@ -603,11 +636,13 @@ impl Fake {
                                             } else {
                                                 c2.status = "exited".into();
                                                 c2.exit_code = code;
-                                                c2.oom = code == 137
-                                                    && !(mode == "alloc"
-                                                        && knobs_now.alloc_uncounted);
+                                                c2.oom = mode == "memory"
+                                                    && knobs_now.memory
+                                                        == MemoryEnd::WholeKilled(true);
                                             }
-                                            if mode == "alloc" {
+                                            if mode == "memory"
+                                                && knobs_now.memory != MemoryEnd::ChildSurvived
+                                            {
                                                 // The kernel counts a kill in the manager's
                                                 // subtree, the probe's or another's.
                                                 let events = cgroup_root
@@ -1179,7 +1214,7 @@ async fn establishment_probes_each_protection() {
     );
     let started = place.fake.probes_started();
     for probe in [
-        "limits", "userns", "open", "labels", "write", "ids", "cpu", "alloc", "fork", "links",
+        "limits", "userns", "open", "labels", "write", "ids", "cpu", "memory", "fork", "links",
         "net", "sleep",
     ] {
         assert!(started.iter().any(|p| p == probe), "{probe} in {started:?}");
@@ -1717,10 +1752,13 @@ async fn a_restarted_user_manager_marks_every_instance() {
 }
 
 /// [C137(2), F2 of the second review of 4.3-F] A container the kind
-/// deleted with force is noted with its scope in its runtime directory, so
-/// that a Hub restarted meanwhile does not take Podman's "not found" for a
-/// loss while the scope still holds a process. Mutation caught: no note
-/// (the second object then answers lost at once).
+/// deleted with force is noted with its scope in the Hub's own data
+/// directory, so that a Hub restarted meanwhile does not take Podman's
+/// "not found" for a loss while the scope still holds a process. The
+/// workload's runtime directory holds no part of it: emptied, the note
+/// still decides. Mutations caught: no note (the second object then
+/// answers lost at once), or the note in the runtime directory (emptying
+/// it removes the note).
 #[tokio::test]
 async fn a_force_deleted_container_is_decided_by_its_scope_after_a_restart() {
     if as_root() {
@@ -1740,20 +1778,35 @@ async fn a_force_deleted_container_is_decided_by_its_scope_after_a_restart() {
     std::fs::remove_dir_all(place.host.proc_root.join(CONMON.to_string())).unwrap();
     assert!(backend.status(&instance).await.is_err());
     assert!(place.fake.id_of(&name).is_none(), "deleted with force");
+    // The workload empties its runtime directory, as it may.
+    for entry in std::fs::read_dir(place.instance_dir(&spec)).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
     // The Hub restarts: a second object, with nothing in memory.
     let second = established(&place).await;
     let e = second.status(&instance).await.unwrap_err();
     assert!(e.message.contains("scope is not empty"), "{e}");
-    // A note the workload put in its place is not the Hub's: refused, never
-    // taken as none. (Here the test's user plays both; a note with a
-    // second link is refused the same way.)
-    let note = place
-        .instance_dir(&spec)
-        .join(openseat_exec::podman::rundir::DELETED_FILE);
-    std::fs::hard_link(&note, place.instance_dir(&spec).join("other")).unwrap();
+    // The housekeeping keeps the runtime directory and the note meanwhile.
+    second.housekeeping().await.unwrap();
+    assert!(place.instance_dir(&spec).exists());
+    let notes = place
+        .settings
+        .layout
+        .data_dir()
+        .join(openseat_exec::podman::rundir::DELETED_DIR);
+    let note = notes.join(spec.instance_id.as_str());
+    assert!(note.exists());
+    // A note with a second link is not the Hub's alone: refused, never
+    // taken as none.
+    std::fs::hard_link(&note, notes.join("other")).unwrap();
     let e = second.status(&instance).await.unwrap_err();
     assert!(e.message.contains("cannot be read"), "{e}");
-    std::fs::remove_file(place.instance_dir(&spec).join("other")).unwrap();
+    std::fs::remove_file(notes.join("other")).unwrap();
     // Empty: lost.
     let events = place
         .host
@@ -1768,6 +1821,10 @@ async fn a_force_deleted_container_is_decided_by_its_scope_after_a_restart() {
             reason: ExitReason::Lost
         }
     );
+    // Then the housekeeping removes the runtime directory and the note.
+    second.housekeeping().await.unwrap();
+    assert!(!place.instance_dir(&spec).exists());
+    assert!(!note.exists());
 }
 
 /// [4.3-F] An address of the host missing from the rules refuses an
@@ -2408,11 +2465,14 @@ async fn a_silent_probe_leaves_its_protection_pending() {
         ("fork", &[Protection::ResourceLimits]),
         ("links", &[Protection::NetworkPolicy]),
         ("net", &[Protection::NetworkPolicy]),
+        ("memory", &[Protection::ResourceLimits]),
         ("uncounted", &[Protection::ResourceLimits]),
     ] {
         let place = Place::new();
         if mode == "uncounted" {
-            place.fake.set(|k| k.alloc_uncounted = true);
+            place
+                .fake
+                .set(|k| k.memory = MemoryEnd::ChildKilledUncounted);
         } else {
             place.fake.set(|k| k.silent = vec![mode.to_owned()]);
         }
@@ -2440,6 +2500,51 @@ async fn a_silent_probe_leaves_its_protection_pending() {
             capabilities: Backend::capabilities(&backend),
         };
         assert!(place.backend().establish_needed(Some(last)).await, "{mode}");
+    }
+}
+
+/// [C137(6)] The memory probe is judged by evidence that is its own: its
+/// allocating child killed with the kill counted in the probe's own cgroup
+/// is `Tested`, even though Podman's `OOMKilled` is false (as a real
+/// Podman 4.9.3 showed); without the count it is `Pending`; a child that
+/// held all it asked is `Missing`; with no answer at all, only Podman's
+/// `OOMKilled` makes the kill one for memory. The manager's count rises in
+/// every case and decides nothing. Mutations caught: the kill judged
+/// without the probe's own count, the old judgment by `OOMKilled` alone
+/// (the first case fails), and a child that survived taken as refused.
+#[tokio::test]
+async fn the_memory_probe_is_judged_by_its_own_evidence() {
+    if as_root() {
+        return;
+    }
+    for (end, expected) in [
+        (MemoryEnd::ChildKilled, "tested"),
+        (MemoryEnd::ChildKilledUncounted, "pending"),
+        (MemoryEnd::ChildSurvived, "missing"),
+        (MemoryEnd::WholeKilled(true), "tested"),
+        (MemoryEnd::WholeKilled(false), "pending"),
+    ] {
+        let place = Place::new();
+        place.fake.set(|k| k.memory = end);
+        let caps = place.backend().establish().await.unwrap();
+        let report = caps
+            .protections
+            .iter()
+            .find(|r| r.protection == Protection::ResourceLimits)
+            .unwrap();
+        let found = match &report.instances {
+            Established::Tested => "tested",
+            Established::Pending { .. } => "pending",
+            Established::Missing { .. } => "missing",
+            other => panic!("{end:?}: {other:?}"),
+        };
+        assert_eq!(found, expected, "{end:?}: {report:?}");
+        // An answer that cannot be judged says what the probe and Podman
+        // said.
+        if let Established::Pending { reason } = &report.instances {
+            assert!(reason.contains("its answer: "), "{end:?}: {reason}");
+            assert!(reason.contains("Podman: status "), "{end:?}: {reason}");
+        }
     }
 }
 

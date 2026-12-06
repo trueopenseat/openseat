@@ -649,6 +649,7 @@ fn a_missing_log_or_bad_arguments_end_the_shim_before_anything_runs() {
         &["maint", "mkdir", "/x"],
         &["probe"],
         &["probe", "alloc", "-1"],
+        &["probe", "memory", "-1"],
         &["selftest", "--interpreter"],
         &["relay", "--port", "3128", "--", "true"],
     ] {
@@ -1103,6 +1104,51 @@ fn maint_finish_build_makes_an_environment_read_only_or_removes_it() {
 }
 
 // ------------------------------------------------------- probe and selftest
+
+/// [C137(6)] `probe memory`: a child takes the memory and reports each
+/// MiB it holds; the probe reports how the child ended and its own
+/// cgroup's `oom_kill` count (or why it cannot be read). Held in full:
+/// code 0 and every MiB. Under an address-space limit the child cannot
+/// reserve more, ends by itself, and the amount is what it reported, not
+/// what was asked. Mutation caught: the amount taken from the request,
+/// or the child's end not reported.
+#[test]
+fn the_memory_probe_reports_its_childs_steps_and_end() {
+    let run = |cmd: &mut Command| {
+        let output = cmd.stdin(Stdio::null()).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.starts_with(r#"{"probe":"memory","#), "{text}");
+        let count_read = text
+            .split_once(r#""oom_kill_after":"#)
+            .is_some_and(|(_, rest)| rest.starts_with(|c: char| c.is_ascii_digit()));
+        assert!(
+            count_read || text.contains(r#""oom_kill_error":"#),
+            "{text}"
+        );
+        text
+    };
+    let held = run(Command::new(&*SHIM).args(["probe", "memory", "8"]));
+    assert!(
+        held.contains(r#""asked_mib":8,"reached_mib":8,"code":0,"signal":null"#),
+        "{held}"
+    );
+    if std::path::Path::new("/usr/bin/prlimit").exists() {
+        let short = run(Command::new("/usr/bin/prlimit")
+            .arg("--as=268435456")
+            .arg(&*SHIM)
+            .args(["probe", "memory", "1024"]));
+        let reached: u64 = short
+            .split_once(r#""reached_mib":"#)
+            .and_then(|(_, rest)| rest.split(',').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap();
+        assert!(reached > 0 && reached < 256, "{short}");
+        assert!(short.contains(r#""code":0,"signal":null"#), "{short}");
+    } else {
+        eprintln!("prlimit is missing: the probe under a limit is not tried");
+    }
+}
 
 #[test]
 fn probe_and_selftest_print_one_json_object() {

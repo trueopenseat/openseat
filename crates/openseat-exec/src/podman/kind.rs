@@ -1644,8 +1644,13 @@ impl PodmanBackend {
                     ),
                 ));
             };
-            let run = self.host.trees.run_i.join(instance.instance_id.as_str());
-            let note = maint::blocking(move || rundir::note_deleted(&run, &path, seen))
+            // In the Hub's own data directory, where the workload cannot
+            // remove it.
+            let (data_dir, id) = (
+                self.settings.layout.data_dir().to_path_buf(),
+                instance.instance_id.to_string(),
+            );
+            let note = maint::blocking(move || rundir::note_deleted(&data_dir, &id, &path, seen))
                 .await
                 .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
             if let Err(e) = note {
@@ -1757,14 +1762,19 @@ impl PodmanBackend {
             Ok(found) => self.judge(live, instance, &found).await,
             Err(ApiError::Status { code: 404, .. }) => {
                 let run = self.host.trees.run_i.join(instance.instance_id.as_str());
-                if std::fs::symlink_metadata(&run).is_err() {
-                    return Err(unknown_instance(instance));
-                }
                 // One the kind deleted with force, before a restart of the
-                // Hub: still decided by its scope (C137(2)).
-                let noted = maint::blocking(move || rundir::read_deleted(&run))
+                // Hub: still decided by its scope (C137(2)), by the Hub's
+                // own note.
+                let (data_dir, id) = (
+                    self.settings.layout.data_dir().to_path_buf(),
+                    instance.instance_id.to_string(),
+                );
+                let noted = maint::blocking(move || rundir::read_deleted(&data_dir, &id))
                     .await
                     .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+                if matches!(noted, Ok(None)) && std::fs::symlink_metadata(&run).is_err() {
+                    return Err(unknown_instance(instance));
+                }
                 match noted {
                     Ok(None) => Ok(Status::Exited {
                         code: None,
@@ -2189,6 +2199,27 @@ impl PodmanBackend {
                 self.remove_run_dir(live, &dir).await;
             }
         }
+        // The notes of deletes with force whose run directory is gone and
+        // whose scope is empty: nothing is left to decide by them.
+        let data_dir = self.settings.layout.data_dir().to_path_buf();
+        let noted = maint::blocking(move || rundir::noted_deletes(&data_dir).unwrap_or_default())
+            .await
+            .unwrap_or_default();
+        for id in noted {
+            let name = match id.parse::<InstanceId>() {
+                Ok(parsed) => container_name(&parsed),
+                Err(_) => continue,
+            };
+            if !names.contains(&name)
+                && !starting(&name)
+                && std::fs::symlink_metadata(self.host.trees.run_i.join(&id)).is_err()
+                && self.gone(live, &name).await
+                && self.noted_scope_ended(live, &id).await
+            {
+                let data_dir = self.settings.layout.data_dir().to_path_buf();
+                let _ = maint::blocking(move || rundir::forget_deleted(&data_dir, &id)).await;
+            }
+        }
         // The directories and logs of probes a crash left (F20): those of
         // no probe this entry counts, older than any probe runs, so that a
         // probe of `check` under way keeps its own.
@@ -2234,12 +2265,12 @@ impl PodmanBackend {
     }
 
     /// Whether Podman does not know the container `name`, looked up now.
-    /// Whether the runtime directory `dir` holds no note of a delete with
-    /// force whose scope may still hold a process (C137(2)): such a
-    /// directory is kept until the scope is empty.
-    async fn noted_scope_ended(&self, live: &Live, dir: &str) -> bool {
-        let run = self.host.trees.run_i.join(dir);
-        let noted = maint::blocking(move || rundir::read_deleted(&run))
+    /// Whether instance `id` has no note of a delete with force whose
+    /// scope may still hold a process (C137(2)): its runtime directory and
+    /// its note are kept until the scope is empty.
+    async fn noted_scope_ended(&self, live: &Live, id: &str) -> bool {
+        let (data_dir, id) = (self.settings.layout.data_dir().to_path_buf(), id.to_owned());
+        let noted = maint::blocking(move || rundir::read_deleted(&data_dir, &id))
             .await
             .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
         match noted {
