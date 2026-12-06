@@ -1187,7 +1187,23 @@ file would split the installation in two, so `serve`, `backup`,
 wrote the file before it committed, with `state = "pending"`, and made it
 `final` after the commit. The operator points the configuration at the
 PostgreSQL database. To go back to SQLite before anything was written to
-PostgreSQL, the operator removes the file.
+PostgreSQL, the operator removes the file; afterwards, the operator copies
+the installation back with `db copy` ([postgres.md](./postgres.md#back-to-sqlite)).
+
+The Hub is configured for PostgreSQL, and the data directory says the
+installation's database is another one: it holds a SQLite database and no
+`database_moved` that names this PostgreSQL database (the installation is
+on SQLite, or was copied back to it), or `database_moved` names another
+PostgreSQL database. `serve`, `backup` and `rotate-keys` refuse, and
+`check` reports it. The operator uses the configuration of the database
+the message names, or moves the installation to this database with `db
+copy`.
+
+A pending file with `to = "sqlite"` means that a copy back stopped after
+it wrote the file, and both configurations refuse. The operator runs the
+same `db copy` again, or starts the Hub with the PostgreSQL configuration:
+either removes the file when the new SQLite database is in place, and
+otherwise says again that the installation is on PostgreSQL.
 
 A pending file means that a copy stopped, or lost the answer to its
 commit, and may have committed. The message names the target. The
@@ -1239,9 +1255,8 @@ environment as the message says: the Hub takes its connection only from
 the `[database]` table and the password file.
 
 A build of the Hub made without the feature `postgres` refuses
-`database.kind = "postgres"` with this code as well, and so does
-`db copy` asked to copy from PostgreSQL to SQLite, which is not built in
-this release.
+`database.kind = "postgres"` with this code as well, and so does `db
+copy` given two configurations of the same database kind.
 
 ## Integrations and Git sources
 

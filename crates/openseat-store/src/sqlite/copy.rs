@@ -1,5 +1,7 @@
-//! The SQLite side of a copy between databases (stage 5, piece 5.1-D1):
-//! a database read for a copy, which nothing writes meanwhile.
+//! The SQLite side of a copy between databases (stage 5, pieces 5.1-D1
+//! and 5.1-D2): a database read for a copy, which nothing writes
+//! meanwhile; or, for the copy back (C51), a new database made beside its
+//! place and put there only once it is whole.
 //!
 //! [`SqliteStore::export`] takes the lock that a Hub holds on the file, so
 //! that no Hub opens it during the copy, and opens it read-only: immutable
@@ -7,19 +9,29 @@
 //! leaves no file beside it. The main file and the write-ahead log are
 //! hashed when it is opened, and again by [`SqliteExport::finish`]: they
 //! must not have changed.
+//!
+//! [`SqliteStore::lock_target`] takes the same lock for a copy back. The new
+//! database is made at `<path>.copying` by this release's migrations,
+//! filled in one transaction and committed there, with a rollback journal
+//! so that the committed file is whole by itself; [`SqliteTarget::publish`]
+//! then renames it to `path`, which must not exist.
 
-use super::{SqliteStore, lock_for_this_process, map_error, options_for_check};
+use super::{SqliteStore, lock_for_this_process, map_error, migrate, options_for_check};
 use crate::copy::{
-    ColumnKind, CopyError, Digest, Digester, Row, Source, TableSpec, Value, differences,
+    ColumnKind, CopyError, Digest, Digester, Row, Source, TableSpec, Target, Value, differences,
     flag_refusal, refusal,
 };
 use crate::ident;
+use crate::model::{InstallationPeek, Millis};
 use crate::repo::StoreError;
 use futures_util::TryStreamExt;
 use sha2::{Digest as _, Sha256};
 use sqlx::Connection as _;
 use sqlx::Row as _;
-use sqlx::sqlite::{SqliteConnection, SqlitePoolOptions, SqliteRow};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePoolOptions, SqliteRow,
+    SqliteSynchronous,
+};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -71,6 +83,20 @@ pub fn file_hashes(path: &Path) -> Result<FileHashes, CopyError> {
     })
 }
 
+/// The lock a Hub takes on the database at `path`, for a copy:
+/// [`CopyError::InUse`] while a Hub has it.
+fn lock_for_copy(path: &Path) -> Result<File, CopyError> {
+    lock_for_this_process(path).map_err(|e| match e {
+        StoreError::Unavailable(why) if why.contains("another process") => {
+            CopyError::InUse(format!(
+                "a Hub has the database {} open: stop it, then copy",
+                path.display()
+            ))
+        }
+        other => CopyError::Store(other),
+    })
+}
+
 /// A SQLite database open for a copy: locked against a Hub, read-only,
 /// its tables and columns those of [`crate::copy::TABLES`].
 pub struct SqliteExport {
@@ -100,15 +126,7 @@ impl SqliteStore {
                 path.display()
             )));
         }
-        let lock = lock_for_this_process(path).map_err(|e| match e {
-            StoreError::Unavailable(why) if why.contains("another process") => {
-                CopyError::InUse(format!(
-                    "a Hub has the database {} open: stop it, then copy",
-                    path.display()
-                ))
-            }
-            other => CopyError::Store(other),
-        })?;
+        let lock = lock_for_copy(path)?;
         let before = file_hashes(path)?;
         let options = options_for_check(path).map_err(CopyError::Refused)?;
         // The catalogue first, through a pool of its own.
@@ -222,6 +240,16 @@ fn unquotable(table: &TableSpec) -> CopyError {
 /// One row by the names of `table`'s columns, refused if the target cannot
 /// store a value of it.
 fn read_row(table: &'static TableSpec, row: &SqliteRow) -> Result<Row, CopyError> {
+    let values = read_values(table, row)?;
+    if let Some(why) = refusal(table, &values) {
+        return Err(CopyError::Refused(why));
+    }
+    Ok(values)
+}
+
+/// One row by the names of `table`'s columns; a flag that is neither 0
+/// nor 1 is refused.
+fn read_values(table: &'static TableSpec, row: &SqliteRow) -> Result<Row, CopyError> {
     let mut values = Vec::with_capacity(table.columns.len());
     let mut bad_flag = None;
     for column in table.columns {
@@ -248,9 +276,6 @@ fn read_row(table: &'static TableSpec, row: &SqliteRow) -> Result<Row, CopyError
         return Err(CopyError::Refused(flag_refusal(
             table, name, &values, value,
         )));
-    }
-    if let Some(why) = refusal(table, &values) {
-        return Err(CopyError::Refused(why));
     }
     Ok(values)
 }
@@ -307,6 +332,324 @@ impl Source for SqliteExport {
             Ok(())
         })
         .await?;
+        Ok(digester.finish())
+    }
+}
+
+/// The side files of a SQLite database at `path`: a database put where
+/// one of them is left would be read with it.
+const SIDE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// `path` with `suffix` added to its name.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn remove_if_there(path: &Path) -> Result<(), CopyError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CopyError::Store(StoreError::Unavailable(format!(
+            "{} cannot be removed: {e}",
+            path.display()
+        )))),
+    }
+}
+
+fn sync_dir(path: &Path) {
+    if let Some(dir) = path.parent()
+        && let Ok(dir) = File::open(dir)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
+/// Where a copy back makes the database before it is put in place.
+const BUILDING: &str = ".copying";
+
+/// The place of a new SQLite database that a copy back fills (stage 5,
+/// piece 5.1-D2; C51), held by the lock a Hub takes on it, so that no Hub
+/// opens it until the copy is over.
+pub struct SqliteTarget {
+    path: PathBuf,
+    lock: Option<File>,
+}
+
+impl SqliteStore {
+    /// Takes the lock a Hub takes on the database at `path`, for a copy
+    /// back into a new database there. [`CopyError::InUse`] while a Hub
+    /// has it open. The file need not exist.
+    pub fn lock_target(path: &Path) -> Result<SqliteTarget, CopyError> {
+        Ok(SqliteTarget {
+            path: path.to_owned(),
+            lock: Some(lock_for_copy(path)?),
+        })
+    }
+}
+
+impl SqliteTarget {
+    /// Where the database goes.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The files in the new database's way: the database itself and its
+    /// side files. A copy back makes a new file only.
+    pub fn in_the_way(&self) -> Vec<PathBuf> {
+        std::iter::once(self.path.clone())
+            .chain(SIDE_FILES.iter().map(|suffix| beside(&self.path, suffix)))
+            .filter(|file| std::fs::symlink_metadata(file).is_ok())
+            .collect()
+    }
+
+    /// What the database at the path says of its installation, read only:
+    /// for settling an earlier copy (C59(1)).
+    pub async fn peek(&self) -> Result<InstallationPeek, CopyError> {
+        Ok(SqliteStore::peek_installation(&self.path).await?)
+    }
+
+    /// Makes the new database at `<path>.copying` by this release's
+    /// migrations, removing what an earlier copy left there, and begins
+    /// the one transaction that fills it. The rows its migrations made
+    /// (the counters at their first value and a new installation id) are
+    /// removed: the source's replace them.
+    pub async fn begin_import(&self, now: Millis) -> Result<SqliteImport, CopyError> {
+        let building = beside(&self.path, BUILDING);
+        remove_if_there(&building)?;
+        for suffix in SIDE_FILES {
+            remove_if_there(&beside(&building, suffix))?;
+        }
+        let options = SqliteConnectOptions::new()
+            .filename(&building)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Delete)
+            .synchronous(SqliteSynchronous::Full)
+            .foreign_keys(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let mut import = SqliteImport {
+            building,
+            conn: None,
+            committed: false,
+        };
+        let made = async {
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options.clone())
+                .await
+                .map_err(map_error)?;
+            let migrated = migrate(&pool, now, None).await;
+            let described = match migrated {
+                Ok(()) => super::schema::describe(&pool).await,
+                Err(e) => Err(e),
+            };
+            pool.close().await;
+            let found = differences(&described?);
+            if !found.is_empty() {
+                return Err(CopyError::Refused(format!(
+                    "the SQLite database this release makes has other tables than those it \
+                     copies: {}",
+                    found.join("; ")
+                )));
+            }
+            let mut conn = SqliteConnection::connect_with(&options)
+                .await
+                .map_err(map_error)?;
+            let begun = async {
+                for statement in [
+                    BEGIN_IMPORT,
+                    DEFER_REFERENCES,
+                    CLEAR_EXTERNAL_IDS,
+                    CLEAR_USER_NUMBERS,
+                    CLEAR_INSTALLATION,
+                ] {
+                    sqlx::query(statement).execute(&mut conn).await?;
+                }
+                Ok::<_, sqlx::Error>(())
+            }
+            .await;
+            if let Err(e) = begun {
+                let _ = conn.close().await;
+                return Err(CopyError::Store(map_error(e)));
+            }
+            Ok(conn)
+        }
+        .await;
+        match made {
+            Ok(conn) => {
+                import.conn = Some(conn);
+                Ok(import)
+            }
+            Err(e) => {
+                import.abandon().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Puts a committed import in place: renamed to the path, which must
+    /// still be free, and the directory synced. Until this, no database is
+    /// at the path; after it, the whole one is. On failure the import's
+    /// file is removed and nothing is at the path.
+    pub async fn publish(&self, import: SqliteImport) -> Result<(), CopyError> {
+        if !import.committed {
+            import.abandon().await;
+            return Err(CopyError::Refused(
+                "the copy was not committed, and is not put in place".to_owned(),
+            ));
+        }
+        let in_the_way = self.in_the_way();
+        if !in_the_way.is_empty() {
+            import.abandon().await;
+            return Err(CopyError::Refused(format!(
+                "{} appeared while the copy ran; nothing was put in place",
+                in_the_way[0].display()
+            )));
+        }
+        if let Err(e) = std::fs::rename(&import.building, &self.path) {
+            import.abandon().await;
+            return Err(CopyError::Store(StoreError::Unavailable(format!(
+                "the copy could not be put in place at {}: {e}",
+                self.path.display()
+            ))));
+        }
+        sync_dir(&self.path);
+        Ok(())
+    }
+
+    /// Gives the lock up.
+    pub fn release(mut self) {
+        if let Some(lock) = self.lock.take() {
+            let _ = lock.unlock();
+        }
+    }
+}
+
+const BEGIN_IMPORT: &str = "BEGIN IMMEDIATE";
+/// References are checked at the commit, so that tables are written in
+/// any order.
+const DEFER_REFERENCES: &str = "PRAGMA defer_foreign_keys = ON";
+const CLEAR_EXTERNAL_IDS: &str = "DELETE FROM external_ids";
+const CLEAR_USER_NUMBERS: &str = "DELETE FROM user_numbers";
+const CLEAR_INSTALLATION: &str = "DELETE FROM installation";
+const BROKEN_REFERENCES: &str = "PRAGMA foreign_key_check";
+const COMMIT_IMPORT: &str = "COMMIT";
+const ROLLBACK_IMPORT: &str = "ROLLBACK";
+
+/// A new SQLite database being filled by a copy back, in one transaction
+/// that [`SqliteImport::commit`] ends, at a name of its own beside the
+/// database's place ([`SqliteTarget::publish`] puts it there).
+pub struct SqliteImport {
+    building: PathBuf,
+    conn: Option<SqliteConnection>,
+    committed: bool,
+}
+
+impl SqliteImport {
+    fn conn(&mut self) -> &mut SqliteConnection {
+        self.conn
+            .as_mut()
+            .expect("the connection lives until the import is committed")
+    }
+
+    /// Checks every reference and commits; the file is then synced and
+    /// whole by itself (a rollback journal, removed by the commit). Not in
+    /// place yet: [`SqliteTarget::publish`] does that.
+    pub async fn commit(&mut self) -> Result<(), CopyError> {
+        let conn = self.conn();
+        let broken = sqlx::query(BROKEN_REFERENCES)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(map_error)?;
+        if let Some(row) = broken.first() {
+            let table: String = row.try_get(0).map_err(map_error)?;
+            return Err(CopyError::Refused(format!(
+                "the source has {} rows that refer to a row it does not have, the first in \
+                 `{table}`; nothing was committed",
+                broken.len()
+            )));
+        }
+        sqlx::query(COMMIT_IMPORT)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_error)?;
+        if let Some(conn) = self.conn.take() {
+            let _ = conn.close().await;
+        }
+        File::open(&self.building)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| {
+                CopyError::Store(StoreError::Unavailable(format!(
+                    "{} cannot be synced: {e}",
+                    self.building.display()
+                )))
+            })?;
+        self.committed = true;
+        Ok(())
+    }
+
+    /// Rolls back, closes, and removes the file being made.
+    pub async fn abandon(mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            let _ = sqlx::query(ROLLBACK_IMPORT).execute(&mut conn).await;
+            let _ = conn.close().await;
+        }
+        let _ = remove_if_there(&self.building);
+        for suffix in SIDE_FILES {
+            let _ = remove_if_there(&beside(&self.building, suffix));
+        }
+        sync_dir(&self.building);
+    }
+}
+
+impl Target for SqliteImport {
+    async fn import(
+        &mut self,
+        table: &'static TableSpec,
+        mut from: mpsc::Receiver<Row>,
+    ) -> Result<u64, CopyError> {
+        let insert = ident::insert_values(table.name, &table.column_names())
+            .ok_or_else(|| unquotable(table))?;
+        let mut written = 0;
+        while let Some(row) = from.recv().await {
+            let mut query = ident::sqlite(&insert);
+            for value in &row {
+                query = match value {
+                    Value::Null => query.bind(None::<i64>),
+                    Value::Integer(n) => query.bind(*n),
+                    Value::Flag(b) => query.bind(i64::from(*b)),
+                    Value::Real(x) => query.bind(*x),
+                    Value::Text(t) => query.bind(t.clone()),
+                    Value::Bytes(b) => query.bind(b.clone()),
+                };
+            }
+            written += query
+                .execute(&mut *self.conn())
+                .await
+                .map_err(|e| match &e {
+                    sqlx::Error::Database(db) if db.is_unique_violation() => {
+                        CopyError::Refused(format!(
+                            "table `{}`: two rows of the source have one key; nothing was \
+                             committed",
+                            table.name
+                        ))
+                    }
+                    _ => CopyError::Store(map_error(e)),
+                })?
+                .rows_affected();
+        }
+        Ok(written)
+    }
+
+    async fn digest(&mut self, table: &'static TableSpec) -> Result<Digest, CopyError> {
+        let select = ident::select_ordered(table.name, &table.column_names(), table.key)
+            .ok_or_else(|| unquotable(table))?;
+        let mut digester = Digester::new();
+        let mut rows = ident::sqlite(&select).fetch(self.conn());
+        while let Some(row) = rows.try_next().await.map_err(map_error)? {
+            digester.add(&read_values(table, &row)?);
+        }
         Ok(digester.finish())
     }
 }

@@ -7980,3 +7980,40 @@ point; these are the ones of the lease and the work gate.
 - On the test host (Ubuntu 26.04, x86_64, Podman 5.7.0 accepted by the
   switch): NEUTRAL 42 tests run, 0 failed; CUJ-HUB 17 checks passed;
   MOVE 15 passed; the earlier sections passed in the run before.
+
+### Stage 5, piece 5.1-D2: the copy back to SQLite
+
+- `openseat-hub db copy --config <postgres> --to <sqlite>` copies an
+  installation from PostgreSQL back to a new SQLite file. Both
+  configurations must name the same data directory. It takes the lock on
+  the SQLite file's place and the schema's `hub` lease (holder `db-copy`),
+  refuses another schema version, another installation, and a file or a
+  side file at the SQLite place, reads every table but `leases` and
+  `schema_migrations` in one `REPEATABLE READ READ ONLY` transaction,
+  builds `hub.db.copying` by the release's migrations, compares every
+  table's count and SHA-256, checks the references, and commits.
+- Around the rename into place it writes `database_moved` with
+  `state = "pending"` and the new key `to = "sqlite"`, and removes it when
+  the file is in place; the lease and the lock are given up only after
+  that. A missing `to` means `postgres`, as markers written by 5.1-D1. A
+  final marker with `to = "sqlite"`, or an unknown `to`, is unreadable and
+  refused.
+- A pending copy-back marker is settled by running the same command again
+  or by starting a Hub on PostgreSQL, under the lease: the marker is
+  removed when the new SQLite database holds the installation, and written
+  again as final `to = "postgres"` when there is no SQLite database. A Hub
+  on SQLite refuses it.
+- New rule: a Hub, `backup` and `rotate-keys` on PostgreSQL refuse with
+  `storage.database_moved`, and `check` reports `MOVED`, when the data
+  directory holds `hub.db` and no `database_moved` names this PostgreSQL
+  database, or when the marker names another one.
+- The store: `PgStore::begin_export` and `PgExport` (a `Source`),
+  `SqliteStore::lock_target`, `SqliteTarget`, `SqliteImport` (a
+  `Target`), and `ident::insert_values`.
+- The test `a_hub_started_on_the_target_during_a_copy_waits_for_it` writes
+  the final marker after its own copy, as `db copy` does; without it the
+  new rule refuses the Hub on PostgreSQL.
+- Docs: `postgres.md` ("Back to SQLite"), `upgrade.md` (the way back),
+  `cli.md`, `configuration.md` and `troubleshooting.md`
+  (`storage.database_moved`, `storage.database_unsupported`) no longer say
+  that the copy back comes later.

@@ -204,6 +204,12 @@ pub fn pg_dump_command(database: &openseat_types::config::DatabaseConfig, dir: &
 /// The backup on PostgreSQL: the keys, the layout version and the
 /// `[database]` table, and the `pg_dump` command for the database.
 fn postgres(config: &HubConfig, dir: &Path) -> Result<String, String> {
+    // Not a database the data directory says is the installation's (C51).
+    crate::database::refuse_on_postgres(
+        config::layout(config).data_dir(),
+        &config.database,
+        false,
+    )?;
     let occupied = std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some());
     if occupied {
         return Err(format!(

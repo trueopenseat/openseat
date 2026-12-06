@@ -360,7 +360,9 @@ jobs:
       # pg_dump and pg_restore of the server's own version, from its image,
       # for the restore of a backup (`tests/db_copy.rs`, 5.1-D1): each runs
       # in a container on the host's network, as the runner's user, with the
-      # directories the tests write in.
+      # directories the tests write in, and with the caller's umask: a
+      # container starts with its own (022), and the dump that `backup`'s
+      # command writes under `umask 077` must have mode 0600 (C59(6)).
       - name: The client programs of the server's version
         env:
           IMAGE: ${{ matrix.image }}
@@ -372,7 +374,8 @@ jobs:
               echo '#!/bin/sh'
               echo "exec docker run --rm -i --network host --user $(id -u):$(id -g) \\"
               echo "  -e PGPASSWORD -e PGSSLMODE -e PGSSLROOTCERT \\"
-              echo "  -v /tmp:/tmp -v $RUNNER_TEMP:$RUNNER_TEMP -w \"\$PWD\" $IMAGE $program \"\$@\""
+              echo "  -v /tmp:/tmp -v $RUNNER_TEMP:$RUNNER_TEMP -w \"\$PWD\" --entrypoint /bin/sh $IMAGE \\"
+              echo "  -c 'umask \"\$1\" && shift && exec $program \"\$@\"' sh \"\$(umask)\" \"\$@\""
             } > "$bin/$program"
             chmod +x "$bin/$program"
           done
