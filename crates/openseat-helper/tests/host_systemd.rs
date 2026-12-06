@@ -2174,12 +2174,13 @@ fn a_run_goes_to_its_end_in_a_unit_of_the_spaces_user_and_its_output_is_handed_o
         grace_ms: 0,
     });
     let status = stopped.ended(&world);
-    // A stopped run did not succeed; the Hub knows that it asked.
+    // A stopped run did not succeed, and did not fail either: it reads as
+    // stopped (C136(3)). The Hub knows whether it asked.
     assert!(
         matches!(
             status,
             RunStatus::Ended {
-                end: RunEnd::Failed,
+                end: RunEnd::Stopped,
                 exit_code: None
             }
         ),
@@ -2715,19 +2716,37 @@ fn systemd_never_gives_a_dynamic_user_an_id_the_helper_chose() {
     // A name whose first id is in systemd's range, which is also the
     // helper's default range: the other tests of this program use ids
     // below it (59000 to 60999), so that they never touch the accounts
-    // of a helper of the host (C130(6)).
-    let (user, chosen) = (0..64)
+    // of a helper of the host (C130(6)). This one must work in that
+    // range, so it takes only an id that has no account at all: one the
+    // test's own helper writes, and so the test's own to remove (C136(6)).
+    // An id with an account may be a space's of a helper of the host,
+    // even with none of its units running.
+    let Some((user, chosen)) = (0..64)
         .map(|n| format!("osht-dyn-{n}"))
         .map(|user| {
             let id = dynamic_uid(&user, &format!("{user}-a.service"));
             (user, id)
         })
-        .find(|(_, id)| (61_184..=65_000).contains(id))
-        .expect("a name whose dynamic id is in systemd's range");
+        .find(|(user, id)| {
+            // The test's own dynamic user may still be named for a moment
+            // after its unit has gone.
+            let entry = getent_passwd(*id);
+            (61_184..=65_000).contains(id)
+                && (entry.trim().is_empty() || entry.starts_with(&format!("{user}:")))
+        })
+    else {
+        println!(
+            "SKIPPED: no name whose dynamic id is in systemd's range and has no account; \
+             an id with an account is never taken"
+        );
+        return;
+    };
     // The helper's range is that one id: the helper must choose it.
     let world = World::with_range(chosen, chosen, None, Vec::new());
     let space = SpaceId::new();
     world.spaces.borrow_mut().push(space);
+    // No account was there before: the one the helper writes is the
+    // test's, and the test removes it.
     world.accounts.borrow_mut().push(chosen);
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {

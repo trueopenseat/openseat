@@ -801,8 +801,10 @@ data directory, applies database migrations, loads or creates the keys,
 loads the content types, cleans up what a stopped Hub left, and adopts the
 instances that are still running. Then it listens.
 
-On SIGINT or SIGTERM it finishes open requests and exits. It does not stop
-the instances.
+On SIGINT or SIGTERM it first lets go of the runs: from then on it stops,
+records and removes no run, and the runs go on until the next Hub takes
+them up. Then it finishes open requests and exits. It does not stop the
+instances.
 
 Only one Hub may use a data directory at a time.
 

@@ -258,6 +258,8 @@ struct Inner {
     stuck_stops: std::collections::HashSet<RunId>,
     /// `start_run` waits while this is set, as a slow start of a unit does.
     held_starts: bool,
+    /// `stop_run` waits, once it is recorded, while this is set.
+    held_stops: bool,
     /// `prepare` waits while this is set, as a long build does.
     held_prepares: bool,
     /// `finish_run` waits, once it is recorded, while this is set.
@@ -386,6 +388,7 @@ impl FakeBackend {
                 stuck_removals: std::collections::HashSet::new(),
                 stuck_stops: std::collections::HashSet::new(),
                 held_starts: false,
+                held_stops: false,
                 held_prepares: false,
                 held_finishes: false,
                 failing_status: None,
@@ -921,6 +924,12 @@ impl FakeBackend {
         };
     }
 
+    /// Holds every `stop_run` once it is recorded in [`FakeBackend::calls`],
+    /// until released: a unit whose processes take long to end.
+    pub fn hold_run_stops(&self, hold: bool) {
+        self.lock().held_stops = hold;
+    }
+
     /// Holds every `prepare` before it does anything, until released: a
     /// build under way.
     pub fn hold_prepares(&self, hold: bool) {
@@ -1413,8 +1422,11 @@ impl Backend for FakeBackend {
     }
 
     async fn stop_run(&self, run: &RunRef, _grace: Duration) -> Result<()> {
+        self.lock().calls.push(Call::StopRun { run: run.run_id });
+        while self.lock().held_stops {
+            tokio::task::yield_now().await;
+        }
         let mut inner = self.lock();
-        inner.calls.push(Call::StopRun { run: run.run_id });
         if inner.stuck_stops.contains(&run.run_id) {
             return Err(Error::new(
                 ErrorCode::InstanceLost,
@@ -1424,9 +1436,10 @@ impl Backend for FakeBackend {
         if let Some(held) = inner.runs.get_mut(&run.run_id)
             && held.status == RunStatus::Running
         {
-            // What a stopped unit reports: no exit code of its own.
+            // What a unit ended by a stop request reports: stopped, with
+            // no exit code of its own (C136(3)).
             held.status = RunStatus::Ended {
-                end: RunEnd::Failed,
+                end: RunEnd::Stopped,
                 exit_code: None,
             };
         }

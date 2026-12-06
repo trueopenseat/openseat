@@ -861,8 +861,10 @@ some have run.
 
 HTTP none. Fault: bundle.
 
-The program exited with a code other than 0 or was ended by a signal. The
-run's log shows what it printed. A run with `retries` set is tried again.
+The program exited with a code other than 0 or was ended by a signal that
+no stop request explains. The run's log shows what it printed. A run with
+`retries` set is tried again. A unit that a stop request ended is not
+`failed`: see `run.lost`.
 
 ### `run.oom_killed`
 
@@ -917,16 +919,28 @@ backend's record is gone after a restart of the host too, so there the
 message cannot tell the two apart. A run with `retries` set is tried
 again; otherwise start it again with `openseat run <space>`.
 
+The message "the run was stopped from outside the Hub" means that the
+run's unit was ended by a stop request that nobody in the Hub asked for,
+such as `systemctl stop openseat-r-…` on the host. systemd counts the
+stop's signal as a clean end; the Hub does not read it as the program's
+failure. A stop the Hub asked for keeps its own end: a cancel is
+`run.cancelled`.
+
 On the `systemd` backend a run whose unit failed before it wrote its result
-is not `lost`. First, an exit at or after the run's time limit (from
-systemd's own times of the unit) makes the run `timed_out`, whatever its
-exit status or signal: a program may catch the limit's SIGTERM and exit
-with a status of its own. Before the limit, when systemd recorded an exit
-status of the run's program, the run is `failed` with that status, and
-when a signal ended the program it is `failed` without one; an exit status
-of 0 is `succeeded`. A status systemd gives for one of its own set-up steps
+is not `lost`. First, an end that systemd made for the run's time limit
+makes the run `timed_out`, whatever its exit status or signal: systemd's
+own word for the end (`Result`) is `timeout`, and its times show an exit at
+or after the limit. A program may catch the limit's SIGTERM and exit with a
+status of its own. This is the answer the step that writes the result gives
+too, so a run has one end whether or not that step ran. Otherwise, when
+systemd recorded an exit status of the run's program, the run is `failed`
+with that status, and when a signal ended the program it is `failed`
+without one; an exit status of 0 is `succeeded`. A program that exits by
+itself just after the limit, before systemd's timer fires, keeps that
+exit. A status systemd gives for one of its own set-up steps
 (200 to 243), or none at all, ends the run with the message "the run's
-sandbox could not be set up". The helper writes each of these answers as
+sandbox could not be set up", also when the step that writes the result
+saw that status. The helper writes each of these answers as
 the run's result, the set-up step included, so that it holds after the
 unit is gone. When it cannot write it, its log says so, and it keeps the
 unit, so that the next look reads systemd's record again and gives the

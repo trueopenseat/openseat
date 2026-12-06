@@ -16,7 +16,7 @@ use openseat_dispatch::{
 };
 use openseat_exec::env::{BuildSettings, EnvBuilder, Platform};
 use openseat_exec::fake::{Call, FakeBackend};
-use openseat_exec::set::{Backends, Named};
+use openseat_exec::set::{BackendState, Backends, Named, Records, StoredUid};
 use openseat_exec::{
     Backend, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Environments, InstanceRef,
     Interpreter, ListedInstance, LogSink, LogStream, ProbeResult, Protection, RunRef, Status,
@@ -127,6 +127,11 @@ pub struct Scripted {
     required: Arc<Mutex<Vec<Protection>>>,
     /// The runs whose status a Hub has asked for.
     looked_at: Arc<Mutex<std::collections::HashSet<RunId>>>,
+    /// The runs whose start a Hub has asked for, held or not.
+    starts_asked: Arc<Mutex<std::collections::HashSet<RunId>>>,
+    /// Backend states the set of backends is told instead of the store's:
+    /// one the store never gives, such as a state that is not known.
+    said_states: Arc<Mutex<BTreeMap<String, BackendState>>>,
     /// While set, a removal of a run never returns and removes nothing:
     /// the Hub that asked for it stops there.
     hold_removals: Arc<std::sync::atomic::AtomicBool>,
@@ -143,6 +148,8 @@ impl Scripted {
             envs: Arc::new(Mutex::new(None)),
             required: Arc::new(Mutex::new(Vec::new())),
             looked_at: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            starts_asked: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            said_states: Arc::new(Mutex::new(BTreeMap::new())),
             hold_removals: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             removals_held: Arc::new(AtomicUsize::new(0)),
         }
@@ -164,6 +171,22 @@ impl Scripted {
     /// backend's state after the start included.
     pub fn looked_at(&self, run: RunId) -> bool {
         self.looked_at.lock().unwrap().contains(&run)
+    }
+
+    /// The state the set of backends reads for the backend `name` from
+    /// now on, whatever the store says; `None` gives the store's again.
+    pub fn say_state(&self, name: &str, state: Option<BackendState>) {
+        let mut said = self.said_states.lock().unwrap();
+        match state {
+            Some(state) => said.insert(name.to_owned(), state),
+            None => said.remove(name),
+        };
+    }
+
+    /// Whether a Hub has asked the backend to start the run: with the
+    /// fake's starts held, the start is then under way inside the backend.
+    pub fn start_asked(&self, run: RunId) -> bool {
+        self.starts_asked.lock().unwrap().contains(&run)
     }
 
     /// The protections the backend requires from the next Hub process
@@ -265,6 +288,7 @@ impl Backend for Scripted {
         Backend::take_space(&self.fake, space).await
     }
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
+        self.starts_asked.lock().unwrap().insert(spec.run_id);
         Backend::start_run(&self.fake, spec).await
     }
     async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
@@ -733,7 +757,10 @@ impl Hub {
             Backends::new(
                 set,
                 default,
-                Arc::new(StoreRecords::new(host.store.clone())),
+                Arc::new(SaidRecords {
+                    store: StoreRecords::new(host.store.clone()),
+                    said: host.backend.said_states.clone(),
+                }),
             )
             .unwrap(),
         );
@@ -1098,5 +1125,60 @@ impl Hub {
         assert_eq!(event.reason, Some(code));
         assert_eq!(event.detail["deployment"], ended.id.to_string());
         error
+    }
+}
+
+/// The store's records, with the states a test says in their place.
+struct SaidRecords {
+    store: StoreRecords<SqliteStore>,
+    said: Arc<Mutex<BTreeMap<String, BackendState>>>,
+}
+
+impl Records for SaidRecords {
+    fn space(&self, space: SpaceId) -> openseat_exec::BoxFuture<'_, Result<Option<String>>> {
+        self.store.space(space)
+    }
+    fn record_space<'a>(
+        &'a self,
+        space: SpaceId,
+        name: &'a str,
+    ) -> openseat_exec::BoxFuture<'a, Result<String>> {
+        self.store.record_space(space, name)
+    }
+    fn version(&self, version: VersionId) -> openseat_exec::BoxFuture<'_, Result<Option<String>>> {
+        self.store.version(version)
+    }
+    fn run(&self, run: RunId) -> openseat_exec::BoxFuture<'_, Result<Option<String>>> {
+        self.store.run(run)
+    }
+    fn environment<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> openseat_exec::BoxFuture<'a, Result<Option<String>>> {
+        self.store.environment(key)
+    }
+    fn state<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> openseat_exec::BoxFuture<'a, Result<Option<BackendState>>> {
+        let said = self.said.lock().unwrap().get(name).copied();
+        match said {
+            Some(state) => Box::pin(async move { Ok(Some(state)) }),
+            None => self.store.state(name),
+        }
+    }
+    fn container_uid(&self, space: SpaceId) -> openseat_exec::BoxFuture<'_, Result<Option<u32>>> {
+        self.store.container_uid(space)
+    }
+    fn allocate_container_uid(
+        &self,
+        space: SpaceId,
+        first: u32,
+        last: u32,
+    ) -> openseat_exec::BoxFuture<'_, Result<Option<u32>>> {
+        self.store.allocate_container_uid(space, first, last)
+    }
+    fn container_uids(&self) -> openseat_exec::BoxFuture<'_, Result<Vec<StoredUid>>> {
+        self.store.container_uids()
     }
 }

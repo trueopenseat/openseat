@@ -79,8 +79,9 @@ pub struct UnitTimes {
 
 impl UnitTimes {
     /// Whether the main program exited at or after the unit's run-time
-    /// limit: then the limit ended it, whatever its exit says. An error
-    /// says which time systemd did not give.
+    /// limit. With systemd's word `timeout`, the limit ended it, whatever
+    /// its exit says (`run::from_record`). An error says which time
+    /// systemd did not give.
     pub fn ended_at_limit(&self) -> std::result::Result<bool, String> {
         if self.active_enter == 0 {
             return Err("systemd gave no time at which the unit became active".to_owned());

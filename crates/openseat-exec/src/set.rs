@@ -864,8 +864,12 @@ impl Backends {
     }
 
     /// Starts a run on its version's backend. Refused on a stopped backend
-    /// and while a required protection is not present. As `start`, a
-    /// backend stopped meanwhile has the run stopped and answers `Stopped`.
+    /// and while a required protection is not present. A backend the store
+    /// says was stopped meanwhile has the run stopped, not removed, and the
+    /// answer is `Stopped` marked as a run that started
+    /// ([`crate::error::started_and_stopped`]): its caller stores the end,
+    /// then removes it. A state that cannot be read once the run started
+    /// stops nothing: the run is answered as started (C136(1)).
     pub async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
         let named = self.of_version(spec.version_id).await?;
         self.start_run_with(named, spec).await
@@ -896,26 +900,41 @@ impl Backends {
                 return Err(e);
             }
         };
-        if let Err(e) = self.check_starting(named).await {
-            let stopped = match named.backend.stop_run(&started, Duration::ZERO).await {
-                Ok(()) => named.backend.remove_run(&started).await,
-                Err(stop) => Err(stop),
-            };
-            return match stopped {
-                // Stopped and removed: nothing is left of it.
-                Ok(()) => {
-                    let mut node = self.node();
-                    node.forget(&id);
-                    node.dirs.remove(&id);
-                    Err(e)
+        match self.check_starting(named).await {
+            Ok(()) => Ok(started),
+            // The store says the backend was stopped meanwhile (or its
+            // entry is missing): the run is stopped, as the stop of a
+            // backend stops its runs (C59). Nothing is removed: the caller
+            // stores the run's end first, and only then removes it
+            // (C136(1), C128(5)). This node still knows where it is.
+            Err(e) if BackendError::of(&e).is_some() => {
+                match named.backend.stop_run(&started, Duration::ZERO).await {
+                    Ok(()) => {
+                        let mut stopped = e;
+                        stopped.message =
+                            format!("{} The run had started, and was stopped.", stopped.message);
+                        Err(crate::error::mark_started_stopped(stopped, &named.name))
+                    }
+                    // It may still run: the caller stops it again as a run
+                    // whose start is not known to have failed.
+                    Err(stop) => Err(started_then_refused(&e, &stop)),
                 }
-                // It may still run, and this node still knows where: the
-                // caller stops and removes it as a run whose start is not
-                // known to have failed.
-                Err(stop) => Err(started_then_refused(&e, &stop)),
-            };
+            }
+            // The state could not be read. The backend answered that the
+            // run started, and a store that cannot be read, as while the
+            // Hub stops, is no reason to end it: it goes on, and the Hub
+            // decides again when it can read (C136(1)).
+            Err(e) => {
+                tracing::warn!(
+                    run = %started.run_id,
+                    backend = %named.name,
+                    "the backend's state could not be read after the run started; the run goes \
+                     on: {}",
+                    e.message
+                );
+                Ok(started)
+            }
         }
-        Ok(started)
     }
 
     /// Builds an environment on the backend of the space it is for.
