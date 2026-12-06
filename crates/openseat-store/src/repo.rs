@@ -85,12 +85,30 @@ pub enum StoreError {
 /// How the text of `Unavailable` begins for a stored value that does not
 /// have the form its column must have.
 pub(crate) const CORRUPT: &str = "the database holds an invalid value in";
+/// How the text of `Unavailable` begins when the server refused the role.
+pub(crate) const SIGN_IN_REFUSED: &str = "the server refused the role's sign-in";
+/// How the text of `Unavailable` begins when TLS with the server failed.
+pub(crate) const TLS_FAILED: &str = "TLS with the database failed";
 
 impl StoreError {
     /// Whether this is a stored value that cannot be read: reading it again
     /// gives the same answer, unlike a database that is away (C56(7)).
     pub fn is_corrupt(&self) -> bool {
         matches!(self, StoreError::Unavailable(why) if why.starts_with(CORRUPT))
+    }
+
+    /// Whether asking again gives the same answer: a stored value that
+    /// cannot be read, the server's refusal of the role's sign-in, or a
+    /// TLS failure (C59(8)). A connection lost or a lock not granted in
+    /// time is not lasting: the stalled writer of C58(1) is ended within
+    /// 2 s.
+    pub fn is_lasting(&self) -> bool {
+        match self {
+            StoreError::Unavailable(why) => {
+                self.is_corrupt() || why.starts_with(SIGN_IN_REFUSED) || why.starts_with(TLS_FAILED)
+            }
+            _ => true,
+        }
     }
 }
 
@@ -2207,6 +2225,21 @@ mod tests {
         assert!(StoreError::Unavailable(format!("{CORRUPT} `state`")).is_corrupt());
         assert!(!StoreError::Unavailable("connection refused".to_owned()).is_corrupt());
         assert!(!StoreError::Conflict.is_corrupt());
+    }
+
+    /// C59(8): the refusal of the credentials and a TLS failure are not
+    /// asked again; a connection ended or a lock not granted in time is.
+    #[test]
+    fn a_refusal_of_the_credentials_is_lasting_and_a_lost_connection_is_not() {
+        let unavailable = |why: &str| StoreError::Unavailable(why.to_owned());
+        assert!(unavailable(&format!("{SIGN_IN_REFUSED} (SQLSTATE 28P01)")).is_lasting());
+        assert!(unavailable(&format!("{TLS_FAILED}: bad certificate")).is_lasting());
+        assert!(unavailable(&format!("{CORRUPT} `state`")).is_lasting());
+        assert!(!unavailable("the connection was ended (SQLSTATE 57P01)").is_lasting());
+        assert!(
+            !unavailable("a lock was not granted within the lock timeout (SQLSTATE 55P03)")
+                .is_lasting()
+        );
     }
 
     #[test]

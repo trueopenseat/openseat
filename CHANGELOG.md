@@ -7364,3 +7364,36 @@ joined into piece 5.1-D1.
   (deploy, `jobs`). `while_the_hub_may_not_work_no_step_begins_on_any_backend`
   (exec, `set`) now also says that the finish of a run does not begin;
   before the join it said that a finish ran.
+
+### Stage 5, piece 5.1-C2: changed after the review of 5.1-D1 (C59)
+
+The review of 5.1-D1 also read the third lease round. C59 decides each
+point; these are the ones of the lease and the work gate.
+
+- **A Hub that may not work heals nothing** (C59(3)). The heal of a held
+  key when a deployment asks to hold it is now behind the work gate,
+  like every other heal. A heal skipped at a start is said as skipped:
+  `Backends::heal_environments` answers each backend's refusal, never an
+  empty list of failures, and the start's recovery stops there, for the
+  next holder of the lease. (The finish of a run went behind the gate in
+  the join with 4.3-H.)
+- **Only the store's own words** (C59(5)). `admin status` says of a run
+  whose record could not be read the store's composed cause, not the text
+  of the database's error. What a command prints of a database error
+  (`init-admin`, `rotate-keys`, `backend open`, `backend assign`,
+  `db copy`, and a start that is refused) is the composed cause too; the
+  whole text goes to the Hub's log.
+- **Every taker of the lease waits for a stalled writer** (C59(8)). A
+  command, and `db copy`, ask again for up to 5 seconds when the take
+  cannot be answered, as a starting Hub does for up to 35 seconds. A
+  refusal of the role's sign-in or of TLS is said at once, by the Hub
+  too: `StoreError::is_lasting` tells them apart.
+- `tests/write_fence.rs` says what it cannot see: a statement that only
+  locks rows, and a statement built at run time.
+- Tests: `a_held_key_is_not_healed_while_the_hub_may_not_work` (exec,
+  `set`), `while_the_hub_may_not_work_no_step_begins_on_any_backend`
+  (now also the heal at start),
+  `admin_status_says_only_the_store_s_own_words_of_a_run_it_cannot_read`
+  (deploy, `jobs`),
+  `a_refusal_of_the_credentials_is_lasting_and_a_lost_connection_is_not`
+  (store).

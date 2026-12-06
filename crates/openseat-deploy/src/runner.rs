@@ -1428,7 +1428,7 @@ impl<S: Store + 'static> Deployer<S> {
                 }
                 Err(e) => {
                     if let Some(entry) = locked(&self.inner.jobs.unknown).get_mut(&id) {
-                        entry.error = e.to_string();
+                        entry.error = Error::from(e).for_operator();
                         entry.at = self.now();
                     }
                     continue;

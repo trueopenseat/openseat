@@ -3392,3 +3392,47 @@ async fn a_run_that_ends_while_the_hub_may_not_work_is_finished_once_it_may() {
     assert_eq!(run.state, RunState::Succeeded, "{:?}", run.message);
     assert_eq!(page(&hub, space.id, "index.html"), "two");
 }
+
+/// C59(5): what `admin status` says of a run whose record cannot be read
+/// is the store's composed cause, never the text of the database's error.
+/// Mutation caught: the store's error written into the entry whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_status_says_only_the_store_s_own_words_of_a_run_it_cannot_read() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let going = request(&hub, space.id).await;
+    until_running(&hub, going.id).await;
+    let host = hub.host.clone();
+    hub.deployer.release_runs();
+    drop(hub);
+    host.backend
+        .say_state(common::DEFAULT, Some(BackendState::Unknown));
+    let hub = Hub::on(host, config());
+    hub.deployer.recover().await.unwrap();
+    let report = hub.deployer.resume_runs().await.unwrap();
+    assert_eq!(report.unknown, vec![going.id]);
+    // Every read of the run's record answers that the database is away.
+    hub.host.store.arm("run", 10_000);
+    hub.deployer.start_runner();
+    for _ in 0..400 {
+        if hub
+            .deployer
+            .uncancelled_runs()
+            .iter()
+            .any(|said| said.contains("could not be read"))
+        {
+            break;
+        }
+        tick(&hub).await;
+    }
+    let said = hub.deployer.uncancelled_runs().join("\n");
+    assert!(
+        said.contains(openseat_types::error::DATABASE_UNAVAILABLE_MESSAGE),
+        "{said}"
+    );
+    // The store's composed cause is the opening phrase of the error, cut
+    // where a name or a colon begins; what follows is not said.
+    assert!(!said.contains("`run`"), "{said}");
+    assert!(!said.contains("the answer was lost"), "{said}");
+}

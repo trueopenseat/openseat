@@ -432,6 +432,8 @@ impl Backends {
         if gate.held.due() {
             let backend = failure.backend.as_deref().or(name);
             if let Some(backend) = backend.and_then(|b| self.get(b)) {
+                // A heal is a step on the backend (C59(3)).
+                self.may_begin("a heal", &backend.name)?;
                 match backend.backend.heal(key).await {
                     Ok(()) => {
                         self.put_right(key, &backend.name);
@@ -1616,13 +1618,15 @@ impl Backends {
 
     /// Puts right, on every backend, what builds that were cut off left
     /// ([`Environments::heal_all`]): at start, before anything is
-    /// deployed. Each backend with the keys it could not put right.
-    pub async fn heal_environments(&self) -> Vec<(String, Vec<(String, Error)>)> {
+    /// deployed. Each backend with the keys it could not put right, or
+    /// with the refusal of a heal skipped while the Hub may not work.
+    pub async fn heal_environments(&self) -> Vec<(String, Result<Vec<(String, Error)>>)> {
         let mut all = Vec::new();
         for named in &self.named {
-            // Refused, it is said in the log, and done at the next start.
-            if self.may_begin("a heal", &named.name).is_err() {
-                all.push((named.name.clone(), Vec::new()));
+            // Refused, it is said as skipped (C59(3)): never as a heal
+            // with nothing left to put right. It is done at the next start.
+            if let Err(e) = self.may_begin("a heal", &named.name) {
+                all.push((named.name.clone(), Err(e)));
                 continue;
             }
             let failed = named.backend.heal_all().await;
@@ -1631,7 +1635,7 @@ impl Backends {
             for (key, e) in &failed {
                 self.hold_failed(key, &named.name, e.clone());
             }
-            all.push((named.name.clone(), failed));
+            all.push((named.name.clone(), Ok(failed)));
         }
         all
     }

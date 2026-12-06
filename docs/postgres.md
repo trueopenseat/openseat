@@ -175,9 +175,12 @@ Hub carries the identity in its `application_name`.
     each step that changes something on a backend (a start, a build, a
     resolution, the preparation of a space's data, each step of a move,
     the finish of a run, a removal, a heal, a backend's housekeeping)
-    the Hub asks whether it may work. When it may not, the step does not begin and what was
-    under way stops where it is, for the next holder of the lease to
-    recover. A step already handed to a backend ends, and ends before
+    the Hub asks whether it may work. When it may not, the step does not
+    begin and what was under way stops where it is, for the next holder
+    of the lease to recover. A run that ended is not finished: its
+    output is not taken and its trees stay, until this Hub may work again
+    or the next holder finishes it. A heal that was skipped is said as
+    skipped, and the start's recovery stops there. A step already handed to a backend ends, and ends before
     the Hub stops; what the Hub would write of it is refused. No mail is
     sent while writes are refused. Stops, reads and probes still run.
 *   **A Hub that finds another holder** leaves at once with
@@ -196,7 +199,15 @@ Hub carries the identity in its `application_name`.
 *   **Commands that write** take the lease too, renew it while they
     work, and refuse with `storage.database_in_use` while a Hub runs:
     `init-admin`, `rotate-keys`, `backend open` and `backend assign`, and
-    `db copy` on its target. Stop the Hub first.
+    `db copy` on its target. Stop the Hub first. Like a starting Hub, a
+    command asks again for up to 5 seconds when the take cannot be
+    answered (a writer that stalled, a connection lost); a refusal of the
+    role's sign-in or of TLS is said at once.
+*   **What a command prints** of a database error is the store's own
+    words: the kind of failure and the database's code (`SQLSTATE 28P01`,
+    `SQLite code 5`), never the server's, the driver's or SQLite's text.
+    The whole text goes to the Hub's log. `admin status` says the same of
+    a run whose record could not be read.
 *   **Migrations.** A new, empty schema is migrated when the first Hub
     starts. A schema that has tables is migrated only by the Hub that
     holds the lease: a newer release started beside a running Hub waits,

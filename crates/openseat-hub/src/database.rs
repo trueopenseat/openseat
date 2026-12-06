@@ -108,14 +108,23 @@ fn with_code(message: impl std::fmt::Display, code: ErrorCode) -> String {
 /// The message of a store that cannot be opened, with the code that fits
 /// it. The text of the store's error names no secret (P5).
 pub fn store_refusal(e: &StoreError) -> String {
+    use openseat_store::repo::composed_cause;
+    // The whole text, which can hold the driver's, the server's or
+    // SQLite's own words, goes to the log; what is printed is the store's
+    // composed cause (C58(3), C59(5)).
+    tracing::warn!("{e}");
     match e {
         StoreError::Unsupported(why) => with_code(
-            format!("the database cannot be used: {why}"),
+            format!("the database cannot be used: {}", composed_cause(why)),
             ErrorCode::StorageDatabaseUnsupported,
         ),
         StoreError::HeldElsewhere(why) => with_code(
-            format!("the database is in use: {why}"),
+            format!("the database is in use: {}", composed_cause(why)),
             ErrorCode::StorageDatabaseInUse,
+        ),
+        StoreError::Unavailable(why) => with_code(
+            format!("the database is unavailable: {}", composed_cause(why)),
+            ErrorCode::StorageDatabaseUnavailable,
         ),
         other => with_code(other, ErrorCode::StorageDatabaseUnavailable),
     }
@@ -278,34 +287,53 @@ async fn open_postgres(
     ))
 }
 
+/// How long every taker of the lease asks again while the take cannot
+/// be answered: longer than the 2 s after which the server ends a stalled
+/// writer (C58(1), C59(8)).
+pub const STALLED_WAIT: Duration = Duration::from_secs(5);
+
 /// Takes the `hub` lease, trying again each second for up to `wait` while
-/// another holder has it, and also while the take cannot be answered: the
-/// lease gate held by a stalled writer, which the server ends within 2 s,
-/// or the database away for a moment (C58(1)). Neither is fatal before
-/// `wait` has passed.
+/// another holder has it, and for up to `wait` or [`STALLED_WAIT`],
+/// whichever is longer, while the take cannot be answered: the lease gate
+/// held by a stalled writer, which the server ends within 2 s, or the
+/// database away for a moment (C58(1), C59(8)). A refusal that asking
+/// again does not change (the role's sign-in, TLS) is said at once. A
+/// command and `db copy` pass no `wait`.
 #[cfg(feature = "postgres")]
-async fn take(store: &HubStore, holder: &str, wait: Duration) -> Result<HubHold, String> {
+pub(crate) async fn take(
+    store: &HubStore,
+    holder: &str,
+    wait: Duration,
+) -> Result<HubHold, String> {
     let started = std::time::Instant::now();
     let mut said = false;
     loop {
-        match store.hold_hub(holder, lease_timing()).await {
+        let e = match store.hold_hub(holder, lease_timing()).await {
             Ok(hold) => return Ok(hold),
-            Err(StoreError::HeldElsewhere(why) | StoreError::Unavailable(why))
-                if started.elapsed() < wait =>
-            {
+            Err(e) => e,
+        };
+        let again = match &e {
+            StoreError::HeldElsewhere(_) => started.elapsed() < wait,
+            StoreError::Unavailable(_) if !e.is_lasting() => {
+                started.elapsed() < wait.max(STALLED_WAIT)
+            }
+            _ => false,
+        };
+        match e {
+            StoreError::HeldElsewhere(why) | StoreError::Unavailable(why) if again => {
                 if !said {
                     tracing::warn!("{why}; waiting up to {} s for it", wait.as_secs());
                     said = true;
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            Err(e @ StoreError::HeldElsewhere(_)) => {
+            e @ StoreError::HeldElsewhere(_) => {
                 return Err(format!(
                     "{}. Stop the other Hub, or wait until its lease has run out",
                     store_refusal(&e)
                 ));
             }
-            Err(e) => return Err(store_refusal(&e)),
+            e => return Err(store_refusal(&e)),
         }
     }
 }

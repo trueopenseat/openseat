@@ -2870,6 +2870,10 @@ impl<S: Store + 'static> Deployer<S> {
         // under keys that are never deployed again: the earlier environment
         // of a build in place is back before the rows below are read.
         for (backend, failed) in inner.backends.heal_environments().await {
+            // A heal skipped because the Hub may not work leaves the
+            // recovery to the next holder of the lease (C59(3)): what is
+            // read below would be put right on what was not healed.
+            let failed = failed?;
             for (key, e) in failed {
                 tracing::warn!(
                     backend = %backend,

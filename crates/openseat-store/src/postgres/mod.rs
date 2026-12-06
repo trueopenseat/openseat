@@ -976,7 +976,8 @@ pub(crate) fn classify(e: &sqlx::Error) -> Failure {
                     "the server has no connection left (SQLSTATE 53300)".to_owned(),
                 )),
                 "28P01" | "28000" => Failure::Store(StoreError::Unavailable(format!(
-                    "the server refused the role's sign-in (SQLSTATE {code})"
+                    "{} (SQLSTATE {code})",
+                    crate::repo::SIGN_IN_REFUSED
                 ))),
                 _ => Failure::Store(StoreError::Unavailable(format!(
                     "the database refused a statement (SQLSTATE {code}){named}"
@@ -991,7 +992,8 @@ pub(crate) fn classify(e: &sqlx::Error) -> Failure {
         },
         sqlx::Error::Io(io) => Failure::Connection(format!("the connection failed: {io}")),
         sqlx::Error::Tls(why) => Failure::Store(StoreError::Unavailable(format!(
-            "TLS with the database failed: {why}"
+            "{}: {why}",
+            crate::repo::TLS_FAILED
         ))),
         sqlx::Error::Protocol(_) => {
             Failure::Connection("the connection broke the protocol".to_owned())

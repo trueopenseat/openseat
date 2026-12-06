@@ -17,6 +17,13 @@
 //!   the lease and before its local deadline, and whose `COMMIT` follows
 //!   the read of the lease row. Its writing statements are sent nowhere
 //!   else.
+//!
+//! What it cannot see (C58(4), C59(9)): a statement that only locks rows
+//! (`SELECT … FOR UPDATE`, `FOR SHARE`) is not counted as a write here.
+//! Sent outside a `BEGIN READ WRITE` transaction, the server refuses it on
+//! the store's read-only sessions (SQLSTATE 25006); this test does not
+//! find such a call. Nor does it see a statement built at run time from
+//! pieces that are not a constant or a literal of `sql("…")`.
 
 #![cfg(feature = "postgres")]
 
